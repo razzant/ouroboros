@@ -341,13 +341,14 @@ def _clear_update_intent() -> bool:
 def _run_git_process_bounded(
     cmd: List[str], *, timeout: Optional[float], cwd: Optional[pathlib.Path] = None,
     env: Optional[Dict[str, str]] = None, text: bool = True,
-    input_data: Optional[Any] = None,
+    input_data: Optional[Any] = None, require_settled: bool = False,
 ) -> Tuple[int, Any, Any]:
     """Tracked Git with tree cleanup on timeout; ``None`` keeps the unbounded wait.
     Stop refuses admission as rc 127 or ends the published child, also without a
     timeout (except begun Stop in ``exit_finalization``). Bytes with ``text=False``
     ride a rewound file (``work_domain._stdin_source``); str keeps Popen's text pipe.
-    None inherits stdin; file preparation failure returns rc 127 before Git starts."""
+    With ``require_settled``, a started command without proven normal tree exit raises SubprocessError, whose
+    ``tree_ended`` says whether its whole tree was still measured gone."""
     from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
     from ouroboros.tools.shell_process import (
         CommandAdmissionClosed,
@@ -400,7 +401,7 @@ def _run_git_process_bounded(
                 else:
                     detail = str(raw_detail or "").strip()
                 message = (
-                    f"git process timed out after {limit:g}s and was terminated: "
+                    f"git process timed out after {limit:g}s; termination requested: "
                     f"{' '.join(cmd)}"
                 )
                 if detail:
@@ -416,11 +417,8 @@ def _run_git_process_bounded(
                 except BaseException:
                     log.warning("Git exception cleanup is unconfirmed; its child stays tracked", exc_info=True)
                 raise
-            return (code,
-                    stdout if stdout is not None else empty,
-                    stderr if stderr is not None else empty)
         finally:
-            retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+            settled = retire_tracked(proc)  # live or unknown trees stay named
             if proc.returncode is not None:
                 for pipe in (proc.stdin, proc.stdout, proc.stderr):
                     if pipe is not None:
@@ -428,27 +426,29 @@ def _run_git_process_bounded(
                             pipe.close()
                         except Exception:
                             log.warning("Could not close an exited Git child's pipe", exc_info=True)
+        if require_settled and (not settled or code < 0 or code == FETCH_TIMEOUT_RC):
+            unsettled = subprocess.SubprocessError(
+                f"{' '.join(cmd)}: normal process tree exit not proven (rc {code}): {stderr or ''}")
+            unsettled.tree_ended = settled  # a timeout or signal whose whole tree was measured gone: no writer remains
+            raise unsettled
+        return code, stdout if stdout is not None else empty, stderr if stderr is not None else empty
     finally:
         with suppress(OSError):
             inputs.close()  # a failed buffered write may fail again on close
 
 
 def git_capture(
-    cmd: List[str], *, timeout: Optional[float] = None, repair_index: bool = False,
+    cmd: List[str], *, timeout: Optional[float] = None, repair_index: bool = False, require_settled: bool = False,
 ) -> Tuple[int, str, str]:
-    # Repair is a writer's explicit opt-in, never a side effect of observation.
-    # The final stderr alone cannot describe an earlier attempt or its index rebuild.
-    # Same reason as utils.run_cmd: this stderr is PARSED (`_maybe_repair_git_index`
-    # matches English git diagnostics), so the operator's locale must not decide
-    # whether a repairable index error is recognised.
-    # ``timeout`` is None for existing non-rescue call sites: a bound here is a
-    # behavior change, so it stays opt-in rather than silently retiming them.
+    # Only a writer explicitly requests repair; host_git_env pins the locale for its parsed stderr.
+    # Its final stderr cannot describe an earlier attempt or rebuild. Bounds remain opt-in.
     # Bounded or not, the process starts through the tracked runner: Panic is never bypassed.
     env = host_git_env()
     repo = current_repo_dir()
     for _attempt in range(2):
         returncode, stdout, raw_stderr = _run_git_process_bounded(
             cmd, timeout=timeout, cwd=repo, env=env, text=True,
+            **({"require_settled": True} if require_settled else {}),
         )
         stderr = str(raw_stderr or "").strip()
         if returncode == 0:
@@ -484,7 +484,7 @@ def _resolve_managed_update_target(
         remote_branch,
         branch_ref,
         update_channel=update_channel,
-        capture=git_capture,
+        capture=git_capture, capture_refs=_update_source.capture_ref_output,
     )
 
 

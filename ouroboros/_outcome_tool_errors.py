@@ -17,6 +17,9 @@ import pathlib
 from typing import Any, Dict, List
 
 SAFETY_HELD_STATUSES = frozenset({"safety_returned", "safety_unavailable"})  # a call Safety returned or could not read
+WARN_SAFETY_OVERRIDDEN = "dangerous_safety_return_overridden"  # ``safety_overridden``: an objective warning
+# The fact behind it, one name on the turn's trace and, monotonic, on the task's own document (``safety_records``).
+SAFETY_OVERRIDE_FACT = "safety_dangerous_overridden"
 HOST_INTERRUPTED = "interrupted"  # a control ended an issued call (``tool_call_log.host_settlement``): no tool failure
 _BLOCKING_TOOL_STATUSES = frozenset({
     # T1: the statuses below the blank line were produced but partitioned nowhere,
@@ -273,17 +276,17 @@ def _call_target_signature(args: Dict[str, Any]) -> tuple[str, set[str]]:
 
 
 def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
-    """A retrospective match needs a positive address and the whole recorded call; it grants no retry."""
+    """A retrospective match needs a positive address and the whole recorded call (an MCP call's empty argument object
+    included: it is its whole call); it grants no retry."""
     from ouroboros.artifacts import SANITIZER_OMISSION_MARKERS
     from ouroboros.tool_effects import bound_declaration, effect_of, retained_descriptor, target_values, touched_addresses
 
-    args = call.get("args")
-    if not isinstance(args, dict) or not args:
+    args, tool = call.get("args"), str(call.get("tool") or "")
+    if not isinstance(args, dict) or not (args or tool.startswith("mcp_")):
         return None
     recorded = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
     if any(marker in recorded for marker in (*SANITIZER_OMISSION_MARKERS, "***REDACTED", "*** REDACTED")):
         return None
-    tool = str(call.get("tool") or "")
     descriptor = retained_descriptor(call)
     if descriptor is not None:
         # Use only the declaration captured with this invocation, never the installed version at replay.
@@ -295,7 +298,9 @@ def _held_call_identity(call: Dict[str, Any]) -> tuple[str, str] | None:
         addressed = any(values.get(k) for k in (*effect.targets, effect.conversation)) or any(
             address.effect == effect.effect for address in touched)
         return (str(descriptor["extension_generation"]), recorded) if addressed and not (effect.problem or problem) else None
-    if tool.startswith(("ext_", "mcp_")) or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
+    if tool.startswith("mcp_"):  # Safety reads an MCP call as the exact call: its identical call is the same act
+        return "", recorded
+    if tool.startswith("ext_") or tool in {"place_reply", "call_tool", "call_mcp_tool"}:
         return None  # no historical declaration of the destination
     # Enclosing root, cwd or repo alone never identifies an action. An integer GitHub target is an address too.
     targets = (args.get(key) for key in ("path", "cmd", "script", "name", "outputs", "task_id", "target"))
@@ -370,6 +375,18 @@ def warns_without_review(*bundles: Any) -> bool:
     return any(isinstance(error, dict) and not (error.get("read_only") or error.get("details_only")
                                                 or error.get("status") in SAFETY_HELD_STATUSES)
                for errors in bundles for error in errors or [])
+
+
+def safety_overridden(llm_trace: Dict[str, Any]) -> bool:
+    """Whether the mind's own identical repeat let a call through over a DANGEROUS Safety reading in this turn: the
+    durable trace fact recorded at release (``SAFETY_OVERRIDE_FACT``) or the typed host fact on its result
+    (``tool_result`` meta ``safety_overridden``), never the note's words. Given a task's own document, its monotonic
+    fact of the same name, which a terminal written without the turn's trace (a worker's death) still carries. My
+    human's card releasing a call is no override, and a SUSPICIOUS release stays the mind's own call to make."""
+    if llm_trace.get(SAFETY_OVERRIDE_FACT) is True:
+        return True
+    return any(isinstance(call, dict) and isinstance(call.get("tool_result_meta"), dict)
+               and call["tool_result_meta"].get("safety_overridden") is True for call in llm_trace.get("tool_calls") or [])
 
 
 def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
@@ -448,17 +465,22 @@ def _classify_tool_errors(llm_trace: Dict[str, Any]) -> Dict[str, List[Dict[str,
         for later_idx, later in enumerate(calls[idx + 1:], start=idx + 2):
             later_tool = str(later.get("tool") or "")
             later_status = str(later.get("status") or "ok")
-            if ((later_status in SAFETY_HELD_STATUSES | _BEFORE_SAFETY_STATUSES
-                 or later.get("invocation_not_started") is True) if held
-                    else later.get("is_error") or later_status not in _OK_TOOL_STATUSES):
+            # The typed per-call fact that the mind's repeat let this call past Safety over a DANGEROUS reading
+            # (``safety_overridden``) retires the hold whatever the tool then answered: a later failure or an unknown
+            # delivery stays that call's own record. A SUSPICIOUS repeat carries no such fact.
+            admitted = held and isinstance(later.get("tool_result_meta"), dict) and (
+                later["tool_result_meta"].get("safety_overridden") is True)
+            if not admitted and ((later_status in SAFETY_HELD_STATUSES | _BEFORE_SAFETY_STATUSES
+                                  or later.get("invocation_not_started") is True) if held
+                                 else later.get("is_error") or later_status not in _OK_TOOL_STATUSES):
                 continue
             # The registry's cognitive redirect returns before the handler. Its trace bucket is now "ok"
             # (a hint, not a failure); only the published code distinguishes it here.
-            if held and later.get("tool_result_code") == "COGNITIVE_TOOL_REQUIRED":
+            if held and not admitted and later.get("tool_result_code") == "COGNITIVE_TOOL_REQUIRED":
                 continue
             # A caller's wait ending does not show that its worker entered the handler. Use this call's
             # measured process facts instead: a process deadline or an exit code could not come from that wait.
-            if held and later_status == "timeout" and not (
+            if held and not admitted and later_status == "timeout" and not (
                     later.get("timed_out") is True or type(later.get("exit_code")) is int):
                 continue
             later_args = later.get("args") if isinstance(later.get("args"), dict) else {}

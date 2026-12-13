@@ -26,7 +26,8 @@ const searched = (window) => window?.latest_message === null && Number.isSafeInt
  *       `whole`: the newest page; `why`: the read's tags its caller named (`refresh`), else the receipt's own; `current`: still allowed to read
  *   isConnected?: () => boolean,  // false before first open or while disconnected: read credit waits for connected paint
  *   isUnopened?: () => boolean,   // true before any first socket open: healthy HTTP reads and one-shot landing may proceed
- *   isShown: () => boolean,
+ *   isShown: () => boolean,      // the feed can earn a paint receipt or land an opening
+ *   isVisible?: () => boolean,   // a mounted feed may refresh under the archive without earning read credit
  *   isReadingLatest: (latest: undefined|null|object) => boolean,  // the reader is at `latest`
  *   onReadingLatest?: () => void,
  *   land?: (latest: undefined|null|object, token: number) => void,  // the opening `token` lands on `latest`
@@ -37,10 +38,11 @@ const searched = (window) => window?.latest_message === null && Number.isSafeInt
  *   onNote?: () => void,  // every reading moment (a scroll edge, a paint, an arrival): read_ahead.js samples there
  * }} facts
  */
-export function createProjectReadReceipt({ read, isShown, isReadingLatest, onReadingLatest = () => {}, land = () => {},
+export function createProjectReadReceipt({ read, isShown, isVisible = isShown, isReadingLatest, onReadingLatest = () => {}, land = () => {},
     arriving = () => null, older = async () => ({}), present = async () => {}, delivered = () => false, onNote = () => {},
     isConnected = () => true, isUnopened = () => false }) {
     const canRead = () => isConnected() || isUnopened();
+    const canRefresh = () => isVisible() && canRead();
     let generation = 0;
     let coveredRevision = 0;
     let readingLatest = false;
@@ -149,14 +151,14 @@ export function createProjectReadReceipt({ read, isShown, isReadingLatest, onRea
         async refresh({ revision = 0, why = null } = {}) {
             const own = ++generation;
             const target = Math.max(0, Number(revision) || 0);
-            if (!canRead()) return { painted: false, revision: target };
-            const readable = await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRead);
-            if (!canRead()) return { painted: false, revision: target };
+            if (!canRefresh()) return { painted: false, revision: target };
+            const readable = await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRefresh);
+            if (!canRefresh()) return { painted: false, revision: target };
             const covered = isConnected() && readable && newest() !== null;
             if (covered && target > coveredRevision) coveredRevision = target;
-            if (own !== generation) return { painted: false, revision: target };
+            if (own !== generation || !isShown()) return { painted: false, revision: target };
             void arrive(readable);
-            if (!covered || !isShown()) return { painted: false, revision: target };
+            if (!covered) return { painted: false, revision: target };
             // Two frames cover layout followed by paint/composite.
             await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             const painted = own === generation && isShown() && isConnected();

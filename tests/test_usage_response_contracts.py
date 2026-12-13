@@ -119,6 +119,20 @@ def test_zero_counters_do_not_price_an_upstream_attempt():
     assert ua.usage_from_response(body, provider="openrouter")[1:] == (None, False)
 
 
+def test_a_zero_text_rejection_that_states_thinking_work_is_not_free():
+    """Messages states its thinking count inside the output's details: that output, never a non-text unit, and work all
+    the same. A zero-text error body that reports one consumed something, so it is no free rejection (unknown, as a
+    reported reasoning count leaves it); a zero thinking count stays a free rejection."""
+    from ouroboros._usage_response import nontext_counts
+
+    body = {"error": {"code": 500}, "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                                              "output_tokens_details": {"thinking_tokens": 7}}}
+    assert ua.usage_from_response(body)[1:] == (None, False)
+    assert list(nontext_counts(body["usage"], wire_only=True)) == []
+    body["usage"]["output_tokens_details"]["thinking_tokens"] = 0
+    assert ua.usage_from_response(body)[1:] == (0.0, True)
+
+
 def test_numeric_error_code_supplies_missing_timeout_status():
     body = {"error": {"message": "request rejected"},
             "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
@@ -184,6 +198,161 @@ def test_r3_failure_price_reuses_retained_body_without_sdk_reread(prior):
     error.stream_usage = {"cost": 0}
     assert priced_failure_usage(error, body, "openrouter") is None
     assert error.response.reads == 0
+
+
+# (envelope tier, tier stated inside ``usage``, the row's tier, the observations kept beside it)
+_CROSSED = [("priority", None, "priority", None), ("default", None, "default", None),
+            ("default", "default", "default", None), ("priority", "default", None, ["default", "priority"]),
+            ("default", "priority", None, ["priority", "default"])]
+
+
+def _tier_kept(usage, tier, reports):
+    from ouroboros._usage_response import processing_receipt
+    from ouroboros.manual_pricing import served_ordinary, tier_reports
+
+    assert (usage.get("service_tier"), sorted(tier_reports(usage))) == (tier, sorted(reports or []))
+    assert served_ordinary(usage) is (tier == "default")
+    receipt = processing_receipt("openai", usage)
+    assert (receipt["observed"], sorted(receipt["observedNative"])) == (
+        ("mixed", sorted(reports)) if reports else ({"default": "standard", "priority": "fast"}[tier], [tier]))
+
+
+@pytest.mark.parametrize("tier,nested,kept,reports", _CROSSED)
+def test_an_interrupted_stream_keeps_the_tier_its_envelope_reported(tier, nested, kept, reports):
+    """A gateway that bills $0.42 at a stated tier and closes before ``[DONE]``: the usage recovered from the stream
+    keeps the tier the envelope reported, which names the tariff those counters were billed at. A different tier
+    the same gateway states inside ``usage`` is kept beside it: the row names neither as served, the receipt reads
+    them as ``mixed``, the whole bill stays and no flat ordinary tariff divides it (``served_ordinary``)."""
+    import types
+
+    from ouroboros._usage_response import failure_settlement_price
+    from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
+
+    assembly = _StreamAssembly(types.SimpleNamespace(headers={}), False, 1)
+    counters = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100}
+    for frame in ({"id": "gen-1", "model": "m", "service_tier": tier,
+                   "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}}]},
+                  {"id": "gen-1", "model": "m", "service_tier": tier, "total_cost_usd": 0.42,
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                   "usage": {**counters, **({"service_tier": nested} if nested else {})}}):
+        assembly.feed(("data: " + json.dumps(frame) + "\n\n").encode())
+    error = IncompleteProviderStream("Stream ended without [DONE]")
+    assembly.preserve_failure_usage(error)
+    usage, cost, final = failure_settlement_price(error, None, "openai", opencode_go=False)
+    assert (cost, final, usage["prompt_tokens"], usage["completion_tokens"]) == (0.42, True, 1000, 100)
+    _tier_kept(usage, kept, reports)
+
+
+@pytest.mark.parametrize("cost", [None, 0.42], ids=["estimate", "billed"])
+@pytest.mark.parametrize("body,stream,kept,reports", _CROSSED)
+def test_a_failed_frame_keeps_every_tier_either_report_states(body, stream, kept, reports, cost):
+    """The other stream consumer (``usage_from_failure``), an error body's own tier against its stream's, crossed
+    both ways, both for counters alone and for a $0.42 bill the stream reported (its early return)."""
+    from ouroboros._usage_response import usage_from_failure
+
+    payload = {"error": {"code": 502}, **({"service_tier": body} if body else {})}
+    frame, price, final = usage_from_failure(payload, {"prompt_tokens": 100, "completion_tokens": 10,
+                                                       **({"service_tier": stream} if stream else {}),
+                                                       **({"cost": cost} if cost else {})})
+    assert (price, final) == ((cost, True) if cost else (None, False))
+    _tier_kept(frame, kept, reports)
+
+
+@pytest.mark.parametrize("garbage", [["priority", "flex"], 7, "priority", {"tier": "priority"}],
+                         ids=["list", "int", "str", "dict"])
+def test_a_provider_extension_named_like_the_tier_evidence_neither_forges_nor_breaks_it(garbage):
+    """``service_tier_reports`` is the host's own observation of a failed stream's tiers. A provider field of that
+    name, on a billed ordinary reply or inside a stream's envelope and usage, is no evidence and raises nothing;
+    a real two-tier disagreement beside it is still kept, with only the tiers actually reported."""
+    import types
+
+    from ouroboros._usage_response import failure_settlement_price, usage_from_response
+    from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
+
+    reply = {"service_tier": "default", "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                                                  "cost": 0.42, "service_tier_reports": garbage}}
+    usage, cost, final = usage_from_response(reply, payload=reply, provider="openai")
+    assert (cost, final, "service_tier_reports" in usage) == (0.42, True, False)
+    _tier_kept(usage, "default", None)
+    for nested, kept, reports in (("default", "default", None), ("priority", None, ["default", "priority"])):
+        assembly = _StreamAssembly(types.SimpleNamespace(headers={}), False, 1)
+        for frame in ({"id": "g", "model": "m", "service_tier": "default", "service_tier_reports": garbage,
+                       "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}}]},
+                      {"id": "g", "model": "m", "service_tier": "default", "total_cost_usd": 0.42,
+                       "service_tier_reports": garbage, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                                 "service_tier": nested, "service_tier_reports": garbage}}):
+            assembly.feed(("data: " + json.dumps(frame) + "\n\n").encode())
+        error = IncompleteProviderStream("Stream ended without [DONE]")
+        assembly.preserve_failure_usage(error)
+        usage, cost, final = failure_settlement_price(error, None, "openai", opencode_go=False)
+        assert (cost, final) == (0.42, True)
+        _tier_kept(usage, kept, reports)
+
+
+def _wire_frame(tier, **fields):
+    return {"id": "g", "model": "m", "choices": [], "service_tier": tier, **fields}
+
+
+def _said(tier):  # a content frame: neither usage nor money
+    return _wire_frame(tier, choices=[{"index": 0, "delta": {"role": "assistant", "content": "hi"}}])
+
+
+def _counted(tier, nested=None, **money):  # the finishing frame with its counters, billed when ``money`` is given
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100,
+             **({"service_tier": nested} if nested else {})}
+    return _wire_frame(tier, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}], usage=usage, **money)
+
+
+# (frames before the disconnect, the row's tier, the disagreeing observations kept beside it)
+_LATER = [
+    pytest.param([("counted", "priority", "default"), ("bare", "default")], None, ["default", "priority"], id="after"),
+    pytest.param([("counted", "default", "default"), ("bare", "priority")], None, ["default", "priority"], id="reverse"),
+    pytest.param([("bare", "priority"), ("counted", "default", "default")], None, ["default", "priority"], id="before"),
+    pytest.param([("counted", "priority"), ("bare", "default"), ("bare", "default")],
+                 None, ["default", "priority"], id="repeated"),
+    pytest.param([("counted", "priority"), ("bare", None)], "priority", None, id="null-after-the-bill"),
+    pytest.param([("said", "priority"), ("bare", None), ("counted", "default", "default")],
+                 "default", None, id="null-before-the-bill"),
+    pytest.param([("said", "default"), ("counted", "default", "default"), ("bare", "default")],
+                 "default", None, id="agreeing"),
+]
+
+
+@pytest.mark.parametrize("ending", ["billed-disconnect", "unbilled-error-frame", "unbilled-after-done"])
+@pytest.mark.parametrize("spec,kept,reports", _LATER)
+def test_a_frames_tier_stays_with_its_bill_and_counters_when_a_stream_fails(spec, kept, reports, ending):
+    """A later frame carrying neither usage nor money cannot replace or withdraw the tier a billed or counted frame
+    stated: disagreeing words are all kept and the bill stays as reported. An explicit null still withdraws what
+    earlier frames without usage or money said."""
+    import types
+
+    from ouroboros._usage_response import failure_settlement_price, provider_failure_payload, usage_from_failure
+    from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, _StreamAssembly
+
+    billed = ending == "billed-disconnect"
+    build = {"said": _said, "bare": _wire_frame,
+             "counted": lambda *tiers: _counted(*tiers, **({"total_cost_usd": 0.42} if billed else {}))}
+    assembly = _StreamAssembly(types.SimpleNamespace(headers={}), False, 1)
+    for kind, *tiers in spec:
+        assembly.feed(("data: " + json.dumps(build[kind](*tiers)) + "\n\n").encode())
+    if ending == "unbilled-error-frame":
+        with pytest.raises(ProviderStreamError) as raised:
+            assembly.feed(b'data: {"error": {"code": 502, "message": "upstream"}}\n\n')
+        error = raised.value
+    else:
+        if ending == "unbilled-after-done":
+            assembly.feed(b"data: [DONE]\n\n")
+        error = IncompleteProviderStream("Stream closed")
+    assembly.preserve_failure_usage(error)
+    if billed:
+        usage, cost, final = failure_settlement_price(error, None, "openai", opencode_go=False)
+        assert (cost, final) == (0.42, True)
+    else:
+        usage, cost, final = usage_from_failure(provider_failure_payload(error), error.stream_usage)
+        assert (cost, final) == (None, False)
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (1000, 100)
+    _tier_kept(usage, kept, reports)
 
 
 def test_api_cost_extraction_rejects_untrustworthy_provider_amounts():

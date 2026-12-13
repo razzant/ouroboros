@@ -156,6 +156,35 @@ def test_oracle_refuses_incomplete_failing_and_vacuous_fixtures(tmp_path):
     assert sorted(p.name for p in expected.iterdir()) == ["m.py"]  # graded on copies
 
 
+@pytest.mark.parametrize("mode", ["generic-cwd", "generic-pythonpath", "legacy-cli"])
+def test_candidate_check_does_not_inherit_provider_settings(tmp_path, monkeypatch, mode):
+    from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS
+
+    candidate, expected = tmp_path / "candidate", tmp_path / "expected"
+    candidate.mkdir()
+    expected.mkdir()
+    credentials = ROUTE_CREDENTIAL_SETTING_KEYS | {"GIGACHAT_ACCESS_TOKEN"}
+    for key in credentials:
+        monkeypatch.setenv(key, "FAKE-not-for-the-candidate")
+    monkeypatch.setenv("EDITBENCH_ORACLE_MARKER", "kept")
+    (candidate / "answer_marker.py").write_text("VALUE = 42\n", encoding="utf-8")
+    code = (
+        "import os\nfrom answer_marker import VALUE\n"
+        f"assert set(os.environ).isdisjoint({sorted(credentials)!r})\n"
+        "assert VALUE == 42 and os.environ['EDITBENCH_ORACLE_MARKER'] == 'kept'\nprint('OK')\n"
+    )
+    if mode == "legacy-cli":
+        monkeypatch.setattr(checker, "FILES", [])
+        (candidate / "main.py").write_text(code, encoding="utf-8")
+        grade = checker.grade(candidate)
+    else:
+        pythonpath = mode == "generic-pythonpath"
+        script = (tmp_path if pythonpath else candidate) / "check.py"
+        script.write_text(code, encoding="utf-8")
+        grade = checker.grade_generic(candidate, expected, [], [sys.executable, str(script)], pythonpath)
+    assert grade["behavior"]["ok"], grade["behavior"]
+
+
 # ---------------------------------------------------------------------------
 # The real pinned workload
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ from hashlib import sha256
 
 import pytest
 
-from ouroboros import delegate_message_store, dialogue_provenance, owner_quiz, owner_words
+from ouroboros import chat_references, delegate_message_store, dialogue_provenance, owner_quiz, owner_words
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, REPLY_ADDRESS, named_by_adjacency, project_rows,
                                                  reply_context, with_card_facts)
 
@@ -94,7 +94,7 @@ def test_a_source_a_session_could_not_be_shown_follows_once(monkeypatch, tmp_pat
     available = "source_available"  # the typed fact of the read (owner_words.reply_target(..., with_source=True))
     source, completing = {"text": "", available: False}, delegate_message_store.completing
     monkeypatch.setattr(dialogue_provenance, "excerpt_citation", lambda reply: "> north")
-    monkeypatch.setattr(owner_words, "reply_target", lambda root, reply, with_source=False: dict(source))
+    monkeypatch.setattr(chat_references, "reply_target", lambda root, reply, with_source=False, visible=False: dict(source))
     quote = {"attachments": ["plan.png"], "owner_row": {"text": "Change that line", "reply_to": {"address": ADDRESS}}}
     taken = _sent("delivered", "m-1", unread=True)
     assert completing(taken, quote, tmp_path) is None  # still unavailable
@@ -109,7 +109,7 @@ def test_a_source_a_session_could_not_be_shown_follows_once(monkeypatch, tmp_pat
         for frame in (taken, _sent("accepted", "m-1", unread=True), _sent("not_active", "m-2", completes="m-1")):
             follow = completing(frame, quote, tmp_path)
             assert (follow["completes"], follow["attachments"]) == ("m-1", [])
-            assert follow["owner_row"]["_owner_reply_target"] == {"address": ADDRESS, "text": text, available: True}
+            assert follow["projected_reply"] == {"address": ADDRESS, "text": text, available: True}
             assert "Change that line" not in follow["owner_row"]["text"]
     for ended in (_sent("delivered", "m-2", completes="m-1"), _sent("rejected", "m-1", unread=True),
                   _sent("unsupported", "m-1", unread=True), _sent("delivered", "m-1")):

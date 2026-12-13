@@ -5,10 +5,10 @@ from __future__ import annotations
 import ast
 import pathlib
 
-from ouroboros import headless, headless_status, workspace_file_outputs, workspace_patch_capture
+from ouroboros import drive_pruning, headless, headless_status, workspace_file_outputs, workspace_patch_capture
 
 
-_LEAVES = (headless_status, workspace_patch_capture, workspace_file_outputs)
+_LEAVES = (headless_status, workspace_patch_capture, workspace_file_outputs, drive_pruning)
 
 _MOVED_OWNERS = {
     "_directory_direct_artifacts": workspace_file_outputs,
@@ -41,6 +41,14 @@ _MOVED_OWNERS = {
     "build_workspace_patch": workspace_patch_capture,
     "untracked_capture_veto_reason": workspace_patch_capture,
     "write_workspace_patch_artifacts": workspace_patch_capture,
+    "DRIVE_SETTLEMENTS_PER_PASS": drive_pruning,
+    "HEADLESS_TASKS_DIR": drive_pruning,
+    "TASK_DRIVES_DIR": drive_pruning,
+    "drive_candidates": drive_pruning,
+    "prune_headless_task_drives": drive_pruning,
+    "prune_task_drives": drive_pruning,
+    "prune_task_trees": drive_pruning,
+    "remove_subagent_task_drive": drive_pruning,
 }
 
 

@@ -459,6 +459,7 @@ class RequestWireProfile:
     value_fields: Tuple[str, ...] = ()
     value_sha256: str = ""
     template_effort: str = ""  # the template switch's form: evidence learned with it binds to that form alone
+    requires_reasoning_echo: bool = False
     schema_version: int = REQUEST_WIRE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -525,6 +526,7 @@ class RequestWireProfile:
             "value_sha256": self.value_sha256,
             # Named only when present, so every profile without the switch keeps its fingerprint.
             **({"template_effort": self.template_effort} if self.template_effort else {}),
+            **({"requires_reasoning_echo": True} if self.requires_reasoning_echo else {}),
         }
 
     @property
@@ -589,6 +591,9 @@ def build_request_wire_profile(
         reasoning_options_sha256=_reasoning_options_digest(payload),
         contract_headers_sha256=_contract_headers_digest(target),
         template_effort=template_effort(payload),
+        # DeepSeek already required echo before this identity field existed.
+        # Only the named compatible dialect introduces a new recovery identity.
+        requires_reasoning_echo=provider == "openai-compatible" and bool(target.get("requires_reasoning_echo")),
         evidence_scope=scope,
         value_fields=value_paths,
         value_sha256=canonical_sha256(values) if scope == "value" else "",
@@ -693,7 +698,7 @@ def validate_wire_action_for_profile(
         return normalized if profile.reasoning_carrier else {}
     fields = set(normalized["fields"])
     if MESSAGE_REASONING_CONTENT_FIELD in fields and not (
-        profile.provider == "openai-compatible" and profile.api_surface == "chat.completions"
+        profile.provider == "openai-compatible" and profile.api_surface == "chat.completions" and not profile.requires_reasoning_echo
     ):
         return {}
     carrier = profile.reasoning_carrier

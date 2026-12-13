@@ -33,10 +33,10 @@ from ouroboros import maintenance_jobs, store
 # shrink its bytes (job rows), and ``engine``. Every server retirer of a disposable plane is named here, so
 # a pass that keeps everything is a fact the page shows, never a silent no-op.
 PLACE_REMOVERS: Dict[str, tuple] = {
-    "model_calls": ("evidence_packing",),
+    "model_calls": (),
     "engine": ("engine",),
-    "task_results": ("evidence_packing", "record_compression", "runtime_retirement", "saved_states"),
-    "archives": ("evidence_packing", "record_compression"),
+    "task_results": ("record_compression", "runtime_retirement", "saved_states"),
+    "archives": ("record_compression",),
     "work_folders": ("drive_settlement", "custody_trash"),
     "working_copies": ("copy_retirement",),
     "session_scratch": ("session_scratch_release", "custody_trash"),
@@ -62,10 +62,9 @@ _recent_lock = threading.Lock()
 class StorageRemover(TypedDict):
     """One remover of a place: a maintenance job's row, a server retirer pass's row or the engine's last retention pass."""
 
-    id: str  # engine | runtime_retirement | saved_states | custody_trash | evidence_packing | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune
-    state: str  # a job: pending | running | unconfirmed | done | failed | never | unsupported | unavailable; the engine: completed | held | truncated | failed | none | unavailable | unsupported
+    id: str  # engine | runtime_retirement | saved_states | custody_trash | record_compression | drive_settlement | copy_retirement | review_checkout_prune | session_scratch_release | engine_runtime_prune
+    state: str  # a job: pending | running | done | failed | never | unsupported | unavailable; the engine: completed | held | truncated | failed | none | unavailable | unsupported
     at: Optional[str]  # the job row's last write; the engine pass's end
-    observed_at: NotRequired[str]  # a job whose row names its process: when that process was looked at for this answer
     last_error: NotRequired[Dict[str, str]]  # a job whose last run threw: {class, at}, until a run returns normally
     compressed: NotRequired[int]  # record_compression: files compressed so far in this place's plane
     saved_bytes: NotRequired[Optional[int]]  # record_compression: that plane's allocation saved; null where unreported
@@ -76,8 +75,6 @@ class StorageRemover(TypedDict):
     held_since: NotRequired[str]  # the earliest of those holds
     errors: NotRequired[int]  # the engine pass's errors; a retirer pass's pass-level errors
     first_error: NotRequired[Optional[str]]
-    waiting: NotRequired[int]  # evidence_packing: how many candidates its next pass continues (0: none); never their ids
-    index_retry: NotRequired[str]  # evidence_packing: what its last pass was held by ("space", "lock", or both)
 
 
 def place_removers(data_root: Any, *, engine: bool = True, recent: bool = False) -> Dict[str, List[StorageRemover]]:
@@ -88,17 +85,17 @@ def place_removers(data_root: Any, *, engine: bool = True, recent: bool = False)
     rows: Optional[Dict[str, Dict[str, Any]]] = {}  # no store file yet: no job has recorded a fact (and a
     if store.store_path(root).is_file():            # passive read never lists a folder to learn that)
         try:
-            rows = {name: maintenance_jobs.observed(name, row) for name, row in maintenance_jobs.jobs(root, names).items()}
+            rows = maintenance_jobs.jobs(root, names)
         except Exception:  # an unreadable store: each job's outcome is unknown, never "not run"
             rows = None
     engine_fact = _engine(root, recent=recent) if engine else _recorded_engine(rows)
-    found = {place: [engine_fact if name == "engine" else _job(name, rows, place, root) for name in removers]
+    found = {place: [engine_fact if name == "engine" else _job(name, rows, place) for name in removers]
              for place, removers in PLACE_REMOVERS.items()}
     return {place: [fact for fact in removers if fact is not None]  # type: ignore[misc]
             for place, removers in found.items() if any(fact is not None for fact in removers)}
 
 
-def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str, root: pathlib.Path) -> StorageRemover:
+def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str) -> StorageRemover:
     if rows is None:
         return {"id": name, "state": "unavailable", "at": None}
     row = rows.get(name)
@@ -106,25 +103,9 @@ def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str, root:
         return {"id": name, "state": "never", "at": None}
     fact: StorageRemover = {"id": name, "state": "unsupported" if row.get("unsupported") else str(row.get("state") or "never"),
                             "at": row.get("updated_at")}
-    if row.get("observed_at"):  # when its process was looked at (``maintenance_jobs.observed``), never the row's write
-        fact["observed_at"] = row["observed_at"]
     error = row.get("last_error")
     if isinstance(error, dict):
         fact["last_error"] = {"class": str(error.get("class") or ""), "at": str(error.get("at") or "")}
-    if name == "evidence_packing":  # what the Archives line waits for, never the candidates themselves
-        pending = row.get("pending")
-        if isinstance(pending, list):
-            fact["waiting"] = len(pending)  # how many candidates its next pass continues
-        # Only a witness the dispatcher still finds holding (``evidence_packs.index_retry_blocked``: a few stats, the
-        # index never opened); one whose cause went shows the line's plain wait to continue.
-        from ouroboros.evidence_packs import index_retry_blocked
-        retry, receipt = row.get("index_retry"), row.get("publication_retry")
-        retry = retry if index_retry_blocked(root, retry) else None
-        receipt_lock = isinstance(receipt, dict) and receipt.get("kind") == "lock" and index_retry_blocked(root, receipt)
-        if isinstance(retry, dict) and retry.get("kind"):
-            fact["index_retry"] = "space_and_lock" if retry["kind"] == "space" and receipt_lock else str(retry["kind"])
-        elif receipt_lock:
-            fact["index_retry"] = "lock"
     plane = _COMPRESSION_PLANES.get(place, "") if name == "record_compression" else None
     totals = row.get("totals") if plane and isinstance(row.get("totals"), dict) else {}
     total = totals.get(plane) or {}
@@ -308,9 +289,9 @@ def _not_ok_phrase(fact: StorageRemover) -> str:
     state = fact["state"]
     if fact["id"] != "engine":
         error = fact.get("last_error")
-        if error and not (state == "running" and fact.get("observed_at")):  # an earlier run's, while this one is seen alive
+        if error:
             return f"{fact['id']}: last run threw {error['class']} at {error['at']}"
-        return f"{fact['id']}: {state}" if state in ("failed", "unavailable", "unconfirmed") else ""
+        return f"{fact['id']}: {state}" if state in ("failed", "unavailable") else ""
     if state in ("none", "unavailable", "unsupported"):
         return f"engine retention: {state}"
     if state == "completed" and not fact.get("errors"):

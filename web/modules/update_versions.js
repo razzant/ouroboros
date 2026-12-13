@@ -40,7 +40,8 @@ export function mountVersionList({ commits, more, releases, branch, onRestore,
         (tags || []).forEach((tag) => releases.appendChild(row({
             label: tag.tag || '', date: '', message: (tag.sha || '').slice(0, 12), target: '', restorable: false,
         })));
-        if (!tags?.length) releases.innerHTML = '<div class="updates-empty">Run a check to load official releases.</div>';
+        if (!tags?.length) releases.innerHTML = `<div class="updates-empty">${Array.isArray(tags)
+            ? 'No official releases found.' : 'Run a check to load official releases.'}</div>`;
     }
 
     async function load() {

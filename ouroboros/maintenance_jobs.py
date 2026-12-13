@@ -27,8 +27,6 @@ from ouroboros.utils import utc_now_iso
 
 PREFIX = "job:"
 STATES = ("pending", "running", "done", "failed")
-# Jobs whose ``running`` row names the process that runs it (``runner``: pid and kernel birth; ``observed``).
-NAMED_RUNNERS = frozenset({"evidence_packing"})
 
 
 def _key(name: str) -> str:
@@ -90,19 +88,6 @@ def record_in(txn: store.Txn, name: str, **facts: Any) -> Dict[str, Any]:
     return row
 
 
-def finish_runner(root: Any, name: str, runner: Dict[str, Any], state: str) -> bool:
-    """Publish the end of RUNNER's whole run of a ``NAMED_RUNNERS`` job: its ``running`` row takes STATE only while
-    RUNNER still owns it, so a later runner's row is never overwritten. A ``revision`` the run's last write recorded as
-    the store's own (``record_in``) stays its own when nothing else wrote since. ``False``: another owner, or ended."""
-    with store.open_store(pathlib.Path(root), write=True) as txn:
-        row = txn.meta(_key(name))
-        if not isinstance(row, dict) or row.get("state") != "running" or row.get("runner") != runner:
-            return False
-        own = {"revision": txn.revision() + 1} if "revision" in row and row["revision"] == txn.revision() else {}
-        record_in(txn, name, state=state, **own)
-    return True
-
-
 def forget_in(txn: store.Txn, name: str, *fields: str) -> Dict[str, Any]:
     """Drop ``fields`` a job no longer keeps on its row, inside the caller's write transaction."""
     key = _key(name)
@@ -133,18 +118,6 @@ def runner_alive(row: Dict[str, Any]) -> Optional[bool]:
     if zombie is None:
         zombie = pid_is_zombie(pid)
     return not (zombie or pid_provably_gone(pid))
-
-
-def observed(name: str, row: Dict[str, Any]) -> Dict[str, Any]:
-    """Job NAME's ROW as a reader may say it at this look (``observed_at``): the one projection of a ``running`` row of
-    ``NAMED_RUNNERS``, shared by every reader of job facts. ``running`` stands only for a process seen alive now; one
-    proven ended leaves its work ``pending`` for the next run; what proves neither (an older body's row that names no
-    process too) is ``unconfirmed``. Writes nothing."""
-    if row.get("state") != "running" or name not in NAMED_RUNNERS:
-        return row
-    alive = runner_alive(row)
-    return {**row, "observed_at": utc_now_iso(),
-            "state": "running" if alive else "pending" if alive is False else "unconfirmed"}
 
 
 def is_done(root: Any, name: str) -> bool:

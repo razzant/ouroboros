@@ -974,8 +974,9 @@ def test_a_file_item_without_a_manifest_size_is_verified_by_its_own_streamed_dig
 
 
 def test_real_an_intact_ended_tree_releases_through_the_runtime_retirement_job_and_reads_offline(real, monkeypatch):
-    from ouroboros import claudexor_daemon, evidence_packer, maintenance_jobs
+    from ouroboros import claudexor_daemon, maintenance_jobs
     from ouroboros import maintenance_retirement as retirement
+    from tests import _legacy_packs as legacy
 
     _own_thread(real.root, R, R, real.record_id)
     _row(real.root, C, "running", parent=R)
@@ -989,7 +990,7 @@ def test_real_an_intact_ended_tree_releases_through_the_runtime_retirement_job_a
     release = real.release()
     assert release["state"] == "accepted" and real.engine.purged
     assert maintenance_jobs.job(real.root, retirement.JOB)[rt.JOB_FIELD]["waiting"] == []
-    evidence_packer.run_pass(real.root)  # the maintenance child's packing pass leaves this category loose
+    legacy.pack_settled(real.root)  # the packing pass leaves this category loose
     originals = {item: data for item, (_p, _path, data) in real.engine.files.items()}
     real.engine = None  # the source is gone
     receipt = review_ledger.read_selected_source(

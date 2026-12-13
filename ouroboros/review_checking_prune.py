@@ -234,6 +234,8 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
     repo = unindexed(entry, "repo").resolve(strict=False)
     if marker is not None and marker.get("preparing") and not (repo / ".git").is_file():
         return "preparation_unconfirmed"  # its writer may still run, and no .git lets Git show or end it (#2602)
+    if marker is not None and marker.get("materializing"):
+        return "preparation_unconfirmed"  # add/reset may still write even though .git and an unlocked registration exist
     if not task_id:
         return "owner_unknown"
     if is_kept(data_root, task_id):
@@ -273,11 +275,14 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
 
 def _checkout_registration_gone(repo: pathlib.Path) -> bool:
     """A deleted subject leaves a Git pointer to an absent registration; unreadable is not absent."""
-    pointer = (repo / ".git").read_text(encoding="utf-8").strip()
-    if not pointer.startswith("gitdir: ") or not pointer[8:]:
+    from ouroboros.worktree_removal import worktree_gitdir
+
+    try:
+        pointer = worktree_gitdir(repo)
+    except (OSError, ValueError):
         return False
     try:
-        (repo / pointer[8:]).stat()
+        pointer.stat()
     except FileNotFoundError:
         return True
     return False
@@ -311,28 +316,29 @@ def _remove_checkout(entry: pathlib.Path) -> str:
     """Remove this checkout after Git unregisters it or its registration is already gone. One with no ``.git`` whose
     marker does not say its preparation ended stays: Git shows nothing that could prove its writer ended."""
     from ouroboros.subagent_worktrees import _force_rmtree
-    from ouroboros.tools.review_subject import _git_bytes, _preparation_left
+    from ouroboros.tools.review_subject import _git_bytes, _git_run, _materialization_left, _preparation_left
+    from ouroboros.worktree_removal import remove_worktree_registration
 
+    if left := _materialization_left(entry):
+        return f"{entry.name}: {left}"
     repo, common = unindexed(entry, "repo"), None
-    if (repo / ".git").is_file():
+    gitfile = repo / ".git"
+    if os.path.lexists(gitfile):
+        if gitfile.is_symlink() or not gitfile.is_file():
+            return f"{entry.name}: Git link is not a regular file"
         rc, out, err = _git_bytes(repo, ["rev-parse", "--git-common-dir"])
-        text = out.decode("utf-8", "replace").strip()
+        text = os.fsdecode(out).removesuffix("\r\n" if os.name == "nt" and out.endswith(b"\r\n") else "\n")
         common = (repo / text).resolve(strict=False) if rc == 0 and text else None
         if common is None or not common.is_dir():
             if not _checkout_registration_gone(repo):
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
-            rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
-            err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
-            from ouroboros.workspace_residual import is_initializing_worktree_lock
-            # An add Git never finished is forced out, unless the marker says a preparation may still be writing.
-            if rc and is_initializing_worktree_lock(repo, err_text) and not _preparation_left(entry):
-                rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
-                if rc:
-                    _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
-                    rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
-            if rc:
-                return f"{entry.name}: Git worktree removal failed: {err.strip()}"
+            def git(args, _timeout):
+                result = _git_run(common, ["--git-dir", str(common), *args])
+                return result.returncode, os.fsdecode(result.stdout or b""), os.fsdecode(result.stderr or b"")
+
+            if why := remove_worktree_registration(common, repo, git=git, override_initializing=not _preparation_left(entry)):
+                return f"{entry.name}: Git worktree removal failed: {why}"
     elif left := _preparation_left(entry):
         return f"{entry.name}: no .git, and {left}"
     _force_rmtree(entry)
@@ -597,44 +603,33 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     report["capture_failed"] += 1
                     holds.note("capture_failed", home.name)
                     return True
-            if receipt.get("status") in _RECEIPTED:
+            receipted = receipt.get("status") in _RECEIPTED
+            if receipted or over and local_git:
+                if not receipted and _last_use(area) >= cutoff:
+                    report["kept"] += 1
+                    holds.note("younger_than_retention", home.name)
+                    return True
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
                     if held:
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
+                    if local_git:  # its residual capture first: what its own receipt's patch rules left out, or all
+                        from ouroboros.workspace_residual import prepare_review_seat_release
+
+                        auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker,
+                                                           receipt=receipt if receipted else None)
+                        if not (receipted or auto.get("ok")):  # an unreceipted seat's capture is its only one
+                            report["kept"] += 1
+                            holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
+                            return True
+                        receipt = auto.get("receipt") or receipt  # a receipted seat goes whatever its second capture saved
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
                         from ouroboros.review_checking import _clear_kept_summary
 
                         receipt = _clear_kept_summary(data_root, receipt)
                         scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
-                if receipt.get("cleanup_error"):
-                    report["errors"].append(receipt["cleanup_error"])
-                    holds.note("removal_failed", home.name)
-                    return True
-                report["released"] += 1
-                return False
-            if over and local_git and receipt.get("status") not in _RECEIPTED:
-                if _last_use(area) >= cutoff:
-                    report["kept"] += 1
-                    holds.note("younger_than_retention", home.name)
-                    return True
-                with gate(data_root, task_id, timeout_sec=0) as held:
-                    if held:
-                        report["kept"] += 1
-                        holds.note(held, home.name)
-                        return True
-                    from ouroboros.workspace_residual_seat import prepare_review_seat_release
-
-                    auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker)
-                    if not auto.get("ok"):
-                        report["kept"] += 1
-                        holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
-                        return True
-                    receipt = _release_area(area, auto["receipt"], marker.get("git"))
-                    if not receipt.get("cleanup_error"):
-                        scratch(home, task_id)
                 if receipt.get("cleanup_error"):
                     report["errors"].append(receipt["cleanup_error"])
                     holds.note("removal_failed", home.name)

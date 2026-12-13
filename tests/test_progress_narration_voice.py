@@ -173,6 +173,23 @@ def test_round_progress_is_the_only_narration_producer(content, msg, expected, f
     assert seen == [(expected, facts)]
 
 
+def test_a_fold_publishes_no_words_and_a_quoted_note_is_still_the_models_words():
+    """A round whose only words are a fold's ``working_note`` argument puts nothing on the card: the note returns to the
+    window (ARCHITECTURE §10 invariant 33). Words the model writes beside the fold, a verbatim quote of that very note
+    included, are its narration like any other: no filter compares them with the note."""
+    from ouroboros.loop import _emit_round_progress
+
+    note = "Checked the three readers; the second still pins the old role."
+    fold = {"tool_calls": [{"id": "fold", "type": "function", "function": {
+        "name": "compact_context", "arguments": json.dumps({"working_note": note})}}]}
+    seen = []
+    _emit_round_progress("", fold, lambda text, **meta: seen.append((text, meta)), {"reasoning_notes": []})
+    assert seen == []
+    _emit_round_progress(note, {**fold, "content": note}, lambda text, **meta: seen.append((text, meta)),
+                         {"reasoning_notes": []})
+    assert seen == [(note, {"narration": True})]
+
+
 def test_the_loop_callable_contract_names_the_reasoning_fact():
     """``loop_transport``'s callable contract: a sink of the documented shape takes a reasoning round;
     one of the older shape refuses it loudly instead of losing the fact."""
@@ -233,6 +250,34 @@ def test_voice_rides_the_live_frame_the_stored_row_and_the_replay(tmp_path, monk
     # The voice is presentation only: the host note keeps its liveness semantics
     # (that marker is supervisor-authored HOST_NARRATION, a different key).
     assert all(events_chat_delivery.HOST_NARRATION not in row for row in live)
+
+
+def test_saved_live_chat_names_its_physical_row_even_after_a_text_revision(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store
+
+    live = []
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = live.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
+    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_: None)
+    stamp = "2026-12-01T00:00:00Z"
+    message_bus.send_with_budget(1, "Original notice", ts=stamp, role="system", system_type="startup_notice")
+    message_bus.send_with_budget(1, "Another notice", ts=stamp, role="system", system_type="startup_notice")
+    first, second = live
+    seq = int(first["stored_history_id"].split(":")[1])
+    dialogue_store.revise_text(tmp_path, "chat", seq, "Revised notice")
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"limit": "10"})))
+    rows = {row["history_id"]: row for row in json.loads(response.body)["messages"]}
+    saved = rows[first["stored_history_id"]]
+    assert saved["text"] == "Revised notice" and saved["row_address"] != first["row_address"]
+    assert saved["row_address"].split("#")[0] == first["row_address"].split("#")[0]
+    assert rows[second["stored_history_id"]]["text"] == "Another notice"
+    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
+    message_bus.send_with_budget(1, "Unrecorded notice", ts=stamp, role="system", system_type="startup_notice",
+                                 progress_meta={"stored_history_id": first["stored_history_id"]})
+    assert "stored_history_id" not in live[-1]
 
 
 def test_a_stored_row_without_the_key_replays_as_a_legacy_frame(tmp_path):

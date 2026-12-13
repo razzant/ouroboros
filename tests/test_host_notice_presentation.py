@@ -426,7 +426,7 @@ def test_each_fallback_notice_reaches_the_card_in_its_own_routes_words(tmp_path,
     import shutil
     from functools import partial
 
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros.agent import OuroborosAgent
     from ouroboros.dialogue_import import export_for_older_body
     from ouroboros.gateway.history import make_chat_history_endpoint
@@ -434,7 +434,6 @@ def test_each_fallback_notice_reaches_the_card_in_its_own_routes_words(tmp_path,
     from supervisor import events_chat_delivery, message_bus
     from tests.group_run import run_in_group
 
-    fallback_cooldown.reset_for_tests()
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt/a,alt/b,alt/c")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)

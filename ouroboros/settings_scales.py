@@ -181,11 +181,11 @@ def effort_fact_phrase(fact: Mapping[str, Any], rng: Optional[Mapping[str, str]]
     return f"effort {applied}: your request {requested} moved into my human's range {bounds['min']}..{bounds['max']}"
 
 
-def resolve_effort(task_type: str) -> str:
+def resolve_effort(task_type: str, *, settings: Optional[Mapping[str, Any]] = None) -> str:
     """The effort a role starts on with no pin, request or model-named level: the range's
     recommended level for ordinary work (a chat turn, a root task, a Light synthesis), its
     top for an evolution task and a consciousness wake (``effort_range``)."""
-    rng = effort_range()
+    rng = effort_range(settings)
     return rng["max"] if (task_type or "").strip().lower() in ("evolution", "consciousness") else rng["recommended"]
 
 

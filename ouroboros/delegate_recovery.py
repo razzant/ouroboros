@@ -1264,17 +1264,18 @@ def _adoption_problem(drive: Any, row: dict, task: Mapping[str, Any]) -> str:
     return ""
 
 
-def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *, saved: bool) -> dict:
+def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, identity: dict, *, saved: bool) -> dict:
     drive = custody.custody_root(ctx)
     scoped = holders.scoped(row, holder)
-    identity = {key: holder.get(key, "") for key in ("run_id", "pending_invocation_id")}
     error = _successor_binding_mismatch(scoped, task)
     run, pending, custody_error = _saved_handoff_holder(drive, scoped)
     error = error or custody_error
     if error:
         return {**identity, "status": "deferred" if error == "custody_unreadable" else "refused", "reason": error}
     from ouroboros.delegate_accepted import APART, saved_start
+    from ouroboros.helper_receipt import service_gap_fact
 
+    identity.update(service_gap_fact(pending))  # every receipt below that leaves this start unbound says it
     said: dict = {}  # what the start's own answer said beside the binding adopted here: its replay's, else as saved
     replayed = bool(pending) and not saved
     if replayed:
@@ -1310,6 +1311,7 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
         if run.run_id in (parsed.get("run_id"), (parsed.get("bound_elsewhere") or {}).get("run_id")):
             said = {key: parsed[key] for key in ("lookup", *APART) if isinstance(parsed.get(key), dict)}
     known = saved_start(drive, run.invocation_id, run.run_id) if run is not None else {}
+    identity.update(service_gap_fact(known))  # the same validated fact is available if recording adoption fails
     apart = {key: known.pop(key) for key in APART if key in known}
     said = said if replayed else apart
     seen: dict = {}  # an end the probe's exact read below saw, for the first receipt (``_run_probe_error``)
@@ -1319,6 +1321,7 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
     if run_id:
         _restore_wait_checkpoint(drive, {**scoped, "run_id": run_id})
     holder.update(status="adopted", run_id=run_id, adopted_at=utc_now_iso())
+    identity["run_id"] = run_id
     _write(drive, row)
     custody.emit(drive, "delegate_run_adopted" if run_id else "delegate_recovery_adopted", {
         "task_id": str(task["id"]), "run_id": run_id,
@@ -1330,7 +1333,8 @@ def _adopt_holder(ctx: Any, task: Mapping[str, Any], row: dict, holder: dict, *,
             **({"liveness": "unobserved"} if saved else {}),
             **({"settled": run.settled, "terminal_state": run.terminal_state,  # the adopted run's own recorded end
                 **known, **seen} if run is not None else
-               {"pending_invocation_id": pending["invocation_id"], "retry_of": pending["invocation_id"]}),
+               {"pending_invocation_id": pending["invocation_id"], "retry_of": pending["invocation_id"],
+                **service_gap_fact(pending)}),
             **said, **({"wake": wake} if wake else {})}
 
 
@@ -1351,16 +1355,15 @@ def adopt_handoff(ctx: Any, task: Mapping[str, Any]) -> dict[str, Any]:
     saved = bool(governing_continuation(task))
     receipts = []
     for holder in row["holders"]:
+        identity = {key: holder.get(key, "") for key in ("run_id", "pending_invocation_id")}
         if holder.get("status") == "refused":
-            receipts.append({"status": "refused", "run_id": holder.get("run_id", ""),
-                             "pending_invocation_id": holder.get("pending_invocation_id", ""),
+            receipts.append({**identity, "status": "refused",
                              "reason": holder.get("veto_reason", "holder_refused")})
             continue
         try:
-            receipt = _adopt_holder(ctx, task, row, holder, saved=saved)
+            receipt = _adopt_holder(ctx, task, row, holder, identity, saved=saved)
         except Exception:
-            receipt = {"status": "deferred", "run_id": holder.get("run_id", ""),
-                       "pending_invocation_id": holder.get("pending_invocation_id", ""), "reason": "adoption_record_unwritable"}
+            receipt = {**identity, "status": "deferred", "reason": "adoption_record_unwritable"}
         if len(row["holders"]) == 1 and receipt.get("reason") == "custody_unreadable":
             return {"status": "recovery_required", "reason": "custody_unreadable"}
         holder["status"] = receipt["status"]

@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import pathlib
 
 import pytest
 
@@ -87,13 +88,12 @@ def _blob(root, raw):
 
 def _pack(root, task_id, raw):
     """``raw`` as a blob of ``task_id``'s evidence pack on ``root``, without its loose copy."""
-    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     _task(root, task_id, blobs=1, payloads=[raw], handle=raw)
-    pack_path, sidecar = packs.write_pack(root, task_id, 1, packs.loose_members(root, task_id))
-    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
-    packs.index_upsert(root, pack_path, sidecar)
+    pack_path, sidecar = legacy.write_pack(root, task_id, 1, legacy.task_members(root, task_id))
+    legacy.index(root, pack_path, sidecar)
     digest = hashlib.sha256(raw).hexdigest()
     (root / "observability/blobs" / f"{digest}.json.gz").unlink()
     return digest, pack_path
@@ -254,6 +254,169 @@ def test_blobs_fall_back_to_the_owner_only_after_a_proven_local_miss(planes, mon
     assert owner_path.read_bytes() == owner_bytes  # reads never touch the owner's bytes
 
 
+def test_a_digest_held_only_in_a_call_container_is_found_in_its_own_plane_first(planes, monkeypatch):
+    from ouroboros import observability
+    from ouroboros.evidence_packs import EvidenceUnavailable
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    contexts = _contexts(planes)
+    helper, forked = _registry(contexts["helper"]), _registry(contexts["forked_root"])
+    local = observability.write_blob(planes["helper"], {"local": "helper call body"}, task_id="helper-call")
+    owner = observability.write_blob(planes["canonical"], {"owner": "canonical call body"}, task_id="owner-call")
+    assert not any((planes[name] / "observability" / "blobs").exists() for name in ("helper", "canonical"))
+    status, result = _query(helper, op="blob", sha256=local["sha256"])
+    assert status == "ok" and result["data"] == {"local": "helper call body"} and result["source"]["plane"] == "caller"
+    status, result = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "ok" and result["data"] == {"owner": "canonical call body"}, result
+    assert result["source"]["plane"] == "canonical", "only a proven local miss reaches the owner's call containers"
+    container = planes["canonical"] / "observability" / "call_containers" / "owner-call.sqlite"
+    restricted_ctx = _contexts(planes)["forked_root"]
+    restricted_ctx.task_contract = {"resource_policy": {"protected_artifacts": [
+        {"paths": [str(container)], "role": "black_box_reference"}]}}
+    status, refused = _query(_registry(restricted_ctx), op="blob", sha256=owner["sha256"])
+    assert status == "blocked" and refused["message"].startswith(
+        "blob not found in the caller plane; the canonical plane is not readable"), refused
+    assert "canonical call body" not in json.dumps(refused)
+    status, served = _query(forked, op="blob", sha256=owner["sha256"])
+    assert status == "ok" and served["source"]["plane"] == "canonical"
+
+    real = observability.read_blob_ref
+
+    def catalog_cannot_answer(root, ref, **kwargs):
+        if pathlib.Path(root) == planes["helper"]:
+            raise EvidenceUnavailable("evidence_unavailable: the packs catalog cannot answer now", reason="damaged")
+        return real(root, ref, **kwargs)
+
+    monkeypatch.setattr(observability, "read_blob_ref", catalog_cannot_answer)
+    status, result = _query(helper, op="blob", sha256=local["sha256"])
+    assert status == "ok" and result["data"] == {"local": "helper call body"} and result["source"]["plane"] == "caller"
+    status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+    assert "canonical call body" not in json.dumps(waiting), "an unknown local answer never crosses planes"
+
+
+def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_digest_lookup(planes, monkeypatch):
+    import contextlib
+    import sqlite3
+
+    from ouroboros import observability, task_source_store as tss
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper = _registry(_contexts(planes)["helper"])
+    held = observability.write_blob(planes["helper"], {"held": "helper call body"}, task_id="z-healthy")
+    owner = observability.write_blob(planes["canonical"], {"owner": "canonical call body"}, task_id="owner-call")
+    damaged = tss.call_container_path(planes["helper"], "a-damaged")
+    damaged.write_bytes(b"not a database " * 64)
+    status, result = _query(helper, op="blob", sha256=held["sha256"])
+    assert status == "ok" and result["data"] == {"held": "helper call body"}, "a later healthy container answers"
+    assert result["source"]["plane"] == "caller"
+    status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+    assert waiting["reason"] == "damaged" and waiting["plane"] == "caller", waiting
+    assert "canonical call body" not in json.dumps(waiting), "an unknown local answer never crosses planes"
+    damaged.unlink()
+    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
+    with contextlib.closing(sqlite3.connect(tss.call_container_path(planes["helper"], "z-healthy"),
+                                            isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
+        holder.execute("ROLLBACK")
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+    assert waiting["reason"] == "busy", waiting
+    assert "canonical call body" not in json.dumps(waiting)
+    status, served = _query(helper, op="blob", sha256=owner["sha256"])
+    assert status == "ok" and served["data"] == {"owner": "canonical call body"}, served
+    assert served["source"]["plane"] == "canonical", "once the container answers again, a proven miss reaches the owner"
+
+
+def test_a_call_container_another_program_or_an_unfinished_first_write_left_is_passed_over(planes, monkeypatch):
+    """A file at a call container's address that is not (or not yet) this store's container — another program's
+    database, or the page a first write leaves before its schema — never hides a body another task's container holds;
+    when no other answers, the address stays good and the lookup says it cannot be learned now."""
+    import contextlib
+    import sqlite3
+
+    from ouroboros import observability, task_source_store as tss
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper = _registry(_contexts(planes)["helper"])
+    held = observability.write_blob(planes["helper"], {"held": "helper call body"}, task_id="z-healthy")
+    foreign = tss.call_container_path(planes["helper"], "a-foreign")
+    with contextlib.closing(sqlite3.connect(foreign)) as other:
+        other.execute("PRAGMA application_id = 1234")
+        other.execute("CREATE TABLE notes(text)")
+        other.commit()
+    unfinished = tss.call_container_path(planes["helper"], "b-unfinished")
+    with contextlib.closing(sqlite3.connect(unfinished)) as first:
+        first.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        first.execute("VACUUM")
+    status, result = _query(helper, op="blob", sha256=held["sha256"])
+    assert status == "ok" and result["data"] == {"held": "helper call body"}, result
+    status, waiting = _query(helper, op="blob", sha256=hashlib.sha256(b"held nowhere").hexdigest())
+    assert status == "unavailable" and waiting["code"] == "evidence_unavailable", waiting
+
+
+def test_a_call_container_body_past_the_byte_limit_is_named_too_large_as_a_loose_one_is(planes, monkeypatch):
+    """The digest-only lookup's byte limit is a fact about the request: a body past it is refused with that limit,
+    whether it lies loose or in a call container, and is never reported as a container that cannot answer."""
+    from ouroboros import observability, query_data_sql
+
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
+    helper = _registry(_contexts(planes)["helper"])
+    loose = observability.write_blob(planes["helper"], {"loose": "v" * 4096})
+    held = observability.write_blob(planes["helper"], {"held": "w" * 4096}, task_id="big-call")
+    monkeypatch.setattr(query_data_sql, "MAX_BYTES", 2048)
+    status, by_file = _query(helper, op="blob", sha256=loose["sha256"], max_bytes=2048)
+    assert status == "error" and "byte limit" in by_file["message"], by_file
+    status, by_row = _query(helper, op="blob", sha256=held["sha256"], max_bytes=2048)
+    assert status == "error" and "byte limit" in by_row["message"], by_row
+    assert by_row.get("code") == by_file.get("code") != "evidence_unavailable", by_row
+
+
+def test_a_loose_skeleton_whose_parts_are_call_container_rows_is_found_by_digest_alone(tmp_path, monkeypatch):
+    """A child's second request is written loose (its call container is held past the write's timeout) while the parts
+    it shares with the first are already rows of the parent's call container; after promotion the digest alone, with
+    no task named, returns the whole request, as the task-hinted reader does."""
+    import contextlib
+    import sqlite3
+
+    from ouroboros import headless, observability, task_source_store as tss
+
+    parent, repo = tmp_path / "parent", tmp_path / "repo"
+    child = headless.prepare_task_drive(parent, "child-1", "empty")
+    repo.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(parent))
+    registry = _registry(ToolContext(repo_dir=repo, drive_root=parent, task_id="reader"))
+    fixed = {"role": "system", "content": "the continuing instruction " * 40}
+
+    def persist(n):
+        view = {"messages": [fixed, {"role": "user", "content": f"request {n} " * 55}]}
+        observability.persist_call(child, task_id="child-1", call_id=f"llm_{n}_request", call_type="llm_request",
+                                   payload=view)
+        return view
+
+    def promote():
+        _rewritten, state = observability.promote_child_task_refs(parent, child, "child-1", {})
+        assert state["status"] == "complete" and state["call_inventory_preserved"], state
+
+    persist(1)
+    promote()
+    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)  # only the wait is shortened
+    with contextlib.closing(sqlite3.connect(tss.call_container_path(child, "child-1"), isolation_level=None)) as read:
+        read.execute("BEGIN")
+        read.execute("SELECT COUNT(*) FROM source").fetchone()
+        expected = persist(2)
+        read.execute("ROLLBACK")
+    promote()
+    raw = observability._json_bytes(expected)
+    digest = hashlib.sha256(raw).hexdigest()
+    assert (parent / "observability" / "blobs" / f"{digest}.json.shared.gz").is_file(), "the skeleton lies loose"
+    manifest, _view, _ = observability.read_call_payload(parent, task_id="child-1", call_id="llm_2_request")
+    assert observability.read_blob_ref(parent, manifest["full_payload_ref"], raw_bytes=True, task_id="child-1") == raw
+    status, reply = _query(registry, op="blob", blob_kind="json", sha256=digest)
+    assert status == "ok" and reply["data"] == expected, reply
+
+
 @pytest.mark.parametrize("copy", ["absent", "corrupt"])
 @pytest.mark.parametrize("unread", [True, False], ids=["unread", "whole"])
 def test_a_failed_pack_copy_beside_an_unread_sidecar_waits_at_each_consumer(planes, monkeypatch, unread, copy):
@@ -266,16 +429,17 @@ def test_a_failed_pack_copy_beside_an_unread_sidecar_waits_at_each_consumer(plan
     from ouroboros import evidence_packs as packs
     from ouroboros.shared_values import SharedValueMissing
     from ouroboros.working_checkpoint import expand_working
+    from tests import _legacy_packs as legacy
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     helper, local = _registry(_contexts(planes)["helper"]), planes["helper"]
     raw = b'{"bytes": "packed twice"}'
     digest, loose = _blob(local, raw)
     part = {"state": {"messages": [{"$shared": digest}]}}  # a working checkpoint naming it as a shared part
-    member, sidecar = [{"sha256": digest, "kind": "json", "size": len(raw)}], packs.packs_dir(local) / "b.members.json"
-    first, _ = packs.write_pack(local, "a", 1, member)
+    member, sidecar = [legacy.member(raw)], packs.packs_dir(local) / "b.members.json"
+    first, _ = legacy.write_pack(local, "a", 1, member)
     if unread:
-        packs.write_pack(local, "b", 1, member)
+        legacy.write_pack(local, "b", 1, member)
         good = sidecar.read_bytes()
         sidecar.write_bytes(b"{not json")
     loose.unlink()

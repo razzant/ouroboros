@@ -10,6 +10,8 @@ I map my launcher, server, client, supervisor and agent core across desktop, sys
 
 `devtools/` stays outside runtime imports and package discovery; review applies and outputs stay external. Throwaway benchmarks stamp `.ouroboros_isolated_benchmark` in their data root to disable JSONL rotation (`supervisor/state.py`). Each devtool's README keeps its module map and methodology: `devtools/benchmarks/cybergym/` pauses dispatch on typed gates (`cybergym_dispatch.py`); `devtools/benchmarks/cowork_bench/` keeps scoring authority in its audit (`METHODOLOGY.md`); `devtools/benchmarks/osworld/` splits runners from their owner leaves; `devtools/macos_wkwebview/` is the optional system-WKWebView composer check. `devtools/e2e_live/` is the live E2E stand (DEVELOPMENT "Live E2E stand").
 
+The [PLE adapter](../../devtools/benchmarks/ple/README.md) runs the same server and native task tree in an evaluator container, with fresh trial state, one injected model route and task-side MCP tools. Its entry builder exports a pinned source snapshot; runtime code never imports the adapter.
+
 ### Gateway Boundary v1
 
 `ouroboros/gateway/` is the sole inbound browser/CLI boundary and `ouroboros/gateways/` holds thin outbound adapters without business logic; `files.py` and `host_service.py` stay separate trust boundaries. Handlers call runtime owners and never duplicate queue/review/settings/lifecycle policy, keeping UI free of agent-body imports and runtime free of ad-hoc browser contracts. `GET /api/contract` publishes endpoint/shape indexes (`docs/CLIENT_CONTRACT.md`) so replacement UIs need no core source. Owner settings writes go through `gateway/owner_settings.py::_owner_update_settings` (lock acquisition is a precondition; timeout refuses before writing) and `CommitBoundary` marks `saved` on both sides so post-commit failures name their step (§7). Frontend: `web/modules/api_client.js` (§11); extensions: `/api/extensions/<skill>/…` and namespaced WS.
@@ -38,7 +40,7 @@ Every server entry (`server.main`, imported app lifespan) holds `<data>/state/se
 
 Durable custody (`process_custody.py`; §9): `spawn_supervised()` ledgers `task|session|daemon` in `process_ledger.jsonl`; the reaper kills dead-owner entries by strict `(pid, start_time, cmd_sha256)` or launch identity, never command class, so dev and packaged installs coexist (daemons stay; companions reap on uninstall or foreign generation; log-only default: `process_would_reap`). `start_parent_lifeline()` group-suicides Python entrypoints on spawner death; multiprocessing children await the parent sentinel. At start (`_orphaned_at_start`), `ppid` 1 is live for a multiprocessing child only as a direct `spawn`/`fork` child of PID 1 (ignoring env, so forkserver adoption stays orphaned), and for a plain subprocess only when `OUROBOROS_PARENT_PID` names it.
 
-Lifecycle: each generation resolves its predecessor, checks Panic and starts the server; ready means the child's published endpoint, proven against its handle, answers health. `RESTART_EXIT_CODE` refreshes metadata/deps (§2); `MAX_CRASH_RESTARTS` within `CRASH_WINDOW_SEC` stops auto-restart; Panic cleans up and exits. Linux checks `DISPLAY`/`WAYLAND_DISPLAY` before pywebview (GTK needs a live display; Qt trusts env alone because probing constructs `QGuiApplication`, which can abort); on failure the launcher still supervises the server, prints the authoritative URL and opens the system browser best-effort (outside custody).
+Lifecycle: each generation resolves its predecessor, checks Panic and starts the server; ready means the child's published endpoint, proven against its handle, answers health. `RESTART_EXIT_CODE` refreshes metadata/deps (§2); `MAX_CRASH_RESTARTS` within `CRASH_WINDOW_SEC` stops auto-restart; Panic cleans up and exits. Linux checks `DISPLAY`/`WAYLAND_DISPLAY` before pywebview (GTK needs a live display; Qt trusts env alone because probing constructs `QGuiApplication`, which can abort); on failure the launcher still supervises the server, prints the authoritative URL and opens the system browser best-effort. The browser (including a surviving console browser) is outside launcher custody and Emergency Stop; an individual GTK renderer's separate recovery is in §2.
 
 #### Android host (experimental)
 
@@ -149,7 +151,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── registry.md ← optional hand-written source registry (`memory_map`); absent means nothing was recorded
 │   │   └── owner_mailbox/
 │   ├── projects/<id>/knowledge/
-│   ├── observability/ ← private CAS: `blobs/`, `calls/<task_id>/`, `packs/<task>.xz`
+│   ├── observability/ ← private CAS: `blobs/` (taskless), `call_containers/<task>.sqlite`, `calls/<task_id>/`, `packs/<task>.xz`
 │   ├── services/<task_id>/ ← `<service>.log`, `kept_outputs/` (§9)
 │   ├── logs/
 │   │   ├── chat.jsonl ← frozen at cutover

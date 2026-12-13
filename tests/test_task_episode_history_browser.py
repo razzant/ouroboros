@@ -46,6 +46,12 @@ def test_physical_episode_content_survives_continue(tmp_path, engine):
 
 @pytest.mark.ui_browser
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_project_episode_content_survives_history_trim(tmp_path, engine):
+    _exercise_episode_history(tmp_path, engine, chat_id=7)
+
+
+@pytest.mark.ui_browser
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 def test_project_quota_episode_survives_continue(tmp_path, engine, monkeypatch):
     from ouroboros import config
     from ouroboros.gateway.history import make_chat_history_endpoint
@@ -101,7 +107,7 @@ def test_project_quota_episode_survives_continue(tmp_path, engine, monkeypatch):
 def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
     from playwright.sync_api import expect, sync_playwright
 
-    room_html = _room_html(chat_id, [chat_id] if quota_case is not None else ())
+    room_html = _room_html(chat_id, [chat_id] if chat_id != 1 else ())
 
     review_bytes = b'Original physical review source\nREVIEW_SOURCE_TAIL\n'
     review_ref = {'kind': 'task_source', 'root': 'artifact_store',
@@ -171,6 +177,8 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     evidence = Path(os.environ.get('OUROBOROS_UI_EVIDENCE_DIR', tmp_path)) / engine
+    if chat_id != 1 and quota_case is None:
+        evidence /= 'project'
     evidence.mkdir(parents=True, exist_ok=True)
     facts = {}
     try:
@@ -209,7 +217,7 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                     page.evaluate('task => fixture.instance.hydrateStateSnapshot({supervisor_ready:true,'
                                   'active_chat_activities_complete:true,active_chat_activities:[task]})',
                                   {'task_id': task_id, 'activity_id': task_id, 'chat_id': chat_id,
-                                   'kind': 'managed_task', 'phase': 'working', 'started_at': 1792224000})
+                                   'kind': 'managed_task', 'phase': 'working', 'carrier': 'worker', 'started_at': 1792224000})
 
                 if quota_case is not None:
                     quota_detail, quota_row, ending = quota_case
@@ -252,7 +260,7 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                     return
 
                 first_row = narrate('e1', 'Original report', 'Checking original report')
-                review_row = {'chat_id': 1, 'task_id': 'e1', 'role': 'system',
+                review_row = {'chat_id': chat_id, 'task_id': 'e1', 'role': 'system',
                               'system_type': 'acceptance_late_settlement', 'card_row': 'reviews',
                               'card_row_id': 'review:e1', 'text': 'Earlier independent criticism', 'ts': T}
                 emit('chat', review_row)
@@ -343,7 +351,7 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                 # A third Continue rehomes disclosures without nesting or copying their contents.
                 details['e2'].update(status='failed', reason_code='provider_unavailable',
                                      continuation_offer={'eligible': True, 'cause': 'provider_unavailable', 'refusal': ''})
-                emit('chat', {'chat_id': 1, 'task_id': 'e2', 'role': 'system', 'system_type': 'task_summary',
+                emit('chat', {'chat_id': chat_id, 'task_id': 'e2', 'role': 'system', 'system_type': 'task_summary',
                               'status': 'failed', 'reason_code': 'provider_unavailable', 'ts': T})
                 expect(second.locator('[data-continue-task]')).to_have_text('Continue')
                 set_continuation('e2', 'e3', 'admitted')
@@ -366,9 +374,9 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                 history[:] = [dict(third_row, history_id='h3'), dict(second_row, history_id='h2'),
                               dict(first_row, history_id='h1'), dict(review_row, history_id='hr'),
                               *({**first_row, 'text': f'Earlier step {n}', 'history_id': f'he{n}'} for n in range(40)),
-                              {'chat_id': 1, 'task_id': 'e2', 'role': 'system', 'system_type': 'task_summary',
+                              {'chat_id': chat_id, 'task_id': 'e2', 'role': 'system', 'system_type': 'task_summary',
                                'status': 'failed', 'continuation_offer': details['e2']['continuation_offer'], 'ts': T, 'history_id': 'hs2'},
-                              {'chat_id': 1, 'task_id': 'e1', 'role': 'system', 'system_type': 'task_summary',
+                              {'chat_id': chat_id, 'task_id': 'e1', 'role': 'system', 'system_type': 'task_summary',
                                'status': 'failed', 'continuation_offer': details['e1']['continuation_offer'], 'ts': T, 'history_id': 'hs1'}]
                 page.reload()
                 page.wait_for_function('window.fixture?.instance.hasPaintedHistory()')
@@ -386,9 +394,15 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                 assert page.locator('.chat-live-card:visible').count() == 1
                 # A newest-page refresh evicts the old physical rows. Their content controller is
                 # still owned by the mounted successor; re-adding the page must use it, not a dead copy.
-                page.evaluate('window.oldTimeline=document.querySelector("details[data-episode-task=e1] [data-live-timeline]")')
+                page.evaluate('''() => {
+                    const old = document.querySelector('details[data-episode-task=e1]');
+                    window.oldTimeline = old.querySelector('[data-live-timeline]');
+                    window.originalReviewDoor = old.querySelector('[data-live-review-summary]');
+                }''')
+                file_link = old.locator('a[download="earlier.txt"]')
+                file_url = file_link.get_attribute('href')
                 full_history = history[:]
-                newer_row = {'chat_id': 1, 'role': 'user', 'text': '\n'.join(f'Newer message line {n}' for n in range(60)),
+                newer_row = {'chat_id': chat_id, 'role': 'user', 'text': '\n'.join(f'Newer message line {n}' for n in range(60)),
                              'ts': '2026-10-17T09:00:00Z', 'history_id': 'newer'}
                 history[:] = [dict(third_row, history_id='h3'), newer_row]
                 old.locator(':scope > summary').click()
@@ -399,15 +413,24 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                 assert old.locator('[data-result-files]').count() == 1
                 assert 'Earlier independent criticism' not in old.text_content(), 'the prior page really was evicted'
                 assert page.evaluate('window.oldTimeline===document.querySelector("details[data-episode-task=e1] [data-live-timeline]")')
+                assert page.evaluate('window.originalReviewDoor===document.querySelector("details[data-episode-task=e1] [data-live-review-summary]")')
+                assert file_link.get_attribute('href') == file_url and '/e1/' in file_url
+                assert third.locator('details[data-episode-task]').evaluate_all('(nodes)=>nodes.map(node=>node.dataset.episodeTask)') == ['e1']
+                assert third.locator('[data-live-episodes] [data-episode]').evaluate_all(
+                    '(nodes)=>nodes.map(node=>node.dataset.episode)') == ['1', '3'], 'the empty second episode left, but the known chain did not renumber'
+                old.locator(':scope > summary').click()
+                file_link.wait_for(state='visible')
+                old.locator('[data-live-review-summary]').click()
+                old.locator('[data-review-group-toggle]').wait_for(state='visible')
+                old.screenshot(path=evidence / 'earlier-page-released.png', animations='disabled')
                 history[:] = full_history
                 page.evaluate('fixture.instance.refreshHistory({revision:2})')
-                old.locator(':scope > summary').click()
                 assert 'Earlier independent criticism' in old.inner_text()
                 facts['eviction_and_readd'] = True
-                old.locator('[data-live-review-summary]').click()
                 old.locator('[data-review-group-toggle]').click()
                 old.locator('[data-review-facts] > summary').click()
                 assert old.locator('[data-review-attempt-detail]').get_by_text('Preserved independent review detail', exact=True).is_visible()
+                assert old.locator('[data-review-read-url]').get_attribute('data-review-read-url') == source_url
                 # A long earlier episode keeps the expanded card's bounded timeline box and the one focus ring.
                 box = old.locator(':scope > [data-live-timeline]').evaluate(
                     '(n)=>[getComputedStyle(n).maxHeight,getComputedStyle(n).overflowY,n.clientHeight,n.scrollHeight]')
@@ -431,6 +454,25 @@ def _exercise_episode_history(tmp_path, engine, chat_id, *, quota_case=None):
                 page.set_viewport_size({'width': 390, 'height': 850})
                 page.screenshot(path=str(evidence / 'reload-narrow.png'))
                 facts['reload'] = third.inner_text()
+                # Loaded details belong to this work's mounted card, not a second history cache. Now the whole
+                # settled work leaves the page, so neither the original controller nor any shell can stay mounted.
+                details['e3']['status'] = 'completed'
+                emit('chat', {'chat_id': chat_id, 'task_id': 'e3', 'role': 'system', 'system_type': 'task_summary',
+                              'status': 'completed', 'ts': T})
+                expect(third.locator(':scope > [data-live-summary-button] [data-live-phase]')).to_have_text('Done')
+                old.locator(':scope > summary').click()
+                # Mount the later page first, so the last card is outside the actual reading viewport before eviction.
+                tail = [{**newer_row, 'text': f'Later saved message {n}', 'history_id': f'tail-{n}'} for n in range(30)]
+                history[:] = [*full_history, *tail]
+                page.evaluate('fixture.instance.refreshHistory({revision:3})')
+                page.locator('#chat-input').focus()
+                page.evaluate('fixture.instance.showLatest()')
+                page.wait_for_function('''() => document.querySelector('.chat-live-card[data-task-id=e3]').getBoundingClientRect().bottom
+                    < document.getElementById('chat-messages').getBoundingClientRect().top''')
+                history[:] = tail
+                page.evaluate('fixture.instance.refreshHistory({revision:4})')
+                assert page.locator('.chat-live-card, details[data-episode-task]').count() == 0
+                assert page.evaluate('!window.oldTimeline.isConnected && !window.originalReviewDoor.isConnected')
                 page.evaluate('fixture.instance.destroy(); fixture.instance.destroy()')
                 assert page.evaluate('fixture.handlers.size') == 0
                 assert page.locator('.chat-live-card').count() == 0

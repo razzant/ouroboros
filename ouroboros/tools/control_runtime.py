@@ -441,11 +441,9 @@ def _update_scratchpad(ctx: ToolContext, content: str, replaces: list | None = N
     from ouroboros.knowledge import focus_signature
     from ouroboros.tool_access import canonical_data_root
 
-    # One working memory, every room (P1): the scratchpad is the same file in
-    # the main chat, in a project room, and in an external conversation, so a
-    # project-scoped turn writes it like any other turn. The root follows the
-    # same precedence as _chat_history, so a forked execution drive still
-    # remembers into the canonical root the next context reads.
+    # One working memory, every room (P1): the scratchpad is the same file in the main chat, in a project room and in
+    # an external conversation, so a project-scoped turn writes it like any other turn. The root follows _chat_history's
+    # same precedence, so a forked execution drive still remembers into the canonical root the next context reads.
     mem = Memory(drive_root=canonical_data_root(ctx))
     mem.ensure_files()
     # The accepting focus, signed by the host; never a model name standing for authorship.
@@ -647,10 +645,9 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
 
         chat_id, system_type = WEB_UI_CHAT_ID, MAIN_NOTICE_TYPE
     else:
-        # Discriminates the row from a bare final on history replay: the
-        # client treats an UNtyped assistant row with a task_id as the task's
-        # last word and would finalize a still-running live card. Persisted
-        # via log_chat(record_type=...) exactly like media rows.
+        # Discriminates the row from a bare final on history replay: the client treats an UNtyped assistant row with a
+        # task_id as the task's last word and would finalize a still-running live card. Persisted like media rows via
+        # log_chat(record_type=...).
         system_type = "proactive_message"
 
     relay = {}
@@ -695,19 +692,19 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
             ), meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
         reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"]}
     from ouroboros.mermaid_repair import authoring_step, delivered_text, unshown
-    text = text if relay else delivered_text(ctx, text, field="message", step=authoring_step(ctx, emission=True))
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, stamp_lineage
+    from ouroboros.tools.owner_delivery import deliver_owner_event, own_words, publish_delivery_receipt, stamp_lineage
     from ouroboros.utils import append_jsonl
     event = stamp_lineage(ctx, {
         "type": "send_message",
         "chat_id": chat_id,
-        "text": text,
+        "text": text if relay else delivered_text(ctx, text, field="message", step=authoring_step(ctx, emission=True)),
         "format": "markdown",
         "is_progress": False,
         "system_type": system_type,
         "progress_meta": reply_meta,
         "ts": utc_now_iso(),
-    })  # the producer before the debt and the dispatch: a replayed answer is the same work's
+    }, said=None if relay else own_words(ctx, "send_user_message", "text", text))  # the producer, before the debt
+    text = event["text"]  # and the dispatch; the call's own words shown unchanged name their author, a relay's none
     if relay:
         # A relay's answer is owed before the queue sees it (the terminal outbox, as Presence Main contact is):
         # a send that fails after enqueue is retried under this id, and the open return retires only once owed.
@@ -777,26 +774,30 @@ def _is_first_answer_row(row: object, *, chat_id: int, delivery_id: str, relay_i
 
 
 def _first_answer_witness(ctx: ToolContext, event: dict) -> dict:
-    """``register_pending_delivery``'s ``standing`` for my human's Reply to a work. Its answer is saved in history under
-    its own name, the delivery id (``row_client_message_id``), so one indexed read (``rows_by_client_id``) still finds
-    a genuine ``relay_reply`` for this Reply in its source room after the outbox's bounded registry forgot it:
-    ``recorded`` True on a verified row, False only on an empty read over complete gap-free chat history from the
-    originating Reply onward, None on any doubt (unreadable, incomplete, truncated or non-matching rows under that id in
-    the room). A row in history is the answer kept there, never a transport receipt."""
-    from ouroboros import chat_chain, dialogue_store
+    """Outbox registration standing for a Reply: recover the kept answer by its delivery ID after outbox expiry.
+    See ``first_answer_recorded``; a saved answer is not a transport receipt."""
     from ouroboros.tool_access import canonical_data_root
 
     meta = event.get("progress_meta") if isinstance(event.get("progress_meta"), dict) else {}
     did = meta["row_client_message_id"] = str(event.get("delivery_id") or "")
-    chat_id = event.get("chat_id")
-    relay_id = str(meta.get("reply_to_relay") or "")
+    chat_id, relay_id = event.get("chat_id"), str(meta.get("reply_to_relay") or "")
     reply_to = meta.get("reply_to") if isinstance(meta.get("reply_to"), dict) else {}
-    reply_address = str(reply_to.get("address") or "")
-    reply_sha256 = str(reply_to.get("row_sha256") or "")
-    if (not did or type(chat_id) is not int or chat_id <= 0
-            or not relay_id or not reply_address or reply_to.get("unresolved")):
+    reply_address, reply_sha256 = str(reply_to.get("address") or ""), str(reply_to.get("row_sha256") or "")
+    if reply_to.get("unresolved"):
         return {"recorded": None}
-    root = canonical_data_root(ctx)
+    return {"recorded": first_answer_recorded(canonical_data_root(ctx), did, chat_id, relay_id, reply_address, reply_sha256)}
+
+
+def first_answer_recorded(root: object, did: str, chat_id: object, relay_id: str, reply_address: str,
+                          reply_sha256: str = "", *, retry_busy: bool = False) -> bool | None:
+    """``_first_answer_witness``'s history read, also the settlement's (``unanswered_owner_mail``): True on a verified
+    row, False only on an empty read over complete gap-free history from the Reply onward, None on any doubt.
+    ``retry_busy``: a busy store (``StoreBusy``) is owed a repeat by the caller instead of ``None`` doubt."""
+    from ouroboros import chat_chain, dialogue_store
+    from ouroboros.store import StoreBusy
+
+    if not did or type(chat_id) is not int or chat_id <= 0 or not relay_id or not reply_address:
+        return None
     try:
         coverage = None
         try:
@@ -804,22 +805,24 @@ def _first_answer_witness(ctx: ToolContext, event: dict) -> dict:
             source_seq = resolution.get("seq") if source_row is not None and isinstance(resolution, dict) else None
             lower = source_seq + 1 if type(source_seq) is int and source_seq >= 0 else 0
             coverage = dialogue_store.range_coverage(root, "chat", lower=lower)
-        except Exception:
+        except Exception as exc:
+            if retry_busy and isinstance(exc, StoreBusy):
+                raise
             log.warning("History coverage unreadable for %s: negative witness will stay unknown", did, exc_info=True)
         rows = dialogue_store.rows_by_client_id(root, did, chat_id=chat_id, limit=_FIRST_ANSWER_WITNESS_LIMIT)
-        if any(_is_first_answer_row(
-            getattr(entry, "row", None), chat_id=chat_id, delivery_id=did,
-            relay_id=relay_id, reply_address=reply_address, reply_sha256=reply_sha256,
-        ) for entry in rows):
-            return {"recorded": True}
+        if any(_is_first_answer_row(getattr(entry, "row", None), chat_id=chat_id, delivery_id=did, relay_id=relay_id,
+                                    reply_address=reply_address, reply_sha256=reply_sha256) for entry in rows):
+            return True
         if rows or not isinstance(coverage, dict) or not coverage.get("imported") or coverage.get("gaps"):
             log.warning("History witness for %s is inconclusive (rows=%d, coverage=%s); standing is unknown",
                         did, len(rows), coverage)
-            return {"recorded": None}
-        return {"recorded": False}
-    except Exception:
+            return None
+        return False
+    except Exception as exc:
+        if retry_busy and isinstance(exc, StoreBusy):
+            raise
         log.warning("History unreadable for %s: its first answer's standing is unknown", did, exc_info=True)
-        return {"recorded": None}
+        return None
 
 
 def _relay_answered(ctx: ToolContext, relay: dict, delivery_id: str, earlier: str = "") -> str:
@@ -975,11 +978,9 @@ def _update_identity(ctx: ToolContext, content: str | None = None, expected_revi
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tool_access_reads import canonical_runtime_reader
 
-    # One identity, every room (P1): who I am does not change with the room I
-    # am speaking in, so a project room or an external conversation revises the
-    # same continuous file. The root follows the same precedence as
-    # _chat_history, so a forked execution drive still writes the identity the
-    # canonical root reads back; it is resolved after the arguments parse.
+    # One identity, every room (P1): who I am does not change with the room I am speaking in, so a project room or an
+    # external conversation revises the same continuous file. The root follows _chat_history's same precedence, so a
+    # forked execution drive still writes the identity the canonical root reads back; resolved after the arguments parse.
     def located():
         root = canonical_data_root(ctx)
         return identity_source(root, "Canonical identity reader:\n" + canonical_runtime_reader(
@@ -1011,10 +1012,9 @@ def _update_world(ctx: ToolContext, content: str | None = None, expected_revisio
     from ouroboros.memory_texts import Deferred, world_source, write_text
     from ouroboros.tool_access import canonical_data_root
 
-    # One map, every room and every drive (P1): like identity, the canonical root
-    # is the one the context reads back, so a forked child drive or Light mode
-    # keeps what it learned instead of writing a copy that dies with the task; the
-    # forked drive's copy (what a child's read_file opens) follows each publication.
+    # One map, every room and every drive (P1): like identity, the canonical root is the one the context reads back,
+    # so a forked child drive or Light mode keeps what it learned instead of writing a copy that dies with the task;
+    # the forked drive's copy (what a child's read_file opens) follows each publication.
     source = Deferred("world", "world map", True, lambda: world_source(
         canonical_data_root(ctx), str(getattr(ctx, "repo_dir", "") or ""), getattr(ctx, "drive_root", None)))
     return write_text(ctx, source, content=content, mode=mode, expected_revision=expected_revision, old_str=old_str,
@@ -1580,7 +1580,8 @@ def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, r
     import copy
     import json
 
-    staged = {**checked, "source": source, "reply_later": reply_later,
+    staged = {**checked, "source": source, "reply_later": reply_later,  # _staged_by: the attempt that wrote its words
+              **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
               "observation": copy.deepcopy(getattr(ctx, "_completion_observation", {}))}
     previous = getattr(ctx, "_completion_request", None)
     if previous is not None and previous.get("observation") == staged["observation"] and previous != staged:

@@ -1145,7 +1145,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
 
         # This process's closed operations retry a failed final pointer; a dead controller's open one goes.
         retire_dead_review_pointers_softly(DATA_DIR, stop=lambda: _stop_requested(stop_event))
-        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows only
+        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
         try:
@@ -1193,7 +1193,9 @@ class HostDuty(NamedTuple):
 # child's) are the two other recurring passes of a server process. tests/test_cost_contract.py B7
 # drives each of the three families twice over a scale root and requires the second pass to rest;
 # tests/test_duty_inventory.py fails when the tick starts a pass this table does not name, or a
-# row here names a pass the tick never starts.
+# row here names a pass the tick never starts. The serving lifespan's own 6 h update-check
+# thread (``server_boot.update_check_cadence``) is started outside this tick and carries its
+# checks in ``tests/test_update_check_duty.py``.
 HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("cancel_intent_sweep", _CANCEL_INTENT_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("terminal_delivery_replay", _DELIVERY_SWEEP_LOCK, _run_terminal_duty),
@@ -1266,6 +1268,7 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     from ouroboros.headless import (DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR,
                                     prune_headless_task_drives, prune_task_drives)
     from ouroboros.owner_mailbox import sweep_settled_owner_mailboxes
+    from supervisor.message_bus import try_get_bridge  # #5099: a receipt this sweep moves reaches open surfaces live
     from ouroboros.task_custody import forget_arrivals, sweep_custody_leftovers
     from supervisor.queue import task_settlement_interlock, task_settlement_liveness
 
@@ -1275,8 +1278,9 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     root = pathlib.Path(DATA_DIR)
     sweep_custody_leftovers(root)
     # Canonical mailboxes the loop thread's seam left because unread rows carry inputs to
-    # verify or copy: carried and unlinked here, off the loop thread.
-    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop)
+    # verify or copy: carried and unlinked here, off the loop thread; this process serves the queue, so its live bus
+    # carries each receipt the sweep moves (a process without one passes none and stays durable only).
+    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop, bridge=try_get_bridge())
     row = maintenance_jobs.job(root, "drive_settlement") or {}
     cursors = {key: str(value or "") for key, value in (row.get("cursor") or {}).items()}
     rests = {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}

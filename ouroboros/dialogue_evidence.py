@@ -42,10 +42,12 @@ def _chat_id(row: dict) -> int:
 def _row_projection(row: dict, stream: str, ordinal: int, root: Any = None, *, pos: int | None = None,
                     lineage: dict | None = None) -> dict:
     from ouroboros.dialogue_provenance import reaction_fact, reaction_note, row_author
+    from ouroboros.host_notice import project_notice_skill, project_notice_words
 
     result = {key: row[key] for key in _ROW_FACTS if key in row}
     result.update(stream=stream, source_ordinal=ordinal)
-    result["text"] = str(row.get("content", row.get("text", "")) or "")
+    result["text"] = (project_notice_words(row) if project_notice_skill(row)
+                      else str(row.get("content", row.get("text", "")) or ""))
     transport = row.get("transport") if isinstance(row.get("transport"), dict) else {}
     if fact := reaction_fact(transport.get("message")):
         # A typed reaction keeps its exact fact, who acted and a receipt's state beside the row's own words

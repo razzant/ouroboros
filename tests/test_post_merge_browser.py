@@ -833,12 +833,18 @@ BROWSER_MODULE = ("import pytest\npytestmark = [pytest.mark.ui_browser]\n\n\ndef
 
 def suite(tmp_path):
     """A checkout with one browser module, and the launcher a test can give `run_session`: pytest with the
-    repository's own conftest (tests/ci_evidence.py among its plugins) over that checkout."""
+    repository's own conftest (tests/ci_evidence.py among its plugins) over that checkout. Its sessions run in a
+    temporary run of this test's own (a short declared temp its owner releases with the run), so the report it
+    exports into this test's folder, read before the test ends, holds nothing of the enclosing run (#5072)."""
+    from ouroboros.test_environment import owned_process_temp
+
     tree = tmp_path / "tree"
     (tree / "tests").mkdir(parents=True)
     (tree / "tests/test_x_browser.py").write_text(BROWSER_MODULE, encoding="utf-8")
+    run = owned_process_temp() or tmp_path / "run"
+    run.mkdir(exist_ok=True)
     entry = tmp_path / "run_pytest.py"
-    entry.write_text("import sys\n"
+    entry.write_text(f"import os, sys\nos.environ['OUROBOROS_TEST_TEMP_ROOT'] = {str(run)!r}\n"
                      f"sys.path.insert(0, {str(ROOT)!r})\n"
                      "import pytest\n"
                      f"raise SystemExit(pytest.main(['-p', 'tests.conftest', '-o', 'addopts=', '--rootdir', {str(tree)!r},"

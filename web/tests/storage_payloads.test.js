@@ -52,6 +52,17 @@ test('nothing starts chosen; every file, its role and loss and every ref that st
     assert.match(html, /data-free-manual-pick="0"/, 'the row keeps its index in the whole list');
 });
 
+test('a lost Discard beside a running count leaves only the count\'s Stop; its end gives Check again back', () => {
+    const ready = free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 });
+    const held = ui([proposal('t1')], { postUnknown: 'Discard', payloadChosen: new Set([proposal('t1').id]) });
+    const counting = trayHtml({ ...ready, state: 'measuring', total: 4, done: 1 }, held);
+    assert.match(counting, /The answer to Discard was lost\.[^<]*When the count ends or is stopped, a new list can be checked\.[\s\S]*data-free-stop[^>]*>Stop</);
+    assert.doesNotMatch(counting, /data-free-preview|data-free-payload-go|[Cc]heck again/);
+    const after = trayHtml(ready, held);
+    assert.match(after, /data-free-preview[^>]*>Check again</);
+    assert.doesNotMatch(after, /data-free-payload-go/);
+});
+
 test('a proposal is never a copy\'s choice, and its loss words are complete before it can be chosen', () => {
     const items = [proposal('t1'), copy('c1')];
     const list = { complete: true, items };
@@ -76,4 +87,23 @@ test('every hold of a proposal reads its own words', () => {
         'release_partial', 'release_pending', 'retained_by_other_offer', 'payload_protected', 'payload_unreadable', 'release_unexplained']) {
         assert.ok(CAUSES[cause], cause);
     }
+});
+
+test('proposals alone, sized when listed, offer no Count sizes; a count already running shows its progress and Stop on either screen', () => {
+    const only = { ...free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 }), revision: 0 };
+    const review = { ...ui([]), manualOpen: false };
+    assert.doesNotMatch(trayHtml(only, review), /data-free-measure/, 'nothing here waits for a count');
+    assert.doesNotMatch(trayHtml(only, ui([proposal('t1')])), /data-free-measure/);
+    const counting = { ...only, state: 'measuring', done: 1, total: 3 };
+    for (const shown of [review, ui([proposal('t1')])]) {
+        assert.match(trayHtml(counting, shown), /Counting sizes in every group · 1 of 3\. Nothing is removed\.[\s\S]*data-free-stop/);
+    }
+});
+
+test('another POST out holds Release under its own words; the files can still be chosen', () => {
+    const ready = free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 });
+    const html = trayHtml(ready, ui([proposal('t1')], { payloadChosen: new Set([proposal('t1').id]), waiting: true }));
+    assert.match(html, /btn-default[^>]*data-free-payload-go[^>]*aria-disabled="true"[^>]*>Release 1 file</);
+    assert.doesNotMatch(html, /data-free-manual-pick="0"[^>]*disabled/);
+    assert.doesNotMatch(trayHtml(ready, ui([proposal('t1')], { payloadChosen: new Set([proposal('t1').id]) })), /data-free-payload-go[^>]*aria-disabled/);
 });

@@ -1,15 +1,18 @@
-"""Retained runtime-control command policy and restricted action identity.
+"""Retained runtime-control command policy, restricted action identity and the peer state exclusion.
 
-File readers do not use credential shapes or helper-only exclusions. The
+File readers do not use credential shapes or helper-only exclusions; with the
+writers they share Files' peer state exclusion (``peer_state_refusal``). The
 runtime target predicates below serve the existing shell-control policy;
 the profile predicate also serves browser actions and origin delegation.
 """
 
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import posixpath
-from typing import TYPE_CHECKING, Callable
+import stat
+from typing import TYPE_CHECKING, Any, Callable
 
 from ouroboros.contracts.skill_payload_policy import (
     SKILL_OWNER_STATE_FILENAMES as _SKILL_OWNER_STATE_FILENAMES,
@@ -38,7 +41,8 @@ def is_restricted_subagent_profile(ctx: ToolContext) -> bool:
     return profile in ("local_readonly_subagent", "acting_subagent")
 
 
-def _is_runtime_secret_data_path(norm: str, *, include_owner_state: bool = True) -> bool:
+def _is_runtime_secret_data_path(norm: str, *, include_owner_state: bool = True,
+                                 data_root: pathlib.Path | None = None) -> bool:
     text = str(norm or "").replace("\\", "/").strip()
     while text.startswith("./"):
         text = text[2:]
@@ -56,6 +60,11 @@ def _is_runtime_secret_data_path(norm: str, *, include_owner_state: bool = True)
     clean = posixpath.normpath("/".join(parts)).split("/")
     if clean[:2] == ["state", "remote_engines"] and (len(clean) == 2 or clean[2] != "_facts"):
         return True
+    if data_root is not None:  # peer link and Windows hosting state, by name or identity on the root it lies in
+        from ouroboros.peer_link_store import is_secret_file
+
+        if is_secret_file(pathlib.Path(data_root) / text, data_root):
+            return True
     name = parts[-1]
     normalized_names = {name, name.lstrip(".")}
     if name.lstrip(".") == "settings.tmp":
@@ -126,6 +135,87 @@ def scoped_runtime_read_refusal(ctx: ToolContext, target: pathlib.Path, roots: l
             or retained_focus_path_refusal(ctx, target, data_roots=roots))
 
 
+_PEER_STATE_WRITE_REASON = (
+    "peer link and Windows hosting state is owner/runtime control-plane state, "
+    "changed through Circles and Settings → Host computer, not by generic data tools."
+)
+
+
+def peer_state_refusal(ctx: ToolContext, roots: list[pathlib.Path] | None = None, *,
+                       write: bool = False) -> Callable[..., str]:
+    """Prepare, once per file tool call, the peer state exclusion Files has (``peer_link_store.is_secret_file``).
+
+    ``check(*paths, root=None)`` judges each spelling it is given (and ``is_secret_file`` its resolution) on ``root``
+    or on every runtime root (``roots``, else ``runtime_data_roots``) and answers the read or the write refusal, or
+    "". Below Cyber Pro generic file tools never read, list, search, write, edit or append to peer state; Cyber Pro
+    keeps the exemption the skill owner-state and ``settings.json`` guards have. Only a candidate is judged whole: what
+    ``may_be_secret_file`` names (a peer state name or folder, a link) or a file with a second hard link (the
+    registry, the bindings record or the hosting state under another name), so a walk pays a name check per entry.
+    """
+    from ouroboros.config import get_runtime_mode
+    from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
+    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+
+    exempt = mode_has_unrestricted_agency(get_runtime_mode())
+    roots = [] if exempt else runtime_data_roots(ctx) if roots is None else roots
+    refusal = (f"⚠️ DATA_WRITE_BLOCKED: {_PEER_STATE_WRITE_REASON}" if write else
+               "⚠️ DATA_READ_BLOCKED: peer link and Windows hosting state is not readable through generic data tools.")
+
+    def candidate(path: pathlib.Path) -> bool:
+        with contextlib.suppress(OSError):
+            if (found := path.stat()).st_nlink > 1 and stat.S_ISREG(found.st_mode):
+                return True
+        return may_be_secret_file(path)
+
+    def check(*paths: Any, root: pathlib.Path | None = None) -> str:
+        for path in ([] if exempt else dict.fromkeys(map(pathlib.Path, paths))):
+            if candidate(path) and any(is_secret_file(path, base) for base in (roots if root is None else [root])):
+                return refusal
+        return ""
+
+    return check
+
+
+def peer_state_edit_block(ctx: ToolContext, binding: Any, path: str) -> str:
+    """Peer-state refusal reason for file editors (``edit_text``, ``edit_batch``, ``apply_patch``).
+
+    Judges both the lexical spelling and the resolved target against every runtime root
+    (including ``binding.state_drive_root``), with the same Cyber Pro exemption as
+    ``peer_state_refusal`` and the ``settings.json`` guard.
+    """
+    roots = runtime_data_roots(ctx)
+    state_drive = getattr(binding, "state_drive_root", None)
+    if state_drive:
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            resolved_drive = pathlib.Path(state_drive).expanduser().resolve(strict=False)
+            if resolved_drive not in roots:
+                roots.append(resolved_drive)
+    candidates: list[pathlib.Path] = []
+    target = getattr(binding, "target_path", None)
+    if target is not None:
+        candidates.append(pathlib.Path(target))
+    raw = str(path or "").strip()
+    if raw:
+        raw_path = pathlib.Path(raw)
+        with contextlib.suppress(OSError, RuntimeError):
+            raw_path = raw_path.expanduser()
+        if raw_path.is_absolute():
+            candidates.append(raw_path)
+        else:
+            base = getattr(binding, "base_path", None)
+            if base is not None:
+                base_path = pathlib.Path(base)
+                candidates.append(base_path / raw_path)
+                if getattr(binding, "root", "") == "runtime_data":
+                    from ouroboros.tool_access import normalize_root_relative, normalize_runtime_data_path
+
+                    for normalized in (normalize_runtime_data_path(base_path, raw),
+                                       normalize_root_relative(base_path, raw)):
+                        if normalized and not pathlib.Path(normalized).is_absolute():
+                            candidates.append(base_path / normalized)
+    return _PEER_STATE_WRITE_REASON if peer_state_refusal(ctx, roots, write=True)(*candidates) else ""
+
+
 def is_runtime_secret_target(
     target: pathlib.Path, repo_root: pathlib.Path, *, data_root: pathlib.Path | None = None,
     ctx: ToolContext | None = None,
@@ -144,7 +234,8 @@ def make_runtime_secret_target_check(
 
     Read-only typed state readers may exclude nonsecret owner mutation state.
     Only roots and candidate path names are retained. Each target still resolves
-    and checks live owner-state aliases and file identity before admission.
+    and checks live owner-state aliases, peer state (``peer_link_store.is_secret_file``,
+    in every mode) and file identity before admission.
     """
     from ouroboros.credential_shapes import SSH_CONTROL_HOME_NAME, owner_credential_locations
     from ouroboros.test_environment import private_scratch_home
@@ -193,7 +284,8 @@ def make_runtime_secret_target_check(
             except ValueError:
                 data_rel = ""
             if data_rel and (
-                (not task_content and _is_runtime_secret_data_path(data_rel, include_owner_state=include_owner_state))
+                (not task_content and _is_runtime_secret_data_path(
+                    data_rel, include_owner_state=include_owner_state, data_root=data))
                 or (include_owner_state and (_is_skill_owner_state_target(target, data)
                                             or is_skill_owner_state_alias(target, data)))
             ):

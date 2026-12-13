@@ -1,16 +1,12 @@
 """Canonical Project dialogue projections and routing annotations.
 
-Project conversion stores a reference to the original owner row on the immutable
-task binding. A Project room projects that row instead of copying it into
-``chat.jsonl``. Terminal task projections append to that same canonical biography;
-``chat_annotations.jsonl`` is presentation-first and owns no Project state; its
-token-bound ``needs_manual_target`` decision card is the one routing-authority
-exception.
+Project conversion keeps the original owner-row reference on the immutable task binding. The room projects
+that row without copying it into ``chat.jsonl``; terminal task projections append to the canonical biography.
+``chat_annotations.jsonl`` owns no Project state; only its token-bound ``needs_manual_target`` decision card
+carries routing authority.
 """
 
 from __future__ import annotations
-
-from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 
 import hashlib
 import json
@@ -22,7 +18,9 @@ from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and w
     AGENT_RECEIPT_ID_PREFIX, ROUTING_DESTINATION_FIELDS, ROUTING_RECEIPT_FIELDS,
     append_chat_annotation, chat_annotation_receipt, latest_chat_annotations, scoped_chat_annotations,
 )
+from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.review_records import recorded_author_stop
+from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, provider_incident_line, schedule_report_run
 from ouroboros import dialogue_store
 from ouroboros.utils import strip_markdown
@@ -553,13 +551,10 @@ def routing_target_label(
         return fallback
 
 
-# Q3=A: the HOST owns the owner-facing sentence for a REFUSED routing act. One factual PHRASE per typed reason (what the
-# producer branch observed: ≤ 60 chars, lower-case start, no codes, no trailing period); the prefix comes from the ACT
-# and its outcome in routing_refusal_cause, so one reason reads "Not started: …" on a promote and "Not moved: …" on a
-# scope bind. The receipt under the owner's message, the host-initiated System row and the picker's 409 toast all read
-# this table; the browser renders the sentence verbatim (no client table). Tool results to the agent read the same
-# table: they keep the machine prefix and code, then append these words. A reason without a row stays raw
-# ("Not started (<reason>)") so a new refusal is visible before it has words.
+# Q3=A: the HOST owns the owner-facing sentence for a REFUSED routing act: one factual PHRASE per typed reason (≤ 60 chars,
+# lower-case start, no codes, no trailing period) after the prefix its act and outcome give (routing_refusal_cause).
+# Receipts, System rows, the picker’s 409 toast (verbatim) and tool results (after the code) read this table.
+# An unmapped reason stays visible in raw form ("Not started (<reason>)").
 ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "workspace_unusable": "the working folder can't be used",
     "workspace_provisioning_failed": "no working folder could be created for the project",
@@ -623,6 +618,10 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "target_unspecified": "no destination was chosen",
     "invalid_project_id": "that project id is not valid",
     "target_not_found": "that project does not exist",
+    "turn_ended_unread": "the turn ended before reading this message",  # unanswered_owner_mail: the turn's own ending
+    "turn_stopped_before_finishing": "the turn was stopped before finishing",
+    "turn_ended_before_finishing": "the turn ended before finishing",
+    "turn_finished_without_reply": "the turn finished without replying to this message",
 }
 
 # Host refusals and relay answers stand in their source chat regardless of the task's room;
@@ -651,21 +650,19 @@ _LANDED_ROUTING_STATUSES = frozenset({"scheduled", "delivered", "read", "pending
 
 
 def routing_refusal_cause(action: str, status: str, reason: str, options: Any = None) -> str:
-    """The owner-facing sentence for one routing receipt; "" when the act landed
-    or when the picker keeps «Choose a target» (a refusal WITH options).
+    """The owner-facing sentence for one routing receipt; "" when the act landed or when the picker keeps «Choose a target» (a refusal WITH options).
 
-    The prefix states only what the act's outcome proves: an UNCONFIRMED act
-    reads "Not confirmed" whatever it was; a refused steer "Not delivered"; a
-    refused scope bind "Not moved"; every other refused act (promote, route,
-    skill repair) "Not started". An unconfirmed act with an unknown reason
-    reads as the honest "may or may not have started"; any other unknown reason
-    stays raw (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
+    The prefix states only what the act's outcome proves: an UNCONFIRMED act reads "Not confirmed" whatever it was;
+    a turn that took the message and ended without finishing "Not answered"; a refused steer "Not delivered"; a refused
+    scope bind "Not moved"; every other refused act "Not started". An unconfirmed act with an unknown reason reads as
+    the honest "may or may not have started"; any other unknown reason stays raw
+    (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
     status_text = str(status or "").strip()
     if status_text in _LANDED_ROUTING_STATUSES:
         return ""
     if status_text == "needs_manual_target" and isinstance(options, list) and options:
         return ""
-    prefix = "Not confirmed" if status_text == "unconfirmed" else {
+    prefix = {"unconfirmed": "Not confirmed", "unanswered": "Not answered"}.get(status_text) or {
         "steer_task": "Not delivered", "mailbox_delivery": "Not delivered", "ensure_project_scope": "Not moved",
     }.get(str(action or "").strip(), "Not started")
     reason_text = str(reason or "").strip()
@@ -757,6 +754,7 @@ TASK_CAUSE_PHRASES = {
     "budget_exhausted": "The task ran out of budget before it could finish cleanly",
     "billing_authority_unreadable": "Ouroboros could not read this task's billing authority, so it admitted no further paid call; budget exhaustion was not established",
     "control_authority_unreadable": "Ouroboros could not read a control this task needs before a call, so it admitted none; budget exhaustion was not established",
+    SAFETY_RECORD_UNWRITABLE: "This work's Safety record could not keep the objection a reading raised to a call, so the call did not run; budget exhaustion was not established",
     "billing_authority_refused": "This task's billing lineage was missing or not its own, so it admitted no further paid call; budget exhaustion was not established",
     # The other forced-finalization rails (outcomes.BEST_EFFORT_REASON_CODES, ACCEPTANCE_BYPASS_REASON_BY_RAIL keys):
     # the loop's typed reason_code when a limit ended it; each names only its limit, the status word says the rest.
@@ -801,9 +799,8 @@ TASK_CAUSE_PHRASES = {
     "configured_actor_first_refused": "First coding attempt: start refused.",
     "configured_actor_not_started": "First coding attempt did not start.",
     "delegated_custody_unreconciled": "Some delegated work was never reconciled.",
-    # The one non-reason-code key: the task-result FIELD terminal_plan_review_open
-    # (task_finalization.terminal_result_fields), a standing limitation of the
-    # answer rather than the thing that ended the task.
+    # The one non-reason-code key, a task-result FIELD (task_finalization.terminal_result_fields): a standing
+    # limitation of the answer rather than the thing that ended the task.
     "terminal_plan_review_open": "The plan review was still open when this answer was delivered",
     "child_results_deferred": "Some sub-task results were deferred instead of being folded into this answer",
     "tool_failure": "A tool this task used failed and nothing recovered it",
@@ -812,6 +809,7 @@ TASK_CAUSE_PHRASES = {
     "children_undecided": "Some finished sub-task results carry no recorded decision on how this answer used them.",
     "expected_output_ungrounded": "A retired check recorded no tool calls or structured answer; it does not assess the written result.",
     "residual_tool_errors_without_review": "Tool errors remain in the record.",
+    "dangerous_safety_return_overridden": "Ouroboros repeated a call the Safety Supervisor had read as DANGEROUS, and the host let it through.",
     "artifacts_unavailable": "Some result files are missing or could not be preserved.",
     "partial_result": "The result is partial; remaining work is described in task details.",
     "task_exception": "The task stopped on an internal error",

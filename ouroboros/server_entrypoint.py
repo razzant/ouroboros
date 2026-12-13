@@ -295,9 +295,18 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_close_admission_in_forked_child)
 
 
+def _main_port_address_rule() -> int:
+    """The address option of the main port, one rule for its probe and its bind so they agree. On Windows the
+    listener holds its address exclusively (``SO_EXCLUSIVEADDRUSE``, Winsock's ``~SO_REUSEADDR``): no other
+    socket binds it while the server runs. macOS and Linux keep ``SO_REUSEADDR``."""
+    from ouroboros import platform_layer
+
+    return getattr(socket, "SO_EXCLUSIVEADDRUSE", -5) if platform_layer.IS_WINDOWS else socket.SO_REUSEADDR
+
+
 def _can_bind_port(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, _main_port_address_rule(), 1)
         try:
             sock.bind((host, port))
         except OSError:
@@ -382,7 +391,7 @@ def bound_service_socket(drive_root: pathlib.Path, service: str, host: str, port
     sock = socket.socket(family, socket.SOCK_STREAM)
     binding = None
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, _main_port_address_rule() if service == "main" else socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
         address = sock.getsockname()
         if service in {"main", "host_service"}:

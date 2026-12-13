@@ -67,11 +67,8 @@ def input_from_context_plan(plan, *, model: str, selected_tools: list[dict],
                             output_allowance_tokens: int, messages: list[dict] | None = None,
                             tool_reader: bool = True) -> RealtimeInput:
     """Seal a complete ordinary projection; do not select a new mode, tools or window."""
-    if plan.core is None or not plan.core.memory_view_json:
+    if plan.core is None or plan.core.memory_view is None:
         raise RealtimeSetupError("missing_memory_view", "the ordinary host capture must include MemoryViewSnapshot")
-    from ouroboros.memory_view import snapshot_from_json
-
-    snapshot_from_json(plan.core.memory_view_json)  # malformed captures are not whole-view evidence
     if plan.initial_mode not in {"max", "low", "nano"}:
         raise RealtimeSetupError("context_mode", "the host must select an ordinary context mode")
     if plan.initial_mode == "nano" and plan.nano_projection is None:
@@ -85,12 +82,14 @@ def input_from_context_plan(plan, *, model: str, selected_tools: list[dict],
     if type(output_allowance_tokens) is not int or output_allowance_tokens < 1:
         raise RealtimeSetupError("output_allowance", "the host must supply its positive output allowance")
     from ouroboros.llm_messages import project_wire_messages
+    from ouroboros.memory_view_job import view_sha256
+
     return RealtimeInput(
         model=model, messages_json=canonical_json(
             project_wire_messages(plan.messages_for(plan.initial_mode) if messages is None else messages)),
         tools_json=canonical_json(selected_tools), output_allowance_tokens=output_allowance_tokens,
         mode=plan.initial_mode, core_sha256=plan.core_sha256,
-        memory_view_sha256=sha256(plan.core.memory_view_json),
+        memory_view_sha256=view_sha256(plan.core.memory_view),
     )
 
 

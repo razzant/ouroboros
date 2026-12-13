@@ -662,12 +662,25 @@ function bindMarkdownScrollers(rootEl, selectors, bindings = null, marker = '') 
     const existing = bindings?.get(rootEl);
     if (existing) return existing;
     const tracked = new Map();
+    // A box resized or scrolled has its overflow measured and marked on its frame, once (where there are frames).
+    // Measured inside the observer's delivery, WebKit lays out the scrollbar the box just gained: the row it sits in grows
+    // after the reading owner heard it in that delivery (a ResizeObserver loop, the line read kept a frame late). Laid out
+    // inside its scroll event, WebKit can drop that box's own scroll anchoring.
+    const due = new Set();
+    let dueFrame = null, focusFrame = null;
     const hostOf = (target) => tracked.has(target) ? target
         : selectors.map((sel) => target?.closest?.(sel)).find((host) => host && tracked.has(host)) || null;
-    const sizes = new ResizeObserver((entries) => {
-        const due = new Set(entries.map((entry) => hostOf(entry.target)).filter(Boolean));
-        [...due].map(measureOverflow).filter(Boolean).forEach(applyOverflow);
-    });
+    const markDue = () => {
+        dueFrame = null;
+        const boxes = [...due].filter((el) => tracked.has(el));
+        due.clear();
+        boxes.map(measureOverflow).filter(Boolean).forEach(applyOverflow);
+    };
+    const mark = (boxes) => {
+        for (const el of boxes) due.add(el);
+        if (due.size) dueFrame ??= globalThis.requestAnimationFrame?.(markDue) ?? markDue();
+    };
+    const sizes = new ResizeObserver((entries) => mark(entries.map((entry) => hostOf(entry.target)).filter(Boolean)));
     const observe = (el) => {
         const child = el.firstElementChild || null;
         if (tracked.has(el)) {
@@ -698,8 +711,7 @@ function bindMarkdownScrollers(rootEl, selectors, bindings = null, marker = '') 
         }
     }) : null;
     writes?.observe(rootEl, { childList: true, subtree: true, attributeFilter: SCROLL_ATTRS });
-    const onScroll = (event) => { if (tracked.has(event?.target)) markOverflow(event.target); };
-    let focusFrame = null;
+    const onScroll = ({ target } = {}) => { if (tracked.has(target)) mark([target]); };
     const onFocus = (event) => {
         const row = event.target;
         const scroller = hostOf(row);
@@ -716,8 +728,11 @@ function bindMarkdownScrollers(rootEl, selectors, bindings = null, marker = '') 
     rootEl.addEventListener?.('focusin', onFocus);
     const dispose = () => {
         if (bindings && bindings.get(rootEl) !== dispose) return;
+        // A frame still due lets its boxes go unmeasured.
+        for (const frame of [dueFrame, focusFrame]) if (frame != null) globalThis.cancelAnimationFrame?.(frame);
+        dueFrame = null;
+        due.clear();
         bindings?.delete(rootEl); sizes.disconnect(); writes?.disconnect(); tracked.clear();
-        if (focusFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(focusFrame);
         rootEl.removeEventListener?.('scroll', onScroll, true);
         rootEl.removeEventListener?.('focusin', onFocus);
         if (marker) rootEl.removeAttribute?.(marker);

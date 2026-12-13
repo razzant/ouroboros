@@ -73,11 +73,13 @@ test('a failed read says so in owner words, the browser\'s transport text never 
     assert.match(refused.commits.textContent, /could not be read\. Git log API error 500/, 'a server answer keeps its own words');
 });
 
-test('official releases are rows without a Restore; none yet says how to load them', (t) => {
+test('official releases are rows without a Restore; an unread list offers a check, a read empty one says so', (t) => {
     const view = list(t, answer({}));
+    view.versions.renderReleases(undefined);  // no `official_tags` in the answer: nobody read the list
+    assert.equal(view.releases.textContent, 'Run a check to load official releases.');
     view.versions.renderReleases([{ tag: 'v7.9.0', sha: 'f'.repeat(40) }]);
     assert.equal(view.releases.querySelectorAll('.updates-restore-row').length, 1);
     assert.equal(view.releases.querySelector('button'), null);
-    view.versions.renderReleases([]);
-    assert.match(view.releases.textContent, /Run a check to load official releases\./);
+    view.versions.renderReleases([]);  // read, and it holds no release
+    assert.equal(view.releases.textContent, 'No official releases found.');
 });

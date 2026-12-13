@@ -124,14 +124,19 @@ def _clear_kept_summary(data_root: Any, summary: Dict[str, Any]) -> Dict[str, An
 
 
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
-                         git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                         marker: Dict[str, Any], home: pathlib.Path, *, local_git: bool) -> Dict[str, Any]:
     """Release a captured copy, and its seat's scratch (``session_scratch.release_seat_scratch``), unless the owner
-    keeps its task (``owner_keep``): the receipt stands either way, a kept copy goes at a later pass. Seat-locked."""
+    keeps its task (``owner_keep``): the receipt stands either way, a kept copy goes at a later pass. A local Git
+    seat's residual capture runs first, so the files its patch rules left out reach the task's container; it is best
+    effort: what it does not save goes with the copy, as before that capture existed. Seat-locked."""
     from ouroboros.owner_keep import gate
     from ouroboros.session_scratch import release_seat_scratch
+    from ouroboros.workspace_residual import prepare_review_seat_release
 
     with gate(data_root, task_id, timeout_sec=0) as why:
-        released = summary if why else _release_area(area, summary, git)
+        if not why and local_git:
+            prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker, receipt=summary)
+        released = summary if why else _release_area(area, summary, marker.get("git"))
         if not (why or "cleanup_error" in released):
             released = _clear_kept_summary(data_root, released)
             release_seat_scratch(data_root, task_id, area.parent)
@@ -580,7 +585,7 @@ def checking_instructions(area: str, source: Mapping[str, Any], root: str = "", 
         f"reproductions) under {EVIDENCE_DIRNAME}/ in your {place}: the host retains {kept} as evidence "
         f"before releasing or refreshing the {place}. Disposable process state (virtual environments, dependency "
         "installs, caches, test scratch, package-manager temporaries) goes outside every Git working tree "
-        f"({scratch_fact(granted=scratch)}). Do not "
+        f"({scratch_fact(granted=scratch, remote=remote)}). Do not "
         "write the original root or any other project; full access, where granted, is not an OS sandbox."
     )
 
@@ -819,8 +824,10 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
         return prior if prior.get("status") in _RECEIPTED else {
             "status": "capture_failed", "area": str(area), "error": "the checking copy no longer belongs to this operation"}
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
+    local_git = source.get("kind") == "git_tree" and not physical.get("remote")
     if prior.get("status") in _RECEIPTED:
-        return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
+        return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker, home,
+                                                                      local_git=local_git)
     if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too
         return {"status": "capture_failed", "area": str(area),
                 "error": "checking area was replaced by a symlink; target was not read"}
@@ -882,7 +889,8 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
 
             _force_rmtree(evidence)  # copies keep read-only modes, which Windows refuses to unlink
         return {"status": "capture_failed", "area": str(area), "error": f"{type(exc).__name__}: {exc}"}
-    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
+    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker, home,
+                                                                              local_git=local_git)
 
 
 def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:
@@ -1052,7 +1060,8 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     be made never fall back to running in the author's root or to read-only.
     ``thread_seat`` names a sticky thread's persistent clone instead (its turns
     carry no execution root: the thread owns it). A run seat on ``route_id`` gets the
-    scratch and download-cache folders its engine negotiates (``seat_service_directories``).
+    scratch and download-cache folders its engine negotiates (``seat_service_directories``); a failed
+    preparation it could have used (``seat_usable_service``) joins ``delivery_facts`` by its bare code (``service_gap``).
     A new copy's ``allocation`` enters the caller's ``facts`` at once and the binding returned.
     """
     from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
@@ -1099,15 +1108,23 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
         except (CheckingAreaUnavailable, OSError) as exc:
             raise ReviewRouteUnavailable(f"private checking copy unavailable: {exc}",
                                          code="review_checking_copy_unavailable") from exc
-    from ouroboros.review_session_preparation import seat_environment_facts, seat_service_directories
+    from ouroboros.review_session_preparation import (
+        seat_environment_facts,
+        seat_service_directories,
+        seat_usable_service,
+    )
+    from ouroboros.workspace_preflight import preparation_failure
 
     service = seat_service_directories(gateway, route_id, shape, custody_drive, task_id, operation_id, area, thread_seat)
+    words = seat_usable_service(service, gateway)  # its words and its gap name only what it can use on its host
+    if delivery_facts is not None and (gap := preparation_failure(words.limitation)):
+        delivery_facts["service_gap"] = gap
     execution = {"isolation": "live", "delegated": True, "workspaceRoot": area,
                  **({"workspaceKind": "directory"} if source.get("kind") != "git_tree" else {}),
                  **({"auxiliaryWritableRoots": list(service.roots)} if service.roots else {})}
-    instructions = (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), service.scratch,
+    instructions = (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), words.scratch,
                                                                         remote=remote)
-                    + seat_environment_facts(area, source, custody_drive, service))
+                    + seat_environment_facts(area, source, custody_drive, words, remote=remote))
     if sources := source.get("plan_attachment_sources"):
         from ouroboros.tools.plan_evidence import checking_attachment_delivery
 

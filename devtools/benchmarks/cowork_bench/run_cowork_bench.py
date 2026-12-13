@@ -58,6 +58,7 @@ from devtools.benchmarks.cowork_bench.official_receipt import read_linked_runtim
 from devtools.benchmarks.cowork_bench.resource_limits import LABEL_KEY, prepare_resource_env
 from ouroboros.platform_layer import kill_process_group_id, terminate_process_group_id
 from ouroboros.process_custody import spawn_supervised
+from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS
 
 BENCHMARK = "cowork_bench"
 ENGINE = "ouroboros"
@@ -106,7 +107,8 @@ def render_settings(template: dict[str, Any], args: argparse.Namespace) -> tuple
     Returns ``(settings, fixed_model_actor)``; the actor snapshot is compiled from the SAME
     mapping the container receives, so the manifest cannot name a model the run did not use.
     """
-    settings = {key: value for key, value in template.items() if not key.endswith("_API_KEY")}
+    settings = {key: value for key, value in template.items()
+                if not key.endswith("_API_KEY") and key not in ROUTE_CREDENTIAL_SETTING_KEYS}
     actor = fixed_model_actor_snapshot(
         args.model, review_slots=args.review_slots, review_effort=args.review_effort, target=settings
     )
@@ -941,8 +943,11 @@ def main(argv: list[str] | None = None) -> int:
             (bench_dir / "configs" / CONFIG_NAME).read_bytes()
         ).hexdigest()
         campaign_path = assert_outside_repo(pathlib.Path(args.campaign_file).expanduser(), args.repo_dir)
+        # The runner gets no provider key or connection row of this shell: the one credential is the
+        # selected OpenRouter key, which reaches the server only through the secret settings file.
         run_env = {key: value for key, value in os.environ.items()
-                   if key not in {args.api_key_env, "LLM_API_KEY", "MODEL_API_KEY"}}
+                   if key not in {args.api_key_env, "LLM_API_KEY", "MODEL_API_KEY"}
+                   and key not in ROUTE_CREDENTIAL_SETTING_KEYS}
         run_env.update({
             "DOCKER_HOST": args.docker_host, "IMAGE": args.image_id, "AGENT_ENTRY": "main_ouroboros.py",
             "AGENT_PHASE_AWARE": "1", "MODEL_PROVIDER": ENGINE, "MODEL_NAME": args.model, "LLM_MODEL": args.model,

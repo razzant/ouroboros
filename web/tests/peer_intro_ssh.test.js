@@ -425,6 +425,60 @@ test('an unreachable letters door there is named as that door, never as Ouroboro
     assert.match(open, /data-own-act="reconnect"/, 'Reconnect stays for when it is back');
 });
 
+test('a forward list the Windows audit could not confirm is not called the SSH config adding forwards', () => {
+    const failed = (subreason, detail) => channelStatusWords(placeOf({ link: linkRaw({ channel: channel({ state: 'failed',
+        reason: 'ssh_config_forwards', subreason, detail }) }) }));
+    const unconfirmed = failed('forwards_unconfirmed', 'could not confirm the forward list: debug1: Local forwarding listening on 127.0.0.1 port 50111 (IPv4)');
+    assert.equal(unconfirmed.word, 'SSH forwards unconfirmed');
+    assert.match(unconfirmed.detail, /^could not confirm the forward list/);
+    assert.equal(failed('verbose_audit', 'debug1: Local connections to LOCALHOST:1080 forwarded to remote address socks:0').word,
+        'SSH config adds forwards');
+});
+
+test('a link to a Windows computer: its refusals in the owner\'s words, in the sheet and on its row', () => {
+    for (const [code, status, own] of [
+        ['remote_shell_unsupported', 422, /^SSH on win-pc opens Git Bash.*cmd\.exe or PowerShell/],
+        ['peer_cert_mismatch', 502, /^The letters door on win-pc has another certificate.*Introduce that Ouroboros again\.$/],
+        ['peer_door_tls_invalid', 503, /letters door/],
+        ['forwarding_refused', 502, /AllowTcpForwarding or AllowStreamLocalForwarding/],
+        ['peer_door_unsupported', 501, /another computer/],
+    ]) {
+        const words = (extra = {}) => introFailure(refusal(status, code, extra), { alias: 'win-pc' });
+        assert.match(words(), own, code);
+        assert.equal(words({ detail: 'What the server found.' }), 'What the server found.', `${code}: the server\'s own sentence first`);
+        assert.doesNotMatch(words(), /macOS or Linux|Unix-socket|start Connect from/, code);
+    }
+    const failed = (reason, subreason = '', detail = '') => channelStatusWords(placeOf({ link: linkRaw({ channel: channel({ state: 'failed',
+        reason, subreason, detail }) }) }));
+    assert.equal(failed('forwarding_refused', 'return_port_refused').word, 'SSH forwarding refused');
+    const changed = failed('peer_cert_mismatch', '', 'raw');
+    assert.deepEqual([changed.word, changed.next, changed.tone, changed.detail],
+        ['Letters door on box-dev has another certificate', 'Introduce that Ouroboros again.', 'error', 'raw']);
+    const exposed = failed('session_closed', 'gateway_ports_exposed', 'port 40123 is not proven to listen on loopback only');
+    assert.equal(exposed.word, 'Return port may be open to the network');
+    assert.match(exposed.next, /GatewayPorts no.*box-dev/);
+    assert.equal(failed('session_closed', 'channel_return_unverified').word, 'Return path not verified');
+    assert.equal(failed('session_closed', 'peer_door_tls_invalid').word, 'The key of this computer’s letters door cannot be used');
+    assert.equal(failed('session_closed', 'peer_door_bind_failed').word, 'Letters door not running');
+    // The host's door took another port and could not be asked for it: what to do is the server's sentence.
+    const unasked = failed('remote_door_unreachable', 'remote_shell_unsupported', 'SSH on box-dev opens Git Bash.');
+    assert.deepEqual([unasked.word, unasked.next, unasked.detail], ['Letters door on box-dev unreachable', 'SSH on box-dev opens Git Bash.', '']);
+});
+
+for (const [status, code] of [[502, 'peer_cert_mismatch'], [503, 'peer_door_tls_invalid'], [503, 'peer_door_bind_failed'],
+    [422, 'remote_shell_unsupported']]) {
+    test(`Connect refused with ${code} created nothing: the entered form and Connect stay`, async (t) => {
+        const view = sheetPage(t), url = '/api/peer-links/connect-ssh';
+        view.env.routes.set(url, json(status, { error: code, refusal_code: code }));
+        await readyToConnect(t, view, { api: { connectSsh } });
+        await view.press('[data-intro-go]');
+        assert.equal(view.control('[data-intro-ssh]').getAttribute('value'), 'box-dev');
+        assert.equal(view.control('[data-intro-go]').disabled, false);
+        assert.doesNotMatch(view.html(), /Could not confirm whether the link was created/);
+        assert.deepEqual(view.env.calls, [url]);
+    });
+}
+
 test('this computer\'s letters door that did not start says so with the host\'s error behind Details, never Reachability unknown', () => {
     for (const role of ['opener', 'receiver']) {
         const place = placeOf({ link: linkRaw({ channel_role: role, ssh_alias: role === 'opener' ? 'box-dev' : '',
@@ -1778,4 +1832,24 @@ test('C5: a lost Connect reply recovered by its attempt ID ends with no Circles 
     assert.deepEqual(changed, ['p-velm']);
     assert.equal(refreshes, 0, 'a closed sheet does not refresh Circles');
     assert.equal(view.sheet(), null);
+});
+
+test('gateway_ports_exposed on Connect stays on the form with the refusal and refreshes Circles for the pending row', async (t) => {
+    const view = sheetPage(t), url = '/api/peer-links/connect-ssh';
+    view.env.routes.set(url, json(409, {
+        error: 'gateway_ports_exposed',
+        refusal_code: 'gateway_ports_exposed',
+        detail: 'The return port on box-dev may be open to the network, so SSH was stopped. Set GatewayPorts no for the SSH server on box-dev, then try again.',
+        ssh_detail: 'port 40123 is not proven to listen on loopback only; nothing was dialled',
+    }));
+    let refreshes = 0;
+    const sheet = await readyToConnect(t, view, { api: { connectSsh }, refresh: () => { refreshes += 1; } });
+    await view.press('[data-intro-go]');
+    assert.equal(sheet.closed, false);
+    assert.equal(view.sheet().querySelector('[role="dialog"]').dataset.step, 'compose');
+    assert.match(view.html(), /GatewayPorts no for the SSH server on box-dev/);
+    assert.match(view.sheet().querySelector('[data-intro-error-detail]').querySelector('.ui-result-details').textContent, /40123/);
+    assert.equal(refreshes, 1);
+    assert.match(introFailure(refusal(409, 'gateway_ports_exposed'), { alias: 'win-pc' }), /GatewayPorts no.*win-pc/);
+    sheet.close();
 });

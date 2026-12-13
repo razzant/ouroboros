@@ -767,12 +767,15 @@ textarea::placeholder {
 }
 
 /* One equivalent row per agent family (docs/DESIGN.md §6): name, purpose and status on the left, its own action
-   docked right, never wrapped under the text; no family is laid out differently for being first. The list's own
-   width picks the columns: two equal ones where two rows fit side by side, else one (the card never fits three). */
+   docked right, moving below the words where a narrow list or the picker row needs it; no family is laid out
+   differently for being first. The list's own width picks the columns: two equal ones where two rows fit side by
+   side, else one (the card never fits three). auto-fill, not auto-fit: older WebKit collapses an inline-size query
+   container's auto-fit tracks to zero, so the rows overlap (WebKit bug 256047, #5348); with at least four rows and
+   at most two tracks both lay out alike. */
 .agent-family-list {
   container: agentlist / inline-size;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
   gap: 6px;
   margin-top: 10px;
 }

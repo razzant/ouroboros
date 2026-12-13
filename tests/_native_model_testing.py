@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import context, fallback_cooldown, loop, model_wait, usage_accounting as ua
+from ouroboros import context, loop, model_wait, usage_accounting as ua
 from ouroboros import llm_claudexor as transport
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.llm import LLMClient
@@ -38,6 +38,26 @@ def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, p
         "cost": {"knowledge": knowledge, "cashUsd": cash, "estimatedUsd": None, "valuationUsd": 12.5,
                  "valuationKnowledge": "exact", "billing": "unknown", "source": "provider", "provenance": ["fixture"]},
         "appliedOptions": {"reasoningEffort": "high"}, "problem": problem}
+
+
+def receipt(preference="standard", native="default", observed="standard"):
+    return {"requested": preference, "submitted": preference, "submittedNative": native,
+            "observed": observed, "observedNative": [native], "reason": None,
+            "source": "codex.service_tier"}
+
+
+def refusal(preference="economy", reason="capacity"):
+    # Claudexor 6.2.0's emptyModelResult + processingAdmissionProblem after a non-OK POST.
+    refused = result(outcome="failed", route={**ROUTE, "model": None})
+    native = {"economy": "flex", "fast": "priority", "ultrafast": "ultrafast"}[preference]
+    return {**refused, "message": None, "appliedOptions": {}, "usage": dict.fromkeys(refused["usage"]),
+            "cost": {**refused["cost"], "valuationUsd": None, "valuationKnowledge": "unknown"},
+            "processing": {**receipt(preference, native, "unknown"), "observedNative": []},
+            "problem": {"code": "processing_unavailable", "message": "Engine refused processing",
+                "context": {"httpStatus": 429 if reason == "capacity" else 400,
+                    "vendorCode": "resource_unavailable" if reason == "capacity" else "unsupported_parameter",
+                    "parameter": "service_tier", "generationStarted": False,
+                    "processingFallback": "standard", "processingRefusal": reason}}}
 
 
 class Gateway:
@@ -255,7 +275,6 @@ def _capacity_main(monkeypatch, ctx, owner, *, fallback_window, third=False):
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"] if third else ["account-b"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
 
     def route_evidence(task, **_kwargs):
         role = task["model_role"]

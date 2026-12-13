@@ -2,8 +2,7 @@
 can give one (macOS APFS ``clonefile(2)``, Linux ``FICLONE`` on Btrfs and reflink-enabled XFS); any
 other platform, filesystem or volume boundary answers ``False`` and the caller streams a copy as before.
 Never a hard link: an in-place write to the source would change the stored result, while a clone
-diverges at the first write to either side. ``clone_bytes`` stands in for a streamed write (bytes alone, its
-caller verifies them; ``private_clones`` until then). ``clone_or_copy2`` is ``shutil.copy2`` over it, for a folder
+diverges at the first write to either side. ``clone_or_copy2`` is ``shutil.copy2`` over it, for a folder
 that is read rather than kept: APFS leaves a clone's may-share mark on the source too, even after its peer
 is gone, so the floor asks a marked file whether a full clone still lives (``_clone_lives``) and the mark
 alone decides only where the system cannot say. Where compression is supported, read-only lineage staging streams
@@ -15,18 +14,20 @@ names this module's exception)."""
 from __future__ import annotations
 
 import contextlib
-import errno
 import os
 import pathlib
 import shutil
 import stat
 import subprocess
 import sys
-import time
 import zlib
-from typing import Any, Callable, Optional
+from contextlib import nullcontext
+from hashlib import sha256
+from typing import Any, Callable, Dict, Optional
 
+from ouroboros.platform_file_rename import publish_exclusive
 from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling, is_atomic_temp
+from ouroboros.utils import file_identity
 
 _FICLONE = 0x40049409  # _IOW(0x94, 9, int), <linux/fs.h>
 FLOOR_BYTES = 64 * 1024  # under it a file gains little and costs one rewrite (decmpfs blocks, FSEvents)
@@ -40,10 +41,6 @@ _SIBLING_TAG = "decmpfs"  # the compression sibling's own tag inside the atomic 
 _SF_DATALESS = 0x40000000  # <sys/stat.h>: an evicted (File Provider) file; reading it would download it
 _UTILITY_DISK = ("/usr/sbin/taskpolicy", "-d", "utility")  # a program run at the utility disk tier (macOS)
 _REFUSES_TIMES = stat.UF_IMMUTABLE | stat.UF_APPEND | stat.SF_IMMUTABLE | stat.SF_APPEND
-_XATTR_NOFOLLOW = 0x0001  # <sys/xattr.h>
-_PROVENANCE = b"com.apple.provenance"  # the system's own mark on what a process writes, a streamed copy included
-_UF_SETTABLE = 0x0000FFFF  # <sys/stat.h>: the flags a file's owner may change (hidden, tracked, no-dump...)
-_ACL_TYPE_EXTENDED = 0x00000100  # <sys/acl.h>: the macOS ACL
 
 
 def clone_file(source: pathlib.Path, destination: pathlib.Path) -> bool:
@@ -84,267 +81,6 @@ def clone_or_copy2(source: Any, destination: Any) -> Any:
         shutil.copystat(source, destination)
         return destination
     return shutil.copy2(source, destination)
-
-
-def clone_supported() -> bool:
-    """Whether ``clone_bytes`` clones here and a capture clones an unchanged source (``private_clones``): macOS, where
-    APFS ``clonefile`` clones a file by name, never opening it, and Linux, where ``FICLONE`` reads a descriptor of the
-    source, so a capture's helper process opens it (``_FirstClones``); a source's entry is checked through its held
-    folder (``confined_files``). Windows holds none: there a caller streams its copy without opening, statting or
-    staging anything for a clone."""
-    from ouroboros.confined_files import POSIX_CONFINED
-
-    return POSIX_CONFINED and (sys.platform == "darwin" or sys.platform.startswith("linux"))
-
-
-def clone_bytes(source: pathlib.Path, destination: pathlib.Path, mode: int) -> bool:
-    """DESTINATION (which must not exist) as a clone of SOURCE's bytes alone, as a streamed write there leaves them:
-    permission bits MODE, its own times, the ACL its folder passes on (no ``CLONE_ACL``), and none of SOURCE's
-    extended attributes, its resource fork included, or of the flags a file's owner sets, such as hidden (macOS keeps
-    ``com.apple.provenance``, the system's mark on what this process writes; a compressed file keeps its flag and its
-    own storage, which is never listed, so its data stays whole). ``False``, with nothing left at DESTINATION, where
-    ``clone_supported`` says no, ``clone_file`` cannot clone or an attribute or flag will not go; for a SOURCE whose
-    entry in its held folder (read never through a link) is no regular file, is evicted (a read would download it)
-    or has a name ending in ``-shm``, which may be a WAL index (telling one, ``store.is_wal_index``, reads its
-    sibling's header); and for a clone that is no regular file, is evicted or holds a SQLite database: these
-    stream. On macOS SOURCE itself is never opened here, so no descriptor of a store file is closed under its locks
-    (sqlite.org howtocorrupt §2.2), a live WAL index reached by another name (a hard link) included: ``clonefile``
-    clones it by name, and every check of its bytes reads the clone, a new file no connection of this process holds
-    (``_plain_clone``). Linux ``FICLONE`` opens SOURCE here, so there SOURCE is a file this process made (a capture's
-    private clone): a folder's file is cloned in the capture's helper process (``private_clones``).
-    ``artifacts.copy_artifact_file`` keeps a source's metadata, as a copy of its callers' own files should; this
-    stands for an engine's stream of a run's file, so the clone and that stream leave the same file."""
-    from ouroboros.confined_files import ConfinedDirectory
-
-    if not clone_supported():
-        return False
-    source = pathlib.Path(source)
-    try:
-        with ConfinedDirectory(source.parent, search_only=True) as folder:
-            info = os.stat(source.name, dir_fd=folder.handle, follow_symlinks=False)
-        if (not stat.S_ISREG(info.st_mode) or getattr(info, "st_flags", 0) & _SF_DATALESS
-                or source.name[-4:].casefold() == "-shm" or not clone_file(source, destination)):
-            return False
-    except OSError:
-        return False
-    try:
-        os.chmod(destination, mode)  # first: a macOS clone is born with SOURCE's mode
-        if not _plain_clone(destination):
-            raise OSError("the clone is no regular file's bytes, or a SQLite database's")
-        if sys.platform == "darwin":
-            _drop_extended_attributes(destination)
-            flags = getattr(os.lstat(destination), "st_flags", 0)  # clonefile copies them; a streamed write has none
-            if flags & _UF_SETTABLE & ~stat.UF_COMPRESSED:
-                os.lchflags(destination, (flags & ~_UF_SETTABLE) | (flags & stat.UF_COMPRESSED))
-    except OSError:
-        destination.unlink(missing_ok=True)
-        return False
-    return True
-
-
-def _plain_clone(path: pathlib.Path) -> bool:
-    """Whether the clone at PATH is a regular file, not evicted, that holds no SQLite database. Opened non-blocking and
-    never through a link; it is a file this process made, so closing its descriptor releases no store's lock."""
-    reader = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    try:
-        info = os.fstat(reader)
-        return (stat.S_ISREG(info.st_mode) and not getattr(info, "st_flags", 0) & _SF_DATALESS
-                and os.pread(reader, 16, 0) != b"SQLite format 3\x00")
-    finally:
-        os.close(reader)
-
-
-def clone_privately(source: pathlib.Path, destination: pathlib.Path) -> bool:
-    """macOS: ``clone_bytes`` at mode 0600 with no access-control entry in force, for bytes not yet verified (a
-    capture's first clone, ``private_clones``); ``False`` elsewhere and where DESTINATION's folder carries an ACL (a
-    clone made there inherits its entries, a mode leaves them in force). Until it returns, the clone has SOURCE's
-    mode: only a folder no other user may enter keeps those bytes from them at birth."""
-    try:
-        if sys.platform != "darwin" or _carries_acl(destination.parent):
-            return False
-    except OSError:
-        return False
-    return clone_bytes(source, destination, 0o600)
-
-
-# Linux FICLONE refusals that hold for every file between the same two devices: the filesystem cannot clone, or not
-# across them. A capture asks its helper no more between those devices; any other refusal is that file's own.
-_CLONE_UNSUPPORTED = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.ENOTTY, errno.ENOSYS})
-# The capture helper's program (``_FirstClones``), run ``-I -S``: standard library only, so that process imports no part
-# of Ouroboros and holds no store or lock. A request line is a source's and its clone's names as hex of their bytes;
-# the source is opened non-blocking and never through a link, the clone made 0600 under a new name. The answer is 0 for
-# a clone or the refusal's errno, and a refused clone is removed. EOF on its input ends it.
-_CLONE_WORKER = rf"""
-import errno, fcntl, os, stat, sys
-for line in sys.stdin.buffer:
-    source, clone = (bytes.fromhex(part.decode("ascii")) for part in line.split())
-    try:
-        reader = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        try:
-            code = 0 if stat.S_ISREG(os.fstat(reader).st_mode) else errno.EINVAL
-            if not code:
-                writer = os.open(clone, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-                try:
-                    fcntl.ioctl(writer, {_FICLONE}, reader)
-                except OSError as exc:
-                    code = exc.errno or errno.EIO
-                finally:
-                    os.close(writer)
-                if code:
-                    os.unlink(clone)
-        finally:
-            os.close(reader)
-    except OSError as exc:
-        code = exc.errno or errno.EIO
-    sys.stdout.buffer.write(b"%d\n" % code)
-    sys.stdout.buffer.flush()
-"""
-
-
-@contextlib.contextmanager
-def private_clones():
-    """A capture's first clones for its context, a callable with ``clone_privately``'s contract: None where none is
-    made (``clone_supported``); ``clone_privately`` on macOS; on Linux ``_FirstClones``, whose helper the context
-    ends. A call that raises may leave that helper writing into DESTINATION's folder, which its caller then keeps."""
-    if not clone_supported():
-        yield None
-    elif sys.platform == "darwin":
-        yield clone_privately
-    else:
-        first = _FirstClones()
-        try:
-            yield first
-        finally:
-            first.end()
-
-
-class _FirstClones:
-    """Linux: a capture's first clones, made in one helper process (``_CLONE_WORKER``) started at the first request and
-    ended with the capture. ``FICLONE`` reads a descriptor of its source, and closing a descriptor of a file drops every
-    POSIX lock this process holds on it: a folder's file may be another name of a live WAL index whose read marks a
-    connection here holds (a hard link, a bind mount; sqlite.org howtocorrupt §2.2), so this process never opens one.
-    It reads only the source entry's device and checks the clone, a file the helper made (``_plain_clone``). A
-    ``-shm`` name is never asked, nor two devices after a refusal that holds for every file between them
-    (``_CLONE_UNSUPPORTED``). No answer within ``ARTIFACT_CLONE_REPLY_SEC`` of a request (its write to a helper that
-    does not read included), an exit or a failed start ends the helper, killed and then waited for with no bound
-    before its clone is removed (an end that fails raises, and the capture's context ends it again); the rest of the
-    capture streams."""
-
-    def __init__(self):
-        self.process, self.failed, self.unsupported = None, False, set()
-
-    def __call__(self, source: pathlib.Path, destination: pathlib.Path) -> bool:
-        source, destination = pathlib.Path(source), pathlib.Path(destination)
-        if self.failed or source.name[-4:].casefold() == "-shm":
-            return False
-        try:
-            devices = (os.lstat(source).st_dev, os.lstat(destination.parent).st_dev)
-        except OSError:
-            return False
-        if devices in self.unsupported:
-            return False
-        try:
-            answer = self._ask(source, destination)
-        except BaseException as exc:
-            self.failed = True
-            self.end()  # first: the helper may still write into DESTINATION until its end
-            if not isinstance(exc, Exception):
-                raise
-            answer = None
-        if answer in _CLONE_UNSUPPORTED:
-            self.unsupported.add(devices)
-        if answer == 0:
-            try:
-                os.chmod(destination, 0o600)  # exactly, whatever this process's umask left of the helper's 0600
-                if _plain_clone(destination):
-                    return True
-            except OSError:
-                pass
-        with contextlib.suppress(OSError):  # the helper is past this request or ended
-            destination.unlink(missing_ok=True)
-        return False
-
-    def _ask(self, source: pathlib.Path, destination: pathlib.Path) -> int:
-        import selectors
-
-        from ouroboros.runtime_limits import ARTIFACT_CLONE_REPLY_SEC
-
-        if self.process is None:
-            if getattr(sys, "frozen", False):  # a frozen launcher's executable is no Python (launcher_bootstrap)
-                raise OSError("no interpreter for the clone helper")
-            self.process = subprocess.Popen([sys.executable, "-I", "-S", "-c", _CLONE_WORKER], stdin=subprocess.PIPE,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            os.set_blocking(self.process.stdin.fileno(), False)  # a request longer than its pipe waits within the bound
-        request = b"%s %s\n" % tuple(os.fsencode(path).hex().encode() for path in (source, destination))
-        answer, deadline = b"", time.monotonic() + ARTIFACT_CLONE_REPLY_SEC
-        with selectors.DefaultSelector() as channel:  # one bound for request and answer; no FD_SETSIZE ceiling
-            channel.register(self.process.stdin, selectors.EVENT_WRITE)
-            channel.register(self.process.stdout, selectors.EVENT_READ)
-            while not answer.endswith(b"\n"):
-                ready = channel.select(max(0.0, deadline - time.monotonic()))
-                if not ready:
-                    raise TimeoutError("the clone helper gave no answer in time")
-                for key, _events in ready:
-                    if key.fileobj is self.process.stdin:  # a write that finds no room raises: the capture streams
-                        request = request[os.write(key.fd, request):]
-                        if not request:
-                            channel.unregister(self.process.stdin)
-                    elif chunk := os.read(key.fd, 16):
-                        answer += chunk
-                    else:
-                        raise EOFError("the clone helper exited")
-        return int(answer)
-
-    def end(self) -> None:
-        """Kill the helper, idle between requests or past an answer, and wait for its end with no bound; it is
-        forgotten only once ended, so an interrupted wait is waited for again at the capture's end."""
-        if self.process is not None:
-            self.process.kill()
-            self.process.wait()
-            process, self.process = self.process, None
-            with contextlib.suppress(OSError):  # a request it never read
-                process.stdin.close()
-            process.stdout.close()
-
-
-def _carries_acl(path: pathlib.Path) -> bool:
-    """macOS: whether PATH carries an access-control list (``acl_get_link_np`` answers ENOENT for none)."""
-    import ctypes
-    import errno
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    get_acl, free_acl = libc.acl_get_link_np, libc.acl_free
-    get_acl.argtypes, get_acl.restype = (ctypes.c_char_p, ctypes.c_int), ctypes.c_void_p
-    free_acl.argtypes = (ctypes.c_void_p,)
-    acl = get_acl(os.fsencode(path), _ACL_TYPE_EXTENDED)
-    if acl:
-        free_acl(acl)
-        return True
-    if ctypes.get_errno() == errno.ENOENT:
-        return False
-    raise OSError(ctypes.get_errno(), "the folder's access-control list could not be read", str(path))
-
-
-def _drop_extended_attributes(path: pathlib.Path) -> None:
-    """macOS: remove every extended attribute ``listxattr`` names on PATH but ``com.apple.provenance``. Without
-    ``XATTR_SHOWCOMPRESSION`` the listing leaves out a compressed file's ``com.apple.decmpfs`` and resource fork.
-    A listing or a removal the system refuses raises."""
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    listxattr, removexattr = libc.listxattr, libc.removexattr
-    listxattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int)
-    listxattr.restype = ctypes.c_ssize_t
-    removexattr.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
-    removexattr.restype = ctypes.c_int
-    name = os.fsencode(path)
-    size = listxattr(name, None, 0, _XATTR_NOFOLLOW)
-    names = ctypes.create_string_buffer(max(size, 1))
-    if size < 0 or (size and listxattr(name, names, size, _XATTR_NOFOLLOW) != size):
-        raise OSError(ctypes.get_errno(), "the clone's extended attributes could not be listed", str(path))
-    for attribute in names.raw[:size].split(b"\0"):
-        if attribute and attribute != _PROVENANCE and removexattr(name, attribute, _XATTR_NOFOLLOW) != 0:
-            raise OSError(ctypes.get_errno(), "an extended attribute of the clone would not go", str(path))
 
 
 def _clonefile(source: pathlib.Path, destination: pathlib.Path) -> bool:
@@ -532,7 +268,6 @@ def _extended_attribute(path: pathlib.Path, attribute: int, layout: str) -> Opti
 
 def _compress_macos(path: pathlib.Path, before: os.stat_result, owned: Optional[Callable[[], bool]],
                     background: bool = False, serial: Optional[Callable[[], Any]] = None) -> str:
-    from ouroboros.artifacts import stream_artifact_file
     from ouroboros.config import ARTIFACT_COMPRESSION_TIMEOUT_SEC
     from ouroboros.store import fsync_directory
 
@@ -579,8 +314,6 @@ def _compress_ntfs(path: pathlib.Path, owned: Optional[Callable[[], bool]]) -> s
     from ctypes import wintypes
     import msvcrt
 
-    from ouroboros.artifacts import stream_artifact_file
-
     expected = stream_artifact_file(path)
     if owned is not None and not owned():
         return "not_owned"
@@ -596,3 +329,99 @@ def _compress_ntfs(path: pathlib.Path, owned: Optional[Callable[[], bool]]) -> s
         return "failed"
     stream_artifact_file(path, expected=expected)  # the filesystem compressed in place: the bytes are unchanged
     return "compressed"
+
+
+class ArtifactIdentityError(OSError):
+    """Stable captured identity mismatch after a complete, unchanged file read."""
+    def __init__(self, message: str, *, source_path: Any, source_stamp: tuple):
+        super().__init__(message)
+        self.source_path, self.source_stamp = source_path, source_stamp
+
+
+def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
+    """Hash/copy regular bytes in bounded chunks; prove descriptor/path stability
+    through EOF and ``expected`` identity before publication. Missing/changing bytes
+    fail. Borrowed binary regular handles (completed spools included) read from zero,
+    stay open and prove only their descriptor; network/pipe streams are not inputs.
+    """
+    source_path = pathlib.Path(path) if isinstance(path, (str, os.PathLike)) else None
+    digest, size = sha256(), 0
+    from ouroboros.store import open_for_read  # a held store file keeps its locks (no new descriptor to close)
+
+    # Reject pipes/devices before opening: the descriptor check alone comes too
+    # late for a FIFO with no writer. Keep the post-open checks for path changes.
+    if source_path is not None and not stat.S_ISREG(source_path.stat().st_mode):
+        raise OSError(f"artifact source is not a regular file: {path}")
+    with open_for_read(source_path) if source_path is not None else nullcontext(path) as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError(f"artifact source is not a regular file: {path}")
+        if not isinstance(handle.read(0), bytes):
+            raise OSError("artifact source must be a binary file")
+        handle.seek(0)
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if sink is not None:
+                sink.write(chunk)
+            digest.update(chunk)
+            size += len(chunk)
+            if size > before.st_size:
+                raise OSError(f"artifact source size changed during read: {path}")
+        if (file_identity(before) != file_identity(os.fstat(handle.fileno()))
+                or (source_path is not None and file_identity(before) != file_identity(source_path.stat()))):
+            raise OSError(f"artifact source changed during read: {path}")
+    result = {"size": size, "sha256": digest.hexdigest()}
+    if size != before.st_size:
+        raise OSError(f"artifact source size changed during read: {path}")
+    expected = expected if isinstance(expected, dict) else {}
+    if expected.get("immutable") and (not isinstance(expected.get("size"), int) or not expected.get("sha256")):
+        raise ArtifactIdentityError(f"immutable artifact is missing its capture identity: {path}",
+                                    source_path=source_path, source_stamp=file_identity(before))
+    for key in ("size", "sha256"):
+        if expected.get(key) not in (None, "") and expected[key] != result[key]:
+            raise ArtifactIdentityError(f"artifact source failed {key} verification: {path}",
+                                        source_path=source_path, source_stamp=file_identity(before))
+    return result
+
+
+def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
+                       mode: Optional[int] = None, exclusive: bool = False) -> Dict[str, Any]:
+    """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
+    ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
+    (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
+    in bounded chunks. ``clone=False`` always streams (a file a later compression must find unshared). An
+    int ``mode`` stands in for ``shutil.copystat``: these permission bits and the copy's own times, never the
+    source's; a clone keeps only harmless flags and extended attributes (compression included), as
+    ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
+    ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
+    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one."""
+    source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
+    if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
+        return stream_artifact_file(source, expected=expected)
+    from ouroboros.task_custody import fence_publication  # task_custody imports this module (record_compression)
+
+    fence_publication()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
+    from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
+
+    try:
+        if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
+                and clone_file(source_path, temporary)):
+            try:
+                measured = stream_artifact_file(temporary, expected=expected)
+            except ArtifactIdentityError:
+                # Retention watches the source's stable failure, never a disposable clone's inode.
+                stream_artifact_file(source_path, expected=expected)
+                raise
+        else:
+            with temporary.open("xb") as sink:
+                measured = stream_artifact_file(source, sink, expected=expected)
+        if mode is not None:
+            os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
+        elif source_path is not None:
+            shutil.copystat(source_path, temporary)
+        if not exclusive or publish_exclusive(temporary, destination):
+            temporary.replace(destination)
+        return measured
+    finally:
+        temporary.unlink(missing_ok=True)

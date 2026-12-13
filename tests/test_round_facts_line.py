@@ -195,7 +195,8 @@ def test_reported_tokens_stand_beside_an_unknown_cost_in_the_round_row_alone(tmp
     context.round_idx += 1
     assert append_context_facts(context) is True
     line = context.messages[-1]["content"]
-    assert " | own cost unknown | own recorded tokens Σprompt 150,000, Σoutput 3,600 | " in line
+    assert "own cost unknown" not in line
+    assert " | own recorded tokens Σprompt 150,000, Σoutput 3,600 | " in line
 
 
 def test_a_priced_route_keeps_its_dollars_and_only_a_reported_count_is_stated(tmp_path, monkeypatch):

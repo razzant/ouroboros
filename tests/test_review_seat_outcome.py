@@ -106,6 +106,81 @@ def test_pending_and_interruption_are_not_model_losses(tmp_path, state, transpor
         assert actor.outcome["status"] == "interrupted" and actor.parse_status == "unavailable"
 
 
+@pytest.mark.parametrize("delivery,gap", [
+    ({"service_gap": "scratch_unavailable"}, "scratch_unavailable"),
+    ({"service_gap": "OSError: raw detail"}, ""),  # only a bare typed code is a fact; no raw detail travels
+    ({"strict_model": {"requested": False}}, ""), (None, ""),
+])
+def test_a_seats_failed_scratch_preparation_reaches_the_row_its_author_reads(delivery, gap):
+    """``review_source_delivery.service_gap`` (fresh or cold, ``usage``) is projected onto the seat's outcome, which
+    the author's rows (``review_change.review_result``) keep, and so do the compact handbacks: the commit gate's
+    ``seat_verdicts`` and skill review's actor records and words, beside the seat's verdict; a seat with no failed
+    preparation carries no field, and a good answer's verdict and quorum participation are the same as without it."""
+    from ouroboros.review_ledger import build_rows
+    from ouroboros.review_projection import seat_verdicts
+    from ouroboros.review_seat_outcome import finalize_seat_outcome
+    from ouroboros.skill_review_output import render_skill_review_block
+    from ouroboros.tools.review_change import review_result
+    from ouroboros.tools.review_skill import legacy_actor_records
+
+    parts = ["change", "coupling"]
+    request = ReviewRequest(surface="multi_model_review", task_id="truth", goal="g", policy={"parts": parts})
+
+    def seat(usage):
+        actor = ReviewActorRecord(slot_id="seat", model="m", status="ok", raw_text=_body(), operation_id="operation",
+                                  operation_state="settled", usage=usage)
+        finalize_seat_outcome(request, ReviewSlot("seat", "m"), actor)
+        return actor
+
+    plain, actor = seat({}), seat({} if delivery is None else {"review_source_delivery": delivery})
+    [row] = build_rows({"structured": {"rows": [{"slot_id": "seat", "model": "m", "route": "agent_session",
+                                                 "parts": parts}]}, "triad_raw": [asdict(actor)]})
+    result = review_result({"rows": [row], "verdict": {"aggregate": "PASS"}}, reused=False)
+    [shown] = result["rows"]
+    assert shown["outcome"].get("service_gap", "") == gap and ("service_gap" in actor.outcome) is bool(gap)
+    assert {k: v for k, v in actor.outcome.items() if k != "service_gap"} == plain.outcome
+    assert (actor.semantic_verdict, actor.quorum_contribution) == ("PASS", True) == (plain.semantic_verdict,
+                                                                                    plain.quorum_contribution)
+    [verdict] = seat_verdicts({"rows": [row], "verdict": {"per_row": {"seat": "PASS"}}})
+    [record] = legacy_actor_records(result)
+    assert (verdict["verdict"], verdict.get("service_gap", ""), record.get("service_gap", "")) == ("PASS", gap, gap)
+    words = render_skill_review_block({"skill": "s", "status": "clean", "raw_actor_records": [record]})
+    assert ("Reviewer seat seat: scratch_unavailable: the host could not prepare" in words) is bool(gap)
+    odd = render_skill_review_block({"skill": "s", "status": "clean", "raw_actor_records": [{"service_gap": ["x"]}]})
+    assert "Reviewer seat" not in odd  # a malformed saved value neither raises nor speaks
+
+
+@pytest.mark.parametrize("cell,gap", [
+    ({"pending_invocation_id": "inv-1", "service_gap": "scratch_unavailable"}, "scratch_unavailable"),
+    ({"pending_invocation_id": "inv-1", "delegated_run_id": "run-1", "service_gap": "scratch_unavailable"},
+     "scratch_unavailable"),  # its run is bound and still live
+    ({"service_gap": "scratch_unavailable"}, ""),  # its start settled: the session took both ids back
+    ({"pending_invocation_id": "inv-1"}, ""),  # the start's folders were made
+])
+def test_a_row_made_while_no_run_reports_repeats_its_pending_starts_gap(cell, gap):
+    """The waiter's timeout and a detached author's PENDING row (skill review's early return included) are made from
+    the shared custody cell (``retry_state``): beside a pending start they repeat its exact ids and the bare
+    ``service_gap`` it recorded, which the seat's outcome says; nothing is read or sent."""
+    from ouroboros import review_pause
+    from ouroboros.review_custody import ActiveReviewAttempt
+    from ouroboros.review_seat_outcome import finalize_seat_outcome
+
+    slot, request = ReviewSlot("seat", "m"), ReviewRequest(surface="skill_review", task_id="truth", goal="g")
+
+    def error_actor(slot, error, operation_id="", operation_state="settled"):
+        return ReviewActorRecord(slot.slot_id, slot.model, "error", error=error, operation_id=operation_id,
+                                 operation_state=operation_state)
+
+    waited = ActiveReviewAttempt(key="waited", operation_id="op", retry_state=dict(cell))
+    left = ActiveReviewAttempt(key="left", operation_id="op", retry_state=dict(cell))
+    left.author_left_for = review_pause.PROGRESS_EVENT
+    for actor in (review_custody._late_or_timeout_actor(slot, waited, 1.0, error_actor),
+                  review_pause.detached_actor(slot, left, error_actor, usage_ctx=None, request=request, operation=None)):
+        ids = {key: actor.usage[key] for key in ("pending_invocation_id", "delegated_run_id") if key in actor.usage}
+        assert ids == {key: cell[key] for key in ("pending_invocation_id", "delegated_run_id") if key in cell}
+        assert finalize_seat_outcome(request, slot, actor).get("service_gap", "") == gap
+
+
 @pytest.mark.parametrize("paused", [True, False])
 def test_unsent_pause_refusal_is_not_a_reviewer_failure(tmp_path, paused):
     from ouroboros.review_seat_outcome import finalize_seat_outcome
@@ -242,6 +317,24 @@ def test_failed_durable_publication_never_marks_the_entry_ready(tmp_path):
     assert not entry.event.is_set() and entry.actor is actor and entry.save_requested is not None
     assert (pending.operation_id, pending.operation_state, pending.late_result_pending) == ("write-failed", "in_flight", True)
     assert "saving its answer failed" in pending.error and wave.running == 0  # frees capacity, not custody
+
+
+def test_a_held_answer_relays_only_its_ids_and_its_starts_bare_gap():
+    """The pending row of an answer whose save failed keeps the held answer's ids and the bare ``service_gap`` its start
+    recorded, as every other receipt of that seat says it; the code's detail and the answer itself never travel."""
+    from ouroboros.review_wave import relay_answer
+
+    entry = review_custody.ActiveReviewAttempt("held", "op-held")
+    entry.actor = ReviewActorRecord("seat", "m", "ok", raw_text="[]\nNO_FINDINGS", operation_id="op-held", usage={
+        "pending_invocation_id": "inv-held", "delegated_run_id": "run-held", "resolved_model": "m",
+        "review_source_delivery": {"prompt_cache_ttl": "1h", "service_gap": "scratch_unavailable: OSError: /private/x"}})
+    pending = relay_answer(entry, ReviewSlot("seat", "m"))
+    assert (pending.operation_id, pending.operation_state, pending.late_result_pending) == ("op-held", "in_flight", True)
+    assert {key: value for key, value in pending.usage.items() if key != "review_controller"} == {
+        "pending_invocation_id": "inv-held", "delegated_run_id": "run-held",
+        "review_source_delivery": {"service_gap": "scratch_unavailable"}}
+    said = json.dumps(asdict(pending), default=str)
+    assert "NO_FINDINGS" not in said and "/private/x" not in said
 
 
 class _Disk:
@@ -617,7 +710,7 @@ def test_fast_plan_ask_returns_when_dispatch_progress_fails_and_delivers_the_hel
             sent.set()
             return {"content": CLEAN}, {"provider": "openai", "cost": 0.25}
 
-    def patch_progress(root, task_id, mutator):
+    def patch_progress(root, task_id, mutator, **kwargs):
         # The ask was durably appended; refuse the caller's next plan write at the actual store seam.
         if threading.current_thread() is caller and not failed and plan_record.load_plan_record(root, task_id)["asks"]:
             assert sent.wait(10)
@@ -626,7 +719,7 @@ def test_fast_plan_ask_returns_when_dispatch_progress_fails_and_delivers_the_hel
             assert entry.released_early and not entry.event.is_set()
             failed.append(entry)
             raise StoreBusy("the pending plan participant could not be updated")
-        return real_patch(root, task_id, mutator)
+        return real_patch(root, task_id, mutator, **kwargs)
 
     def deliver(*args, **kwargs):
         result = real_notice(*args, **kwargs)

@@ -116,6 +116,12 @@ The technical report, [Ouroboros: A Self-Developing Frontier Coding Agent with R
 
 [Talk in Russian](https://www.youtube.com/watch?v=8IWLBsQU7qE&t=4881s): an introduction to Ouroboros and its agent architecture at Practical ML Conf 2026.
 
+On [FrontierHarness Eval v1.1](https://ouroboros-agent.ai/benchmarks/frontierharness/), which runs every harness on the same five open models, Ouroboros ranks first of 23 harnesses: 63.79% of tasks passed at $0.77 per task, against 58.87% at $0.92 for Claude Code (self-reported, December 2026, with [every trace public](https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1)).
+
+<p align="center">
+  <a href="https://ouroboros-agent.ai/benchmarks/frontierharness/"><img src="assets/bench-frontierharness.png" width="760" alt="FrontierHarness Eval v1.1, pass rate against cost per task for 23 harnesses on the same five open models. Ouroboros has the highest pass rate, 63.79% at $0.77 per task; ZCode 61.94% at $0.66; Codex CLI 61.13% at $0.57; Claude Code 58.87% at $0.92"></a>
+</p>
+
 The charts below are self-reported results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench, measured against Codex, Claude Code, Cursor, and Hermes — on the same model where a matched pair was run, and against the public leaderboard where it was not.
 
 <p align="center">
@@ -182,10 +188,11 @@ This list is an orientation, not a second specification. [BIBLE.md](BIBLE.md) de
 
 ## Benchmarks
 
-Ouroboros has reproducible self-reported state-of-the-art results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench. In those model-matched results, it leads Codex, Claude Code, Cursor, and Hermes. The public SWE-bench Pro matched pair is a statistical tie with Codex CLI. A separate GAIA campaign reports 129/165 for Ouroboros and 131/165 for Claude Code, with strict pass@1 at 128/165 for both; its scrubbed trace capsule is still pending. Upstream review can take time, so open submissions are marked without delaying publication. Read every row as model plus harness because the same model can score differently inside a different harness.
+Ouroboros has reproducible self-reported state-of-the-art results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench, and ranks first of 23 harnesses on FrontierHarness Eval v1.1, where every harness runs the same five open models. In those model-matched results, it leads Codex, Claude Code, Cursor, and Hermes. The public SWE-bench Pro matched pair is a statistical tie with Codex CLI. A separate GAIA campaign reports 129/165 for Ouroboros and 131/165 for Claude Code, with strict pass@1 at 128/165 for both; its scrubbed trace capsule is still pending. Upstream review can take time, so open submissions are marked without delaying publication. Read every row as model plus harness because the same model can score differently inside a different harness.
 
 | Benchmark | Model | Ouroboros | Comparison | Status | Evidence |
 |-----------|-------|----------:|------------|--------|----------|
+| FrontierHarness Eval v1.1 | Five open models: GLM-5.3, GLM-5.3-Flash, Kimi-K3, Muse Spark Open, DeepSeek-V4.1-Flash | **63.79%, rank 1 of 23 harnesses**, at $0.77 per task (before the online-lookup screen: 64.68%) | ZCode: 61.94% · Codex CLI: 61.13% · Claude Code: 58.87% at $0.92 per task | Self-reported, full traces | [comparison](https://ouroboros-agent.ai/benchmarks/frontierharness/) · [full traces](https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1) |
 | Terminal-Bench 2.1 | Claude Opus-5 high | **86.74%** after zeroing one disclosed reward-hack trial (raw: 86.97%) | Claude Code + Fable 5: 83.8% | Self-reported; community submissions closed | [submission](https://github.com/harbor-framework/terminal-bench-2-1/pull/175) · [run](https://hub.harborframework.com/jobs/2b145543-edeb-4a3b-b46f-4800310f1182) |
 | Terminal-Bench 2.1 | Claude Opus-4.8 high | **80.22%** | Claude Code: 78.9% | Self-reported, public run | [run](https://hub.harborframework.com/jobs/4b8e244f-8ab0-4d28-8218-7cf346282faa) |
 | Terminal-Bench 2.1 | GPT-5.5 | **84.3%** | Codex CLI: 83.1% | Self-reported, public run | [run](https://hub.harborframework.com/jobs/f02fd019-23e1-495f-af0a-ebd9a65f3079) |
@@ -283,27 +290,27 @@ Clone the repository only when you plan to contribute, modify Ouroboros, run rep
 #### Requirements
 
 - Python 3.10+
-- uv 0.12.1 (the exact resolver version pinned by this checkout)
+- uv 0.13.13 (the exact resolver version pinned by this checkout)
 - macOS, Linux, or Windows
 - Git
 - [GitHub CLI (`gh`)](https://cli.github.com/), optional unless you use GitHub integration
 
 #### Setup
 
-Install the pinned resolver version:
+The setup below uses the `ouroboros` (Development) branch. Install its pinned resolver version:
 
 ```bash
-curl -LsSf https://astral.sh/uv/0.12.1/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.13/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/0.12.1/install.ps1 | iex"
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/0.13.13/install.ps1 | iex"
 ```
 
 ```bash
-git clone https://github.com/razzant/ouroboros.git
+git clone --branch ouroboros https://github.com/razzant/ouroboros.git
 cd ouroboros
 uv sync --locked --extra browser --group dev
 source .venv/bin/activate
@@ -360,13 +367,13 @@ ouroboros run --start \
 
 Use `--jsonl` for a machine-readable event stream and `--detach` when the caller will follow the task with `ouroboros tasks watch <task_id>` or inspect it with `ouroboros tasks show <task_id>`. External workspace runs keep Ouroboros's own repository and governance context separate, then export changes as reviewable patch artifacts.
 
-To leave a note in the main chat instead, say who you are:
+To leave a note instead, say who you are; `--workspace` (for a first note, by default the folder it is run from) puts it in the Project room for that folder (Main when none matches), and `--origin-program` with `--origin-session` names the chat Ouroboros may answer (`claude_code`, `codex`, `cursor` or `antigravity`, and that chat's whole session id):
 
 ```bash
-ouroboros chat send --from-agent "Build agent" -- "The example checks passed."
+ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session "$SESSION_ID" --workspace "$PWD" -- "The example checks passed."
 ```
 
-Ouroboros reads it as an agent's note under that label (declared, not verified), never as its owner's words: it can answer it, but the note authorizes nothing and is never run as a command. Without `--from-agent`, `chat send` records the text as the owner's own words.
+Ouroboros reads it as an agent's note under that label (declared, not verified), never as its owner's words: it can answer it, but the note authorizes nothing and is never run as a command. Its return address is declared too: an answer goes only to a chat Ouroboros itself finds under that exact id. Without `--from-agent`, the text is the owner's own words. A recognized note option standing as its own word before `--`, even after leading words, is read as that option, not prose (`hello --from-agent Bot` becomes Bot's note); to say one, quote the whole text as one argument: `ouroboros chat send 'What does --workspace mean?'`. The bundled Desktop agents skill works the other way round: it finds your open Claude Code, Codex, Cursor and Antigravity chats, writes a message signed by Ouroboros into the chat it was asked to, and brings the answer back to the work that asked.
 
 A program on this computer can search the dialogue the rooms show (Main, a Project, a place, including other people's messages) and reopen a row without a model turn. Hidden work that no room shows is not in this search. A tool that sends an answer to its model provider shares those words with that provider. A default install listens on `127.0.0.1:8765`; when that port was busy, the one in use is in `~/Ouroboros/data/state/server_port`. The packaged command does the same as `curl` without `ouroboros` on PATH: `/Applications/Ouroboros.app/Contents/Resources/bin/ouroboros recall` on macOS, `./Ouroboros/bin/ouroboros recall` on Linux, `Ouroboros\bin\ouroboros.cmd recall` on Windows.
 
@@ -384,6 +391,8 @@ To change Ouroboros itself, follow [CONTRIBUTING.md](CONTRIBUTING.md): read [doc
 The first-run wizard and **Settings** configure model access, cognitive roles, local models, review policy, runtime mode, budget, skills, and optional integrations. Ouroboros supports configurable remote providers, compatible endpoints, and local GGUF inference; every key and its shipped default lives in [`ouroboros/settings_defaults.py`](ouroboros/settings_defaults.py) — with the clamped scales, model slots, reviewer routes and numeric limits in its sibling leaves, all re-exported through the [`ouroboros/config.py`](ouroboros/config.py) facade — and the same vocabulary is documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 **QwenCloud** (idea from [#5018](https://github.com/razzant/ouroboros/issues/5018)) is set up as an OpenAI Compatible key marked as QwenCloud's. Under **Settings → Accounts and keys → Add key**, choose **QwenCloud** as the Provider. The form fills the name and the Singapore pay-as-you-go Base URL `https://ap-southeast-1.maas.qwencloudapi.com/compatible-mode/v1`. For another [region](https://docs.qwencloud.com/developer-guides/getting-started/regions), replace `ap-southeast-1` with `cn-beijing`, `eu-central-1`, `cn-hongkong`, `ap-northeast-1` or `us-east-1`. Paste a pay-as-you-go API key created in that same region; QwenCloud answers a key from another region as an invalid key. Save, then in **Models** or an agent choose this key and type a model ID such as `qwen3.8-flash`. QwenCloud publishes no model list on this API, so Test needs a role that names the model, and a manual model ID is kept as typed. Changing a saved key's region asks for its key again. Before going back to a version without QwenCloud, remove this key, since an older Settings refuses to save a key list that contains it. Only a key added this way gets QwenCloud's handling; a compatible key you typed this address into before keeps working as it did. The checked scope is text chat and a tool call with its result on `qwen3.8-flash`, following the published [Chat API](https://docs.qwencloud.com/api-reference/chat/openai-chat) against a synthetic server, not a live account; other models may differ. Token Plan, images and realtime voice are not set up here. Ouroboros has no built-in QwenCloud prices or model limits; QwenCloud's own pages give them.
+
+**Kimi Code** uses a Kimi Code membership key. Open **Settings → Accounts and keys → More providers → Kimi Code** (in first setup, **Add Kimi Code** under Custom OpenAI-compatible servers): the form fills the name and the fixed membership Base URL `https://api.kimi.ai/coding/v1`. Paste a key created in the [Kimi Code Console](https://www.kimi.com/code/console) and save. Then in **Models** choose this key with a model ID such as `k3.1-pro` for Main or another role, or pick it only in the chat's model chip. Once that choice is saved, **Test** on the key's own page in Accounts and keys makes one short request on your membership and names the model it asked. Roles that follow Main and background work use the key as they would any Main; Kimi's [community guidelines](https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html) cover personal interactive use and exclude non-interactive automation. Price and remaining quota stay unknown. When the membership's usage limit is reached, a Fallback you set is tried first; otherwise the work waits until you retry it after the reset. The checked scope follows Kimi's published documentation against a synthetic server, not a live membership. Before going back to a version without Kimi Code, remove this key, since an older Settings refuses a key list that contains it; a key your launch supplies through `OUROBOROS_CONNECTIONS` can only be turned off in Settings, so remove it from that launch configuration yourself.
 
 The server binds to `127.0.0.1:8765` by default. Read [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) before exposing it beyond loopback or placing its code, data and work roots elsewhere; non-local binds need `OUROBOROS_NETWORK_PASSWORD` or an explicitly trusted external access layer.
 
@@ -457,7 +466,7 @@ Output: `dist/Ouroboros-<VERSION>.dmg`, containing `Ouroboros.app`, an `Applicat
 
 ### Linux (.AppImage and .tar.gz)
 
-The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack**, with the build packages and authenticated `deb-src` indices described in [the Linux packaging notes](packaging/appimage/README.md). Native window qualification is still pending. This is a target, not a minimum-distribution promise: older glibc systems and newer host drivers are not qualified. Existing `--no-ui` selects an external UI host; launching with both `DISPLAY` and `WAYLAND_DISPLAY` unset takes the existing browser/headless path instead of attempting the native backend. A native graphics-library abort is not a recoverable browser fallback.
+The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack** ([Linux packaging notes](packaging/appimage/README.md)). Its qualification is pending; it promises no minimum distribution, and older glibc and newer host drivers are unqualified. `--no-ui` selects an external UI host; with `DISPLAY` and `WAYLAND_DISPLAY` both unset, the app takes the browser/headless path. If WebKit's page renderer ends unexpectedly, Main and Setup explain it and try once to open their proved local server in the browser. Startup Failed, Git Required and the notice when both setup pages are missing show their explanations without opening a browser. The already-running notice is outside this fallback. A graphics abort in the app itself still ends it.
 
 ```bash
 bash scripts/download_python_standalone.sh

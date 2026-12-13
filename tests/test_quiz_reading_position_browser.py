@@ -616,6 +616,221 @@ def test_readable_quiz_copy_retires_only_after_the_reader_moves_away(quiz_lab, b
     assert feed.evaluate(gap) <= 2, '↓ restored the end but did not keep following it'
 
 
+# The newest question answered, a move toward older messages at once: page touch events with one scripted scroll write
+# a frame (no native inertia; Playwright's WebKit, not iOS), the host's confirmation sent before step `confirm`
+# (`revealedAt`: as the host's reads are told the answer). With `px`, the reading row wholly above the read band's top
+# grows by px after step `grow` (a picture arriving there). Each frame, before its step, samples the question's first
+# words (one Range, found again should the card draw them anew) and what the steps scrolled; after the lift, until 30
+# frames move nothing.
+ANSWER_THEN_MOVE = """([quiz, frame, delta, steps, grow, confirm, px]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), band = () => (""" + BAND + """)(feed);
+    const card = () => feed.querySelector(`[data-quiz-id="${quiz}"]`), bubble = card().closest('.chat-bubble');
+    const words = window.__answerWords = document.createRange();
+    const find = () => {
+        const walk = document.createTreeWalker(card().querySelector('.chat-quiz-question'), NodeFilter.SHOW_TEXT);
+        let text = walk.nextNode();
+        while (text.data.trim().length < 12) text = walk.nextNode();
+        const at = text.data.search(/\\S/);
+        words.setStart(text, at); words.setEnd(text, at + 24);
+        return words.toString();
+    };
+    const out = {words: find(), relocated: 0, grown: null, trace: []};
+    const fire = (type, y) => {
+        const event = new Event(type, {bubbles: true});
+        const touch = {identifier: 1, target: bubble, clientX: 180, clientY: y};
+        Object.defineProperty(event, 'touches', {value: type === 'touchend' ? [] : [touch]});
+        Object.defineProperty(event, 'changedTouches', {value: [touch]});
+        bubble.dispatchEvent(event);
+    };
+    let step = 0, written = 0, phase = 'held', still = 0;
+    const sample = () => {
+        if (words.toString() !== out.words && find() === out.words) out.relocated += 1;
+        const last = out.trace[out.trace.length - 1], view = band(), box = card()?.closest('.chat-bubble');
+        const seen = box?.getBoundingClientRect();
+        const now = {step, phase, written, top: words.getBoundingClientRect().top, words: words.toString(),
+            st: feed.scrollTop, height: feed.scrollHeight, owed: feed.style.getPropertyValue('--feed-owed'),
+            seen: !!seen && seen.bottom > view.top && seen.top < view.bottom};
+        still = last && ['top', 'st', 'height', 'owed'].every(k => last[k] === now[k]) ? still + 1 : 0;
+        out.trace.push(now);
+    };
+    const growAbove = () => {
+        const top = band().top, rows = [...feed.querySelectorAll('[data-client-message-id^="reading-"]')];
+        const row = rows.reverse().find(r => r.getBoundingClientRect().bottom <= top);
+        out.grown = {row: row.dataset.clientMessageId, bottom: row.getBoundingClientRect().bottom, bandTop: top};
+        const block = document.createElement('div');
+        block.style.height = `${px}px`;
+        (row.querySelector('.chat-bubble') || row).appendChild(block);
+    };
+    const go = () => {
+        fire('touchmove', 400 - (step + 1) * delta);
+        const before = feed.scrollTop;
+        feed.scrollTop += delta;
+        written += feed.scrollTop - before;
+        if (step === grow && px) growAbove();
+        step += 1;
+        requestAnimationFrame(tick);
+    };
+    const tick = () => {
+        sample();
+        if (phase === 'held' && step === steps) { fire('touchend', 400); phase = 'released'; }
+        if (phase === 'held' && step === confirm) {
+            // The host's reads learn the answer as its frame is sent (see test_confirming_a_quiz_keeps_...).
+            out.revealedAt = performance.now();
+            window.__ouroRevealAnswer().then(() => {
+                const socket = [...window.__testSockets].reverse().find(s => s.readyState === WebSocket.OPEN);
+                socket.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(frame)}));
+                go();
+            });
+        } else if (phase === 'held') go();
+        else if (still < 30 && out.trace.length < 400) requestAnimationFrame(tick);
+        else done(out);
+    };
+    fire('touchstart', 400);
+    requestAnimationFrame(tick);
+})"""
+# From the answer on, every frame until the copy has gone and 3 frames more (at most 6000): whether it is attached and
+# seen in the read band, whether a finger is down (the touches the page hears), and the first reading label in that band
+# with where it stands; `answeredAt`: the first frame the copy shows the answer recorded (its `data-state`), no earlier
+# than its grace began (chat_decision.js setCardState -> settleMirror). `window.__retiring.done` resolves to the frames.
+WATCH_RETIRING = """quiz => {
+    const feed = document.querySelector('#chat-messages'), band = () => (""" + BAND + """)(feed);
+    const labels = [...feed.querySelectorAll('[data-client-message-id^="reading-"]')].map(row => {
+        const walk = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        for (let text = walk.nextNode(); text; text = walk.nextNode()) {
+            const at = text.data.indexOf('Reading ');
+            if (at < 0) continue;
+            const range = document.createRange();
+            range.setStart(text, at); range.setEnd(text, at + 11);
+            return range;
+        }
+        return null;
+    }).filter(Boolean);
+    const watch = window.__retiring = {frames: [], finger: false, answeredAt: null};
+    document.addEventListener('touchstart', () => { watch.finger = true; }, true);
+    document.addEventListener('touchend', () => { watch.finger = false; }, true);
+    let after = 0;
+    watch.done = new Promise(done => {
+        const tick = () => {
+            const card = feed.querySelector(`[data-quiz-id="${quiz}"]`), view = band(), at = performance.now();
+            const box = card?.closest('.chat-bubble')?.getBoundingClientRect();
+            const label = labels.find(range => range.getBoundingClientRect().top >= view.top + 8);
+            if (watch.answeredAt === null && card?.dataset.state === 'answered') watch.answeredAt = at;
+            watch.frames.push({at, attached: !!card, finger: watch.finger, st: feed.scrollTop,
+                seen: !!box && box.bottom > view.top && box.top < view.bottom,
+                words: label?.toString() ?? null, top: label?.getBoundingClientRect().top ?? null});
+            if ((!card && ++after > 3) || watch.frames.length >= 6000) done(watch.frames);
+            else requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+    });
+}"""
+# A finger down on a reading row carries the feed toward older messages a step a frame until the copy lies 24 px below
+# the read band and the feed, then stays still until the copy has shown its answer for 5.5 s (WATCH_RETIRING's
+# `answeredAt`) and 40 frames more, and lifts: the copy's grace (chat_decision.js MIRROR_SETTLE_MS) has run out
+# under it, whatever the run's speed (WATCH_RETIRING may sample a frame before or after this script in it). It lifts
+# after 20 s in any case.
+HOLD_AWAY = """([id, quiz, delta]) => new Promise(done => {
+    const feed = document.querySelector('#chat-messages'), band = () => (""" + BAND + """)(feed);
+    const row = feed.querySelector(`[data-client-message-id="${id}"]`), watch = window.__retiring;
+    const fire = (type, y) => {
+        const event = new Event(type, {bubbles: true});
+        const touch = {identifier: 1, target: row, clientX: 180, clientY: y};
+        Object.defineProperty(event, 'touches', {value: type === 'touchend' ? [] : [touch]});
+        Object.defineProperty(event, 'changedTouches', {value: [touch]});
+        row.dispatchEvent(event);
+    };
+    const from = performance.now();
+    let y = 400, steps = 0, past = 0;
+    fire('touchstart', y);
+    const tick = () => {
+        const bubble = feed.querySelector(`[data-quiz-id="${quiz}"]`)?.closest('.chat-bubble');
+        const below = Math.max(band().bottom, feed.getBoundingClientRect().bottom) + 24;
+        if (bubble && bubble.getBoundingClientRect().top < below && steps < 200) {
+            y -= delta; fire('touchmove', y); feed.scrollTop += delta; steps += 1;
+        } else if ((watch.answeredAt !== null && performance.now() >= watch.answeredAt + 5500 && ++past >= 40)
+            || performance.now() - from > 20000) {
+            fire('touchend', y);
+            done({steps, liftedAt: performance.now(), answeredAt: watch.answeredAt});
+            return;
+        }
+        requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+})"""
+
+
+@pytest.mark.parametrize('browser_engine', ['webkit', 'chromium'])
+def test_answering_then_moving_at_once_keeps_the_words_read_while_a_row_above_grows(quiz_lab, browser_engine, tmp_path):
+    from playwright.sync_api import expect
+
+    legs, steps, grow = {}, 18, 5
+    for px in (0, 160):  # the same answer and motion, without and with the growth above
+        quiz = f'answer-move-{px}'
+        page, source, frame, card = quiz_lab(quiz, '2026-09-01T12:30:00Z', '')
+        pending = []
+        page.route('**/api/decisions', lambda route: pending.append(route))
+        page.expose_function('__ouroRevealAnswer', lambda: source.update(
+            quiz_state='answered', answered_index=1, comment=''))
+        _settle_composer(page, folded=False)
+        _place(card, 'end')
+        box = card.get_by_role('button', name=WINNER, exact=True).bounding_box()
+        point = (box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+        page.touchscreen.tap(*point)
+        expect(card.locator('.chat-quiz-status-text')).to_have_text('Sending…')
+        page.touchscreen.tap(*point)  # an impatient second tap while it is sent
+        page.evaluate(WATCH_RETIRING, quiz)
+        leg = legs[px] = page.evaluate(ANSWER_THEN_MOVE, [quiz, frame, -24, steps, grow, 9, px])
+        expect(card.locator('.chat-quiz-option.chosen')).to_contain_text(WINNER)
+        pending[0].fulfill(json={**frame, 'ok': True})
+        page.evaluate(_FRAMES)
+        leg['answered'] = page.evaluate('() => window.__answerWords.getBoundingClientRect().top')
+        leg['browser'] = page.context.browser.version
+        _screenshot(page, tmp_path, f'quiz-answer-then-move-{browser_engine}-{px}')
+        if px:  # read on under a finger past the copy's grace, the copy below the feed; once it lifts the copy goes
+            leg['hold'] = page.evaluate(HOLD_AWAY, ['reading-36', quiz, -24])
+            leg['retired'] = page.evaluate('() => window.__retiring.done')
+            _screenshot(page, tmp_path, f'quiz-answer-then-move-{browser_engine}-retired')
+        leg['posts'] = [(route.request.method, route.request.post_data_json) for route in pending]
+        page.unroute_all(behavior='ignoreErrors')
+        page.context.close()
+    (_evidence_dir(tmp_path) / f'quiz-answer-then-move-{browser_engine}.json').write_text(
+        json.dumps(legs, indent=1), encoding='utf-8')
+    control, grown = legs[0], legs[160]
+    assert grown['grown']['bottom'] <= grown['grown']['bandTop'], grown['grown']  # wholly above the band as it grew
+    last = [leg['trace'][-1] for leg in (control, grown)]
+    assert last[1]['height'] - last[0]['height'] == 160, last  # and still grown at rest
+    # The same words where the control without growth has them: as it grows, before the lift and at rest.
+    moments = {'before': lambda t: t[0], 'growth': lambda t: next(s for s in t if s['step'] == grow + 1),
+               'release': lambda t: [s for s in t if s['phase'] == 'held'][-1], 'rest': lambda t: t[-1]}
+    for moment, at in moments.items():
+        a, b = at(control['trace']), at(grown['trace'])
+        moved = [s['top'] - leg['trace'][0]['top'] for s, leg in ((a, control), (b, grown))]
+        assert abs(moved[1] - moved[0]) <= 1, (moment, a, b)
+    for leg in (control, grown):
+        trace, top = leg['trace'], leg['trace'][0]['top']
+        assert [post for post, _ in leg['posts']] == ['POST'] and leg['posts'][0][1]['option_index'] == 1, leg['posts']
+        assert {s['words'] for s in trace} == {leg['words']} and trace[-1]['written'] == -24 * steps, trace
+        # In every frame the words moved as the finger scrolled them, the confirmation landing meanwhile, and stay.
+        assert max(abs(s['top'] - top + s['written']) for s in trace) <= 1, trace
+        assert abs(leg['answered'] - trace[-1]['top']) <= 1, (leg['answered'], trace[-1])
+    # The copy, watched every frame from the answer on, was there until it went for good (`gone`: its first frame away).
+    frames, hold = grown['retired'], grown['hold']
+    gone = next((i for i, f in enumerate(frames) if not f['attached']), None)
+    assert gone and not any(f['attached'] for f in frames[gone:]), (hold, frames[-6:])
+    # It stayed under the finger once its grace had run out, out of view: 30 frames and more.
+    assert hold['answeredAt'] is not None, hold
+    kept = [f for f in frames[:gone] if f['finger'] and not f['seen'] and f['at'] >= hold['answeredAt'] + 5500]
+    assert len(kept) >= 30, (hold, frames[gone - 3:gone + 1])
+    # It went at least 5 s after the answer was told, out of view, the finger lifted and the feed still, moving no word
+    # read: the first reading label in the band the same, where it was, from its last frame to the watch's end.
+    last, went = frames[gone - 1], frames[gone]
+    assert went['at'] - grown['revealedAt'] >= 5000 and not last['seen'] and not went['finger'], (last, went)
+    assert len({f['st'] for f in frames[gone - 3:]}) == 1, frames[gone - 3:]
+    after = frames[gone - 1:]
+    tops = [f['top'] for f in after]
+    assert None not in tops and max(tops) - min(tops) <= 1 and len({f['words'] for f in after}) == 1, after
+
+
 DETAIL = ('Keeps the composer one tap closer: the field stands under the last message, so a reply needs no scroll '
           'back to the end, at the price of a slightly shorter conversation above it.')
 # Samples one node's top every frame while the socket delivers `frame` again (a repeated canonical delivery).

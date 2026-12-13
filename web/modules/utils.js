@@ -852,7 +852,11 @@ export async function loadVersion() {
         appVersionWatchers.forEach((watcher) => watcher());
     }
     const nav = document.getElementById('nav-version');
-    if (nav) nav.textContent = `v${runtime}`;
+    if (nav) {
+        const label = `v${runtime}`;
+        nav.textContent = label;
+        if (nav.parentElement?.id !== 'nav-version-check') nav.title = label;
+    }
     const about = document.getElementById('about-version');
     if (about) about.textContent = formatDualVersion(versions);
 }

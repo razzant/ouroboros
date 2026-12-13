@@ -1,5 +1,5 @@
 import { haptic } from './haptics.js';
-import { tr } from './i18n.js';
+import { bootReadUnanswered, pendingBootRead, tr, translateNow } from './i18n.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { isModalDialog, modalSurfaces, normalizeTone } from './ui_helpers.js';
 
@@ -12,52 +12,55 @@ const stackObservers = new WeakMap();
 // (`open`, `aria-modal`) anywhere, and what enters or leaves <body>, where every portal mounts: the feed's own rows are
 // never watched. A portal removed without a close says nothing else: the notices it hosted leave with it. It also sees
 // a layer's `inert` come or go, which changes whether a room sheet is seen beside the page's corner (`noticesBelow`).
-let modalWatch = null;
+let modalWatch = null, watchedDoc = null;
 // The page's stack also waits while an open room sheet leaves its first notice no whole place below it and above its
-// room's composer (`noticesBelow`); `pageCovered` is what the last sync found of a blocking surface over it.
-let pageCovered = false, roomless = false;
+// room's composer (`noticesBelow`); `pageCovered` is what the last sync found of a blocking surface over it, `pageHeld`
+// whether the page's column currently waits (even before `#toast-stack` mounts), and `pendingFit` the box an
+// `onlyIfVisible` notice needed when an open room sheet left it no whole place.
+let pageCovered = false, roomless = false, pageHeld = false, pageWatches = 0, pendingFit = null, lastNatural = null, pendingOverflow = null;
+const scrollWatched = new WeakSet();
+
+function setPageHeld(held) {
+    if (pageHeld === held) return;
+    pageHeld = held;
+    // The page's column tells its windows that it began or ended a wait (update_announcement.js claims no arrival there).
+    if (typeof CustomEvent === 'function') {
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:toast-held', { detail: { held } }));
+    }
+}
 
 // A stack held is hidden with its time held; let go, each notice's time starts anew.
 function hold(stack, held) {
-    if (stack.hasAttribute?.('data-held') === held) return;
-    stack.toggleAttribute?.('data-held', held);
-    for (const toast of stack.children || []) toast.rearm?.();
+    if (stack.hasAttribute?.('data-held') !== held) {
+        stack.toggleAttribute?.('data-held', held);
+        for (const toast of stack.children || []) toast.rearm?.();
+    }
+    if (stack.id === 'toast-stack') setPageHeld(held);
 }
 
-function syncHeld() {
-    const doc = globalThis.document;
-    const stacks = doc?.querySelectorAll?.('.toast-stack');
-    if (!stacks) return;
-    // Only the top surface's own notices may show. A modal dialog is the top layer, over every portal; of several, the one
-    // holding focus (nothing under a modal can take it), and if none does, every stack waits: a guess could bare a
-    // lower surface's ×.
-    // ui_helpers `modalSurfaces` owns what actively blocks: an open modal dialog, a visible `aria-modal` portal. A
-    // portal that stays hidden blocks nothing and must not hold the page; one concealed only while it asks a
-    // confirmation returns to `modalSurfaces` the moment `hidden` lifts, which the watch below syncs before a paint.
-    const surfaces = modalSurfaces(doc);
-    const dialogs = surfaces.filter((el) => el.localName === 'dialog');
-    const layer = dialogs.length ? dialogs : surfaces;
-    const top = layer.length > 1 ? layer.find((el) => el.contains(doc.activeElement)) : layer[0];
-    let mounted = false;
-    for (const stack of stacks) {
-        const covered = surfaces.length > 0 && !top?.contains(stack);
-        if (stack.firstElementChild) mounted = true;
-        const page = stack.id === 'toast-stack';
-        if (page) {
-            const uncovered = pageCovered && !covered;
-            pageCovered = covered;
-            // Uncovered, the page's notices are placed before they show: a surface closed by its ×, its Cancel or its
-            // backdrop moves nothing else that would place them.
-            if (uncovered) placeStack();
-        }
-        hold(stack, covered || (page && roomless));
+/** Whether a notice the page's column would show now waits unseen: under a blocking surface (ui_helpers `modalSurfaces`) or
+ *  held by its last sync (the column exists once a notice mounts). */
+export function pageNoticesHeld(doc = globalThis.document) {
+    return Boolean(doc?.getElementById?.('toast-stack')?.hasAttribute?.('data-held')) || modalSurfaces(doc).length > 0;
+}
+
+function anyToastMounted(doc) {
+    for (const stack of doc?.querySelectorAll?.('.toast-stack') || []) {
+        if (stack.firstElementChild) return true;
     }
-    if (!mounted || typeof MutationObserver !== 'function') {
-        modalWatch?.disconnect();
-        modalWatch = null;
-        return;
-    }
-    if (modalWatch) return;
+    return false;
+}
+
+function disconnectModalWatch() {
+    modalWatch?.disconnect();
+    modalWatch = null;
+    watchedDoc = null;
+}
+
+function connectModalWatch(doc) {
+    if (modalWatch && watchedDoc !== doc) disconnectModalWatch();
+    if (modalWatch || typeof MutationObserver !== 'function' || !doc?.documentElement) return;
+    watchedDoc = doc;
     modalWatch = new MutationObserver((records) => {
         let sync = false, place = false;
         for (const record of records) {
@@ -75,7 +78,67 @@ function syncHeld() {
     });
     modalWatch.observe(doc.documentElement, { subtree: true, attributes: true,
         attributeFilter: ['open', 'aria-modal', 'hidden', 'inert'] });
-    modalWatch.observe(doc.body, { childList: true });
+    if (doc.body) modalWatch.observe(doc.body, { childList: true });
+}
+
+/** Keep the page's hold watch active while an unmounted arrival waits for the column to clear; returns its disposer. */
+export function watchPageNoticesHeld() {
+    const doc = globalThis.document;
+    pageWatches += 1;
+    pageCovered = modalSurfaces(doc).length > 0;
+    pageHeld = pageNoticesHeld(doc);
+    connectModalWatch(doc);
+    let active = true;
+    return () => {
+        if (!active) return;
+        active = false;
+        if (pageWatches > 0) pageWatches -= 1;
+        if (!pageWatches && pendingFit) {
+            pendingFit = null;
+            placeStack();
+        }
+        if (!pageWatches && !anyToastMounted(globalThis.document)) disconnectModalWatch();
+    };
+}
+
+function syncHeld() {
+    const doc = globalThis.document;
+    const stacks = doc?.querySelectorAll?.('.toast-stack');
+    if (!stacks) return;
+    // Only the top surface's own notices may show. A modal dialog is the top layer, over every portal; of several, the one
+    // holding focus (nothing under a modal can take it), and if none does, every stack waits: a guess could bare a
+    // lower surface's ×.
+    // ui_helpers `modalSurfaces` owns what actively blocks: an open modal dialog, a visible `aria-modal` portal. A
+    // portal that stays hidden blocks nothing and must not hold the page; one concealed only while it asks a
+    // confirmation returns to `modalSurfaces` the moment `hidden` lifts, which the watch below syncs before a paint.
+    const surfaces = modalSurfaces(doc);
+    const dialogs = surfaces.filter((el) => el.localName === 'dialog');
+    const layer = dialogs.length ? dialogs : surfaces;
+    const top = layer.length > 1 ? layer.find((el) => el.contains(doc.activeElement)) : layer[0];
+    let mounted = false, sawPage = false;
+    for (const stack of stacks) {
+        const covered = surfaces.length > 0 && !top?.contains(stack);
+        if (stack.firstElementChild) mounted = true;
+        const page = stack.id === 'toast-stack';
+        if (page) {
+            sawPage = true;
+            const uncovered = pageCovered && !covered;
+            pageCovered = covered;
+            // Uncovered, the page's notices are placed before they show: a surface closed by its ×, its Cancel or its
+            // backdrop moves nothing else that would place them.
+            if (uncovered) placeStack();
+        }
+        hold(stack, covered || (page && roomless));
+    }
+    if (!sawPage) {
+        pageCovered = surfaces.length > 0;
+        setPageHeld(pageCovered || roomless);
+    }
+    if (!(mounted || pageWatches > 0 || pendingOverflow) || typeof MutationObserver !== 'function') {
+        disconnectModalWatch();
+        return;
+    }
+    connectModalWatch(doc);
 }
 
 const openings = new WeakMap();  // a modal dialog -> whether its current opening has ended
@@ -145,6 +208,16 @@ function seen(sheet, box, at, stack) {
     return !over || sheet.contains(over);
 }
 
+function naturalBox(stack) {
+    if (stack.firstElementChild) return stack.getBoundingClientRect();
+    if (!pendingFit) return null;
+    const raw = stack.getBoundingClientRect();
+    const rtl = globalThis.getComputedStyle?.(stack)?.direction === 'rtl';
+    const left = rtl ? raw.left : raw.right - pendingFit.width;
+    return { top: raw.top, bottom: raw.top + pendingFit.height, left, right: left + pendingFit.width,
+        width: pendingFit.width, height: pendingFit.height };
+}
+
 function placeStack() {
     placing = false;
     const stack = globalThis.document?.getElementById?.('toast-stack');
@@ -154,12 +227,13 @@ function placeStack() {
     const read = stack.scrollTop;
     stack.style.setProperty('--toast-top', '');
     stack.style.setProperty('--toast-lift', '');
-    const at = stack.firstElementChild ? stack.getBoundingClientRect() : null;
+    const at = naturalBox(stack);
     const below = !at ? [] : [...sheets].map(([sheet, [, room]]) => [sheet, room, sheet.getBoundingClientRect()])
         .filter(([sheet, , box]) => box.left < at.right && at.left < box.right && box.top < at.bottom && at.top < box.bottom
             && seen(sheet, box, at, stack));
     lowered = below.length > 0;
     roomless = false;
+    lastNatural = null;
     // The composers of the rooms of those sheets; a Project panel keeps its other rooms there, hidden.
     const areas = below.flatMap(([, room]) => [...(room?.querySelectorAll?.(COMPOSERS) || [])]);
     if (lowered) {
@@ -177,8 +251,12 @@ function placeStack() {
         stack.style.setProperty('--toast-top', `calc(${top}px + var(--space-2))`);
         if (own - end > 0) stack.style.setProperty('--toast-lift', `${own - end}px`);
         const first = [...stack.children].find((toast) => !toast.classList.contains('is-hiding'));
-        roomless = Boolean(first) && stack.getBoundingClientRect().top + first.offsetTop + first.offsetHeight > end + 0.5;
+        if (first) pendingFit = null;
+        const firstEnd = first ? first.offsetTop + first.offsetHeight : pendingFit?.first || 0;
+        if (first) lastNatural = { width: at.width, height: at.height, first: firstEnd };
+        roomless = firstEnd > 0 && stack.getBoundingClientRect().top + firstEnd > end + 0.5;
     }
+    if (!roomless) pendingFit = null;
     watchComposers(areas);
     if (stack.scrollTop !== read) stack.scrollTop = read;
     hold(stack, pageCovered || roomless);
@@ -216,7 +294,7 @@ function watchComposers(areas) {
 // Watches answer in the next frame, never inside their own delivery (a stack resized there is a resize loop), and only
 // while there is something to place: a page notice beside the room sheets, or a stack still lowered.
 function placeSoon() {
-    if (placing || !(lowered || (sheets.size && globalThis.document?.getElementById?.('toast-stack')?.firstElementChild))) return;
+    if (placing || !(lowered || (sheets.size && (pendingFit || globalThis.document?.getElementById?.('toast-stack')?.firstElementChild)))) return;
     placing = true;
     requestAnimationFrame(placeStack);
 }
@@ -263,13 +341,181 @@ function getStack(host = null) {
     // scrolls, its edge moves over the words. A kept notice that grows or rewraps inside a capped column
     // shifts every notice below it while the stack's own box stays fixed, so the same observer watches each
     // global notice too; a column that grows may come to cross an open room sheet (`noticesBelow`).
+    if (!host && !scrollWatched.has(stack) && typeof stack.addEventListener === 'function') {
+        scrollWatched.add(stack);
+        stack.addEventListener('scroll', () => markCut(stack), { passive: true });
+    }
     if (!host && !stackObservers.has(stack) && typeof ResizeObserver === 'function') {
         const observer = new ResizeObserver(() => { markCut(stack); placeSoon(); });
         observer.observe(stack);
         stackObservers.set(stack, observer);
-        stack.addEventListener('scroll', () => markCut(stack), { passive: true });
     }
     return stack;
+}
+
+// What an `onlyIfVisible` notice must show to count as shown: its words and its one way on (an action).
+function readableParts(toast) {
+    return [toast.querySelector?.(':scope > .toast-words'), toast.querySelector?.(':scope > .toast-action')].filter(Boolean);
+}
+
+// The extent of a mounted notice's readable parts, from its top: read against the notice's own box, which carries the
+// same arrival glide (a translation) as they do, so the glide cancels out.
+function readableExtent(toast) {
+    if (typeof toast?.getBoundingClientRect !== 'function') return 0;
+    const box = toast.getBoundingClientRect();
+    let end = 0;
+    for (const part of readableParts(toast)) {
+        const r = part.getBoundingClientRect?.();
+        if (r && r.height > 0) end = Math.max(end, r.bottom - box.top);
+    }
+    return end;
+}
+
+// Whether a mounted notice's words and action lie whole in the column's visible window (its scrollport: the
+// column clips at its padding box, so its shadow room below counts, never what is scrolled past). A notice a single
+// pixel row of which shows, or whose action the column's end cuts, is not shown: no one read it or can press it.
+// A laid-out notice in a column measured at no height (a window too short for any room) shows nothing; only a
+// column or notice without a measured box at all (no layout to read) is taken as it stands.
+function unreadableInScrollport(stack, toast) {
+    if (typeof stack?.clientHeight !== 'number' || !(Number(toast?.offsetHeight) > 0)) return false;
+    const viewH = stack.clientHeight;
+    if (!(viewH > 0)) return true;
+    const from = Number(stack.scrollTop) || 0;
+    const top = Number(toast.offsetTop) || 0;
+    const end = top + readableExtent(toast);
+    return top < from - 0.5 || end > from + viewH + 0.5;
+}
+
+// Whether a notice that did not fit (`pendingOverflow.need`, the extent of its words and action) would now: it would
+// stand after the last notice and the column's gap, and the column grows up to its max height around it (style.css),
+// so it fits where that place lies in the window the column can show from where its reader left it. The same rule as
+// the mount's own, so a window with only the shadow room's tail free never asks for another try. Its words rewrap
+// when the window's width changes (a notice's width is a share of it), so the measured extent no longer holds then:
+// that one real change asks for one try, whose own measure is kept again.
+const pageWidth = () => Number(globalThis.document?.documentElement?.clientWidth) || 0;
+function pendingFits(stack) {
+    if (!stack || !pendingOverflow) return false;
+    if (Math.abs(pageWidth() - pendingOverflow.width) > 0.5) return true;
+    const last = [...(stack.children || [])].reverse().find((el) => !el.classList?.contains?.('is-hiding'));
+    const style = globalThis.getComputedStyle?.(stack);
+    const gap = parseFloat(style?.rowGap || '0') || 0;
+    const top = last ? (Number(last.offsetTop) || 0) + (Number(last.offsetHeight) || 0) + gap : 0;
+    const cap = parseFloat(style?.maxHeight);  // `none` or no style read: no cap; a cap of 0 holds nothing
+    const view = Number.isFinite(cap) ? Math.max(cap, 0) : Infinity;
+    const from = Number(stack.scrollTop) || 0;
+    return top >= from - 0.5 && top + pendingOverflow.need <= from + view + 0.5;
+}
+
+// While a notice waits for room the window's size is watched as well: a column shorter than its cap keeps its box as
+// the window grows, so the column's own watch says nothing then.
+let overflowResize = null;
+function setPendingOverflow(need) {
+    pendingOverflow = need > 0 ? { need, width: pageWidth() } : null;
+    const win = globalThis.window;
+    if (pendingOverflow && !overflowResize && typeof win?.addEventListener === 'function') {
+        overflowResize = () => {
+            const stack = globalThis.document?.getElementById?.('toast-stack');
+            if (stack) markCut(stack); else if (pendingOverflow) reconsiderOverflow(null);
+        };
+        win.addEventListener('resize', overflowResize);
+        win.visualViewport?.addEventListener?.('resize', overflowResize);
+    } else if (!pendingOverflow && overflowResize) {
+        win?.removeEventListener?.('resize', overflowResize);
+        win?.visualViewport?.removeEventListener?.('resize', overflowResize);
+        overflowResize = null;
+    }
+}
+
+// An `onlyIfVisible` notice whose words or action something laid over the column covers where they stand (a menu opened
+// by a press over the column: it is what is seen and pressed there) is not shown either. It waits for that cover to
+// leave, hide or move off the place it needed; a popup elsewhere covers nothing and holds nothing. The cover is the
+// popup the hit lies in (ui.css `.ui-popup`), else the outermost box under <body> holding it, as a portal is.
+let pendingCover = null;
+let awaitingWords = false;  // an `onlyIfVisible` notice waits for the page's dictionary read (showToast)
+
+function coverOf(stack, toast) {
+    const doc = globalThis.document;
+    if (typeof doc?.elementFromPoint !== 'function') return null;
+    // Read where they stand, not where the notice's arrival glide (a translation, style.css `toast-in`) draws them now.
+    let dx = 0, dy = 0;
+    try {
+        const m = new DOMMatrixReadOnly(globalThis.getComputedStyle(toast).transform);
+        [dx, dy] = [m.m41 || 0, m.m42 || 0];
+    } catch { /* no transform read: the boxes as drawn */ }
+    const boxes = readableParts(toast).map((part) => part.getBoundingClientRect?.()).filter((r) => r?.width > 0 && r?.height > 0)
+        .map((r) => ({ left: r.left - dx, right: r.right - dx, top: r.top - dy, bottom: r.bottom - dy,
+            width: r.width, height: r.height }));
+    for (const r of boxes) {
+        const inset = Math.min(2, r.width / 2, r.height / 2);
+        for (const fx of [0, 0.25, 0.5, 0.75, 1]) for (const fy of [0, 0.5, 1]) {
+            const hit = doc.elementFromPoint(r.left + inset + (r.width - 2 * inset) * fx, r.top + inset + (r.height - 2 * inset) * fy);
+            if (!hit || hit === doc.body || hit === doc.documentElement || stack.contains(hit)) continue;
+            const popup = hit.closest?.('.ui-popup');
+            let root = popup || hit;
+            if (!popup) while (root.parentElement && root.parentElement !== doc.body) root = root.parentElement;
+            // The places it needed are its words and its action, each its own box: the empty corner between them is
+            // not one of them, so a cover that moves there has left.
+            return { root, place: boxes };
+        }
+    }
+    return null;
+}
+
+function coverGone() {
+    const { root, place } = pendingCover;
+    if (!root.isConnected || !root.getClientRects().length || root.closest('[hidden]')) return true;
+    const r = root.getBoundingClientRect();
+    return !place.some((p) => r.left < p.right && p.left < r.right && r.top < p.bottom && p.top < r.bottom);
+}
+
+// Watched while it waits: the cover's own attributes (a popup placed again writes its place there, a closing one its
+// state), its parent's and <body>'s children (a popup closes by leaving), and the window's size.
+function setPendingCover(cover) {
+    pendingCover?.watch?.disconnect();
+    if (pendingCover) globalThis.window?.removeEventListener?.('resize', refitCover);
+    pendingCover = cover;
+    if (!cover) return;
+    globalThis.window?.addEventListener?.('resize', refitCover);
+    if (typeof MutationObserver !== 'function') return;
+    cover.watch = new MutationObserver(reconsiderCover);
+    cover.watch.observe(cover.root, { attributes: true });
+    for (const parent of new Set([cover.root.parentElement, globalThis.document?.body])) {
+        if (parent) cover.watch.observe(parent, { childList: true });
+    }
+}
+
+function offerAgain() {
+    if (typeof CustomEvent === 'function') {
+        globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:toast-held', { detail: { held: false } }));
+    }
+}
+
+// The cover has gone from the place: the arrival is offered once more (no new status read).
+function reconsiderCover() {
+    if (pendingCover && coverGone()) refitCover();
+}
+
+// A new window size moves the column, not the popup: the place remembered no longer says where the notice would stand.
+// The wait ends and the arrival is measured again where it now stands; still covered, it waits again. The offer is
+// raised even under a blocking surface (a menu item that opened a dialog as the menu left): its owner then waits for
+// that hold's end itself, and shows nothing under it.
+function refitCover() {
+    if (!pendingCover) return;
+    setPendingCover(null);
+    offerAgain();
+}
+
+/** The arrival that waited for room is no longer wanted (withdrawn, claimed by a peer, its owner disposed): its wait,
+ *  and the window watch it kept, end. */
+export function releasePendingArrival() {
+    if (pendingOverflow) setPendingOverflow(0);
+    if (pendingCover) setPendingCover(null);
+}
+
+function reconsiderOverflow(stack) {
+    if (!pendingOverflow || pageNoticesHeld() || (stack && !pendingFits(stack))) return;
+    setPendingOverflow(0);
+    offerAgain();
 }
 
 const edged = new WeakSet();  // the columns whose words wear an edge now; one that fits has nothing to read or clear
@@ -311,19 +557,24 @@ function fadeCutWords(stack, scrolls) {
 // under the last one is its shadow's room, not words to scroll to. Only a cut column scrolls (style.css); one whose
 // notices fit again is brought back to its start. Measured when a notice comes or goes, when the column's box changes
 // size, where it is placed below a sheet and while it scrolls; room stacks keep their place.
-function markCut(stack) {
+function markCut(stack, { reconsider = true } = {}) {
     if (stack.id !== 'toast-stack') return;
     const last = [...(stack.children || [])].reverse().find((toast) => !toast.classList?.contains('is-hiding'));
     const cut = Boolean(last) && last.offsetTop + last.offsetHeight > stack.clientHeight + 0.5;
     if (!cut && stack.scrollTop > 0) stack.scrollTop = 0;
     fadeCutWords(stack, cut);
-    if (cut === stack.hasAttribute('tabindex')) return;
-    if (cut) {
-        stack.tabIndex = 0;
-        stack.setAttribute('role', 'region');
-        stack.setAttribute('aria-label', 'Scrollable notices');
-    } else {
-        ['tabindex', 'role', 'aria-label'].forEach((name) => stack.removeAttribute(name));
+    if (cut !== stack.hasAttribute('tabindex')) {
+        if (cut) {
+            stack.tabIndex = 0;
+            stack.setAttribute('role', 'region');
+            stack.setAttribute('aria-label', 'Scrollable notices');
+        } else {
+            ['tabindex', 'role', 'aria-label'].forEach((name) => stack.removeAttribute(name));
+        }
+    }
+    if (reconsider) {
+        reconsiderOverflow(stack);
+        reconsiderCover();
     }
 }
 
@@ -337,7 +588,18 @@ function markCut(stack) {
  * Optional `host` confines the stack to a room (above its composer) or to a blocking surface, whose page behind is inert.
  * Its owner calls the returned node's `dispose()` on teardown.
  */
-export function showToast(message, tone = 'info', { ttl = 6000, action = null, haptic: felt = true, dismissLabel = '', host = null } = {}) {
+export function showToast(message, tone = 'info', { ttl = 6000, action = null, haptic: felt = true, dismissLabel = '', host = null, onlyIfVisible = false, replace = null } = {}) {
+    if (onlyIfVisible && !host && pageNoticesHeld()) return null;
+    // Measured in the words the reader sees (`translateNow` below): while the page's own read of its dictionary has not
+    // answered, those words are not known, and English ones may fit where the page's own would not. It waits for that
+    // read and is offered once more then (no new status read).
+    if (onlyIfVisible && !host && bootReadUnanswered()) {
+        if (!awaitingWords) {
+            awaitingWords = true;
+            pendingBootRead()?.then(() => { awaitingWords = false; offerAgain(); });
+        }
+        return null;
+    }
     const stack = getStack(host);
     const observer = host ? null : stackObservers.get(stack) || null;
     const toast = document.createElement('div');
@@ -356,23 +618,25 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
     let focused = false;
     let observed = false;
     const clear = () => { if (timer) { clearTimeout(timer); timer = 0; } };
-    const dispose = () => {
+    const dispose = ({ quiet = false } = {}) => {
         clear();
         clearTimeout(removalTimer);
-        globalThis.window?.removeEventListener?.('pagehide', dispose);
+        globalThis.window?.removeEventListener?.('pagehide', onPageHide);
         if (observed) {
             observed = false;
             observer.unobserve(toast);
         }
         toast.remove();
+        if (quiet) return;
         syncHeld();
         markCut(stack);
         if (!host) placeStack();
     };
+    const onPageHide = () => dispose();
     toast.dispose = dispose;
     const dismiss = () => {
         clear();
-        globalThis.window?.removeEventListener?.('pagehide', dispose);
+        globalThis.window?.removeEventListener?.('pagehide', onPageHide);
         if (toast.classList.contains('is-hiding')) return;
         // A control leaves with its notice: the surface hosting it keeps the focus, and with it its trap (a Tab from the
         // page's body would reach what lies under a sheet).
@@ -425,20 +689,47 @@ export function showToast(message, tone = 'info', { ttl = 6000, action = null, h
         dismiss();
     });
     toast.append(close);
+    const savedScroll = (!host && onlyIfVisible) ? (Number(stack.scrollTop) || 0) : 0;
+    if (replace && replace.parentElement === stack) replace.dispose?.({ quiet: true });
     stack.appendChild(toast);
+    // A notice measured as shown is measured in the words the reader sees: the overlay translates it now, not at its
+    // next frame, where longer words could carry its action past the column's end after it was counted.
+    if (!host && onlyIfVisible) translateNow(toast);
     if (observer) {
         observer.observe(toast);
         observed = true;
     }
+    if (!host && onlyIfVisible && stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
     syncHeld();
-    markCut(stack);
+    markCut(stack, { reconsider: false });
     if (!host) placeStack();
+    const held = onlyIfVisible && !host && Boolean(stack.hasAttribute?.('data-held'));
+    const overflowed = onlyIfVisible && !host && !held && unreadableInScrollport(stack, toast);
+    const covered = onlyIfVisible && !host && !held && !overflowed ? coverOf(stack, toast) : null;
+    if (held || overflowed || covered) {
+        if (held) pendingFit = lastNatural;
+        const need = overflowed ? (readableExtent(toast) || Number(toast.offsetHeight) || 1) : 0;
+        if (observed) {
+            observed = false;
+            observer.unobserve(toast);
+        }
+        toast.remove();
+        if (stack.scrollTop !== savedScroll) stack.scrollTop = savedScroll;
+        markCut(stack, { reconsider: false });
+        if (overflowed) setPendingOverflow(need);
+        setPendingCover(covered);
+        return null;
+    }
+    if (!host && onlyIfVisible) {
+        setPendingOverflow(0);
+        setPendingCover(null);
+    }
     if (ttl > 0) {
         toast.addEventListener('pointerenter', () => { hovered = true; clear(); });
         toast.addEventListener('pointerleave', () => { hovered = false; arm(); });
         toast.addEventListener('focusin', () => { focused = true; clear(); });
         toast.addEventListener('focusout', (event) => { focused = Boolean(toast.contains?.(event.relatedTarget)); arm(); });
-        globalThis.window?.addEventListener?.('pagehide', dispose, { once: true });
+        globalThis.window?.addEventListener?.('pagehide', onPageHide, { once: true });
         // Held or released: a hover or focus from before the modal says nothing about the notice now.
         toast.rearm = () => { hovered = false; focused = false; arm(); };
         arm();

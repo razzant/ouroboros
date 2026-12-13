@@ -86,6 +86,7 @@ def _commit_attempt_from_dict(d: Dict[str, Any]) -> CommitAttemptRecord:
         review_input=dict(d.get("review_input") or {}),
         adviser_selectors=[str(x) for x in (d.get("adviser_selectors") or [])],
         paid=bool(d.get("paid", False)),
+        staging_handback_consumed=bool(d.get("staging_handback_consumed", False)),
         review_owner_pid=_coerce_int(d.get("review_owner_pid", 0)),
         raw_stripped=bool(d.get("raw_stripped", False)),
     )
@@ -97,7 +98,7 @@ _ATTEMPT_AUTHORITY_STRING_FIELDS = frozenset({
     "review_contract_fingerprint", "block_reason", "review_owner_session_id",
 })
 _ATTEMPT_AUTHORITY_BOOL_FIELDS = frozenset({
-    "blocked", "paid", "late_result_pending", "raw_stripped",
+    "blocked", "paid", "late_result_pending", "raw_stripped", "staging_handback_consumed",
 })
 
 
@@ -227,39 +228,23 @@ def load_state(drive_root: pathlib.Path) -> AdvisoryReviewState:
         return AdvisoryReviewState()
 
 
-_EVIDENCE_REF_KEYS = frozenset({"retained_in", "sha256", "bytes", "file_count"})
-
-
-def _project_named_evidence(row: Any) -> Any:
-    """Copy a roster row, keeping its inventory only as a ref to the producer payload."""
-    ref = row.get("response_ref") if isinstance(row, dict) else None
-    usage = row.get("usage") if ref and not (isinstance(ref, str) and not ref.strip()) else None
-    evidence = usage.get("checking_evidence") if isinstance(usage, dict) else None
-    named = evidence.get("named_evidence") if isinstance(evidence, dict) else None
-    already = (isinstance(named, dict) and set(named) == _EVIDENCE_REF_KEYS
-               and isinstance(named.get("sha256"), str) and len(named["sha256"]) == 64
-               and type(named.get("bytes")) is int and type(named.get("file_count")) is int)
-    if not named or already:
-        return row
-    canonical = json.dumps(named, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    projected = {"retained_in": ref, "sha256": hashlib.sha256(canonical).hexdigest(),
-                 "bytes": len(canonical), "file_count": len(named) if isinstance(named, list) else 0}
-    return {**row, "usage": {**usage, "checking_evidence": {**evidence, "named_evidence": projected}}}
-
-
 def _project_roster(rows: Any) -> Any:
+    from ouroboros.review_records import project_named_evidence
+
     if not isinstance(rows, list):
         return rows
-    projected = [_project_named_evidence(row) for row in rows]
+    projected = [project_named_evidence(row) for row in rows]
     return rows if all(new is old for new, old in zip(projected, rows)) else projected
 
 
 def _project_scope(scope: Any) -> Any:
+    from ouroboros.review_records import project_named_evidence
+
     raw = scope.get("raw_results") if isinstance(scope, dict) else None
     if isinstance(raw, list):
         projected = _project_roster(raw)
         return scope if projected is raw else {**scope, "raw_results": projected}
-    return _project_named_evidence(scope) if isinstance(scope, dict) and scope and "raw_results" not in scope else scope
+    return project_named_evidence(scope) if isinstance(scope, dict) and scope and "raw_results" not in scope else scope
 
 
 def _project_saved_evidence(attempts: Any) -> None:

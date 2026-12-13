@@ -63,7 +63,7 @@ UNSUPPORTED_PEER = "unsupported_peer"  # non-text frame for a known unbound peer
 _LOCAL_ROW_FRAMES = frozenset({"send_photo", "send_video", "send_document", "send_links", "send_card"})
 
 
-def _retain_dialogue(ctx: Any, evt: dict, mode: str, *, reply_revision: int | None = None) -> None:
+def _retain_dialogue(ctx: Any, evt: dict, mode: str, *, reply_end: int | str | None = None) -> None:
     """Stage explicit outward words, independently of their tool-call batch.
 
     This producer knows which fields it addresses to the human. Progress can
@@ -100,15 +100,10 @@ def _retain_dialogue(ctx: Any, evt: dict, mode: str, *, reply_revision: int | No
     bound = presence_caller_binding(ctx) is not None
     if bound and not private_contact and not lands_with_my_human(ctx, evt):
         return
-    if mode == "live" and kind == "send_message" and (bound or lands_with_my_human(ctx, evt)):
-        from ouroboros.loop_messages import owner_input_revision
-
-        # The owner rows admitted so far now have a live reply (loop_messages.owner_reply_owed): only a text that
-        # lands where my human reads it (a reply stored in the hidden task record answers no one there).
-        if not private_contact:
-            ctx._owner_reply_revision = owner_input_revision(ctx)
-        elif reply_revision is not None:
-            ctx._owner_reply_revision = max(reply_revision, getattr(ctx, "_owner_reply_revision", None) or 0)
+    if mode == "live" and type(reply_end) is int:
+        ctx._owner_reply_revision = reply_end  # the rows its stored copy names (``_live_reply_end``); the unread
+        # sentinel stays on the event (``_answering``), never the revision: ``owner_reply_owed`` and the next send's
+        # stamp read a number or none, never the sentinel
     # Card labels, details and declared assumptions remain exact too. Binary
     # attachments and host-composed card facts are not addressed model prose.
     text = str(next(iter(words.values()))) if len(fields) == 1 else json.dumps(words, ensure_ascii=False, indent=2)
@@ -156,8 +151,26 @@ def publish_pending_owner_dialogue(ctx: Any, messages: list) -> None:
     acknowledge_owner_dialogue(ctx, rows)
 
 
-def stamp_lineage(ctx: Any, evt: Dict[str, Any]) -> Dict[str, Any]:
+# The field of a send-family event whose words its chat row stores (a send_message's ``text`` otherwise).
+_SHOWN_WORDS = {"send_photo": "caption", "send_video": "caption", "send_document": "caption", "send_links": "title"}
+
+
+def own_words(ctx: Any, tool: str, argument: str, words: Any) -> str | None:
+    """``words`` as the call's own, for ``stamp_lineage``'s ``said``: none when empty, or when the frozen ceiling fixes
+    ``tool``'s ``argument`` (a host value applied at dispatch is no one's act: ``loop_completion_schema.fixed_arguments``)."""
+    from ouroboros.loop_completion_schema import fixed_arguments
+
+    return words if isinstance(words, str) and words and not fixed_arguments(ctx, tool, {argument}) else None
+
+
+def stamp_lineage(ctx: Any, evt: Dict[str, Any], *, said: str | None = None) -> Dict[str, Any]:
     """Stamp task lineage and origin before any owner-delivery snapshot is taken.
+
+    ``said``: the words this call wrote now (``own_words``). While the event shows exactly them (its text, caption or
+    title), it also names their author, the attempt running these tools (``reply_attempt``,
+    ``ToolContext.authoring_attempt``); words the host supplied or changed name none (a host default label, a cut, a
+    diagram repair, a bound argument). A rejoin, a replay or another carrier passes no ``said``: it keeps the frozen
+    event's fact, or its absence, as written.
 
     The origin is deliberately stamped here, rather than only in
     ``deliver_owner_event``: relay and Presence Main-contact events register
@@ -174,6 +187,9 @@ def stamp_lineage(ctx: Any, evt: Dict[str, Any]) -> Dict[str, Any]:
     evt.setdefault("task_id", str(getattr(ctx, "task_id", "") or ""))
     evt.setdefault("parent_task_id", str(meta.get("parent_task_id") or ""))
     evt.setdefault("root_task_id", str(meta.get("root_task_id") or ""))
+    if (said and said == evt.get(_SHOWN_WORDS.get(str(evt.get("type")), "text"))
+            and type(attempt := getattr(ctx, "authoring_attempt", None)) is int):
+        evt["reply_attempt"] = attempt
 
     progress_meta = evt.get("progress_meta") if isinstance(evt.get("progress_meta"), dict) else {}
     explicit = str(evt.get("initiator") or progress_meta.get("initiator") or "").strip()
@@ -277,17 +293,18 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
             ctx._owner_message_sent = True
         _record_main_delivery(mode)
         if retain_dialogue:
-            _retain_dialogue(ctx, evt, mode, reply_revision=reply_revision)
+            _retain_dialogue(ctx, evt, mode, reply_end=reply_end)
         return mode
 
     def _deferred() -> str:
-        ctx.pending_events.append(evt)
+        ctx.pending_events.append(_answering(ctx, evt, reply_end))  # stored when drained: a witness only once saved
         return _accepted("deferred")
 
     def _buffered() -> str:
         return UNDELIVERED if _no_consumer(ctx, evt) else _deferred()
 
     stamp_lineage(ctx, evt)
+    reply_end = _live_reply_end(ctx, evt, reply_revision) if retain_dialogue else None
     if is_a2a_chat_id(evt.get("chat_id")):
         if evt.get("type") in _LOCAL_ROW_FRAMES:
             from ouroboros.tool_access import canonical_data_root
@@ -304,7 +321,7 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
     if event_queue is None:
         return _buffered()
     try:
-        event_queue.put_nowait(dict(evt))
+        event_queue.put_nowait(_answering(ctx, evt, reply_end))
     except Exception:
         try:
             setattr(ctx, _STICKY_ATTR, True)
@@ -312,6 +329,65 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool 
             pass
         return _buffered()
     return _accepted("live")
+
+
+
+_AUDIENCE_UNREAD = "audience_unread"  # ``_live_reply_end``: the sender could not read where this text lands
+
+
+def _live_reply_end(ctx: Any, evt: Dict[str, Any], reply_revision: int | None) -> int | str | None:
+    """How many of my human's rows (``loop_messages._owner_rows``) this text answers if it goes live, the one rule of
+    ``loop_messages.owner_reply_owed`` (``_retain_dialogue`` moves ``_owner_reply_revision`` to it): an Ouroboros
+    ``send_message`` with words that lands where my human reads it (never the hidden task record, a peer or a place's
+    own room); a private Main contact answers only its frozen ``reply_revision``. None: it answers no row;
+    ``_AUDIENCE_UNREAD``: the room could not be read, so which rows it answers is unknown."""
+    from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+    from ouroboros.dialogue_provenance import presence_caller_binding, row_class
+    from ouroboros.loop_messages import owner_input_revision
+
+    if (evt.get("type") != "send_message" or evt.get("is_progress") or evt.get("text") in (None, "")
+            or not isinstance(getattr(ctx, "messages", None), list) or is_a2a_chat_id(evt.get("chat_id"))):
+        return None
+    meta = getattr(ctx, "task_metadata", {}) or {}
+    attribution = row_class({**evt, "direction": "system" if evt.get("role") == "system" else "out",
+                             "delegation_role": "subagent" if evt.get("parent_task_id") else meta.get(
+                                 "delegation_role", "root")})
+    if attribution["lane"] != 1 or attribution["author"]["kind"] != "ouroboros":
+        return None
+    private = evt.get("presence_contact") or (evt.get("progress_meta") or {}).get("presence_contact")
+    if not (private and presence_caller_binding(ctx) is not None):
+        lands = _audience(ctx, evt)
+        if lands is None:
+            return _AUDIENCE_UNREAD  # a busy store at the sender: the receiver may still save this text in the room
+        if not lands:
+            return None
+    current = int(getattr(ctx, "_owner_reply_revision", None) or 0)
+    if not private:
+        return owner_input_revision(ctx)
+    return None if reply_revision is None else max(reply_revision, current)
+
+
+def _answering(ctx: Any, evt: Dict[str, Any], reply_end: int | str | None) -> Dict[str, Any]:
+    """The copy of a text to my human that names, as ``answers_owner_rows``, the addresses of the rows it answers
+    (``_live_reply_end``; ``[]`` for none; ``None`` when the sender could not read the room, so which rows it answers
+    is unknown and no later absence reads as decisive). Its saved row, wherever it went (live or drained later), is
+    the one witness the settlement of words a turn left unanswered reads (``unanswered_owner_mail``); a copy never
+    saved answers nothing there, though ``owner_reply_owed`` counts only a live one. Other frames go as they are."""
+    if evt.get("type") != "send_message" or evt.get("is_progress"):
+        return evt
+    from ouroboros.chat_chain import format_address
+    from ouroboros.loop_messages import _owner_rows
+
+    meta = evt.get("progress_meta") if isinstance(evt.get("progress_meta"), dict) else {}
+    start = int(getattr(ctx, "_owner_reply_revision", None) or 0)
+    rows: list | None = None if reply_end == _AUDIENCE_UNREAD else []
+    owed = _owner_rows(ctx)[start:reply_end] if isinstance(reply_end, int) else ()
+    for row in owed:
+        try:
+            rows.append(format_address(row))
+        except (KeyError, TypeError, ValueError):
+            continue  # a row the host holds no chat row for has no address to answer
+    return {**evt, "progress_meta": {**meta, "answers_owner_rows": rows}}
 
 
 def _resolved_room(ctx: Any, evt: Dict[str, Any]) -> tuple[Any, Any]:
@@ -328,12 +404,12 @@ def _resolved_room(ctx: Any, evt: Dict[str, Any]) -> tuple[Any, Any]:
     return chat, (None if is_a2a_chat_id(chat) else project_thread_name(root, chat))
 
 
-def lands_with_my_human(ctx: Any, evt: Dict[str, Any]) -> bool:
+def _audience(ctx: Any, evt: Dict[str, Any]) -> bool | None:
     """Whether a frame lands in a conversation its human reads, as ``delivery_audience`` names them: a Project room;
     Main; or, for a run with no place binding, any other room number in the range of the rooms my human reads
     (``dialogue_store.OWNER_ROOMS``: an owner transport chat such as a bridge's), so never the hidden task record,
     a peer chat or a correspondent's place room. A place's local room is not one; a destination that is no room
-    number, unknown or unreadable answers False."""
+    number answers False; an unreadable one answers None."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.dialogue_provenance import presence_caller_binding
     from ouroboros.dialogue_store import OWNER_ROOMS
@@ -342,9 +418,14 @@ def lands_with_my_human(ctx: Any, evt: Dict[str, Any]) -> bool:
         chat, name = _resolved_room(ctx, evt)
     except Exception:
         log.debug("delivery room unread for task %s", evt.get("task_id"), exc_info=True)
-        return False
+        return None
     return name is not None or type(chat) is int and (chat == WEB_UI_CHAT_ID or (
         OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and presence_caller_binding(ctx) is None))
+
+
+def lands_with_my_human(ctx: Any, evt: Dict[str, Any]) -> bool:
+    """``_audience``, unreadable read as False: whether the frame lands where its human reads."""
+    return _audience(ctx, evt) is True
 
 
 def delivery_audience(ctx: Any, evt: Dict[str, Any]) -> tuple[str, bool]:

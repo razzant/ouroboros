@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import evidence_packs, loop_llm_call, observability
+from ouroboros import loop_llm_call, observability, task_source_store as tss
 from ouroboros.shared_values import token_digests
 
 
@@ -35,7 +35,10 @@ def test_loop_persists_both_arrays_and_stores_their_equal_elements_once(tmp_path
     expected = json.loads(json.dumps(send_messages, ensure_ascii=False, sort_keys=True, default=str))
     assert json.dumps(stored["send_messages"]) == json.dumps(expected), "the send history is always recorded"
     assert restored == stored
-    skeleton = evidence_packs.read_loose_gzip(evidence_packs.shared_placement_path(tmp_path, manifest["full_payload_ref"]["sha256"]))
+    # The view's skeleton is a call body of the task: its row in the task's private call container.
+    skeleton = tss.get_source_bytes(
+        tmp_path, "task", observability.call_body_name(manifest["full_payload_ref"]["sha256"], "json", shared=True),
+        container_path=tss.call_container_path(tmp_path, "task"))
     digests = token_digests(skeleton)
     assert (len(digests) == 1) is equal, "canonically equal elements of both arrays are one part"
     assert {ref["sha256"] for ref in manifest["shared_parts"]} == set(digests)

@@ -342,10 +342,12 @@ def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, 
 
 
 @pytest.mark.parametrize("separate", [True, False])
-def test_a_decision_with_the_reviewed_bytes_still_staged_lands_them_not_the_later_disk_edit(
+def test_a_continuation_over_a_later_disk_edit_is_refused_until_the_working_file_matches_the_staged_bytes(
         stopped_wave, monkeypatch, separate):  # noqa: F811
-    """#4987: the reviewed bytes the hand staged stay staged through the handback; a later unstaged edit on disk is
-    not the decision's subject. The decision lands exactly the reviewed tree, keeps the verdict, sends nothing."""
+    """#5180 after the owner's decision: the reviewed bytes the hand staged stay staged through the handback, but a later
+    unstaged edit on disk makes the unflagged continuation refuse at $0 (HEAD, index and files unchanged, nothing sent).
+    With the working file back at the reviewed bytes the same continuation lands exactly the reviewed tree and keeps the
+    verdict; the later edit, restored afterwards, stays unstaged."""
     a = stopped_wave
     _critical_finding(a, monkeypatch)
     canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
@@ -353,15 +355,26 @@ def test_a_decision_with_the_reviewed_bytes_still_staged_lands_them_not_the_late
     before = load_record(canonical, ref["review_record_id"])["verdict"]
     _successor(a, canonical, predecessor, root, separate=separate)
     assert _git(a.repo, "show", ":change.py") == "value = 2", "the handback kept the hand-staged reviewed bytes"
+    head = _git(a.repo, "rev-parse", "HEAD")
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
-    landed = _commit_call(a, review_reference=ref, author_disposition={
-        "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
+    decision = {"disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."}
+
+    refused = _commit_call(a, review_reference=ref, author_disposition=decision)
+
+    assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in refused, refused
+    assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "show", ":change.py") == "value = 2", refused
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", refused
+    (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+
+    landed = _commit_call(a, review_reference=ref, author_disposition=decision)
+
     assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
-    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", "the unstaged edit stays the hand's"
     record = load_record(canonical, ref["review_record_id"])
     delta = record["author_decision"]["subject_delta"]
     assert delta["reviewed_tree"] == delta["staged_tree"] == record["subject"]["tree_sha"]
     assert record["verdict"] == before and before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and _git(a.repo, "show", "HEAD:change.py") == "value = 2"
     assert len(a.engine.posts) == 1
 
 
@@ -1184,7 +1197,8 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
     assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
-    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    # S's room is proven (Main), so its mark is placed and its duty discharged; an unproven room keeps it owed.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=1)
     s2 = "synthetic-successor-2"
     s2_root = _successor(a, canonical, SUCCESSOR, successor_root, successor=s2)
     config.reset_runtime_mode_baseline_for_tests()
@@ -1454,3 +1468,46 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
     if initial_wait == "absent":
         # S reading/acking outcomes does NOT mark P as having received an unwaited wave while running.
         assert not received_whole(after, after, task_id=predecessor)
+
+
+def test_a_loan_holds_its_drive_only_while_its_duty_still_collects_from_it(tmp_path, monkeypatch):
+    """A lent drive stays held while the duty collects from it. A published roomless mark releases
+    the loan, keeps its source, and moves to the proven room without a new publication."""
+    from ouroboros import late_review_marks as late
+    from ouroboros import store
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_state_custody import _loan_owed
+    from tests import _memory_inventory_shared as shared
+    from tests._store_shared import seed_result
+    from tests.test_late_review_marks import _late_marks, _record, room_text
+
+    rooms = shared.world(tmp_path)
+    seed_result(tmp_path, "lender", {"status": "completed", "chat_id": 7})
+    record = _record(tmp_path, "lender", 7, "FROZEN-ON-ITS-LOAN")
+    mark_id = late.late_review_mark_id(record["surface"], "lender", record["publication_id"])
+    assert late.owe_after_end(tmp_path, mark_id, {"left_review": {"task_id": "lender", "surface": "change"}})
+
+    def holds():
+        with store.open_store(tmp_path, write=False) as txn:
+            return _loan_owed(txn, {"duties": [mark_id]})
+    assert holds(), "a duty that still collects keeps its lent drive"
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: None)
+    assert late.publish_late_review(tmp_path, record) == late.LateReviewMark("saved", mark_id)
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(late.OWED_SET, mark_id) is None
+    assert not holds(), "a published mark reads nothing from the lent drive"
+    roomless, = _late_marks(tmp_path)
+    assert (roomless["id"], roomless["room_id"]) == (mark_id, "")
+    assert "FROZEN-ON-ITS-LOAN" not in roomless["text"]
+    source = read_actor_source_bytes(tmp_path, "lender", roomless["target_ref"])
+    assert b"FROZEN-ON-ITS-LOAN" in source
+
+    room = rooms["alpha"]
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: str(room))
+    late.replay_owed_late_reviews(tmp_path)
+    late.replay_owed_late_reviews(tmp_path)
+    placed, = _late_marks(tmp_path)
+    assert (placed["id"], placed["room_id"], placed["target_ref"]) == (mark_id, str(room), roomless["target_ref"])
+    assert read_actor_source_bytes(tmp_path, "lender", placed["target_ref"]) == source
+    assert "FROZEN-ON-ITS-LOAN" in room_text(tmp_path, {"id": "alpha-turn", "chat_id": room})
+    assert not holds()

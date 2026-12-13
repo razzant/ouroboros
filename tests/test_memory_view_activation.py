@@ -173,6 +173,22 @@ def test_snapshot_json_keeps_exact_canonical_bytes(name):
     assert mv.snapshot_json(mv.snapshot_from_json(seeded)) == seeded != expected
 
 
+@pytest.mark.parametrize("error,state", [(OSError("busy"), "journal_unreadable"), (MemoryError("no room"), None)])
+def test_a_journal_that_cannot_be_opened_is_named_and_an_out_of_memory_is_never_called_one(error, state):
+    """A view is drawn without my story only where the journal itself refuses; for want of memory none is drawn."""
+    from types import SimpleNamespace
+
+    def refuses():
+        raise error
+
+    store = SimpleNamespace(ensure_activated=refuses)
+    if state is None:
+        with pytest.raises(MemoryError):
+            mv._activation(store)
+    else:
+        assert mv._activation(store)["state"] == state
+
+
 def test_snapshot_json_excludes_local_attributes_and_keeps_payload_unchanged():
     from ouroboros import memory_floor
     from tests import _memory_view_synthetic as syn
@@ -181,7 +197,7 @@ def test_snapshot_json_excludes_local_attributes_and_keeps_payload_unchanged():
     expected, before = _old_snapshot_json(snapshot), dataclasses.asdict(snapshot)
     story, room, groups = snapshot.story, snapshot.room, snapshot.conversations
     snapshot.piece(("probe",), lambda: "not canonical")
-    memory_floor.floor_elements(snapshot)
+    memory_floor.degradable_elements(snapshot)
     object.__setattr__(snapshot.spec, "_not_a_field", object())
     assert "_pieces" in snapshot.__dict__ and "_floor_elements" in snapshot.__dict__
     assert mv.snapshot_json(snapshot) == expected

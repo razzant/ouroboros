@@ -28,7 +28,8 @@ from ouroboros import extension_late_result, working_checkpoint
 from ouroboros.config import get_context_mode
 from ouroboros.conversation_lease import follow_loop_admission
 from ouroboros.delivery_facts import FACTS_NOTED_CONTROL, note_delivery_facts as _note_delivery_facts, settle_repair
-from ouroboros.delivery_facts import answer_quiet, noted, note_shown_review, private_control_body, show_replaced_answer
+from ouroboros.delivery_facts import accepted_completion, answer_quiet, noted, note_shown_review, private_control_body
+from ouroboros.delivery_facts import forced_selection, retained_author, show_replaced_answer
 from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros.loop_nudges import accept_handover_selection
 from ouroboros.observability import timed_phase
@@ -422,12 +423,14 @@ def _replace_delivery_candidate(
             # An unchanged repeat under the same (known or UNKNOWN) evidence stays that candidate.
             and _current_delivery_candidate(ctx, llm_trace) is previous_candidate):
         previous_candidate.finalization_control = control
+        retained_author(tools._ctx, previous_candidate.content_sha256, fresh=control == "candidate")
         tools._ctx._delivery_control_required = False
         _publish_delivery_candidate(tools, previous_candidate, llm_trace)
         return previous_candidate
     # Retention never waits on the evidence read (#1224): unknown evidence keeps the answer.
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     content_hash = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
+    retained_author(tools._ctx, content_hash, fresh=control == "candidate")  # only this round's own prose is fresh
     revision = int(getattr(tools._ctx, "_delivery_candidate_revision", 0) or 0) + 1
     tools._ctx._delivery_candidate_revision = revision
     candidate = DeliveryCandidate(
@@ -709,11 +712,11 @@ def record_forced_completion(trace: dict, tool_ctx: Any, response_meta: dict, *,
     return None if reason else verdict["request"]
 
 
-def carry_forced_selection(tool_ctx: Any, request: dict | None, candidate: Any) -> None:
-    """A selected forced request's silence travels with its bytes, as ``consume_completion_request``'s
-    does. Fresh forced prose leaves no older selection, even when it repeats the same bytes."""
-    if candidate is not None and isinstance(request, dict):
-        candidate.quiet = bool(request.get("wake_silent"))
+def carry_forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
+    """A selected forced request's silence and its words' writers travel with its bytes (``forced_selection``).
+    Fresh forced prose leaves no older selection or writer, even when it repeats the same bytes."""
+    if candidate is not None:
+        forced_selection(tool_ctx, request, candidate, retained=retained)
     if tool_ctx is not None:
         tool_ctx._completion_selected = request
 
@@ -1527,11 +1530,7 @@ def _no_tool_final_answer(
         limit_ctx.accumulated_usage.update(peer_reply=letter, terminal_origin=_loop().TERMINAL_ORIGIN_MODEL_FINAL)
     if getattr(candidate, "quiet", False) or getattr(tools._ctx, "_focus_record_only", False):  # a wake's silent or a focus's records-only finish
         limit_ctx.accumulated_usage.update(wake_silent=True, terminal_origin=_loop().TERMINAL_ORIGIN_MODEL_FINAL)
-    for key, value in (getattr(tools._ctx, "_completion_selected", None) or {}).items():
-        if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
-            limit_ctx.accumulated_usage[key] = value
-    for _flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):
-        if getattr(tools._ctx, f"_{_flag}", False): limit_ctx.accumulated_usage[_flag] = True
+    accepted_completion(tools._ctx, limit_ctx.accumulated_usage)
     from ouroboros.swarm_receipt import retain_comparison
     retain_comparison(tools._ctx)
     accept_handover_selection(tools._ctx, llm_trace)

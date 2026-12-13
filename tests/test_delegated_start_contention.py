@@ -152,22 +152,21 @@ def test_default_emit_retains_boolean_failure(tmp_path):
             "task_id": "root", "invocation_id": "default-bool", "idempotency_key": "one"}) is False
 
 
-def test_postcommit_flush_contention_never_replays_claim(start, tmp_path, monkeypatch):
+def test_postcommit_flush_contention_never_replays_claim(start, tmp_path, monkeypatch, caplog):
     publish, flush, events = current.publish, current.flush_outbox, []
-    active = []
+    failed = []
 
     def capture(root, event, **kwargs):
-        if event["type"] != custody.START_REQUESTED:
-            return publish(root, event, **kwargs)
-        events.append(dict(event))
-        active.append(True)
-        try:
-            return publish(root, event, **kwargs)
-        finally:
-            active.pop()
+        if event["type"] == custody.START_REQUESTED:
+            events.append(dict(event))
+        return publish(root, event, **kwargs)
 
     def fail_flush(root):
-        if active:
+        if events and not failed:
+            with owner_pause.launch_lock(tmp_path, "t-b", wait=False):
+                assert posts() == [] and current.outbox_depth(root) > 0
+                assert custody.invocation_record(root, events[0]["invocation_id"])["state"] == "pending"
+            failed.append(events[0]["event_id"])
             error = store.StoreBusy("after custody committed", reason="contention")
             error.rollback_confirmed = True  # A different transaction's rollback is not this claim's.
             raise error
@@ -176,11 +175,12 @@ def test_postcommit_flush_contention_never_replays_claim(start, tmp_path, monkey
     monkeypatch.setattr(current, "publish", capture)
     monkeypatch.setattr(current, "flush_outbox", fail_flush)
     monkeypatch.setattr(queue_observation, "_sleep", lambda _: pytest.fail("committed claim replayed"))
-    with pytest.raises(ReviewRouteUnavailable) as caught:
-        start()
-    assert caught.value.code == "start_request_row_unwritable"
-    assert len(events) == 1 and posts() == []
-    assert custody.invocation_record(tmp_path, events[0]["invocation_id"]) is not None
+    facts = start()
+    [event] = events
+    assert facts["run_id"] == "run-1" and failed == [event["event_id"]]
+    assert "after custody committed" in caplog.text
+    assert posts() == [(custody.invocation_record(tmp_path, event["invocation_id"])["request"], event["invocation_id"])]
+    assert [row["event_id"] for row in custody.custody_rows(tmp_path) if row["type"] == custody.START_REQUESTED] == failed
 
 
 def test_committed_outbox_allows_one_post_when_chain_append_is_owed(start, tmp_path, monkeypatch):

@@ -26,7 +26,7 @@ from tests._bindings import load_bindings, save_bindings
 from tests._store_shared import seed_result
 from tests.test_moved_root_child_room import _schedule, _tree
 from tests.test_project_hold_recovery import accepted, restore_unreadable, worker
-from tests.test_subagent_optional_role import _supervisor
+from tests._helper_owner_words_shared import _supervisor
 from tests.test_swarm_host_admission import host  # noqa: F401
 
 MOVED = {"absent": "mid_task_no_origin"}

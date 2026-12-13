@@ -546,6 +546,87 @@ def test_an_identical_commit_after_a_post_review_git_failure_collects_its_pass_a
     assert sum(row.paid for row in rows) == 1 and {row.review_record_id for row in rows} == {paid.review_record_id}
 
 
+@pytest.mark.parametrize("when", ["inside_the_window", "live_index", "after_the_window", "expired_between_reads"])
+def test_an_interrupted_free_collection_never_hides_the_pass_it_was_reading(staged_body, tmp_path, monkeypatch, when):
+    """A paid PASS, then an identical call that ends while collecting it at $0: the row that call left sent
+    nothing. Whether the next identical call meets that row open, after the age rule closed it, or closed by
+    another task's write between its own overlap read and its lock, it collects the same PASS: one physical
+    send, one paid attempt, and a record whose verdict is that PASS. Losing access to the checkout of the empty
+    collecting attempt does not change that result or invalidate the saved review reference."""
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import review_state
+    from ouroboros.review_state_model import attempt_sent_nothing
+    from ouroboros.tools import git, review_subject
+    from ouroboros.tools.review_change_custody import pending_round_attempt
+
+    start = datetime.now(timezone.utc)
+    clock = [start]
+    monkeypatch.setattr(review_state, "_utc_now", lambda: clock[0].isoformat())
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "3")
+    gate = _public_commit(staged_body, tmp_path / "public-drive", monkeypatch, ScriptedTests())
+    ctx = gate.ctx
+    ctx.owner_wait_callback, ctx._loop_mailbox_seen_ids = (lambda *_a, **_kw: "parked"), set()
+    ctx.task_attempt, ctx.current_task_type = 1, "task"
+    reference = returned_reference(gate.commit())
+    first = review_state.load_state(ctx.drive_root).latest_attempt_for(task_id=ctx.task_id)
+    assert first.paid and len(gate.sends) == 1
+    assert review_ledger.load_record(ctx.drive_root, first.review_record_id)["verdict"]["aggregate"] == "PASS"
+
+    class _Ended(BaseException):
+        """The collecting call ends before it copied any answer."""
+
+    def ends_while_collecting(current, *_a, **_kw):
+        assert current._review_reconcile_only and current._pending_review_attempt.review_record_id == first.review_record_id
+        raise _Ended()
+
+    with monkeypatch.context() as crash:
+        crash.setattr(git, "_run_parallel_review", ends_while_collecting)
+        crash.setattr(review_subject, "_discard_checkout", lambda *_a, **_kw: "")  # a killed process removes nothing
+        with pytest.raises(_Ended):
+            gate.commit()
+    left = next(row for row in review_state.load_state(ctx.drive_root).filter_attempts(task_id=ctx.task_id)
+                if row.attempt != first.attempt)
+    assert attempt_sent_nothing(left) and left.review_retry_key == first.review_retry_key
+    if when == "live_index":
+        monkeypatch.setattr("ouroboros.tools.commit_gate._readers_frozen", lambda *_a: False)
+
+    clock[0] = start + timedelta(seconds=1921 if when == "after_the_window" else 1919)
+    fresh = ToolContext(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root, task_id=ctx.task_id)
+    fresh.branch_dev = ctx.branch_dev
+    if when == "expired_between_reads":
+        acquire = git._acquire_git_lock
+
+        def another_task_writes_before_the_lock(handler_ctx, *args, **kwargs):
+            clock[0] = start + timedelta(seconds=1921)
+            other = ToolContext(repo_dir=ctx.repo_dir, drive_root=ctx.drive_root, task_id="other-task")
+            pending_round_attempt(other, root=ctx.repo_dir, retry_key="other-task-round")  # the ordinary expiring read
+            closed = review_state.load_state(ctx.drive_root).latest_attempt_for(task_id=ctx.task_id, attempt=left.attempt)
+            assert (closed.status, closed.phase) == ("failed", "expired")
+            return acquire(handler_ctx, *args, **kwargs)
+
+        monkeypatch.setattr(git, "_acquire_git_lock", another_task_writes_before_the_lock)
+    reply = git._commit_reviewed(fresh, **{**GATE_ASK, "commit_message": "fix: return the proposal's constant"})
+
+    rows = review_state.load_state(ctx.drive_root).filter_attempts(task_id=ctx.task_id)
+    assert len(gate.sends) == 1 and [row.attempt for row in rows if row.paid] == [first.attempt], reply
+    named = review_ledger.load_record(
+        ctx.drive_root, returned_reference(reply)["review_record_id"])
+    assert named["verdict"]["aggregate"] == "PASS" and named["cost"]["unknown"] is False, reply
+    if when == "live_index":
+        import json
+
+        # With different staged bytes this is only a readback, even while the Git lane is busy.
+        shared.git(ctx.repo_dir, "reset", "-q")
+        expected = shared.git(ctx.repo_dir, "ls-files", "-s")
+        monkeypatch.setattr(git, "_acquire_git_lock", lambda *_a: pytest.fail("a pure readback needs no Git lock"))
+        referenced = git._commit_reviewed(fresh, review_reference=reference)
+        readback = json.loads(referenced.split("\n", 1)[1])
+        assert readback["record_id"] == first.review_record_id and readback["reused"] is True
+        assert readback["cost"] == {"usd": 0.0, "unknown": False}
+        assert len(gate.sends) == 1 and shared.git(ctx.repo_dir, "ls-files", "-s") == expected
+
+
 def test_a_collected_pass_still_owes_the_repeats_own_tests_before_git(staged_body, tmp_path, monkeypatch):
     """The first call skipped its tests and its repeat does not: collecting the PASS at $0 keeps the repeat's
     own tests preflight. Red stops the second Git write with the review still at one send; once green, the

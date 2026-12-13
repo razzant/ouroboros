@@ -6,7 +6,7 @@ import hashlib
 import logging
 import pathlib
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 # Standard library only: scripts/safe_test.py imports this chain without site-packages.
 from typing import Any, Dict, Literal, Optional, Tuple, TypedDict
 
@@ -66,7 +66,7 @@ def _operation(frame) -> str:
     """The function that entered the lock, past ``contextlib``'s frames and the typed-entry helper
     (``delegate_workspace_hold.acquired``): the holder's name when none is given."""
     while frame is not None and (frame.f_code.co_filename.endswith("contextlib.py")
-                                 or frame.f_code.co_name == "acquired"):
+                                 or frame.f_code.co_name in ("acquired", "registration_lock_acquired")):
         frame = frame.f_back
     return frame.f_code.co_name if frame is not None else "unnamed"
 
@@ -114,6 +114,18 @@ def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, ti
         yield
     finally:
         release_exclusive_file_lock(lock_path, fd)
+
+
+@contextmanager
+def registration_lock_acquired(lock):
+    """False only for contention entering the lock; a timeout in the decision or send is not a no-send receipt."""
+    with ExitStack() as held:
+        try:
+            held.enter_context(lock)
+        except TimeoutError:
+            yield False
+        else:
+            yield True
 
 
 def _preparation_store(engine):
@@ -421,6 +433,24 @@ def disclosed_tokens(raw: Any) -> Optional[int]:
         return max(0, int(raw))
     except (TypeError, ValueError):
         return None
+
+
+def disclosed_input_split(raw: Any) -> Optional[Dict[str, Any]]:
+    """A harness's normalized input split (total, cache read, cache write), complete or ``None``: each count a
+    nonnegative integer or null, never repaired from partial evidence."""
+    keys = ("total_tokens", "cache_read_tokens", "cache_write_tokens")
+    if not isinstance(raw, dict) or set(raw) != set(keys):
+        return None
+    normalized: Dict[str, Any] = {}
+    for key in keys:
+        value = raw[key]
+        if value is None:
+            normalized[key] = None
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        else:
+            normalized[key] = value
+    return normalized
 
 
 def is_terminal(detail: Dict[str, Any], terminal_states: frozenset[str]) -> bool:

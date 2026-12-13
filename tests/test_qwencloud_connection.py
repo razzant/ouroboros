@@ -711,7 +711,7 @@ def test_the_final_target_refuses_a_profile_address_its_row_reader_did_not_bind(
     """The target's own check, not a second reading of the row: a profiled named reader whose address is not the
     canonical pay-as-you-go one (a reader that bypassed ``connection_values``) is refused, with nothing sent."""
     from ouroboros.llm_attempt import ConnectionUnavailable
-    from ouroboros.qwencloud import target_profile
+    from ouroboros.compatible_profiles import target_profile
 
     def reader(base_url):
         return lambda field, default="": {"profile": "qwencloud", "base_url": base_url}.get(field, default)

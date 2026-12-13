@@ -116,9 +116,9 @@ test('a held own wake: its mark and word by the cause its records prove, and Cos
     }
     const said = (cause) => { const { mark, word } = heldWakeState(held(cause)); return `${mark.shape}/${mark.hue} ${word}`; };
     assert.deepEqual(['total_budget', 'per_task_cap', 'restart', 'panic', 'owner', 'sleep', 'queued', 'technical',
-        'technical_resume', ''].map(said),
+        'technical_resume', 'safety_record_unwritable', ''].map(said),
     ['dot/owner Paused', 'dot/owner Paused', 'dot/owner Paused', 'dot/owner Paused', 'pause/ink Paused', 'still/ink Waiting',
-        'still/ink Queued', 'ring/ink Paused', 'ring/ink Paused', 'ring/ink State unknown']);
+        'still/ink Queued', 'ring/ink Paused', 'ring/ink Paused', 'ring/ink Paused', 'ring/ink State unknown']);
     // The allowance, the limit it started with and the total budget are edited in Costs; a work's own cap is raised in
     // chat and a fence of its own work is that work's, so neither leads to Costs.
     for (const [cause, move] of [['allowance', true], ['allowance_and_cap', true], ['launch_ceiling', true],

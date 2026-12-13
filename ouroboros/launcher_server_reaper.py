@@ -141,8 +141,8 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
     Journal the trigger here: stop_agent usually consumed the server row already.
     Main/Host Service listeners die with their server; companion PIDs/ports remain
     the disclosed legacy exception. Boot-time Quit never calls this cleanup.
-    ``ports=False`` (the launcher's close over a Panic input or receipt it cannot read, no
-    evidence of a Panic): the limited close. It stops only what is proven this
+    ``ports=False`` (the stopped or recovery window's close, or a close over an unreadable
+    Panic input/receipt without evidence of Panic): the limited close. It stops only what is proven this
     installation's own: the companions ``proven`` stops (the launcher passes
     ``stop_proven_companions``: pinned between two proofs by measured identity, never a PID;
     none without it), and no listener on a recorded port (#5015).
@@ -178,8 +178,11 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log,
             log.warning("Recorded companions cannot be read (%s): unconfirmed, none is stopped", reason, exc_info=True)
     for child in __import__("multiprocessing").active_children():
         try:
-            _pl.force_kill_pid(child.pid)
-            log.info("Killed orphaned child pid=%d", child.pid)
+            if ports:
+                _pl.force_kill_pid(child.pid)
+            else:
+                child.kill()  # the captured child handle, not a name from disk
+            log.info("Requested stop of orphaned child pid=%d", child.pid)
         except (ProcessLookupError, PermissionError, OSError):
             pass
 

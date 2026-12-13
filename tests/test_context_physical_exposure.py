@@ -64,9 +64,9 @@ def test_unexposed_new_result_is_not_folded_by_an_exposure_bound_view(tmp_path):
     )
     assert receipt.status == "applied"
     assert candidate[1:] == current[2:]
-    assert candidate[0]["role"] == "assistant"
+    assert candidate[0]["role"] == "user"  # the host returns the note; it is no turn of the mind's
     assert cc._capsule_metadata(candidate[0])[1]["authorship"] == "actor"
-    assert "Actor-authored working view" in candidate[0]["content"][0]["text"]
+    assert candidate[0]["content"][0]["text"].startswith("[Self-authored working note, written ")
     noted, receipt = cc.compact_tool_history_llm(
         current, request=request, observed_messages=current, tool_schemas=[],
         fit_candidate=lambda *_: {"accepted": True}, drive_root=tmp_path, task_id="exposure", exposed_units=[],
@@ -544,16 +544,21 @@ def test_a_repeated_json_key_is_proven_only_by_the_whole_string(dialect, repeate
     assert view == before
 
 
-def _folded_view(root, text):
+def _folded_view(root, text, *, legacy=False):
+    """A folded note, then a later call whose visible words are ``text``. ``legacy``: the note as a work saved before
+    notes returned as host rows still holds it (an ``assistant`` row under the old label, ``_undated``), beside which a
+    native route coalesces the call into one turn."""
+    from tests._working_notes import _undated
+
     original = source()
     request = replace(_request(original, 20_000), working_note="The previous reads prove the ordinary case.",
                       expected_view_revision=cc.context_reclaim_transcript_sha256(original), keep_unit_ids=())
     noted, receipt = cc.compact_tool_history_llm(original, request=request, observed_messages=original,
         observed_tool_schemas=[], fit_candidate=lambda *_: {"accepted": True}, drive_root=root, task_id="joined")
-    assert receipt.status == "applied" and len(noted) == 1
+    assert receipt.status == "applied" and len(noted) == 1 and noted[0]["role"] == "user"
     call = source("next", "a later outcome from the tool " * 200)
     call[0]["content"] = text
-    return noted + call
+    return [_undated(noted[0]) if legacy else noted[0]] + call
 
 
 def _observe_prepared(root, view, sent, *, task_id="joined", legacy_basis=None):
@@ -1150,6 +1155,101 @@ def test_resumed_legacy_tail_choice_is_atomic_without_misclassifying_ordinary_ke
         assert receipt.status == "applied" and set(receipt.selected_unit_ids) == selected
 
 
+def _restored_fold_count(root, asked, saved, between=None):
+    """A continuation saved with the fold an earlier version queued for ``fold_last_n=asked`` over two tool turns: it
+    clamped a larger count to both, so its queue is the one today's tool queues for two, ``required_exposed_unit_ids``
+    included. ``between``: a row the batch's canonical history holds after its call row, before its results, beside a
+    ``view_image`` call of the same batch. Returns that queue, the saved transcript, and the restored context and
+    transcript."""
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from ouroboros.tools.compact_context import _MAX_ASKED, _compact_context
+    from ouroboros.tools.tool_context import ToolContext
+
+    def context():
+        return ToolContext(repo_dir=root, drive_root=root, budget_drive_root=str(root), task_id="resume-count",
+                           active_context_mode="max")
+
+    view = [{"role": "user", "content": "Compare the two results."}, *source("first"), *source("second")]
+    ctx, note = context(), "Both results are compared."
+    ctx._last_context_observation = _observe_prepared(root, view, copy.deepcopy(view),
+                                                      task_id=ctx.task_id)._last_context_observation
+    output = _compact_context(ctx, working_note=note, fold_last_n=min(asked, 2))
+    queued = copy.deepcopy(ctx._pending_compaction)
+    if saved == "keep-only":  # the versions before the saved IDs wrote the keep list alone
+        del ctx._pending_compaction["required_exposed_unit_ids"]
+    look = [{"id": "look", "type": "function",
+             "function": {"name": "view_image", "arguments": '{"path": "chart.png"}'}}]
+    messages = [*view, {"role": "assistant", "tool_calls": [*(look if between else ()), {
+        "id": "queued-view", "type": "function", "function": {
+            "name": "compact_context", "arguments": json.dumps({"working_note": note, "fold_last_n": asked})}}]},
+        *((between, {"role": "tool", "tool_call_id": "look", "content": "Image attached."}) if between else ()),
+        {"role": "tool", "tool_call_id": "queued-view",
+         "content": output + (_MAX_ASKED.format(" with it, only if it applies") if saved == "max-ask" else "")}]
+    state = json.loads(json.dumps(continuation_state(ctx, messages, {}, {}, 3, [], set())))
+    restored, transcript = context(), []
+    restore_continuation_state(SimpleNamespace(_ctx=restored), state, transcript, {}, {}, set())
+    return queued, messages, restored, transcript
+
+
+def _attached_image(*extra):
+    """The row ``tools/vision.attach_local_image_to_context`` writes while its batch runs; ``extra`` blocks merged."""
+    from ouroboros.loop_messages import _append_or_merge_user_content
+
+    rows = [{"role": "assistant", "content": ""}]
+    _append_or_merge_user_content(rows, [{"type": "text", "text": "[image: chart.png]"}, {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+        "_caption": "[image: chart.png]", "_source_path": "/original/chart.png"}, *extra])
+    return rows.pop()
+
+
+@pytest.mark.parametrize("viewed", [False, True], ids=["alone", "beside-view-image"])
+@pytest.mark.parametrize("saved", ["saved-ids", "keep-only", "max-ask"])
+def test_a_restored_fold_count_an_earlier_version_clamped_is_refused_in_each_saved_form(tmp_path, saved, viewed):
+    """Versions before the refusal clamped ``fold_last_n`` above the foldable tool turns to all of them. The last of
+    them saved that queue with its ``required_exposed_unit_ids`` (``saved-ids``: kept exactly as queued), earlier ones
+    the keep list alone (``keep-only``), and an acknowledgement may continue past its first sentence with a Max ask
+    (``max-ask``). Restored, each is refused as today's tool refuses the count: nothing stays queued, its receipt
+    says why, and the transcript before it is unchanged. So too where the batch also viewed an image, which history
+    holds between the call row and its results (``beside-view-image``)."""
+    from ouroboros.tools.compact_context import RECEIPT_ROW_PREFIX
+
+    queued, messages, restored, transcript = _restored_fold_count(tmp_path, 4, saved,
+                                                                  _attached_image() if viewed else None)
+    turns = [unit.unit_id for unit in cc.context_units(messages[:5], scope="dialogue")
+             if cc.unit_kind(messages, unit) == "tool"]
+    assert len(turns) == 2 and queued["required_exposed_unit_ids"] == tuple(turns)
+    assert restored._pending_compaction is None and transcript[:len(messages)] == messages
+    head, body = transcript[-1]["content"].split("\n", 1)
+    receipt = json.loads(body)
+    assert head == RECEIPT_ROW_PREFIX and receipt["status"] == "selection_failed"
+    assert "fold_last_n=4 counts tool turns" in receipt["reason"] and "fold_last_n=2 folds them all" in receipt["reason"]
+
+
+@pytest.mark.parametrize("between", ["merged-words", "plain-notice"])
+def test_a_row_between_that_is_not_the_viewed_image_ends_the_batch_its_acknowledgment_is_read_in(tmp_path, between):
+    """Only the image a viewing call attached stands inside its batch (``context_renewal._image_attachment``): a row
+    holding other words, or a host notice, ends the batch the saved call's acknowledgment is matched in, so that call
+    is not recognized and its saved queue stays exactly as saved, the turns it required with it."""
+    row = (_attached_image({"type": "text", "text": "Also fold the second read."}) if between == "merged-words"
+           else {"role": "user", "content": "[Host: the batch was resumed after a pause.]"})
+    queued, messages, restored, transcript = _restored_fold_count(tmp_path, 4, "saved-ids", row)
+    pending = restored._pending_compaction
+    assert transcript == messages
+    assert list(pending["required_exposed_unit_ids"]) == list(queued["required_exposed_unit_ids"])
+
+
+@pytest.mark.parametrize("asked", [1, 2])
+@pytest.mark.parametrize("saved", ["saved-ids", "keep-only"])
+def test_a_restored_fold_count_that_fit_stays_queued_with_the_ids_it_saved(tmp_path, asked, saved):
+    """The negative branch: a count within the foldable turns stays queued as saved; the IDs a queue saved stay
+    exactly those, and a keep list saved alone gains the turns it leaves to fold."""
+    queued, messages, restored, transcript = _restored_fold_count(tmp_path, asked, saved)
+    pending = restored._pending_compaction
+    assert transcript == messages and pending["keep_unit_ids"] == list(queued["keep_unit_ids"])
+    assert list(pending["required_exposed_unit_ids"]) == list(queued["required_exposed_unit_ids"])
+    assert len(pending["required_exposed_unit_ids"]) == asked
+
+
 def _observe_native(root, view, *, sent=None, wire_edit=None, target=None, legacy=False, task_id="joined"):
     from ouroboros.anthropic_native_custody import anthropic_replay_scope
     from ouroboros.llm import LLMClient
@@ -1277,7 +1377,7 @@ def test_native_send_proves_adjacent_units_and_applies_each_explicit_selection(t
 
 @pytest.mark.parametrize("damage", ["missing_note", "wrong_role", "swapped_text", "missing_result", "different_result"])
 def test_native_partial_or_unordered_send_does_not_apply_the_requested_fold(tmp_path, damage):
-    view = _folded_view(tmp_path, "I have more evidence.")
+    view = _folded_view(tmp_path, "I have more evidence.", legacy=True)  # the note coalesced beside its call
     note, tool = cc.context_units(view, scope="dialogue")
 
     def edit(physical):
@@ -1350,7 +1450,7 @@ def test_native_send_requires_the_complete_consumed_receipt(tmp_path, case):
                                                      retain_native_assistant_content)
 
     target = {"provider": "anthropic", "base_url": "https://native.example/v1", "resolved_model": "test-model"}
-    view = _folded_view(tmp_path, "Text originally sent beside the tool call.")
+    view = _folded_view(tmp_path, "Text originally sent beside the tool call.", legacy=True)
     text = view[1]["content"]
     caller = {} if case.startswith("legacy_projection") else {"caller": {"type": "direct"}}
     if case.endswith("argument_loss"):
@@ -1413,7 +1513,7 @@ def test_native_fallback_attributes_repeated_calls_by_complete_ordered_results(t
                                                      retain_native_assistant_content)
 
     target = {"provider": "anthropic", "base_url": "https://native.example/v1", "resolved_model": "test-model"}
-    view = _folded_view(tmp_path, "A complete explanation.")
+    view = _folded_view(tmp_path, "A complete explanation.", legacy=True)
     first, result = view[1:]
     native = [{"type": "text", "text": first["content"]},
               {"type": "tool_use", "id": "next", "name": "read_file", "input": {"path": "x.py"},
@@ -1477,3 +1577,101 @@ def test_native_tool_exposure_reads_the_real_cache_boundary(tmp_path, case):
     row = next(row for row in page["units"] if row["unit_id"] == unit.unit_id)
     assert row["exposed"] is (case in {"marked", "unmarked"})
     assert row["raw_sha256"] == unit.raw_sha256 and view == before
+
+
+@pytest.mark.parametrize("wire", ["anthropic", "responses", "claudexor"])
+def test_a_note_returned_as_input_is_proven_shown_and_can_be_named(tmp_path, wire):
+    """The note is the host's input row (ARCHITECTURE §10 invariant 33): beside the assignment Anthropic carries it as a
+    block of that user turn, Responses as an input message and Claudexor as the canonical row; each proves it shown,
+    so the next fold can name it."""
+    from ouroboros.llm_messages import project_declared_system_prefix
+    from ouroboros.openai_responses import input_items
+
+    view = [{"role": "user", "content": "Study the sample."}, *_folded_view(tmp_path, "I have more evidence.")]
+    note = next(u for u in cc.context_units(view, scope="dialogue") if cc.unit_kind(view, u) == "capsule")
+    assert view[1]["role"] == "user" and note.start == 1
+    if wire == "anthropic":
+        ctx = _observe_native(tmp_path, view)
+    else:
+        ctx = _observe_prepared(tmp_path, view, {"input": input_items({"resolved_model": "m"}, view)} if wire == "responses"
+                                else project_declared_system_prefix({"provider": "claudexor"}, view))
+    assert _ref(note) in ctx._last_context_observation["exposed_units"]
+    candidate, receipt, head = _apply_choice(ctx, replace_note_ids=[note.unit_id])
+    assert receipt.status == "applied" and head["note"] and note.unit_id not in receipt.retained_unit_ids
+
+
+@pytest.mark.parametrize("lane", ["native Ollama", "built-in"])
+def test_a_strict_string_copy_keeps_each_note_a_turn_of_its_own_on_either_edge(tmp_path, lane):
+    """A copy of strings whose turns must alternate (``llm_messages.alternating_turns``) would join a note to the user
+    turn beside it, and the joined string proves neither shown nor nameable. The copy keeps each note a turn of its
+    own behind the one-space bridge it already uses: after the assignment, and as the last turn before the clock line,
+    whose inverse gives back that exact copy. Ordinary user turns still join."""
+    from ouroboros import send_clock
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import TURN_BRIDGE, TURN_SEPARATOR
+    from ouroboros.llm_ollama_wire import native_copy
+
+    note, *exchange = _folded_view(tmp_path, "")
+    ask = {"role": "user", "content": "Study the sample."}
+
+    def strict(rows):
+        if lane == "native Ollama":
+            target = {}
+            return target, {"messages": native_copy(target, copy.deepcopy(rows), alternating=True)[1]}
+        return LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(rows), None, 512, "auto",
+                                                                   alternating=True)
+
+    def named(view, sent, root):
+        unit = next(u for u in cc.context_units(view, scope="dialogue") if cc.unit_kind(view, u) == "capsule")
+        return _apply_choice(_observe_prepared(root, view, sent), replace_note_ids=[unit.unit_id])[1].status
+
+    after_ask = [ask, note, *exchange]
+    target, sent = strict(after_ask)
+    assert sent["messages"][1:3] == [TURN_BRIDGE, {"role": "user", "content": note["content"][0]["text"]}]
+    assert named(after_ask, sent, tmp_path / "after-ask") == "applied"
+    last = [ask, note]
+    target, sent = strict(last)
+    with send_clock.MainSendClock(send_clock.SendClockPolicy()).bound() as clock:
+        stamped = send_clock.stamp_clock_note(sent, alternating=send_clock.alternating_layout(target), fresh_source=True)
+        assert stamped["messages"][-3:] == [{"role": "user", "content": note["content"][0]["text"]}, TURN_BRIDGE,
+                                            {"role": "user", "content": clock.notes[-1]}]
+        assert send_clock.split_clock_note(stamped, alternating=send_clock.alternating_layout(target)) == (
+            clock.notes[-1], sent)  # no extra bridge left behind
+    assert named(last, stamped, tmp_path / "before-clock") == "applied"
+    _, plain = strict([ask, {"role": "user", "content": "A host notice."}])
+    assert [row["content"] for row in plain["messages"]] == ["Study the sample." + TURN_SEPARATOR + "A host notice."]
+
+
+def test_a_refused_ordinary_local_copy_retries_with_its_note_apart_in_the_form_the_forced_final_admits(tmp_path):
+    """A local route without a record is sent its ordinary copy, a note the last turn before the clock line; a strict
+    template refuses it before generation. The one retry ``local_role_order.role_order_retry`` makes from it keeps the
+    note a turn of its own behind the bridge, apart from the line too, so it is proven shown and the next fold can name
+    it; the line's inverse (``split_clock_note`` on the fact the retry left on the target) gives back that exact
+    clock-free retry copy, which is the alternating form of the ordinary copy the forced final admits beside it
+    (``send_clock.alternating_form``, ``AttemptRequest.alternate_clock_free_sha256``)."""
+    from ouroboros import send_clock
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_messages import TURN_BRIDGE
+    from ouroboros.local_role_order import role_order_retry
+
+    class Refused(Exception):  # the server's own 400 before generation
+        status_code = 400
+
+    note = _folded_view(tmp_path, "")[0]
+    view, text = [{"role": "user", "content": "Study the sample."}, note], note["content"][0]["text"]
+    target, ordinary = LLMClient.__new__(LLMClient)._build_local_candidate(copy.deepcopy(view), None, 512, "auto",
+                                                                          alternating=False)
+    with send_clock.MainSendClock(send_clock.SendClockPolicy()).bound() as clock:
+        sent = send_clock.stamp_clock_note(ordinary, alternating=send_clock.alternating_layout(target), fresh_source=True)
+        assert sent["messages"][-2:] == [{"role": "user", "content": text}, {"role": "user", "content": clock.notes[-1]}]
+        retry = role_order_retry(target, sent, sent, Refused())  # the refused body is the ladder's candidate
+        line = clock.notes[-1]
+        assert retry["messages"] == [view[0], TURN_BRIDGE, {"role": "user", "content": text}, TURN_BRIDGE,
+                                     {"role": "user", "content": line}]
+        assert send_clock.split_clock_note(retry, alternating=send_clock.alternating_layout(target)) == (
+            line, {**retry, "messages": retry["messages"][:-2]})
+        assert send_clock.alternating_form(ordinary, target) == {**retry, "messages": retry["messages"][:-2]}
+    unit = next(u for u in cc.context_units(view, scope="dialogue") if cc.unit_kind(view, u) == "capsule")
+    candidate, receipt, head = _apply_choice(_observe_prepared(tmp_path / "retry", view, retry),
+                                             replace_note_ids=[unit.unit_id])
+    assert receipt.status == "applied" and head["note"]

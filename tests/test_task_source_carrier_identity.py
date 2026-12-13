@@ -29,6 +29,7 @@ from ouroboros import artifacts, context_compaction as cc, headless, observabili
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._store_shared import remove_store_tree
 from tests.test_context_reclaim_materializer import _request, _unit
+from tests._source_store_helpers import delete_source
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 FINGERPRINT = "f" * 64
@@ -298,11 +299,10 @@ def test_a_restored_address_whose_bytes_are_gone_stays_addressed_with_a_fact(tmp
     parent, task_id = tmp_path / "canonical", "legacy-missing"
     parent.mkdir()
     child = headless.prepare_task_drive(parent, task_id, "empty")
-    from ouroboros import task_source_store as tss
     _spec, plan = _record_plan(child, task_id)
     original = plan["waves"][-1]
     damaged, facts = _legacy_damage(plan, task_id)
-    tss.delete_source(child, task_id, original["spec_source_ref"]["path"])
+    delete_source(child, task_id, original["spec_source_ref"]["path"])
     body = {"plan_review_state": damaged, "child_ref_promotion": _promotion("incomplete", facts, [])}
 
     copied, state = observability.promote_child_task_refs(parent, child, task_id, body, retry_only=True)

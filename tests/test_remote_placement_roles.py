@@ -570,6 +570,25 @@ def test_schedule_uses_saved_engine_and_one_confirmed_override_keeps_one_child(m
     assert events == [e for e in registry._ctx.pending_events if e["type"] == "schedule_subagent"]
 
 
+@pytest.mark.parametrize("state", ["started", "pending"])
+@pytest.mark.parametrize("gap", ["scratch_unavailable", ""])
+def test_a_consumed_confirmations_readback_repeats_the_gap_its_recorded_start_kept(monkeypatch, state, gap):
+    """The already-used Run once answer is the caller's first receipt of a start whose scratch failed: it repeats the
+    bare code the recorded invocation kept, and none where none failed."""
+    from ouroboros import delegate_invocation
+    from ouroboros.delegate_start_claims import ComputerChoice, _recipient_digest
+
+    record = {"task_id": "parent", "state": state, "run_id": "run-1", "request": {"prompt": "x"},
+              **({"service_gap": gap} if gap else {})}
+    monkeypatch.setattr(delegate_invocation, "invocation_record", lambda _root, _id: record)
+    choice = ComputerChoice(root=None, task_id="parent", chat=1, quiz_id="q", door="delegate_start", fingerprint="f",
+                            recipient=_recipient_digest(None))  # this computer: no engine_ref
+    refusal = choice._used("inv-1")
+    assert refusal.code == "computer_already_claimed", refusal.facts
+    assert refusal.facts.get("service_gap", "") == gap, refusal.facts
+    assert ("run_id" if state == "started" else "pending_invocation_id") in refusal.facts
+
+
 def test_delegate_start_on_confirmed_recipient_records_one_ordinary_start(monkeypatch, tmp_path):
     from ouroboros import execution_domain, subagent_runtime
     from tests._delegate_documents_shared import DocumentEngine

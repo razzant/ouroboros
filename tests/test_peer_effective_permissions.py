@@ -138,7 +138,7 @@ def test_a_revoked_link_stays_revoked_in_effect_whatever_its_place_is_set_to(tmp
 def test_a_revoke_that_overlaps_a_confirm_leaves_the_place_paused(tmp_path, monkeypatch):
     """A confirm starts the place before it marks the link. A revoke that lands in between pauses the place first, so
     the confirm's own start would leave a revoked link's place Active: the confirm pauses it again and refuses."""
-    from ouroboros import peer_links, places
+    from ouroboros import peer_link_store, peer_links, places
     from ouroboros.install_identity import acting_as
 
     pair = introduce(tmp_path, monkeypatch, confirm=False)
@@ -152,12 +152,12 @@ def test_a_revoke_that_overlaps_a_confirm_leaves_the_place_paused(tmp_path, monk
 
     monkeypatch.setattr(places, "edit_place", edit)
     with acting_as(pair.root_b):
-        with pytest.raises(peer_links.PeerLinkError) as refused:
+        with pytest.raises(peer_link_store.PeerLinkError) as refused:
             peer_links.confirm(pair.root_b, pair.link_id)
         assert refused.value.code == "link_unknown" and overlapped == [True]
         records = places.place_records(pair.root_b)
         assert records.places[pair.place_b].state == "paused", "a revoked link's place never ends Active"
-        assert peer_links.read_registry(pair.root_b)["links"][pair.link_id]["revoked_at"]
+        assert peer_link_store.read_registry(pair.root_b)["links"][pair.link_id]["revoked_at"]
         effect = peer_links.place_permissions(pair.root_b, records.places[pair.place_b], records.peer(pair.place_b))
     assert effect == {"messages": False, "assignments": False, "reason": "revoked"}
 

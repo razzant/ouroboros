@@ -87,6 +87,28 @@ def apply_chat_compression_policy(base_url: Any, kwargs: Dict[str, Any]) -> None
         kwargs.setdefault("extra_body", {}).update(fields)
 
 
+PDF_NATIVE_ENGINE = ({"id": "file-parser", "pdf": {"engine": "native"}},)
+
+
+def apply_pdf_engine_policy(base_url: Any, kwargs: Dict[str, Any]) -> None:
+    """A public OpenRouter Chat carrying a PDF (a ``file`` part) asks the gateway for the model's own file input.
+
+    Without a named engine the gateway falls back to ``mistral-ocr`` ($2 per 1,000 pages) where a model has no
+    file input (https://openrouter.ai/docs/guides/overview/multimodal/pdfs, read 2026-12-10): a charge nobody
+    chose. What ``native`` does for such a model is not stated there; the route's answer is returned as is.
+    Wire tests check the body only.
+    """
+    if not is_public_openrouter_api(base_url) or not any(
+            isinstance(part, dict) and part.get("type") == "file"
+            for message in kwargs.get("messages") or () if isinstance(message, dict)
+            for part in (message["content"] if isinstance(message.get("content"), list) else ())):
+        return
+    plugins = kwargs.setdefault("extra_body", {}).setdefault("plugins", [])
+    if isinstance(plugins, list) and not any(isinstance(plugin, dict) and plugin.get("id") == "file-parser"
+                                             for plugin in plugins):
+        plugins.extend(dict(plugin) for plugin in PDF_NATIVE_ENGINE)
+
+
 def openrouter_capability_base_url(base_url: str) -> str:
     """Keep the legacy empty public fingerprint; other API namespaces have their own identity."""
     return "" if is_public_openrouter_api(base_url) else (

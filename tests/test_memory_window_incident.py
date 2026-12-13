@@ -1,4 +1,5 @@
 """Incident 062f199a replay: a wake's start beside my story, its own room and my other conversations."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 
@@ -21,7 +22,7 @@ def _incident(tmp_path, monkeypatch, *, replies=100):
         room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 8_000) for i in range(replies)], lane2=359),
         conversations=rooms), spec=spec)
     core = cf.ContextCore("Required core", "Constitution", BODY_MAP, "", "Identity",
-        "f" * 500_000, '"Assignment"', body_map_parts=BODY_MAP_PARTS, memory_view_json=mv.snapshot_json(snap),
+        "f" * 500_000, '"Assignment"', body_map_parts=BODY_MAP_PARTS, memory_view=canonical_view(snap),
         section_root=str(tmp_path), section_task_id=task["id"])
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0581)
     plan = cf.build_context_fit_plan(None, core, task, preferred_mode="max", route_resolver=lambda *_a, **_kw: (

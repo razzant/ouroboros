@@ -80,6 +80,27 @@ def outstanding_delivery_id(event: Any) -> str:
     return ""
 
 
+def outstanding_answers_task(event: Any) -> str:
+    """The task one queued send's own answer to my human belongs to ('' for anything else): a ``send_message`` whose
+    ``progress_meta.answers_owner_rows`` names at least one row (``owner_delivery._answering``), the one text whose
+    later absence a settlement of that task's unanswered words would read as an answer never sent. The derived key it
+    feeds (``answers_delivery_key``) rides the delivery membership's own counting: put once, released by the consumer's
+    per-event receipt, never a dedupe of any ``delivery_id`` and never a field of the stored row."""
+    if isinstance(event, dict) and str(event.get("type") or "") == "send_message":
+        meta = event.get("progress_meta") if isinstance(event.get("progress_meta"), dict) else {}
+        named = "answers_owner_rows" in meta  # absent: a frame that never went through the sender's stamp
+        rows = meta.get("answers_owner_rows")
+        if str(event.get("task_id") or "") and (rows is None and named or isinstance(rows, list) and rows):
+            return str(event["task_id"])  # named rows, or ``None``: the sender could not read where the text lands
+    return ""
+
+
+def answers_delivery_key(task_id: str) -> str:
+    """The delivery-membership key of TASK's answer-bearing sends: namespaced off every real ``delivery_id``
+    (``final:``/``cancel:``/``cascade:`` are the only families), so it can never collide with the replay dedupe."""
+    return f"answers:{task_id}"
+
+
 class ObservedEventQueue(queue.Queue):
     """The manager's ordinary FIFO with two lanes and two indexes, not another bus."""
 
@@ -100,6 +121,8 @@ class ObservedEventQueue(queue.Queue):
         delivery_id = outstanding_delivery_id(item)
         if delivery_id:
             self._outstanding[delivery_id] += 1
+        if task_id := outstanding_answers_task(item):
+            self._outstanding[answers_delivery_key(task_id)] += 1  # released by the consumer's same per-event receipt
 
     def _take(self) -> tuple:
         lane = self._lanes[CONTROL_LANE] or self._lanes[TELEMETRY_LANE]
@@ -170,6 +193,20 @@ class ObservedEventQueue(queue.Queue):
         with self.mutex:
             return bool(self._outstanding.get(str(delivery_id or "")))
 
+    def answers_delivery_outstanding(self, task_id: str) -> bool:
+        """Is one of TASK's own answer-bearing sends queued or being handled? (``answers_delivery_key``.)"""
+        with self.mutex:
+            return bool(self._outstanding.get(answers_delivery_key(str(task_id or ""))))
+
+    def release_answers_delivery(self, task_id: str) -> None:
+        """The consumer's receipt for one dequeued answer-bearing send of TASK (the same finally as ``release_delivery``)."""
+        key = answers_delivery_key(str(task_id or ""))
+        with self.mutex:
+            if self._outstanding[key] > 1:
+                self._outstanding[key] -= 1
+            else:
+                self._outstanding.pop(key, None)
+
     def put_unless_outstanding(self, event: Any) -> bool:
         """Enqueue atomically unless a send of the same ``delivery_id`` is queued or in flight.
 
@@ -226,6 +263,21 @@ def delivery_outstanding(event_queue: Any, delivery_id: str) -> bool | None:
         return outstanding
     except Exception:
         log.warning("Supervisor delivery membership is unobservable for %s", delivery_id, exc_info=True)
+        return None
+
+
+def answers_delivery_outstanding(event_queue: Any, task_id: str) -> bool | None:
+    """Is one of TASK's own answer-bearing sends queued or being handled? ``None`` = unobservable, the same honest
+    unknown as ``delivery_outstanding``: the unanswered-words settlement reads it before judging an answer absent
+    (``unanswered_owner_mail``), so unknown is "maybe still on its way", never absence. Scoped to the one task: another
+    work's traffic never decides it."""
+    try:
+        outstanding = event_queue.answers_delivery_outstanding(str(task_id or ""))
+        if not isinstance(outstanding, bool):
+            raise ValueError("invalid supervisor answer-delivery observation")
+        return outstanding
+    except Exception:
+        log.warning("Supervisor answer delivery is unobservable for %s", task_id, exc_info=True)
         return None
 
 

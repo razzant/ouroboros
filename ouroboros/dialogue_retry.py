@@ -83,6 +83,15 @@ def snapshot() -> dict:
                 "max_rows": MAX_ROWS, "max_bytes": MAX_BYTES}
 
 
+def held_rows(root, stream) -> list:
+    """The rows this process still holds for ``root``'s ``stream``, oldest first: shown already, not yet saved (a
+    reader that must not take their absence from the store for absence, ``unanswered_owner_mail``)."""
+    name = str(pathlib.Path(root).resolve())
+    with _lock:
+        payloads = [payload for key, payload in _rows.items() if key[0] == name and key[1] == stream]
+    return [json.loads(payload)[2] for payload in payloads]
+
+
 def drain(*, wait_sec=ACQUISITION_SLICE_SEC) -> int:
     """Attempt the finite retained snapshot once, stopping at the first failed write.
 

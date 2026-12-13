@@ -9,6 +9,7 @@ cannot hold it is a named task outcome. Unknown capacity proves nothing. Paired 
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import math
 import queue
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context, loop, memory_view
+from ouroboros import context, loop
 from ouroboros import context_fit as fit
 from ouroboros.context_input_selection import development_required
 from ouroboros.context_measurement import measure_main_fit, required_book_addition
@@ -422,7 +423,7 @@ def test_cold_form_replay_keeps_the_required_book_notice_and_its_wire_placement(
     notice = _blocks(capture, "max")[-1]["text"][start:end]
     assert "Start room at planning was smaller than" in notice
 
-    snap = memory_view.snapshot_from_json(core.memory_view_json)
+    snap = core.memory_view
     address = snap.room["lane1"][0]["address"]
     assert address not in dict(floor.kept_level(snap, shown.memory_facts).addressed).get("F2", ())
     owner, messages = SimpleNamespace(_view_forms=[f"F2:{address}"]), []
@@ -563,7 +564,7 @@ def test_max_to_low_can_spend_the_body_map_but_not_the_handbook_addition(tmp_pat
     held = _plan(tmp_path, core, 'max', 1_000_000)
     plain = _plan(tmp_path, replace(core, development_required=False), 'max', 1_000_000)
     tail = {'role': 'user', 'content': 'Keep this precise owner follow-up.'}
-    # The lowered frame's size: the plain Max request with the Map at its parts (``memory_floor.lowered_maps``).
+    # The lowered frame's size: the plain Max request with the Map at its parts (``section_floor.lowered_maps``).
     max_size = math.ceil(fit.estimate_context_prompt_tokens([*plain.messages_for('max'), tail], []) * RATIO)
     low_size = max_size - math.ceil(map_saving(core) * RATIO)
     window = low_size + 8_192 + (14_000 if ordinary_fits else -4_000)
@@ -1544,7 +1545,7 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
         story=syn.pages(2, 400),
     )
     core = replace(_booked(_core(tmp_path, required=True, memory=False), tmp_path, book_body=BOOK_BODY),
-                   memory_view_json=memory_view.snapshot_json(snapshot))
+                   memory_view=canonical_view(snapshot))
     roomy = _plan(tmp_path, core, "low", 1_000_000, source="metadata")
     book = math.ceil(core.required_book_tokens() * RATIO)
     gap_window = book + RESERVE - 10_000
@@ -1910,11 +1911,11 @@ def test_the_physical_cut_is_sized_without_the_book(tmp_path, monkeypatch):
     size = estimate_context_prompt_tokens(messages, [])
     seen = {}
 
-    def cut(seed, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None):
+    def cut(seed, *, measure, usable, **_how):
         seen.update(measured=measure(seed), raw=estimate_context_prompt_tokens(seed, []), usable=usable)
-        return seed, None
+        return seed, None, None
 
-    monkeypatch.setattr(context_renewal, "physical_window_cut", cut)
+    monkeypatch.setattr(context_renewal, "_prepare_window_cut", cut)
     import ouroboros.loop as loop_module
     monkeypatch.setattr(loop_module, "_emit_checkpoint_event", lambda *_a, **_kw: None)
     tools = SimpleNamespace(_ctx=SimpleNamespace(messages=messages))
@@ -2142,7 +2143,7 @@ def test_a_fallback_too_small_for_the_book_changes_no_memory(tmp_path, fixed_den
     """A primary outage walks to a configured route the book does not fit: the request is refused there and the
     primary's view stays. The book costs the candidate no form: its memory is exactly what the same move shows
     without the book."""
-    from ouroboros import config, fallback_cooldown
+    from ouroboros import config
     from tests.test_primary_view_return import _registry
 
     primary, reserve = "openai/gpt-primary", "openai/gpt-reserve"
@@ -2155,7 +2156,6 @@ def test_a_fallback_too_small_for_the_book_changes_no_memory(tmp_path, fixed_den
     monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [SimpleNamespace(model_id=reserve)])
 
     def walk(root, plan):
-        fallback_cooldown.reset_for_tests()
         registry = _registry(root)
         registry._ctx.primary_route["model"] = registry._ctx.active_model = primary
         plan = replace(plan, model=primary, model_role="main")
@@ -2484,9 +2484,14 @@ def test_a_starts_answer_review_requirement_rides_its_contract_through_promotion
 
 
 def test_round_uses_the_two_complete_prices_at_a_one_token_book_wall(tmp_path, fixed_density, monkeypatch):
+    """The fit's two complete prices hold the book's own excess apart; the renewal then judges the request the send
+    carries, the clock line beside it: where only the book does not fit, the refusal is the book's and nothing is
+    renewed or cut; one token short without the book, that view renews."""
     from ouroboros.context_anchor import InputAnchor
+    from ouroboros.context_budget import REQUIRED_BOOK_UNFIT_KEY
     from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
     from ouroboros.section_floor import RequiredBookPlacement
+    from ouroboros.send_clock import pending_clock_row_tokens
 
     p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
     lead = {"type": "text", "text": "rules"}
@@ -2520,19 +2525,21 @@ def test_round_uses_the_two_complete_prices_at_a_one_token_book_wall(tmp_path, f
         seen = []
         def observe(rows, **_kwargs):
             seen.append(True)
-            return rows, None
-        monkeypatch.setattr(context_renewal, "renewal_view", observe)
+            return rows, None, None
+        monkeypatch.setattr(context_renewal, "_prepare_renewal_view", observe)
         if anchor:
             monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
-        for capacity, calls in ((price(80001), 0), (price(80001) - 1, 1)):
+        wall = price(80001 + pending_clock_row_tokens(None))  # the book-less request with its clock line, at this price
+        for capacity, calls in ((wall, 0), (wall - 1, 1)):
             rows = copy.deepcopy(whole)
             ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low", _context_measurement_density=1.2,
                 _context_measurement_basis=m.measurement_basis, _context_anchor_input_tokens=m.anchor_input_tokens,
                 _context_required_book_tokens=m.required_book_tokens, _context_capacity_total_tokens=capacity)
             # Keep the physical cut inert: this test observes the renewal decision, not archival I/O.
-            monkeypatch.setattr(context_renewal, "physical_window_cut", lambda seed, **_kw: (seed, None))
+            monkeypatch.setattr(context_renewal, "_prepare_window_cut", lambda seed, **_kw: (seed, None, None))
             assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(context_fit_plan=p, messages=rows)))
             assert len(seen) == calls
+            assert ctx.accumulated_usage.get(REQUIRED_BOOK_UNFIT_KEY) is (None if calls else True)
 
 
 def test_reprojection_is_the_exact_prepared_estimate_at_the_one_token_boundary(tmp_path, fixed_density):
@@ -2568,14 +2575,16 @@ def test_reprojection_is_the_exact_prepared_estimate_at_the_one_token_boundary(t
     assert at_integer.measure_prepared(100) == 110 < math.ceil(100 * at_integer.density)
 
 
-@pytest.mark.parametrize("capacity,cuts", [(105_000, 0), (104_999, 1)],
+@pytest.mark.parametrize("below,cuts", [(0, 0), (1, 1)],
                          ids=["anchor_carries_the_seed", "one_token_below_the_anchored_seed"])
 def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
-        tmp_path, fixed_density, monkeypatch, capacity, cuts):
-    """Renewal uses the recorded round basis even when there is no handbook to remove."""
+        tmp_path, fixed_density, monkeypatch, below, cuts):
+    """Renewal uses the recorded round basis even when there is no handbook to remove; the request it prices is the
+    seed with the clock line its send carries."""
     from ouroboros import context_anchor, context_renewal
     from ouroboros.context_anchor import InputAnchor
     from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.send_clock import pending_clock_row_tokens
 
     p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
     words = {"role": "user", "content": "exact "}
@@ -2589,18 +2598,20 @@ def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
                          anchor=anchor).measurement
     assert m.measurement_basis == "fresh_route_usage" and m.required_book_tokens == 0
     assert m.anchor_input_tokens == 100_000 and m.estimated_input_tokens == anchor.measure(110_000) == 105_000
+    capacity = anchor.measure(110_000 + pending_clock_row_tokens(None)) - below
     seen = []
 
     def observe(rows, **_kwargs):
         seen.append("renewed")
-        return rows, None  # observe the cut decision without archival I/O
+        return rows, None, None  # observe the cut decision without archival I/O
 
-    def cut(seed, **_kwargs):
-        seen.append("cut")
-        return seed, None
+    def cut(seed, *, admission, judge, **_kwargs):  # a cut is sought only where the view's own verdict refuses it
+        if (judge or admission)(seed).fits is False:
+            seen.append("cut")
+        return seed, None, None
 
-    monkeypatch.setattr(context_renewal, "renewal_view", observe)
-    monkeypatch.setattr(context_renewal, "physical_window_cut", cut)
+    monkeypatch.setattr(context_renewal, "_prepare_renewal_view", observe)
+    monkeypatch.setattr(context_renewal, "_prepare_window_cut", cut)
     monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
     ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low",
                            _context_measurement_density=m.measurement_density,

@@ -78,6 +78,21 @@ def test_get_masks_row_secrets_and_describes_every_connection(settings_client):
     assert [row["id"] for row in body["_meta"]["connections"]][:2] == ["openrouter", "openrouter@byok"]
 
 
+def test_settings_get_masks_built_in_and_named_aimlapi_secrets(settings_client):
+    client, on_disk, _ = settings_client
+    flat = "flat-fixture-5240"
+    named = {"kind": "aimlapi", "name": "team", "api_key": "named-fixture-5240"}
+    on_disk.update(AIMLAPI_API_KEY=flat, OUROBOROS_CONNECTIONS=[named])
+
+    response = client.get("/api/settings")
+    assert response.status_code == 200
+    assert flat not in response.text and named["api_key"] not in response.text
+    body = response.json()
+    assert body["AIMLAPI_API_KEY"] == "flat-fix..."
+    assert body[CONNECTIONS_KEY] == [{**named, "api_key": "named-fi..."}]
+    assert {"aimlapi", "aimlapi@team"} <= {row["id"] for row in body["_meta"]["connections"]}
+
+
 def test_a_consent_is_saved_as_the_id_of_its_endpoint_and_read_back_as_the_admission(settings_client, monkeypatch, tmp_path):
     """A compatible key's consent (``llm_ollama_guard``) names its base URL: the save keeps that endpoint's id, so
     no path, query or userinfo is written a second time; the read says whether it admits the endpoint the key has."""
@@ -169,7 +184,7 @@ def test_the_save_names_rows_left_pointing_at_a_removed_connection(settings_clie
 def _catalog(monkeypatch, settings):
     seen = []
 
-    async def fake_openrouter(_client, api_key, _base_url, _cache_ttl=""):
+    async def fake_openrouter(_client, api_key, _base_url, _cache_ttl="", *, record_image_input=False):
         seen.append(("openrouter", api_key))
         return [models_api._build_model_catalog_entry("openrouter", "Anthropic", "anthropic/claude-opus-5.5",
                                                       "Claude Opus 5.5", source="OpenRouter")]
@@ -276,7 +291,7 @@ def test_wizard_model_discovery_restores_only_the_selected_connection_secret(mon
     monkeypatch.setattr(models_api, "load_settings", lambda: {CONNECTIONS_KEY: rows})
     sent = []
 
-    async def discover(client, provider, label, key, url):
+    async def discover(client, provider, label, key, url, *, target=None):
         sent.append((key, url))
         return [{"value": "openai-compatible::same-model"}]
 
@@ -306,8 +321,8 @@ def test_wizard_discovery_resolves_the_builtin_secret_without_changing_settings(
     monkeypatch.setattr(models_api, "load_settings", lambda: dict(saved))
     sent = []
 
-    async def discover(client, provider, label, api_key, url):
-        sent.append((api_key, url))
+    async def discover(client, provider, label, api_key, url, *, target=None):
+        sent.append((api_key, url, target))
         return [{"value": "openai-compatible::same-model"}]
 
     url = saved.get("OPENAI_COMPATIBLE_BASE_URL") or saved["OPENAI_BASE_URL"]
@@ -318,7 +333,7 @@ def test_wizard_discovery_resolves_the_builtin_secret_without_changing_settings(
     monkeypatch.setattr(models_api, "_fetch_openai_compatible_model_catalog", discover)
     response = asyncio.run(models_api.api_openai_compatible_models(SimpleNamespace(json=body)))
     assert response.status_code == 200 and json.loads(response.body) == {"models": ["same-model"]}
-    assert sent == [(expected, url)]
+    assert sent == [(expected, url, None)]  # the built-in pair lends its key alone, never its resolved headers
     assert saved == before
 
 
@@ -338,7 +353,7 @@ def test_wizard_discovery_never_sends_a_saved_key_to_another_endpoint(monkeypatc
                            "api_key": "saved-beta-key"}]})
     sent = []
 
-    async def discover(client, provider, label, api_key, url):
+    async def discover(client, provider, label, api_key, url, *, target=None):
         sent.append((api_key, url))
         return []
 
@@ -357,7 +372,7 @@ def _discover(monkeypatch, settings, body):
     monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(settings))
     sent = []
 
-    async def discover(client, provider, label, api_key, url):
+    async def discover(client, provider, label, api_key, url, *, target=None):
         sent.append((api_key, url))
         return []
 
@@ -419,7 +434,7 @@ def test_discovery_and_provider_test_bind_a_saved_key_to_one_endpoint_identity(m
     monkeypatch.setattr(models_api, "load_settings", lambda: copy.deepcopy(_SAVED_ENDPOINTS))
     sent, probed = [], []
 
-    async def discover(client, provider, label, api_key, url):
+    async def discover(client, provider, label, api_key, url, *, target=None):
         sent.append((api_key, url))
         return []
 

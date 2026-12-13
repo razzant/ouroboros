@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -793,8 +795,10 @@ def test_every_pytest_process_takes_a_short_sibling_session_root(tmp_path, mode)
     selected = {"OUROBOROS_TEST_TEMP_ROOT": str(parent)} if mode == "launcher" else {"TMPDIR": str(parent)}
     # Two real workers are the scenario, so this child is explicitly allocated two slots.
     env = _nested_env(PYTHONPATH=str(probe), SESSION_PROBE_OUT=str(out), OURO_TEST_WORKER_BUDGET="2", **selected)
+    # Under the launcher an explicit report inside the run and an explicit output outside it ride along (#5072).
+    explicit = ["--junitxml=$TMPDIR/junit.xml", f"--ci-evidence-dir={out / 'json'}"] if mode == "launcher" else []
     result = subprocess.run([sys.executable, "-m", "pytest", _NODE, "-o", "addopts=", "-q",
-                             "-n", "2", "-p", "session_probe"],
+                             "-n", "2", "-p", "session_probe", *explicit],
                             cwd=REPO, env=env, text=True, capture_output=True, timeout=300)
     assert result.returncode == 0, result.stdout + result.stderr
     records = {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in out.glob("*.json")}
@@ -805,6 +809,39 @@ def test_every_pytest_process_takes_a_short_sibling_session_root(tmp_path, mode)
         expected = str(Path(record["session_root"]) / "tmp") if mode == "launcher" else str(parent)
         assert record["tmpdir"] == record["gettempdir"] == expected, record
         assert len(record["tmpdir"]) <= len(str(parent)) + len("/p12345678/tmp"), record
+    if mode == "launcher":
+        # #5072: an explicit report inside the run keeps only the controller's session root, never the whole
+        # run, and an explicit output outside it holds nothing; only the controller writes the JUnit.
+        import xml.etree.ElementTree as ElementTree
+
+        from tests._shared import retire_synthetic_retention
+
+        controller = Path(records["controller"]["session_root"])
+        workers = [Path(records[name]["session_root"]) for name in ("gw0", "gw1")]
+        junit = controller / "tmp" / "junit.xml"
+        assert not [root for root in workers if (root / "tmp" / "junit.xml").exists()]
+        written = junit.read_bytes()
+        report = ElementTree.fromstring(written)
+        assert [case.get("name") for case in report.iter("testcase")] == [_NODE.rsplit("::", 1)[-1]]
+        assert not [tag for tag in ("failure", "error", "skipped") if list(report.iter(tag))]
+        # The public projection is the controller's `results.json` under the explicit output dir, which holds
+        # nothing of the run: private bytes stay out of it, and release must not touch it.
+        exported = out / "json" / "results.json"
+        public = exported.read_bytes()
+        facts = json.loads(public)
+        assert facts["format"] == 1 and facts["raw_junit"] == "private_not_copied", facts
+        assert {row["nodeid"] for row in facts["reports"]} == {_NODE}
+        assert not [row for row in facts["reports"] if row["outcome"] == "failed"], facts["reports"]
+        kept = test_environment.retained_folders(parent)
+        assert set(kept) == {controller}, kept
+        test_environment.release_except_retained(parent, kept, shutil.rmtree, declared_only=True)
+        assert not [root for root in workers if root.exists()]
+        assert junit.read_bytes() == written
+        assert exported.read_bytes() == public  # selected outside the run: release leaves it byte-identical
+        destination = os.path.abspath(os.path.join(records["controller"]["tmpdir"], "junit.xml"))
+        assert test_environment.marker_text(controller / "tmp" / test_environment.RETENTION_MARKER) == (
+            test_environment.SELECTED_OUTPUT_REASON + destination)
+        assert retire_synthetic_retention(controller / "tmp", test_environment.SELECTED_OUTPUT_REASON + destination)
 
 
 def test_bare_pytest_with_zero_retention_count_keeps_its_session_tree(tmp_path):
@@ -974,3 +1011,285 @@ def test_a_passed_tests_folder_goes_with_its_processes_and_all_others_wait_for_t
     assert _final_root(result.stderr)[0] == "SAFE_TEST_RELEASED", result.stderr
     assert not survivors
     assert f"{len(gone) + 2} released" in result.stdout, result.stdout  # the second cut name and the witness too
+
+
+# ---- #5072: where a bulky gate or launcher-less safe_test root goes on Linux --------------------------------------
+# A synthetic mount table, the mount each directory opens to (``_mount_id``) and its free bytes, so no host decides
+# these; the host's own by ``test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_and_...``.
+
+def _mounts(monkeypatch, *rows):
+    """Rows (mount ID, mount point, fstype, per-mount options, directories it serves): the table's text."""
+    served = {os.path.realpath(path): mount for mount, _point, _type, _options, paths in rows for path in paths}
+
+    def mount_id(path):
+        if os.path.realpath(path) not in served:
+            raise FileNotFoundError(path)  # as opening a folder that is not there
+        return served[os.path.realpath(path)]
+
+    monkeypatch.setattr(test_environment, "_mount_id", mount_id)
+    return "".join(f"{mount} 1 0:{mount} / {point} {options} shared:{mount} - {fstype} source rw\n"
+                   for mount, point, fstype, options, _paths in rows)
+
+
+def _room_for(monkeypatch, size):
+    """SUN_PATH such that exactly SIZE bytes of parent fit above ``SOCKET_LAYOUT`` (a test's folder is long)."""
+    monkeypatch.setattr(test_environment, "SUN_PATH", size + 1 + len(test_environment.SOCKET_LAYOUT))
+
+
+def _free(monkeypatch, size):
+    """Every folder reports SIZE bytes free to an unprivileged writer (``statvfs``), whatever this host's disk holds."""
+    monkeypatch.setattr(test_environment.os, "statvfs", lambda _path: SimpleNamespace(f_bavail=size, f_frsize=1))
+
+
+POSIX_DIRS = pytest.mark.skipif(os.name == "nt", reason="the /tmp-to-/var/tmp choice judges POSIX directories")
+
+
+@POSIX_DIRS
+def test_a_disk_alternate_is_judged_by_the_mount_its_opened_folder_reports(tmp_path, monkeypatch):
+    primary, alternate = tmp_path / "primary", tmp_path / "alternate"
+    for path in (primary, alternate):
+        path.mkdir()
+    real, real_mount_id = Path(os.path.realpath(alternate)), test_environment._mount_id
+    _room_for(monkeypatch, len(os.fsencode(str(real))))
+    _free(monkeypatch, test_environment.BULKY_PEAK_BYTES)
+
+    def judged(disk="ext4", options="rw", memory="tmpfs"):
+        return test_environment.disk_alternate(primary, alternate, _mounts(
+            monkeypatch, (20, "/", "ext4", "rw", ()), (30, "/p", memory, "rw", (primary,)),
+            (31, "/a", disk, options, (alternate,))))
+
+    assert judged() == real
+    for unsuitable in ({"memory": "ext4"},  # /tmp already on disk: nothing to gain
+                       {"disk": "tmpfs"}, {"disk": "overlay"}, {"disk": "nfs4"}, {"disk": "fuse.sshfs"},
+                       {"options": "rw,noexec"}, {"options": "ro"}):  # a bind's own options count
+        assert judged(**unsuitable) is None, unsuitable
+
+    def unknown(_path):
+        raise OSError("statvfs refused")
+
+    with monkeypatch.context() as patch:  # less than the documented peak free to this writer, or unknown: /tmp stays
+        _free(patch, test_environment.BULKY_PEAK_BYTES - 1)
+        assert judged() is None
+        patch.setattr(test_environment.os, "statvfs", unknown)
+        assert judged() is None
+    assert judged() == real
+    # /var/tmp mounted on disk and then hidden by a later /var tmpfs: the table still lists the disk line at the deeper
+    # path, but the opened folder reports the tmpfs that serves it.
+    stacked = _mounts(monkeypatch, (20, "/", "ext4", "rw", ()), (30, "/p", "tmpfs", "rw", (primary,)),
+                      (31, "/v/tmp", "ext4", "rw", ()), (32, "/v", "tmpfs", "rw", (alternate,)))
+    assert test_environment.mount_facts(31, stacked)[0] == "ext4"
+    assert test_environment.disk_alternate(primary, alternate, stacked) is None
+    assert test_environment.mount_facts(32, stacked) == ("tmpfs", frozenset({"rw"}))
+    assert test_environment.mount_facts(32, "garbage\n\n1 2 3") is None
+    assert test_environment.disk_alternate(primary, alternate, "") is None  # an unreadable table decides nothing
+    assert test_environment.disk_alternate(primary, tmp_path / "absent", stacked) is None
+    with monkeypatch.context() as patch:  # no O_PATH, fdinfo or mnt_id (not Linux, an old kernel): unknown, so None
+        patch.setattr(test_environment, "_mount_id", real_mount_id)  # (on Linux: IDs no real mount has)
+        assert test_environment.disk_alternate(primary, alternate, "1000001 1 0:1 / / rw - ext4 s rw\n") is None
+    with monkeypatch.context() as patch:  # not writable by this process, whatever its uid (root passes any chmod)
+        patch.setattr(test_environment.os, "access", lambda *_args, **_kw: False)
+        assert judged() is None
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assert judged() is None  # inside a Git working tree
+
+
+@POSIX_DIRS
+def test_a_disk_alternate_must_be_short_in_bytes_where_it_resolves(tmp_path, monkeypatch):
+    """A /var/tmp linked to a long local path, or one whose UTF-8 name is wider than its letters, is not taken."""
+    primary, alternate = tmp_path / "primary", tmp_path / "далее"  # 2 bytes per letter
+    for path in (primary, alternate):
+        path.mkdir()
+    text = _mounts(monkeypatch, (30, "/p", "tmpfs", "rw", (primary,)), (31, "/a", "ext4", "rw", (alternate,)))
+    _free(monkeypatch, test_environment.BULKY_PEAK_BYTES)
+    real = Path(os.path.realpath(alternate))
+    size = len(os.fsencode(str(real)))
+    assert size > len(str(real))
+    _room_for(monkeypatch, size - 1)  # one byte short; counting letters would have let it in
+    assert test_environment.disk_alternate(primary, alternate, text) is None
+    link = tmp_path / "v"  # short as spelled, long where it resolves
+    link.symlink_to(real, target_is_directory=True)
+    _room_for(monkeypatch, len(os.fsencode(str(link))) + 1)
+    assert test_environment.disk_alternate(primary, link, text) is None
+    _room_for(monkeypatch, size)
+    assert test_environment.disk_alternate(primary, link, text) == real
+
+
+@POSIX_DIRS
+def test_the_bulky_parent_is_linux_only_starts_from_tmp_and_keeps_tmp_whenever_unsure(tmp_path, monkeypatch):
+    alternate = (tmp_path / "disk").resolve()
+    alternate.mkdir()
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: alternate)
+    _room_for(monkeypatch, len(os.fsencode(str(alternate))))
+    _free(monkeypatch, test_environment.BULKY_PEAK_BYTES)
+    chosen = _mounts(monkeypatch, (30, "/tmp", "tmpfs", "rw", ("/tmp",)), (31, "/d", "ext4", "rw", (alternate,)))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert test_environment.bulky_temp_parent(mountinfo=chosen) == test_environment.default_temp_parent() == Path("/tmp")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert test_environment.bulky_temp_parent(mountinfo=chosen) == alternate
+    assert test_environment.bulky_temp_parent(mountinfo=chosen.replace("tmpfs", "ext4")) == Path("/tmp")
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: Path("/somewhere/else"))  # not the OS /tmp
+    assert test_environment.bulky_temp_parent(mountinfo=chosen) == Path("/somewhere/else")
+
+
+def test_an_alternate_that_cannot_be_allocated_falls_back_once_and_nothing_made_is_moved(tmp_path, monkeypatch):
+    """``os.access`` cannot see a full or over-quota disk: only the allocation itself falls back, once, to the
+    former parent; a failure after it was made, or of the former parent itself, is the caller's."""
+    former, full, alternate = tmp_path / "former", tmp_path / "full", tmp_path / "alternate"
+    former.mkdir()
+    alternate.mkdir()
+    full.write_text("not a directory")  # any allocation beneath it fails, as ENOSPC or EDQUOT would
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: former)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_KEEP", raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(test_environment, "bulky_temp_parent", lambda **_: full)
+        root = test_environment.gate_root(evidence={})
+        assert root.parent.parent == former.resolve() and root.name == "w"
+        shutil.rmtree(root.parent)
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: alternate)
+
+    def fails(*_args):
+        raise OSError("injected after the allocation")
+
+    with monkeypatch.context() as patch:  # the gate's own first write into its fresh container
+        patch.setattr(test_environment, "write_scratch_marker", fails)
+        with pytest.raises(OSError, match="injected"):
+            test_environment.gate_root(evidence={})
+    assert not list(former.iterdir()) and [path.name[:3] for path in alternate.iterdir()] == ["obs"]
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: full)
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: full)
+    with pytest.raises(OSError):
+        test_environment.bulky_temp_dir("x-")
+
+
+def test_a_gate_keeps_its_former_temp_even_inside_a_git_tree(tmp_path, monkeypatch):
+    """Only ``scripts/safe_test.py`` refuses a parent in a Git tree (``bulky_temp_dir(repo=)``): a gate's temp stays
+    where it always was, in a home that is a Git checkout too, as on a Mac or Windows host. Its Linux disk
+    alternate is judged outside Git by ``disk_alternate`` before it is ever chosen."""
+    former = tmp_path / "home" / "tmp"
+    former.mkdir(parents=True)
+    (tmp_path / "home" / ".git").mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: former)
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: former)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_KEEP", raising=False)
+    root = test_environment.gate_root(evidence={})
+    assert root.parent.parent == former.resolve() and root.name == "w"
+    shutil.rmtree(root.parent)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads this host's own Linux mounts")
+def test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_and_falls_back_without_them(monkeypatch):
+    """The expected parent is read here from the filesystem ``statfs`` finds serving each folder and from the folders
+    themselves, apart from the selector under test (``tests._shared.expected_bulky_parent``): /var/tmp only when
+    /tmp keeps files in memory and /var/tmp is a writable, executable local disk outside Git with the documented
+    peak free; /tmp otherwise, and also when no mount can be read."""
+    from tests._shared import expected_bulky_parent
+
+    expected = expected_bulky_parent()
+    if expected is None:
+        pytest.skip("stat -f names no known filesystem for /tmp or /var/tmp on this host")
+    assert test_environment.bulky_temp_parent() == expected
+    assert test_environment.bulky_temp_parent(mountinfo="") == Path("/tmp")  # no line to judge by: the former parent
+
+    def unreadable(_path):
+        raise OSError("no mount id for an opened folder")
+
+    monkeypatch.setattr(test_environment, "_mount_id", unreadable)
+    assert test_environment.bulky_temp_parent() == Path("/tmp")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads this host's own Linux mounts")
+def test_the_independent_reading_expects_tmp_when_the_free_room_of_var_tmp_cannot_be_read(monkeypatch):
+    """The oracle the host tests compare the selector with (``tests._shared.expected_bulky_parent``) answers /tmp,
+    not an error, when ``statvfs`` refuses, even where /tmp is in memory and /var/tmp on disk: the selector's own
+    answer then is /tmp too (``test_a_disk_alternate_is_judged_by_the_mount_its_opened_folder_reports``)."""
+    from tests import _shared
+
+    def refused(_path):
+        raise OSError("statvfs refused")
+
+    names = {"/tmp": frozenset({"tmpfs"})}
+    monkeypatch.setattr(_shared, "visible_filesystem", lambda path: names.get(str(path), frozenset({"ext2", "ext3"})))
+    monkeypatch.setattr(os, "statvfs", refused)
+    assert _shared.expected_bulky_parent() == Path("/tmp")
+
+
+def test_a_parent_inside_a_checkout_or_any_git_tree_is_refused_and_a_plain_one_is_not(tmp_path):
+    plain, inside = tmp_path / "plain", tmp_path / "checkout" / "scratch"
+    inside.mkdir(parents=True)
+    assert test_environment.disposable_parent_problem(plain, tmp_path / "repo") == ""
+    assert test_environment.disposable_parent_problem(inside, tmp_path / "checkout") == (
+        "must be outside the repository working tree")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / ".git").mkdir()  # what Git treats as a checkout's root, as ``git_ancestor`` reads it
+    nested = tmp_path / "elsewhere" / "deep" / "scratch"
+    problem = test_environment.disposable_parent_problem(nested, tmp_path / "repo")
+    assert problem.startswith("must not be inside a Git working tree (") and problem.endswith("elsewhere)")
+
+
+def test_bulky_temp_dir_judges_each_parent_before_allocation_and_never_falls_back_into_git(tmp_path, monkeypatch):
+    former, checkout = tmp_path / "former", tmp_path / "checkout"
+    former.mkdir()
+    checkout.mkdir()
+    (checkout / ".git").mkdir()
+    nested = checkout / "tmp"
+    nested.mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: former)
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: nested)
+    root = test_environment.bulky_temp_dir("x-", repo=tmp_path / "repo")
+    assert root.parent == former.resolve()
+    shutil.rmtree(root)
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: nested)
+    with pytest.raises(OSError, match="must not be inside a Git working tree"):
+        test_environment.bulky_temp_dir("x-", repo=tmp_path / "repo")
+    assert not list(nested.iterdir())  # both parents refused: nothing was made
+
+
+def test_a_gate_on_the_disk_parent_keeps_its_identity_and_release(monkeypatch, tmp_path):
+    """The issued container under the alternate is this gate's (finish_gate's identity check and the kept record's
+    parent accept it). A synthetic alternate stands for /var/tmp on every OS, whatever this host's own holds."""
+    from ouroboros import test_evidence
+
+    alternate = (tmp_path / "alternate").resolve()
+    alternate.mkdir()
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: alternate)  # the pair temp_parents() reads
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: alternate)  # the Linux choice
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_KEEP", raising=False)
+    evidence = {}
+    root = test_environment.gate_root(evidence=evidence)
+    container = root.parent
+    assert container.parent == alternate and container.name.startswith("obs-preflight-") and root.name == "w"
+    assert alternate in test_environment.temp_parents()
+    assert test_evidence._gate_container(root, evidence["scratch_ownership"]) == container
+    with pytest.raises(ValueError, match="no identity issued"):
+        test_evidence._gate_container(root, None)  # a fresh-looking gate here is never taken on trust
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(socket, "AF_UNIX"),
+                    reason="the AF_UNIX bound is POSIX's; Windows multiprocessing uses pipes")
+def test_a_gate_in_the_parent_this_host_chooses_holds_the_deepest_nested_listener(monkeypatch):
+    """The real choice (``/tmp``, or a disk ``/var/tmp`` that ``disk_alternate`` found short enough), never a forced
+    one: a host whose /var/tmp is unsuitable keeps /tmp here as in the product."""
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+    monkeypatch.delenv("OUROBOROS_PREFLIGHT_KEEP", raising=False)
+    root = test_environment.gate_root(evidence={})
+    container = root.parent
+    try:
+        assert container.parent in test_environment.temp_parents()
+        deepest = root / "c12345678" / "p12345678" / "tmp" / "pymp-12345678"
+        deepest.mkdir(parents=True)
+        address = str(deepest / "listener-12345678")
+        assert len(os.fsencode(address)) < test_environment.SUN_PATH, address
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(address)
+            listener.listen(1)
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.connect(address)
+            client.close()
+        finally:
+            listener.close()
+    finally:
+        shutil.rmtree(container)  # exactly the container this test allocated

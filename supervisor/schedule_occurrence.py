@@ -197,6 +197,9 @@ def reconcile(record: Dict[str, Any], *, reads: Optional[TaskOwnershipRead] = No
     (the prepared receipt changed; observe again next pass)."""
     occ = record["occurrence"]
     task_id, token = str(occ.get("task_id") or ""), str(occ.get("token") or "")
+    if not task_id or not token:
+        set_hold(record, "occurrence_evidence_missing", "the existing occurrence has no task id or token")
+        return "hold", None
     if occ.get("dispatch") == "possible":
         return _SETTLED, None
     if _is_live(task_id):
@@ -211,16 +214,17 @@ def reconcile(record: Dict[str, Any], *, reads: Optional[TaskOwnershipRead] = No
         set_hold(record, "occurrence_result_unreadable", f"{type(exc).__name__}: {exc}")
         return "hold", None
     admission = result.get("schedule_admission") if isinstance(result.get("schedule_admission"), dict) else {}
-    ours = (bool(admission) and str(admission.get("token") or "") == token
+    frozen = admission.get("task")
+    ours = (isinstance(frozen, dict) and str(admission.get("token") or "") == token
             and admission.get("schedule_id") == record.get("id")
-            and (admission.get("task") or {}).get("id") == task_id)
+            and frozen.get("id") == task_id)
     if result and not ours:
         set_hold(record, "occurrence_task_conflict", f"task {task_id} result belongs to another admission")
         return "hold", None
     if ours and (admission.get("dispatch") == "possible" or str(result.get("status") or "") != "scheduled"):
         return _SETTLED, None
-    if ours and isinstance(admission.get("task"), dict):
-        task = copy.deepcopy(admission["task"])
+    if ours:
+        task = copy.deepcopy(frozen)
         metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
         timing = metadata.get("schedule_occurrence")
         if (isinstance(timing, dict) and timing.get("token") == token
@@ -253,6 +257,22 @@ def _unstarted_claim(occ: Dict[str, Any], result: Dict[str, Any]) -> bool:
     retain a matching receipt and mark before a worker receives the task.
     """
     return occ.get("phase") == "claimed" and not result and occ.get("dispatch") != "possible"
+
+
+def sleeping_claim_id(record, reads, now) -> str:
+    """An unchanged, held claim with a successful absence read, not an owed receipt.
+
+    This skips only occurrence work. The pass separately considers policy, previous
+    work and retention, and checks receipt absence again under the table lock.
+    """
+    occ = record["occurrence"]
+    tid = str(occ.get("task_id") or "")
+    if (tid and occ.get("token") and occ.get("due_at") and record.get("enabled", True)
+            and not record.get("delete_requested_at") and holding(record, now)
+            and tid not in reads.errors and tid in reads.stamps and reads.stamps[tid] is None
+            and _unstarted_claim(occ, reads.rows[tid]) and occ.get("fingerprint") == fingerprint(record)):
+        return tid
+    return ""
 
 
 def owed(record: Dict[str, Any], *, drive_root: Optional[pathlib.Path] = None,
@@ -329,6 +349,12 @@ def deletion_settled(record: Dict[str, Any], *, drive_root: Optional[pathlib.Pat
     return relation_kind(record) == "independent" or work_settled(record, drive_root=drive_root, reads=reads)
 
 
+def binding_task_id(record):
+    occurrence = record.get("occurrence")
+    return str((occurrence.get("task_id") if isinstance(occurrence, dict) else None)
+               or record.get("last_task_id") or "")
+
+
 def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwnershipRead] = None,
                             relations: Optional[Dict[str, Dict[str, Any]]] = None) -> bool:
     """Supervisor-only convergence of a resolved, already fired, unrun occurrence.
@@ -337,6 +363,8 @@ def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwner
     snapshot. Unqueued work is rebound by prepare and its admission write instead.
     A partial publication stays non-dispatchable at bound_task; another
     tick completes the SAME identity. No missing/possible receipt buys a rebind.
+    Return whether this call committed a replacement receipt, even if its queue
+    publication failed: policy must no longer reuse an earlier body for it.
     The caller holds queue/table and origin control locks; ``relations`` is what
     ``prepare_relations`` proved before them, never read here.
     """
@@ -344,10 +372,11 @@ def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwner
     from supervisor.followup_policy import bind_task, relation_kind
 
     q = _queue()
-    tid = str((record.get("occurrence") or {}).get("task_id") or record.get("last_task_id") or "")
-    live = next((t for t in q.PENDING if str(t.get("id") or "") == tid), None)
+    tid = binding_task_id(record)
     if not tid or relation_kind(record) == "unknown":
         return False
+    live = next((t for t in q.PENDING if str(t.get("id") or "") == tid), None)
+    rewritten = False
     try:
         stored = _read_back(tid, reads=reads)
         if live is None:
@@ -374,6 +403,7 @@ def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwner
                     "due_at": receipt.get("due_at")}, "schedule_id": record["id"]}
             if not _write_receipt(item, record):
                 return False
+            rewritten = True
         if live is not None:
             before = copy.deepcopy(live)
             bind_task(q.DRIVE_ROOT, live, record)
@@ -381,13 +411,12 @@ def repair_followup_binding(record: Dict[str, Any], *, reads: Optional[TaskOwner
             if live != before and q.publish_queue_snapshot(reason="followup_binding_repaired") is not True:
                 live.clear()
                 live.update(before)
-                return False
-        return True
+        return rewritten
     except Exception as exc:
         if isinstance(exc, ReceiptChanged) or contention(exc):
             raise  # unread is not unbound: the caller defers this row, never claims past it
         log.warning("Fired follow-up %s retains its binding hold", tid, exc_info=True)
-        return False
+        return rewritten
 
 
 def discard_claim(record: Dict[str, Any]) -> None:
@@ -414,7 +443,8 @@ def _advance(record: Dict[str, Any], occ: Dict[str, Any]) -> None:
     due = trigger.get("run_at") if once else record.get("next_run_at")
     tz = timezone_for_schedule(record)
     due = parse_schedule_time(due, tz)
-    if due is None or due != parse_schedule_time(occ.get("due_at"), tz):
+    claimed_due = parse_schedule_time(occ.get("due_at"), tz)
+    if due is None or claimed_due is None or due.timestamp() != claimed_due.timestamp():
         # An accepted receipt can outlive a still-claimed row after a failed
         # write. Consume only its firing point, never a later authored one.
         return
@@ -427,7 +457,8 @@ def _advance(record: Dict[str, Any], occ: Dict[str, Any]) -> None:
         record.update(enabled=False, completed_at=now.isoformat(), next_run_at="")
         return
     try:
-        record["next_run_at"] = next_cron_time(str(trigger.get("expr") or record.get("cron") or ""), now).isoformat()
+        base = due if due.timestamp() > now.timestamp() else now
+        record["next_run_at"] = next_cron_time(str(trigger.get("expr") or record.get("cron") or ""), base).isoformat()
     except Exception as exc:
         record["last_error"] = f"{type(exc).__name__}: {exc}"
 
@@ -839,6 +870,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
         ScheduleStoreUnreadable, _schedule_phase, _write_scheduled_tasks, automatic, load_schedule_store,
         schedule_transaction,
     )
+    from supervisor.schedule_time import parse_schedule_time, timezone_for_schedule
 
     if stop is not None and stop():
         return
@@ -976,6 +1008,17 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         else:
                             set_hold(record, "own_time_off", "own work waits while own time is off")
                         continue
+                    if fresh_claim:
+                        due = parse_schedule_time(current.get("due_at"), timezone_for_schedule(record))
+                        now = datetime.datetime.now(datetime.timezone.utc)
+                        if holding(record, now):
+                            defer(item)
+                            continue
+                        if due is not None and due.timestamp() > now.timestamp():
+                            set_hold(record, "occurrence_not_due", "wall clock is before the claimed firing point")
+                            record["hold"]["retry_after"] = due.isoformat()
+                            defer(item)
+                            continue
                     current.pop("admission", None)  # retire the legacy refusal witness
                     # An accepted receipt is immutable: its republication keeps the scope it froze, absence too.
                     with q.prepared_root_billing(prepared_task, resolved=billing[item["schedule_id"]]), (
@@ -1115,6 +1158,18 @@ class ReceiptChanged(ValueError):
     """A prepared receipt no longer describes this pass; defer without a durable hold."""
 
 
+def observed_signatures(root, task_ids):
+    """One zero-wait check of addressed projections; busy is not an empty store."""
+    from ouroboros.store import StoreBusy, acquisition_budget
+    from ouroboros.task_store import signatures
+
+    try:
+        with acquisition_budget(0):
+            return signatures(root, task_ids) if task_ids else {}
+    except StoreBusy:
+        return None
+
+
 def prepare_receipts(records: List[Dict[str, Any]], *, drive_root: pathlib.Path) -> TaskOwnershipRead:
     """One pass's addressed receipts, outside Q; errors remain errors at consumption.
 
@@ -1124,8 +1179,9 @@ def prepare_receipts(records: List[Dict[str, Any]], *, drive_root: pathlib.Path)
     from ouroboros.store import acquisition_budget
 
     reads = TaskOwnershipRead(drive_root)
-    task_ids = {str(tid) for row in records for tid in
-                ((row.get("occurrence") or {}).get("task_id"), row.get("last_task_id")) if tid}
+    # Reconciliation and repair read the binding. GC skips in-flight rows, so for
+    # its candidates the binding already is last_task_id. Outcome-only history is separate.
+    task_ids = {tid for row in records if (tid := binding_task_id(row))}
     for tid in sorted(task_ids):
         try:
             with acquisition_budget(0):  # an optional observation defers on contention
@@ -1144,10 +1200,11 @@ def prepare_relations(records: List[Dict[str, Any]], reads: TaskOwnershipRead) -
 
     relations: Dict[str, Dict[str, Any]] = {}
     for record in records:
-        tid = str((record.get("occurrence") or {}).get("task_id") or record.get("last_task_id") or "")
+        tid = binding_task_id(record)
         stored = reads.rows.get(tid) or {}
-        receipt = stored.get("schedule_admission") or {}
-        if stored.get("status") == "scheduled" and receipt.get("dispatch") == "none" and isinstance(receipt.get("task"), dict):
+        receipt = stored.get("schedule_admission")
+        if (stored.get("status") == "scheduled" and isinstance(receipt, dict)
+                and receipt.get("dispatch") == "none" and isinstance(receipt.get("task"), dict)):
             with acquisition_budget(0):
                 relation = _origin_relation(receipt["task"], record)
             if relation:

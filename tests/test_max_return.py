@@ -10,6 +10,7 @@ its target named, and how many requests reached the provider at all.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import math
 import queue
@@ -543,7 +544,7 @@ def test_bound_for_names_the_opaque_binding_of_the_target_its_own_request_resolv
     for policy in ("pin:p1", "auto", ""):
         assert bound_for(_request(1, target={**engine, "dispatch_account": policy}, window_observation_fp="scope-a",
                                   window_witness_bound=True)) == []
-    plan = SimpleNamespace(core=SimpleNamespace(memory_view_json="{}"), core_sha256="capture", window_basis="",
+    plan = SimpleNamespace(core=SimpleNamespace(memory_view=object()), core_sha256="capture", window_basis="",
                            preferred_mode="max")
     seen = {"memory_core_sha256": "capture", "memory_mode": "low"}
     assert max_recipient({**seen, "recipient": asked}, plan, "low") == ({"sent": asked}, "")
@@ -719,7 +720,7 @@ def _stamps(tool_ctx):
     return tuple(getattr(tool_ctx, name) for name in (transcript_prefix.SCOPED_SANCTION_ATTR, transcript_prefix.ORIGINS_ATTR))
 
 
-# Claudexor on the engine build this host ships (6.6.4), a profile pinned or Auto: an answer's own continuation binds the
+# Claudexor on the engine build this host ships (6.6.5), a profile pinned or Auto: an answer's own continuation binds the
 # next request to the account and model that produced it, and the engine refuses a dispatch elsewhere before it starts
 # (``invalid_continuation``). Fictitious accounts: A answered (the wider window), B is the one the engine may choose
 # instead (a smaller one).
@@ -915,7 +916,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.6.4", "ebd7b77fe14946363a13786070c5209d7274d7a5")
+BOUND_ENGINE = ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):
@@ -932,7 +933,7 @@ def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_oth
         "``replay`` and model.ts), then move BOUND_ENGINE; an Auto Max rests on it (llm_substitution._BOUND_FORMS).")
     version, sha = BOUND_ENGINE
     assert binds_continuations(BOUND_ENGINE) is True
-    for engine in (("6.6.5", sha), ("6.6.3", sha), (version, "b" * 40), (version, sha[:12]), (version, ""), ("", sha),
+    for engine in (("6.6.6", sha), ("6.6.4", sha), (version, "b" * 40), (version, sha[:12]), (version, ""), ("", sha),
                    ("", ""), None):
         assert binds_continuations(engine) is False
 
@@ -1014,11 +1015,13 @@ def auto_max(native_setup, monkeypatch, tmp_path):
     pytest.param(False, "not-started", id="low-not-started"),
     pytest.param(False, "settled", id="low-settled"),
     pytest.param(False, "tier-refused", id="low-tier-refused-no-third-operation"),
+    pytest.param(False, "unknown", id="low-unknown-after-create"),
     pytest.param(True, "paused", id="early-low-paused"),
     pytest.param(True, "released", id="early-low-released"),
     pytest.param(True, "not-started", id="early-low-not-started"),
     pytest.param(True, "settled", id="early-low-settled"),
     pytest.param(True, "tier-refused", id="early-low-tier-refused"),
+    pytest.param(True, "unknown", id="early-low-unknown-after-create"),
 ])
 def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, native_setup, monkeypatch, caplog,
                                                                      early, end):
@@ -1026,7 +1029,10 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     takes Max and fails the final sizing check. Both replacement paths only adopt Low when its own attempt goes.
     The Low's request states the signed reasoning it no longer carries; that retirement is logged, counted, written
     to Logs and shown on the task row once, only where that attempt went (received, refused or not), never where a
-    pause, a local refusal or the operation's own proof that it never started brings the Max back."""
+    pause, a local refusal or the operation's own proof that it never started brings the Max back. Only the engine's
+    answer on that Standard Low (``response_received``, a refusal too) marks the work attempt "Retried on Standard":
+    once, in its queue, its usage and its ended card; never the refused Economy, the unsent Standard Max or a Low
+    whose created operation ends unknown."""
     from contextlib import nullcontext
 
     from ouroboros import llm_claudexor, loop_llm_call, loop_messages, loop_model_call, loop_routes, model_slots, model_wait
@@ -1035,7 +1041,8 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     from ouroboros.task_results import write_task_result
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
-    f, low_sent = auto_max, end in {"settled", "tier-refused"}
+    f, answered = auto_max, end in {"settled", "tier-refused"}  # the engine's answer on the Standard Low
+    low_sent = answered or end == "unknown"  # it went: created, and no proof it never started
     low_admitted = low_sent or end == "not-started"  # the Low's candidate passed its checks and its operation began
     caplog.set_level("WARNING", logger="ouroboros.transcript_prefix")
     root, gateway, client = native_setup
@@ -1056,18 +1063,21 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     gateway.dispatch = ["response_received"] * len(gateway.results)
     if end == "not-started":  # the same refusal, but its operation proves the Low never started: a release, not a send
         gateway.dispatch[1] = "not_started"
+    if end == "unknown":  # the Low's operation was created, then the engine cannot say whether its provider answered
+        gateway.results[1], gateway.dispatch[1] = native.result(outcome="unknown"), "unknown"
     first, high = f.ctx.unsent_max, f.ctx.context_fit_plan
     low, slot = first.low, f.tool_ctx
     high.model_route = low.model_route = native.ROUTE
-    low.core, low.preferred_mode = SimpleNamespace(memory_view_json="{}"), "max"
+    low.core, low.preferred_mode = SimpleNamespace(memory_view=object()), "max"
     second = SimpleNamespace(**{**vars(high), "name": "standard-max"})
     # A cold continuation's last request: a different system row, so the early Low's own one unbinds later signatures.
     slot._last_context_observation = {"messages": [{"role": "system", "content": "An earlier system row."}],
                                       "tool_schemas": []}
-    progress, told = [], []
+    progress, told, bus = [], [], queue.Queue()
+    f.ctx.accumulated_usage["_task_attempt"] = 2  # the work attempt its own Standard retry would mark
     ctx = loop_model_call._RoundModelCallContext(
         client, f.ctx.messages, f.ctx.tools, high, native.MODEL, [], "medium", 1, root / "logs",
-        "task-one", 1, None, f.ctx.accumulated_usage, "task", False, "max", root, model_role="main", unsent_max=first,
+        "task-one", 1, bus, f.ctx.accumulated_usage, "task", False, "max", root, model_role="main", unsent_max=first,
         emit_progress=lambda text, *_args, **row: progress.append((text, row)))
     notes = [bound_host_row(CONTEXT_FACTS_NAME, text) for text in (
         "[CONTEXT_FACTS] round 1 | mode max | Economy", "[CONTEXT_FACTS] round 1 | mode max | Standard",
@@ -1156,7 +1166,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     assert [(recipient, refused) for recipient, _, _, refused in f.checked] == checked
     assert len(gateway.creates) == len(gateway.uploads) == 1 + low_admitted
     assert f.states() == ["settled"] + ([] if early else ["released"]) + (
-        [] if end == "paused" else ["settled" if low_sent else "released"])
+        [] if end == "paused" else ["unresolved" if end == "unknown" else "settled" if low_sent else "released"])
     assert gateway.uploads[0][0]["options"]["processingPreference"] == "economy"
     assert len(set(gateway.creates)) == len(gateway.creates)
     assert notes[0] in ctx.messages and notes[1] not in ctx.messages
@@ -1195,6 +1205,18 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
                 sum(row.get("card_row_id") == "task-one:reasoning_retired" for _, row in progress),
                 sum("Earlier reasoning not replayed" in record.getMessage() for record in caplog.records))
     assert reported == (int(low_sent),) * 5  # counters, Logs event, task row and log line: once, if it went
+    # "Retried on Standard": the engine answered the Standard Low (a refusal too), and nothing else marks attempt 2.
+    from ouroboros.lead_fact import STANDARD_RETRY_KEY
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.task_finalization import model_execution_projection
+
+    frames = [frame for frame in list(bus.queue) if frame.get("type") == "processing_standard_retry"]
+    assert frames == [{"type": "processing_standard_retry", "task_id": "task-one", "task_attempt": 2}] * answered
+    assert usage.get(STANDARD_RETRY_KEY) == (2 if answered else None)
+    records = [json.loads(call_manifest_path(root, "task-one", f"{key}_model_request").read_text(encoding="utf-8"))
+               for _payload, key in gateway.uploads]
+    assert [record.get("standard_retry") for record in records] == [None] + [2] * low_admitted
+    assert (model_execution_projection(usage) or {}).get("standard_retry") is (True if answered else None)
 
 
 @pytest.mark.parametrize("case", ["bound_build", "another_version", "another_build", "recovery_only",
@@ -1209,7 +1231,7 @@ def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, cas
     from ouroboros import loop_routes
 
     f, (version, sha) = auto_max, BOUND_ENGINE
-    engine = {"another_version": ("6.6.5", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
+    engine = {"another_version": ("6.6.6", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
     _handshaken(f.gateway, f.descriptor, engine,
                 serving={"recovery_only": "recovery_only", "never_handshaken": ""}.get(case, "normal"))
     if case == "replaced_descriptor":
@@ -1275,7 +1297,7 @@ def test_a_pinned_max_goes_by_the_row_of_the_answer_i_saw_never_by_its_profiles_
 
     f = auto_max
     pinned = _auto_plan(native.ROUTE, model=native.MODEL, account_pin="account-a", core_sha256="capture", window_basis="",
-                        preferred_mode="max", core=SimpleNamespace(memory_view_json="{}"),
+                        preferred_mode="max", core=SimpleNamespace(memory_view=object()),
                         projection=lambda _mode: SimpleNamespace(memory_facts={}))
     seen = SimpleNamespace(context_fit_plan=pinned, active_context_mode="low")
     record_context_view(seen, [DONE], [], answer=(_answer(native.ROUTE), native.ROUTE), physical_capture=SimpleNamespace(
@@ -1367,7 +1389,7 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
         replacement.accepted_operations = f.gateway.accepted_operations  # one store: a repeated key is one operation
         f.descriptor.write_text(f"generation {'2' * (len(reopened) + 2)}", encoding="utf-8")
         reopened.append(_handshaken(replacement, f.descriptor, BOUND_ENGINE if case == "same_build" else (
-            "6.6.5", "b" * 40), serving="recovery_only" if case == "same_build" and not reopened else "normal"))
+            "6.6.6", "b" * 40), serving="recovery_only" if case == "same_build" and not reopened else "normal"))
         return replacement
 
     monkeypatch.setattr(transport, "read_owned_gateway", reopen)
@@ -1686,7 +1708,7 @@ def test_a_list_chosen_beside_the_windows_page_stands_with_my_link_to_that_page(
     page's lead after the link, the list has no part left there and does not stand."""
     from ouroboros import memory_floor as floor, memory_view as mv
 
-    snapshot = mv.snapshot_from_json(work.start().plan.core.memory_view_json)
+    snapshot = work.start().plan.core.memory_view
     eligible = floor._elements(snapshot).eligible
     page = next(address for address in eligible if address.startswith("F5:") and f"F5l:{address[3:]}" in eligible)
     ident = page.partition(":")[2]
@@ -1750,12 +1772,11 @@ def test_a_cold_restore_replays_my_forms_on_each_view_of_its_new_capture(monkeyp
         return SimpleNamespace(**{**vars(plan), "chosen": [*plan.chosen, mode]})
 
     store = {"state": "active"} if readable else {"state": "journal_unreadable", "reason": "OSError: busy"}
-    monkeypatch.setattr(mv, "snapshot_from_json", lambda _text: SimpleNamespace(active=readable, store_status=store, room={}))
     monkeypatch.setattr(memory_floor, "kept_level", lambda _snapshot, _facts: mv.FULL_VIEW)
     monkeypatch.setattr(memory_floor, "level_with", level_with)
     monkeypatch.setattr(memory_floor, "select_view", select_view)
     shown = SimpleNamespace(memory_facts={})
-    capture = SimpleNamespace(core=SimpleNamespace(memory_view_json="{}"), chosen=[], max_projection=shown,
+    capture = SimpleNamespace(core=SimpleNamespace(memory_view=SimpleNamespace(active=readable, store_status=store, room={})), chosen=[], max_projection=shown,
                               low_projection=shown, nano_projection=None, projection=lambda _mode: shown,
                               preferred_mode="low" if case == "my_humans_low" else "max")
     owner, messages = SimpleNamespace(_view_forms=["F5:p1", "F5:gone", "F5l:p1"]), [DONE]
@@ -2420,7 +2441,7 @@ def _capture_at(snap, level):
     from ouroboros import memory_floor as floor, memory_view as mv
     from ouroboros.context_fit import ContextCore, ContextFitPlan, ContextFitProjection, _governance_blocks, _system_blocks
 
-    core = ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"', memory_view_json=mv.snapshot_json(snap))
+    core = ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"', memory_view=canonical_view(snap))
     facts = floor.view_facts(snap, level, window_tokens=200000, mode="max", allowances={})
     content = _system_blocks(core, _governance_blocks(None, core, mode="max"), mv.render_story(snap), mv.render_room(snap),
                              mode="max")

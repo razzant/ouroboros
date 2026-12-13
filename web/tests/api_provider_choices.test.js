@@ -132,6 +132,18 @@ test('the model field holds the model alone; the editor composes the provider pr
         { harness: 'cursor', model: 'gpt-5.6-sol', subscription: false, provider: '', providerLabel: '' });
 });
 
+test('every offered provider is a route head the editor reads back, never an opaque OpenRouter id', () => {
+    for (const id of API_PROVIDER_ORDER) {
+        const fields = routeModelFields(api(`${id}::vendor/model-x`));
+        assert.equal(fields.provider, id, id);
+        assert.equal(fields.model, 'vendor/model-x', id);
+        assert.equal(routeTargetFromModel(api(`${id}::vendor/model-x`), 'vendor/model-y'),
+            id === 'openrouter' ? 'vendor/model-y' : `${id}::vendor/model-y`, id);
+    }
+    // An AI/ML API-only setup's proposed defaults keep their own source.
+    assert.equal(routeModelFields(api('aimlapi::anthropic/claude-sonnet-5.5')).provider, 'aimlapi');
+});
+
 test('composing the target restores every spelling the backend routes on', () => {
     assert.equal(routeTargetFromModel(api('openai::gpt-5.6-terra'), 'gpt-5.6-luna'), 'openai::gpt-5.6-luna');
     assert.equal(routeTargetFromModel(api(''), 'openai/gpt-5.6-terra'), 'openai/gpt-5.6-terra');

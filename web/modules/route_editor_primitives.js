@@ -10,6 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
+import { KIMI_CODE, isKimiCodeRow, kimiCodeSource } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
 export const ROUTE_KIND_AGENT_SESSION = 'agent_session';
@@ -194,7 +195,8 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
     return name ? `${base} · ${name}` : base;
 }
 
-export function namedConnectionConfigured(row) {  // a QwenCloud key: its key at a pay-as-you-go address (provider_connections._qwencloud_refusal)
+export function namedConnectionConfigured(row) {
+    if (isKimiCodeRow(row)) return row.base_url?.trim() === KIMI_CODE.baseUrl && Boolean(row.api_key?.trim());
     if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
@@ -212,6 +214,7 @@ export function namedConnectionConfigured(row) {  // a QwenCloud key: its key at
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
+    const rows = savedConnectionRows(settings);
     if (Array.isArray(listed)) {
         return listed.filter((entry) => entry && entry.id).map((entry) => {
             const id = String(entry.id);
@@ -219,18 +222,20 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
             return { id, kind: String(entry.kind || connectionParts(id).kind), name,
                 builtin: entry.builtin === true || !name, enabled: entry.enabled !== false,
                 configured: entry.configured === true, source: String(entry.source || ''),
+                ...(rows.some((row) => isKimiCodeRow(row) && row.name === name && connectionParts(id).kind === row.kind)
+                    ? { profile: KIMI_CODE.profile } : {}),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
                 label: String(entry.display || '') || apiProviderLabel(id, providerProfiles) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
-    const rows = savedConnectionRows(settings);
     return API_PROVIDER_ORDER.flatMap((id) => [{ id, kind: id, name: '', builtin: true,
         enabled: !rows.some((row) => row?.kind === id && row.name === 'default' && row.enabled === false),
         configured: API_PROVIDER_CREDENTIALS[id].some((group) => group.every(present)), source: '',
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
+            ...(isKimiCodeRow(row) ? { profile: KIMI_CODE.profile } : {}),
             label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
 }
 
@@ -242,8 +247,16 @@ function savedConnectionRows(settings = {}) {
     if (typeof rows === 'string') {
         try { rows = JSON.parse(rows); } catch { rows = []; }
     }
-    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row)
+    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || isKimiCodeRow(row)
         ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
+}
+
+export function modelKeyCounts(settings) {
+    const rows = settings?._meta?.connections;
+    if (!Array.isArray(rows)) return null;
+    // Keep the count of configured rows even when one lacks an address; only a mapped row names a profile.
+    const membership = apiConnections(settings).filter((row) => row.configured && isKimiCodeRow(row)).length;
+    return { api: rows.filter((row) => row?.configured).length - membership, membership };
 }
 
 /** The sources the owner can send to: one per enabled connection that holds its credential. */
@@ -282,12 +295,13 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
 
 /** The setup contract's profile of a draft's access (settings_setup_contract.derive_provider_profile): OpenRouter, then
  *  a compatible endpoint, several direct kinds, the one direct kind, a local model alone, else OpenRouter's shipped
- *  defaults. Its defaults are what `connectionDefaults` places. A QwenCloud key counts only when no other key serves,
- *  as provider_models.exclusive_direct_kind counts it: beside a direct provider it leaves that provider's defaults. */
+ *  defaults. Its defaults are what `connectionDefaults` places. A profiled key (QwenCloud, Kimi Code) counts only when
+ *  no other key serves, as provider_models.exclusive_direct_kind counts it, so a direct provider keeps its defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const qwen = new Set(savedConnectionRows(settings).filter(isQwenCloudRow).map((row) => `openai-compatible@${row.name}`));
+    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || isKimiCodeRow(row))
+        .map((row) => `openai-compatible@${row.name}`));
     const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
-    const counted = served.filter((id) => !qwen.has(id));
+    const counted = served.filter((id) => !profiled.has(id));
     const kinds = [...new Set((counted.length ? counted : served).map((id) => id.split('@')[0]))];
     if (kinds.includes('openrouter')) return 'openrouter';
     if (kinds.includes('openai-compatible')) return 'openai-compatible';
@@ -296,15 +310,15 @@ export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLo
 }
 
 /**
- * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's
- * (server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
+ * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's, or a Kimi Code
+ * key's (`connections` name it by profile; server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
  * own source (a subscription preset's catalog Light, as gateway/onboarding._offered_models keeps it); Fallback stays
  * empty, or takes the local lane's one label when its box is ticked (model_slots.local_lane_label). null when Main is
- * empty, runs on the local runtime or on a key: those keep the key's defaults.
+ * empty, runs on the local runtime or on another key: those keep the key's defaults.
  */
-export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false } = {}) {
+export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false, connections = [] } = {}) {
     const route = String(main || '').trim(), { source } = parseModelSource(route);
-    if (!route || localMain || !isSubscriptionSource(source)) return null;
+    if (!route || localMain || !(isSubscriptionSource(source) || kimiCodeSource(source, connections))) return null;
     return { light: parseModelSource(light).source === source ? light : '',
         fallback: localFallback ? (route.endsWith(' (local)') ? route : `${route} (local)`) : '' };
 }
@@ -504,8 +518,13 @@ export const PRICE_UNKNOWN = 'Price unknown';
 
 // The conditions a published entry prices a call under (`pricing.price_source`): in the limits line, then under a role.
 // `off_peak_usd` prices text input alone: a call carrying an image stays unknown.
-const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only' };
-const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only' };
+// `reported`: AI/ML API prices no model in a table; a call counts when its reply states its own price.
+const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only', reported: 'when AI/ML API reports a price' };
+const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only', reported: 'Counted when AI/ML API reports a price' };
+// A kind `pricing.price_source` answers `reported` for whatever model it names, so its catalog's row or absence says nothing.
+const REPORTED_KINDS = new Set(['aimlapi']);
+// Beside a group's reply-priced routes its unpriced ones; others in it may be counted at a listed price.
+const UNPRICED_GAP = 'not counted where the price is unknown';
 
 /** What the limits cannot count, in the one line said under them (Dashboard › Costs, and the setup wizard's limits
  *  step for its draft), from `pricing.spend_coverage`: the names with no known price (`known_spend_gaps`), then
@@ -513,23 +532,32 @@ const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD onl
  *  as not counted. '' when neither names any. */
 export function spendGapsWords(gaps, partial = []) {
     const unknown = (Array.isArray(gaps) ? gaps : []).map((name) => tx(String(name)));
-    const byCondition = new Map();
+    const conditions = new Map();  // a name under two conditions (an entry each) says both, once
     for (const entry of Array.isArray(partial) ? partial : []) {
         const name = tx(String(entry?.name || ''));
         const condition = PRICE_CONDITIONS[entry?.condition];
         if (!condition) unknown.push(name);
-        else byCondition.set(condition, [...(byCondition.get(condition) || []), name]);
+        else conditions.set(name, [...(conditions.get(name) || []), condition]);
     }
-    const groups = [...byCondition].map(([condition, names]) => `${names.join(', ')} (${tx(condition)})`);
-    return [unknown.length ? fmt('Not counted: {roles} (price unknown).', { roles: unknown.join(', ') }) : '',
+    // A name in both lists (unpriced routes beside ones whose reply states a price) is partly counted, its gap said.
+    for (const [name, said] of conditions) if (unknown.includes(name)) said.push(UNPRICED_GAP);
+    const notCounted = unknown.filter((name) => !conditions.has(name));
+    const byCondition = new Map();
+    for (const [name, said] of conditions) {
+        const key = said.join('\n');
+        byCondition.set(key, [...(byCondition.get(key) || []), name]);
+    }
+    const groups = [...byCondition].map(([key, names]) => `${names.join(', ')} (${key.split('\n').map((words) => tx(words)).join(' · ')})`);
+    return [notCounted.length ? fmt('Not counted: {roles} (price unknown).', { roles: notCounted.join(', ') }) : '',
         groups.length ? fmt('Partly counted: {groups}.', { groups: groups.join('; ') }) : ''].filter(Boolean).join(' ');
 }
 
 /** A model's price in a list's or a role line's words: its catalog's published figures (`priceWords`), else the
  *  condition its published entry prices it under (`ModelCatalogItem.price_condition`: `Estimated for text, off-peak ·
- *  USD only`, never a figure, since the rate depends on the hour); '' with neither. */
+ *  USD only`, never a figure, since the rate depends on the hour) or, on a route of `kind` its replies price, listed or
+ *  not, `Counted when AI/ML API reports a price`; '' with none. */
 export function modelPriceWords(item, options = {}) {
-    const condition = ROLE_CONDITIONS[item?.price_condition];
+    const condition = ROLE_CONDITIONS[item?.price_condition || (REPORTED_KINDS.has(options.kind) ? 'reported' : '')];
     return priceWords(item?.price, options) || (condition ? tx(condition) : '');
 }
 
@@ -783,6 +811,19 @@ export function encodeRouteChoice(row) {
     const { source, subscription, provider, remote, engine } = routeModelFields(row?.route);
     if (remote) return `remote:${engine}:${source}`;
     return subscription ? `subscription:${source}` : `${API_CHOICE_PREFIX}${provider}`;
+}
+
+/** Convert a stored model source to a chooser value, without changing its stored spelling. */
+export function sourceChoice(source) {
+    const raw = String(source || '');
+    if (!raw || raw === 'inherit' || raw.startsWith('subscription:') || raw.startsWith('remote:')) return raw;
+    return `${API_CHOICE_PREFIX}${raw}`;
+}
+
+export function sourceFromChoice(choice) {
+    const raw = String(choice || '');
+    return raw.startsWith(API_CHOICE_PREFIX)
+        ? raw.slice(API_CHOICE_PREFIX.length) || DEFAULT_API_PROVIDER : raw;
 }
 
 export function decodeRouteChoice(value, { apiKind = ROUTE_KIND_API_MODEL } = {}) {

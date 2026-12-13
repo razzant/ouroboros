@@ -395,7 +395,10 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
     ``verdict`` is the record's own word for the seat (``verdict.per_row``: PASS, FAIL, ``pending``,
     ``unanswered``, ``NOT_DISPATCHED``), never reduced again here; ``critical`` counts the criticals of the parts
     the seat was asked; ``model`` is the observed one, "" while execution is unknown, beside the requested one
-    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted."""
+    (``_ledger_seat_actor``, the card's own adapter). An added adviser is marked: heard, never counted. A seat whose
+    host preparation failed carries its bare ``service_gap`` beside its verdict, never as one."""
+    from ouroboros.helper_receipt import service_gap_fact
+
     per_row = (record.get("verdict") or {}).get("per_row") or {}
     rows = []
     for seat in record.get("rows") or []:
@@ -404,7 +407,7 @@ def seat_verdicts(record: Dict[str, Any]) -> List[Dict[str, Any]]:
                      "requested_model": actor["requested_model"],
                      "verdict": str(per_row.get(actor["slot_id"]) or actor["semantic_verdict"]),
                      "critical": sum(answer["critical"] for answer in actor["answers"].values()),
-                     **({"additional": True} if seat.get("additional") else {})})
+                     **({"additional": True} if seat.get("additional") else {}), **service_gap_fact(seat)})
     return rows
 
 

@@ -53,9 +53,9 @@ HOLDERS = ("task", "seat", "trash", "staging")
 def scratch_parents() -> Tuple[pathlib.Path, ...]:
     """The parents a recorded scratch may sit under: the session parent and the host's default
     temp parent that records made before ``session_scratch_parent`` existed still name."""
-    from ouroboros.test_environment import default_temp_parent, session_scratch_parent
+    from ouroboros.test_environment import temp_parents
 
-    parents = [parent.resolve() for parent in (session_scratch_parent(), default_temp_parent())]
+    parents = list(temp_parents())
     try:  # a managed session's scratch is the work domain's, under its staging root (``workspace_preflight``)
         parents.append(pathlib.Path(work_domain.staging_path("scratch")))
     except work_domain.WorkDomainRefused:

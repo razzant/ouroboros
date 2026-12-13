@@ -16,7 +16,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import peer_channel, peer_channel_queue, peer_door, peer_links, peer_replies, place_projection, places
+from ouroboros import (
+    peer_channel, peer_channel_queue, peer_door, peer_link_store, peer_links, peer_replies, place_projection, places,
+)
 from ouroboros.execution_domain import EngineClients
 from ouroboros.install_identity import acting_as
 from tests._peer_letters_shared import init_control_state
@@ -258,7 +260,7 @@ def live_channel_pair(tmp_path: pathlib.Path, monkeypatch, *, b_lets_a_start: bo
             view_a = peer_links.accept_invite(root_a, inv["invite"], session=sess1, label="Velm",
                                               own_label="Laptop", may_start=a_lets_b_start)
         with acting_as(root_b):
-            place_b = peer_links.read_registry(root_b)["links"][link_id]["place_id"]
+            place_b = peer_link_store.read_registry(root_b)["links"][link_id]["place_id"]
         for r in (root_a, root_b):
             with acting_as(r):
                 peer_links.confirm(r, link_id)
@@ -317,7 +319,7 @@ def _message_texts_in_room(root: pathlib.Path, place_id: str) -> list[str]:
 
 
 def _incoming_message_ids(root: pathlib.Path, link_id: str) -> list[str]:
-    folder = peer_links.token_path(root, link_id).parent / "messages"
+    folder = peer_link_store.token_path(root, link_id).parent / "messages"
     if not folder.is_dir():
         return []
     ids = []
@@ -341,18 +343,18 @@ def test_t3_derived_socket_names_session_format_and_monotonic_announce(tmp_path,
         # Invalid session formats rejected everywhere (accept, introduce, announce).
         bad_sessions = ["", "12345678", "0123456789ab0", "ABCDEF012345", "../door.sock", "door.sock", 123456789012]
         for bad in bad_sessions:
-            with pytest.raises(peer_links.PeerLinkError) as e1:
+            with pytest.raises(peer_link_store.PeerLinkError) as e1:
                 peer_channel.validate_session(bad)
             assert e1.value.code == "invalid_session"
-            with acting_as(ch.root_a), pytest.raises(peer_links.PeerLinkError) as e2:
+            with acting_as(ch.root_a), pytest.raises(peer_link_store.PeerLinkError) as e2:
                 peer_links.accept_invite(ch.root_a, ch.invite, session=bad, may_start=False)
             assert e2.value.code == "invalid_session"
-            with acting_as(ch.root_b), pytest.raises(peer_links.PeerLinkError) as e3:
+            with acting_as(ch.root_b), pytest.raises(peer_link_store.PeerLinkError) as e3:
                 peer_links.introduce(ch.root_b, "tok", {
                     "link_id": ch.link_id, "install_id": "x", "session": bad, "key_sha256": "0" * 64,
                 })
             assert e3.value.code == "invalid_session"
-            with acting_as(ch.root_b), pytest.raises(peer_links.PeerLinkError) as e4:
+            with acting_as(ch.root_b), pytest.raises(peer_link_store.PeerLinkError) as e4:
                 peer_channel.set_channel_session(ch.root_b, ch.link_id, bad)
             assert e4.value.code == "invalid_session"
 
@@ -377,16 +379,16 @@ def test_t3_derived_socket_names_session_format_and_monotonic_announce(tmp_path,
         future_fwd = UnixSocketForwarder(future_sock, ch.door_a, mode="forward")
         try:
             # 1. Lower session refused channel_session_stale, nothing changes.
-            with acting_as(ch.root_b), pytest.raises(peer_links.PeerLinkError) as e_old:
+            with acting_as(ch.root_b), pytest.raises(peer_link_store.PeerLinkError) as e_old:
                 peer_channel.set_channel_session(ch.root_b, ch.link_id, s_older)
             assert e_old.value.code == "channel_session_stale"
-            assert peer_links.read_registry(ch.root_b)["links"][ch.link_id]["channel_session"] == s1
+            assert peer_link_store.read_registry(ch.root_b)["links"][ch.link_id]["channel_session"] == s1
 
             # 2. Larger session sent from receiver side (to opener) is refused channel_session_stale.
-            with acting_as(ch.root_a), pytest.raises(peer_links.PeerLinkError) as e_rev:
+            with acting_as(ch.root_a), pytest.raises(peer_link_store.PeerLinkError) as e_rev:
                 peer_channel.set_channel_session(ch.root_a, ch.link_id, s_newer)
             assert e_rev.value.code == "channel_session_stale"
-            with acting_as(ch.root_b), pytest.raises(peer_links.PeerLinkError) as e_rev2:
+            with acting_as(ch.root_b), pytest.raises(peer_link_store.PeerLinkError) as e_rev2:
                 peer_channel.announce_channel(ch.root_b, ch.link_id, s_newer)
             assert e_rev2.value.code == "channel_session_stale"
 
@@ -402,8 +404,8 @@ def test_t3_derived_socket_names_session_format_and_monotonic_announce(tmp_path,
             # 4. Strictly newer session from opener updates session and cleans ONLY older r-files of THIS link.
             s2, _new_fwd = ch.rotate_session(s_newer)
             assert s2 == s_newer
-            assert peer_links.read_registry(ch.root_b)["links"][ch.link_id]["channel_session"] == s2
-            assert peer_links.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"] == s2
+            assert peer_link_store.read_registry(ch.root_b)["links"][ch.link_id]["channel_session"] == s2
+            assert peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"] == s2
             assert not (door_dir_b / f"r-{tag}-{s1}.sock").exists(), "older r-socket of own link removed"
             assert (door_dir_b / f"r-{tag}-{s2}.sock").exists(), "active r-socket kept"
             assert future_sock.exists(), "higher-session r-socket NOT removed"
@@ -447,7 +449,7 @@ def test_t5_unavailability_modes_zero_pass_burn_and_r6_delivery(tmp_path, monkey
                 "place_id": ch.place_a, "delivery_reporting_version": 1,
                 "event": {"event_id": "ev-t5", "message": {"message_id": "in-1", "peer_message": True}},
             }
-            peer_links.record_owed(ch.root_a, ch.link_id, "prod-t5", place_id=ch.place_a)
+            peer_link_store.record_owed(ch.root_a, ch.link_id, "prod-t5", place_id=ch.place_a)
             _approve(SimpleNamespace(root_b=ch.root_a, place_b=ch.place_a, link_id=ch.link_id),
                      "prod-t5", owed_text, {"presence": pres_meta})
             write_task_result(ch.root_a, "prod-t5", STATUS_COMPLETED, result=owed_text,
@@ -461,13 +463,14 @@ def test_t5_unavailability_modes_zero_pass_burn_and_r6_delivery(tmp_path, monkey
             res_absent = json.loads(_message_ouroboros(ctx_a, place_id=ch.place_a, text="Tool note absent [T5a]").text)
             assert res_absent["status"] == "queued" and res_absent["reason"] == "channel_unavailable", res_absent
             lid_a = res_absent["letter_id"]
-            assert peer_links.sending_record(ch.root_a, ch.link_id, lid_a) is None, "nothing sent -> no sent/ record"
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, lid_a) is None, (
+                "nothing sent -> no sent/ record")
             assert peer_channel_queue.queued_message(ch.root_a, ch.link_id, lid_a) is not None
             _poll_until(_flush_threads_idle, timeout=10.0, label="absent server pass done")
             settled, wait = peer_replies._one_pass(ch.root_a, ch.link_id, "prod-t5")
             assert (settled, wait) == (False, None), "no timer retry scheduled on absent channel"
-            assert peer_links.owed_refs(ch.root_a, ch.link_id) == [(ch.link_id, "prod-t5")]
-            assert peer_links.sending_record(ch.root_a, ch.link_id, owed_lid) is None
+            assert peer_link_store.owed_refs(ch.root_a, ch.link_id) == [(ch.link_id, "prod-t5")]
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, owed_lid) is None
 
         # (b) Mode: accept_close (RemoteProtocolError) -> uncertain, 0 passes even after _MAX_PASSES + 2 tries!
         ch.fwd_a_to_b.set_mode("accept_close")
@@ -477,13 +480,13 @@ def test_t5_unavailability_modes_zero_pass_burn_and_r6_delivery(tmp_path, monkey
             lid_b = res_close["letter_id"]
             for _ in range(peer_replies._MAX_PASSES + 2):
                 _poll_until(_flush_threads_idle, timeout=10.0, label="close server pass done")
-                s_rec = peer_links.sending_record(ch.root_a, ch.link_id, lid_b)
+                s_rec = peer_link_store.sending_record(ch.root_a, ch.link_id, lid_b)
                 assert s_rec is not None and int(s_rec["passes"]) == 0
                 settled, wait = peer_replies._one_pass(ch.root_a, ch.link_id, "prod-t5")
                 assert (settled, wait) == (False, None)
                 peer_channel_queue.flush_queued_messages(ch.root_a, ch.link_id)
-            assert peer_links.owed_refs(ch.root_a, ch.link_id) == [(ch.link_id, "prod-t5")]
-            assert int(peer_links.sending_record(ch.root_a, ch.link_id, owed_lid)["passes"]) == 0
+            assert peer_link_store.owed_refs(ch.root_a, ch.link_id) == [(ch.link_id, "prod-t5")]
+            assert int(peer_link_store.sending_record(ch.root_a, ch.link_id, owed_lid)["passes"]) == 0
 
         # (c) Mode: accept_silent (ReadTimeout) -> uncertain, 0 passes, no timer, still owed & queued.
         ch.fwd_a_to_b.set_mode("accept_silent")
@@ -491,11 +494,11 @@ def test_t5_unavailability_modes_zero_pass_burn_and_r6_delivery(tmp_path, monkey
             res_silent = json.loads(_message_ouroboros(ctx_a, place_id=ch.place_a, text="Tool note silent [T5c]").text)
             assert res_silent["status"] == "queued" and res_silent["reason"] == "channel_unconfirmed", res_silent
             lid_c = res_silent["letter_id"]
-            assert int(peer_links.sending_record(ch.root_a, ch.link_id, lid_c)["passes"]) == 0
+            assert int(peer_link_store.sending_record(ch.root_a, ch.link_id, lid_c)["passes"]) == 0
             _poll_until(_flush_threads_idle, timeout=10.0, label="silent server pass done")
             settled, wait = peer_replies._one_pass(ch.root_a, ch.link_id, "prod-t5")
             assert (settled, wait) == (False, None)
-            assert int(peer_links.sending_record(ch.root_a, ch.link_id, owed_lid)["passes"]) == 0
+            assert int(peer_link_store.sending_record(ch.root_a, ch.link_id, owed_lid)["passes"]) == 0
             assert _incoming_message_ids(ch.root_b, ch.link_id) == []
 
         # (d) R6 new session -> restore normal read timeout so real SQLite init never races a 0.35s timeout;
@@ -507,10 +510,10 @@ def test_t5_unavailability_modes_zero_pass_burn_and_r6_delivery(tmp_path, monkey
                     timeout=15.0, label="all queued & owed delivered on R6 new session")
         _poll_until(_flush_threads_idle, timeout=30.0, label="flush threads done")
         with acting_as(ch.root_a):
-            assert peer_links.owed_refs(ch.root_a, ch.link_id) == []
+            assert peer_link_store.owed_refs(ch.root_a, ch.link_id) == []
             assert peer_channel_queue.queued_messages(ch.root_a, ch.link_id) == []
             for lid in expected_ids:
-                assert peer_links.sending_record(ch.root_a, ch.link_id, lid) is None
+                assert peer_link_store.sending_record(ch.root_a, ch.link_id, lid) is None
         assert b_turns == [], "Consciousness Off receiver must make zero model calls"
 
 
@@ -750,7 +753,7 @@ def test_t5_503_then_connect_refused_preserves_uncertain_outcome_and_sending_rec
             assert res["state"] == "uncertain", res
             assert res["code"] == "unconfirmed", res
             assert res.get("channel_wait") is True, res
-            s_rec = peer_links.sending_record(ch.root_a, ch.link_id, lid)
+            s_rec = peer_link_store.sending_record(ch.root_a, ch.link_id, lid)
             assert s_rec is not None and int(s_rec["passes"]) == 1, s_rec
 
 
@@ -765,7 +768,7 @@ def test_t5_queue_write_failure_preserves_sending_record_for_retry_of(tmp_path, 
         ch.fwd_a_to_b.set_mode("absent")
 
         def _fail_queue(*_a, **_k):
-            raise peer_links.PeerLinkError("peer_links_unreadable", "disk full", 503)
+            raise peer_link_store.PeerLinkError("peer_links_unreadable", "disk full", 503)
 
         orig_record = peer_channel_queue.record_queued_message
         monkeypatch.setattr(peer_channel_queue, "record_queued_message", _fail_queue)
@@ -773,7 +776,7 @@ def test_t5_queue_write_failure_preserves_sending_record_for_retry_of(tmp_path, 
             failed = json.loads(_message_ouroboros(ctx_a, place_id=ch.place_a, text="C2 durable message").text)
             assert failed["ok"] is False and failed["reason"] == "peer_links_unreadable", failed
             lid = failed["letter_id"]
-            assert peer_links.sending_record(ch.root_a, ch.link_id, lid) is not None, (
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, lid) is not None, (
                 "sent/ record must remain intact when queue persistence fails"
             )
 
@@ -819,7 +822,7 @@ def test_t5_queued_tool_message_reconciles_before_automatic_reply_including_star
                 q = json.loads(_message_ouroboros(ctx_a, place_id=ch.place_a, text=msg_text).text)
                 assert q["status"] == "queued", q
                 tool_lid = q["letter_id"]
-                peer_links.record_owed(ch.root_a, ch.link_id, prod_id, place_id=ch.place_a)
+                peer_link_store.record_owed(ch.root_a, ch.link_id, prod_id, place_id=ch.place_a)
                 _approve(SimpleNamespace(root_b=ch.root_a, place_b=ch.place_a, link_id=ch.link_id),
                          prod_id, msg_text, {"presence": pres_meta})
                 write_task_result(ch.root_a, prod_id, STATUS_COMPLETED, result=msg_text,
@@ -838,7 +841,7 @@ def test_t5_queued_tool_message_reconciles_before_automatic_reply_including_star
                     peer_replies.resume_owed(ch.root_a, link_id=ch.link_id, at_start=True)
             _poll_until(_flush_threads_idle, timeout=30.0)
             _poll_until(lambda: tool_lid in _incoming_message_ids(ch.root_b, ch.link_id), timeout=10.0)
-            _poll_until(lambda: peer_links.owed_refs(ch.root_a, ch.link_id) == [], timeout=10.0)
+            _poll_until(lambda: peer_link_store.owed_refs(ch.root_a, ch.link_id) == [], timeout=10.0)
             after_ids = set(_incoming_message_ids(ch.root_b, ch.link_id)) - before_ids
             assert after_ids == {tool_lid}, f"{trigger_mode} sent duplicate automatic reply: {after_ids}"
 
@@ -905,11 +908,11 @@ def test_t5_revoke_during_send_never_recreates_queue_and_preserves_uncertainty(t
             assert peer_channel_queue.queued_message(ch.root_a, ch.link_id, lid) is None, (
                 "queued/ must never be recreated on a revoked link"
             )
-            assert peer_links.sending_record(ch.root_a, ch.link_id, lid) is not None, (
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, lid) is not None, (
                 "uncertain sent/ record must remain preserved for reconciliation"
             )
             # Direct record_queued_message on a revoked link also refuses cleanly.
-            with pytest.raises(peer_links.PeerLinkError) as exc:
+            with pytest.raises(peer_link_store.PeerLinkError) as exc:
                 peer_channel_queue.record_queued_message(
                     ch.root_a, ch.link_id, "msg-revoked-direct", place_id=ch.place_a,
                     account_id="acc", text="hi", reply_to="", origin={"kind": "tool"},
@@ -1331,7 +1334,7 @@ def test_q3_429_not_before_survives_wakes_and_lets_other_letters_proceed(tmp_pat
                     timeout=15.0, label="other letter B delivered immediately")
         _poll_until(lambda: len(a_times) >= 1, timeout=15.0, label="first 429 attempt of A")
         with acting_as(ch.root_a):
-            _poll_until(lambda: (peer_links.sending_record(ch.root_a, ch.link_id, lid_a) or {}).get("not_before"))
+            _poll_until(lambda: (peer_link_store.sending_record(ch.root_a, ch.link_id, lid_a) or {}).get("not_before"))
 
         # Fire 4 rapid external wakes while not_before (2.5s) has NOT elapsed.
         for _ in range(4):
@@ -1478,7 +1481,7 @@ def test_q4_unreadable_queue_file_keeps_automatic_reply_pending(tmp_path, monkey
             q = json.loads(_message_ouroboros(ctx_p, place_id=ch.place_a, text=words).text)
             assert q["status"] == "queued"
             tool_lid = q["letter_id"]
-            peer_links.record_owed(ch.root_a, ch.link_id, prod, place_id=ch.place_a)
+            peer_link_store.record_owed(ch.root_a, ch.link_id, prod, place_id=ch.place_a)
             _approve(SimpleNamespace(root_b=ch.root_a, place_b=ch.place_a, link_id=ch.link_id),
                      prod, words, {"presence": pres_meta})
             write_task_result(ch.root_a, prod, STATUS_COMPLETED, result=words,
@@ -1608,7 +1611,7 @@ def test_q7_announce_channel_validates_ack_before_advancing_session(tmp_path, mo
     with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False) as ch:
         with acting_as(ch.root_a):
             next_sess = peer_channel.allocate_channel_session(ch.root_a, ch.link_id)
-            orig_sess = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"]
+            orig_sess = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"]
 
         bad_responses = [
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
@@ -1650,7 +1653,7 @@ def test_q7_announce_channel_validates_ack_before_advancing_session(tmp_path, mo
             t = threading.Thread(target=_serve_one, daemon=True)
             t.start()
             try:
-                with acting_as(ch.root_a), pytest.raises(peer_links.PeerLinkError) as exc:
+                with acting_as(ch.root_a), pytest.raises(peer_link_store.PeerLinkError) as exc:
                     peer_channel.announce_channel(ch.root_a, ch.link_id, next_sess)
                 assert exc.value.code == "malformed_response" and exc.value.status == 502, (exc.value.code, exc.value.status)
             finally:
@@ -1658,7 +1661,7 @@ def test_q7_announce_channel_validates_ack_before_advancing_session(tmp_path, mo
                 sock_l.unlink(missing_ok=True)
 
             with acting_as(ch.root_a):
-                assert peer_links.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"] == orig_sess
+                assert peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["channel_session"] == orig_sess
 
 
 @pytest.mark.parametrize("status", [200, 409])
@@ -1678,7 +1681,7 @@ def test_channel_ack_read_caps_success_and_refusal_bodies(monkeypatch, status, e
         (pathlib.Path("fixture.sock"), {}), {"check": "000000000001"}, check=True, deadline_sec=1,
     ))
     if extra:
-        with pytest.raises(peer_links.PeerLinkError) as exc:
+        with pytest.raises(peer_link_store.PeerLinkError) as exc:
             read()
         assert (exc.value.code, exc.value.status) == ("channel_body_unreadable", 503)
     else:
@@ -1698,7 +1701,7 @@ def test_channel_health_checks_same_session_via_both_forwarders(tmp_path, monkey
             pytest.fail("health checks must not wake delivery")
 
         monkeypatch.setattr(peer_channel, "_read_channel_answer", record)
-        before = [peer_links.read_registry(root) for root in (ch.root_a, ch.root_b)]
+        before = [peer_link_store.read_registry(root) for root in (ch.root_a, ch.root_b)]
         session = before[0]["links"][ch.link_id]["channel_session"]
         forward = peer_channel.opener_socket_path(ch.root_a, ch.link_id)
         reverse = peer_channel.receiver_socket_path(ch.root_b, ch.link_id, session)
@@ -1710,7 +1713,7 @@ def test_channel_health_checks_same_session_via_both_forwarders(tmp_path, monkey
             ch.fwd_b_to_a.close()  # the forward door remains alive
             assert peer_channel.check_channel(ch.root_a, ch.link_id, session)["return_check"] == "unavailable"
             assert calls[2:] == [(forward, True, {"check": session})]
-        assert [peer_links.read_registry(root) for root in (ch.root_a, ch.root_b)] == before
+        assert [peer_link_store.read_registry(root) for root in (ch.root_a, ch.root_b)] == before
         new_session, _ = ch.rotate_session()
         assert new_session > session
         with monkeypatch.context() as check_only, acting_as(ch.root_a):

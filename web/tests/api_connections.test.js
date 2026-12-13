@@ -378,6 +378,27 @@ test('a QwenCloud key keeps the direct profile beside it and is a compatible pro
 
 // A subscription Main, this computer's or a named engine's, proposes no paid service role (server_runtime.
 // subscription_slot_defaults): Light keeps only a Light on Main's own source, Fallback the local lane's one label.
+test('Kimi Code readiness and subscription defaults require the exact draft connection', () => {
+    const kimi = { kind: 'openai-compatible', name: 'readable-name', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: '***set***' };
+    const settings = (rows) => ({ OUROBOROS_CONNECTIONS: rows });
+    const configured = (row) => configuredApiProviders(settings([row])).length;
+    assert.equal(configured(kimi), 1);
+    assert.equal(configured({ ...kimi, api_key: '' }), 0);
+    assert.equal(configured({ ...kimi, base_url: kimi.base_url + '/' }), 0);
+    assert.equal(configured({ ...kimi, profile: '', api_key: '' }), 1, 'ordinary compatible server can still be keyless');
+    assert.equal(setupProviderProfile(settings([kimi, { kind: 'deepseek', name: 'own', api_key: 'key' }])), 'deepseek');
+    // AI/ML API beside it, named or flat, decides as it does in the setup bootstrap (derive_provider_profile).
+    assert.equal(setupProviderProfile(settings([kimi, { kind: 'aimlapi', name: 'own', api_key: 'key' }])), 'aimlapi');
+    assert.equal(setupProviderProfile({ ...settings([kimi]), AIMLAPI_API_KEY: 'key' }), 'aimlapi');
+    const options = { connections: apiConnections(settings([kimi])) };
+    const main = 'openai-compatible@readable-name::k3.1-pro';
+    assert.deepEqual(subscriptionSlotDefaults(main, 'openrouter::test/light', options), { light: '', fallback: '' });
+    assert.equal(subscriptionSlotDefaults(main, 'openai-compatible@readable-name::light', options).light, 'openai-compatible@readable-name::light', 'a Light on the key itself stays');
+    assert.equal(subscriptionSlotDefaults(main, '', { ...options, localFallback: true }).fallback, `${main} (local)`);
+    assert.equal(subscriptionSlotDefaults(main.replace('readable-name', 'kimi-code'), '', options), null);
+});
+
 test('a subscription Main leaves Light and Fallback off any key', () => {
     assert.deepEqual(subscriptionSlotDefaults('claudexor::claude=opus', 'claudexor::claude=haiku'),
         { light: 'claudexor::claude=haiku', fallback: '' }, 'the preset\'s Light on the same subscription stays');

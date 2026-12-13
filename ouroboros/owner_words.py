@@ -60,7 +60,7 @@ from ouroboros.answer_facts import (
 from ouroboros.chat_references import _same_selection as _same_selection, accepted_work_card, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, REPLY_ADDRESS, REPLY_FACTS,
-                                                  copy_facts, named_by_adjacency, reply_context)
+                                                  captured_reply_author, copy_facts, named_by_adjacency, reply_context)
 from ouroboros.store import StoreError
 
 log = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ UNREAD_TARGET = "(its words are not carried here; this address reads them)"
 UNREAD_PLATFORM = "(its words are not carried: the connector named only its platform message id, no host address)"
 _RUN_ORIGIN_MARKERS = ("initiator", "source", "task_type")
 _ANNOTATED_ACTS = frozenset({"promote_chat_to_task", "route_to_project", "steer_task", "mailbox_delivery"})
-_ANNOTATED_STATUSES = frozenset({"scheduled", "delivered", "read"})
+_ANNOTATED_STATUSES = frozenset({"scheduled", "delivered", "read", "unanswered"})  # #5099: still delivered
 _ORIGIN = " from task {root}"
 # One heading for every audience (a work order's titles are upper-case); ``root``: a project root's sealed rows' section.
 _HEADING = "My human's words for this work (verbatim, dated, host-attested)"
@@ -219,13 +219,10 @@ def _carried_selection(citation: Any, bodies: dict, *, attachments: bool = False
 
 
 def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_reading=None) -> List[Dict[str, Any]]:
-    """Drop empty rows and repeats of one source: its reference, else (none recorded) its whitespace-normalized
-    text and its time; the text alone only when no time was recorded either. Similar words under different
-    references or times are not copies (BIBLE P1): two "yes" stay two. The first row of one identity keeps its
-    carrier and its date, and takes a later twin's files when it has none (a corpus row records a relayed row's
-    words; its held chat row keeps the upload references): a row never loses a file to its own identity. A reply
-    target repeats by its address and view: two replies to the same form keep one target row, beside the first. A
-    merge names no Reply's target by row order; a stored list's own pairs are read in it (``task_governing_words``)."""
+    """Drop empty rows and repeats: by reference, else normalized words and time (words alone only without a time).
+    Two "yes" under different stamps stay two (P1). The first carrier and date stand; a twin can supply missing files.
+    Reply targets repeat by address and view; a whole twin can supply its proved author with the proof. Only a stored
+    list's own order can name a pair (``task_governing_words``), never an adjacency created by a merge."""
     from ouroboros.project_dialogue import _text_sha256
 
     hashes: Dict[str, dict] = {}
@@ -263,6 +260,9 @@ def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_readin
         first = seen[key]
         if first["text"] != row["text"] and not (first.get("row_sha256") and row.get("row_sha256")):
             continue  # an older capture under the same name cannot take the changed row's files or address
+        if (row["source"] == REPLY_TARGET and not row.get("reply_view")
+                and (author := captured_reply_author(row)) and not captured_reply_author(first)):
+            first.update(author=author, authored_source=row[AUTHORED_SOURCE])
         if (digest and first.get("row_sha256") == digest and row.get("answer_input") is not None
                 and row["carrier"] in {"origin", "origin_message", "owner_corpus", "binding"}):
             if (form_reading or fuller_reading)(first["source"], first.get("answer_input"), row["source"], row["answer_input"]):
@@ -1157,7 +1157,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "") -> List
     copy's path, never whom my human wrote to); one row per source (``source_refs``), the first kept with the card and time
     a later copy adds, the opening dated by its door (``_opening``). Never a room, context or marked row: a permission my
     human gave another work is not this one's. ``_private`` (``safety_owner_ids``) keeps each row's exact ``row_sha256``
-    for the identities, never shown to the check. Reads the context's attributes and writes nothing."""
+    for the identities, never shown to the check. Listed by carrier, not by time; reads the context, writes nothing."""
     from ouroboros.chat_chain import _FULL_DIGEST, format_address
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_relay import owner_row_address, owner_row_identity
@@ -1244,18 +1244,18 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "") -> List
     return rows if _private else [{k: v for k, v in row.items() if k not in ("row_sha256", COPY_EVENT, COPY_WORDS)} for row in rows]
 
 
-def safety_owner_ids(ctx: Any) -> List[set]:
-    """One identity per row of my human's that ``safety_sources`` lists (``OWNER_SOURCES`` and ``PLACE_CONFIRMED``):
-    the references it names its message by (``source_refs``), the opening message's with the door's (``_door_ref``),
-    which its copy in a helper carries too; a row naming no message, its words and time. Two rows are one message
-    when their identities meet. Reads the context's attributes and writes nothing."""
+def safety_owner_ids(ctx: Any, *, with_rows: bool = False) -> List[Any]:
+    """One identity per owner row ``safety_sources`` lists (``OWNER_SOURCES`` and ``PLACE_CONFIRMED``): its
+    ``source_refs``, the opening's ``_door_ref`` (its copy in a helper carries it too), else its words and time;
+    ``with_rows``: ``(row, ids)`` pairs from that listing. Identities that meet are one message. Writes nothing."""
     from ouroboros.project_dialogue import _text_sha256
 
     origin = _mapping(_ctx_metadata(ctx).get("origin_message_ref"))
     door = source_refs(origin) if origin.get("row_sha256") else ({_door_ref(ctx)} if origin else set())
-    return [_listed_refs(row) | (door if _opening(row, origin) else set())
-            or {f"words {_text_sha256(row.get('content'))} {row.get('ts') or ''}"}
-            for row in safety_sources(ctx, _private=True) if row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED}]
+    pairs = [(row, _listed_refs(row) | (door if _opening(row, origin) else set())
+              or {f"words {_text_sha256(row.get('content'))} {row.get('ts') or ''}"})
+             for row in safety_sources(ctx, _private=True) if row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED}]
+    return pairs if with_rows else [ids for _, ids in pairs]
 
 
 def _inbound_rows(drive_root: Any, client_ids: Mapping[str, str], accounts: Any = None) -> List[Dict[str, Any]]:
@@ -1554,9 +1554,9 @@ def project_words(drive_root: Any, room: int, *, open_rows: Any = (), indent: st
 
 
 def unread_target(row: Mapping[str, Any]) -> str:
-    """What stands for a reply target's words the host did not carry: the host address that reads them, or the
-    honest fact that the connector gave only a platform message id."""
-    return UNREAD_TARGET if str(row.get("ref") or "").startswith("row:") else UNREAD_PLATFORM
+    """An empty read, an exact address with no body, or a connector's platform locator alone."""
+    return ("(Source read; no text.)" if row.get("source_available") is True else
+            UNREAD_TARGET if str(row.get("ref") or "").startswith("row:") else UNREAD_PLATFORM)
 
 
 def words_stamp(row: Mapping[str, Any], *, typed_stamps: bool = True) -> str:

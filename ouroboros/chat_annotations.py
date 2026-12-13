@@ -17,6 +17,7 @@ from itertools import chain
 from typing import Any, Dict, Optional
 
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
+from ouroboros.store import StoreError
 from ouroboros.utils import iter_jsonl_objects, jsonl_append_lock_path, replace_atomic, utc_now_iso, write_bytes_atomic
 
 log = logging.getLogger(__name__)
@@ -590,7 +591,8 @@ def _compact_annotations_locked(drive_root: Any, path: pathlib.Path) -> None:
                         and (snapshot.size, snapshot.mtime_ns) == (stat.st_size, stat.st_mtime_ns)):
                     snapshot.generation = published
         return
-    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+    # Repack accepted JSON without changing escape-only values or the normal UTF-8 spelling.
+    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8", "backslashreplace")
     generation = uuid.uuid4().hex
     tmp = path.with_name(f".{path.name}.tmp.{generation}")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
@@ -655,10 +657,12 @@ def append_chat_annotation(
     attachment_manifest: Any = None,
     require_latest_status: Any = None,
     require_latest_token: Any = None,
+    require_latest_fields: Any = None,
     source_chat_id: Optional[int] = None,
     reasoning_effort: str = "", source_row_address: str = "",
     project_name: str = "", target_task_ids: Any = None, target_titles: Any = None,
     source_unplaced: bool = False,
+    require_latest_absent: bool = False,
 ) -> bool:
     """Append one compact UI annotation.
 
@@ -676,9 +680,13 @@ def append_chat_annotation(
     a compare-and-append under the annotations lock: the row is written only
     while the message's CURRENT latest status is in the set — the first-wins
     claim seam of the routing picker (#198). Absent/None keeps plain append.
+    ``require_latest_fields`` (a mapping) adds that each named field of that latest row equals its value.
 
     A record its writer left without the final newline gets one LF before this
     record (``_unterminated``), inside the same lock and fsync.
+
+    ``require_latest_absent`` requires an empty exact binding under the same lock. A late open
+    mailbox receipt for the same accepted row and task cannot replace its settled unanswered fact.
 
     """
     message_id = str(client_message_id or "").strip()
@@ -726,7 +734,11 @@ def append_chat_annotation(
     if lock_fd is None:
         return False
     try:
-        if require_latest_status is not None or require_latest_token is not None:
+        from ouroboros.unanswered_owner_mail import UNANSWERED
+
+        opening = bool(source_row_address and action == "mailbox_delivery" and status in {"delivered", "read", "unconfirmed"})
+        requires_row = require_latest_status is not None or require_latest_token is not None or bool(require_latest_fields)
+        if opening or require_latest_absent or requires_row:
             if source_row_address:
                 latest = addressed_chat_annotations(drive_root, message_ids={message_id}).get(
                     (source_chat_id, message_id, source_row_address))
@@ -735,11 +747,18 @@ def append_chat_annotation(
                 latest = _compatible_annotations(path, scoped=scoped, message_ids={message_id}).get(
                     (source_chat_id, message_id) if scoped else message_id)
             if latest is None:
-                return False
-            if require_latest_status is not None and latest.get("status", "") not in require_latest_status:
-                return False
-            if require_latest_token is not None and latest.get("routing_token", "") not in require_latest_token:
-                return False
+                if requires_row and not require_latest_absent:
+                    return False
+            else:
+                if require_latest_absent or (opening and latest.get("action") == action
+                                             and latest.get("target") == row["target"] and latest.get("status") == UNANSWERED):
+                    return False
+                if require_latest_status is not None and latest.get("status", "") not in require_latest_status:
+                    return False
+                if require_latest_token is not None and latest.get("routing_token", "") not in require_latest_token:
+                    return False
+                if any(latest.get(key) != value for key, value in dict(require_latest_fields or {}).items()):
+                    return False
         data = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
         fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0), 0o644)
         try:
@@ -749,7 +768,11 @@ def append_chat_annotation(
             os.fsync(fd)
         finally:
             os.close(fd)
-        _compact_annotations_locked(drive_root, path)
+        try:
+            _compact_annotations_locked(drive_root, path)
+        except (OSError, StoreError):
+            # The append is durable. Maintenance can retry on a later append; its failure must not suppress the ACK.
+            log.warning("Routing receipt saved; journal compaction deferred", exc_info=True)
         return True
     finally:
         release_exclusive_file_lock(lock_path, lock_fd)

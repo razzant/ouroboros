@@ -1099,8 +1099,11 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
     request = projected_pricing_request(model, tier, lambda _route: target, use_local=local, server_web=server_web)
     if not local and request.model != target.get("usage_model"):
         raise ValueError(f"the route {model!r} does not bind its connection")
+    from ouroboros.manual_pricing import pinned_zero
+
     if request.force_unknown_reservation or request.provider_reported_cost_only:  # ``_reservation_cost``'s unknowns
-        return request, None
+        zero = None if request.force_unknown_reservation else pinned_zero(request.cost_evidence)
+        return request, None if zero is None else 0.0 if zero else math.inf
     shape = {"provider": request.provider,
              "processing_mode": "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode}
     price = functools.partial(pricing.zero_tariff, request.model, routing_pinned=request.provider_routing_pinned,
@@ -1111,6 +1114,7 @@ def _route_evidence(route: Tuple[str, bool, str, bool], read: str) -> tuple:
         if pricing.tariff_read_pending(request.model, warm=True, **shape):
             return request, _READING
         zero = price()  # no read pending: one that completed after the first look left its rows settled (no fetch)
+    zero = pinned_zero(request.cost_evidence) if zero is None else zero  # no catalog row: the tariff it pins
     return request, None if zero is None else 0.0 if zero else math.inf
 
 

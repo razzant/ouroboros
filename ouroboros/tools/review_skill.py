@@ -950,7 +950,8 @@ def seat_facts(result: Dict[str, Any], delivery: Dict[str, Any]) -> List[Dict[st
 
 def legacy_actor_records(result: Dict[str, Any]) -> List[Dict[str, Any]]:
     """The record's rows in the shape today's readers of ``raw_actor_records`` expect (the history detail, the
-    card's executions, the author finish's feedback check)."""
+    card's executions, the author finish's feedback check), with the bare ``service_gap`` its seat's start recorded."""
+    from ouroboros.helper_receipt import service_gap_fact
     from ouroboros.review_execution_projection import ledger_seat_executions, ledger_seat_model
     from ouroboros.review_ledger import PART_SKILL
 
@@ -964,7 +965,8 @@ def legacy_actor_records(result: Dict[str, Any]) -> List[Dict[str, Any]]:
                     "additional": bool(row.get("additional")), "parsed_items": list(answer.get("findings") or []),
                     "operation_state": str(row.get("operation_state") or ""),
                     "late_result_pending": bool(row.get("late_result_pending")), "executions": ledger_seat_executions(row),
-                    "cost_usd": row.get("usd"), "cost_kind": str(row.get("cost_kind") or "unknown")})
+                    "cost_usd": row.get("usd"), "cost_kind": str(row.get("cost_kind") or "unknown"),
+                    **service_gap_fact(row)})
     return out
 
 

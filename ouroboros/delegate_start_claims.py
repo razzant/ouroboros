@@ -18,9 +18,10 @@ PENDING_START_RETRY = ("Use delegate_start(retry_of=pending_invocation_id, promp
                        "After a Resume risk decision it can only look up the start. A plain call starts a new run.")
 
 
-def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str) -> Tuple[str, str, Dict[str, Any]]:
-    """A refused replay reports the pending invocation; it cannot disprove the first POST, so it keeps no word that
-    nothing was sent (``definitely_unrun``, ``workspace_unprepared``)."""
+def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str, recorded: Any = None) -> Tuple[str, str, Dict[str, Any]]:
+    """A refused replay reports the pending invocation and the preparation its request record kept as failed
+    (``service_gap`` of RECORDED); it cannot disprove the first POST, so it keeps no word that nothing was sent
+    (``definitely_unrun``, ``workspace_unprepared``). A fresh refusal records no start and carries no gap."""
     if not refusal:
         refusal = {"reason": "start_request_row_unwritable", "detail":
                    "The durable start-request row could not be written. Fix the drive/event log before retrying.",
@@ -29,9 +30,11 @@ def claim_refusal_fields(refusal: Dict[str, Any], replay_token: str) -> Tuple[st
     reason = str(facts.pop("reason", "") or "replacement_custody_unknown")
     detail = str(facts.pop("detail", "") or "Actor start claim unavailable.")
     if replay_token:
+        from ouroboros.helper_receipt import service_gap_fact
+
         facts.pop("definitely_unrun", None)
         facts.pop("workspace_unprepared", None)
-        facts.update(pending_invocation_id=replay_token, retry_hint=PENDING_START_RETRY)
+        facts.update(pending_invocation_id=replay_token, retry_hint=PENDING_START_RETRY, **service_gap_fact(recorded))
     return reason, detail, facts
 
 
@@ -255,6 +258,7 @@ class ComputerChoice:
     def _used(self, admission: str) -> ComputerRefusal:
         """Only the ordinary child or invocation record can turn a claim into an observed outcome."""
         from ouroboros.delegate_invocation import invocation_record
+        from ouroboros.helper_receipt import service_gap_fact
         from ouroboros.task_store import read_document
 
         try:
@@ -271,10 +275,10 @@ class ComputerChoice:
                 if row.get("task_id") == self.task_id and _recipient_digest(row.get("engine_ref")) == self.recipient:
                     if row.get("state") == "started" and row.get("run_id"):
                         return ComputerRefusal("computer_already_claimed", "Read the recorded run with delegate_wait.",
-                                               run_id=row["run_id"])
+                                               run_id=row["run_id"], **service_gap_fact(row))
                     if row.get("state") == "pending" and isinstance(row.get("request"), dict):
                         return ComputerRefusal("computer_already_claimed", "Use retry_of for this recorded start only.",
-                                               pending_invocation_id=admission)
+                                               pending_invocation_id=admission, **service_gap_fact(row))
                     if row.get("state") == "failed_definite":
                         return ComputerRefusal("computer_already_claimed", "The recorded start was refused.",
                                                observed_status="failed_definite")

@@ -180,11 +180,11 @@ def emit_review_usage(
     """
     try:
         from ouroboros.event_usage import event_token_counts
-        from ouroboros._usage_response import _normalized_input_token_usage
+        from ouroboros.delegate_custody_usage import disclosed_input_split
         from ouroboros.pricing import infer_api_key_type, infer_model_category, infer_provider_from_model
 
         usage_data = dict(usage or {})
-        split = _normalized_input_token_usage(usage_data.get("input_token_usage"))
+        split = disclosed_input_split(usage_data.get("input_token_usage"))
         session = isinstance(usage_data.get("claudexor"), dict) and usage_data["claudexor"].get("run_id")
         prompt_cache_ttl = str(usage_data.get("prompt_cache_ttl") or "")
         ledger_attempt_ids = [str(value) for value in (usage_data.get("ledger_attempt_ids") or []) if value]
@@ -636,6 +636,27 @@ def build_goal_section(
         )
 
     return "\n".join(sections)
+
+
+class GoalForms:
+    """A packet's goal section in its two forms: whole, and with the tests exhibit compact
+    (``preflight_receipts.execution_section``). ``text`` is the form in use; ``shorten`` is the fit ladder's first
+    step (``compact_tests_exhibit``) and is ``None`` when the compact form is not the shorter one. The exhibit
+    frozen in the wave's record stays whole."""
+
+    def __init__(self, whole: str, compact: str) -> None:
+        self.whole = self.text = whole
+        self.shorten = (lambda: setattr(self, "text", compact)) if len(compact) < len(whole) else None
+
+
+def goal_forms(goal: str, scope: str, commit_message: str, owner_words: str, exhibit: Any,
+               diff_pulse: str) -> GoalForms:
+    """``build_goal_section`` with the tests exhibit's full text and with its compact form."""
+    from ouroboros.preflight_receipts import execution_section
+
+    return GoalForms(*(build_goal_section(goal, scope, commit_message, owner_words,
+                                          execution_section(exhibit, compact=compact), diff_pulse)
+                       for compact in (False, True)))
 
 
 def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, frozen: Any = None) -> str:

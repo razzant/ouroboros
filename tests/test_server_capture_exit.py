@@ -127,6 +127,23 @@ def request_stop(proc, ingress):
         proc.send_signal(signal.SIGINT if ingress == "sigint" else signal.SIGTERM)
 
 
+def assert_update_check_wired(gates):
+    """Without a provider the serving lifespan still starts the 6 h check: its own stop and the three
+    restart events, none set, reach the background-services step of the real executable."""
+    wired = json.loads((gates / "update-check-wired.json").read_text(encoding="utf-8"))
+    assert wired["checks"] == 4 and wired["kinds"] == ["Event"] * 4
+    assert wired["set"] == [False] * 4 and wired["warm_daemon"] is True
+    return wired
+
+
+def assert_update_check_stopped(gates, wired):
+    """The lifespan's own exit set the very body stop it had been handed (the first event), read again
+    after the fact: the same objects as at wiring, by identity, not events rebuilt for the report."""
+    at_exit = json.loads((gates / "update-check-at-exit.json").read_text(encoding="utf-8"))
+    assert at_exit["ids"] == wired["ids"] and len(at_exit["set"]) == 4
+    assert at_exit["set"][0] is True
+
+
 def reader_exit_witness(ready, began, stopped):
     pid = ready["reader_pid"]
     same_server = ready["pid"] == began["pid"] == stopped["pid"]
@@ -249,6 +266,7 @@ def stop_before_release(proc, gates, ingress, *, imported=False, expected_code=N
         code = None
     began = json.loads((gates / "stop-began.json").read_text())
     stopped = json.loads((gates / "owned-stop.json").read_text())
+    assert_update_check_stopped(gates, json.loads((gates / "update-check-wired.json").read_text(encoding="utf-8")))
     ready = json.loads((gates / "reader-ready.json").read_text())
     reader, unexpected = reader_exit_witness(ready, began, stopped)
     observation = {"ingress": ingress, "imported": imported,
@@ -327,6 +345,7 @@ def test_executable_quit_preserves_owed_capture_for_next_generation(tmp_path, en
                      proc, timeout=45)
             # The server names its own process: on Windows proc.pid can be a venv launcher in front of it.
             server_pid = json.loads((gates / "ready.json").read_text(encoding="utf-8"))["pid"]
+            assert_update_check_wired(gates)
             assert json.loads((gates / "ordinary-entered.json").read_text(encoding="utf-8"))["pid"] != server_pid
             assert json.loads((gates / "review-entered.json").read_text(encoding="utf-8"))["pid"] == server_pid
             pending()
@@ -396,6 +415,7 @@ def test_imported_main_leaves_exit_and_exceptions_to_caller(tmp_path, ingress):
         with running(tmp_path, "held", "imported", ingress) as (proc, gates):
             wait_for(lambda: all((gates / name).exists() for name in (*CAPTURE_ENTERED, "reader-ready.json")),
                      proc, timeout=60)
+            assert_update_check_wired(gates)
             stop_before_release(proc, gates, ingress, imported=True)
             if ingress == "pipe":
                 assert json.loads((gates / "main-returned.json").read_text())["result"] == 0

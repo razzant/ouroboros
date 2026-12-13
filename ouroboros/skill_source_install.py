@@ -307,6 +307,7 @@ def _undo_landing(drive_root: pathlib.Path, name: str, record: Dict[str, Any], r
     against the owner's current choice and live calls. Without a snapshot nothing was replaced (its
     owner removed an incomplete copy); a reconcile failure is logged and never replaces the error."""
     from ouroboros.marketplace.install import restore_payload_state
+    from ouroboros.skill_uninstall_state import reconcile_after_aborted_change
 
     if record.get("pending_update"):
         restored = restore_update_snapshot(drive_root, name, "landing_failed")
@@ -317,14 +318,7 @@ def _undo_landing(drive_root: pathlib.Path, name: str, record: Dict[str, Any], r
     if aside is not None and not occupant_dir.exists():
         aside.rename(occupant_dir)
     if restored and was_live:
-        try:
-            from ouroboros.config import load_settings
-            from ouroboros.extension_loader import reconcile_extension
-
-            reconcile_extension(name, pathlib.Path(drive_root), load_settings)
-        except Exception:
-            log.warning("%s was live before its failed landing and still needs reconciliation", name,
-                        exc_info=True)
+        reconcile_after_aborted_change(drive_root, name)
 
 
 def _land_builtin(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[str, Any], *,
@@ -1156,13 +1150,17 @@ def _update_registry(drive_root: pathlib.Path, name: str, *, mode: str, digest: 
     return out
 
 
-def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
-    """One uninstall for every source (inside the lane). Grants and the publication receipt survive."""
+def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool = False) -> Dict[str, Any]:
+    """One uninstall for every source (inside the lane). Grants and the publication receipt survive. An ``explicit``
+    one (the person's, not a built-in the product retires) waits until no other program's settings run the skill."""
     from ouroboros.config import get_skills_repo_path
     from ouroboros.deployment_extensions import change_refusal
     from ouroboros.marketplace.isolated_deps import DEPS_STATE_FILENAME
     from ouroboros.skill_loader import find_skill, skill_state_dir_path
-    from ouroboros.skill_uninstall_state import removal_action, removed_identity, write_uninstall_tombstone
+    from ouroboros.skill_uninstall_state import (
+        connected_refusal, connections_held, reconcile_after_aborted_change, removal_action, removed_identity,
+        still_connected, write_uninstall_tombstone,
+    )
 
     if managed := change_refusal(name, "uninstall"):  # before the unload and the removal
         raise SkillInstallError("managed_by_deployment", managed, 403)
@@ -1176,13 +1174,18 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
         if loaded.location == "user_repo":
             raise SkillInstallError("local_folder", f"{name} lives in your local skills folder; remove it there.")
         raise SkillInstallError("not_from_source", f"{name} was made on this computer; use Delete to remove it.")
+
+    def connected(places: List[str]) -> SkillInstallError:
+        return SkillInstallError("still_connected", connected_refusal(places, "uninstall"))
+    if explicit and (places := still_connected(pathlib.Path(drive_root), name)):  # before anything changes
+        raise connected(places)
     skill_dir = pathlib.Path(loaded.skill_dir)
     if loaded.location == "clawhub" and (skill_dir / ".clawhub.json").is_file():
         from ouroboros.marketplace.install import uninstall_skill
 
         result = uninstall_skill(pathlib.Path(drive_root), sanitized_name=name)  # its mark notes the starter list
         if not result.ok:
-            raise SkillInstallError("uninstall_failed", result.error)
+            raise SkillInstallError(result.code or "uninstall_failed", result.error)
         return {"ok": True, "name": name, "source": "clawhub"}
     from ouroboros.extension_loader import unload_extension
     from ouroboros.skill_starter import withdraw_before_uninstall
@@ -1193,7 +1196,14 @@ def uninstall_installed(drive_root: pathlib.Path, name: str) -> Dict[str, Any]:
         raise SkillInstallError("uninstall_failed", f"{name} was not removed: the setup's choice of it could not be "
                                                     "withdrawn first. Try again.", 500)
     unload_extension(name)  # an explicit owner removal keeps ordinary cancellation
-    shutil.rmtree(skill_dir)  # nothing seeds built-ins at startup, so a removed one stays removed
+    # Nothing seeds built-ins at startup, so a removed one stays removed. Work of the skill the unload could not end may
+    # still connect it: it ends before this last look, or finds the files gone.
+    with connections_held(pathlib.Path(drive_root), name) as places:
+        if not (explicit and places):
+            shutil.rmtree(skill_dir)
+    if explicit and places:
+        reconcile_after_aborted_change(drive_root, name)  # only now: loading may take the lock that just went
+        raise connected(places)
     discard_update_snapshot(pathlib.Path(drive_root), name)
     (skill_state_dir_path(pathlib.Path(drive_root), name) / DEPS_STATE_FILENAME).unlink(missing_ok=True)
     source = str(((record or {}).get("source") or {}).get("id") or loaded.location)

@@ -1,0 +1,156 @@
+---
+name: desktop_agents
+description: "Find the person's Claude Code, Codex, Cursor and Antigravity chats, read them, write a signed message into one of them and bring its answer back to the work that asked."
+version: 1.0.1
+type: extension
+entry: plugin.py
+plugin_api: "2.6"
+runtime: python3
+os: any
+permissions: [tool, subprocess, net, fs, supervised_task, notify_owner, project_notice]
+tools:
+  - name: desktop_agents_list
+    effect: read
+  - name: desktop_agent_read
+    effect: read
+  - name: desktop_agent_send
+    effect: message
+    target: [program, session_id]
+    text: message
+    late_result: true
+  - name: desktop_agent_connect
+    effect: write
+when_to_use: "When the person asks Ouroboros to talk to or check on one of their own desktop agent chats, or to answer a note such a chat sent with `ouroboros chat send --from-agent`."
+model_experience:
+  what_model_sees: "Four tools: list chats, read a chat or a send, send a signed message (typed status, correlation_id, the reply when it came in time), and manage two optional connections."
+  token_effect: "The four tool schemas cost about two thousand eight hundred characters per round while enabled. Turns are capped at four thousand characters each."
+---
+
+# Desktop agents
+
+A channel between Ouroboros and the agent chats the person already has open on this computer.
+Every message starts with a visible header, `[Message from Ouroboros · room: … · ref: … · hop: …]`,
+and a line saying it was not typed by the person (the owner chose a signature, not a permission
+prompt). Answers come back as agent notes, never as the person's words. The host lists each tool
+under a longer callable name that ends in the name used here; a result that tells you to call a
+tool spells that callable name. For `ok: false`, read `status`, `detail` and any `settings_changed`:
+an unconfirmed send may still have arrived, and a partial setup may already have changed a file.
+
+- **Pick the chat exactly.** Use `desktop_agents_list` with the folder if known. For a program
+  with `next`, continue with `next.after` and that same program and folder (`next.call` gives the call).
+  Even an empty page may have a continuation when the search reached its bound. Use the full
+  `session_id`, never a name or prefix. Claude Code refuses a first message if that ID belongs to two
+  profiles, even if only one is running and the other has only history; its list entry then says
+  `send_unavailable: session_in_two_profiles`. If the target is ambiguous, ask the person.
+  `sent_unconfirmed` means the transport did not confirm the send: it may still arrive.
+  Read by `correlation_id`; do not resend or switch transports.
+- **Read earlier turns.** `desktop_agent_read` shows a bounded page of masked turns. Follow
+  `earlier.next` with `before` to read further back. Unreadable records can appear as `gap`.
+  Cursor shows only the latest turn and does not take `before`.
+- **Answers.** `desktop_agent_send` waits up to `wait_sec` (default 25 s, within the tool's 120 s).
+  An answer inside the wait returns in `late_answer.text` with a host reference, otherwise in
+  `reply_text`. With a reference, the watcher checks that the host saved the report (`tool_result`);
+  confirmation does not start another turn. The report holds up to 8,000 characters. Follow
+  `reply_part.next` to read on, or use `desktop_agent_read` with `correlation_id` and `reply_offset`
+  to page through the complete masked answer. Only the originating room can read it; work without
+  a local room keeps its own letters. `reply_ambiguous` means attribution failed. A turn ending without
+  text supplies no answer; a reply the skill cannot mask is withheld.
+- **Later answers.** With a reference the host's `POST /late_result` returns the answer to the work
+  still reading, or after its ordinary end to a local reply turn in that room. If the host refuses the
+  return or there was no reference, the watcher keeps the answer for reading and tries to leave one
+  passive pointer in the same open Project or local Main. The pointer starts no turn and is not mirrored.
+  `watched_until` gives the watch window. Its last look can still pick up a reply recorded while Ouroboros
+  was asleep; if no answer is found, the record distinguishes a turn that started from a letter never seen.
+  Until that look, a Cursor chat holding a hook letter takes no new one.
+- **Return address.** A note a chat starts later names the program, its whole session id, the ref and
+  hop it answers as its own claim; send back to that exact `session_id` with
+  `reply_to_correlation_id`. The result's `reply_to.basis` says what backs that ref: `our_letter` (ours, to
+  this chat), `other_chat` (ours, elsewhere) or `declared` (the note's claim, without verified delivery).
+  A Claude Code follow-up uses only the canonical profile of the exact letter it answers, not the last letter
+  to that ID. If that profile is unproven or its chat no longer runs, nothing is sent to a different profile.
+  Without a matching record of ours, a claimed address is looked up like a first contact. A chain stops at
+  `max_hops` (2 by default, at most 5).
+- **First contact.** A chat that never got a letter can still write first with its own return address:
+  `ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session "$SESSION_ID" --workspace "$PWD" -- "The checks passed."`
+  (`--origin-program` is `claude_code`, `codex`, `cursor` or `antigravity`; `$SESSION_ID` is that chat's whole
+  id). The note goes to the open Project whose folder holds that workspace, else Main. Its address is the chat's
+  own claim: answer it only where `desktop_agents_list` shows a chat under that exact id. The signature's
+  recipe names the installed CLI and the data folder that sent the letter. It uses that folder's verified
+  local server, ignoring the receiving shell's defaults. If verification fails, nothing is sent. On Windows
+  it carries absolute paths as UTF-8 hex and reads the message on standard input (`--text-file -`), even
+  with an older packaged wrapper that does not pass along the caller's folder.
+
+## How each program is reached
+
+| Program | Send | Reads |
+|---|---|---|
+| Claude Code 2.1.321+ (Team/Enterprise 2.1.326+) | one `claude -p` in the session's own profile with the bundled one-shot mod `claude_mod/` (`--plugin-dir`, never installed), `--restricted`, only `SendMessage`, `dontAsk`, no session kept. It first asks `initialize` and submits the hidden command only if that lists it and the call was not stopped meanwhile, so a mod that did not load (mods turned off included) gets no input and no turn (`transport_unverified`); the hook answers the command itself with one `$.session.send` to the exact running session id, no model request. `isDelivered: true` means queued (the session may hold it for its person) and its next turn is the answer; a refusal is final (a `SendMessage` the session's own rules deny or ask about included), anything else uncertain and never resent; the chat's own sign-in failure is `auth_required`, never another account. An older CLI is `transport_unverified` (`claude_mods_unavailable`) | the session transcript |
+| Codex | one `codex queue --thread <full UUID> --message …` (never `--resume`) for a thread that is not archived and not a finished `codex exec` run; its receipt means queued only, the thread's next turn is the answer, and a missing receipt is an uncertain outcome that is never resent. On Windows only the native `codex.exe` is used: a `codex.cmd` wrapper would cut the letter at its first line break, so it is `unsupported` | the thread rollout |
+| Cursor 3.33+ | `SendMessage` on the same-user agent-host socket, delivered as a queued turn, with no client identity, attach or window. It repeats the chat's saved model choice from its `ListSessions` row as `requestedModel` (only `modelId`, `maxMode`, parameter ids and values), since without one the daemon uses its default and erases that choice. The last saved choice doesn't show unsent picker changes or which key Cursor will use; with none saved, the send says it relies on Cursor's default. A refusal of this user's rights (the system's, HTTP 401/403 or the daemon's own) is `access_refused` and ends the send. Only a socket proven absent (nothing listens there) or an interface the daemon explicitly lacks (a well-formed schema mismatch, `unimplemented`, `invalid_argument` or a bare HTTP 404) uses the next-turn hook, which on Windows (a named pipe there) carries every letter; an inconclusive check of the socket, handshake or chat list stops before sending or changing settings. After submission an inconclusive receipt (including a timeout, throttling, server error or success with no turn id or delivery mode) leaves the original message under observation. It is never sent again. The answer is the turn whose input is exactly our letter under our `messageId` (Cursor's turn id is not used): the latest, or once a later turn displaced it exactly one of the 32 newest indexed turns. It counts only once that turn is known to have completed, and only with its final words (the last assistant message after its last tool call): by its own run record, or for a latest turn without one by the daemon's last outcome, taken only while the chat is idle with nothing running or queued, nothing in the store against it and the turn unchanged around that reading. A failed or interrupted turn ends the letter; an unfinished or unrecorded one is never forwarded | the chat's own store, read-only (its latest turn, then its turn index) |
+| Antigravity | the `antigravity_sidecar` connection (added on first need by default, below) runs `agentapi send-message` once as an agent message, never `--as-user`: through Antigravity's own executable (`ANTIGRAVITY_AGENTAPI_EXE agentapi …`), else the `agentapi` wrapper on PATH or in Antigravity's folder. On Windows a `.cmd`/`.bat` wrapper would re-read the letter as commands: one on PATH gives way to the bundled `agentapi.exe`, a named one is `unsupported`. Only a confirmed receipt naming the exact chat and the whole letter is accepted; any other end after launch is `sent_unconfirmed`, and details carry codes, never the program's output. Only the `agentapi` launch carries this installation's process marker, from the watcher's grant, so Panic ends it; where Panic cannot read the marker (Windows, some macOS processes), it only refuses the next grant and a running launch ends at its own timeout. An update does not restart Antigravity. With the connection on, `status` and `verify` without a `session_id` report `reopen` for an older process or `busy` when the port accepted a connection but did not answer in time. In either case a send or chat-specific check stops there, without changing settings. For `reopen`, follow the advice to refresh the copy with `enable` if needed, then ask the person to reopen Antigravity. For `busy`, check again later without reconnecting. A send goes only to the sidecar launch proven when its chat was chosen. The connection's `verify` with a `session_id` asks that launch, on the watcher's grant and only while the call may still act, whether the chat is a root chat: a proven root returns a `verification_ref` (no metadata), metadata naming a parent, another root or a depth is `not_a_root_chat`, anything else `root_unconfirmed`; a send carrying that reference is refused once Antigravity restarted the sidecar. The letter is ours only as the chat's `system` record of its exact text, and the answer is all the model's finished text after it, up to anyone else's input or, once the chat is idle, the end of the transcript, which is read whole within a bound. An empty chat is `session_not_started` | conversation summaries and transcript |
+
+Never used: `claude --resume`, `codex exec resume`, `agy /resume`, Cursor's desktop bridge (it clears
+the composer draft), screen control of any app, or writes into the person's repositories. Codex and
+Cursor take the letter as the chat's ordinary user input: the chat keeps its own sandbox, tools and
+approvals, and the letter grants nothing. Windows runs the same portable code (the Cursor hook through
+PowerShell); it has not been tried live there.
+
+## Connections to other programs' settings
+
+`cursor_hooks` adds this installation's `stop` entry to `~/.cursor/hooks.json`;
+`antigravity_sidecar` registers `~/.gemini/config/sidecars/ouroboros-bridge/` and enables it in
+`~/.gemini/config/config.json`. Both run copies of the hooks kept in the skill's state directory, so
+an update never strands them, with this host's own Python (the packaged runtime or a development
+venv; on Windows its console `python.exe`) started isolated (`-I`); that interpreter is checked to
+start and import what the hooks need before any other program's file is written, else the connection
+is declined. By default (`auto_connect`, the owner's default) a send that
+needs one adds it by itself; only this installation's own entry is written, a file changed meanwhile
+or reached through a symbolic link is left alone, the first change keeps a private byte copy
+(`*.ouroboros-backup`, never overwritten). A replacement keeps permission bits, not extended ACLs.
+An edit by another program between the last comparison and replacement can still be lost. A change
+is announced once in the asking Project or Main. Its key and room are recorded with the change and
+the file's bytes before and after it, right before the file is replaced, so a change whose notice a
+stopped process never wrote down is announced at the next start only if the file shows it was made; one
+that cannot be read then stays owed until it can. For work without a local room, Main gets only the
+settings notice. It says what changed and how to disconnect. File and copy details stay in the send
+result's `settings_changed` or the connection result's `changes`. If the host cannot confirm a notice or
+an answer pointer, the watcher tries that same line and key again in the original room. It neither changes
+the setting again nor sends a new letter, even after restarting. A closed or reopened Project does not get
+the old notice, and the line does not move to Main.
+`desktop_agent_connect` shows, enables, disables or verifies each (`status`/`verify` only read);
+`disable` removes only this installation's unchanged entries, withdraws the letters still waiting for that
+connection (a hook letter no hook took, a sidecar letter not granted), refuses every later grant
+and stays the person's choice until `enable`. While `settings.json` cannot be read, nothing connects by
+itself and no new choice replaces it. Disabling the Cursor hook leaves the socket available.
+Turning the skill Off leaves its entries unused. While another program may still run the skill's script,
+Skills refuses uninstall or delete and Settings refuses Reset all data. Ask Ouroboros to disconnect that
+program while the skill is on, or remove its entry from the named settings file, then retry. A connection
+made after Reset was confirmed stops Reset before clearing data. While Reset is interrupted the skill
+cannot run: remove the entry by hand and confirm Reset again. If the refusal names another home, start
+Ouroboros with that home to check and disconnect the entry.
+
+The Cursor hook hands a waiting letter over as the
+follow-up of a completed turn and then keeps only that follow-up's stop, never words of any turn; the
+watcher takes an answer only when that stop shows the follow-up completed and the chat's own store
+shows the turn whose input is exactly the letter, not recorded as failed or interrupted, and then only
+its final words. On either path a temporarily unreadable store is checked again, as is a running turn.
+Otherwise it stays `reply_ambiguous`, and the chat
+can still answer by the signed reply recipe the letter carries. A
+Cursor or sidecar letter is granted only while the work that wrote it would still take its answer, read
+by the host as `POST /late_result` reads it: Pause or a work that cannot be read keeps a Cursor letter
+waiting (a sidecar send ends unsent); Stop, failure, a passed deadline, Panic or a closed room withdraw it;
+an ordinarily finished work still gets it. A chat holds one waiting letter at a time: a second send to it
+fails until the first is taken or withdrawn (one whose work is gone is withdrawn first). Hook and sidecar hand a letter over only after the
+running watcher grants it for the current epoch (a loopback port and per-epoch secret in the
+owner-only `authority.json`; each side proves the secret without sending it, and the sidecar proves
+its own the same way before a letter reaches it); Panic, Off, unload or a restart closes the epoch
+and withdraws its pending handovers (a Codex queue entry already accepted is not recalled). A cancelled
+watcher grants nothing further and cleanup withdraws only letters from its own epoch.
+
+## State
+
+In the skill's state directory: `correlations.sqlite` (what was sent where and its answer; a send
+interrupted mid-transport becomes `unknown` and is never resent; terminal records go after 30 days),
+`pending.flag`, `cursor_inbox/`, `entry/` (the hook copies), `registrations.json` (this installation's entries),
+`connect.lock` (connection changes one at a time), `authority.json`, `settings.json` and
+`antigravity_bridge.json` (the running sidecar's port, secret and protocol version).

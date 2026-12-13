@@ -14,7 +14,7 @@ import json
 import logging
 import pathlib
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 from ouroboros.agent_startup_checks import persist_early_origin_stub as _persist_early_origin_stub_impl
 from ouroboros.config import EFFORT_SCALE, resolve_effort, runtime_setting
 from ouroboros.route_choice import model_role_slot_override  # the role slot a wake follows; resolved per call there
@@ -393,7 +393,7 @@ def _physical_calls_after_budget_rail(budget_root: Any, task_id: str) -> Optiona
         return None
 
 
-def _initial_effort_for(task: Dict[str, Any], task_type: str) -> str:
+def _initial_effort_for(task: Dict[str, Any], task_type: str, *, settings: Optional[Mapping[str, Any]] = None) -> str:
     """The effort a task starts on.
 
     For a delegated child this is what ``resolve_subagent_dispatch`` derived and
@@ -408,26 +408,32 @@ def _initial_effort_for(task: Dict[str, Any], task_type: str) -> str:
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if str(task.get("delegation_role") or "").lower() != "subagent":
         # A level encoded in the model name wins over a pin and a default (``choose_effort``).
-        named = main_model_named_effort(metadata)
+        named = main_model_named_effort(metadata, settings=settings)
         if named:
             return named
     if stored in EFFORT_SCALE:
         return stored
     role = str(metadata.get("model_role") or "").strip().lower()
-    return resolve_effort(role or task_type)
+    return resolve_effort(role or task_type, settings=settings)
 
 
-def main_model_named_effort(task_metadata: Dict[str, Any]) -> str:
+def main_model_named_effort(task_metadata: Dict[str, Any], *, settings: Optional[Mapping[str, Any]] = None) -> str:
     """The level the task's own model name carries — its admitted lead, the role slot's
     model or Main's (``route_spec.api_model_named_effort``) — '' when the model names none."""
-    from ouroboros.route_choice import LEAD_KEY, lead_snapshot, task_lead
+    from ouroboros.route_choice import LEAD_KEY, following_route, lead_snapshot, task_lead
     from ouroboros.route_spec import api_model_named_effort
 
     metadata = task_metadata if isinstance(task_metadata, dict) else {}
     lead_snap = lead_snapshot(metadata.get(LEAD_KEY))
     carried = task_lead(metadata)
-    override = None if carried or (lead_snap and lead_snap.get("source") == "main") else model_role_slot_override(metadata)
-    model = carried["model"] if carried else (override[0] if override else str(runtime_setting("OUROBOROS_MODEL", "") or ""))
+    if carried:
+        return api_model_named_effort(carried["model"])
+    if settings is not None:
+        role = "main" if lead_snap and lead_snap.get("source") == "main" else str(metadata.get("model_role") or "main")
+        model = following_route(role, read=settings.get)[0]
+    else:
+        override = None if lead_snap and lead_snap.get("source") == "main" else model_role_slot_override(metadata)
+        model = override[0] if override else str(runtime_setting("OUROBOROS_MODEL", "") or "")
     return api_model_named_effort(model)
 
 

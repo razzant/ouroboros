@@ -676,6 +676,9 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                             **({"reply_excerpt": msg["reply_excerpt"]} if "reply_excerpt" in msg else {}),
                             # Sent as new work: only the condition its acceptance compares, never a model.
                             **({"new_work_token": msg["new_work"]} if msg.get("new_work") else {}),
+                            # What the capsule showed at Send: the acceptance compares it, it assigns nothing.
+                            **({"attachment_recipient_shown": msg["attachment_recipient"]}
+                               if isinstance(msg.get("attachment_recipient"), dict) else {}),
                         }
                         # Attachment inspection belongs to the ordered acceptance
                         # worker, so this socket can receive Panic during disk I/O.

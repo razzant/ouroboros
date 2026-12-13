@@ -25,3 +25,19 @@ def test_server_read_keeps_a_saved_zero_and_defaults_only_a_blank():
     assert cfg._coerce_setting_value(key, "0") == 0.0
     assert cfg._coerce_setting_value(key, 0) == 0.0
     assert cfg._coerce_setting_value(key, "") == cfg.SETTINGS_DEFAULTS[key]
+
+
+def test_coerce_setting_value_rejects_non_finite_floats():
+    """Non-finite float literals/values fall back to the default (JSON-safe)."""
+    import json
+    import math
+    from ouroboros import config as cfg
+
+    sentinel = object()
+    for key in ("TOTAL_BUDGET", "OUROBOROS_PER_TASK_COST_USD"):
+        for raw in ("inf", "-inf", "nan", "1e999", float("inf"), float("-inf"), float("nan")):
+            coerced = cfg._coerce_setting_value(key, raw)
+            assert math.isfinite(coerced)
+            assert coerced == cfg.SETTINGS_DEFAULTS[key]
+            json.dumps({key: coerced}, allow_nan=False)
+            assert cfg._coerce_setting_value(key, raw, fallback=sentinel) is sentinel

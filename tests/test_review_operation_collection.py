@@ -125,10 +125,16 @@ def _started(root, *, operation_id="op-session", slot_id="s", run_id="", wire_sc
                                              "task_id": TASK, "surface": SURFACE})
 
 
-def _observe(monkeypatch, detail):
+def _observe(monkeypatch, detail, bounds=None):
+    """The owned gateway's reads; ``bounds`` receives each handshake's bound."""
     calls = []
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
-                        lambda: (calls.append(("handshake",)), ObservingGateway(detail, calls))[1])
+
+    def handshake(**kwargs):
+        calls.append(("handshake",))
+        if bounds is not None:
+            bounds.append(kwargs.get("timeout_sec"))
+        return ObservingGateway(detail, calls)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", handshake)
     return calls
 
 
@@ -547,7 +553,7 @@ def test_cold_paired_output_uses_only_the_saved_question_without_a_model(tmp_pat
     calls = []
     gateway = (ObservingGateway(detail, calls) if case == "legacy"
                else _PairReadingGateway(detail, calls, opted))
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
     _started(tmp_path, run_id=run_id)
     run = _session_run()
     run["request"]["policy"] = {"output_shape": "two_part", "parts": [part]}
@@ -590,7 +596,7 @@ def test_cold_collection_takes_a_schema_conformant_final_beside_an_earlier_answe
                 "severity": "critical", "reason": "The initial report found a defect."}]
     detail, opted = _paired_terminal(json.dumps({"findings": findings}), json.dumps(initial), conformance=conformance)
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
-                        lambda: _PairReadingGateway(detail, [], opted))
+                        lambda **_: _PairReadingGateway(detail, [], opted))
     _started(tmp_path, run_id="run-live", wire_schema=review_session_output_schema(SURFACE, "array") if schema_sent else None)
     run = _session_run()
     run["request"]["policy"] = {"output_shape": "array", "parts": [part]}
@@ -619,7 +625,7 @@ def test_a_whole_final_settles_cold_collection_while_its_earlier_answer_cannot_b
     detail, opted = _paired_terminal('[]', "The latch is missing (critical).")
     gateway = _PairReadingGateway(detail, [], opted, catalog=transient() if failure == "catalog" else None,
                                   read_error=transient() if failure == "read" else None)
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
     _started(tmp_path, run_id="run-live")
     run = _session_run()
     run["request"]["policy"] = {"output_shape": "array", "parts": ["result"]}
@@ -652,7 +658,7 @@ def test_cold_b_only_blocker_still_fails_a_settled_wave(tmp_path, forbid_effects
         clean = {"change": [], "change_clean": True, "coupling": coupling}
     final, paired = _paired_terminal(json.dumps(findings), "Unrelated early report.")
     gateway = _PairReadingGateway(final, [], paired, read_error=transient())
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: gateway)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: gateway)
     _started(tmp_path, run_id="run-live")
     run = _session_run()
     run["request"]["policy"] = {"output_shape": shape, "parts": parts}
@@ -689,7 +695,7 @@ def test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_
     calls = []
     broken = _PairReadingGateway(detail, calls, opted, catalog=transient() if failure == "catalog" else None,
                                  read_error=transient() if failure == "read" else None)
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: broken)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: broken)
     _started(tmp_path, run_id="run-live")
     run = _session_run()
     if live_producer:
@@ -699,7 +705,7 @@ def test_an_earlier_answer_that_cannot_be_read_now_defers_cold_collection_until_
     _actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
     assert fact == "deferred" and ("catalog", review_operation._OBSERVE_TIMEOUT_SEC) in calls
     healed = _PairReadingGateway(detail, [], opted)
-    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda: healed)
+    monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway", lambda **_: healed)
     actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
     assert fact == "collected" and actor["usage"]["verdict_method"] == "paired_verdict_unavailable"
     assert not actor["quorum_contribution"] and [call[0] for call in healed.calls] == [
@@ -720,7 +726,7 @@ def test_a_saved_final_counts_only_once_its_earlier_answer_was_looked_for(tmp_pa
     detail, opted = _paired_terminal(final, "The latch is missing (critical).")
     calls = []
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
-                        lambda: _PairReadingGateway(detail, calls, opted))
+                        lambda **_: _PairReadingGateway(detail, calls, opted))
     _started(tmp_path, run_id="run-live")
     run = _session_run()
     run["request"]["policy"] = {"output_shape": "array", "parts": ["result"]}
@@ -748,7 +754,7 @@ def test_an_unreadable_catalog_never_turns_an_older_engines_answer_into_a_pair(t
 
     detail, opted = _paired_terminal("Looks fine overall, no blocking issues.", "unused")
     monkeypatch.setattr("ouroboros.claudexor_daemon.read_owned_gateway",
-                        lambda: _PairReadingGateway(detail, [], opted, catalog=permanent("the catalog")))
+                        lambda **_: _PairReadingGateway(detail, [], opted, catalog=permanent("the catalog")))
     _started(tmp_path, run_id="run-live")
     actor, fact = _collect(_session_run(), tmp_path, _ctx(tmp_path))
     assert fact == "collected" and actor["usage"]["verdict_method"] == "parse_unavailable"
@@ -826,3 +832,172 @@ def test_cold_collection_compares_a_family_through_its_submitted_member(tmp_path
     assert usage['observed_attempt'].get('submitted_model', '') == member
     assert usage['resolved_model'] == attempt['observed_model'], 'the raw observation stays the resolved model'
     assert {delta['reason'] for delta in usage['capability_delta']} - {'session_ran_off_pinned_route'} == reasons
+
+
+# --- the late path's collector: an ended author's wave collected unattended (``review_pause``, K04 late) -----------
+
+def _stopped_detail():
+    return {"summary": {"state": "failed", "outputConformance": "",
+                        "failure": {"code": "credential_pool_exhausted", "safeMessage": "Account limit reached"}},
+            "primaryOutput": {"text": "", "truncated": False}}
+
+
+def test_an_attach_only_read_of_a_stop_is_bounded_and_the_stop_is_the_seats_outcome(tmp_path, forbid_effects,
+                                                                                      monkeypatch):
+    """The attach-only read's handshake is bounded like the run read; a stopped run's stop is its seat's outcome, with
+    the engine's own words, and nothing joins or starts a run."""
+    bounds = []
+    calls = _observe(monkeypatch, _stopped_detail(), bounds)
+    _started(tmp_path, run_id="run-stopped")
+    run = _session_run()
+    run["actors"][0]["pending_invocation_id"] = "inv-op-session"  # the stopped run's own start
+    actor, fact = _collect(run, tmp_path, _ctx(tmp_path))
+    assert bounds and set(bounds) == {review_operation._OBSERVE_TIMEOUT_SEC}
+    assert fact == "collected" and actor["status"] == "error" and actor["reported_cause"]
+    assert not [call for call in calls if call[0] not in {"handshake", "get_run", "artifact", "close"}]
+
+
+def test_only_the_final_after_end_collection_leaves_settings_last_execution_alone(tmp_path, monkeypatch):
+    """The after-end pass's final collection (``_left_seats(final=True)``) collects unattended and never overwrites the
+    catalog seat's last execution in Settings; the living author's left-wave settle and a Continue successor's attach
+    (``_left_seats`` with no live context either) record it, as does a collection with a live context."""
+    from ouroboros import review_pause
+
+    run = _session_run()
+    request = ReviewRequest(**copy.deepcopy(run["request"]))
+    roster = copy.deepcopy(run["slot_roster"][0])
+    slot = ReviewSlot(**{**roster, "route": ReviewRouteKind(roster["route"])})
+    written = []
+    monkeypatch.setattr(review_operation, "recorded_review_assignment", lambda *_a, **_k: (request, slot))
+    monkeypatch.setattr(review_operation, "_collect_pending_row", lambda *_a, **_k: (
+        review_operation._row_actor(slot, "op-session", run["actors"][0], state="custody_lost", reason="x"),
+        review_operation.COLLECTED))
+    monkeypatch.setattr("ouroboros.reviewer_slot_config.record_reviewer_slot_executions",
+                        lambda *a, **k: written.append(a) or {})
+    monkeypatch.setattr("ouroboros.subagent_metric_events.review_execution", lambda *_a, **_k: None)
+    record, _published = _left_wave(tmp_path, monkeypatch, [{**run["actors"][0], "operation_state": "in_flight",
+                                                             "late_result_pending": True}])
+    review_pause._left_seats(record, final=True)
+    assert written == []
+    review_pause._left_seats(record)
+    assert len(written) == 1
+    review_operation.collect_recorded_review_actor(tmp_path, task_id=TASK, surface=SURFACE, row=run["actors"][0],
+                                                   retry_key="wave-session", usage_ctx=_ctx(tmp_path))
+    assert len(written) == 2
+
+
+def _left_wave(tmp_path, monkeypatch, rows):
+    """One ended author's wave of ``rows`` (pending seats), its attempt and roster supplied; every other read and the
+    room publication are the real ones on an empty data root, the publication itself captured."""
+    from ouroboros import review_pause
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    attempt = SimpleNamespace(root_task_id=TASK, review_contract_fingerprint="cf", review_record_id="", attempt=1)
+    monkeypatch.setattr(review_pause, "_left_attempt", lambda _record, **_: attempt)
+    monkeypatch.setattr(review_pause, "_left_rows", lambda _attempt: [("change", row["slot_id"], row) for row in rows])
+    published = []
+    monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
+                        lambda _root, mark: published.append(mark) or SimpleNamespace(status="saved", mark_id="m"))
+    record = {"surface": "change", "task_id": TASK, "retry_key": "wave-left", "attempt": 1, "left": "uncollected",
+              "drive_root": str(tmp_path), "canonical_root": str(tmp_path)}
+    return record, published
+
+
+def _pending(slot_id):
+    return {"slot_id": slot_id, "model_id": "m", "status": "error", "operation_id": f"op-{slot_id}",
+            "operation_state": "in_flight", "late_result_pending": True}
+
+
+def test_stop_is_asked_between_the_seats_of_a_final_collection(tmp_path, monkeypatch):
+    """The after-end pass hands Stop to its collector: asked before each seat it would read and once after the last,
+    it leaves the wave as it was (``waiting``, its duty owed, nothing published); with no Stop the same wave is read
+    whole and published."""
+    from ouroboros import review_pause
+
+    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1"), _pending("s2")])
+    read = []
+    monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", lambda _root, **identity: read.append(
+        identity["row"]["slot_id"]) or {"status": "ok", "raw_text": "[]", "operation_state": "settled"})
+    assert review_pause.ended_left_review(record, stop=lambda: bool(read)) == "waiting"
+    assert read == ["s1"] and published == []
+    read.clear()
+    assert review_pause.ended_left_review(record, stop=lambda: read == ["s1", "s2"]) == "waiting"
+    assert read == ["s1", "s2"] and published == [], "Stop asked during the last read: nothing published"
+    assert review_pause.ended_left_review(record, stop=lambda: False) == "saved"
+    assert read == ["s1", "s2", "s1", "s2"] and len(published) == 1
+
+
+@pytest.mark.parametrize("failure", ["store_busy", "state_unreadable", "row_gone"])
+def test_a_read_that_may_succeed_later_keeps_the_final_duty_owed(tmp_path, monkeypatch, failure):
+    """A read of the final collection that may succeed later (the store busy on a later seat, a review-state file that
+    cannot be read, read strictly) is ``failed``: the duty stays owed and nothing is published or closed on that gap. A
+    definite gap (the state reads and the row really is not there) is told in the mark as before."""
+    from ouroboros import review_pause
+    from ouroboros.store import StoreBusy
+
+    real_attempt = review_pause._left_attempt
+    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1"), _pending("s2")])
+    closed = []
+    monkeypatch.setattr("ouroboros.tools.review_change_custody.close_recordless_attempt",
+                        lambda *a, **_k: closed.append(a))
+    if failure == "store_busy":
+        def collect(_root, **identity):
+            if identity["row"]["slot_id"] == "s2":
+                raise StoreBusy("current store busy: database is locked", reason="contention")
+            return {"status": "ok", "raw_text": "[]", "operation_state": "settled"}
+        monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", collect)
+    else:
+        monkeypatch.setattr(review_pause, "_left_attempt", real_attempt)
+        if failure == "state_unreadable":
+            (tmp_path / "state" / "advisory_review.json").mkdir()
+    status = review_pause.ended_left_review(record)
+    if failure == "row_gone":
+        assert status == "saved" and "could not be read" in published[0]["lines"][0]
+    else:
+        assert status == "failed" and published == [] and closed == []
+
+
+def test_a_seat_saved_on_a_remote_engine_is_final_with_its_cause_and_its_wave_is_delivered(tmp_path, monkeypatch):
+    """The recorded-assignment reader does not restore a seat on a named remote engine: the late path's collector types
+    that seat lost with that cause, the wave's other seats are read, and the mark names the seat and why."""
+    from ouroboros import review_pause
+
+    record, published = _left_wave(tmp_path, monkeypatch, [_pending("s1"), _pending("s2")])
+    run = _session_run()
+    monkeypatch.setattr("ouroboros.observability.read_call_payload", lambda *_a, **_k: (
+        {}, {"request": copy.deepcopy(run["request"]), "slot": {**run["slot_roster"][0], "engine": "vps"}}, {}))
+    real = review_operation.collect_recorded_review_actor
+    monkeypatch.setattr("ouroboros.review_operation.collect_recorded_review_actor", lambda root, **identity: (
+        real(root, **identity) if identity["row"]["slot_id"] == "s1"
+        else {"status": "ok", "raw_text": "[]", "operation_state": "settled"}))
+    assert review_pause.ended_left_review(record) == "saved" and len(published) == 1
+    lines = published[0]["lines"]
+    remote = next(line for line in lines if "(seat s1)" in line)
+    assert "remote engine" in remote, lines
+    assert any("(seat s2)" in line and "outcome unknown" not in line for line in lines), lines
+
+
+def test_a_final_record_keeps_the_engines_reason_and_a_lost_seats_own_cause(tmp_path):
+    """The record seat of a stopped run says what the engine reported, not the generic run-ended text; a seat with no
+    retained outcome keeps its own cause beside the author's end."""
+    from ouroboros import review_ledger as rl
+    from ouroboros import review_pause
+    from tests.test_review_ledger import _facts, _raw
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    raws = [_raw("s1", "m1"), *(_raw(slot, f"m-{slot}", "pending", operation_state="in_flight", late_result_pending=True)
+                                for slot in ("s2", "s3"))]
+    record = rl.build_wave_record(_facts(raws, task_id=TASK, pending=True), surface="change", drive_root=tmp_path)
+    rl.write_record(tmp_path, record)
+    seats = [{"slot_id": "s1", "parts": ["change"], "status": "ok", "operation_state": "settled", "raw_text": "[]"},
+             {"slot_id": "s2", "parts": ["change"], "status": "error", "operation_state": "late_settled", "raw_text": "",
+              "error": "delegated review run r-2 ended failed", "reported_cause": "Account limit reached"},
+             {"slot_id": "s3", "parts": ["change"], "status": "error", "operation_state": "custody_lost",
+              "late_result_pending": True, "error": "its start was never bound to a run"}]
+    settled = review_pause._settle_left_record({"record_id": record.record_id, "task_id": TASK, "drive_root": str(tmp_path)},
+                                               seats, final=True)
+    rows = {row["seat_id"]: row for row in settled["rows"]}
+    assert rows["s2"]["reported_cause"] == "Account limit reached"
+    assert rows["s3"]["reported_cause"] == f"its start was never bound to a run; {review_pause.AUTHOR_ENDED_CAUSE}"

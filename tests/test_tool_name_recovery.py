@@ -18,6 +18,7 @@ import pathlib
 import pytest
 
 from ouroboros import config, mcp_client
+from ouroboros.observability import read_blob_ref
 from ouroboros.tool_policy import initial_tool_schemas
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from ouroboros.tools.tool_result import ToolResult
@@ -604,7 +605,6 @@ def test_a_direct_call_whose_name_and_arguments_are_both_broken_repeats_neither(
     """Arguments pasted into the name and the arguments field unreadable too: the loop's parse refusal names the
     request by its length, keeps its code, runs nothing, ends with the call's form (a bare name's refusal has none),
     and the call's private record keeps the exact request."""
-    import gzip
 
     from ouroboros.loop_tool_execution import _execute_single_tool
     from ouroboros.tool_policy import call_form_line
@@ -624,8 +624,7 @@ def test_a_direct_call_whose_name_and_arguments_are_both_broken_repeats_neither(
     assert call_form_line(False) not in bare["result"]
     manifest = json.loads(pathlib.Path(row["trace_ref"]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
     assert manifest["tool"] == received and CANARY not in manifest["error_preview"]
-    with gzip.open(manifest["full_payload_ref"]["path"], "rt", encoding="utf-8") as source:
-        payload = json.load(source)
+    payload = read_blob_ref(tmp_path, manifest["full_payload_ref"])
     assert (payload["tool"], payload["raw_arguments"]) == (received, raw)
     assert safety == [] and transport.call_calls == []
 
@@ -761,7 +760,6 @@ def test_a_trimmed_name_keeps_the_name_as_sent_in_the_private_record_directly_th
         world, tmp_path):
     """The host runs and waits on the trimmed callable name; the call's private payload keeps the name the model
     sent (``raw_tool``) for a direct call, a ``call_tool`` target and that target's wait end alike."""
-    import gzip
 
     from ouroboros.loop_tool_execution import _execute_single_tool, _make_timeout_result
     from ouroboros.tools.tool_discovery import resolve_gateway_call
@@ -775,8 +773,7 @@ def test_a_trimmed_name_keeps_the_name_as_sent_in_the_private_record_directly_th
 
     def payload(row):
         manifest = json.loads(pathlib.Path(row["trace_ref"]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
-        with gzip.open(manifest["full_payload_ref"]["path"], "rt", encoding="utf-8") as source:
-            saved = json.load(source)
+        saved = read_blob_ref(tmp_path, manifest["full_payload_ref"])
         return saved["tool"], saved.get("raw_tool")
 
     direct = {"id": "direct", "function": {"name": padded, "arguments": json.dumps({"path": "note.txt"})}}
@@ -794,7 +791,6 @@ def test_a_trimmed_name_keeps_the_name_as_sent_in_the_private_record_directly_th
 def test_a_wait_end_without_a_sent_name_invents_none_and_an_empty_name_sent_stays_empty(world, tmp_path):
     """A wait end whose call carries no name is recorded under the name waited on, with no ``raw_tool``; an empty
     target a model sent (a ``call_tool`` name a Presence binding then fixed) stays ``""`` directly and at its wait end."""
-    import gzip
 
     from ouroboros.loop_tool_execution import _execute_single_tool, _make_timeout_result
 
@@ -806,8 +802,7 @@ def test_a_wait_end_without_a_sent_name_invents_none_and_an_empty_name_sent_stay
 
     def saved(row):
         manifest = json.loads(pathlib.Path(row["trace_ref"]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
-        with gzip.open(manifest["full_payload_ref"]["path"], "rt", encoding="utf-8") as source:
-            payload = json.load(source)
+        payload = read_blob_ref(tmp_path, manifest["full_payload_ref"])
         return payload["tool"], payload.get("raw_tool", "<absent>")
 
     nameless = {"id": "nameless", "function": {"arguments": "{}"}}

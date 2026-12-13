@@ -56,6 +56,7 @@ TESTS = (
     "tests/test_live_window_observations.py",
     "tests/test_context_start_bound.py",
     "tests/test_context_minimum_view_unfit.py",
+    "tests/test_context_retry_facts.py",
     "tests/test_context_view_tool.py",
     "tests/test_live_works_line_form.py",
     "tests/test_installed_skills_manifest_syntax.py",
@@ -105,7 +106,11 @@ def main(argv=None) -> int:
                         help="xdist workers (0 runs serially, at most 6)")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
-    evidence = (args.evidence_dir or Path(tempfile.mkdtemp(prefix="ouroboros-context-gate-"))).resolve()
+    # Unselected, the report goes beside its safe_test owner's evidence, outside the scratch it releases, so the
+    # printed path still reads after the run; without that owner, a fresh temp directory as before.
+    owner = os.environ.get("OUROBOROS_TEST_EVIDENCE_ROOT") or None
+    evidence = (args.evidence_dir or Path(tempfile.mkdtemp(prefix="context-gate-" if owner else "ouroboros-context-gate-",
+                                                          dir=owner))).resolve()
     print(f"Context gate evidence: {evidence}", flush=True)
     return subprocess.call(command(root, evidence, args.workers), cwd=root)
 

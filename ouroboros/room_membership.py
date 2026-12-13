@@ -301,6 +301,8 @@ def row_rooms(entry_chat: int, row: Mapping[str, Any], project_chat_ids, rooms: 
 
     if is_a2a_chat_id(entry_chat):
         return frozenset()
+    if row.get("type") == "project_notice":
+        return frozenset({entry_chat})  # A Project notice's receipt always stays in its written room.
     from ouroboros.chat_references import telegram_chat_row
 
     def work_room():

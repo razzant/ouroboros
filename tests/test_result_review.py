@@ -411,6 +411,49 @@ def test_a_required_root_result_is_reviewed_through_a_real_session_seat(tmp_path
     assert len(starts) == 1 and all(body["outputSchema"]["required"] == ["findings"] for body in starts), starts
 
 
+def test_required_hands_back_a_seats_failed_preparation_beside_a_pass_once(tmp_path, monkeypatch):
+    """#5353: the session seat's start could not prepare its scratch (DELEGATED_ADMISSION §2). The Required handback
+    of a PASS names that seat's gap in the receipts' words, once; the received outcome is not handed back again."""
+    from ouroboros.helper_receipt import service_gaps
+    from ouroboros.tools.review_result import result_review_at_delivery
+
+    ctx = _floor_ctx(tmp_path, monkeypatch)
+    _produced_answer_protocol(monkeypatch)
+    sends: list[dict] = []
+
+    def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
+        actor.raw_text = "[]"
+        if slot.slot_id == "t2":  # the golden session seat; an API episode prepares nothing
+            actor.usage = {**actor.usage, "review_source_delivery": {"service_gap": "scratch_unavailable"}}
+        return actor
+
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
+    shown, trace, [said] = [], {"tool_calls": []}, service_gaps("scratch_unavailable")
+
+    assert result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
+    assert "PASS" in shown[0] and f"Reviewer seat t2: {said}" in shown[0], shown[0]
+    assert shown[0].count("Reviewer seat ") == 1, "only the seat whose start failed its preparation"
+    assert result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is False
+    assert len(sends) == 3 and len(shown) == 1
+
+
+def test_a_handback_of_fresh_outcomes_names_only_the_fresh_seats_preparation_gap():
+    """``_outcome_lines`` with ``fresh``: a seat whose outcome the author already received is not named again."""
+    from ouroboros.helper_receipt import service_gaps
+    from ouroboros.tools.review_result import _findings_text
+
+    rows = review_ledger.build_rows({"triad_raw": [
+        {"slot_id": "t1", "route": "api_chat", "status": "responded", "raw_text": "[]"},
+        {"slot_id": "t2", "route": "agent_session", "status": "responded", "raw_text": "[]",
+         "usage": {"review_source_delivery": {"service_gap": "scratch_unavailable"}}}]})
+    record = {"record_id": "r1", "task_id": "t1", "rows": rows, "state": "settled", "dispatch_refusal": None,
+              "verdict": {"aggregate": "NOT_DISPATCHED"}}
+    line, ctx = f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}", SimpleNamespace(task_id="t1")
+    assert [seat.get("service_gap") for seat in rows] == [None, "scratch_unavailable"]
+    assert _findings_text(ctx, record).count(line) == _findings_text(ctx, record, fresh={"t2"}).count(line) == 1
+    assert "Reviewer seat" not in _findings_text(ctx, record, fresh={"t1"})
+
+
 def test_nothing_is_forced_for_a_child_auto_off_or_a_plain_text_answer(tmp_path, monkeypatch):
     from ouroboros.tools.review_result import result_review_at_delivery
 
@@ -940,6 +983,7 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     """A failed collection lookup proves neither death nor non-dispatch. Show the already recorded findings;
     an explicit finish binds this same unresolved review without sending another request, its acceptance naming the
     outcomes it was shown, never the bare record id over them, and the card saying it finished before the verdict."""
+    from ouroboros.helper_receipt import service_gaps
     from ouroboros.outcomes import _review_axis
     from ouroboros.tools import review_change as rc
     from ouroboros.tools import review_result as rr
@@ -950,15 +994,21 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     sends: list[dict] = []
     pending, _starts = _pending_then_answering_seat("t2", "lost-operation")
 
-    def answer(request, slot, actor, **kwargs):
+    def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
         actor.raw_text = CRITICAL if slot.slot_id == "t1" else "[]"
-        return pending(request, slot, actor, **kwargs)
+        actor = pending(request, slot, actor, retry_state=retry_state,
+                        pending_invocation_checkpoint=pending_invocation_checkpoint)
+        if slot.slot_id == "t2" and retry_state.get("pending_invocation_id") != "lost-operation":
+            actor.usage = {**actor.usage, "review_source_delivery": {"service_gap": "scratch_unavailable"}}
+        return actor
 
     monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
     first = run_review_change(ctx, subject="result", answer="FINAL ANSWER: 2")
     assert first["state"] == "pending" and len(sends) == 3
     root, record_id = review_ledger.ledger_root(ctx), first["record_id"]
     original = review_ledger.load_record(root, record_id)
+    [open_seat] = [row for row in original["rows"] if review_ledger.seat_open(row)]
+    assert (open_seat["seat_id"], open_seat["service_gap"]) == ("t2", "scratch_unavailable")
     lost, lookup = original["fingerprints"]["retry_key"], rc.pending_round_attempt
     # Only the collection lookup stops finding this operation; no death or non-dispatch is established.
     monkeypatch.setattr(rc, "pending_round_attempt",
@@ -971,6 +1021,8 @@ def test_a_lost_rejoin_shows_the_recorded_outcomes_and_an_explicit_finish_keeps_
     assert "Unconfirmed reviewer outcomes remain unknown" in notice and "still running" not in notice
     assert '"seat_id": "t1"' in notice and "missing_section" in notice
     assert '"seat_id": "s1"' in notice and '"seat_id": "t2"' not in notice
+    [warning] = service_gaps("scratch_unavailable")
+    assert notice.count(f"Reviewer seat t2: {warning}") == 1
     assert len(sends) == before and not trace.get("review_runs")
     assert trace["review_decision"]["trigger"] != "not_dispatched"
 
@@ -1939,6 +1991,8 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
 
     def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
         actor = pending(request, slot, actor, retry_state=retry_state, pending_invocation_checkpoint=pending_invocation_checkpoint)
+        if slot.slot_id == "t2" and retry_state.get("pending_invocation_id") != "invocation-t2":  # the unprepared start
+            actor.usage = {**actor.usage, "review_source_delivery": {"service_gap": "scratch_unavailable"}}
         if late == "FAIL" and slot.slot_id == "t2" and retry_state.get("pending_invocation_id") == "invocation-t2":
             actor.raw_text = CRITICAL  # the late answer of the seat that was still running
         return actor
@@ -1949,6 +2003,9 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
     assert "still running" in shown[-1] and "pending_review=finish and a rationale" in shown[-1]
     assert '"seat_id": "t1"' not in shown[-1], "the seats that answered were not handed back by that hold"
+    from ouroboros.helper_receipt import service_gaps
+    assert f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}" in shown[-1], \
+        "the open seat's failed preparation reaches the author beside the choice to finish"
     for decision in ("first", "after reading"):
         ctx._acceptance_pending_review_choice = "finish"
         ctx._completion_selected = {"action": "finish", "pending_review": "finish",
@@ -1956,6 +2013,7 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
         if decision == "first":  # t1 and s1 answered and t2 still runs: their answers reach the author first
             assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
             assert "unresolved seats: 1" in shown[-1] and all(f'"seat_id": "{seat}"' in shown[-1] for seat in ("t1", "s1"))
+            assert f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}" in shown[-1]
             assert '"seat_id": "t2"' not in shown[-1] and ctx._acceptance_pending_review_choice == "" and len(sends) == 3
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is False, "finished beside it"
     assert len(sends) == 3 and trace["review_decision"]["trigger"] == "pending_finish", "no new paid panel"

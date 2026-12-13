@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import shlex
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Optional
+from typing import Iterator, Optional
 from contextlib import suppress
 
 from ouroboros.contracts.skill_manifest import canonical_skill_name
@@ -84,6 +88,150 @@ SKILL_OWNER_STATE_FILENAMES = frozenset({
 })
 
 SKILL_GRANT_RECEIPTS_FILENAME = "skill_grant_receipts.json"
+
+# The files under the person's home where a skill's connections write entries of their own into other programs'
+# settings, by skill and connection. The only source of such paths: the skill writes by it, and before the host removes
+# the scripts those entries run (uninstall, its sweep, Reset) it opens these files and no others, whatever a manifest,
+# the skill's record or an uninstall mark says. A row stays after its skill is retired: an entry may still stand.
+SKILL_OUTSIDE_SETTINGS = {
+    "desktop_agents": {
+        "cursor_hooks": (".cursor/hooks.json",),
+        "antigravity_sidecar": (".gemini/config/sidecars/ouroboros-bridge/sidecar.json", ".gemini/config/config.json"),
+    },
+}
+# Of those files, the ones whose entries' ``command`` is one command line even beside an ``args`` list: Cursor runs
+# a hook's ``command`` through its shell and gives it no argument list. In any other, ``command`` with ``args`` is a
+# program and its decoded arguments (Antigravity's sidecar). ``names_folder`` reads each file so (``reads_argv``).
+COMMAND_LINE_SETTINGS = frozenset({".cursor/hooks.json"})
+# What such a skill keeps in its state directory, read there by the host: the record of what it wrote, the folder of the
+# scripts those entries run, and the lock (SQLite's exclusive one) each of its changes holds.
+CONNECTION_RECORD = "registrations.json"
+CONNECTION_COPIES = "entry"
+CONNECTION_LOCK = "connect.lock"
+
+
+def operator_home() -> Path:
+    """The home whose files ``SKILL_OUTSIDE_SETTINGS`` names: the person's own. A scoped engine HOME names the real one
+    in ``CLAUDEXOR_OPERATOR_HOME``. The connecting skill writes there and the host's uninstall and Reset look there, by
+    this one reading."""
+    named = os.environ.get("CLAUDEXOR_OPERATOR_HOME", "").strip()
+    return Path(named) if named else Path.home()
+
+
+# A path in another program's settings, read in the forms a connecting skill writes. A decoded word is compared whole,
+# its whitespace, quotes and backslashes kept: an array's element, and a program with its argument list (``command``
+# with ``args``, as Antigravity's sidecar). A command line is read as one too and split into its words: an object's
+# other string (a Cursor hook's ``command``), and a shell's script after its flag, one wrapper deep (``bash -c '...'``,
+# ``pwsh -Command '...'``, ``cmd /c ...``), either as a decoded argument or inside a command line. Its words are POSIX
+# shell words (``shlex``), or for a Windows folder PowerShell's quoted literals (single-quoted ones double each of its
+# four single quotes, double-quoted ones ``"``, as in the call ``& '...'``) and words split as Windows does, with no
+# backslash escapes. Nothing is run or expanded: variables, globs, ``--flag=path`` and other custom shell syntax are not
+# read as a path.
+_PS_QUOTES = "'\u2018\u2019\u201a\u201b"
+_PS_STRING = re.compile(f"[{_PS_QUOTES}]((?:[^{_PS_QUOTES}]|[{_PS_QUOTES}]{{2}})*)[{_PS_QUOTES}]|\"((?:[^\"]|\"\")*)\"")
+_PS_DOUBLED = re.compile(f"([{_PS_QUOTES}])[{_PS_QUOTES}]")
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+_WINDOWS_PATH = re.compile(r"[A-Za-z]:[\\/]|[\\/]{2}[^\\/]")
+_POSIX_SCRIPT = re.compile(r"-[a-z]*c")  # ``-c``, alone or last among single-letter flags (``-lc``)
+_SCRIPT_FLAG = {**dict.fromkeys(("sh", "bash", "zsh", "dash", "ksh"), _POSIX_SCRIPT),
+                **dict.fromkeys(("pwsh", "powershell"), re.compile(r"-c(?:ommand)?", re.IGNORECASE)),
+                "cmd": re.compile(r"/[ck]", re.IGNORECASE)}  # by the shell's file name, without ``.exe``
+
+
+def reads_argv(file: object) -> bool:
+    """Whether the settings file ``file`` (under any home) reads ``command`` with ``args`` as a program and its
+    arguments: every file but those in ``COMMAND_LINE_SETTINGS``."""
+    path = str(file).replace("\\", "/")
+    return not any(path == tail or path.endswith("/" + tail) for tail in COMMAND_LINE_SETTINGS)
+
+
+def json_strings(text: str) -> tuple:
+    """Every complete JSON string still in ``text``, a settings file that is no longer JSON as a whole. A tuple: where
+    each stood is lost, so ``names_folder`` reads each both whole and as a command line."""
+    found = []
+    for literal in _JSON_STRING.findall(text):
+        with suppress(ValueError):
+            found.append(json.loads(literal))
+    return tuple(found)
+
+
+def _scripted(words: list, at: int) -> bool:
+    """Whether ``words[at]`` is the script a shell runs as a command line: the word after its flag, where the first
+    word names that shell (``_SCRIPT_FLAG``)."""
+    if at < 2 or not isinstance(words[0], str) or not isinstance(words[at - 1], str):
+        return False
+    flag = _SCRIPT_FLAG.get(re.split(r"[\\/]", words[0])[-1].lower().removesuffix(".exe"))
+    return bool(flag and flag.fullmatch(words[at - 1]))
+
+
+def _strings(value: object, argv: bool = True) -> Iterator[tuple]:
+    """Each string in a JSON value, and whether it is read as a command line (in the forms above): a bare string and
+    an object's string are; a program, each of its arguments and an array's element are one decoded word, except a
+    shell's script (``_scripted``); a tuple's strings (``json_strings``) are. Without ``argv`` (a file in
+    ``COMMAND_LINE_SETTINGS``) an object's ``command`` stays a command line beside an ``args`` list."""
+    stack = [(value, True)]
+    while stack:
+        item, command = stack.pop()
+        if isinstance(item, str):
+            yield item, command
+        elif isinstance(item, tuple):
+            stack.extend((inner, True) for inner in item)
+        elif isinstance(item, dict):
+            program, args = item.get("command"), item.get("args")
+            if argv and isinstance(program, str) and isinstance(args, list):  # a program with its argument list
+                stack.append(([program, *args], False))
+                item = {key: inner for key, inner in item.items() if key not in ("command", "args")}
+            stack.extend((inner, True) for inner in item.values())
+        elif isinstance(item, list):
+            stack.extend((inner, _scripted(item, at)) for at, inner in enumerate(item))
+
+
+def _words(text: str, windows: bool, wrapped: int = 1) -> Iterator[str]:
+    yield text
+    call = text.lstrip().startswith("&")
+    if call or windows:  # PowerShell's quoted literals, each read once
+        for found in _PS_STRING.finditer(text):
+            single = found.group(1)
+            yield _PS_DOUBLED.sub(r"\1", single) if single is not None else found.group(2).replace('""', '"')
+        if call and not windows:
+            return
+    try:
+        words = shlex.split(text, posix=not windows)
+    except ValueError:
+        return
+    for at, word in enumerate(words):
+        if windows and len(word) > 1 and word[0] == word[-1] and word[0] in "\"'":
+            words[at] = word = word[1:-1]  # a quoted Windows word, its quotes kept by the non-POSIX split
+        if wrapped and _scripted(words, at):
+            yield from _words(word, windows, wrapped - 1)
+        else:
+            yield word
+
+
+def _parts(path: str, windows: bool) -> list:
+    """A path's components below its root marker; on Windows either separator and any case."""
+    split = re.split(r"[\\/]", path.casefold()) if windows else path.split("/")
+    return ["/" if path[:1] in ("/\\" if windows else "/") else ""] + [p for p in split if p not in ("", ".")]
+
+
+def names_folder(value: object, folder: str, *, argv: bool = True) -> bool:
+    """Whether ``value`` (a JSON value: a settings file, an entry, one string) holds, as a whole string or as one word
+    of a command in the forms above, a path that starts with ``folder``'s components and goes inside it. Every
+    character of a component counts (``profile-a``, ``profile.a``, ``O'Brien`` and ``OBrien`` stay apart; a POSIX
+    backslash is a letter, also in a decoded argument such as ``/h/a\\b`` or ``/h/a\\ b``), and a path that merely ends
+    with the folder's is another. ``argv``: the file's form (``reads_argv``). The skill's connections and the host's
+    uninstall and Reset decide by this one reading which entries run a script of that folder."""
+    folder = str(folder)
+    windows = bool(_WINDOWS_PATH.match(folder))
+    want = _parts(folder, windows)
+    if len(want) < 2:
+        return False
+    for text, command in _strings(value, argv):
+        for word in _words(text, windows) if command else (text,):
+            have = _parts(word, windows)
+            if len(have) > len(want) and have[:len(want)] == want:
+                return True
+    return False
 
 
 def skill_state_dir_path(data_root: Path, name: str) -> Path:
@@ -643,6 +791,11 @@ __all__ = [
     "SKILL_PAYLOAD_CONTROL_DIRNAMES",
     "SKILL_OWNER_STATE_FILENAMES",
     "SKILL_GRANT_RECEIPTS_FILENAME",
+    "SKILL_OUTSIDE_SETTINGS",
+    "COMMAND_LINE_SETTINGS",
+    "CONNECTION_RECORD",
+    "CONNECTION_COPIES",
+    "CONNECTION_LOCK",
     "skill_state_dir_path",
     "skill_grant_receipts_path",
     "SKILL_OWNER_STATE_STEMS",

@@ -18,21 +18,25 @@ import time
 
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import (
-    isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
+    _linked, isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
 )
 from ouroboros.test_evidence import (
-    EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory, retain_uncaptured_source,
-    source_evidence, write_record, remove_scratch_tree, report_diagnostic,
+    EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
+    retain_uncaptured_source, source_evidence, write_record, remove_scratch_tree, report_diagnostic,
 )
 
 _GRACE_SEC = 10  # an INT root's export window; SIGTERM to forced reap (GNU timeout --kill-after)
 _TIMEOUT_STATUS = 124  # GNU timeout's status for an expired deadline
 _LISTED_MARKERS = 5  # release diagnostics name a few markers, never grant deletion
+_ROOT_UNCONFIRMED = "scratch root is a link or unreadable: nothing released, marked or unlinked through it"
 
 
 def release_scratch(root: Path) -> dict:
     """Release declared *direct* children, never unknown command data or symlinks. A retention marker
-    keeps its own folder, and at the top of ``root`` all of it (``retained_folders``)."""
+    keeps its own folder, and at the top of ``root`` all of it (``retained_folders``). A root that is itself a link
+    or unreadable (``_unlinked_within``) is neither walked nor released."""
+    if not _unlinked_within(root, root):
+        return {"released": [], "retained": [str(root)], "reason": _ROOT_UNCONFIRMED}
     kept = retained_folders(root)
     if root in kept:
         markers = [found for held in kept.values() for found in held]
@@ -49,13 +53,29 @@ def release_scratch(root: Path) -> dict:
     skeleton = {Path(value) for value in defaults.values()
                 if os.path.isabs(value) and Path(value).is_relative_to(root)}
     for path in sorted(skeleton | {root}, key=lambda path: len(path.parts), reverse=True):
-        if path.is_symlink():
+        if not _unlinked_within(root, path):
             continue
         try:
-            path.rmdir()
+            os.rmdir(path)
         except OSError:
             pass
     return {"released": released, "retained": [str(root)] if root.exists() else [], "kept": kept_facts(kept)}
+
+
+def _unlinked_within(root: Path, path: Path) -> bool:
+    """Whether PATH is reached from ROOT through no link: ROOT and each component below it, PATH included, read by
+    its own lstat (``_linked``: a symlink, or a Windows junction or other name-surrogate reparse point). A ``..``
+    or metadata that cannot be read is no answer, so no: an empty folder somewhere else is not this run's (#5072)."""
+    rest = path.relative_to(root).parts
+    if ".." in rest:
+        return False
+    steps = [root]
+    for name in rest:
+        steps.append(steps[-1] / name)
+    try:
+        return not any(_linked(step) for step in steps)
+    except OSError:
+        return False
 
 
 class _LiveDisplay(threading.Thread):
@@ -98,11 +118,12 @@ class _LiveDisplay(threading.Thread):
 
 
 def _evidence_directory(repo: Path, root: Path, explicit, owner_data_root=None) -> tuple[Path, str]:
-    """The run's evidence; only an unwritable DEFAULT parent falls back into retained scratch."""
+    """The run's evidence; only an unwritable DEFAULT parent (the implicit one, or the one the host named as its
+    default: ``EVIDENCE_ENV`` still equal to ``EVIDENCE_DEFAULT_ENV``) falls back into retained scratch."""
     try:
         return evidence_directory(repo, parent=explicit, owner_data_root=owner_data_root), ""
     except OSError as exc:
-        if explicit or os.environ.get(EVIDENCE_ENV):
+        if explicit or os.environ.get(EVIDENCE_ENV, "") not in ("", os.environ.get(EVIDENCE_DEFAULT_ENV)):
             raise  # A selected destination is never silently redirected.
         fallback = f"default evidence parent unwritable ({exc}); evidence kept inside retained scratch"
         if not retain_tree(root, fallback):
@@ -130,8 +151,7 @@ def _record_source(repo: Path, destination: Path) -> str:
     return gap
 
 
-def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None,
-         node_data_root=None) -> int:
+def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, owner_data_root=None) -> int:
     root, repo = Path(root), Path(repo)
     evidence = None
     proc = None
@@ -142,6 +162,7 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
     execution = "not_run"
     requested: list[int] = []
     previous = {}
+    began = time.monotonic()
 
     def request_stop(signum, _frame):
         requested.append(signum)  # The first decides; later ones never interrupt teardown.
@@ -157,12 +178,14 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         if fallback:
             report_diagnostic(f"SAFE_TEST_EVIDENCE_FALLBACK {fallback}: {evidence}")
         (root / EVIDENCE_POINTER).write_text(str(evidence), encoding="utf-8")
-        env = {**os.environ, EVIDENCE_ENV: str(evidence)}
+        # The command's own runs record inside this run: an explicit parent, never a host default.
+        env = {**{key: value for key, value in os.environ.items() if key != EVIDENCE_DEFAULT_ENV},
+               EVIDENCE_ENV: str(evidence)}
         from ouroboros.node_runtime import carry_pinned_node
 
         # The caller's pinned Node, one executable read by its record, when its environment carried none
         # (a shell outside Ouroboros, with or without OUROBOROS_DATA_DIR): the scratch root prepared none.
-        carry_pinned_node(env, node_data_root or owner_data_root)
+        carry_pinned_node(env, owner_data_root)
         from ouroboros.test_environment import retain_diagnostic_outputs
         retain_diagnostic_outputs(root, env, cwd=repo)
         # All ordinary UI producers already honour this explicit destination.
@@ -246,8 +269,10 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
         # Both writes carry every observed fact; only the evidence error, cleanup and retention move on.
         facts = {"command": command, "returncode": code, "containment_error": reap_error, "launch_error": launch_error,
                  "source_gap": source_gap, "scratch": str(root), "execution": execution, "stopped": stopped,
-                 "interrupt_escalation": escalation, "evidence_fallback": fallback}
-        if evidence is not None and not why:
+                 "interrupt_escalation": escalation, "evidence_fallback": fallback,
+                 "elapsed_seconds": round(time.monotonic() - began, 1)}
+        rooted = _unlinked_within(root, root)  # no pointer, release or marker through a linked or unreadable root
+        if evidence is not None and not why and rooted:
             # Commit the result before deleting anything it describes. A failed
             # evidence write is itself a reason to keep the source tree.
             try:
@@ -257,7 +282,9 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
                 why = cleanup.get("reason", "")
             except OSError as exc:
                 why = evidence_error = f"evidence/cleanup incomplete: {exc}"
-        if why:
+        if not rooted:
+            why = f"{why}; {_ROOT_UNCONFIRMED}" if why else _ROOT_UNCONFIRMED
+        elif why:
             retain_tree(root, why)  # a marker beneath the root already holds its own folder, and only that
         kept = cleanup.pop("kept", None)
         if kept is None:  # the root's own hold: nothing was walked, and only its reason matters

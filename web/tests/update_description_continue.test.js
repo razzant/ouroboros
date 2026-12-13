@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { checkFailure, lastObservedAttempt, retainUnreadLetter, updateLetterView, updateVerdict } from '../modules/updates.js';
+import { lastObservedAttempt, updateVerdict } from '../modules/updates.js';
+import { checkFailure, retainUnreadLetter, updateLetterView as projectLetter } from '../modules/update_letter_view.js';
 import { bindUpdateRefreshEvents, heldStatusOutranks, statusReadFailed, updateReadTicket } from '../modules/update_status.js';
 
 const source = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8');
@@ -15,6 +16,10 @@ const end = source.indexOf('    // The Recovery list of earlier versions', start
 assert.ok(start >= 0 && end > start, 'the production status-loader boundaries must exist');
 const loader = source.slice(start, end);
 const loaderSha256 = createHash('sha256').update(loader).digest('hex');
+// The loader's one way to keep an unread letter, taken from initUpdates as it is.
+const keepUnread = source.match(/^    function keepUnreadLetter\(status\) \{\n[\s\S]*?\n    \}$/m)[0];
+// The controller hands the projection the verdict of the status it paints.
+const updateLetterView = (data = {}, phase = '', operation = {}) => projectLetter(data, phase, operation, updateVerdict(data, phase));
 const requestTaskIds = new Function('latestStatus', 'unrefreshedReceipt',
     `return ${source.match(/^\s*getRequestTaskIds: \(\) => (\[[\s\S]*?\]\.filter\(Boolean\)),/m)[1]};`);
 const key = { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) };
@@ -33,7 +38,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 // own: a press under way and its receipt.
 function harness(apiClient, initialStatus, operation = {}) {
     return new Function('apiClient', 'initialStatus', 'checkFailure', 'retainUnreadLetter', 'lastObservedAttempt',
-        'updateLetterView', 'operation', 'updateReadTicket', 'heldStatusOutranks', 'statusReadFailed', `
+        'updateLetterView', 'updateVerdict', 'operation', 'updateReadTicket', 'heldStatusOutranks', 'statusReadFailed', `
         let latestStatus = initialStatus, latestTicket = 0;
         let phase = '';
         let restartNeeded = false;
@@ -44,12 +49,14 @@ function harness(apiClient, initialStatus, operation = {}) {
         const render = () => {};
         const setPhase = (next) => { phase = next; };
         const tookRead = () => {}; // the page's sharing of a read it took (its listener's), outside the loader
+        const noteCheckFailure = (record) => { letterRefreshError = record; }; // and its toast, outside the loader
+        ${keepUnread}
         ${loader}
         return { loadStatus, getStatus: () => latestStatus, getPhase: () => phase,
             getRefreshError: () => letterRefreshError, view: () => updateLetterView(latestStatus, phase,
                 { pending: operation.pending, taskId: unrefreshedReceipt?.taskId,
                     pressRevision: operation.pressRevision, replacesRevision: unrefreshedReceipt?.replacesRevision }) };
-    `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt, updateLetterView, operation, updateReadTicket,
+    `)(apiClient, initialStatus, checkFailure, retainUnreadLetter, lastObservedAttempt, updateLetterView, updateVerdict, operation, updateReadTicket,
         heldStatusOutranks, statusReadFailed);
 }
 
@@ -345,7 +352,7 @@ test('ordinary two-client admission and terminal delivery uses passive reads onl
         }
         await tick();
         for (const c of clients) {
-            assert.equal(c.view().action.id, 'check', 'while it writes, the action is a check that writes nothing');
+            assert.equal(c.view().action, null, 'while it writes, the Check beside Update is the one that writes nothing');
             assert.equal(c.view().request.taskId, 'successor');
             c.send(terminal('cancelled'));
             assert.equal(c.requests.length, 2);
@@ -354,7 +361,7 @@ test('ordinary two-client admission and terminal delivery uses passive reads onl
         await tick();
         for (const c of clients) {
             assert.equal(c.view().request.status, 'cancelled');
-            assert.equal(c.view().action.id, 'describe');
+            assert.deepEqual([c.view().action.id, c.view().action.mode], ['describe', 'offer']);
         }
         console.log(JSON.stringify({ scenario: 'ordinary', reads: clients.map(c => c.requests.length), loaderSha256 }));
     } finally { clients.forEach(c => c.binding.dispose()); }

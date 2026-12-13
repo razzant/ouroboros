@@ -1,5 +1,6 @@
 """A cold owner wait keeps existing model choices and execution-clock meaning."""
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 from dataclasses import replace
 import json
@@ -248,7 +249,7 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
     Budget tails keep the old acting route until that send; memory is not folded for a different request shape.
     The edge is priced with the schemas the start's build is handed (the registry's, which a restore re-prices too),
     never a fixture catalog: a restore reads its request at the admitted line, a start at the usable one (#4518)."""
-    from ouroboros import budget_pause, capability_evidence as ce, context_fit as cf, loop, loop_routes, memory_view as mv
+    from ouroboros import budget_pause, capability_evidence as ce, context_fit as cf, loop, loop_routes
     from ouroboros import working_checkpoint as wc
     from ouroboros.config import get_context_mode
     from ouroboros.delegate_recovery import _write_restart_transaction
@@ -268,7 +269,7 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
                         conversations=[syn.conversation(i, words=10, word_chars=1_000) for i in range(10)])
     book = "# Architecture\n\n" + "Whole source book. " * 2_000
     core = cf.ContextCore("Core", "BIBLE", book, "", "Identity", "Facts", '"Assignment"',
-                          memory_view_json=mv.snapshot_json(snap))
+                          memory_view=canonical_view(snap))
     task = {"id": "t-wait", "type": "task", "chat_id": 1, "_attempt": 1, "text": "continue", "reasoning_effort": "high"}
     env = _make_health_env(tmp_path)
     env.branch_dev, env.budget_drive_root = "ouroboros", tmp_path
@@ -287,7 +288,10 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
         window[0] = tokens
         return whole(fit("none"))
 
-    key = json.dumps([vars(core), task, catalog, sol])  # exact fit inputs; the route and none effort are fixed
+    from ouroboros.memory_view import snapshot_json
+
+    key = json.dumps([{**vars(core), "memory_view": snapshot_json(core.memory_view) if core.memory_view else ""},
+                      task, catalog, sol])  # exact fit inputs; the route and none effort are fixed
     edge = _WHOLE_EDGE.get(key)
     if edge is None or holds(edge - 1) or not holds(edge):  # a known edge is proved again in this case's own world
         low, high = 50_000, 100_000  # the first window holding the whole memory in the effort it resumes on
@@ -434,7 +438,7 @@ def test_saved_model_first_fit_and_real_send(tmp_path, monkeypatch, decision):
     very model whose cloud route the switch chose, so the same id is fitted again to the local window.
     ``pending_priced``: the tail fitted the acting route to price its wrap-up, then admitted ordinary work; that
     round still spends the switch and shows the wider route's whole view."""
-    from ouroboros import capability_evidence as ce, context_fit as cf, loop, memory_view as mv
+    from ouroboros import capability_evidence as ce, context_fit as cf, loop
     from ouroboros.delegate_recovery import _write_restart_transaction
     from ouroboros.tools.control_runtime import _switch_model
     from tests import _memory_view_synthetic as syn
@@ -464,7 +468,7 @@ def test_saved_model_first_fit_and_real_send(tmp_path, monkeypatch, decision):
     snapshot = syn.snapshot(room_facts=syn.room('1'), story=syn.pages(1, 300),
         conversations=[syn.conversation(i, words=10, word_chars=1000) for i in range(10)])
     core = cf.ContextCore('Core', 'BIBLE', '# Architecture\n' + 'Whole source book. '*2000,
-        '', 'Identity', 'Facts', '"Assignment"', memory_view_json=mv.snapshot_json(snapshot))
+        '', 'Identity', 'Facts', '"Assignment"', memory_view=canonical_view(snapshot))
     from datetime import datetime, timezone
 
     task = {'id': 'model-witness', 'type': 'task', 'chat_id': 1, '_attempt': 1, 'text': 'continue',

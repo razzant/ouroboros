@@ -301,16 +301,18 @@ def settle_completed_round(
     counted seat, or an unreadable state or record, keeps every replay and returns nothing; ``_NO_RESEND`` and
     live workers are never touched. A row an earlier collector settled without its lifecycle projection gets its
     exact repair first (``review_change_custody.repair_settled_attempt``). ``exclude_attempt`` is the caller's
-    own row. Custody's lock is taken after the reads, never inside."""
+    own row; an attempt that sent nothing is no wave. Custody's lock is taken after the reads, never inside."""
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, _NO_RESEND, _row_is_pending
     from ouroboros.review_ledger import STATE_SETTLED, VERDICT_FAIL, VERDICT_PASS, counted_pending, ledger_root, load_record
+    from ouroboros.review_state_model import attempt_sent_nothing
     from ouroboros.tools.review_change_custody import repair_settled_attempt
 
     try:
         attempts = [item for item in _rs().load_state(pathlib.Path(drive_root)).filter_attempts(
                         repo_key=repo_key, tool_name=tool_name, task_id=task_id)
                     if review_retry_key and item.review_retry_key == review_retry_key
-                    and int(item.attempt or 0) != int(exclude_attempt or 0)]
+                    and int(item.attempt or 0) != int(exclude_attempt or 0)
+                    and not attempt_sent_nothing(item)]  # an attempt that sent nothing is no wave of the round
         attempt = max(attempts, key=lambda item: int(item.attempt or 0), default=None)
         if attempt is not None and _attempt_has_active_review_custody(attempt):
             attempt = repair_settled_attempt(drive_root, ledger_root(usage_ctx), attempt) or attempt
@@ -914,10 +916,10 @@ def lend_source_drive(canonical_root: Any, key: str, duties: Any) -> None:
 
 
 def _loan_owed(txn: Any, loan: "Dict[str, Any] | None") -> bool:
-    """Whether ``loan`` still names an owed after-end duty (``late_review_marks.OWED_SET``): a spent loan holds nothing."""
+    """Whether ``loan`` still names an owed duty that collects from the drive (a ``left_review`` row): a frozen publication reads nothing there."""
     from ouroboros.late_review_marks import OWED_SET
 
-    return loan is not None and any(txn.get_row(OWED_SET, d) is not None for d in loan.get("duties") or ())
+    return loan is not None and any("left_review" in (txn.get_row(OWED_SET, d) or {}) for d in loan.get("duties") or ())
 
 
 def source_loan_probe(canonical_root: Any) -> Callable[[Any], str]:

@@ -113,10 +113,12 @@ def test_prompt_record_keeps_request_slot_messages_shape(tmp_path):
         drive_root=tmp_path,
         llm=llm,
     )
-    import gzip
+    from ouroboros.observability import read_blob_ref
 
-    blobs = sorted((tmp_path / "observability" / "blobs").glob("*.json.gz"))
-    payloads = [json.loads(gzip.open(path, "rb").read().decode("utf-8")) for path in blobs]
+    manifests = [json.loads(path.read_text(encoding="utf-8"))
+                 for path in sorted((tmp_path / "observability" / "calls").glob("*/*.json"))]
+    payloads = [read_blob_ref(tmp_path, manifest["full_payload_ref"]) for manifest in manifests
+                if isinstance(manifest, dict) and isinstance(manifest.get("full_payload_ref"), dict)]
     prompt_payloads = [p for p in payloads if isinstance(p, dict) and "messages" in p]
     assert prompt_payloads
     assert list(prompt_payloads[0]) == ["messages", "request", "slot"]  # sorted on disk

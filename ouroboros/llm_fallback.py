@@ -55,7 +55,8 @@ from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.provider_models import OPENAI_API_SURFACES
 from ouroboros.qwencloud import mark_qwencloud_attempt
-from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal
+from ouroboros.kimi_code import mark_attempt as mark_kimi_attempt
+from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal, standard_retry_send, stream_answered
 from ouroboros.reasoning_artifacts import (
     note_replay_omission,
     pop_reasoning_pin_note,
@@ -581,7 +582,7 @@ class _RecoveryLadderMixin:
                 try:
                     response = create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
-                        response = consume_stream(response, expected_choices=candidate.get("n", 1),
+                        response = consume_stream(stream_answered(response), expected_choices=candidate.get("n", 1),
                                                   responses=responses_route(target), opencode_go=request.opencode_go,
                                                   started_mono=t_dispatch)
                     else:
@@ -627,6 +628,7 @@ class _RecoveryLadderMixin:
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
                 mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
+                mark_kimi_attempt(exc, target)  # likewise by Kimi Code's documented messages
                 note_wire_send_failed()
                 raise
 
@@ -642,7 +644,7 @@ class _RecoveryLadderMixin:
                 current_candidate, current_failure, current_response = candidate, failure, response
                 signature_used, role_order, shed_info = False, None, None
                 for _ in range(8):
-                    role_send, shed_send = False, False
+                    role_send, shed_send, standard = False, False, False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
                         retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
@@ -656,6 +658,7 @@ class _RecoveryLadderMixin:
                         if _is_provider_policy_refusal(current_failure):
                             raise current_failure
                         retry_kwargs = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
+                        standard = retry_kwargs is not None and is_processing_refusal(current_failure)  # its Standard retry
                         if retry_kwargs is None and not signature_used:
                             retry_kwargs = self._openrouter_signature_retry_kwargs(target, current_candidate, current_failure)
                             signature_used = retry_kwargs is not None
@@ -669,7 +672,8 @@ class _RecoveryLadderMixin:
                             raise current_failure
                     current_candidate = retry_kwargs
                     try:
-                        current_response, current_failure = _send(retry_kwargs), None
+                        with standard_retry_send(standard):
+                            current_response, current_failure = _send(retry_kwargs), None
                     except UsageAccountingError:
                         raise
                     except Exception as retry_exc:
@@ -708,7 +712,8 @@ class _RecoveryLadderMixin:
                     standard = plan_next_wire_retry(kwargs, error=exc, target=target, processing_only=True)
                     if standard is None:
                         raise
-                return _send(standard)
+                with standard_retry_send():
+                    return _send(standard)
             except Exception as exc:
                 role_order_refused(target, sent[0], exc)  # marks a one-send scope's refusal, grants nothing
                 self._pop_effort_clamp_disclosure()
@@ -806,7 +811,7 @@ class _RecoveryLadderMixin:
                 try:
                     response = await create_fn(**candidate, **({"timeout": timeout} if timeout is not None else {}))
                     if candidate.get("stream"):
-                        response = await consume_stream_async(response, expected_choices=candidate.get("n", 1),
+                        response = await consume_stream_async(stream_answered(response), expected_choices=candidate.get("n", 1),
                                                               responses=responses_route(target), opencode_go=request.opencode_go,
                                                               started_mono=t_dispatch)
                     else:
@@ -849,6 +854,7 @@ class _RecoveryLadderMixin:
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
                 mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
+                mark_kimi_attempt(exc, target)  # likewise by Kimi Code's documented messages
                 note_wire_send_failed()
                 raise
 
@@ -863,7 +869,7 @@ class _RecoveryLadderMixin:
                 current_candidate, current_failure, current_response = candidate, failure, response
                 signature_used, role_order, shed_info = False, None, None
                 for _ in range(8):
-                    role_send, shed_send = False, False
+                    role_send, shed_send, standard = False, False, False
                     if current_failure is None:
                         body = _response_body_error(self, current_response, for_retry=True)
                         retry_kwargs = plan_next_wire_retry(current_candidate, error=body, body_error=True, target=target)
@@ -877,6 +883,7 @@ class _RecoveryLadderMixin:
                         if _is_provider_policy_refusal(current_failure):
                             raise current_failure
                         retry_kwargs = plan_next_wire_retry(current_candidate, error=current_failure, target=target)
+                        standard = retry_kwargs is not None and is_processing_refusal(current_failure)  # its Standard retry
                         if retry_kwargs is None and not signature_used:
                             retry_kwargs = self._openrouter_signature_retry_kwargs(target, current_candidate, current_failure)
                             signature_used = retry_kwargs is not None
@@ -890,7 +897,8 @@ class _RecoveryLadderMixin:
                             raise current_failure
                     current_candidate = retry_kwargs
                     try:
-                        current_response, current_failure = await _send(retry_kwargs), None
+                        with standard_retry_send(standard):
+                            current_response, current_failure = await _send(retry_kwargs), None
                     except UsageAccountingError:
                         raise
                     except Exception as retry_exc:

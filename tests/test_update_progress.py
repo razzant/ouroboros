@@ -811,7 +811,7 @@ def test_a_deferred_boot_is_this_serving_generations_status_fact_until_it_stops_
 
     monkeypatch.setattr(progress, "_boot_deferred", [])
     monkeypatch.setattr(progress, "notify_changed", lambda: None)
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: {"managed": True, "available": False})
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {"managed": True, "available": False})
     monkeypatch.setattr(update_letter, "runtime_status", lambda status: status)
     monkeypatch.setattr(update_letter, "project_letter_for_panel", lambda status: None)
 
@@ -850,7 +850,7 @@ def real_marker(isolated_progress, tmp_path, monkeypatch):
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", data)
     monkeypatch.setattr(update_merge, "active_update_tx", _ACTIVE_UPDATE_TX)
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: {
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {
         "managed": True, "available": False, "current_sha": _BASE, "latest_sha": "", "update_channel": "stable"})
     monkeypatch.setattr(update_letter, "runtime_status", lambda status: status)
     monkeypatch.setattr(update_letter, "project_letter_for_panel", lambda status: None)

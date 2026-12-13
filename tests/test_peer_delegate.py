@@ -17,7 +17,7 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import delegate_custody_current as current
 from ouroboros import execution_domain as domain
-from ouroboros import peer_links
+from ouroboros import peer_link_store, peer_links
 from ouroboros.gateways import claudexor as wire
 from ouroboros.gateways import peer as peerwire
 from ouroboros.tools import peer_delegate
@@ -97,7 +97,7 @@ class FakeReceiver:
 @pytest.fixture
 def link(tmp_path):
     """A real outgoing link of this installation: its secret in its owner-only file under the data root."""
-    peer_links._write_secret(tmp_path, LINK_ID, SECRET)
+    peer_link_store._write_secret(tmp_path, LINK_ID, SECRET)
     return peer_links.OutgoingLink(link_id=LINK_ID, place_id=PLACE_ID, peer_url="http://127.0.0.1:47231",
                                    peer_label="Velm", peer_install_id="install-b", own_install_id="install-a",
                                    drive_root=str(tmp_path))
@@ -302,21 +302,27 @@ def test_a_question_waits_on_user_and_the_same_answer_is_the_same_letter(ctx, re
     assert again["receipt"] == answered["receipt"] and len(receiver.posts) == posts
 
 
-def test_an_answer_whose_words_are_refused_sends_nothing(ctx, receiver, monkeypatch):
+@pytest.mark.parametrize("typed", [False, True], ids=["boundary_text", "safety_refusal"])
+def test_an_answer_whose_words_are_refused_sends_nothing(ctx, receiver, monkeypatch, typed):
     """The answer's exact words meet the link's words boundary before any wire call: refused, no answer letter
-    leaves, its bytes are not pinned and the question stays open for another answer."""
+    leaves, its bytes are not pinned and the question stays open for another answer. The Safety reading's own
+    refusal keeps its typed ``SAFETY_RETURNED`` (whole delivery, kept at a fold); other refusals keep theirs."""
     from ouroboros.delegate_interactions import _delegate_answer
+    from ouroboros.safety_records import SafetyRefusal
 
     seen: list = []
 
     def refuse(_ctx, entry, interaction_id, answers):
         seen.append((entry.engine_ref, interaction_id, answers))
-        return "⚠️ SAFETY_RETURNED: not run. (a fictional reading)"
+        text = "⚠️ SAFETY_RETURNED: not run. (a fictional reading)"
+        return SafetyRefusal(text) if typed else text
     monkeypatch.setattr("ouroboros.peer_letters.answer_refusal", refuse)
     run_id = _call(ctx, place_id=PLACE_ID, text="ask me")["run_id"]
     receiver.letters[run_id].update(state="needs_input", question={"question_id": "q1", "text": "which?"})
     posts = len(receiver.posts)
-    out = json.loads(_delegate_answer(ctx, run_id, "q1", [{"question_id": "q1", "free_text": "the secret path"}]).text)
+    result = _delegate_answer(ctx, run_id, "q1", [{"question_id": "q1", "free_text": "the secret path"}])
+    assert (result.code == "SAFETY_RETURNED") is typed, result.code
+    out = json.loads(result.text)
     assert (out["status"], out["reason"]) == ("refused", "answer_words_refused"), out
     assert out["detail"] == "⚠️ SAFETY_RETURNED: not run. (a fictional reading)", "this side's refusal alone"
     assert len(receiver.posts) == posts and "answers" not in receiver.letters[run_id], "nothing left"
@@ -555,7 +561,8 @@ def test_a_letter_through_the_real_receiver_of_a_second_installation(tmp_path, m
                                                    [{"question_id": question["question_id"], "free_text": "/tmp"}]).text)
         assert answered["status"] == "delivered", answered
         (letter_tool, letter), answer = reads  # the letter read once as sent, the answer once as words there
-        assert answer == ("place_reply", {"text": "/tmp", "place_id": pair.place_a}), reads
+        assert answer == ("place_reply", {"text": "/tmp", "place_id": pair.place_a, "link_id": pair.link_id,
+                                          "publication_id": answered["receipt"]["letter_id"]}), reads
         assert letter_tool == "delegate_to_ouroboros" and "letter_id" not in letter, letter
         assert (letter["text"], letter["cost_ceiling_usd"], letter["place_id"], letter["link_id"]) == (
             "Count the files in /tmp.", 0.5, pair.place_a, pair.link_id), letter
@@ -1308,7 +1315,7 @@ def test_peer_answer_durable_sha256_pin_before_post_and_recovery(ctx, tmp_path, 
     bad_row = json.loads(_delegate_answer(ctx, run_id, "q-pin", [{"question_id": "q-other", "free_text": "wrong"}]).text)
     assert (bad_row["status"], bad_row["host_code"]) == ("rejected", AGENT_FAULT_CODE), bad_row
 
-    tok_file = peer_links.token_path(tmp_path, LINK_ID)
+    tok_file = peer_link_store.token_path(tmp_path, LINK_ID)
     saved_tok = tok_file.read_bytes()
     tok_file.unlink()
     no_key = json.loads(_delegate_answer(ctx, run_id, "q-pin", [{"question_id": "q-pin", "free_text": "draft-2"}]).text)
@@ -1981,7 +1988,7 @@ def test_real_receiver_confirmed_answer_and_cached_observer_link_state_changes(t
             import hashlib
             reply_id = "reply-" + hashlib.sha256(f"{run_id}\0{qid}\0linux-arm64".encode("utf-8")).hexdigest()[:32]
             with acting_as(pair.root_b):
-                receipt = peer_links.reply_receipt(pair.root_b, pair.link_id, reply_id)
+                receipt = peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply_id)
                 assert receipt is not None and receipt.get("delivered") is True and receipt.get("msg_id"), receipt
                 assert owner_mailbox.place_event_retained(pair.root_b, b_task_id, receipt["msg_id"]) is True
 
@@ -2472,7 +2479,7 @@ def test_mailbox_failure_distinguishes_reserved_from_confirmed_and_delegate_answ
         reply_id = first["pinned_letter_id"]
         assert pair.row(run_id)["peer_questions"][qid]["state"] == peer_letters.QUESTION_RESERVED
         with acting_as(pair.root_b):
-            assert peer_links.reply_receipt(pair.root_b, pair.link_id, reply_id)["delivered"] is False
+            assert peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply_id)["delivered"] is False
         assert client.get(f"/api/letters/{reply_id}", headers=pair.headers()).status_code == 404
         target_status = client.get(f"/api/letters/{run_id}", headers=pair.headers()).json()
         assert target_status["state"] == "needs_input" and target_status["question"]["delivery_state"] == "reserved"

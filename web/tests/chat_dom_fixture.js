@@ -117,6 +117,7 @@ export class ElementStub {
     getAttribute(name) { return this.attributes.get(name) || ''; }
     removeAttribute(name) { this.attributes.delete(name); }
     hasAttribute(name) { return this.attributes.has(name); }
+    scrollBy(x, y) { this.scrollTop += (typeof x === 'object' ? x?.top : y) || 0; }
     appendChild(node) { return this.insertBefore(node, null); }
     // As in a browser, each string becomes one text node, mounted in the given order.
     append(...nodes) { nodes.forEach((node) => this.appendChild(typeof node === 'string' ? new TextStub(node) : node)); }
@@ -194,20 +195,78 @@ export class ElementStub {
         if (selector === '.page.active' && this.classList.contains('page') && this.classList.contains('active')) return this;
         return this.parentElement?.closest?.(selector) || null;
     }
-    getBoundingClientRect() { return { top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20 }; }
+    // Every box is drawn the same (20 px high, the feed's too, for its 400 px client height) at any scroll, but the rows of
+    // a feed laid out (layOut): a scroll since moves them by as much, in its drawn px.
+    getBoundingClientRect() {
+        const rect = { top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20 };
+        const laid = this.ownerDocument?.laidOut;
+        if (!laid || laid.feed === this || !laid.feed.contains(this)) return rect;
+        const shift = (laid.feed.scrollTop - laid.top) * rect.height / laid.feed.clientHeight;
+        return { ...rect, top: rect.top - shift, bottom: rect.bottom - shift };
+    }
     getClientRects() { return [this.getBoundingClientRect()]; }
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
     // Like a browser, a disabled button dispatches no click.
     click() { if (!this.disabled) for (const fn of this.listeners.get('click') || []) fn({ target: this }); }
 }
+/** A browser's animation frames. A callback asked for runs after the code that asked has finished, so its handle (never
+ *  0, never reused) is kept by then; a handle given back cancels it; a callback asked for by a frame runs in the next.
+ *  Frames run by themselves once the asking code is done, or when a test runs the next one (`flush`). A page that asks a
+ *  frame from every frame fails loudly instead of holding the test's thread. The frames of a page taken down
+ *  (`restoreDom`) are dropped, as a browser drops an unloaded document's. A callback's error is reported once the
+ *  frame's other callbacks have run. */
+export function frameQueue(limit = 100) {
+    const waiting = new Map();
+    let last = 0, queued = false, chained = 0;
+    const flush = () => {
+        queued = false;
+        let failure = null;
+        for (const id of [...waiting.keys()]) {
+            const fn = waiting.get(id);
+            if (!fn) continue;  // cancelled by a callback before it in this frame
+            waiting.delete(id);
+            try { fn(performance.now()); } catch (error) { failure ??= error; }
+        }
+        if (failure) throw failure;
+    };
+    // Frames running by themselves run back to back until the test's thread is free again (a task later).
+    const due = () => {
+        if (!queued) return;
+        if (chained++ === 0) setImmediate(() => { chained = 0; });
+        if (chained > limit) {
+            waiting.clear(); queued = false;
+            throw new Error(`the page asked for a frame from each of ${limit} frames`);
+        }
+        flush();
+    };
+    return {
+        request(fn) {
+            waiting.set(++last, fn);
+            if (!queued) { queued = true; queueMicrotask(due); }
+            return last;
+        },
+        cancel(id) { waiting.delete(id); },
+        flush,
+        drop() { waiting.clear(); queued = false; },
+        get size() { return waiting.size; },
+    };
+}
+/** Lays the rows of `feed` out where they are drawn now: a scroll since moves them by as much, as a browser draws what it
+ *  scrolls. Without it a reader's scroll reads to the reading owner as the rows moving, taken back as any. */
+export function layOut(feed) { feed.ownerDocument.laidOut = { feed, top: feed.scrollTop }; }
+let installed = null;  // the frames of the page installDom stands up
+/** The standing page's next frame: what a test reads after it is what that frame painted. */
+export function nextFrame() { installed?.flush(); }
 export function installDom(fetchImpl = async () => ({ ok: true, json: async () => ({ active_direct_turns: [] }) })) {
     const prior = {
         document: globalThis.document, window: globalThis.window,
         sessionStorage: globalThis.sessionStorage, localStorage: globalThis.localStorage, fetch: globalThis.fetch,
         ResizeObserver: globalThis.ResizeObserver,
-        requestAnimationFrame: globalThis.requestAnimationFrame,
+        requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
         getComputedStyle: globalThis.getComputedStyle,
     };
+    const frames = installed = frameQueue();
+    Object.defineProperty(prior, 'frames', { value: frames });  // not copied back by restoreDom: its frames are dropped
     const document = {
         byId: new Map(), hidden: false, activeElement: null,
         createElement(tag) { return new ElementStub(tag, document); },
@@ -259,7 +318,11 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     globalThis.window = {
         document, location: { href: 'http://local/' }, history: { replaceState() {} },
         addEventListener() {}, removeEventListener() {}, dispatchEvent() {},
-        getSelection: () => null, innerHeight: 800, CSS: { escape: (value) => value },
+        // An engine that supports what the page asks. This stub has no layout (every box is drawn the same at any scroll):
+        // the reading owner, which keeps the reader's place in every engine (chat_reading_position.js), reads a row's place
+        // as where it is drawn plus the scroll, so a test whose reader scrolls a feed with a place kept lays it out first.
+        getSelection: () => null, innerHeight: 800, CSS: { escape: (value) => value, supports: () => true },
+        requestAnimationFrame: frames.request, cancelAnimationFrame: frames.cancel,
     };
     globalThis.sessionStorage = {
         getItem: (key) => storage.get(key) || null,
@@ -270,10 +333,13 @@ export function installDom(fetchImpl = async () => ({ ok: true, json: async () =
     globalThis.localStorage = memoryStorage();
     globalThis.fetch = fetchImpl;
     globalThis.ResizeObserver = ResizeObserverStub;
-    globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
-    return { prior, mount };
+    globalThis.requestAnimationFrame = frames.request;
+    globalThis.cancelAnimationFrame = frames.cancel;
+    return { prior, mount, frames };
 }
 export function restoreDom(prior) {
+    prior.frames?.drop();
+    if (installed === prior.frames) installed = null;
     Object.assign(globalThis, prior);
 }
 

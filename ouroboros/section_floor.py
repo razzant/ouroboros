@@ -1,4 +1,4 @@
-"""Host section views and exact source retention; memory_floor alone selects the steps.
+"""Host section views, exact source retention and required-book yields.
 
 Captures use existing task source handles and their retention/promotion lifecycle,
 not a second context-view store or cleanup loop. Unknown producers stay whole.
@@ -11,10 +11,32 @@ import math
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
-from ouroboros.context_layout import GLOBAL_NAVIGATION, TIER0_ALWAYS_FULL
+from ouroboros.context_layout import GLOBAL_NAVIGATION, INDEX_STEPS, TIER0_ALWAYS_FULL
 
 log = logging.getLogger(__name__)
 PROTECTED = TIER0_ALWAYS_FULL
+
+# What a receipt's ``start_room`` names when a Nano start's held-forward rooms, not its window, took the section.
+NANO_RESERVES_ROOM = "nano reserves"
+
+# Optional references stay whole beside tellings, subject to the owned Nano start's reserves.
+OPTIONAL_STEPS = ("design_bible",)
+# The resident Body Map where a frame may step it down to its parts and addresses (``context_layout.body_map_section``:
+# every frame but the owner's Max, which holds it whole). One order in every frame below Max (BIBLE P1; ``map_test``):
+# whole wherever every memory item of that frame stands at a telling or better beside it, at its parts before the
+# frame's limit would put any item below one; never for a target, a desired work room or a requested saving that my
+# memory at its tellings can pay (#3649, the owner's "keep both maps whole"). A cold return keeps the parts list it
+# held, retaining the current full Map when a chapter changed (``replay_book_maps``). A directly required handbook's
+# first request that cannot go out takes it after the optional maps (owner 23.11.2026, 1; ``yield_for_book``).
+BOOK_MAPS = ("body_map",)
+
+
+def reserve_memory_section(section: Union[str, HostSection]) -> bool:
+    """Memory carried in an owned Nano start; a report family can keep its ordinary inventory address."""
+    name = getattr(section, "report_family", "") or getattr(section, "section_id", section)
+    return name.startswith("held_note:") or name in (
+        "identity", "scratchpad", "memory_marks", "shared_understanding", "owner_rules", "project_workpad",
+        *INDEX_STEPS, "story", "room", "program")
 
 
 @dataclass(frozen=True, eq=False, repr=False)
@@ -90,11 +112,12 @@ def labelled_section(section: str, label: Callable[[str], str]) -> str:
 def relocated_text(section: HostSection, reader: str, *, start_room: Union[bool, str] = False) -> str:
     """``start_room``: the step paid this start's allowance while the physical window held the whole request;
     a mode name says the owner's budget for that mode framed it, ``True`` the start's own room. An empty ``reader``:
-    this actor can open no pointer (``memory_floor.OPTIONAL_STEPS`` alone step so), and the section keeps only its
+    this actor can open no pointer (``OPTIONAL_STEPS`` alone step so), and the section keeps only its
     heading and that it is unavailable to this actor: no path or reading instruction it could not follow. A reader
     that is the section's own (``section.reader``: no capture was retained for this actor) is named as the book's
     entry, beside the addresses above that hold each part's opening."""
-    soft = f"the owner's {start_room.capitalize()} mode budget" if isinstance(start_room, str) else "this start's room"
+    soft = ("the rooms a Nano start holds for memory and work" if start_room == NANO_RESERVES_ROOM else
+            f"the owner's {start_room.capitalize()} mode budget" if isinstance(start_room, str) else "this start's room")
     bound = f"{soft}, not for the physical window" if start_room else "the physical window"
     if not reader:
         heading = next((line for line in section.full_text.splitlines() if line.startswith("## ")), section.section_id)
@@ -132,6 +155,114 @@ def section_views(sections: Iterable[HostSection], receipts: Iterable[Mapping]) 
     rows = {row["section_id"]: row for row in receipts}  # a receipt without the flag renders as recorded before it
     return {part.section_id: text for part in sections if part.section_id in rows
             if (text := part.view_for_receipt(rows[part.section_id], rows)) is not None}
+
+
+def tokens_of(chars: int) -> int:
+    """The host's estimate of a text of ``chars`` JSON-escaped characters inside a request (``view_tokens``)."""
+    return max(1, (chars + 5) // 4) if chars else 0
+
+
+def view_tokens(text: str) -> int:
+    """The host's estimate of a text inside a request: its JSON-escaped characters / 4."""
+    from ouroboros.memory_view import json_chars
+
+    return tokens_of(json_chars(str(text))) if text else 0
+
+
+def address_section(part, receipts, addressed, *, root, task_id, retain=None, start_room=False):
+    """Take one host section to its shorter view, its full text retained behind a pointer; for an actor with no
+    reader of a retained text (``root`` empty) the Body Map is pointed at its own source (``HostSection.reader``) and
+    an optional attachment keeps only its heading, named unavailable to this actor (``relocated_text``).
+    ``start_room``: what the step paid when not the physical window (``memory_floor._host_steps``). Returns tokens saved; 0 where
+    the capture failed (the section stays whole) or the shorter view saves nothing."""
+    if part.operative_view is None or len(part.operative_view) >= len(part.full_text):
+        return 0
+    row = {"section_id": part.section_id, "source_ref": None, "reader": part.reader if part.section_id in BOOK_MAPS else ""}
+    if root and task_id:
+        try:
+            row = (retain or retain_section)(part, root=root, task_id=task_id)
+        except (OSError, ValueError):
+            log.warning("Host section capture unavailable; keeping %s whole", part.section_id, exc_info=True)
+            return 0
+    short = relocated_text(part, row["reader"], start_room=start_room)
+    saved = view_tokens(part.full_text) - view_tokens(short)
+    if saved <= 0:
+        return 0
+    addressed[part.section_id] = short
+    receipts.append({**row, "tokens_saved": saved, **({"start_room": start_room} if start_room else {})})
+    return saved
+
+
+def optional_for_book(sections, receipts, *, root, task_id, retain=None):
+    """A start whose directly required handbook would not fit beside its view: each optional attachment takes its map
+    for the window, once, so the admission check runs again on a request no optional attachment holds whole."""
+    receipts, addressed = list(receipts), section_views(sections, receipts)
+    for part in sections:
+        if part.section_id in OPTIONAL_STEPS and part.section_id not in addressed:
+            address_section(part, receipts, addressed, root=root, task_id=task_id, retain=retain)
+    return receipts
+
+
+def yield_for_book(sections, receipts, core, *, retain=None, maps=False):
+    """A required handbook's first request that cannot go out: ``receipts`` with its next yield, or None when none is
+    left. Every optional attachment takes its map first (``optional_for_book``); then, with ``maps`` (an unread
+    integrating Low start), the Body Map at its parts beside its retained full text (owner 23.11.2026, 1). Memory,
+    mode, schemas, reserves and the book stay as chosen."""
+    root, task_id = core.section_root, core.section_task_id
+    stepped = optional_for_book(sections, receipts, root=root, task_id=task_id, retain=retain)
+    if len(stepped) == len(receipts) and maps:
+        stepped = lowered_maps(sections, core, stepped, retain=retain)
+    return stepped if len(stepped) > len(receipts) else None
+
+
+def lowered_maps(sections, core, receipts, *, retain=None):
+    """``receipts`` with the Body Map at its parts and addresses beside its retained full text: the step a measured
+    recount takes before any of my memory goes below a telling (BIBLE P1), all the ``books`` rung of a refusal has to
+    give, a refused first send's lowered frame, and a required handbook's last yield. A start's own frame decides
+    by ``map_test``. Unchanged where the Map has no shorter form here or this actor has neither a reader of a
+    retained text nor the Map's own source reader; a failed capture keeps the Map whole."""
+    root, task_id = core.section_root, core.section_task_id
+    stepped, addressed = list(receipts), section_views(sections, receipts)
+    for name in BOOK_MAPS:
+        part = next((part for part in sections if part.section_id == name), None)
+        if part is not None and name not in addressed and (root and task_id or part.reader):
+            address_section(part, stepped, addressed, root=root if task_id else "", task_id=task_id, retain=retain)
+    return stepped
+
+
+def replay_book_maps(sections, saved, core, *, retain=None):
+    """The parts list a cold return's Low projection or accepted Low view held (``held_notes.restored_capture``).
+    An unchanged Map reuses its verified retained source without writing; when its text changed (or its handle is
+    absent here), the current full Map is retained behind a fresh reader so the short list points to the current Map."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    root, task_id = core.section_root, core.section_task_id
+    maps = {part.section_id: part for part in sections
+            if part.section_id in BOOK_MAPS and part.operative_view is not None and len(part.operative_view) < len(part.full_text)}
+    kept, seen = [], set()
+    for row in saved.get("book_maps", ()) if root and task_id else ():
+        name = row.get("section_id") if isinstance(row, Mapping) and not row.get("predicted") else None
+        if name not in maps or name in seen:
+            continue
+        part, expected, current = maps[name], predicted_section(maps[name]), None
+        if retain is None and (row.get("source_ref"), row.get("reader")) == (expected["source_ref"], expected["reader"]):
+            try:
+                read_actor_source_bytes(root, task_id, row["source_ref"])
+                current = {"section_id": name, "source_ref": row["source_ref"], "reader": row["reader"]}
+            except (OSError, ValueError):
+                current = None
+        if current is None:
+            try:
+                current = (retain or retain_section)(part, root=root, task_id=task_id)
+            except (OSError, ValueError):
+                log.warning("Book map replay capture unavailable; keeping %s whole", name, exc_info=True)
+                continue
+        start_room = row.get("start_room", False)
+        tokens = view_tokens(part.full_text) - view_tokens(relocated_text(part, current["reader"], start_room=start_room))
+        if tokens > 0:
+            seen.add(name)
+            kept.append({**current, "tokens_saved": tokens, **({"start_room": start_room} if start_room else {})})
+    return kept
 
 
 def render_sections(sections: Iterable[HostSection], fallback: str, addressed: Mapping[str, str]) -> str:

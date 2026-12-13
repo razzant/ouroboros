@@ -63,7 +63,7 @@ Non-trivial changes patch cases, solve their class or build speculative framewor
 
 ### Pricing and admission
 
-Never add static model-price tables, prefix tariffs or numeric fallbacks—they go stale silently. Keep `cost=None` and `cost_final=false` until a live exact-route source answers; unknown price is neither free nor an admission veto, while known budget limits bind (`pricing.py`, `llm_pricing.py`, `tests/test_pricing.py`, `tests/test_budget_limits.py`; ARCHITECTURE §6 "Budget tracking").
+Never add static model-price tables, prefix tariffs or numeric fallbacks—they go stale silently. Keep `cost=None` and `cost_final=false` until a live exact-route source answers; the one owner-set exception is `OUROBOROS_MANUAL_PRICING` (`ouroboros/manual_pricing.py`): a tariff the owner wrote for a route no catalog prices, selected by its most specific key (`kind@name::model`, then `kind::model`, then any other key, a literal full model id: `openai/gpt-x` never prices the direct `openai::gpt-x`; an invalid selected entry stays unknown) and pinned to each physical attempt, so reservation, settlement and Costs read one tariff; never a search leg. Unknown price is neither free nor an admission veto, while known budget limits bind (`pricing.py`, `llm_pricing.py`, `tests/test_pricing.py`, `tests/test_budget_limits.py`; ARCHITECTURE §6 "Budget tracking").
 
 ### Anti-pattern: content-derived identity for host-minted records
 
@@ -103,7 +103,7 @@ Guards: `tests/test_image_capability_contract.py` keeps images for unseen models
 
 Where to look under `ouroboros/`:
 
-- Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`); QwenCloud's region, token, effort and quota rules (`qwencloud.py`).
+- Requests: [image contracts](../IMAGE_GENERATION.md#direct-api-contracts) (`tools/imagegen.py`, `gateways/image_api.py`), DeepSeek Search query limits (`gateways/search_api.py`), schema ceilings (`provider_models.py`). A shared Go session ID mixes conversations (`opencode_go.py`); QwenCloud's region, token, effort and quota rules (`qwencloud.py`); Kimi Code's client identity, quota words and tool-schema projection (`kimi_code.py`).
 - Cost and turn state: cache boundaries (`llm_attempt.py`), shared Codex prefixes with per-conversation turn state (`llm_claudexor.py`), live tariffs for cost and budget accounting (`pricing.py`, `llm_pricing.py`).
 - Effort and history: tier maps (`provider_models.py`), forced calls that fail with thinking (`llm_openai_compatible.py`), prefix changes that retire signed reasoning (`transcript_prefix.py`), sealed cross-provider replay (`reasoning_artifacts.py`).
 - Routing and choices: filtering can narrow failover (`llm_routing.py`); stale Ultra support can hide or send a tier (`transport_custody.py`). ID aliases and migration of retired defaults must preserve saved choices (`provider_models.py`, `server_runtime.py`).

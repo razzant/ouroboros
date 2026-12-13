@@ -758,16 +758,18 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # all six Nano maps and all external MCP instructions remain byte-identical.
 # Rolled Main's three Low/Max maps for skill discovery/adoption: updated cold descriptions of skill_search and
 # skill_install (helper maps, all six Nano maps, and all external MCP instructions remain byte-identical).
+# Rolled Main's three Low/Max maps for a video, audio or PDF original (owner, 2026-12-10): vlm_query's cold
+# description names those files and where their bytes go, in its earlier length; nothing else changed.
 BASE_MAPS = {
-    "main": ("35495d0b16272a40030857f86e1e8dac7cd039e331735fe0404e22bbd8a2b423",
+    "main": ("020b84be36f4d2c179e5846e99d721098a879613306669a3d89e33a27e720780",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("0e214d09f8eb48931410b1ecce9056d5a44cc04f82a888e84fe6c4123ffef8e8",
+    "main without list_available_tools": ("5a7efbea986e6076b2a363ddd6c113a804f895c525a47004d9d77cfa4cb484cb",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("c6d8303df126a59341ce9d57426d6b8eaca6a81169b8b3bf076db81b82ad4ede",
+    "main without enable_tools": ("de3c5cee22dcfe789d7819797794140a1d283f32eaf1fafa44969329aa2428c3",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),

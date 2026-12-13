@@ -272,16 +272,18 @@ def test_probe_traversal_is_unavailable_not_probed(tmp_path):
 # --- v6.57.0 (1.2): refused_out_of_scope + observation on read-only roots -------
 
 
-def test_observe_refused_out_of_scope_is_not_failure(tmp_path):
+def test_observe_refused_out_of_scope_is_not_failure(tmp_path, monkeypatch):
     """An artifact_observation on a path outside the observable roots is a POLICY
     refusal (refused_out_of_scope), NOT a fail — it must not raise has_failures."""
     from ouroboros.outcomes import build_verification_ledger
     from ouroboros.tools.verify import _observe_artifacts
 
     ctx, _work = _ctx(tmp_path)
-    status, detail = _observe_artifacts(ctx, ["/etc/shadow"])
-    assert status == "refused_out_of_scope"
-    assert "refused" in detail
+    status, detail = _observe_artifacts(ctx, [str(ctx.drive_root / "settings.json")])
+    assert status == "refused_out_of_scope" and "refused" in detail
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    jailed_status, jailed_detail = _observe_artifacts(ctx, ["/etc/shadow"])
+    assert jailed_status == "refused_out_of_scope" and "refused" in jailed_detail
 
     led = build_verification_ledger(
         task={"id": "t", "task_contract": {}},

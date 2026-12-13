@@ -17,7 +17,7 @@ fake_route = _route_fixture
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_checkpoint_cause_survives_cleanup_and_clears_unsent_token(cleanup_fails):
-    state = {"pending_invocation_id": "invocation"}
+    state = {"pending_invocation_id": "invocation", "service_gap": "scratch_unavailable"}  # the gap goes with it
     primary = TimeoutError("review state unavailable (reason=permission, errno=13)")
     primary.reported_cause = '{"reason":"permission","errno":13}'
     cleanup_calls = []

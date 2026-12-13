@@ -331,49 +331,66 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
         page.locator('[data-mobile-nav-toggle]').first.click()
     update = page.locator('#update-pill')
     update.wait_for()
-    # The glyph the rail draws for the capsule's state (its words are its name, read but not drawn).
+    # The glyph and line word the capsule draws for its state (owner 8.12, B), its ink the capsule's.
+    notice = page.locator('.update-notice')
     drawn = """el=>{const g=el.querySelector('.update-pill-glyph'),s=g.querySelector('svg').getBoundingClientRect(),
         p=el.getBoundingClientRect(),w=el.querySelector('.update-pill-words').getBoundingClientRect();
-        return {says:g.dataset.says,color:getComputedStyle(g).color,ink:getComputedStyle(el).color,w:s.width,h:s.height,
+        return {says:g.dataset.says,color:getComputedStyle(g).color,ink:getComputedStyle(el.parentElement).color,w:s.width,h:s.height,
             inside:s.left>=p.left&&s.right<=p.right&&s.top>=p.top&&s.bottom<=p.bottom,words:w.width*w.height};}"""
-    # An update on offer is the neutral capsule (owner 22.11: not the crimson) holding the arrow up in the success ink,
-    # the word Update its name (owner 21.11).
-    update.hover()
-    offer, glyph = paint(update), update.evaluate(drawn)
-    assert update.text_content() == 'Update' and offer["bg"] == offer["hover"], offer
+    tone_of = """(el,token)=>{const p=el.appendChild(document.createElement('i'));
+        p.style.backgroundColor=`var(${token})`;const v=getComputedStyle(p).backgroundColor;p.remove();return v;}"""
+    # An update on offer ends the version line as a flat green capsule (owner 8.12, B): the arrow up and the word
+    # Update in the success ink, the button bodiless on the capsule's fill, nothing standing on a shadow.
+    page.mouse.move(0, 0)
+    offer, body, glyph = paint(update), paint(notice), update.evaluate(drawn)
+    assert update.text_content() == 'Update' and offer["bg"] == "rgba(0, 0, 0, 0)" and offer["shadow"] == "none", offer
+    assert body["bg"] == notice.evaluate(tone_of, '--tone-green') and body["shadow"] == "none", body
+    assert body["radius"] == "999px" and body["color"] == offer["ok"], body
+    borderless(body)
     assert glyph["says"] == 'offer' and glyph["color"] == offer["ok"] and glyph["inside"], glyph
-    assert glyph["w"] == glyph["h"] == 16 and glyph["words"] <= 1, ('a drawn glyph, its words unseen', glyph)
-    results["update-offer"] = {**offer, "glyph": glyph}
-    # The shared button states and the pill's palette: neutral, the owner's amber (local changes) and the failure's red,
-    # whose glyph takes the tone's ink. A confirmed success has no capsule (owner 1B), so no green tone is drawn for it.
-    results["update"] = button_states(page, update)
-    for tone, token in [('neutral', '--surface-capsule'), ('warn', '--tone-amber'), ('error', '--tone-red')]:
-        update.evaluate('(el,tone)=>el.dataset.tone=tone', tone)
+    assert glyph["w"] == glyph["h"] == 16 and glyph["words"] > 1, ('a drawn glyph beside its word', glyph)
+    results["update-offer"] = {**offer, "body": body, "glyph": glyph}
+    # Each tone's fill and its hover's, the word and glyph in the tone's ink; a press answers with colour, focus is
+    # the one ring, and no state changes the capsule's height or gives it a shadow.
+    for tone, rest_token, hover_token in [('ok', '--tone-green', '--tone-green-hover'),
+                                          ('warn', '--tone-amber', '--tone-amber-hover'),
+                                          ('error', '--tone-red', '--tone-red-hover'),
+                                          ('neutral', '--status-neutral-bg', '--tone-quiet-deep')]:
+        notice.evaluate('(el,tone)=>el.dataset.tone=tone', tone)
+        page.mouse.move(0, 0)
+        rest = paint(notice)
         update.hover()
-        value = paint(update)
-        expected = update.evaluate("""(el,token)=>{const p=el.appendChild(document.createElement('i'));
-            p.style.backgroundColor=`var(${token}-hover)`;const v=getComputedStyle(p).backgroundColor;p.remove();return v;}""", token)
-        assert value["bg"] == expected, (tone, value, expected)
-        if tone != 'neutral':
-            toned = update.evaluate(drawn)
-            assert toned["color"] == toned["ink"] != offer["ok"], (tone, toned)
-        results["update-" + tone] = value
-    update.evaluate("el=>{el.dataset.tone='neutral';el.classList.add('has-local');}")
-    results["update-local"] = paint(update)
-    assert results["update-local"]["bg"] == results["update-warn"]["bg"]
-    update.evaluate("el=>{el.dataset.tone='error';}")
-    assert paint(update)["bg"] == results["update-error"]["bg"]
-    # Exercise the current controller as well as its palette: real stage/outcome refreshes keep the shared button
-    # material, a failed or unconfirmed outcome keeps its close, and a confirmed success draws no capsule at all while
-    # the panel retains its record.
-    for outcome, text, tone in [('', 'Checking update…', 'neutral'),
-                                ('unknown', 'Update outcome unconfirmed', 'neutral'),
-                                ('failed', 'Update failed', 'error')]:
+        hover = paint(notice)
+        assert rest["bg"] == notice.evaluate(tone_of, rest_token), (tone, rest)
+        assert hover["bg"] == notice.evaluate(tone_of, hover_token), (tone, hover)
+        toned = update.evaluate(drawn)
+        assert toned["color"] == toned["ink"] == rest["color"], (tone, toned)
+        for state in (rest, hover):
+            assert state["shadow"] == "none" and state["height"] == pytest.approx(body["height"], abs=0.1), (tone, state)
+            assert paint(update)["contrast"]["ratio"] >= 4.5, (tone, paint(update))
+        results["update-" + tone] = {"rest": rest, "hover": hover}
+    page.mouse.down()
+    pressed = paint(notice)
+    page.mouse.move(0, 0)
+    page.mouse.up()
+    assert "brightness" in pressed["filter"] and pressed["shadow"] == "none", pressed
+    page.evaluate("getSelection().removeAllRanges()")
+    page.keyboard.press("Tab")
+    update.focus()
+    focus = paint(update)
+    assert (focus["outline"], focus["outlineStyle"], focus["outlineColor"]) == ("2px", "solid", focus["focus"]), focus
+    notice.evaluate("el=>{el.dataset.tone='ok';}")
+    # Exercise the current controller as well as its palette: real stage/outcome refreshes keep the flat capsule,
+    # a failed or unconfirmed outcome keeps its close, and a confirmed success draws no capsule at all while the panel
+    # retains its record.
+    for outcome, word, title, tone in [('', 'Updating…', 'Checking the update and dependencies…', 'neutral'),
+                                       ('unknown', 'Unclear', 'The last update outcome is unconfirmed.', 'neutral'),
+                                       ('failed', 'Failed', 'The update did not complete.', 'error')]:
         update_status['update_progress'] = {'operation_id': 'material-proof',
             'active': not outcome, 'stage': 'checking', 'outcome': outcome,
             'concluded_by': 'boot', 'current_generation': True}
         transport.send({'type': 'update_progress_changed'})
-        page.wait_for_function("text=>document.querySelector('#update-pill')?.textContent===text", arg=text)
+        page.wait_for_function("([w,t])=>{const p=document.querySelector('#update-pill');return p?.textContent===w&&p?.title?.startsWith(t);}", arg=[word, title])
         assert update.get_attribute('data-tone') == tone
         assert 'has-local' not in (update.get_attribute('class') or '')
         assert page.locator('.update-notice-close').is_visible() == bool(outcome), 'only a concluded outcome offers its close'
@@ -399,7 +416,7 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
     # there changes nothing in the record.
     update_status['update_progress']['outcome'] = 'failed'
     transport.send({'type': 'update_progress_changed'})
-    page.wait_for_function("document.querySelector('#update-pill')?.textContent==='Update failed'")
+    page.wait_for_function("()=>{const p=document.querySelector('#update-pill');return p?.textContent==='Failed'&&p?.title?.startsWith('The update did not complete.');}")
     update.click()
     page.locator('#page-dashboard').wait_for()
     if width == 390:

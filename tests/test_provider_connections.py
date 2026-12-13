@@ -286,6 +286,17 @@ def test_built_in_route_fingerprints_are_byte_identical(subtests, monkeypatch):
             assert reviewer_route(model) == (provider, base_url)
 
 
+def test_a_fixed_endpoint_keeps_one_response_maximum_with_or_without_its_key():
+    # A maximum saved while the key is unavailable (no dispatch URL) governs the send that reaches the fixed URL.
+    from ouroboros.provider_models import AIMLAPI_BASE_URL
+    from ouroboros.response_limits import _response_fingerprint
+
+    for provider, model, url in (("deepseek", "deepseek::deepseek-v4-pro", DEEPSEEK_BASE_URL),
+                                 ("aimlapi", "aimlapi::anthropic/claude-sonnet-5.5", AIMLAPI_BASE_URL)):
+        assert (_response_fingerprint(provider=provider, model=model, base_url="")
+                == _response_fingerprint(provider=provider, model=model, base_url=url))
+
+
 def test_a_named_connection_fingerprints_its_own_endpoint_and_shares_a_fixed_one():
     settings = _settings()
     assert capability_base_url("openai-compatible@vllm::llama", settings) == "https://vllm.example/v1"

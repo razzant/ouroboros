@@ -641,6 +641,40 @@ def test_cyber_pro_keeps_its_judgment_and_states_the_unread_outcome(candidate, m
 
 
 @pytest.mark.parametrize("runtime_mode", ["cyber_pro"], indirect=True)
+@pytest.mark.parametrize("late", ["FAIL", "PASS"])
+def test_going_on_over_a_late_fail_its_row_kept_no_reason_for_is_counted(candidate, monkeypatch, runtime_mode, late):  # noqa: F811
+    """A commit wave the late path settles, whose row kept no override reason (its buyer ended before the gate counted
+    anything), keeps the open-wave reason: an author who goes on over its late FAIL leaves the loud, durable trace
+    (BIBLE P3); over a late PASS nothing is counted."""
+    from ouroboros.review_overrides import COUNTER_REL
+    from ouroboros.review_state import update_state
+    from ouroboros.utils import read_json_dict
+
+    ctx = candidate
+    reference, reviews = _returned_partial(ctx, monkeypatch)
+    update_state(ctx.drive_root, lambda state: [setattr(row, "review_override_reason", "") for row in state.attempts])
+    from ouroboros import review_pause
+    from ouroboros.review_ledger import ledger_root
+
+    left = {"surface": "commit", "task_id": reference["task_id"], "record_id": reference["review_record_id"],
+            "retry_key": "", "attempt": reference["attempt"], "drive_root": str(ctx.drive_root),
+            "canonical_root": str(ledger_root(ctx))}
+    seat = {"surface": "multi_model_review", "slot_id": "critic", "parts": ["change"], "model": "late-model",
+            "status": "responded", "operation_id": "paid-original", "operation_state": "settled",
+            "late_result_pending": False, "raw_text": LATE_CRITICAL if late == "FAIL" else "[]"}
+    settled = review_pause._settle_left_record(left, [seat], final=True)  # the after-end pass's own writers
+    review_pause._close_left_attempt(left, _named_row(ctx, reference), [seat], settled)
+    assert _named_row(ctx, reference).review_override_reason == "review_late_result_pending"
+    before = read_json_dict(ctx.drive_root / COUNTER_REL)
+    head = _head(ctx)
+    landed = git._repo_commit_push(ctx, "Fix amount", review_reference=reference, author_disposition=DECISION)
+    assert _head(ctx) != head and len(reviews) == 1, landed
+    after = read_json_dict(ctx.drive_root / COUNTER_REL)
+    added = (after.get("recent") or [])[len(before.get("recent") or []):]
+    assert [row["block_reason"] for row in added] == (["critical_findings"] if late == "FAIL" else []), after
+
+
+@pytest.mark.parametrize("runtime_mode", ["cyber_pro"], indirect=True)
 def test_cyber_pro_evidence_names_only_a_real_gap_including_one_opened_by_the_tests(candidate, monkeypatch, runtime_mode):  # noqa: F811
     from ouroboros.review_ledger import ledger_root, load_record
 

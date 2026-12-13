@@ -535,6 +535,41 @@ def test_a_second_level_supervisor_is_judged_in_the_ordinary_role_its_chain_runs
     assert not sent()
 
 
+def test_a_main_chat_call_nanny_needs_current_main_chat_consent_for_its_exact_recipient(isolated_runtime):
+    from ouroboros.composer_cognition import MAIN_CHAT_MODEL_KEY, update_project_model_choice
+    from ouroboros.supervisor_route import capture_cognitive_route
+
+    root, call, child = isolated_runtime, 'owner-call', 'nanny-call'
+    metadata = {'execution_transport': {'kind': 'live_conversation'}}
+    parent = {'id': call, 'model': 'openai::gpt-realtime-fixture', 'chat_id': 1, 'metadata': metadata}
+    cfg = _settings(THERE, grants=[_grant('main'), _grant(recipients.MAIN_CHAT_SCOPE)], **{MAIN_CHAT_MODEL_KEY: THERE})
+    _write(cfg)
+    route_choice.capture_lead(parent, root)
+    assert recipients.STARTED_KEY not in metadata and 'lead' not in metadata
+    write_task_result(root, call, 'running', chat_id=1, metadata=metadata)
+    nanny = _nanny(child, call)
+    ctx = types.SimpleNamespace(task_id=call, drive_root=root, current_chat_id=1, task_metadata=metadata)
+    nanny.task['parent_cognitive_route'] = capture_cognitive_route(ctx, nanny.task['configured_subagent'], cfg)
+    assert nanny.task['parent_cognitive_route']['source_role'] == 'lead'
+    write_task_result(root, child, 'running', root_task_id=call, parent_task_id=call)
+
+    def send(model=THERE):
+        with usage_scope(UsageScope(drive_root=root, task_id=child, root_task_id=call)):
+            return _admitted(model, 'subagent:spruce', waiter=nanny)
+
+    assert send() and not send(CIRRUS)
+    _write(_settings(THERE, grants=[_grant('main')], **{MAIN_CHAT_MODEL_KEY: THERE}))
+    assert not send()  # Main's grant does not lend the Main chat's receipt
+    _write(cfg)
+    write_task_result(root, call, 'running', chat_id=1, metadata={**metadata, 'presence': _PLACE})
+    assert not send()
+    write_task_result(root, call, 'running', chat_id=1, metadata=metadata)
+    projects.create_project(root, 'private-room')
+    update_project_model_choice(root, 'private-room', {'kind': 'model', 'model': HERE, 'use_local': False})
+    projects.bind_task_to_project(root, call, 'private-room', origin={'absent': 'mid_task_no_origin'})
+    assert not send()
+
+
 def _live_work(monkeypatch, root, task_id, metadata):
     """A running root as the queue holds it (its live mirror), over its durable record; no mail, recents or snapshot."""
     from supervisor import queue as q

@@ -15,7 +15,8 @@ from tests._peer_letters_shared import events, introduce, letter, receiver_clien
 
 def test_only_hashes_cross_and_both_sides_show_one_code(tmp_path, monkeypatch):
     from ouroboros.install_identity import acting_as
-    from ouroboros.peer_links import link_code, link_view, read_registry
+    from ouroboros.peer_link_store import read_registry
+    from ouroboros.peer_links import link_code, link_view
 
     pair = introduce(tmp_path, monkeypatch)
     secrets_on_disk = (pair.secret_a(), pair.secret_b())
@@ -41,7 +42,7 @@ def test_only_hashes_cross_and_both_sides_show_one_code(tmp_path, monkeypatch):
 def test_a_stranger_with_a_valid_invitation_starts_no_work_until_my_human_confirms_the_code(tmp_path, monkeypatch):
     """An invitation seen in the channel that carried it: whoever introduces itself first gets a link that waits,
     Paused, until my human confirms the six digits on this side; refusing to confirm is an ordinary revoke."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.places import place_records
 
@@ -67,7 +68,7 @@ def test_a_stranger_with_a_valid_invitation_starts_no_work_until_my_human_confir
         assert any(row.get("refusal_code") == "link_paused" for row in events(pair.root_b, "peer_letter_refused"))
         assert place_records(pair.root_b).places[pair.place_b].state == "active"
         peer_links.revoke(pair.root_b, pair.link_id)
-        with pytest.raises(peer_links.PeerLinkError) as gone:
+        with pytest.raises(peer_link_store.PeerLinkError) as gone:
             peer_links.confirm(pair.root_b, pair.link_id)
     assert gone.value.code == "link_unknown", "a revoked link is never confirmed back"
 
@@ -91,18 +92,18 @@ def test_configure_presence_lists_and_inspects_my_humans_facts_of_a_link(tmp_pat
 
 
 def test_an_invitation_works_once(tmp_path, monkeypatch):
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
 
     pair = introduce(tmp_path, monkeypatch)
     used = next(row for row in pair.wire if "token" in row)
-    with acting_as(pair.root_b), pytest.raises(peer_links.PeerLinkError) as again:
+    with acting_as(pair.root_b), pytest.raises(peer_link_store.PeerLinkError) as again:
         peer_links.introduce(pair.root_b, used["token"], {**used["body"], "install_id": "someone-else"})
     assert again.value.code == "invite_unknown" and again.value.status == 401
 
 
 def test_revocation_stops_letters_and_outgoing_and_pause_stops_reception(tmp_path, monkeypatch):
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.places import AUTHOR_OWNER, edit_place
 
@@ -118,7 +119,7 @@ def test_revocation_stops_letters_and_outgoing_and_pause_stops_reception(tmp_pat
         assert client.post("/api/letters", json=letter(), headers=headers).status_code == 200
         with acting_as(pair.root_b):
             view = peer_links.revoke(pair.root_b, pair.link_id)
-        assert view["state"] == "removed" and not peer_links.token_path(pair.root_b, pair.link_id).exists()
+        assert view["state"] == "removed" and not peer_link_store.token_path(pair.root_b, pair.link_id).exists()
         refused = client.post("/api/letters", json=letter(), headers=headers)
         assert refused.status_code == 401 and refused.json()["refusal_code"] == "link_unknown"
     assert peer_links.outgoing_link(pair.place_b, drive_root=pair.root_b) is None, "B no longer writes to A"
@@ -144,7 +145,7 @@ def test_outgoing_link_needs_my_mark(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits; Windows protects the DACL instead")
 def test_the_secret_file_is_owner_only(tmp_path, monkeypatch):
-    from ouroboros.peer_links import token_path
+    from ouroboros.peer_link_store import token_path
 
     pair = introduce(tmp_path, monkeypatch)
     for root in (pair.root_a, pair.root_b):
@@ -155,7 +156,7 @@ def test_the_secret_file_is_owner_only(tmp_path, monkeypatch):
 def test_the_key_is_compared_in_constant_time(tmp_path, monkeypatch):
     import hmac
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     pair = introduce(tmp_path, monkeypatch)
     calls = []
@@ -163,7 +164,7 @@ def test_the_key_is_compared_in_constant_time(tmp_path, monkeypatch):
     monkeypatch.setattr(peer_links.hmac, "compare_digest", lambda a, b: calls.append((a, b)) or real(a, b))
     caller = peer_links.authenticate(pair.root_b, pair.headers()["X-Ouroboros-Link"])
     assert caller["link_id"] == pair.link_id and len(calls) == 1
-    with pytest.raises(peer_links.PeerLinkError):
+    with pytest.raises(peer_link_store.PeerLinkError):
         peer_links.authenticate(pair.root_b, f"{pair.link_id}.wrong")
     assert len(calls) == 2, "a wrong key is compared the same way, never short-circuited"
 
@@ -192,7 +193,7 @@ def test_the_secret_never_reaches_responses_places_tasks_or_logs(tmp_path, monke
 
 
 def test_the_secret_file_is_under_the_runtime_secret_policy(tmp_path):
-    from ouroboros.peer_links import token_path
+    from ouroboros.peer_link_store import token_path
     from ouroboros.tools.core_secret_paths import _is_runtime_secret_data_path
 
     relative = token_path(tmp_path, "0123456789abcdef").relative_to(tmp_path).as_posix()
@@ -234,35 +235,35 @@ def test_an_unknown_or_revoked_link_at_my_humans_doors_is_link_unknown_401(tmp_p
 def test_an_address_beyond_this_computer_is_refused_before_anything_is_written_or_claimed(tmp_path, monkeypatch):
     """This step joins two installations of one computer: an invitation, an acceptance or an introduction naming
     another address is ``peer_url_refused``; nothing is posted, no secret or place is left, no token is claimed."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from tests._peer_letters_shared import make_roots
 
     root_a, root_b, _repo = make_roots(tmp_path)
     monkeypatch.setattr(peer_links, "_post_introduce", lambda *a: pytest.fail("an introduction was sent"))
-    with acting_as(root_b), pytest.raises(peer_links.PeerLinkError) as invited:
+    with acting_as(root_b), pytest.raises(peer_link_store.PeerLinkError) as invited:
         peer_links.create_invite(root_b, own_url="http://192.168.1.20:8765", may_start=True)
     assert (invited.value.code, invited.value.status) == ("peer_url_refused", 400)
     with acting_as(root_b):
         invite = peer_links.create_invite(root_b, own_url="http://127.0.0.1:9", may_start=True)
     payload = peer_links.parse_invite(invite["invite"])
     remote = peer_links._encode_invite({**payload, "url": "https://ouroboros.example.org"})
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError) as accepted:
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError) as accepted:
         peer_links.accept_invite(root_a, remote, own_url="http://127.0.0.1:8", may_start=False)
     assert accepted.value.code == "peer_url_refused"
-    assert not (root_a / "state" / "peer_links").exists() and not peer_links.read_registry(root_a)["links"]
+    assert not (root_a / "state" / "peer_links").exists() and not peer_link_store.read_registry(root_a)["links"]
     body = {"link_id": payload["link_id"], "install_id": "install-a", "url": "http://10.0.0.5:8765",
             "key_sha256": "0" * 64, "may_start": False, "protocol": 1}
-    with acting_as(root_b), pytest.raises(peer_links.PeerLinkError) as introduced:
+    with acting_as(root_b), pytest.raises(peer_link_store.PeerLinkError) as introduced:
         peer_links.introduce(root_b, payload["token"], body)
     assert introduced.value.code == "peer_url_refused"
     with acting_as(root_b):
-        assert not any(row.get("used_at") for row in peer_links.read_registry(root_b)["invites"].values())
+        assert not any(row.get("used_at") for row in peer_link_store.read_registry(root_b)["invites"].values())
         assert peer_links.introduce(root_b, payload["token"], {**body, "url": "http://127.0.0.1:8"})["link_id"]
 
 
 def test_an_expired_invitation_is_refused_and_leaves_the_registry(tmp_path, monkeypatch):
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from tests._peer_letters_shared import make_roots
 
@@ -270,25 +271,25 @@ def test_an_expired_invitation_is_refused_and_leaves_the_registry(tmp_path, monk
     monkeypatch.setattr(peer_links, "INVITE_TTL_SEC", -1)
     with acting_as(root_b):
         invite = peer_links.create_invite(root_b, own_url="http://127.0.0.1:9", may_start=True)
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError) as late:
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError) as late:
         peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8", may_start=False)
     assert (late.value.code, late.value.status) == ("invite_expired", 410)
     import base64
 
     raw = invite["invite"][len(peer_links.INVITE_PREFIX):]
     payload = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
-    with acting_as(root_b), pytest.raises(peer_links.PeerLinkError) as gone:
+    with acting_as(root_b), pytest.raises(peer_link_store.PeerLinkError) as gone:
         peer_links.introduce(root_b, payload["token"], {"link_id": payload["link_id"], "install_id": "install-a",
                                                         "url": "http://127.0.0.1:8", "key_sha256": "0" * 64})
     assert gone.value.code == "invite_unknown", "an expired token authorises nothing, even at the door"
     with acting_as(root_b):
-        assert peer_links.read_registry(root_b)["invites"] == {}, "the write that checked it dropped it"
+        assert peer_link_store.read_registry(root_b)["invites"] == {}, "the write that checked it dropped it"
 
 
 def test_one_acceptance_holds_an_invitation_and_a_failed_second_takes_nothing_of_the_first(tmp_path, monkeypatch):
     """Two pastes of one invitation on one side: the second is ``invite_used`` before it writes a key or a place, so
     the first one's key, place and link stay whole."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.places import place_records
     from tests._peer_letters_shared import make_roots
@@ -299,7 +300,7 @@ def test_one_acceptance_holds_an_invitation_and_a_failed_second_takes_nothing_of
     second = {}
 
     def post(url, token, body):  # the first acceptance is under way when the same invitation is pasted again
-        with acting_as(root_a), pytest.raises(peer_links.PeerLinkError) as refused:
+        with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError) as refused:
             peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8", may_start=False)
         second["code"], second["status"] = refused.value.code, refused.value.status
         with acting_as(root_b):
@@ -308,20 +309,20 @@ def test_one_acceptance_holds_an_invitation_and_a_failed_second_takes_nothing_of
     monkeypatch.setattr(peer_links, "_post_introduce", post)
     with acting_as(root_a):
         view = peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8", may_start=False)
-        registry = peer_links.read_registry(root_a)
+        registry = peer_link_store.read_registry(root_a)
         places = [place for place in place_records(root_a).places.values() if place.connector == "ouroboros"]
     assert second == {"code": "invite_used", "status": 409}
     assert [place.place_id for place in places] == [view["place_id"]] and registry["accepting"] == {}
-    secret = json.loads(peer_links.token_path(root_a, view["link_id"]).read_text(encoding="utf-8"))["token"]
+    secret = json.loads(peer_link_store.token_path(root_a, view["link_id"]).read_text(encoding="utf-8"))["token"]
     with acting_as(root_b):
-        assert peer_links.read_registry(root_b)["links"][view["link_id"]]["inbound_key_sha256"] == \
-            peer_links._sha256(secret), "B knows the key A kept"
+        assert peer_link_store.read_registry(root_b)["links"][view["link_id"]]["inbound_key_sha256"] == \
+            peer_link_store._sha256(secret), "B knows the key A kept"
 
 
 def test_an_introduction_naming_this_installation_leaves_the_invitation_for_the_right_one(tmp_path, monkeypatch):
     """A self-paste (the acceptor names the inviting installation) is refused before the invitation is touched: it
     stays unused, its key stays, and the right installation's introduction then succeeds."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as, recorded_id
     from tests._peer_letters_shared import make_roots
 
@@ -332,43 +333,43 @@ def test_an_introduction_naming_this_installation_leaves_the_invitation_for_the_
     payload = peer_links.parse_invite(invite["invite"])
     body = {"link_id": payload["link_id"], "install_id": own, "url": "http://127.0.0.1:8", "key_sha256": "0" * 64}
     with acting_as(root_b):
-        with pytest.raises(peer_links.PeerLinkError) as refused:
+        with pytest.raises(peer_link_store.PeerLinkError) as refused:
             peer_links.introduce(root_b, payload["token"], body)
         assert (refused.value.code, refused.value.status) == ("install_mismatch", 403)
         assert not any(row.get("used_at") or row.get("claimed_by")
-                       for row in peer_links.read_registry(root_b)["invites"].values())
-        assert peer_links.token_path(root_b, payload["link_id"]).exists()
+                       for row in peer_link_store.read_registry(root_b)["invites"].values())
+        assert peer_link_store.token_path(root_b, payload["link_id"]).exists()
         answer = peer_links.introduce(root_b, payload["token"], {**body, "install_id": "install-a"})
     assert answer["link_id"] == payload["link_id"]
 
 
 def test_a_token_no_invitation_names_writes_nothing(tmp_path, monkeypatch):
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
 
     pair = introduce(tmp_path, monkeypatch)
     with acting_as(pair.root_b):
-        before = peer_links.registry_path(pair.root_b).read_bytes()
-        with pytest.raises(peer_links.PeerLinkError) as unknown:
+        before = peer_link_store.registry_path(pair.root_b).read_bytes()
+        with pytest.raises(peer_link_store.PeerLinkError) as unknown:
             peer_links.introduce(pair.root_b, "no-such-token", {"link_id": "0123456789abcdef", "install_id": "x",
                                                                 "url": "http://127.0.0.1:8", "key_sha256": "0" * 64})
-    assert unknown.value.code == "invite_unknown" and peer_links.registry_path(pair.root_b).read_bytes() == before
+    assert unknown.value.code == "invite_unknown" and peer_link_store.registry_path(pair.root_b).read_bytes() == before
 
 
 def test_an_invitations_key_leaves_with_it_unless_a_link_took_it(tmp_path, monkeypatch):
     """An unused invitation's key leaves at the first write after its deadline; a used one's key stays its link's."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
 
     pair = introduce(tmp_path, monkeypatch)  # B's invitation was used: its key is the link's
     with acting_as(pair.root_b):
         unused = peer_links.create_invite(pair.root_b, own_url="http://127.0.0.1:9", may_start=False)
-        assert peer_links.token_path(pair.root_b, unused["link_id"]).exists()
-        monkeypatch.setattr(peer_links, "_now", lambda: "9999-01-01T00:00:00+00:00")
-        peer_links.update_registry(pair.root_b, lambda document: None)
-        assert peer_links.read_registry(pair.root_b)["invites"] == {}
-        assert not peer_links.token_path(pair.root_b, unused["link_id"]).parent.exists(), "no key without its row"
-        assert peer_links.token_path(pair.root_b, pair.link_id).exists(), "a link's key is never an invitation's"
+        assert peer_link_store.token_path(pair.root_b, unused["link_id"]).exists()
+        monkeypatch.setattr(peer_link_store, "_now", lambda: "9999-01-01T00:00:00+00:00")
+        peer_link_store.update_registry(pair.root_b, lambda document: None)
+        assert peer_link_store.read_registry(pair.root_b)["invites"] == {}
+        assert not peer_link_store.token_path(pair.root_b, unused["link_id"]).parent.exists(), "no key without its row"
+        assert peer_link_store.token_path(pair.root_b, pair.link_id).exists(), "a link's key is never an invitation's"
 
 
 def test_the_introduction_goes_to_the_invitations_address_and_nowhere_else(monkeypatch):
@@ -376,7 +377,7 @@ def test_the_introduction_goes_to_the_invitations_address_and_nowhere_else(monke
     followed; a redirect is the other side's answer, a refusal."""
     import httpx
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
 
     real, made, seen = httpx.Client, [], []
 
@@ -389,7 +390,7 @@ def test_the_introduction_goes_to_the_invitations_address_and_nowhere_else(monke
         return real(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(httpx, "Client", client)
-    with pytest.raises(peer_links.PeerLinkError) as refused:
+    with pytest.raises(peer_link_store.PeerLinkError) as refused:
         peer_links._post_introduce("http://127.0.0.1:9", "fictional-token", {"link_id": "0123456789abcdef"})
     assert refused.value.code == "introduce_refused"
     assert made[0]["trust_env"] is False and made[0]["follow_redirects"] is False
@@ -397,14 +398,14 @@ def test_the_introduction_goes_to_the_invitations_address_and_nowhere_else(monke
 
 
 def test_files_keeps_a_link_key_and_its_landing_temporary_to_my_human_alone(tmp_path, monkeypatch):
-    """Files never lists, reads or serves a link's key nor the temporary its owner-only write leaves while landing;
-    the folder's other files stay as visible as ever."""
+    """Files never lists, reads or serves a link's key nor the temporary its owner-only write leaves while landing,
+    nor anything else in a link's folder (its records included): the whole folder is peer state."""
     from starlette.applications import Starlette
     from starlette.testclient import TestClient
 
     import ouroboros.gateway.files as files
     from ouroboros import config
-    from ouroboros.peer_links import is_secret_file, token_path
+    from ouroboros.peer_link_store import is_secret_file, token_path
 
     data = tmp_path / "data"
     key = token_path(data, "0123456789abcdef")
@@ -417,24 +418,25 @@ def test_files_keeps_a_link_key_and_its_landing_temporary_to_my_human_alone(tmp_
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))
     with TestClient(Starlette(routes=files.file_browser_routes())) as client:
         listed = client.get("/api/files/list", params={"path": "data/state/peer_links/0123456789abcdef"}).json()
-        assert [entry["name"] for entry in listed["entries"]] == ["note.txt"] and listed["truncated"] is False
-        for path in (key, landing):
+        assert listed["entries"] == [] and listed["truncated"] is False
+        for path in (key, landing, key.parent / "note.txt"):
             for route in ("/api/files/read", "/api/files/download", "/api/files/content"):
                 answer = client.get(route, params={"path": path.relative_to(tmp_path).as_posix()})
                 assert answer.status_code == 403 and "fictional-key" not in answer.text, (route, path.name)
     spelled = data / "STATE" / "PEER_LINKS" / "0123456789abcdef" / "TOKEN.JSON"  # one file on a case-blind disk
     assert is_secret_file(spelled, data) and is_secret_file(landing, data)
-    assert not is_secret_file(key.parent / "replies" / ("0" * 64 + ".json"), data)
+    assert is_secret_file(key.parent / "replies" / ("0" * 64 + ".json"), data)
 
 
 def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassified_one_out(tmp_path, monkeypatch):
-    """A listing resolves only a row that can be a link's key: one named like the key or its landing temporary, or
-    a link, which may point at one. Its ordinary rows are listed from their own names, unresolved, however many
-    they are. The resolver fails on one candidate (a link that loops raises ``RuntimeError`` before Python 3.13;
-    the error is mocked here on a key-named row every platform can create): Files still lists the folder, a link's
-    key and a link to it unlisted, and the one row whose protective classification could not finish left out
-    whole, with no name, type or size of its own. The predicate every read asks still resolves, and still raises
-    for it: an unresolved target is never taken for an ordinary file."""
+    """A listing of a folder that is not itself peer state resolves only a row that can be: one named like a peer
+    state file (a key here) or a staging sibling of one, or a link, which may point at one. Its ordinary rows are
+    listed from their own names, unresolved, however many they are. The resolver fails on one candidate (a link
+    that loops raises ``RuntimeError`` before Python 3.13; the error is mocked here on a key-named row every
+    platform can create): Files still lists the folder, a key-named file and a link to it unlisted, and the one row
+    whose protective classification could not finish left out whole, with no name, type or size of its own. The
+    predicate every read asks still resolves, and still raises for it: an unresolved target is never taken for an
+    ordinary file."""
     import os
     import pathlib
 
@@ -443,10 +445,10 @@ def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassif
 
     import ouroboros.gateway.files as files
     from ouroboros import config
-    from ouroboros.peer_links import is_secret_file, may_be_secret_file, token_path
+    from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 
     data = tmp_path / "data"
-    key = token_path(data, "0123456789abcdef")
+    key = data / "state" / "token.json"  # a peer state file's name counts directly in state only
     key.parent.mkdir(parents=True)
     key.write_text('{"token": "fictional-key"}', encoding="utf-8")
     (key.parent / "folder").mkdir()
@@ -471,7 +473,7 @@ def test_a_listing_resolves_only_a_row_that_can_be_a_key_and_leaves_an_unclassif
     monkeypatch.setattr(config, "DATA_DIR", data)
     monkeypatch.setenv("OUROBOROS_FILE_BROWSER_DEFAULT", str(tmp_path))
     with TestClient(Starlette(routes=files.file_browser_routes())) as client:
-        answer = client.get("/api/files/list", params={"path": "data/state/peer_links/0123456789abcdef"})
+        answer = client.get("/api/files/list", params={"path": "data/state"})
     assert answer.status_code == 200, answer.text
     listed = answer.json()
     assert [(row["name"], row["type"]) for row in listed["entries"]] == [
@@ -508,7 +510,7 @@ def test_an_expired_row_keeps_custody_until_its_attempts_exact_files_are_gone(tm
     write that removes the key ends it; the landing temporary a stop left goes with it, another attempt's stays."""
     import pathlib
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from tests._peer_letters_shared import make_roots
 
@@ -516,8 +518,8 @@ def test_an_expired_row_keeps_custody_until_its_attempts_exact_files_are_gone(tm
     with acting_as(root_b):
         invite = peer_links.create_invite(root_b, own_url="http://127.0.0.1:9", may_start=True)
     payload = peer_links.parse_invite(invite["invite"])
-    key = peer_links.token_path(root_b, payload["link_id"])
-    attempt = next(iter(peer_links.read_registry(root_b)["invites"].values()))["attempt"]
+    key = peer_link_store.token_path(root_b, payload["link_id"])
+    attempt = next(iter(peer_link_store.read_registry(root_b)["invites"].values()))["attempt"]
     landing = key.with_name(f".token.json.tmp.{attempt}")  # what a stop between landing and replace leaves
     landing.write_bytes(b'{"token": "fictional')
     other = key.with_name(".token.json.tmp.another-attempt")
@@ -530,26 +532,26 @@ def test_an_expired_row_keeps_custody_until_its_attempts_exact_files_are_gone(tm
         return real_unlink(self, *args, **kwargs)
 
     monkeypatch.setattr(pathlib.Path, "unlink", refusing)
-    monkeypatch.setattr(peer_links, "_now", lambda: "9999-01-01T00:00:00+00:00")
+    monkeypatch.setattr(peer_link_store, "_now", lambda: "9999-01-01T00:00:00+00:00")
     body = {"link_id": payload["link_id"], "install_id": "install-a", "url": "http://127.0.0.1:8",
             "key_sha256": "0" * 64}
     with acting_as(root_b):
-        peer_links.update_registry(root_b, lambda document: None)
-        assert [row["attempt"] for row in peer_links.read_registry(root_b)["invites"].values()] == [attempt]
-        with pytest.raises(peer_links.PeerLinkError) as refused:
+        peer_link_store.update_registry(root_b, lambda document: None)
+        assert [row["attempt"] for row in peer_link_store.read_registry(root_b)["invites"].values()] == [attempt]
+        with pytest.raises(peer_link_store.PeerLinkError) as refused:
             peer_links.introduce(root_b, payload["token"], body)
         assert refused.value.code == "invite_unknown", "an expired row authorises nothing"
         assert key.exists() and not landing.exists() and other.exists()
         monkeypatch.setattr(pathlib.Path, "unlink", real_unlink)
-        peer_links.update_registry(root_b, lambda document: None)
-        assert peer_links.read_registry(root_b)["invites"] == {}
+        peer_link_store.update_registry(root_b, lambda document: None)
+        assert peer_link_store.read_registry(root_b)["invites"] == {}
     assert not key.exists() and other.exists(), "only this attempt's exact files left"
 
 
 def test_a_late_rollback_takes_back_nothing_of_the_acceptance_that_took_over(tmp_path, monkeypatch):
     """An acceptance stalled past its deadline: its row and its exact files retire, a second acceptance of the same
     link takes over and succeeds; the stalled one's failure then leaves that link, its key and its place whole."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.places import place_records
     from tests._peer_letters_shared import make_roots
@@ -558,30 +560,30 @@ def test_a_late_rollback_takes_back_nothing_of_the_acceptance_that_took_over(tmp
     with acting_as(root_b):
         invite = peer_links.create_invite(root_b, own_url="http://127.0.0.1:9", may_start=True)
     sent = []
-    real_now = peer_links._now
+    real_now = peer_link_store._now
 
     def post(url, token, body):
         sent.append(body["key_sha256"])
         if len(sent) == 1:  # the first acceptance stalls past its deadline while a second one runs
-            monkeypatch.setattr(peer_links, "_now", lambda: "9999-01-01T00:00:00+00:00")
-            peer_links.update_registry(root_a, lambda document: None)
-            monkeypatch.setattr(peer_links, "_now", real_now)
+            monkeypatch.setattr(peer_link_store, "_now", lambda: "9999-01-01T00:00:00+00:00")
+            peer_link_store.update_registry(root_a, lambda document: None)
+            monkeypatch.setattr(peer_link_store, "_now", real_now)
             with acting_as(root_a):
                 peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8", may_start=False)
-            raise peer_links.PeerLinkError("introduce_unreachable", "fictional timeout", 502)
+            raise peer_link_store.PeerLinkError("introduce_unreachable", "fictional timeout", 502)
         with acting_as(root_b):
             return peer_links.introduce(root_b, token, body)
 
     monkeypatch.setattr(peer_links, "_post_introduce", post)
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError):
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError):
         peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8", may_start=False)
     link_id = peer_links.parse_invite(invite["invite"])["link_id"]
     with acting_as(root_a):
-        registry = peer_links.read_registry(root_a)
+        registry = peer_link_store.read_registry(root_a)
         place = place_records(root_a).places.get(registry["links"][link_id]["place_id"])
     assert registry["accepting"] == {} and place is not None, "the second acceptance's link and place stay"
-    secret = json.loads(peer_links.token_path(root_a, link_id).read_text(encoding="utf-8"))["token"]
-    assert len(sent) == 2 and peer_links._sha256(secret) == sent[1], "its key stays, the one B recorded"
+    secret = json.loads(peer_link_store.token_path(root_a, link_id).read_text(encoding="utf-8"))["token"]
+    assert len(sent) == 2 and peer_link_store._sha256(secret) == sent[1], "its key stays, the one B recorded"
 
 
 def test_provisional_introduction_never_overwrites_or_disconnects_places_and_cleans_only_attempt_files(
@@ -594,7 +596,7 @@ def test_provisional_introduction_never_overwrites_or_disconnects_places_and_cle
        of the same invitation (including with ``note``).
     2. A pre-existing or owner-modified place is refused with ``place_exists`` (409) without overwriting ``peer``
        choices or notes and without disconnecting it."""
-    from ouroboros import dialogue_store, peer_links
+    from ouroboros import dialogue_store, peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.places import (
         AUTHOR_OWNER, STATE_PAUSED, connect_place, conversation_chat_id, edit_place, place_records,
@@ -621,14 +623,14 @@ def test_provisional_introduction_never_overwrites_or_disconnects_places_and_cle
     # residual, and a matching retry of the same invitation reuses it and completes cleanly.
     monkeypatch.setattr(peer_links, "_post_introduce",
                         lambda *a, **kw: (_ for _ in ()).throw(
-                            peer_links.PeerLinkError("introduce_unreachable", "down", 502)))
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError) as down:
+                            peer_link_store.PeerLinkError("introduce_unreachable", "down", 502)))
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError) as down:
         peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8",
                                  note="Pinned link note.", may_start=False)
     assert down.value.code == "introduce_unreachable"
-    assert not peer_links.token_path(root_a, link_id).exists()
+    assert not peer_link_store.token_path(root_a, link_id).exists()
     with acting_as(root_a):
-        assert peer_links.read_registry(root_a)["accepting"] == {}
+        assert peer_link_store.read_registry(root_a)["accepting"] == {}
         records = place_records(root_a)
         assert len(records.places) == 1
         residual = next(iter(records.places.values()))
@@ -639,7 +641,7 @@ def test_provisional_introduction_never_overwrites_or_disconnects_places_and_cle
         assert len(dialogue_store.rows_by_client_id(root_a, "prior-room-1", chat_id=chat_id)) == 1
 
     # Conflicting retry (different may_start or note) refuses with place_exists rather than overwriting residual.
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError) as mismatch:
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError) as mismatch:
         peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8",
                                  note="Different note.", may_start=False)
     assert mismatch.value.code == "place_exists"
@@ -667,7 +669,7 @@ def test_provisional_introduction_never_overwrites_or_disconnects_places_and_cle
         pre = connect_place(root_a, connector=peer_links.CONNECTOR, provider=peer_links.CONNECTOR, label="Pre",
                             account_id=p2["install_id"], conversation_id=p2["link_id"], scope="conversation",
                             state=STATE_PAUSED, author=AUTHOR_OWNER)
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError) as exists_err:
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError) as exists_err:
         peer_links.accept_invite(root_a, invite2["invite"], own_url="http://127.0.0.1:8", may_start=False)
     assert exists_err.value.code == "place_exists" and exists_err.value.status == 409
     with acting_as(root_a):
@@ -684,10 +686,10 @@ def test_provisional_introduction_never_overwrites_or_disconnects_places_and_cle
             only = next(p for p in place_records(root_a).places.values()
                         if p.place_id not in {residual.place_id, pre.place_id})
             edit_place(root_a, only.place_id, "add_note", author=AUTHOR_OWNER, text="Owner note while connecting.")
-        raise peer_links.PeerLinkError("introduce_unreachable", "down", 502)
+        raise peer_link_store.PeerLinkError("introduce_unreachable", "down", 502)
 
     monkeypatch.setattr(peer_links, "_post_introduce", owner_edits_then_fails)
-    with acting_as(root_a), pytest.raises(peer_links.PeerLinkError):
+    with acting_as(root_a), pytest.raises(peer_link_store.PeerLinkError):
         peer_links.accept_invite(root_a, invite3["invite"], own_url="http://127.0.0.1:8", may_start=False)
     with acting_as(root_a):
         kept = [p for p in place_records(root_a).places.values()
@@ -699,44 +701,46 @@ def test_an_owed_record_leaves_only_in_the_exact_state_its_remover_read(tmp_path
     """``settle_owed(seen=..., unowed=...)``: under the registry's writer lock that ``record_owed`` writes under, the
     record must still be exactly as its remover read it (``owed_version``) and ``unowed()`` must still read true. A
     rewrite since (a newer attempt's, even an identical one that already ended) keeps it."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.utils import json_update_lock
 
     link = "link-0001-test"
-    peer_links.record_owed(tmp_path, link, "turn-1", place_id="place-1")
-    seen = peer_links.owed_version(tmp_path, link, "turn-1")
+    peer_link_store.record_owed(tmp_path, link, "turn-1", place_id="place-1")
+    seen = peer_link_store.owed_version(tmp_path, link, "turn-1")
 
     def held_while_read():
-        with pytest.raises(TimeoutError), json_update_lock(peer_links.registry_path(tmp_path), timeout_sec=0.05):
+        with pytest.raises(TimeoutError), json_update_lock(peer_link_store.registry_path(tmp_path), timeout_sec=0.05):
             pass
         return False  # an attempt of it runs now
 
-    assert peer_links.settle_owed(tmp_path, link, "turn-1", seen=seen, unowed=held_while_read) is False
-    peer_links.record_owed(tmp_path, link, "turn-1", place_id="place-1")  # another attempt's write, same words
-    assert peer_links.settle_owed(tmp_path, link, "turn-1", seen=seen, unowed=lambda: True) is False
-    assert peer_links.owed_record(tmp_path, link, "turn-1") is not None
-    now = peer_links.owed_version(tmp_path, link, "turn-1")
-    assert now != seen and peer_links.settle_owed(tmp_path, link, "turn-1", seen=now, unowed=lambda: True) is True
-    assert peer_links.owed_record(tmp_path, link, "turn-1") is None and peer_links.owed_version(tmp_path, link, "turn-1") is None
+    assert peer_link_store.settle_owed(tmp_path, link, "turn-1", seen=seen, unowed=held_while_read) is False
+    peer_link_store.record_owed(tmp_path, link, "turn-1", place_id="place-1")  # another attempt's write, same words
+    assert peer_link_store.settle_owed(tmp_path, link, "turn-1", seen=seen, unowed=lambda: True) is False
+    assert peer_link_store.owed_record(tmp_path, link, "turn-1") is not None
+    now = peer_link_store.owed_version(tmp_path, link, "turn-1")
+    assert now != seen and peer_link_store.settle_owed(tmp_path, link, "turn-1", seen=now, unowed=lambda: True) is True
+    assert peer_link_store.owed_record(tmp_path, link, "turn-1") is None
+    assert peer_link_store.owed_version(tmp_path, link, "turn-1") is None
 
 
 def test_a_named_links_owed_records_are_read_from_its_own_folder_alone(tmp_path, monkeypatch):
     """``owed_refs(root, link_id)`` opens only that link's folder; without a link it reads every link, as at a start."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     links = ("link-0001-test", "link-0002-test")
-    peer_links.update_registry(tmp_path, lambda doc: doc["links"].update({link: {
+    peer_link_store.update_registry(tmp_path, lambda doc: doc["links"].update({link: {
         "place_id": f"place-{n}", "peer_label": "Velm", "peer_url": "http://127.0.0.1:9", "peer_install_id": "install-b",
         "own_install_id": "install-a", "code_confirmed_at": "2026-11-24T00:00:00+00:00"} for n, link in enumerate(links)}))
     for n, link in enumerate(links):
-        peer_links.record_owed(tmp_path, link, f"turn-{n}", place_id=f"place-{n}")
+        peer_link_store.record_owed(tmp_path, link, f"turn-{n}", place_id=f"place-{n}")
     opened: list = []
-    real = peer_links.token_path
-    monkeypatch.setattr(peer_links, "token_path", lambda root, link_id: (opened.append(link_id), real(root, link_id))[1])
-    assert peer_links.owed_refs(tmp_path, links[1]) == [(links[1], "turn-1")] and opened == [links[1]]
+    real = peer_link_store.token_path
+    monkeypatch.setattr(peer_link_store, "token_path",
+                        lambda root, link_id: (opened.append(link_id), real(root, link_id))[1])
+    assert peer_link_store.owed_refs(tmp_path, links[1]) == [(links[1], "turn-1")] and opened == [links[1]]
     opened.clear()
-    assert sorted(peer_links.owed_refs(tmp_path)) == [(links[0], "turn-0"), (links[1], "turn-1")]
-    assert sorted(opened) == sorted(links) and peer_links.owed_refs(tmp_path, "link-9999-test") == []
+    assert sorted(peer_link_store.owed_refs(tmp_path)) == [(links[0], "turn-0"), (links[1], "turn-1")]
+    assert sorted(opened) == sorted(links) and peer_link_store.owed_refs(tmp_path, "link-9999-test") == []
 
 
 def test_my_humans_reactivation_of_a_links_place_returns_only_what_that_link_is_owed(tmp_path, monkeypatch):
@@ -745,7 +749,7 @@ def test_my_humans_reactivation_of_a_links_place_returns_only_what_that_link_is_
     nothing. A return reads only that link's owed records, never a sending record, and nothing while Panic holds."""
     import threading
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros import peer_replies
     from ouroboros.places import AUTHOR_OWNER, STATE_ACTIVE, STATE_PAUSED, STATE_SILENT, connect_place, edit_place
 
@@ -765,9 +769,10 @@ def test_my_humans_reactivation_of_a_links_place_returns_only_what_that_link_is_
     monkeypatch.setattr(peer_replies, "resume_returned", real_returned)
     asked: list = []
     every = [("link-0001-test", "turn-1"), ("link-0002-test", "turn-2")]
-    monkeypatch.setattr(peer_links, "owed_refs",
+    monkeypatch.setattr(peer_link_store, "owed_refs",
                         lambda root, link_id="": asked.append(link_id) or [r for r in every if not link_id or r[0] == link_id])
-    monkeypatch.setattr(peer_links, "sending_records", lambda root: pytest.fail("a return reads no sending record"))
+    monkeypatch.setattr(peer_link_store, "sending_records",
+                        lambda root: pytest.fail("a return reads no sending record"))
     monkeypatch.setattr(peer_replies, "_resume_quietly",
                         lambda root, owed, sending: (started.append((owed, list(sending))), done.set()))
     switch = {"now": "off"}
@@ -787,7 +792,7 @@ def test_work_its_turn_did_not_name_as_its_exit_is_promised_no_reply(tmp_path, m
     work it started sends nothing automatically and leaves no record owed. Pure stand-ins: no network."""
     from types import SimpleNamespace
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros import peer_replies
 
     rows = {"child-1": {"task_id": "child-1", "status": "completed", "result": "Counted.",
@@ -801,89 +806,89 @@ def test_work_its_turn_did_not_name_as_its_exit_is_promised_no_reply(tmp_path, m
     monkeypatch.setattr(peer_replies, "_peer_speaker", lambda root, stored: place)
     monkeypatch.setattr(peer_replies, "_no_live_turn", lambda root, ref: True)
     monkeypatch.setattr(peer_replies, "_deliver_output", lambda *a, **k: pytest.fail("an unnamed handoff sends nothing"))
-    peer_links.record_owed(tmp_path, "link-0001-test", "child-1", place_id="place-1")
-    seen = peer_links.owed_version(tmp_path, "link-0001-test", "child-1")
+    peer_link_store.record_owed(tmp_path, "link-0001-test", "child-1", place_id="place-1")
+    seen = peer_link_store.owed_version(tmp_path, "link-0001-test", "child-1")
     assert peer_replies._deliver_producer(tmp_path, "child-1", link_id="link-0001-test", seen=seen) == (True, None)
-    assert peer_links.owed_record(tmp_path, "link-0001-test", "child-1") is None
+    assert peer_link_store.owed_record(tmp_path, "link-0001-test", "child-1") is None
     rows.pop("child-1")  # no row under a reference (none yet, or none readable): unknown, its record stays
-    peer_links.record_owed(tmp_path, "link-0001-test", "child-1", place_id="place-1")
-    seen = peer_links.owed_version(tmp_path, "link-0001-test", "child-1")
+    peer_link_store.record_owed(tmp_path, "link-0001-test", "child-1", place_id="place-1")
+    seen = peer_link_store.owed_version(tmp_path, "link-0001-test", "child-1")
     assert peer_replies._deliver_producer(tmp_path, "child-1", link_id="link-0001-test", seen=seen) == (False, None)
-    assert peer_links.owed_record(tmp_path, "link-0001-test", "child-1") is not None
+    assert peer_link_store.owed_record(tmp_path, "link-0001-test", "child-1") is not None
 
 
 def test_owed_record_distinguishes_absent_from_unreadable_and_sending_confirm_rollback(tmp_path):
     """``owed_record`` returns None only when absent and raises ``peer_links_unreadable`` on corrupt/unreadable
     files; ``confirm_sending`` preserves delivered over failed and ``rollback_sending`` undoes unstarted passes
     without touching confirmed records."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     link = "link-0001-test"
-    assert peer_links.owed_record(tmp_path, link, "missing-1") is None
-    corrupt = peer_links._owed_path(tmp_path, link, "corrupt-1")
+    assert peer_link_store.owed_record(tmp_path, link, "missing-1") is None
+    corrupt = peer_link_store._owed_path(tmp_path, link, "corrupt-1")
     corrupt.parent.mkdir(parents=True, exist_ok=True)
     corrupt.write_text("{not-json", encoding="utf-8")
-    with pytest.raises(peer_links.PeerLinkError) as exc_info:
-        peer_links.owed_record(tmp_path, link, "corrupt-1")
+    with pytest.raises(peer_link_store.PeerLinkError) as exc_info:
+        peer_link_store.owed_record(tmp_path, link, "corrupt-1")
     assert exc_info.value.code == "peer_links_unreadable" and exc_info.value.status == 503
 
-    bad_shape = peer_links._owed_path(tmp_path, link, "wrong-ref")
+    bad_shape = peer_link_store._owed_path(tmp_path, link, "wrong-ref")
     bad_shape.write_text('{"work_ref": "other"}', encoding="utf-8")
-    with pytest.raises(peer_links.PeerLinkError) as exc_info2:
-        peer_links.owed_record(tmp_path, link, "wrong-ref")
+    with pytest.raises(peer_link_store.PeerLinkError) as exc_info2:
+        peer_link_store.owed_record(tmp_path, link, "wrong-ref")
     assert exc_info2.value.code == "peer_links_unreadable"
 
-    p1 = peer_links.record_sending(
+    p1 = peer_link_store.record_sending(
         tmp_path, link, "msg-1", account_id="inst-a", place_id="place-1",
         text="Hello", reply_to="m-1", origin={"kind": "tool", "task_id": "t-1"},
     )
     assert p1 == 1
-    assert peer_links.rollback_sending(tmp_path, link, "msg-1", expected_passes=2) is False
-    assert peer_links.rollback_sending(tmp_path, link, "msg-1", expected_passes=1) is True
-    assert peer_links.sending_record(tmp_path, link, "msg-1") is None
+    assert peer_link_store.rollback_sending(tmp_path, link, "msg-1", expected_passes=2) is False
+    assert peer_link_store.rollback_sending(tmp_path, link, "msg-1", expected_passes=1) is True
+    assert peer_link_store.sending_record(tmp_path, link, "msg-1") is None
 
-    assert peer_links.record_sending(
+    assert peer_link_store.record_sending(
         tmp_path, link, "msg-2", account_id="inst-a", place_id="place-1",
         text="Two", reply_to="m-1", origin={"kind": "tool", "task_id": "t-1"},
     ) == 1
-    assert peer_links.record_sending(
+    assert peer_link_store.record_sending(
         tmp_path, link, "msg-2", account_id="inst-a",
         text="Two", reply_to="m-1", origin={"kind": "tool", "task_id": "t-1"},
     ) == 2
-    assert peer_links.rollback_sending(tmp_path, link, "msg-2", expected_passes=2) is True
-    rec = peer_links.sending_record(tmp_path, link, "msg-2")
+    assert peer_link_store.rollback_sending(tmp_path, link, "msg-2", expected_passes=2) is True
+    rec = peer_link_store.sending_record(tmp_path, link, "msg-2")
     assert rec["passes"] == 1 and rec["place_id"] == "place-1"
 
-    confirmed = peer_links.confirm_sending(
+    confirmed = peer_link_store.confirm_sending(
         tmp_path, link, "msg-2", state="delivered", account_id="inst-a", place_id="place-1",
         text="Two", reply_to="m-1", origin={"kind": "tool", "task_id": "t-1"},
     )
     assert confirmed["confirmed_state"] == "delivered" and confirmed["place_id"] == "place-1"
-    never_downgrade = peer_links.confirm_sending(
+    never_downgrade = peer_link_store.confirm_sending(
         tmp_path, link, "msg-2", state="failed", code="link_paused", message="refused later",
     )
     assert never_downgrade["confirmed_state"] == "delivered"
-    assert peer_links.rollback_sending(tmp_path, link, "msg-2", expected_passes=1) is False
-    assert peer_links.sending_record(tmp_path, link, "msg-2")["confirmed_state"] == "delivered"
+    assert peer_link_store.rollback_sending(tmp_path, link, "msg-2", expected_passes=1) is False
+    assert peer_link_store.sending_record(tmp_path, link, "msg-2")["confirmed_state"] == "delivered"
 
     # record_sending preserves original empty reply_to="" and rejects mismatched text/recipient.
-    assert peer_links.record_sending(
+    assert peer_link_store.record_sending(
         tmp_path, link, "msg-empty-addr", account_id="inst-a", place_id="place-1",
         text="Same", reply_to="", origin={"kind": "automatic", "task_id": "t-1"},
     ) == 1
-    assert peer_links.record_sending(
+    assert peer_link_store.record_sending(
         tmp_path, link, "msg-empty-addr", account_id="inst-a", place_id="place-1",
         text="Same", reply_to="m-newer", origin={"kind": "automatic", "task_id": "t-1"},
     ) == 2
-    assert peer_links.sending_record(tmp_path, link, "msg-empty-addr")["reply_to"] == ""
-    with pytest.raises(peer_links.PeerLinkError) as mismatch_txt:
-        peer_links.record_sending(
+    assert peer_link_store.sending_record(tmp_path, link, "msg-empty-addr")["reply_to"] == ""
+    with pytest.raises(peer_link_store.PeerLinkError) as mismatch_txt:
+        peer_link_store.record_sending(
             tmp_path, link, "msg-empty-addr", account_id="inst-a", place_id="place-1",
             text="Other", reply_to="", origin={"kind": "automatic", "task_id": "t-1"},
         )
     assert mismatch_txt.value.code == "sending_identity_mismatch"
-    with pytest.raises(peer_links.PeerLinkError) as mismatch_acc:
-        peer_links.record_sending(
+    with pytest.raises(peer_link_store.PeerLinkError) as mismatch_acc:
+        peer_link_store.record_sending(
             tmp_path, link, "msg-empty-addr", account_id="inst-other", place_id="place-1",
             text="Same", reply_to="", origin={"kind": "automatic", "task_id": "t-1"},
         )

@@ -10,7 +10,7 @@ import test from 'node:test';
 import { buildModelIndex } from '../modules/chat_model_routes.js';
 import {
     MAIN_ULTRAFAST_ROLLBACK, MAIN_ULTRAFAST_SCOPE, MAIN_ULTRAFAST_ROLES, TIERS, confirmMainUltrafast, createTierStrip, offeredTiers, pinDecides,
-    receiptWords, resolvedTier, routeTiers, servedWords, tierBinding, tierCarried, tierChoices, tierExplanation, tierNamed,
+    receiptWords, resolvedTier, routeTiers, tierBinding, tierCarried, tierChoices, tierExplanation, tierNamed,
     tierPriceWords, tierSupport, tierWord,
 } from '../modules/processing_choice.js';
 import { domDouble } from './dom_double.js';
@@ -337,41 +337,22 @@ test('Main\'s Ultrafast asks first: the route, what it reaches, what the route s
     assert.equal(await confirmMainUltrafast({ dialog, doc }), false);
 });
 
-test('the card says what the newest call came to only where it differs from what was asked, each way in its own words', () => {
-    assert.equal(servedWords(null), '');
-    assert.equal(servedWords('fast'), '');
-    assert.equal(servedWords({}), '', 'nothing asked, nothing seen');
-    assert.equal(servedWords({ submitted: 'standard', observed: 'standard' }), '', 'nothing asked: nothing to differ from');
-    assert.equal(servedWords({ requested: 'fast', submitted: 'fast', observed: 'fast' }), '', 'served as asked');
-    // The provider served another tier than the one sent (`provider_mode_changed`).
-    assert.equal(servedWords({ requested: 'fast', submitted: 'fast', observed: 'standard' }), 'Fast asked · served Standard');
-    assert.equal(servedWords({ requested: 'economy', submitted: 'economy', observed: 'standard' }), 'Flex asked · served Standard');
-    assert.equal(servedWords({ requested: 'ultrafast', submitted: 'ultrafast', submittedNative: 'ultrafast', observed: 'fast', observedNative: ['priority'],
-        reason: 'provider_mode_changed', source: 'provider_response' }), 'Ultrafast asked · served Fast');
-    // Nothing echoed the tier (`observed: 'unknown'`): not confirmed, and never called Standard.
-    assert.equal(servedWords({ requested: 'ultrafast', submitted: 'ultrafast', observed: 'unknown', observedNative: [], source: 'host_request' }),
-        'Ultrafast asked · not confirmed');
-    assert.equal(servedWords({ requested: 'fast', submitted: 'fast', observed: 'unknown' }), 'Fast asked · not confirmed');
-    assert.equal(servedWords({ requested: 'standard', submitted: 'standard', observed: 'unknown' }), '', 'an unreported Standard is no news');
-    // The route could not carry the tier: none was sent, which is not a Standard that was sent.
-    assert.equal(servedWords({ requested: 'fast', submitted: null, submittedNative: null, observed: 'unknown', reason: 'processing_not_submitted' }),
-        'Fast asked · sent with no tier');
-    assert.equal(servedWords({ requested: 'fast', submitted: null, observed: 'standard', reason: 'processing_not_submitted' }),
-        'Fast asked · sent with no tier · served Standard', 'and what a provider then said it served');
-    assert.equal(servedWords({ requested: 'standard', submitted: null, observed: 'unknown', reason: 'processing_not_submitted' }), 'Standard asked · sent with no tier',
-        'the route omitted the requested Standard tier');
+test('the receipt says each way a call came out otherwise in its own words, and says nothing of a tier nobody asked for', () => {
+    // These words live in the Model sheet and Details' Processing row only: the card's face carries none of them
+    // (DESIGN principle 7), except the one repeat on Standard the server proves (standard_retry.js).
+    assert.equal(receiptWords(null), '');
+    assert.equal(receiptWords({ requested: 'fast', submitted: 'fast', observed: 'standard' }), 'asked Fast · sent Fast · served Standard');
+    assert.equal(receiptWords({ requested: 'fast', submitted: null, submittedNative: null, observed: 'unknown', reason: 'processing_not_submitted' }),
+        'asked Fast · sent with no tier · served as not reported', 'the route could not carry the tier: none was sent, which is not a Standard that was sent');
     // Sent as another tier than asked: a native setting of the route, or the host's Standard continuation of a Fast or
     // Flex refused before generating (owner 13.11). The receipt keeps what the call asked, so the deviation is said.
     for (const [tier, word] of [['fast', 'Fast'], ['economy', 'Flex'], ['ultrafast', 'Ultrafast']]) {
         const override = { requested: tier, submitted: 'standard', submittedNative: 'default', observed: 'standard',
             observedNative: ['default'], reason: 'submitted_mode_differs' };
-        assert.equal(servedWords(override), `${word} asked · sent as Standard`, 'never read as the provider\'s own change');
         assert.equal(receiptWords(override), `asked ${word} · sent Standard · served Standard`);
-        // The same where nothing echoed it: what was sent is still known.
-        assert.equal(servedWords({ requested: tier, submitted: 'standard', observed: 'unknown', reason: 'submitted_mode_differs' }), `${word} asked · sent as Standard`);
     }
-    assert.equal(servedWords({ requested: 'ultrafast', submitted: 'fast', observed: 'standard' }), 'Ultrafast asked · sent as Fast · served Standard',
-        'sent as one tier and served as a third');
+    assert.equal(receiptWords({ requested: 'ultrafast', submitted: 'fast', observed: 'standard' }),
+        'asked Ultrafast · sent Fast · served Standard', 'sent as one tier and served as a third');
 });
 
 test('the receipt in full says what was asked, sent and served, and a provider\'s own word that is not the tier\'s', () => {
@@ -392,21 +373,19 @@ test('the receipt in full says what was asked, sent and served, and a provider\'
     // No tier reported, whether the provider answered with an explicit null or without the field: neither is Standard.
     for (const source of ['provider_response', 'host_request']) {
         const silent = { requested: 'fast', submitted: 'fast', submittedNative: 'priority', observed: 'unknown', observedNative: [], source };
-        assert.deepEqual([receiptWords(silent), servedWords(silent)], ['asked Fast · sent Fast · served as not reported', 'Fast asked · not confirmed'], source);
+        assert.equal(receiptWords(silent), 'asked Fast · sent Fast · served as not reported', source);
     }
     // A raw echo that is no tier this page knows (OpenAI's opaque `auto` among them) is said as it came, and is not
     // read as one: the provider reported something, which a call without the field did not.
     for (const word of ['turbo', 'auto']) {
         const strange = { requested: 'fast', submitted: 'fast', observed: 'unknown', observedNative: [word], source: 'provider_response' };
-        assert.deepEqual([receiptWords(strange), servedWords(strange)],
-            [`asked Fast · sent Fast · served as the provider reported (${word})`, `Fast asked · provider said ${word}`], word);
+        assert.equal(receiptWords(strange), `asked Fast · sent Fast · served as the provider reported (${word})`, word);
     }
     // Echoes of several tiers in one call are mixed: neither of them, and never Default.
     const mixed = { requested: 'ultrafast', submitted: 'ultrafast', observed: 'mixed', observedNative: ['ultrafast', 'priority'], source: 'provider_response' };
-    assert.deepEqual([receiptWords(mixed), servedWords(mixed)],
-        ['asked Ultrafast · sent Ultrafast · served mixed tiers (ultrafast, priority)', 'Ultrafast asked · served mixed tiers']);
-    assert.equal(servedWords({ requested: 'fast', submitted: null, observed: 'mixed', observedNative: ['default', 'priority'] }),
-        'Fast asked · sent with no tier · served mixed tiers');
+    assert.equal(receiptWords(mixed), 'asked Ultrafast · sent Ultrafast · served mixed tiers (ultrafast, priority)');
+    assert.equal(receiptWords({ requested: 'fast', submitted: null, observed: 'mixed', observedNative: ['default', 'priority'] }),
+        'asked Fast · sent with no tier · served mixed tiers (default, priority)');
 });
 
 test('a tier its host transport cannot carry is said not sent; an endpoint list that leaves it out, or an engine\'s list, keeps its words', () => {

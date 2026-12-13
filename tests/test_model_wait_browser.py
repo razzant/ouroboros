@@ -528,6 +528,39 @@ def test_direct_api_wait_never_offers_subscription_login_or_auto_rotation(waitin
     assert ui['logins'] == []
 
 
+def test_a_spent_membership_window_shows_a_usage_limit_with_a_manual_retry(waiting_ui):
+    ui, page = waiting_ui, waiting_ui['page']
+    ui['rows']['main-wait'].update(
+        revision=2, reason='quota', model='openai-compatible@member::k3.1-pro', source='',
+        connection='openai-compatible@member', connection_profile='kimi-code',
+        refusal_code='subscription_window_exhausted', credential_profile_id='', credential_harness='',
+        auto_continue=False, availability_observation='unavailable', requires_owner_action=True)
+    ui['emit'](ui['rows']['main-wait'])
+    card = page.locator('[data-wait-id="main-wait"]')
+    card.get_by_text('Membership usage limit reached', exact=True).wait_for()
+    assert card.locator('[data-wait-model]').inner_text() == 'k3.1-pro · Kimi Code membership key'
+    assert card.locator('[data-wait-reset]').inner_text() == (
+        'Reset time not reported; check it in Kimi Code Console. '
+        'Try again after the reset, choose another model, or stop.')
+    assert card.locator('[data-wait-auto]').is_hidden() and card.locator('[data-wait-login]').is_hidden()
+    assert card.locator('[data-wait-change]').is_visible() and card.locator('[data-wait-retry]').is_visible()
+    # A desktop and a phone, both themes; the ordinary quota wait beside it keeps its own words.
+    size = page.viewport_size
+    for label, viewport in (('desktop', {'width': 1189, 'height': 789}), ('narrow', {'width': 390, 'height': 844})):
+        page.set_viewport_size(viewport)
+        for theme in ('light', 'dark'):
+            page.evaluate('theme => document.documentElement.dataset.theme = theme', theme)
+            card.scroll_into_view_if_needed()
+            capture(page, f'waiting-membership-window-{label}-{theme}')
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+    page.set_viewport_size(size)
+    assert page.locator('[data-wait-id="light-wait"] [data-wait-reason]').inner_text() != 'Membership usage limit reached'
+    card.locator('[data-wait-retry]').click()
+    page.wait_for_function("""() => document.querySelector('[data-wait-id=main-wait] [data-wait-notice]')
+        .textContent.includes('Request accepted')""")
+    assert ui['controls'][-1]['action'] == 'retry'
+
+
 def test_wait_reconnect_preserves_unsubmitted_form_without_context_or_animation(waiting_ui):
     ui, page = waiting_ui, waiting_ui["page"]
     row = page.locator('[data-wait-id="main-wait"]')

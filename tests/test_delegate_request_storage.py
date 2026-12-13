@@ -10,6 +10,8 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros import observability
 from ouroboros.delegate_pending import request_body
+from tests import _legacy_packs as legacy
+from tests._legacy_packs import as_an_earlier_body_wrote_it
 from tests._delegated_transport_shared import (
     _LiveRunStub, _nanny_ctx, _select_transport_access,
     _owned_gateway_uses_each_test_transport,  # noqa: F401 -- autouse fixture
@@ -179,6 +181,8 @@ def test_unreadable_ref_keeps_request_unknown_and_retry_refuses(tmp_path, damage
     assert custody.record_start_requested(tmp_path, invocation_id="lost", task_id="task",
                                           request={"prompt": "exact original"})
     row = _start_rows(tmp_path)[0]
+    if damage in ("missing", "corrupt"):
+        as_an_earlier_body_wrote_it(tmp_path)  # the loose body an earlier body wrote, damaged below
     if damage == "missing":
         Path(row["request_ref"]["path"]).unlink()
     elif damage == "corrupt":
@@ -233,6 +237,7 @@ def test_lost_ack_keeps_the_original_start_claim_when_its_body_is_unreadable(tmp
     first = json.loads(delegate._delegate_start(ctx, "Inspect fixture files.").text)
     token = first["pending_invocation_id"]
     assert keys == [token]
+    as_an_earlier_body_wrote_it(tmp_path)  # the loose body an earlier body wrote, damaged below
     blob = Path(_start_rows(tmp_path)[0]["request_ref"]["path"])
     if damage == "missing":
         blob.unlink()
@@ -262,6 +267,7 @@ def test_missing_pending_body_keeps_snapshot_and_orphan_recovery_without_a_post(
     assert custody.record_start_requested(
         tmp_path, invocation_id="pending", task_id="owner", snapshot_id="snapshot",
         request={"prompt": "Preserve this pending invocation"})
+    as_an_earlier_body_wrote_it(tmp_path)  # the loose body an earlier body wrote, damaged below
     blob = Path(_start_rows(tmp_path)[0]["request_ref"]["path"])
     if damage == "missing":
         blob.unlink()
@@ -339,7 +345,9 @@ def test_a_legacy_request_whose_body_cannot_be_located_now_keeps_its_shape_owed(
         row["request"].pop("request_shape", None)
         txn.put_row("custody_open", key, row)
     ref = row["request"]["request_ref"]
-    evidence_packs.write_pack(tmp_path, "other", 1, [ref])
+    as_an_earlier_body_wrote_it(tmp_path)  # only a pack can then hold the body
+    raw = evidence_packs.blob_bytes(tmp_path, {**ref, "encoding": "gzip"})
+    legacy.write_pack(tmp_path, "other", 1, [{**{key: ref[key] for key in ("sha256", "kind", "size")}, "data": raw}])
     evidence_packs.ensure_index(tmp_path)
     Path(ref["path"]).unlink()
     held, release = threading.Event(), threading.Event()
@@ -403,6 +411,7 @@ def test_skill_review_retries_distinguish_known_pending_from_absent_or_refused(t
         row = _start_rows(tmp_path)[0]
         token = row["invocation_id"]
         state["pending_invocation_id"] = token
+        as_an_earlier_body_wrote_it(tmp_path)  # the loose body an earlier body wrote, damaged below
         if prior == "missing":
             Path(row["request_ref"]["path"]).unlink()
         elif prior == "corrupt":

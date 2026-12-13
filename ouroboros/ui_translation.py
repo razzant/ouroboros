@@ -143,7 +143,7 @@ def _core_catalogs() -> Dict[str, Tuple[Dict[str, str], str]]:
         "question.status": (pd.QUESTION_STATUS,
                             "the status line of a question Ouroboros asked its human"),
         "routing.refusal": (pd.ROUTING_REFUSAL_CAUSES,
-                            "the clause after 'Not started:' / 'Not moved:' when a message could not be routed"),
+                            "the clause after 'Not started:' / 'Not moved:' / 'Not answered:' under a message"),
     }
 
 

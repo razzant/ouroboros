@@ -1,5 +1,6 @@
 """The owner's single start budget, ordered forms and protected commitments."""
 
+from ouroboros.memory_view_job import canonical_view
 import pytest
 
 from ouroboros import context_budget as cb, memory_floor as mf, memory_view as mv
@@ -131,7 +132,7 @@ def test_my_range_remembers_open_owner_words_but_not_unrelated_sealed_cuts():
     def capture(*open_rows):
         snap = syn.snapshot(room_facts={**syn.room("1", lane1=list(open_rows)), "project_words": sealed})
         core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
-                              memory_view_json=mv.snapshot_json(snap))
+                              memory_view=canonical_view(snap))
         evidence = CapabilityEvidence(1_000_000, "confirmed", "metadata", "range-test")
         plan = cf.build_context_fit_plan(None, core, {"id": "range-cut"}, preferred_mode="max",
             route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "fixture"}, evidence))
@@ -639,7 +640,7 @@ def test_a_selection_keeps_the_reader_path_of_the_request_that_follows_it(monkey
     from ouroboros import context_fit as cf
 
     snap = syn.snapshot(story=syn.pages(3, 3_000), room_facts=syn.room("1", lane1=[syn.spoken(1, "human", 900)]))
-    core = cf.ContextCore("Required core", "Constitution", "b" * 4_000, "", "Identity", "f" * 1_000, '"Assignment"', memory_view_json=mv.snapshot_json(snap))
+    core = cf.ContextCore("Required core", "Constitution", "b" * 4_000, "", "Identity", "f" * 1_000, '"Assignment"', memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     schemas = [{"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object"}}}
                for name in ("compact_context", "enable_tools", "list_available_tools", "read_file")]

@@ -163,7 +163,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -306,6 +306,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -314,17 +325,6 @@
                 "settingKey": "ZAI_API_KEY",
                 "settingsInputId": "s-zai-key",
                 "stateKey": "zaiKey"
-              },
-              {
-                "group": "more",
-                "id": "aimlapi-key",
-                "inputType": "password",
-                "label": "AI/ML API Key",
-                "note": "One key for many vendors' models (OpenAI-compatible API, api.aimlapi.com).",
-                "placeholder": "...",
-                "settingKey": "AIMLAPI_API_KEY",
-                "settingsInputId": "s-aimlapi-key",
-                "stateKey": "aimlapiKey"
               },
               {
                 "group": "more",
@@ -517,7 +517,7 @@
                 "title": "Skills"
               },
               {
-                "copy": "Review subscription quotas and optional API spending limits.",
+                "copy": "Review subscription quotas and API spending limits.",
                 "footer": "",
                 "id": "budget",
                 "railCopy": "Quota + API budget",
@@ -714,7 +714,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -857,6 +857,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -865,17 +876,6 @@
                 "settingKey": "ZAI_API_KEY",
                 "settingsInputId": "s-zai-key",
                 "stateKey": "zaiKey"
-              },
-              {
-                "group": "more",
-                "id": "aimlapi-key",
-                "inputType": "password",
-                "label": "AI/ML API Key",
-                "note": "One key for many vendors' models (OpenAI-compatible API, api.aimlapi.com).",
-                "placeholder": "...",
-                "settingKey": "AIMLAPI_API_KEY",
-                "settingsInputId": "s-aimlapi-key",
-                "stateKey": "aimlapiKey"
               },
               {
                 "group": "more",
@@ -1068,7 +1068,7 @@
                 "title": "Skills"
               },
               {
-                "copy": "Review subscription quotas and optional API spending limits.",
+                "copy": "Review subscription quotas and API spending limits.",
                 "footer": "",
                 "id": "budget",
                 "railCopy": "Quota + API budget",
@@ -1556,7 +1556,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -1699,6 +1699,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -1707,17 +1718,6 @@
                 "settingKey": "ZAI_API_KEY",
                 "settingsInputId": "s-zai-key",
                 "stateKey": "zaiKey"
-              },
-              {
-                "group": "more",
-                "id": "aimlapi-key",
-                "inputType": "password",
-                "label": "AI/ML API Key",
-                "note": "One key for many vendors' models (OpenAI-compatible API, api.aimlapi.com).",
-                "placeholder": "...",
-                "settingKey": "AIMLAPI_API_KEY",
-                "settingsInputId": "s-aimlapi-key",
-                "stateKey": "aimlapiKey"
               },
               {
                 "group": "more",
@@ -1799,6 +1799,7 @@
             "gigachatCredentials": "",
             "gigachatPassword": "",
             "gigachatUser": "",
+            "launchBackedConnections": [],
             "legacyCompatibleBaseUrl": "",
             "lightModel": "openai/gpt-6-luna",
             "localChatFormat": "",
@@ -1898,7 +1899,7 @@
                 "inputId": "vision-model",
                 "label": "Vision Model",
                 "managed": false,
-                "note": "Caption and VLM lane. Empty uses Main.",
+                "note": "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.",
                 "settingKey": "OUROBOROS_MODEL_VISION",
                 "settingsInputId": "s-model-vision",
                 "settingsToggleId": "",
@@ -2041,6 +2042,17 @@
               },
               {
                 "group": "more",
+                "id": "aimlapi-key",
+                "inputType": "password",
+                "label": "AI/ML API Key",
+                "note": "AI/ML API chooses the provider for each request. This connection does not request zero data retention.",
+                "placeholder": "...",
+                "settingKey": "AIMLAPI_API_KEY",
+                "settingsInputId": "s-aimlapi-key",
+                "stateKey": "aimlapiKey"
+              },
+              {
+                "group": "more",
                 "id": "zai-key",
                 "inputType": "password",
                 "label": "Z.ai API Key (GLM)",
@@ -2049,17 +2061,6 @@
                 "settingKey": "ZAI_API_KEY",
                 "settingsInputId": "s-zai-key",
                 "stateKey": "zaiKey"
-              },
-              {
-                "group": "more",
-                "id": "aimlapi-key",
-                "inputType": "password",
-                "label": "AI/ML API Key",
-                "note": "One key for many vendors' models (OpenAI-compatible API, api.aimlapi.com).",
-                "placeholder": "...",
-                "settingKey": "AIMLAPI_API_KEY",
-                "settingsInputId": "s-aimlapi-key",
-                "stateKey": "aimlapiKey"
               },
               {
                 "group": "more",
@@ -2141,6 +2142,7 @@
             "gigachatCredentials": "",
             "gigachatPassword": "",
             "gigachatUser": "",
+            "launchBackedConnections": [],
             "legacyCompatibleBaseUrl": "",
             "lightModel": "",
             "localChatFormat": "",
@@ -2200,7 +2202,7 @@
           "quiz_id": "gallery-quiz-answered",
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#75d7d7e40a96",
+          "row_address": "row:1@2026-11-20T12:00:00Z#9f7d6def9df5",
           "row_client_message_id": "quiz_publication:gallery-question-answered:gallery-quiz-answered",
           "stake": "",
           "state": "open",
@@ -2249,7 +2251,7 @@
           "quiz_id": "gallery-quiz-closed",
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#30810b56cf6d",
+          "row_address": "row:1@2026-11-20T12:00:00Z#6ac1fce68e09",
           "row_client_message_id": "quiz_publication:gallery-question-closed:gallery-quiz-closed",
           "stake": "",
           "state": "open",
@@ -2301,7 +2303,7 @@
           "quiz_id": "gallery-quiz-long",
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#f8c138efa4cc",
+          "row_address": "row:1@2026-11-20T12:00:00Z#2a5021691162",
           "row_client_message_id": "quiz_publication:gallery-question-long:gallery-quiz-long",
           "stake": "",
           "state": "open",
@@ -2326,7 +2328,7 @@
           "quiz_id": "gallery-quiz-open",
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#a0147409bcf6",
+          "row_address": "row:1@2026-11-20T12:00:00Z#679a8c0f5996",
           "row_client_message_id": "quiz_publication:gallery-question-open:gallery-quiz-open",
           "stake": "",
           "state": "open",
@@ -2361,7 +2363,7 @@
           "quiz_id": "gallery-quiz-waiting",
           "reply_author_label": "Ouroboros",
           "role": "assistant",
-          "row_address": "row:1@2026-11-20T12:00:00Z#4ce5cf8645a9",
+          "row_address": "row:1@2026-11-20T12:00:00Z#8ecccd923992",
           "row_client_message_id": "quiz_publication:gallery-question-waiting:gallery-quiz-waiting",
           "stake": "",
           "state": "open",
@@ -3326,7 +3328,7 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-share-card",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000f",
+            "token": "0000000000000000000000000000000d",
             "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
@@ -4129,7 +4131,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#a617eb8df6d5",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#c55b3753eb8c",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -4217,7 +4219,7 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-share-letter",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000f",
+            "token": "0000000000000000000000000000000d",
             "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
@@ -5020,7 +5022,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#1d031d83c178",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#74516ba3460d",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -5285,7 +5287,7 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-share-table",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000f",
+            "token": "0000000000000000000000000000000d",
             "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
@@ -6088,7 +6090,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#df675a94dfbe",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#7db03dbbbde2",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -6416,7 +6418,7 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-task-done",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000f",
+            "token": "0000000000000000000000000000000d",
             "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
@@ -7219,7 +7221,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#34e6f7332b82",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#f8bce9f9526a",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -7307,7 +7309,7 @@
             "main_disposition": "ineligible",
             "summary_id": "task-terminal:gallery-task-failed",
             "summary_kind": "terminal_root_projection",
-            "token": "0000000000000000000000000000000f",
+            "token": "0000000000000000000000000000000d",
             "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
@@ -8207,7 +8209,7 @@
               "reserved_usd": 0.0,
               "role": "system",
               "rounds": 2,
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#d531ae4a8ab2",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#bc589c0c67c3",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -8975,6 +8977,7 @@
                     "queue_attempt": 1,
                     "release": "self",
                     "tails": [],
+                    "task_attempt": 1,
                     "transition": "none",
                     "turn": []
                   }

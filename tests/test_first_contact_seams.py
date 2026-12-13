@@ -1086,7 +1086,6 @@ def test_only_a_new_rooms_first_owner_turn_uses_the_hint(seam, tmp_path, monkeyp
 def test_project_note_exists_before_the_first_physical_owner_row(seam, tmp_path, monkeypatch):
     from ouroboros import dialogue_store, projects_registry, room_appearances
     from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.memory_view import snapshot_from_json
     from tests._turn_shapes import _author
 
     start = _hinted_start(seam, tmp_path, monkeypatch, registry=True)
@@ -1096,7 +1095,7 @@ def test_project_note_exists_before_the_first_physical_owner_row(seam, tmp_path,
     task = start.admit("first-physical", room)
     assert room_appearances.run(start.drive, lambda: False)["state"] == "done"
     core = start.capture(task)
-    view = snapshot_from_json(core.memory_view_json).room
+    view = core.memory_view.room
     assert dialogue_store.first_room_row(start.drive, room, task["id"])  # physical first, logically not
     assert view["room_id"] == str(room) and view["facts"]["notes"] == 1 and not view["facts"]["pages"]
     assert len(view["lane1"]) == 1 and not view["lane2"] and not view["project_words"]

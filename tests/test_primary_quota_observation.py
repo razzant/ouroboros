@@ -166,7 +166,6 @@ def test_a_real_engine_refusal_reaches_the_next_input_with_its_reset_the_prior_e
         main_call, monkeypatch):
     from copy import deepcopy
 
-    from ouroboros import fallback_cooldown
     from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
     from tests.test_llm_claudexor import result
     from tests.test_model_wait_controls import _loop_tools
@@ -190,7 +189,6 @@ def test_a_real_engine_refusal_reaches_the_next_input_with_its_reset_the_prior_e
     tools = _loop_tools(ctx, owner)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", API_FALLBACK)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     gateway.results, gateway.dispatch = [result(), _pool_quota()], ["response_received", "not_started"]
     engine = _Engine(_envelope(_snapshot("account-a", state="exhausted", resets_at=RESET), _snapshot(
         "account-b", state="exhausted", resets_at="2099-01-02T00:00:00Z"), model="exact-model"))

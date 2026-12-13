@@ -450,7 +450,7 @@ test('Main\'s pill counts the Panic choice as one action and lands on its first 
     globalThis.fetch = async (url, init) => { posts.push([url, init?.method]); return { ok: true, json: async () => ({}) }; };
     const waiting = createMainWaiting({ page, messagesDiv: feed, toolbar, insertMessageNode: insert, stampNodeTimestamp,
         decision: () => ({ syncCurrentQuestions() {}, setConnected() {}, observedQuestion: () => null }),
-        reading: () => ({ claim() {}, stick: true }) });
+        reading: () => ({ claim() {}, stick: true, scroll() {} }) });
     t.after(() => waiting.destroy());
     const pill = toolbar.children.at(-1);
     // An owner-required row the Panic list does not name keeps its own Resume beside the choice; a work the

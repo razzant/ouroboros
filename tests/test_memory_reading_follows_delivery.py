@@ -2,6 +2,7 @@
 finish count as read only what their work was shown whole or read (``memory_reading``), never a row after the act;
 a delegated draft covers only rows and notes its writer was shown or read, and a part only members it held; a finish
 written before the stamp keeps the positional rule. Each guard is pinned in both directions."""
+from ouroboros.memory_view_job import canonical_view
 import contextlib
 import dataclasses
 import re
@@ -9,8 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import (chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view as mv,
-                       memory_view_conversations as conversations)
+from ouroboros import (chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view_conversations as conversations)
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.memory_floor import FORMS_VERSION
 from ouroboros.tool_call_log import _ACTIVE_CALL
@@ -51,7 +51,7 @@ def _append(root, *rows):
 def _ctx(snapshot, addressed=()):
     """A work's context after one accepted request whose projection drew ``addressed`` forms."""
     facts = {"floor": {"forms_version": FORMS_VERSION, "addressed": [list(pair) for pair in addressed]}}
-    plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(snapshot)),
+    plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(snapshot)),
                            projection=lambda _mode: SimpleNamespace(memory_facts=facts))
     return SimpleNamespace(context_fit_plan=plan, active_context_mode="max", task_metadata={})
 

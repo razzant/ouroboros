@@ -137,7 +137,7 @@ def controller_state(identity: Any, *, observer: dict | None = None) -> str:
 def attempt_owner_controller(attempt: Any) -> Optional[dict]:
     """The process that reserved ``attempt`` (``review_owner_custody.stamp_paid_review_owner``) as the controller of a seat
     row that stamped none of its own: another pid reads dead only once provably gone, else unknown; this process by its
-    session is ``local``; another session on this pid is an earlier holder, gone (``None``: the row's own reading)."""
+    session is ``local``; another session on this pid is an earlier holder, gone (its stamp reads dead); no pid: ``None``."""
     pid = int(getattr(attempt, "review_owner_pid", 0) or 0)
     if pid <= 0:
         return None
@@ -146,7 +146,7 @@ def attempt_owner_controller(attempt: Any) -> Optional[dict]:
         return {"pid": pid, "session": session}
     own = controller_identity()
     if session and own["session"]:
-        return dict(own) if session == own["session"] else None
+        return {**own, "session": session}
     return {"pid": pid, "session": session}
 
 
@@ -577,12 +577,11 @@ def live_review_owner_ids() -> list[str]:
 
 def task_has_live_review_operation(root: Any, task_id: str, *, exclude_owner_id: str = '',
                                    sent_only: bool = False, result_loader=None, probe_controller: bool = True,
-                                   live_owners=None, observer=None) -> bool:
-    """Physical review ownership; unsent preparation is excluded by ``sent_only``.
-
-    In a custody write, ``probe_controller=False`` treats an open durable pointer as possibly
-    live. The normal off-lock settle reader still checks the controller and can release it.
-    """
+                                   live_owners=None, observer=None, unsure=None) -> bool:
+    """Physical review ownership; unsent preparation is excluded by ``sent_only``. In a custody write,
+    ``probe_controller=False`` treats an open durable pointer as possibly live; the normal off-lock settle reader
+    still checks the controller and can release it. A controller its probe proves neither alive nor gone still owns
+    the task; a given ``unsure`` list collects that owner, so a display can tell this doubt from a proven owner."""
     for owner, _subject, entry in _task_operation_entries(root, task_id, result_loader=result_loader):
         if owner == exclude_owner_id:
             continue
@@ -598,8 +597,9 @@ def task_has_live_review_operation(root: Any, task_id: str, *, exclude_owner_id:
             local_live = owner in live_owners
         if local_live:
             return True
-        identity = entry.get("controller")
-        state = controller_state(identity) if observer is None else controller_state(identity, observer=observer)
+        state = controller_state(entry.get("controller"), **({} if observer is None else {"observer": observer}))
+        if state == "unknown" and unsure is not None:
+            unsure.append(owner)
         if state in {"alive", "unknown"}:
             return True
     return False
@@ -799,9 +799,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
         root, task_id=task_id or "review", call_id=f"{operation}_prompt")
     request = ReviewRequest(**prompt["request"])
     recorded = dict(prompt["slot"])
-    # A development build with remote engines (#3404, reverted) wrote ``engine`` on every seat: "" is this machine.
-    if recorded.pop("engine", ""):
-        raise ValueError("recorded review seat ran on a remote engine this version cannot reach")
+    # A seat on a named remote engine (``route.engine``; "" is the owned one) is not restored here: its collector types
+    if recorded.pop("engine", ""):  # it lost with this cause, and the rest of its wave is read as usual
+        raise ValueError("recorded review seat ran on a remote engine this collector does not restore")
     slot = ReviewSlot(**{**recorded, "route": ReviewRouteKind(recorded["route"])})
     slot = recorded_review_slot(request, slot, operation, manifest.get("review_operation_binding"))
     expected = review_operation_binding(request, slot, operation)
@@ -829,8 +829,9 @@ def recorded_review_assignment(root: Any, *, task_id: str = "", surface: str = "
 
 def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row: dict,
                                   retry_key: str, usage_ctx: Any = None, root_task_id: str = "",
-                                  review_contract: str = "", attempt: Any = None) -> dict:
-    """Collect a frozen consumer row using its recorded assignment, never current slots. A seat its own ``attempt``
+                                  review_contract: str = "", attempt: Any = None, unattended: bool = False) -> dict:
+    """Collect a frozen consumer row using its recorded assignment, never current slots (``unattended``: the after-end
+    pass's final collection, which leaves Settings' last execution alone). A seat its own ``attempt``
     verifiably reserved and has not reached yet (``_unreached_reservation``) keeps the state its row records: no loss.
     A reserved seat that stamped no controller of its own is read under its ``attempt``'s owner
     (``attempt_owner_controller``): a reader in another process never takes an owner still working for dead.
@@ -866,7 +867,7 @@ def collect_recorded_review_actor(root: Any, *, task_id: str, surface: str, row:
         if fact == COLLECTED:
             from ouroboros.review_seat_outcome import publish_seat_execution
 
-            publish_seat_execution(request, slot, actor, usage_ctx)
+            publish_seat_execution(request, slot, actor, usage_ctx, last_execution=not unattended)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         slot = ReviewSlot(slot_id=str(row.get("slot_id") or row.get("slot") or ""),
                           model=str(row.get("model") or row.get("model_id") or ""))
@@ -1212,11 +1213,13 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     Only a terminal run read, or the daemon's definite refusal, settles the row.
     A missing start request is not proof of no send (the custody history can be
     incomplete); with an unknown controller nothing short of a terminal read
-    settles it, because that controller may still be binding its run.
+    settles it, because that controller may still be binding its run. A seat it
+    leaves open says the bare ``service_gap`` its own verified start recorded.
     """
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
+    from ouroboros.review_session_usage import join_service_gap
 
     if recorded_binding_conflicts(row.get("recovery_binding"), review_operation_binding(request, slot, operation_id)):
         return _row_actor(slot, operation_id, row, state="custody_lost",
@@ -1238,11 +1241,13 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
         if invocation_mismatch(record, expected, recorded_invocation_tokens(row)):
             return _row_actor(slot, operation_id, row, state="custody_lost",
                               reason="The recorded delegated invocation belongs to another operation."), UNAVAILABLE
+    # What this seat's own verified start recorded of its failed preparation; a start the daemon refused says nothing.
+    gap = recorded_source_delivery(record) if record is not None and record.get("state") != "failed_definite" else {}
     if record is not None and record.get("state") == "started" and record.get("run_id"):
         observed = _attach_only_run(root, request, slot, operation_id, str(record["run_id"]), record, usage_ctx)
-        return (observed, COLLECTED) if observed is not None else (_frozen_actor(row, slot), DEFERRED)
+        return (observed, COLLECTED) if observed is not None else (join_service_gap(_frozen_actor(row, slot), gap), DEFERRED)
     if not controller_known:
-        return _frozen_actor(row, slot), DEFERRED
+        return join_service_gap(_frozen_actor(row, slot), gap), DEFERRED
     if record is None:
         return _row_actor(slot, operation_id, row, state="custody_lost", reason=(
             "No durable start request was found for this reviewer; the custody history cannot prove "
@@ -1256,20 +1261,20 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     # Only the seat's own token and the retained exact body let its review's collection replay it.
     if recorded_invocation_tokens(row) and isinstance(record.get("request"), dict) and record["request"]:
         actor.usage["custody_state"] = START_UNBOUND
-    return actor, UNAVAILABLE
+    return join_service_gap(actor, gap), UNAVAILABLE
 
 
 def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
-    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where
-    its work-order source request kept one, its ``strict_model`` decision; never back-filled from a live catalog."""
-    delivery: Dict[str, Any] = {}
-    if invocation.get("prompt_cache_ttl"):
-        delivery["prompt_cache_ttl"] = copy.deepcopy(invocation["prompt_cache_ttl"])
+    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where its
+    work-order source request kept them, its ``strict_model`` decision and ``service_gap`` code; never a live catalog's."""
+    from ouroboros.workspace_preflight import preparation_failure
+
     recorded = invocation.get("work_order_source_request")
-    strict_model = recorded.get("strict_model") if isinstance(recorded, dict) else None
-    if isinstance(strict_model, dict) and strict_model:
-        delivery["strict_model"] = copy.deepcopy(strict_model)
-    return delivery
+    recorded = recorded if isinstance(recorded, dict) else {}
+    strict_model, gap = recorded.get("strict_model"), preparation_failure(recorded.get("service_gap"))
+    delivery = {"prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
+                "strict_model": strict_model if isinstance(strict_model, dict) else None}
+    return {key: copy.deepcopy(value) for key, value in delivery.items() if value}
 
 
 def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_id: str, invocation: dict,
@@ -1303,8 +1308,8 @@ def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_
 
     from ouroboros.execution_domain import run_gateway
 
-    try:  # the engine the seat's invocation was bound to (``execution_domain``)
-        gateway = run_gateway(invocation, read_owned_gateway)
+    try:  # the engine the seat's invocation was bound to (``execution_domain``), its handshake bounded like the reads
+        gateway = run_gateway(invocation, lambda: read_owned_gateway(timeout_sec=_OBSERVE_TIMEOUT_SEC), timeout_sec=_OBSERVE_TIMEOUT_SEC)
     except Exception:
         log.debug("attach-only review observation: daemon unavailable", exc_info=True)
         return None

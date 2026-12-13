@@ -556,6 +556,34 @@ def test_a_held_conversation_turn_ends_typed_with_its_origin_and_one_not_started
     assert not events(org, "task_error"), "a deliberate hold is no exception terminal"
 
 
+def test_a_conversation_turn_whose_view_job_died_is_left_to_the_lanes_readmission(org):
+    """``ViewJobFailed`` loses the attempt as a dead carrier does: no terminal and no final are written here, so the
+    exception unwinds and the lane readmits the turn (``conversation_lane.readmit_after_crash``), as when the same
+    read died inside the carrier. Any other exception of the body stays the turn's own terminal."""
+    import queue
+    from types import SimpleNamespace
+
+    from ouroboros.memory_view_job import ViewJobFailed
+    from ouroboros.task_results import load_task_result
+    from supervisor.worker_chat_lane import conversation_exception_terminal
+
+    agent = SimpleNamespace(env=SimpleNamespace(drive_root=org.data, drive_path=lambda name: org.data / name))
+    frames = queue.Queue()
+    assert conversation_exception_terminal(agent, {"id": "lost-turn", "chat_id": 1}, ViewJobFailed("its job ended"),
+                                           frames, org.data) is None
+    assert load_task_result(org.data, "lost-turn") is None and frames.empty()
+    stopped = ViewJobFailed("its job was stopped")
+    stopped.stopped = True  # Emergency Stop: no terminal and no final on any attempt
+    assert conversation_exception_terminal(agent, {"id": "panic-turn", "chat_id": 1, "_attempt": 2}, stopped,
+                                           frames, org.data) is None
+    assert load_task_result(org.data, "panic-turn") is None and frames.empty()
+    conversation_exception_terminal(agent, {"id": "last-turn", "chat_id": 1, "_attempt": 2},
+                                    ViewJobFailed("its job ended (MemoryError: no room)"), frames, org.data)
+    assert load_task_result(org.data, "last-turn")["status"] == "failed" and frames.get_nowait()["text"]
+    conversation_exception_terminal(agent, {"id": "ended-turn", "chat_id": 1}, RuntimeError("boom"), frames, org.data)
+    assert load_task_result(org.data, "ended-turn")["status"] == "failed" and not frames.empty()
+
+
 @pytest.mark.parametrize("mode", ["hold", "warn", None])
 def test_a_carrier_ends_a_held_task_itself_and_never_runs_its_body(org, monkeypatch, mode):
     """The pool worker's (and inline executor's) task body: under ``hold`` the task's own typed end comes back as

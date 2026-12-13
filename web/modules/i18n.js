@@ -84,8 +84,17 @@ const state = {
 // The SPA's boot read of the memory, so a control that mounts before it answers waits for it
 // instead of reading the gateway a second time.
 let bootRead = null;
-export function markBootRead(promise) { bootRead = Promise.resolve(promise).catch(() => null); return bootRead; }
+let bootReading = false;
+export function markBootRead(promise) {
+    const read = Promise.resolve(promise).catch(() => null);
+    bootRead = read;
+    bootReading = promise != null;
+    if (bootReading) read.then(() => { if (bootRead === read) bootReading = false; });
+    return bootRead;
+}
 export function pendingBootRead() { return bootRead; }
+/** Whether that boot read has not answered yet: the page's words are not known, whatever it paints meanwhile. */
+export function bootReadUnanswered() { return bootReading; }
 let translator = null;
 // Every switch runs on ONE chain: two concurrent setLanguage calls cannot each build a
 // translator and leave the loser's MutationObserver attached and unreachable.

@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from ouroboros import places, conversation_lease
+from ouroboros.presence_bindings import conversation_key
 from ouroboros.tool_effects import (EFFECT_GESTURE, EFFECT_MESSAGE, EFFECT_READ, ToolEffect, argument_value,
                                     bound_declaration, connector_of, effect_of, target_values, thread_pairs,
                                     touched_addresses)
@@ -86,14 +87,18 @@ def _declares_place(connector: str, ext_tool: Any = None) -> bool:
 @dataclass
 class _Reach:
     """One place a call reaches: the effects landing there, how (``target``: the declared target; ``account``: a
-    grouped row's account-level operation, which names no conversation; ``touches``: a group) and the conversation
-    keys of the call's own effect there (where words land, for a message)."""
+    grouped row's account-level operation, which names no conversation; ``touches``: a group) and the typed routes
+    ``(provider, account, conversation, thread)`` of the call's own effect there (where words land, for a message)."""
 
     place: Any
     account: str = ""
     effects: set = field(default_factory=set)
     via: set = field(default_factory=set)
-    keys: list = field(default_factory=list)
+    routes: list = field(default_factory=list)
+
+    @property
+    def keys(self) -> list:  # encoded from the routes, never parsed back into them
+        return list(dict.fromkeys(conversation_key(*route) for route in self.routes))
 
 
 @dataclass
@@ -109,17 +114,17 @@ class _CallReach:
     attributable: bool = True
     problem: str = ""
 
-    def reach(self, place: Any, effect: str, via: str, account: str, keys: list) -> None:
+    def reach(self, place: Any, effect: str, via: str, account: str, routes: list) -> None:
         found = self.reaches.setdefault((place.place_id, account), _Reach(place, account))
         found.effects.add(effect)
         found.via.add(via)
-        found.keys.extend(key for key in keys if key not in found.keys)
+        found.routes.extend(route for route in routes if route not in found.routes)
 
 
 def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: Any, is_mcp: bool) -> _CallReach:
     """Resolve each recipient and each group address separately, so an Active To never hides a Silent Cc and no
-    address borrows another's account or thread. A call its connector declares as one that delivers words
-    (``sends.when``) is a ``message`` here, routed by that declaration's selectors and groups."""
+    address borrows another's account, thread or route. A call declared by its connector
+    as delivering words (``sends.when``) is a ``message`` here, routed by that declaration's selectors and groups."""
     effect = effect_of(name, ext_tool=ext_tool, is_mcp=is_mcp, ctx=ctx, args=args)
     targets = target_values(effect, args)
     touches, problem = touched_addresses(effect, args)
@@ -140,55 +145,48 @@ def _call_destinations(ctx: Any, name: str, args: Mapping[str, Any], ext_tool: A
         if not _declares_place(connector, ext_tool):
             return call
         raise _PlacesUnreadable(str(exc)) from exc
-    if call.siblings and effect.effect != EFFECT_READ:
-        # Several conversations beside several threads name no pairs: never a product of the two (a read only reads).
-        call.problem = _target_pairs(effect, targets, None)[1]
-        if call.problem:
-            return call
-    routing = {key: targets[key] for key in ("account_id", effect.conversation, effect.thread) if key in targets}
-    same = bool(effect.thread) and effect.thread == effect.conversation
-    if effect.touches:
-        destinations = _grouped_destinations(effect, targets, routing, args)
-    else:  # a row without groups: each declared target value, else the whole call, which no value attributes
-        destinations = [("target", key, {**routing, key: [value]}) for key in (effect.targets or (effect.conversation,))
-                        for value in targets.get(key, [])]
-        call.attributable = bool(destinations)
-    for via, key, destination in destinations or [("target", "", targets)]:
-        # One argument naming both conversation and thread pairs each id with itself; beside another key its
-        # list is no thread, so no id is matched with another's thread.
-        thread = "" if same and key != effect.conversation else effect.thread
+    pairs, problem = _target_pairs(effect, targets, None)
+    if problem and call.siblings and effect.effect != EFFECT_READ:
+        call.problem = problem  # independent room and thread lists do not name pairs; a read still reads
+        return call
+    destinations = _target_destinations(effect, targets, pairs, args)
+    call.attributable = bool(destinations)
+    for via, destination in destinations or [("target", targets)]:
         place, known = places.place_for_target(root, connector=connector, targets=destination,
-                                             conversation=effect.conversation, thread=thread, **fence)
+                                             conversation=effect.conversation, thread=effect.thread, **fence)
         call.attributable = call.attributable and known
         if place is not None:
-            account = _call_account(ctx, place, next(iter((destination if via == "account" else targets).get(
-                "account_id", [])), ""))
-            call.reach(place, effect.effect, via, account, _conversation_keys(
-                place, effect, destination if effect.touches else targets, account_id=account))
+            account = _call_account(ctx, place, *(destination if via == "account" else targets).get("account_id", [])[:1])
+            answered = destination if pairs or effect.touches else targets
+            call.reach(place, effect.effect, via, account, _conversation_routes(place, effect, answered, account_id=account))
     _reach_addresses(call, root, connector, ctx, owner_bot=owner)
     return call
 
 
-def _grouped_destinations(effect: ToolEffect, targets: Mapping[str, list[str]], routing: Mapping[str, list[str]],
-                          args: Mapping[str, Any]) -> list[tuple[str, str, dict]]:
-    """A grouped row's own destination, apart from its audience and its groups: each value of its declared
-    conversation/thread pair; an empty conversation names none, so the account it acts in, matched as an
-    account-level operation (``via`` "account"), else the whole call. Its other target values are its audience: never
-    destination scopes here; their places apply only through the connector's own groups. A row declaring no
-    conversation selector at all reads its target values as destinations, as before."""
-    if effect.conversation:
-        named = [("target", effect.conversation, {**routing, effect.conversation: [value],
-                  **({effect.thread: [thread]} if effect.thread else {})})
-                 for value, thread in _target_pairs(effect, targets, None)[0]]
-    else:
-        named = [("target", key, {**routing, key: [value]}) for key in effect.targets
-                 if key not in {"account_id", effect.thread} for value in targets.get(key, [])]
-    if named:
-        return named
+def _target_destinations(effect: ToolEffect, targets: Mapping[str, list[str]], pairs: list[tuple[str, str]],
+                         args: Mapping[str, Any]) -> list[tuple[str, dict]]:
+    """Bind each explicit conversation/thread pair before matching. Ungrouped rows keep their other target
+    selectors; grouped rows with a conversation selector leave those to the groups as audience, and with no named
+    conversation act in the account they name (else keep only routing)."""
+    routing = {key: targets[key] for key in ("account_id", effect.conversation, effect.thread) if key in targets}
+    keys = effect.targets or (effect.conversation,)
+    pair_keys = {effect.conversation, effect.thread}
+    primary = effect.touches or pair_keys.intersection(keys)
+    if effect.touches:
+        keys = () if effect.conversation else tuple(key for key in keys if key not in {"account_id", effect.thread})
+    elif pairs:
+        keys = tuple(key for key in keys if key not in pair_keys)
+    variants = [{**routing, key: [value]} for key in keys for value in targets.get(key, [])]
+    if pairs:
+        bases = [routing, *(row for row in variants if row != routing)] if primary or not variants else variants
+        return [("target", {**base, effect.conversation: [room], **({effect.thread: [topic]} if effect.thread else {})})
+                for room, topic in pairs for base in bases]
+    if variants or not effect.touches:
+        return [("target", row) for row in variants]
     account = targets.get("account_id") or [
         str(value).strip() for value in (argument_value(args, "account_id"),)
         if type(value) in (str, int) and str(value).strip()]
-    return [("account", "account_id", {**routing, "account_id": account})] if account else [("target", "", dict(routing))]
+    return [("account", {**routing, "account_id": account})] if account else [("target", routing)]
 
 
 def _reach_addresses(call: _CallReach, root: Any, connector: str, ctx: Any, provider: str = "", *,
@@ -212,8 +210,8 @@ def _reach_addresses(call: _CallReach, root: Any, connector: str, ctx: Any, prov
         if place is not None:
             account = address.account if as_routed else _call_account(ctx, place, address.account)
             call.touched[address] = place.place_id
-            call.reach(place, address.effect, "touches", account, [_key(place, account, address.conversation,
-                                                                        address.thread)] if address.effect == call.effect.effect else [])
+            call.reach(place, address.effect, "touches", account, [_route(place, account, address.conversation,
+                                                                          address.thread)] if address.effect == call.effect.effect else [])
 
 
 def _reply_addresses(call: _CallReach, ctx: Any, args: Mapping[str, Any], root: Any, place: Any) -> str:
@@ -273,10 +271,8 @@ def reply_address_hold(root: Any, place: Any, destination: Any, addresses: Mappi
     return ""
 
 
-def _key(place: Any, account: str, conversation: str, thread: str) -> str:
-    from ouroboros.presence_bindings import conversation_key
-
-    return conversation_key(place.provider, account or place.account_id, conversation, thread)
+def _route(place: Any, account: str, conversation: str, thread: str) -> tuple[str, str, str, str]:
+    return place.provider, account or place.account_id, conversation, thread
 
 
 def _target_pairs(effect: Any, targets: Mapping[str, list[str]], place: Any) -> tuple[list, str]:
@@ -289,8 +285,8 @@ def _target_pairs(effect: Any, targets: Mapping[str, list[str]], place: Any) -> 
     return thread_pairs(named or own, threads, same_argument=same)
 
 
-def _conversation_keys(place: Any, effect: Any, targets: Mapping[str, list[str]], *, account_id: str = "") -> list[str]:
-    return [_key(place, account_id, conversation, thread) for conversation, thread in _target_pairs(effect, targets, place)[0]]
+def _conversation_routes(place: Any, effect: Any, targets: Mapping[str, list[str]], *, account_id: str = "") -> list:
+    return [_route(place, account_id, conversation, thread) for conversation, thread in _target_pairs(effect, targets, place)[0]]
 
 
 def _call_account(ctx: Any, place: Any, account: str = "") -> str:
@@ -569,19 +565,19 @@ def place_evidence(ctx: Any, place: dict[str, Any], place_ids: set[str], tool: s
 
 
 def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: Any = None,
-                     is_mcp: bool = False) -> dict[str, Any]:
+                     is_mcp: bool = False, routes: bool = False) -> dict[str, Any]:
     """Host facts about where a call lands, for the Supervisor's bundle.
 
     ``{"effect", "declared", "targets": {arg: [values]}, "attributable", "places": [{"place_id",
     "place_label", "place_state", "conversation_id" and "thread_id" (its own, if any), "account_id" (the account the
     call acts with there, if known), "conversation_key", ...}]}``; ``{}`` when no place is involved. A call with group addresses also carries ``touches`` (each exact address with its effect,
     argument, ``match`` when exact, and the place it reached), and a grouped call's rows their ``effects`` and ``via``;
-    its ``conversation_keys`` name only where the call's own effect lands. An automatic final's retained destination
-    owns its key and sending account; a blank account has no known sending identity; a letter to a linked Ouroboros
-    lands in its ``place_id``'s own conversation (``_ADDRESSED_WORDS``). The place's scope and notes
-    remain its own. Calls without a destination keep the legacy scope inference. The automatic final's further addresses
-    (its anchor's ``message.reply_targets``, carried in the reply's subject) are such ``write`` groups. A call whose
-    addresses cannot be read carries ``problem`` and no place.
+    its ``conversation_keys`` name only where the call's own effect lands; ``routes=True`` adds them unencoded.
+    An automatic final's retained destination owns its key and sending account; a blank account has no known sending
+    identity; a letter to a linked Ouroboros lands in its ``place_id``'s own conversation (``_ADDRESSED_WORDS``). The
+    place's scope and notes remain its own. Calls without a destination keep the legacy scope inference. The automatic
+    final's further addresses (its anchor's ``message.reply_targets``, carried in the reply's subject) are such ``write``
+    groups. A call whose addresses cannot be read carries ``problem`` and no place.
     A place's notes are standing delegation: the bundle carries them once, beside the owner's rules.
     """
     try:
@@ -605,14 +601,13 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
         for place in places.load_places(root) if root else []:
             if place.place_id == args.get("place_id"):
                 if routed_reply:
-                    from ouroboros.presence_bindings import conversation_key
                     provider, account = _reply_route(place, destination)
-                    keys = [conversation_key(provider, account, conversation, thread)
-                            for conversation, thread in _target_pairs(effect, targets, None)[0]]
+                    found = [(provider, account, conversation, thread)
+                             for conversation, thread in _target_pairs(effect, targets, None)[0]]
                 else:
                     account = _call_account(ctx, place, next(iter(targets.get("account_id", [])), ""))
-                    keys = _conversation_keys(place, effect, targets, account_id=account)
-                call.reach(place, EFFECT_MESSAGE, "target", account, keys)
+                    found = _conversation_routes(place, effect, targets, account_id=account)
+                call.reach(place, EFFECT_MESSAGE, "target", account, found)
                 if problem := _reply_addresses(call, ctx, args, root, place):
                     return {"effect": EFFECT_MESSAGE, "declared": False, "targets": {}, "attributable": False,
                             "places": [], "problem": problem}
@@ -637,6 +632,8 @@ def call_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
                                                                    _counted_accounts(ctx).get(place.place_id))}
                         if sending else {}),
                      "conversation_key": keys[0] if len(keys) == 1 else "", "conversation_keys": list(keys),
+                     **({"routes": [dict(zip(_DELIVERY_TARGET_FIELDS, r)) for r in reach.routes or (  # account-level
+                         [] if routed_reply else [(place.provider, account, "", "")])]} if routes else {}),
                      **({"effects": sorted(reach.effects), "via": sorted(reach.via)}
                         if call.touches or call.effect.touches else {})})
     facts = {"effect": effect.effect, "declared": effect.declared, "targets": targets,
@@ -981,8 +978,6 @@ def safety_place_facts(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool
     slot = _OWNER_DM_CALL.get()
     if slot is None or slot.ctx is not ctx or slot.descriptor is not ext_tool or slot.name != name or not slot.wire:
         return call_place_facts(ctx, name, args, ext_tool=ext_tool)
-    from ouroboros.presence_bindings import conversation_key
-
     condition = json.loads(slot.wire)
     target = {key: condition[key] for key in _DELIVERY_TARGET_FIELDS}
     # Resolve only the Safety projection with the proved account; leave tool arguments and authority checks alone.

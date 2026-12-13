@@ -39,6 +39,7 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
     if actor.outcome:
         return actor.outcome
     from ouroboros.review_projection import _review_actor_projection
+    from ouroboros.helper_receipt import service_gap_fact
 
     parts = contract_parts(request, slot)
     policy, usage = request.policy or {}, actor.usage or {}
@@ -112,6 +113,9 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
         "usage_ref": {"ledger_attempt_ids": list(usage.get("ledger_attempt_ids") or []),
                       "delegated_run_id": str(usage.get("delegated_run_id") or ""),
                       **({"continuity": usage["review_continuity"]} if usage.get("review_continuity") else {})},
+        # The bare code of the seat's failed scratch/service preparation (``review_checking.session_checking``), said
+        # where the author reads the seat's row; a seat whose preparation held, or none was due, carries no field.
+        **service_gap_fact(usage.get("review_source_delivery")),
     }
     return actor.outcome
 
@@ -159,8 +163,10 @@ def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
             log.debug("review answer progress failed", exc_info=True)
 
 
-def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None) -> None:
-    """A seat publishes its actual execution when it settles, even after its drain left."""
+def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None,
+                           last_execution: bool = True) -> None:
+    """A seat publishes its actual execution when it settles, even after its drain left. ``last_execution`` False (an
+    unattended collection of an old wave): Settings' last execution of the catalog seat is not overwritten by it."""
     from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
     from ouroboros.subagent_metric_events import review_execution
@@ -169,7 +175,8 @@ def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, 
     except Exception:
         log.debug("review measurement unavailable", exc_info=True)
     try:
-        record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot}, keep_on=usage_ctx)
+        if last_execution:
+            record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot}, keep_on=usage_ctx)
     except Exception:
         log.debug("reviewer-slot last-execution write failed", exc_info=True)
 

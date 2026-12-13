@@ -606,7 +606,8 @@ def compose_task_text(
 ) -> str:
     """The text of a task the HTTP door admits (``gateway.tasks``): its description, then the
     ``[HEADLESS_WORKSPACE]`` block (``compose_workspace_block``; folded into a block the description
-    already carries) and its ``[ATTACHMENTS]`` lines (``artifacts.render_attachment_lines``)."""
+    already carries) and its ``[ATTACHMENTS]`` lines (``artifacts.render_attachment_lines``).
+    Recognised by ``description_then_host_blocks`` below; keep both in sync if markers change."""
     from ouroboros.artifacts import render_attachment_lines
 
     parts = [description]
@@ -629,3 +630,16 @@ def compose_task_text(
     if rendered:
         parts.append(f"\n\n[ATTACHMENTS]\n{rendered}\n[END_ATTACHMENTS]")
     return "".join(parts)
+
+
+def description_then_host_blocks(description: str, text: str) -> bool:
+    """Whether ``text`` is ``description`` followed only by the blocks ``compose_task_text`` appends; its
+    folded-in branch, where workspace lines land inside the description's own block, never qualifies."""
+    import re
+
+    if not description or not text.startswith(description) or len(text) == len(description):
+        return False
+    if "[HEADLESS_WORKSPACE]" in description and "[END_HEADLESS_WORKSPACE]" in description:
+        return False
+    return re.fullmatch(r"(\n\n\[HEADLESS_WORKSPACE\]\n.*?\[END_HEADLESS_WORKSPACE\])?"
+                        r"(\n\n\[ATTACHMENTS\]\n.*\n\[END_ATTACHMENTS\])?", text[len(description):], re.S) is not None

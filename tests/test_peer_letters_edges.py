@@ -104,7 +104,7 @@ def test_a_recorded_answer_whose_root_is_gone_is_not_found(tmp_path, monkeypatch
     from ouroboros.gateway.peer_contracts import parse_letter
     from ouroboros.install_identity import acting_as
     from ouroboros.peer_letters import content_sha256
-    from ouroboros.peer_links import record_reply
+    from ouroboros.peer_link_store import record_reply
 
     pair = introduce(tmp_path, monkeypatch)
     reply = letter(text="/tmp", in_reply_to={"letter_id": "gone-letter", "question_id": "q1"})
@@ -344,7 +344,7 @@ def test_reserve_before_settlement_reply_is_not_a_receipt_and_never_fakes_delive
        never reports 200 on retry (returns 503 unconfirmed).
     2. On a live root, retrying the same bytes once mailbox write succeeds settles delivered=True and
        returns ``LetterAnswerReceipt``; the same bytes again get the same receipt with nothing written again."""
-    from ouroboros import owner_mailbox, peer_letters, peer_links
+    from ouroboros import owner_mailbox, peer_letters, peer_link_store
     from ouroboros.install_identity import acting_as
     from ouroboros.task_results import write_task_result
 
@@ -368,7 +368,7 @@ def test_reserve_before_settlement_reply_is_not_a_receipt_and_never_fakes_delive
         r1 = _post(client, pair, reply_s)
         assert r1.status_code == 503 and r1.json()["error"] == "unconfirmed", r1.text
         with acting_as(pair.root_b):
-            rec = peer_links.reply_receipt(pair.root_b, pair.link_id, reply_s["letter_id"])
+            rec = peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply_s["letter_id"])
             assert rec is not None and rec.get("delivered") is False, rec
         assert client.get(f"/api/letters/{reply_s['letter_id']}", headers=pair.headers()).status_code == 404
 
@@ -388,7 +388,7 @@ def test_reserve_before_settlement_reply_is_not_a_receipt_and_never_fakes_delive
         assert ok.status_code == 200, ok.text
         data = ok.json()
         with acting_as(pair.root_b):
-            settled_rec = peer_links.reply_receipt(pair.root_b, pair.link_id, reply_l["letter_id"])
+            settled_rec = peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply_l["letter_id"])
             assert settled_rec is not None and settled_rec.get("delivered") is True, settled_rec
         assert data == {"letter_id": reply_l["letter_id"], "in_reply_to": reply_l["in_reply_to"], "delivered": True,
                         "msg_id": settled_rec["msg_id"]}, data
@@ -472,7 +472,7 @@ def test_reserved_reply_write_boundary_checks_current_link_while_retained_row_on
     """On a reserved reply: if the mailbox row ALREADY landed (place_event_retained), retry only verifies/settles
     confirmation without writing again even if Paused or budget spent; if NOT yet in mailbox (new-write boundary),
     current link, Pause, mine, budget and task identity are enforced."""
-    from ouroboros import owner_mailbox, peer_letters, peer_links
+    from ouroboros import owner_mailbox, peer_letters, peer_link_store
     from ouroboros.install_identity import acting_as
     from ouroboros.places import AUTHOR_OWNER, STATE_ACTIVE, STATE_PAUSED, edit_place
     from ouroboros.task_results import write_task_result
@@ -488,20 +488,20 @@ def test_reserved_reply_write_boundary_checks_current_link_while_retained_row_on
         q_unwritten = _ask(pair, body_unwritten["letter_id"], "Which dir?")
 
         # 1. Mailbox write succeeds, then receipt settlement (delivered=True) fails once -> 503 unconfirmed.
-        real_record_reply = peer_links.record_reply
+        real_record_reply = peer_link_store.record_reply
         fail_settle = {"on": True}
 
         def flaky_record_reply(*a, **kw):
             if kw.get("delivered") is True and fail_settle["on"]:
                 fail_settle["on"] = False
-                raise peer_links.PeerLinkError("peer_links_unreadable", "disk hiccup", 503)
+                raise peer_link_store.PeerLinkError("peer_links_unreadable", "disk hiccup", 503)
             return real_record_reply(*a, **kw)
 
-        monkeypatch.setattr(peer_links, "record_reply", flaky_record_reply)
+        monkeypatch.setattr(peer_link_store, "record_reply", flaky_record_reply)
         reply_landed = letter(text="alpha.txt", in_reply_to={"letter_id": body_landed["letter_id"], "question_id": q_landed})
         first = _post(client, pair, reply_landed)
         assert first.status_code == 503 and first.json()["error"] == "unconfirmed", first.text
-        monkeypatch.setattr(peer_links, "record_reply", real_record_reply)
+        monkeypatch.setattr(peer_link_store, "record_reply", real_record_reply)
 
         # Now Pause AND spend budget on receiver: mailbox row ALREADY landed -> retry only settles, zero new write!
         writes_seen: list = []
@@ -526,16 +526,17 @@ def test_reserved_reply_write_boundary_checks_current_link_while_retained_row_on
 
         # Wrong target/question reuse against reserved receipt -> letter_id_reused
         with acting_as(pair.root_b):
-            rec = peer_links.reply_receipt(pair.root_b, pair.link_id, reply_un["letter_id"])
-            peer_links.record_reply(pair.root_b, pair.link_id, reply_un["letter_id"],
-                                    target_task_id="other-task", question_id=q_unwritten,
-                                    content_sha256=rec["content_sha256"], msg_id=rec["msg_id"], delivered=False)
+            rec = peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply_un["letter_id"])
+            peer_link_store.record_reply(pair.root_b, pair.link_id, reply_un["letter_id"],
+                                         target_task_id="other-task", question_id=q_unwritten,
+                                         content_sha256=rec["content_sha256"], msg_id=rec["msg_id"], delivered=False)
         wrong_task = _post(client, pair, reply_un)
         assert wrong_task.status_code == 409 and wrong_task.json()["refusal_code"] == "letter_id_reused", wrong_task.text
         with acting_as(pair.root_b):
-            peer_links.record_reply(pair.root_b, pair.link_id, reply_un["letter_id"],
-                                    target_task_id=pair.task_id(body_unwritten["letter_id"]), question_id=q_unwritten,
-                                    content_sha256=rec["content_sha256"], msg_id=rec["msg_id"], delivered=False)
+            peer_link_store.record_reply(pair.root_b, pair.link_id, reply_un["letter_id"],
+                                         target_task_id=pair.task_id(body_unwritten["letter_id"]),
+                                         question_id=q_unwritten, content_sha256=rec["content_sha256"],
+                                         msg_id=rec["msg_id"], delivered=False)
 
         # Pause, mine=False and spent ceiling all refuse at the new-write boundary
         with acting_as(pair.root_b):

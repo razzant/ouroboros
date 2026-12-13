@@ -90,6 +90,7 @@ from ouroboros.launcher_bootstrap import (
 )
 from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV
 from ouroboros.desktop_media import attach_media_permissions, display_ready as _display_ready, host_environment, route_gtk_browser
+from ouroboros.desktop_renderer import RendererWatch
 from ouroboros.git_selection import GitUnverified, select_git
 from ouroboros.runtime_venv import PREPARATION_DEPS_TIMEOUT_SEC, RuntimeVenvRefused, mark_ready, prepare_runtime_venv
 from ouroboros.launcher_onboarding import (
@@ -102,8 +103,9 @@ from ouroboros.launcher_background import (Background, DesktopApi, activate_runn
                                            restore_tray_after_handoff, stop_tray_before_exit, yield_to_panic_exit)
 from ouroboros.launcher_server_reaper import (PanicExit, QuitEngineStop, end_process, kill_runtime_orphans,
                                               reap_same_install_strays as _reap_same_install_strays_impl)
-from ouroboros.launcher_startup_failure import FailurePageApi, StartOutput, StartupFailure, log_hint
+from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartOutput, StartupFailure, log_hint, show_git_required
 from ouroboros.launcher_context_menu import attach_every_window, enable_quote_menu
+from ouroboros.launcher_readiness import binding_is_current, wait_for_generation_endpoint, wait_for_ready_port
 from ouroboros.launcher_readiness import wait_for_server as _wait_for_server
 from ouroboros.launcher_window_chrome import paint_room, transfer_when_windowed
 from ouroboros.standalone_page import window_page as _window_page
@@ -115,7 +117,7 @@ from ouroboros.launcher_windows_runtime import (  # noqa: F401  (re-exported: sa
 )
 from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV, IS_LINUX, IS_MACOS, IS_WINDOWS, assign_pid_to_job, close_job, common_tool_directories,
-    create_kill_on_close_job, current_process_group_id, force_kill_pid, git_install_hint,
+    create_kill_on_close_job, current_process_group_id, force_kill_pid,
     install_shutdown_signal_handlers, kill_pid_tree, kill_process_group_id, kill_process_tree, merge_hidden_kwargs,
     open_path_external, pid_provably_gone, process_command, process_group_id, resume_process,
     subprocess_new_group_kwargs, terminate_job, terminate_process_group_id,
@@ -247,17 +249,6 @@ def check_git() -> bool:
     return choice != "missing"
 
 
-def _git_setup_notice(unverified: Optional[GitUnverified]) -> tuple[str, str, str]:
-    """Heading, message and next step of the Setup Required window (and its console and log lines) when no Git works
-    here (install one) or none answered in time (open Ouroboros again). The window names no path: ``Git: unverified``
-    and launcher.log keep it."""
-    message = "Ouroboros needs Git to manage its local repository."
-    if unverified is None:
-        return "Git is required", message, git_install_hint()
-    return ("Git did not answer in time", message,
-            "Open Ouroboros again. Check launcher.log in the Ouroboros data directory for details.")
-
-
 def bootstrap_repo() -> bool:
     return _bootstrap_repo(_bootstrap_context())
 
@@ -279,6 +270,7 @@ _quit = QuitEngineStop(LAUNCHER_STOP_GRACE_SEC)  # only an explicit Quit ends th
 _agent_restart_requested = threading.Event()
 _agent_exit_before_ready = threading.Event()  # the child exited before it served: the UI wait ends now
 _start_output: Optional[StartOutput] = None  # the latest start's own output: what its Startup Failed window shows
+_crash_fuse = CrashFuse(APP_VERSION, _log_dir, CRASH_WINDOW_SEC)  # the main window after a served server's fuse
 _webview_window = None
 # Linux-only browser-fallback flag (#56): set by _detect_headless() when no
 # pywebview GUI backend can initialize. Stays False on macOS/Windows — the
@@ -294,6 +286,7 @@ _launch_argv: list[str] = []
 _launch_intent = "owner"
 _runtime_venv = None  # runtime_venv.RuntimeVenv selected by --runtime-venv
 _generation_port: Optional[int] = None  # the endpoint the current generation proved healthy
+_generation_binding = None  # (child handle, exact main binding), absent for an older core's port-file publication
 
 
 def _recorded_server_identity(record: dict) -> str:
@@ -511,6 +504,7 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
             _agent_proc, _agent_start = proc, proc if IS_WINDOWS else None  # none is published while one starts
             _agent_lock.notify_all()
 
+    output = _start_output = StartOutput(proc, None, bytearray())  # also keeps the exit of an unresumed child
     if IS_WINDOWS:
         job = create_kill_on_close_job(allow_breakaway=True)
         owned = job is not None and assign_pid_to_job(job, proc.pid)
@@ -531,11 +525,9 @@ def start_agent(port: int = AGENT_SERVER_PORT) -> Optional[subprocess.Popen]:
 
     _write_server_process_record(proc, port=port, server_py=server_py, server_host_source=host_source)
     # The server blocks once its output pipe fills, so the copy drains until the pipe ends, keeping its last bytes.
-    tail = bytearray()
-    copier = threading.Thread(target=copy_capped_output, args=(proc.stdout, DATA_DIR / "logs" / "agent_stdout.log"),
-                              kwargs={"report": log, "tail": tail}, name="agent-output-copy", daemon=True)
-    copier.start()
-    _start_output = StartOutput(proc, copier, tail)
+    output.copier = threading.Thread(target=copy_capped_output, args=(proc.stdout, DATA_DIR / "logs" / "agent_stdout.log"),
+                                     kwargs={"report": log, "tail": output.tail}, name="agent-output-copy", daemon=True)
+    output.copier.start()
     return proc
 
 
@@ -697,30 +689,15 @@ def _clear_port_file() -> bool:
 
 
 def _await_generation_endpoint(proc, *, port_file_cleared: bool, abort_event=None) -> Optional[int]:
-    """The port THIS child published, or None when it exited or the launcher stopped. The wait lasts
-    as long as the child lives: no clock decides that a live server failed (its boot is long on a
-    cold disk; the server answers ``/api/health`` as soon as its socket serves). The main binding
-    counts only with the child's PID and measured birth identity (a stale row of an earlier server
-    that held the same PID fails); the plain port file only after its pre-start removal was confirmed."""
-    from ouroboros.server_process import read_service_bindings, service_binding_is_live
-
-    while not (abort_event is not None and abort_event.is_set()):
-        if proc.poll() is not None:
-            return None
-        try:
-            binding = read_service_bindings(DATA_DIR).get("main")
-            if isinstance(binding, dict) and binding.get("pid") == proc.pid and service_binding_is_live(binding):
-                return int(binding["port"])
-        except (OSError, ValueError, TypeError):
-            pass  # an informational snapshot; the confirmed-fresh port file remains
-        if port_file_cleared and (published := _read_port_file(default=None)):
-            return published
-        time.sleep(0.25)
-    return None
+    global _generation_binding
+    read_fresh_port = (lambda: _read_port_file(default=None)) if port_file_cleared else None
+    port, binding = wait_for_generation_endpoint(DATA_DIR, proc, read_fresh_port, abort_event, sleep=time.sleep)
+    _generation_binding = (proc, binding) if binding is not None else None
+    return port
 
 
 def _kill_orphaned_children(reason: str = "window_close", ports: bool = True) -> None:
-    """Shared close/Panic final cleanup (not the startup stray sweep); ``proven``: the limited close's proof (#5015)."""
+    """Close/Panic final cleanup, not the startup stray sweep; ``ports=False`` stops only proven targets."""
     from ouroboros.process_custody import stop_proven_companions as proven
     cleanup = _cleanup_recorded_server_process if ports else lambda r: _cleanup_recorded_server_process(r, bounded=True)
     kill_runtime_orphans(_data_root(), cleanup, reason=reason, log=log, ports=ports, proven=proven)
@@ -762,11 +739,13 @@ def _panic_exit(sweep: bool = True) -> None:
 
 def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] = None) -> None:
     """Start/monitor agent; restart on code 42 or bounded crashes. ``carried``: a handed Panic mark (#5015)."""
-    global _external_host_result, _generation_port, _start_output
+    global _external_host_result, _generation_port, _generation_binding, _start_output
     crash_times: list[float] = []
+    served = False  # a generation of this launcher proved healthy (#5185)
+    renderer = getattr(_background, "renderer", None)
     stopping = _shutdown_event.is_set  # a Quit or this launcher's own Panic owns the exit: no gate reads then
     while not _shutdown_event.is_set():
-        _start_output = None  # until this generation's own copy runs: a failure before it shows no earlier output
+        _start_output = None  # until this generation has a child; a failed start never shows earlier output
         first = carried is None  # a later or handed start checks Panic before its cleanup, on every retry too
         if not first and (standing := standing_panic(DATA_DIR, carried, log, stopping)):
             _panic_exit(standing == "panic")  # as after the last generation: this launcher's own Panic latched first
@@ -796,18 +775,18 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
                 break
 
         actual_port = _await_generation_endpoint(proc, port_file_cleared=port_file_cleared, abort_event=_shutdown_event)
-        if actual_port is None:
-            log.warning("Agent server exited (or the launcher stopped) before it published an endpoint")
-        else:
+        if actual_port is not None:
             _update_server_process_record_port(proc.pid, actual_port)
-            if _wait_for_server(actual_port, abort_event=_shutdown_event, proc=proc):
-                _generation_port = actual_port
-            else:
-                log.warning("Agent server exited before it answered /api/health on port %d", actual_port)
+        proved = actual_port is not None and _wait_for_server(actual_port, abort_event=_shutdown_event, proc=proc)
+        if proved:
+            served, _generation_port = True, actual_port
+            if renderer is not None:
+                renderer.endpoint_changed()
+        else:
+            log.warning("Agent server did not become ready (published port: %s)", actual_port)
 
         proc.wait()
-        proved = _generation_port is not None
-        _generation_port = None
+        _generation_port = _generation_binding = None
         exit_code = proc.returncode
         log.info("Agent exited with code %d", exit_code)
         # Panic first, before any count, sleep, retirement or restart: its exit code 99, or the input of a Panic its
@@ -818,6 +797,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
             _retire_agent(proc, "agent_exit", standing == "panic")
             log.info("Panic stop (exit code %d, input %s) — shutting down completely.", exit_code, standing)
             _panic_exit(standing == "panic")  # the server already exited: orphans, the pid lock, the whole process
+        if proved and renderer is not None:
+            renderer.endpoint_changed()
         if not proved and exit_code not in (RESTART_EXIT_CODE, PANIC_EXIT_CODE) and not _agent_restart_requested.is_set():
             _agent_exit_before_ready.set()  # a child that died before serving: the UI wait fails now, not at a deadline
         if exit_code == RESTART_EXIT_CODE:
@@ -855,7 +836,8 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
                 time.sleep(_DEPS_RETRY_DELAY_SEC)
                 if not install_deps(_bootstrap_context()):
                     log.error("Dependency install failed twice; starting the agent anyway under the crash fuse "
-                              "(%d crashes in %ds stops the launcher). If the new commit added packages, the server "
+                              "(after %d unexpected exits or failed starts in %ds, restarting stops). "
+                              "If the new commit added packages, the server "
                               "will fail to import them — see the pip output above for the cause.",
                               MAX_CRASH_RESTARTS, CRASH_WINDOW_SEC)
             if launcher_sources_changed(REPO_DIR, bundle_dir=_bundle_dir(), source_root=pathlib.Path(__file__).parent):
@@ -868,10 +850,15 @@ def agent_lifecycle_loop(port: int = AGENT_SERVER_PORT, carried: Optional[dict] 
         crash_times.append(now)
         crash_times[:] = [stamp for stamp in crash_times if (now - stamp) < CRASH_WINDOW_SEC]
         if len(crash_times) >= MAX_CRASH_RESTARTS:
-            log.error("Agent crashed %d times in %ds. Stopping.", MAX_CRASH_RESTARTS, CRASH_WINDOW_SEC)
+            if served and not _headless:
+                if _background is not None:
+                    _background.stopped = _crash_fuse.status  # before reading diagnostics: Close already knows the fuse tripped
+                _crash_fuse.trip(_start_output, len(crash_times), served=True)
+            log.error("Stopped restarting the agent after %d unexpected exits or failed starts in %ds.",
+                      len(crash_times), CRASH_WINDOW_SEC)
             break
 
-        log.info("Agent crashed. Restarting in 3s...")
+        log.info("Agent exited unexpectedly or failed to start. Restarting in 3s...")
         time.sleep(3)
 
 def _request_agent_restart() -> None:
@@ -890,41 +877,38 @@ def _request_agent_restart() -> None:
     stop_agent()
 
 
-def _await_server_ready(port: int, abort_event=None, lifecycle_thread=None) -> tuple[bool, int]:
-    """Wait until the lifecycle thread proves the current generation serving; its port.
-
-    No clock: the wait lasts while the generation lives and the lifecycle thread runs. It ends
-    False at once when the child exits before it served (``_agent_exit_before_ready``), when the
-    lifecycle thread ended (the crash fuse) or on abort. The server may rebind on conflict; every
-    later consumer (UI URL, onboarding window) uses the endpoint that generation published, never
-    the requested port or a stale file.
-    """
-    if _external_host_update is not None and lifecycle_thread is not None:
-        # Native preparation has its own bounded operation before server.py exists.
-        # Do not spend the HTTP readiness window waiting for a compiler. On shutdown
-        # the hook observes the event and reaps before this thread can finish.
-        while lifecycle_thread.is_alive() and _agent_proc is None:  # one published reference, read lock-free
-            lifecycle_thread.join(timeout=0.1)
-        if _agent_proc is None:
-            return False, port
-    while not (abort_event is not None and abort_event.is_set()):
-        if _generation_port:
-            return True, _generation_port
-        if lifecycle_thread is not None and not lifecycle_thread.is_alive():
-            break
-        if _agent_exit_before_ready.is_set():
-            break
-        time.sleep(0.1)
-    return False, _generation_port or port
+def _await_server_ready(port: int, abort_event=None, lifecycle_thread=None, *, after_setup=False) -> tuple[bool, int]:
+    """The first boot uses its health proof; after Setup rebind to the current serving generation."""
+    return wait_for_ready_port(
+        port, _setup_handoff_port if after_setup else lambda: _generation_port,
+        None if after_setup else _agent_exit_before_ready, abort_event, lifecycle_thread, sleep=time.sleep,
+        native_child=(lambda: _agent_proc) if _external_host_update is not None and not after_setup else None,
+    )
 
 
 def _ready_setup_endpoint() -> tuple[int, subprocess.Popen] | None:
-    """The ready endpoint and its owned generation, not just a port the next server can reuse."""
-    with _agent_lock:
-        port, process = _generation_port, _agent_proc
-        if port is None or process is None or _agent_stopping is process or _agent_start is not None or _shutdown_event.is_set():
-            return None
-    return (port, process) if process.poll() is None else None
+    """Read the serving generation without taking the agent lock on GTK's thread."""
+    port, process = _generation_port, _agent_proc
+    if port is not None and process is not None and process.poll() is None and (
+        process is _agent_proc and port == _generation_port and _agent_stopping is not process
+        and _agent_start is None and not _shutdown_event.is_set()
+    ):
+        return port, process
+
+
+def _setup_handoff_port() -> int | None:
+    endpoint = _ready_setup_endpoint()
+    if endpoint is not None and _setup_listener_is_current(*endpoint):
+        return endpoint[0]
+
+
+def _setup_listener_is_current(port: int, process) -> bool:
+    """Check a published binding off the native GUI thread; the same process can still be cleaning up."""
+    captured = _generation_binding
+    if captured is not None and captured[0] is process and not binding_is_current(DATA_DIR, captured[1]):
+        return False
+    current = _ready_setup_endpoint()
+    return current is not None and current[0] == port and current[1] is process
 
 
 _load_settings = load_settings
@@ -1063,11 +1047,7 @@ def _webview_ready() -> tuple[bool, str]:
 
 
 def _detect_headless() -> None:
-    """Set the module _headless flag on Linux when no GUI backend exists.
-
-    Linux-only by design (#56): macOS/Windows return before the probe and keep
-    their existing behavior untouched. Called once at the top of main().
-    """
+    """Linux alone falls back to browser mode when no GUI backend exists (#56)."""
     global _headless
     if not IS_LINUX:
         return
@@ -1084,23 +1064,25 @@ def _headless_signal_handler(signum, frame) -> None:
     _shutdown_event.set()
 
 
-def _open_browser_detached(url: str, outcome: Optional[list] = None, *, new=0, autoraise=True) -> threading.Thread:
-    """Best-effort open on a daemon thread: console browsers can wait indefinitely.
-    The printed URL is primary. Return the thread for short-lived callers to
-    bound-join; ``outcome`` receives one bool or exception for honest bridge errors.
-    Owner-approved: the user's browser, including a surviving console browser, is
-    outside launcher custody/teardown. Emergency Stop governs only the agent tree.
+def _open_browser_detached(url: str, outcome: Optional[list] = None, *, new=0, autoraise=True,
+                           still_current=None) -> threading.Thread:
+    """Best-effort open: the printed URL is primary. The owner's browser, even a surviving console browser,
+    is outside launcher custody/teardown; Emergency Stop governs the agent tree. Short-lived callers can
+    bound-join; ``outcome`` gets one bool or exception. Renderer recovery rechecks freshness at submission.
     """
     def _open() -> None:
         try:
-            if IS_LINUX and os.environ.get("OUROBOROS_DESKTOP_ENV_SAVED") == "1":
-                # webbrowser has no env argument: resolve BROWSER/defaults in a clean child, never swap GUI env.
-                opened = subprocess.run([
+            # webbrowser has no env argument: resolve BROWSER/defaults in a clean child, never swap GUI env.
+            packaged = IS_LINUX and os.environ.get("OUROBOROS_DESKTOP_ENV_SAVED") == "1"
+            env = host_environment() if packaged else None
+            if still_current is not None and not still_current():
+                return
+            if packaged:
+                result = subprocess.run([
                     EMBEDDED_PYTHON, "-I", "-S", "-c",
                     "import sys, webbrowser; sys.exit(0 if webbrowser.open(sys.argv[1], int(sys.argv[2]), sys.argv[3]=='1') else 1)",
                     url, str(new), '1' if autoraise else '0',
-                ], **merge_hidden_kwargs({"env": host_environment()}))
-                result: object = opened.returncode == 0
+                ], **merge_hidden_kwargs({"env": env})).returncode == 0
             else:
                 result = bool(webbrowser.open(url) if new == 0 and autoraise else webbrowser.open(url, new, autoraise))
         except Exception as exc:
@@ -1248,6 +1230,7 @@ def main(argv=()):
         stop_bootstrap_commands()
         if background.panic_owns_exit():
             return  # Panic owns persistence and hard exit, never ordinary teardown over it
+        renderer.endpoint_changed()  # any native browser face must lose its address while Quit settles
         stops = (window := _webview_window) is not None or _agent_proc is not None or _agent_start is not None
         stopped = stop_agent() if stops else True  # a startup close stops a published server, or one inside Popen
         if background.panic_owns_exit():
@@ -1255,16 +1238,25 @@ def main(argv=()):
         if window is None:  # a startup close
             if stops:
                 _startup_teardown("startup_quit", stopped)
-            _quit.stop_engine(server_stopped=True)  # decided once; a server stop's unconfirmed exit stays disclosed
+            else:
+                _quit.stop_engine(server_stopped=True)
             background.end_setup(release_pid_lock, webview.windows)  # an app quit exits here, else main returns
             return  # no stale companion rows
-        _kill_orphaned_children()  # starters gone first: Quit's engine stop is the exit's last decision
+        if background.stopped:
+            _kill_orphaned_children(reason="stopped_window_close", ports=False)
+        elif renderer.failed:
+            _kill_orphaned_children(reason="renderer_recovery_close", ports=False)
+        else:
+            _kill_orphaned_children()  # ordinary live-window close keeps its existing cleanup
         background.leave(release_pid_lock, decide=lambda: _quit.stop_engine(server_stopped=stopped))
 
     # Listen before the long boot: a manual second launch meanwhile is kept and opens the window once it exists.
     background = _background = None if _headless else Background(_on_closing, _read_port_file, _shutdown_event,
         panic_child=lambda: (_agent_proc, _agent_job), owner_exit=_quit.requested, panic_exiting=_panic_exiting)
+    renderer = None
     if background is not None:
+        background.renderer = renderer = RendererWatch(_ready_setup_endpoint, _open_browser_detached, background,
+                                                       listener_is_current=_setup_listener_is_current)
         background.listen(PID_FILE)
         atexit.unregister(finalizer)  # after CLR's unload registration: dispose the icon while CLR still lives
         atexit.register(finalizer)
@@ -1283,17 +1275,11 @@ def main(argv=()):
     if _shutdown_event.is_set():
         return
     if not git_found:  # none runs here (a source run, a build without the copy) or none answered in time
-        heading, message, hint = _git_setup_notice(unverified)
-        log.error("%s: %s", heading, hint)  # one honest page: installing Git stays the person's, nothing installs here
-        print(f"{heading} to run Ouroboros." if unverified is None else f"{heading}: {unverified}.", hint, sep="\n",
-              file=sys.stderr)  # a terminal's own detail: the window shows none
-        if not _headless:
-            paint_room(background.attach_setup(webview.create_window("Ouroboros — Setup Required", html=_window_page(
-                "Ouroboros — Setup Required", f"<h2>{html.escape(heading)}</h2><p>{html.escape(message)}</p>"
-                f'<p class="muted">{html.escape(hint)}</p>'), width=520, height=300)))
-            webview.start(private_mode=False)
-            if _shutdown_event.is_set():
-                return
+        show_git_required(unverified, webview=webview if background else None, background=background,
+                          attach=lambda window: paint_room(background.attach_setup(window)), watch=renderer and renderer.watch)
+        if _shutdown_event.is_set():
+            return
+        if background is not None:
             background.ended_before_main(lambda: _quit.stop_engine(server_stopped=True))  # this close ended the app
         sys.exit(1)
     # Record the loaded generation before bootstrap can advance the managed checkout.
@@ -1364,20 +1350,22 @@ def main(argv=()):
 
     server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread)
 
-    setup_unavailable = False
     if server_ready and onboarding_required and not _shutdown_event.is_set():
-        # The gateway is live and, with no provider configured, runs WITHOUT a
-        # supervisor — the supported state that lets the wizard reach /api/*.
+        # Without a provider the gateway runs before the supervisor so Setup can reach /api/*.
         onboarding = _present_first_run_onboarding(
             onboarding_settings, actual_port, headless=_headless, attach=background and background.attach_setup,
             open_external_url=_open_external_url, read_endpoint=_ready_setup_endpoint, stopping=_shutdown_event.is_set,
-            register_notice=background and background.register_setup_notice,
+            renderer=renderer, crash_fuse=_crash_fuse, background=background,
         )
-        setup_unavailable = onboarding is None  # a terminal notice, not an unsaved wizard
-        if onboarding is not None and onboarding["restart_required"] and not _shutdown_event.is_set():
-            # Recycle the owned server to adopt boot-pinned settings instead of leaving a restart nag.
-            _request_agent_restart()
-            server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread)
+        if onboarding is None and not _shutdown_event.is_set():  # the two-404 notice was dismissed
+            _shutdown_event.set()  # no successor window or generation
+            background.ended_before_main(lambda: _startup_teardown("setup_unavailable", stop_agent()))
+            return
+        if not _headless and _crash_fuse.failure is None and not _shutdown_event.is_set():
+            if onboarding["restart_required"]:
+                _request_agent_restart()  # adopt boot-pinned settings instead of leaving a restart nag
+            # The browser wizard has no desktop bridge and may have restarted the core on a new port.
+            server_ready, actual_port = _await_server_ready(port, _shutdown_event, lifecycle_thread, after_setup=True)
 
     if _shutdown_event.is_set():
         yield_to_panic_exit(_panic_exiting, background)  # _panic_exit owns the exit: a return here would end it early
@@ -1389,29 +1377,22 @@ def main(argv=()):
         # atexit releases on sys.exit; a second release could unlink a newer launcher's lock.
         sys.exit(0)
 
-    if setup_unavailable:
-        _shutdown_event.set()  # no successor window (or server generation) after this close
-        background.ended_before_main(lambda: _startup_teardown("setup_unavailable", stop_agent()))
-        return
-
-    if not server_ready:
+    if not server_ready and _crash_fuse.failure is None:
         log.error("Agent failed to become healthy on port %d; aborting UI startup.", actual_port)
         exited = _agent_exit_before_ready.is_set()  # it ended by itself: its exit code, never one this stop causes
         _shutdown_event.set()
         stopped = stop_agent()
         lifecycle_thread.join(timeout=5)
         yield_to_panic_exit(_panic_exiting, background)  # before the page reads Settings (a stuck volume) (#5015)
-        failure = StartupFailure.of(_start_output, exited, APP_VERSION, _log_dir)  # opening again is the retry
+        failure = StartupFailure.of(_start_output, exited, APP_VERSION, _log_dir)
         if _headless:
             _startup_teardown("startup_failure", stopped)  # a Quit signal accepted meanwhile still ends the engine
             print(failure.details, file=sys.stderr)
             sys.exit(1)
         if background.panic_owns_exit():
             return  # a Panic took the exit during the stop or the join: no Startup Failed window beside it
-        paint_room(background.attach_setup(webview.create_window(
-            "Ouroboros — Startup Failed", html=_window_page("Ouroboros — Startup Failed", failure.page, failure.css),
-            js_api=FailurePageApi(_log_dir), width=760, height=560)))
-        webview.start(private_mode=False)
+        failure.show(webview, lambda window: paint_room(background.attach_setup(window)), renderer.watch,
+                     background=background)
         background.ended_before_main(lambda: _quit.stop_engine(server_stopped=stopped))  # after the server stop
         return
 
@@ -1450,10 +1431,13 @@ def main(argv=()):
 
     class MainApi(DesktopApi):  # alerts, shell facts and system notifications: launcher_background.DesktopApi
         _background = background
-        _shell_facts = _shell_facts()
+        _shell_facts, _private_pipe = _shell_facts(), staticmethod(lambda: (_generation_port or actual_port, _send_agent_stdin_line))
         @staticmethod
         def _native_confirm(title: str, message: str) -> bool:
             return bool(_webview_window and _webview_window.create_confirmation_dialog(title, message))
+
+        def open_logs_folder(self) -> dict:
+            return FailurePageApi(_log_dir).open_logs_folder()  # the same fixed folder as Startup Failed
 
         def request_panic_consciousness_start(self) -> dict:
             try:
@@ -1561,23 +1545,30 @@ def main(argv=()):
     for _stale_open in pathlib.Path(tempfile.gettempdir()).glob("ouroboros-open-*"):
         shutil.rmtree(_stale_open, ignore_errors=True)
 
-    url = f"http://127.0.0.1:{actual_port}"
+    url = f"http://127.0.0.1:{actual_port}" if server_ready and _crash_fuse.failure is None else ""
 
     if _headless:
         return _run_headless_main(url, actual_port, lifecycle_thread)
 
-    window = webview.create_window(
-        f"Ouroboros v{APP_VERSION}",
-        url=url,
-        js_api=MainApi(),
-        width=1100,
-        height=750,
-        min_size=(800, 500),
-        background_color="#0f0f11",
-        text_select=True, hidden=background.start_hidden(options.launch_intent),
-    )
-    enable_quote_menu(window, url)
-    _webview_window = attach_media_permissions(background.attach(window), url)  # Persist cookies and website data (ouroboros.theme); rebuild/limits: ARCHITECTURE §3.
+    hidden = _crash_fuse.failure is None and background.start_hidden(options.launch_intent)
+
+    def publish_main():
+        global _webview_window
+        _webview_window = webview.create_window(
+            f"Ouroboros v{APP_VERSION}", **_crash_fuse.document(url), js_api=MainApi(),
+            width=1100, height=750, min_size=(800, 500), background_color="#0f0f11", text_select=True,
+            hidden=hidden and _crash_fuse.failure is None,
+        )
+        return _webview_window
+
+    window = background.create_main_window(publish_main)
+    if window is None or _shutdown_event.is_set():
+        return yield_to_panic_exit(_panic_exiting, background)
+    enable_quote_menu(window, url)  # an empty origin grants no quote or media binding on the terminal page
+    # Persist cookies and website data (ouroboros.theme); rebuild/limits: ARCHITECTURE §3.
+    _crash_fuse.attach(attach_media_permissions(background.attach(window), url), background, renderer)
+    if _shutdown_event.is_set():
+        return yield_to_panic_exit(_panic_exiting, background)
     webview.start(func=background.run, debug=False, private_mode=False,
                   menu=setup_recovery_menu(window, _ready_setup_endpoint))
 

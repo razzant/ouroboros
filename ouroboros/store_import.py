@@ -205,7 +205,6 @@ def ensure_current_store(root: Any, *, with_children: bool = True, rederive: boo
 
 def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
             body_sha: Optional[str] = None, initialize_journal: bool = False) -> Tuple[Dict[str, Any], list]:
-    from ouroboros.evidence_packer import packing_body_stamp
     from ouroboros.platform_layer import kernel_file_locks_enforced
     from ouroboros.startup_migrations import stamp
     state, header = store.probe(root)
@@ -259,7 +258,7 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
                             report["results"] = len(txn.meta("baseline") or {})
                             txn.set_meta("legacy_results", report["results"])
                         if changed_body:
-                            txn.set_meta("last_store_body", packing_body_stamp(txn.meta("last_store_body"), body_sha))
+                            txn.set_meta("last_store_body", {"sha": body_sha, "at": utc_now_iso()})
                     if retiered:
                         store._TIERS[known] = tier
             if initialize_journal:  # explicit boot ownership, independent of legacy reconciliation
@@ -314,7 +313,7 @@ def _ensure(root: pathlib.Path, path: pathlib.Path, *, rederive: bool = False,
     scheduled = body_sha is not None and _schedule_legacy(root, {}, {}, body_sha)
     if body_sha is not None:
         with store.open_store(root, write=True, service=True) as txn:
-            txn.set_meta("last_store_body", packing_body_stamp(txn.meta("last_store_body"), body_sha))
+            txn.set_meta("last_store_body", {"sha": body_sha, "at": utc_now_iso()})
     return {**report, "legacy_reconcile": "scheduled" if scheduled else "not_needed"}, quarantined
 
 
@@ -848,8 +847,8 @@ def export_facts(root: Any) -> Dict[str, Any]:
     with store.open_store(root, write=True, service=True) as txn:  # T1: the plan, durable before the first write
         baseline = txn.meta("baseline") or {}
         task_ids = txn.task_ids()
-        # A discharged set no longer has a SQL row naming it. Overwrite its old export with {}.
-        previous = {name for name in (*REGISTRATION_SETS, HISTORICAL_WINDOWS) if set_file_path(root, name).exists()}
+        ended = (*REGISTRATION_SETS, HISTORICAL_WINDOWS, o.SAFETY_FLAGS)  # a discharged set has no SQL row naming it:
+        previous = {name for name in ended if set_file_path(root, name).exists()}  # its old export becomes {}
         names = sorted(set(txn.set_names()) | set(o.BOOT_SETS) | previous)
         stale = sorted(path.stem for path in task_results_dir(root, create=False).glob("*.json")
                        if path.stem not in task_ids and not (baseline.get(path.stem) or {}).get("refused"))

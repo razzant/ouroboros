@@ -178,8 +178,8 @@ def test_a_ready_result_answers_through_the_tool_result_and_arms_nothing(tmp_pat
     assert not getattr(ctx, "_model_sleep", None) and not getattr(ctx, "_pending_task_wait", None)
 
 
-def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes_the_wait(tmp_path):
-    from ouroboros import model_sleep
+def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes_the_wait(tmp_path, monkeypatch):
+    from ouroboros import model_sleep, update_generation_facts
     from ouroboros.owner_wait import checkpoint_owner_wait, direct_owner_wait
     from ouroboros.tools.control_task_results import _wait_for_task, _wait_for_tasks
     from supervisor.sleep_wake import _readiness
@@ -188,9 +188,13 @@ def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes
     _child(tmp_path, "parent", parent="")
     for kid in ("kid-a", "kid-b", "kid-c"):
         _child(tmp_path, kid)
+    monkeypatch.setattr(update_generation_facts, "_rss", lambda: (300 * 2 ** 20, "current"))
+    released = json.loads(_wait_for_task(_ctx(tmp_path), "kid-a", sleep_mode="cold"))
+    assert released["reason"] == "sleep_armed" and "process_memory" not in released, "a released process says no size"
     exact = _ctx(tmp_path)
     armed = json.loads(_wait_for_task(exact, "kid-a", sleep_mode="warm"))
     assert armed["reason"] == "sleep_armed" and "wake_at" not in armed
+    assert armed["process_memory"] == "300 MiB (resident size at arming)", "a warm task wait carries what it holds"
     sleep = exact._model_sleep
     assert sleep["tasks"] == ["kid-a"] and sleep["any_mail"] is True, "status/roster readers see the dependency"
     assert sleep["task_wait"] is exact._pending_task_wait and json.loads(json.dumps(sleep)) == sleep

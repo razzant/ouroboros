@@ -142,10 +142,13 @@ def test_root_config_mutations_preserve_enumerated_credentials_without_dotdir_de
             )
 
 
-def test_block_reason_allows_scratch_only_in_external_mode(tmp_path):
+def test_block_reason_allows_scratch_only_in_external_mode(tmp_path, monkeypatch):
     scratch = tmp_path / "scratch" / "note.txt"  # outside $HOME, non-runtime
     assert user_files_path_block_reason(_ctx(tmp_path, mode="external"), scratch) == ""
-    # Non-external: a path outside home is still rejected.
+    # Non-external: a principal whose shell runs on this host reaches it (owner 10.12, 4B/1B); under a user_files
+    # jail a path outside home is still rejected.
+    assert user_files_path_block_reason(_ctx(tmp_path, mode="workspace"), scratch) == ""
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "jail"))
     assert "outside user home" in user_files_path_block_reason(_ctx(tmp_path, mode="workspace"), scratch)
 
 

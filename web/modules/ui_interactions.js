@@ -2,7 +2,7 @@
 // their callers; each binding has an explicit, synchronous lifetime.
 
 import { leaveAsPicture, motionMs } from './motion.js';
-import { bindScrollFade } from './scroll_fade.js';
+import { bindScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 
 // A closed menu's picture shrinks a little toward where it grew from as it fades (ui.css ui-popup-in, reversed).
 const POPUP_LEAVES = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(0.96)' }];
@@ -190,10 +190,17 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
         const oy = point ? point.y - top : (below ? 0 : rect.height);
         popup.style.setProperty('--ui-popup-origin', `${clamp(ox, rect.width)}px ${clamp(oy, rect.height)}px`);
     }
+    // A scroll is answered on its frame, once, still before paint: measured inside a scroller's scroll event, the page is
+    // laid out there, which can turn WebKit's scroll anchoring off for that scroller.
+    let scrollFrame = 0;
     const onScroll = (event) => {
         if (event.target?.nodeType && popup.contains(event.target)) return;
-        if (onAnchorScroll) onAnchorScroll(event);
-        else reposition();
+        scrollFrame ||= win.requestAnimationFrame(() => {
+            scrollFrame = 0;
+            if (disposed) return;
+            if (onAnchorScroll) onAnchorScroll(event);
+            else reposition();
+        });
     };
     win.addEventListener('scroll', onScroll, true);
     win.addEventListener('resize', reposition);
@@ -204,6 +211,7 @@ export function bindPopoverPosition(popup, { anchor, field, point, align = 'star
         reposition,
         destroy() {
             disposed = true;
+            if (scrollFrame) win.cancelAnimationFrame(scrollFrame);
             win.removeEventListener('scroll', onScroll, true);
             win.removeEventListener('resize', reposition);
             win.visualViewport?.removeEventListener('resize', reposition);
@@ -269,6 +277,10 @@ export function bindOptionPress(list, selector, choose) {
  * `align` is the anchor edge the menu lines up with (default end).
  * `initialFocus: false` leaves focus where it is: a menu a pointer opened from
  * beside a field must not take the field's focus (a phone keeps its keyboard).
+ * Focus handed back to the opener (or the caller's `focusTarget`) leaves every
+ * scroller where the reader put it, the feed's and a faded list's (DESIGN
+ * "Document reading": at the same place); only Tab on to another control
+ * brings that control into view.
  */
 export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialFocus = true } = {}) {
     const doc = menu.ownerDocument;
@@ -291,7 +303,10 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
         cleanup();
         // Restore before the callback: an action may open a dialog of its own.
         if (restoreFocus && (menu.contains(doc.activeElement) || doc.activeElement === doc.body)
-            && focusTarget && available(focusTarget)) focusTarget.focus();
+            && focusTarget && available(focusTarget)) {
+            if (reason === 'tab' && focusTarget !== anchor) focusTarget.focus();
+            else restoreFocusWithoutReveal(focusTarget);
+        }
         onClose?.({ reason });
     }
     const onOutside = (event) => {

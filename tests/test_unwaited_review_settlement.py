@@ -63,7 +63,7 @@ def test_an_unwaited_review_settles_its_record_once_its_author_ended(tmp_path, m
     assert row["after_end"] is True and row["left_review"]["left"] == "unwaited"
     assert row["left_review"]["record_id"] == record_id
     published = []
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (None, _seats(), ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (None, _seats(), ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                         lambda root, mark: published.append(mark) or SimpleNamespace(status="saved"))
 
@@ -94,7 +94,7 @@ def test_an_unwaited_review_its_author_collected_while_running_needs_no_mark(tmp
         working_checkpoint.flush_content_acks(ctx)
     before = rl.load_record(data, record_id)
     published = []
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (None, _seats(), ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (None, _seats(), ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                         lambda root, mark: published.append(mark) or SimpleNamespace(status="saved"))
 
@@ -118,12 +118,12 @@ def test_a_left_review_whose_seats_still_run_keeps_its_record_pending_in_process
         task_id=TASK, tool_name="review_change", attempt=1, paid=True, review_record_id=record_id,
         review_retry_key="round-1", triad_raw_results=running, late_result_pending=True)
     update_state(data, lambda state: state.record_attempt(attempt))
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (attempt, running, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (attempt, running, ""))
     record = {"surface": "change", "task_id": TASK, "record_id": record_id, "retry_key": "round-1",
               "drive_root": str(data), "canonical_root": str(data)}
     assert review_pause._settled_aggregate(record) == ""
     assert rl.load_record(data, record_id)["state"] == "pending"
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (attempt, _seats(), ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (attempt, _seats(), ""))
     assert review_pause._settled_aggregate(record) == "PASS"
     assert rl.load_record(data, record_id)["state"] == "settled"
 
@@ -165,7 +165,7 @@ def test_an_unwaited_result_review_settles_into_its_rooms_mark_with_each_seats_a
     [row] = _owed_rows(data).values()
     seats = [{**seat, "surface": "result", "parts": ["result"]} for seat in _seats()]
     published = []
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (None, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (None, seats, ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                         lambda root, mark: published.append(mark) or SimpleNamespace(status="saved"))
 
@@ -267,7 +267,7 @@ def test_a_settled_left_commit_wave_ends_its_review_phase_for_every_consumer(tmp
     world = _commit_world(tmp_path, monkeypatch, phase=phase)
     extra = {"pending_invocation_id": ""} if token == "empty" else {}
     seats = [_seat("s1", **extra), _seat("s2", text=FAIL_TEXT, **extra)]
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
 
     assert review_pause._settled_aggregate(world.left) == "FAIL"
 
@@ -320,7 +320,7 @@ def test_a_seat_without_terminal_proof_keeps_its_custody(tmp_path, monkeypatch, 
 def test_a_legacy_scope_seat_settles_on_its_own_roster(tmp_path, monkeypatch, shape):
     world = _commit_world(tmp_path, monkeypatch, scope=shape)
     seats = [_seat("s1"), _seat("s2", surface="scope_review")]
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
 
     assert review_pause._settled_aggregate(world.left) == "PASS"
 
@@ -461,7 +461,7 @@ def test_a_compacted_settled_row_still_names_its_review_for_an_explicit_continua
     from ouroboros.tools.commit_gate import resolve_commit_review_reference
 
     world = _commit_world(tmp_path, monkeypatch)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), _seat("s2")], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), _seat("s2")], ""))
     assert review_pause._settled_aggregate(world.left) == "PASS"
     update_state(world.data, lambda state: _strip_attempt_heavy_payload(state.attempts[-1]))
     assert _saved(world).raw_stripped and _saved(world).triad_raw_results == []
@@ -483,7 +483,7 @@ def test_a_definite_pre_dispatch_refusal_ends_custody_but_is_no_verdict(tmp_path
     world = _commit_world(tmp_path, monkeypatch)
     refused = {**_seat("s2"), "status": "not_dispatched", "operation_state": "not_dispatched", "raw_text": "",
                "failure_code": "START_UNSENT", "error": "the start was refused before any send"}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), refused], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), refused], ""))
 
     aggregate = review_pause._settled_aggregate(world.left)
 
@@ -557,7 +557,7 @@ def test_storage_holds_a_rounds_checkout_by_custody_until_settled_then_by_its_ow
         settle_collected_attempt(world.data, world.attempt, [_seat("s1"), _seat("s2")],
                                  rl.load_record(world.data, world.record_id))
     else:
-        monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), _seat("s2")], ""))
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), _seat("s2")], ""))
         assert review_pause._settled_aggregate(world.left) == "PASS"
 
     assert hold() == ("review_custody_active" if adviser else "task_not_terminal")
@@ -598,7 +598,7 @@ def test_a_stale_pending_write_after_settlement_reopens_nothing(tmp_path, monkey
             {**_raw("s2", "m2", answers={"change": _answer("change", "FAIL", [CRITICAL])}), "operation_id": "op-s2"}])
         settle_collected_attempt(world.data, world.attempt, seats, rl.load_record(world.data, world.record_id))
     else:
-        monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
         assert review_pause._settled_aggregate(world.left) == "FAIL"
     settled = _saved(world)
 
@@ -702,7 +702,7 @@ def test_an_ended_authors_settled_wave_ends_its_review_phase(tmp_path, monkeypat
     config.initialize_runtime_mode_baseline("pro")
     try:
         world = _commit_world(tmp_path, monkeypatch)
-        monkeypatch.setattr(review_pause, "_left_seats", lambda record: (
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (
             world.attempt, [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
         monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review",
                             lambda root, mark: SimpleNamespace(status="saved"))
@@ -737,7 +737,7 @@ def test_a_left_waves_counted_outcome_ends_its_phase_at_its_producer_while_an_ad
     world = _commit_world(tmp_path, monkeypatch, adviser=True)
     running = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
     seats = [_seat("s1"), _seat("s2", text=FAIL_TEXT), running]
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, seats, ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, seats, ""))
 
     assert review_pause._settled_aggregate(world.left) == "", "no whole-wave notice while the adviser runs"
 
@@ -771,7 +771,7 @@ def test_a_stale_pending_write_after_history_compaction_opens_no_row_that_would_
 
     world = _commit_world(tmp_path, monkeypatch)
     snapshot = copy.deepcopy(world.attempt.triad_raw_results)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (
         world.attempt, [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
     assert review_pause._settled_aggregate(world.left) == "FAIL"
 
@@ -815,7 +815,7 @@ def test_an_ended_authors_waiting_wave_rewrites_its_row_only_when_a_seat_closes(
     review state; the later passes, which change nothing, write nothing. The running seat keeps its token."""
     world = _commit_world(tmp_path, monkeypatch)
     running = {**world.attempt.triad_raw_results[1], "surface": "multi_model_review", "parts": ["change"]}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda record: (world.attempt, [_seat("s1"), running], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (world.attempt, [_seat("s1"), running], ""))
     monkeypatch.setattr("ouroboros.late_review_marks.publish_late_review", lambda root, mark: SimpleNamespace(status="saved"))
     writes = _state_writes(monkeypatch)
 
@@ -996,7 +996,7 @@ def test_mixed_left_wave_reuses_same_record_and_duty_across_custody_recollection
     monkeypatch.setattr(review_pause, "notify_when_settled", lambda rows, cb, settled_keys=(): cb(
         sum(str(r.get("attempt_key") or "") not in set(settled_keys) for r in rows if r.get("attempt_key"))) or True)
     running_a1 = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), running_a1], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), running_a1], ""))
     world.ctx._review_detached_operations = [{"retry_key": "round-1", "slot_id": "s2", "operation_id": "op-s2",
                                               "attempt_key": "k-s2", "reason": review_pause.ADDRESSED_EVENT}]
     world.ctx._review_settled_attempts = {"k-s2": object()}
@@ -1012,7 +1012,7 @@ def test_mixed_left_wave_reuses_same_record_and_duty_across_custody_recollection
     world.ack(rl.load_record(world.data, world.record_id)["rows"][:2])
     assert review_pause.ended_left_review({**_owed_rows(world.data)[duty_id]["left_review"], "left": "unwaited"}) == "waiting"
 
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", text=FAIL_TEXT)], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", text=FAIL_TEXT)], ""))
     wait2 = review_pause.watch_left_review(world.ctx, surface="commit", retry_key="round-1", attempt=1, record_id=world.record_id, reissue="commit_reviewed")
     assert wait2["duty_id"] == duty_id and list(_owed_rows(world.data)) == [duty_id]
     [final] = drain_owner_entries(world.data, TASK, set(), 1)
@@ -1039,7 +1039,7 @@ def test_left_notice_distinguishes_lost_custody_from_a_saved_terminal_error(tmp_
 
     world = _mixed_commit_world(tmp_path, monkeypatch)
     adviser = _seat("a1", operation_state=operation_state, status="error", raw_text="", error="synthetic review error")
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), adviser], ""))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), adviser], ""))
     monkeypatch.setattr(review_pause, "notify_when_settled", lambda _rows, cb, settled_keys=(): cb(1) or True)
     world.ctx._review_detached_operations = [{"retry_key": "round-1", "attempt_key": "missing-local-key",
                                               "reason": review_pause.ADDRESSED_EVENT}]
@@ -1066,7 +1066,7 @@ def test_stale_compacted_or_missing_mixed_attempt_distinctions(tmp_path, monkeyp
     world.end_task()
     (duty_id, row), = _owed_rows(world.data).items()
     if history == "stale":
-        monkeypatch.setattr(review_pause, "_left_seats", lambda _rec: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", operation_id="op-stale", text=FAIL_TEXT)], ""))
+        monkeypatch.setattr(review_pause, "_left_seats", lambda _rec, **_: (_saved(world), [_seat("s1"), _seat("s2"), _seat("a1", operation_id="op-stale", text=FAIL_TEXT)], ""))
         assert review_pause.settle_left_review(world.data, row) == "waiting" and world.mark(duty_id) is None
         return
     if history == "reopened_stripped":
@@ -1099,3 +1099,332 @@ def test_stale_compacted_or_missing_mixed_attempt_distinctions(tmp_path, monkeyp
     assert ("compacted and keeps no seat roster" if "compacted" in history else "not in the review state") in mark["text"]
     assert "per-seat attempt details are unavailable" in mark["text"] and "saved ledger outcome is retained" in mark["text"]
     assert "its record could not be read" not in mark["text"] and "every seat's outcome stays unknown" not in mark["text"]
+
+
+# --- a paid wave no owed row names reaches its room once its author can no longer collect it (K04 late) --------
+
+def _left_marks(world):
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+
+    return [mark for mark in ChronicleStore(world.data).active_marks(None) if is_late_review_mark(mark)]
+
+
+def _end(world, task_id=TASK, status="completed", **fields):
+    from ouroboros.task_results import write_task_result
+
+    write_task_result(world.data, task_id, status, chat_id=1, **fields)
+
+
+def _held(world):
+    from ouroboros.review_state import _attempt_has_active_review_custody
+
+    return _attempt_has_active_review_custody(_saved(world))
+
+
+def test_a_held_paid_wave_no_row_names_is_marked_once_after_its_task_ended(tmp_path, monkeypatch):
+    """Its buyer ended mid-wave and wrote no duty: once the task is over, the replay derives the duty, collects at $0,
+    keeps ONE mark in the task's room and only then closes the row; a second pass writes nothing. No owed row is ever
+    written for it, and a living task's wave is not touched."""
+    import json
+
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    world = _commit_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
+    _end(world, status="running")
+    assert replay_owed_late_reviews(world.data) == {"settled": 0, "waiting": 0, "retired": 0, "failed": 0}
+    assert _held(world) and _left_marks(world) == [], "a living author keeps its wave"
+
+    _end(world)
+    assert replay_owed_late_reviews(world.data) == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
+    [mark] = _left_marks(world)
+    assert mark["room_id"] == "1" and mark["review"]["outcome"]["verdict"] == "FAIL"
+    source = json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))
+    assert (source["left"], source["reason"]) == ("uncollected", "task_ended"), "the derived rule's own reason"
+    assert "started 2026-11-03T20:00:00+00:00" in mark["text"] and "Its record now reads FAIL" in mark["text"]
+    assert not _held(world) and (_saved(world).status, _saved(world).phase) == ("reviewed", "review_only")
+    assert _owed_rows(world.data) == {}
+    assert replay_owed_late_reviews(world.data)["settled"] == 0 and len(_left_marks(world)) == 1
+
+
+def test_a_wave_an_owed_row_names_is_left_to_that_row(tmp_path, monkeypatch):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    world = _commit_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id)
+    [duty_id] = list(_owed_rows(world.data))
+    _end(world)
+    assert replay_owed_late_reviews(world.data) == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
+    [mark] = _left_marks(world)
+    assert mark["id"] == duty_id and "that its author stopped waiting for" in mark["text"] and not _held(world)
+
+
+def test_a_living_continue_successor_keeps_its_predecessors_wave(tmp_path, monkeypatch):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.owner_continue import binding_sha
+
+    world = _commit_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    binding = {"predecessor_task_id": TASK, "successor_task_id": "continued-author"}
+    _end(world, continued_by={"successor_task_id": "continued-author", "binding": binding,
+                              "binding_sha256": binding_sha(binding), "state": "admitted"})
+    _end(world, "continued-author", "running")
+    assert replay_owed_late_reviews(world.data)["settled"] == 0 and _held(world) and _left_marks(world) == []
+    _end(world, "continued-author")
+    assert replay_owed_late_reviews(world.data)["settled"] == 1 and not _held(world) and len(_left_marks(world)) == 1
+
+
+@pytest.mark.parametrize("record", ["bound", "none"])
+def test_a_seat_that_may_still_return_keeps_the_wave_waiting_with_or_without_a_record(tmp_path, monkeypatch, record):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.review_state import update_state
+
+    world = _commit_world(tmp_path, monkeypatch)
+    if record == "none":
+        update_state(world.data, lambda state: setattr(state.attempts[-1], "review_record_id", ""))
+    running = {**_seat("s2"), "operation_state": "in_flight", "late_result_pending": True, "raw_text": ""}
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), running], ""))
+    _end(world)
+    assert replay_owed_late_reviews(world.data) == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0}
+    assert _held(world) and _left_marks(world) == [], "nothing is published while a seat may still return"
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    assert replay_owed_late_reviews(world.data)["settled"] == 1 and len(_left_marks(world)) == 1 and not _held(world)
+
+
+def test_the_mark_lands_before_the_row_closes_and_a_crash_between_converges_without_a_second_mark(tmp_path, monkeypatch):
+    """Publish first, then close: a publication that failed leaves the row held for the next pass (never closed with
+    no mark), and a pass that died after its mark closes the row through that very mark."""
+    from ouroboros import late_review_marks as late
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    world = _commit_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    _end(world)
+    with monkeypatch.context() as refused:
+        refused.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
+        replay_owed_late_reviews(world.data)
+    assert _held(world) and _left_marks(world) == [], "no close before the mark is in view"
+    with monkeypatch.context() as crash:
+        crash.setattr(review_pause, "_close_left_attempt", lambda *_a, **_k: None)  # dies right after publishing
+        replay_owed_late_reviews(world.data)
+    assert _held(world) and len(_left_marks(world)) == 1
+    assert replay_owed_late_reviews(world.data)["settled"] == 1 and not _held(world)
+    assert len(_left_marks(world)) == 1 and replay_owed_late_reviews(world.data)["settled"] == 0
+
+
+def test_a_publication_kept_owed_names_its_wave_so_its_held_attempt_yields_one_mark(tmp_path, monkeypatch):
+    """The author's duty (keyed by its attempt number, as a commit's author keys it) publishes into a store that cannot
+    serve: its row becomes the frozen publication and the attempt stays held. That frozen row still names the wave, so
+    later passes derive no second duty for it: when the store recovers, the wave has ONE mark and its row closes."""
+    from ouroboros import late_review_marks
+
+    world = _commit_world(tmp_path, monkeypatch)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
+    assert review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1", record_id=world.record_id,
+                                           attempt=1)
+    _end(world)
+    with monkeypatch.context() as busy:
+        busy.setattr(late_review_marks, "_publish", lambda _root, mark_id, _facts: late_review_marks.LateReviewMark(
+            "failed", mark_id, "", "StoreBusy"))
+        for _ in range(2):
+            late_review_marks.replay_owed_late_reviews(world.data)
+    from ouroboros import store
+
+    with store.open_store(world.data, write=False) as txn:
+        assert len(txn.set_rows(late_review_marks.OWED_SET)) == 1 and _held(world)
+    for _ in range(3):
+        late_review_marks.replay_owed_late_reviews(world.data)
+    assert len(_left_marks(world)) == 1 and not _held(world)
+
+
+@pytest.mark.parametrize("later", ["bound", "unbound"])
+def test_an_attempt_zero_duty_never_publishes_a_later_purchases_answers(tmp_path, later):
+    """The same material bought again after a wave with no usable verdict is a new attempt under the same retry key;
+    the first purchase's duty (attempt 0, its record named) reads its own attempt, never the newer one's answers,
+    whether that one is bound to a record of its own or to none, and never closes the newer one under its record."""
+    import json
+
+    from ouroboros import review_state
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolContext
+
+    for sub in ("state", "logs", "locks"):
+        (tmp_path / sub).mkdir()
+    old = rl.build_wave_record(_facts([_raw("s1", "m1", "error", operation_id="old-op")], task_id=TASK),
+                               surface="change", drive_root=tmp_path)
+    old.state, old.verdict = "settled", {**old.verdict, "aggregate": "QUORUM_FAILED"}
+    rl.write_record(tmp_path, old)
+    newer = rl.build_wave_record(_facts([_raw("s1", "m1", "pending", operation_id="new-op", operation_state="in_flight")],
+                                        task_id=TASK, pending=True), surface="change", drive_root=tmp_path)
+    rl.write_record(tmp_path, newer)
+
+    def purchase(number, record_id, operation, status, raw):
+        return review_state.CommitAttemptRecord(
+            ts=f"2026-12-0{number}T10:00:00+00:00", commit_message="review", task_id=TASK, tool_name="review_change",
+            repo_key="/synthetic", attempt=number, paid=True, status=status, phase="review", review_retry_key="same-round",
+            review_record_id=record_id, triad_raw_results=[{"slot_id": "s1", "model_id": "m1", "operation_id": operation,
+                                                            "operation_state": "settled", "status": "responded", "raw_text": raw}])
+    review_state.update_state(tmp_path, lambda state: state.record_attempt(purchase(1, old.record_id, "old-op", "reviewed",
+                                                                                     "first paid answer")))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id=TASK)
+    assert review_pause.owe_unwaited_review(ctx, surface="change", retry_key="same-round", record_id=old.record_id)
+    second = newer.record_id if later == "bound" else ""
+    review_state.update_state(tmp_path, lambda state: state.record_attempt(purchase(2, second, "new-op", "reviewing",
+                                                                                     "second paid answer")))
+    write_task_result(tmp_path, TASK, "completed", chat_id=1)
+    replay_owed_late_reviews(tmp_path)
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+
+    [mark] = [m for m in ChronicleStore(tmp_path).active_marks(None) if is_late_review_mark(m)
+              and m["review"]["subject"]["record_id"] == old.record_id]
+    source = json.loads(read_actor_source_bytes(tmp_path, TASK, mark["target_ref"]))
+    assert source["attempt_row"]["attempt"] == 1 and source["seats"][0]["raw_text"] == "first paid answer"
+    newer_row = next(row for row in review_state.load_state(tmp_path).attempts if row.attempt == 2)
+    assert newer_row.review_record_id == second and (later == "bound" or newer_row.status != "reviewed"), newer_row
+
+
+def test_a_duty_naming_only_its_attempt_number_reads_that_row_after_a_rejoin_bound_a_record_to_it(tmp_path, monkeypatch):
+    """A commit author left its wave on mail while the ledger write failed, so its duty names attempt 1 and no record;
+    its rejoin then wrote a record, bound it to that same row and collected the seats. The attempt number stays the
+    wave's identity: once the task ended the duty reads that row and its mark keeps each seat's answer, never a gap."""
+    import json
+
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.review_state import update_state
+    from ouroboros.tools.commit_gate import _bind_attempt_record_id, watch_left_commit_review
+    from ouroboros.tools.review_change_custody import settle_collected_attempt
+
+    world = _commit_world(tmp_path, monkeypatch)
+    update_state(world.data, lambda state: setattr(state.attempts[-1], "review_record_id", ""))
+    world.ctx._current_review_retry_key, world.ctx._current_review_attempt_number = "round-1", 1
+    world.ctx._current_review_record_id = ""  # the gate's ledger write failed
+    world.ctx._review_detached_operations = [{"retry_key": "round-1", "slot_id": "s2", "operation_id": "op-s2",
+                                              "attempt_key": "k-s2", "reason": review_pause.ADDRESSED_EVENT}]
+    monkeypatch.setattr(review_pause, "notify_when_settled", lambda *_a, **_k: False)
+    assert watch_left_commit_review(world.ctx)
+    [duty] = _owed_rows(world.data).values()
+    assert (duty["left_review"]["attempt"], duty["left_review"]["record_id"]) == (1, "")
+    _bind_attempt_record_id(world.ctx, world.record_id)  # the rejoin's record, on the same row
+    settle_collected_attempt(world.data, _saved(world), [_seat("s1"), _seat("s2", text=FAIL_TEXT)],
+                             rl.load_record(world.data, world.record_id))
+    _end(world)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    [mark] = _left_marks(world)
+    source = json.loads(read_actor_source_bytes(world.data, TASK, mark["target_ref"]))
+    assert source["gap"] == "" and source["record_id"] == "" and source["attempt_row"]["review_record_id"] == world.record_id
+    assert [(seat["slot_id"], seat["raw_text"]) for seat in source["seats"]] == [("s1", _two_part_pass()), ("s2", FAIL_TEXT)]
+    assert replay_owed_late_reviews(world.data)["settled"] == 0 and len(_left_marks(world)) == 1
+
+
+@pytest.mark.parametrize("task_drive", ["bound_row", "no_row"])
+def test_an_unreadable_root_is_remembered_while_the_duty_reads_its_other_root(tmp_path, task_drive):
+    """A duty's attempt row is looked up on every root it admits: with the canonical review state unreadable, the row
+    bound to the duty's record on the author's own drive is still read; with no such row there, the final collection
+    gets the read failure (a read to retry, the duty stays owed), never a definite gap."""
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    canonical, drive = tmp_path / "canonical", tmp_path / "drive"
+    for root in (canonical, drive):
+        for sub in ("logs", "locks", "state"):
+            (root / sub).mkdir(parents=True)
+    if task_drive == "bound_row":
+        update_state(drive, lambda state: state.record_attempt(CommitAttemptRecord(
+            ts="2026-10-16T00:00:00+00:00", commit_message="review", task_id=TASK, tool_name="review_change", attempt=1,
+            paid=True, status="reviewed", phase="review", review_record_id="rl-kept", review_retry_key="round-1")))
+    (canonical / "state" / "advisory_review.json").write_text("{broken", encoding="utf-8")
+    duty = {"surface": "change", "task_id": TASK, "record_id": "rl-kept", "retry_key": "round-1", "attempt": 0,
+            "canonical_root": str(canonical), "drive_root": str(drive)}
+    if task_drive == "bound_row":
+        assert review_pause._left_attempt(duty, strict=True).review_record_id == "rl-kept"
+    else:
+        with pytest.raises(OSError):
+            review_pause._left_attempt(duty, strict=True)
+
+
+def test_a_wave_its_author_collects_while_the_pass_runs_is_left_as_its_author_closed_it(tmp_path, monkeypatch):
+    """The pass's first read only selects: a held wave whose author collects it (its row closes with its own outcome)
+    and ends while the pass handles an earlier wave is read again at its turn and left as its author closed it, with no
+    mark; the earlier wave nobody collected gets its one mark."""
+    from dataclasses import replace
+
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.review_state import _attempt_has_active_review_custody, load_state, update_state
+    from ouroboros.tools.review_change_custody import settle_collected_attempt
+
+    world = _commit_world(tmp_path, monkeypatch)
+    other = rl.build_wave_record(_facts([_raw("s1", "m1"), _raw("s2", "m2")], task_id="collecting-author", pending=True),
+                                 surface="commit_gate", drive_root=world.data)
+    rl.write_record(world.data, other)
+    update_state(world.data, lambda state: state.record_attempt(replace(
+        _saved(world), task_id="collecting-author", review_retry_key="round-2", review_record_id=other.record_id)))
+
+    def row(task):
+        return next(row for row in load_state(world.data).attempts if row.task_id == task)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (
+        row(record["task_id"]), [_seat("s1"), _seat("s2", text=FAIL_TEXT)], ""))
+    settle = review_pause.settle_left_review
+
+    def then_the_other_author_collects(drive_root, duty, **kwargs):
+        status = settle(drive_root, duty, **kwargs)
+        if duty["left_review"]["task_id"] == TASK:
+            settle_collected_attempt(world.data, row("collecting-author"), [_seat("s1"), _seat("s2")],
+                                     {"record_id": other.record_id})
+            _end(world, "collecting-author")
+        return status
+    monkeypatch.setattr(review_pause, "settle_left_review", then_the_other_author_collects)
+    _end(world)
+
+    assert replay_owed_late_reviews(world.data)["settled"] == 1
+    assert [mark["review"]["task_id"] for mark in _left_marks(world)] == [TASK]
+    collected = row("collecting-author")
+    assert (collected.status, collected.phase) == ("reviewed", "review_only")
+    assert not _attempt_has_active_review_custody(collected) and not _attempt_has_active_review_custody(row(TASK))
+
+
+@pytest.mark.parametrize("writer", ["handback", "death"])
+def test_a_duty_written_for_a_held_wave_after_the_pass_started_leaves_it_one_mark(tmp_path, monkeypatch, writer):
+    """A duty its author's handback or its owner's death writes for a held wave after the pass's first read names that
+    wave at its turn (its row and the owed rows are read again there): the duty delivers it, so two passes place ONE
+    mark, the duty's own."""
+    import json
+
+    from ouroboros import review_owner_custody
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.chronicle_store import ChronicleStore, is_late_review_mark
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from tests.test_review_owner_loss_collection import DEAD_OWNER, _dead_owners_paid_wave
+
+    if writer == "handback":
+        world = _commit_world(tmp_path, monkeypatch)
+        root, task = world.data, TASK
+        monkeypatch.setattr(review_pause, "_left_seats", lambda record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+
+        def write():
+            return review_pause.owe_unwaited_review(world.ctx, surface="commit", retry_key="round-1",
+                                                    record_id=world.record_id, attempt=1)
+    else:
+        root, task = tmp_path, "dead-author"
+        _dead_owners_paid_wave(root, tool="review_change")
+
+        def write():
+            return review_owner_custody.reconcile_review_custody_after_confirmed_process_deaths(root, {DEAD_OWNER})
+    write_task_result(root, task, "completed", chat_id=1)
+    reason, written = review_owner_custody._uncollected_reason, []
+
+    def meanwhile(drive_root, attempt, owner):
+        if not written:
+            written.append(write())
+        return reason(drive_root, attempt, owner)
+    monkeypatch.setattr(review_owner_custody, "_uncollected_reason", meanwhile)
+    for _ in range(2):
+        replay_owed_late_reviews(root)
+    [mark] = [mark for mark in ChronicleStore(root).active_marks(None) if is_late_review_mark(mark)]
+    source = json.loads(read_actor_source_bytes(root, task, mark["target_ref"]))
+    assert written and source["left"] == ("unwaited" if writer == "handback" else "uncollected")

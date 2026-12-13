@@ -1,3 +1,26 @@
+test('a file\'s recipient is taken at Send, before the room\'s pending settings save lands', async () => {
+    const stored = `${'0'.repeat(31)}2_clip.mp4`;
+    const f = deferredSaveRoom({ uploads: () => ({ ok: true, filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+        view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } }) });
+    try {
+        const shown = (model, witness) => f.instance.hydrateStateSnapshot({ main_route: { model, use_local: false },
+            main_chat: { model_choice: { kind: 'main' } }, media_recipients: { [`${model}|0`]: witness },
+            effort_range: { min: 'low', recommended: 'medium', max: 'high' } });
+        shown('openrouter::google/gemini-fixture', 'w-gemini');
+        f.stageFiles([['clip.mp4', 'video/mp4']]);
+        f.type('What is on screen when the tone starts?');
+        f.beginSave();
+        f.press();
+        await f.settle();
+        assert.equal(f.frames.length, 0, 'Send waits for the save');
+        shown('openrouter::google/gemini-fallback-fixture', 'w-other');  // another window moves Main during the save
+        f.resolveSave(true);
+        await f.settle();
+        assert.equal(f.frames.length, 1);
+        assert.deepEqual(f.frames[0].attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false,
+            witness: 'w-gemini' }, 'the recipient the capsule showed when Send was pressed');
+    } finally { f.close(); }
+});
 // The Main and Project composer is a message field (docs/DESIGN.md "Controls and editable
 // choices"): Enter presses Send, so the key takes Send's own path (pending upload, empty text);
 // Shift+Enter is a line break, and a composing or held Enter sends nothing.
@@ -641,4 +664,40 @@ for (const newerText of [false, true]) test(`a kept badge keeps its upload after
         assert.deepEqual(keptVersion?.uploads?.map((item) => item.filename), [names[1]],
             'the kept badge keeps its own completed upload and so survives a reload');
     } finally { f.close(); }
+});
+
+test('a file\'s recipient is the model the capsule showed at Send, before its upload; Send again keeps it', async () => {
+    const stored = `${'0'.repeat(31)}1_clip.mp4`;
+    let release;
+    const f = deferredSaveRoom({ uploads: () => new Promise((resolve) => { release = resolve; }).then(() => ({ ok: true,
+        filename: stored, display_name: 'clip.mp4', mime: 'video/mp4',
+        view: { name: 'clip.mp4', kind: 'video', available: true, size: 3, url: `/api/files/download?upload=${stored}` } })) });
+    let kept;
+    try {
+        // The host's word for each shown route's recipient (`/api/state` `media_recipients`), opaque to the page.
+        const shown = (model, witness) => f.instance.hydrateStateSnapshot({ main_route: { model, use_local: false },
+            main_chat: { model_choice: { kind: 'main' } }, media_recipients: { [`${model}|0`]: witness },
+            effort_range: { min: 'low', recommended: 'medium', max: 'high' } });
+        shown('openrouter::google/gemini-fixture', 'w-gemini');
+        f.stageFiles([['clip.mp4', 'video/mp4']]);
+        f.type('When does the tone start?');
+        f.press();
+        await f.settle();
+        shown('openrouter::google/gemini-fallback-fixture', 'w-other');  // another window moves Main during the upload
+        release();
+        await f.settle();
+        const [frame] = f.frames;
+        assert.deepEqual(frame.attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false, witness: 'w-gemini' });
+        f.type('words alone');
+        f.press();
+        await f.settle();
+        assert.equal(f.frames.at(-1).attachment_recipient, undefined, 'a message without files names no recipient');
+        kept = globalThis.sessionStorage.getItem(roomKey('ouro_chat_unconfirmed'));
+    } finally { f.close(); }
+    const again = deferredSaveRoom({ kept });
+    try {
+        for (let i = 0; i < 200 && again.actions(again.bubble('cm-1')).length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+        again.bubble('cm-1').querySelector('[data-unconfirmed-action="retry"]').click();
+        assert.deepEqual(again.frames.at(-1).attachment_recipient, { model: 'openrouter::google/gemini-fixture', use_local: false, witness: 'w-gemini' });
+    } finally { again.close(); }
 });

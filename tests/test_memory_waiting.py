@@ -1,4 +1,5 @@
 """Integrating starts expose measurable waiting classes and the existing acts close each one."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import re
@@ -24,7 +25,7 @@ def view(root, role="integrator"):
 
 def line(snapshot):
     p, _ = plan()
-    return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view_json=mv.snapshot_json(snapshot))), "max")
+    return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view=canonical_view(snapshot))), "max")
 
 
 def test_counts_include_foreign_reviews_and_notes_never_open_projects_and_fall_after_their_acts(tmp_path):
@@ -150,6 +151,25 @@ def test_the_line_counts_clean_passes_from_published_facts_and_the_list_reads_an
         assert f"result review of task {task}; {words}; memory_read(node_id='late-review-" in listed, task
     review_ledger.record_path(tmp_path, record_id).unlink()
     assert "result review of task beta1; outcome not recorded; memory_read(" in _memory_read(ctx, room_id="late_reviews")
+
+
+def test_the_line_names_a_kept_since_only_for_marks_that_exist(tmp_path):
+    """The late-review line's date slot: while marks exist it names each mark's kept-since stamp (a placement
+    time, never a verdict time), an unreadable stamp stays ``unknown``; with no marks the class keeps the shared
+    ``oldest ... none`` words instead of a kept-since of nothing."""
+    from ouroboros import memory_waiting
+
+    publish_late_review(tmp_path, _record(tmp_path, "bound", 1, "late words"))
+    snapshot = view(tmp_path)
+    facts, shown = snapshot.waiting["late_reviews"], line(snapshot)
+    assert facts["count"] == 1 and facts["oldest"] not in ("none", "unknown")
+    assert f"late reviews 1 in 1 room, oldest kept since {facts['oldest']}" in shown
+    empty = {**snapshot.waiting, "late_reviews": {**facts, "count": 0, "oldest": "none",
+                                                  "in_rooms": 0, "without_room": 0}}
+    assert "late reviews 0, oldest none; memory_read(room_id='late_reviews'" in memory_waiting.text(empty)
+    assert "kept since" not in memory_waiting.text(empty)
+    assert "oldest kept since unknown" in memory_waiting.text(
+        {**snapshot.waiting, "late_reviews": {**facts, "oldest": "unknown"}}), "unknown stays unknown, never none"
 
 
 @pytest.mark.parametrize("error", [ValueError, OSError, StoreLost])

@@ -158,7 +158,7 @@ export function focusSettingRow(panel, id) {
  * jump gets the shell's return (the round Back) instead. Each row says its
  * page's answer from its own loaded view or what the app and Settings home already know; if none, its purpose.
  */
-export function initDashboard({ state, ws, layers = null, openSettings = null, stateSnapshots = null }) {
+export function initDashboard({ state, ws, layers = null, openSettings = null, stateSnapshots = null, places = null }) {
     const active = DASHBOARD_TABS.some((tab) => tab.value === state.dashboardActiveSubtab) ? state.dashboardActiveSubtab : FIRST_TAB;
     const page = document.createElement('div');
     page.id = 'page-dashboard';
@@ -301,6 +301,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     function openLevel() {
         const wasHome = !panes() && !level;
         level = true;
+        places?.take();  // the list's scrolls, still waiting for their frame, before one column hides it (page_places.js)
         paint();
         if (!panes()) panelsEl.focus?.({ preventScroll: true });
         // Selecting the same row does not change the tab, but does reveal its hidden page. Its reader restores
@@ -311,6 +312,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     function closeLevel() {
         if (!level) return;
         level = false;
+        places?.take();  // the page's scrolls, still waiting for their frame, before one column hides it (page_places.js)
         paint();
         rows.find((row) => row.dataset.dashboardTab === state.dashboardActiveSubtab)?.focus?.({ preventScroll: true });
     }
@@ -376,6 +378,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         // One change of the layer stack: a level that Back to Settings replaces at once is never pushed and removed
         // first (Telegram's Back would show, hide and show again).
         const steps = () => {
+            places?.take();  // the scrolls of the tab going, still waiting for their frame (page_places.js)
             panels.forEach((each) => {
                 const on = each.dataset.dashboardPanel === name;
                 each.classList.toggle('active', on);

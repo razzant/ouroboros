@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createCatchUp, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
+import { createCatchUp, createHeldAdmission, createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 
 function room({ hidden = false, pending = false } = {}) {
     const page = { hidden, inert: false, dataset: {}, contains: (node) => node?.room === r };
@@ -436,6 +436,224 @@ test("a room's socket view carries the page's profile proofs, the saved-preview 
     foreign = true;
     assert.equal(socket.foreignProfile(), true);
     assert.equal(roomSocket({ on: () => () => {} }).canShowSavedProfile(), false, 'a socket without the proof permits nothing');
+});
+
+// Owner 2026-12-10: a room in a hidden window keeps what it hears undrawn and gives it to its handlers, in order, when
+// shown. Its sends' outcome comes at once; a close drops what was kept (its reconnect reads that gap); past the bound it
+// keeps nothing and returns as from away.
+test('a room in a hidden window keeps its frames for its return, its sends\' outcome heard at once', () => {
+    const listeners = new Map();
+    let connected = true;
+    const ws = {
+        on(event, fn) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(fn); return () => listeners.get(event).delete(fn); },
+        emit(event, data) { [...(listeners.get(event) || [])].forEach((fn) => fn(data)); },
+        isConnected: () => connected, send: () => ({ status: 'sent' }), ws: { readyState: 1 }, servingProfileScope: () => scope,
+    };
+    let scope = 'scope-a';
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'log', 'outbound_sent', 'close', 'open']) socket.on(event, (msg) => heard.push([event, msg?.n ?? '']));
+    socket.hold();
+    assert.equal(socket.holding, true);
+    assert.equal(socket.isConnected(), true, 'a held room is live, not away');
+    ws.emit('chat', { n: 1 }); ws.emit('log', { n: 2 }); ws.emit('outbound_sent', { n: 3 }); ws.emit('chat', { n: 4 });
+    assert.deepEqual(heard, [['outbound_sent', 3]], 'only the send\'s outcome is heard while hidden');
+    socket.release();
+    assert.deepEqual(heard.slice(1), [['chat', 1], ['log', 2], ['chat', 4]], 'shown: what it kept, in order, at once');
+    ws.emit('chat', { n: 5 });
+    assert.deepEqual(heard.at(-1), ['chat', 5], 'and live again');
+
+    heard.length = 0;
+    socket.hold();
+    ws.emit('chat', { n: 6 }); ws.emit('close'); connected = false; ws.emit('chat', { n: 7 });
+    connected = true; ws.emit('open', { n: 8 });
+    socket.release();
+    assert.deepEqual(heard, [['close', ''], ['chat', 7], ['open', 8]], 'a close drops what came before it; its reconnect reads that');
+
+    heard.length = 0;
+    socket.hold();
+    for (let n = 0; n < 501; n += 1) ws.emit('chat', { n });
+    socket.release();
+    assert.deepEqual(heard, [['open', '']], 'past its bound it kept nothing and returns as from away');
+
+    heard.length = 0;
+    socket.hold();
+    ws.emit('chat', { n: 9 });
+    socket.pause();
+    socket.resume();
+    assert.deepEqual(heard, [['open', '']], 'put away meanwhile, its return reads as from away; nothing kept is drawn');
+    assert.equal(socket.holding, false);
+
+    // A page no profile serves yet (ws.js: '' until `connection_profile`): live, its frames pass as before; kept, '' proves
+    // nothing, so its return reads instead of replaying them.
+    heard.length = 0;
+    scope = '';
+    ws.emit('chat', { n: 10 });
+    socket.hold();
+    ws.emit('chat', { n: 11 });
+    socket.release();
+    assert.deepEqual(heard, [['chat', 10], ['open', '']], 'live: drawn; kept unscoped: read on return');
+
+    // The host's echo of a sent row, or its refusal, is settled the moment it comes (`receipt`), whatever a close or the
+    // bound then does to what was kept; the row itself is drawn on return like any other, and another kind waits.
+    scope = 'scope-a';
+    heard.length = 0;
+    const receipts = [];
+    socket.hold(() => true, (msg) => receipts.push(msg.n));
+    ws.emit('chat', { n: 12, role: 'user' });
+    ws.emit('chat', { n: 13, role: 'system', system_type: 'initialization_notice' });
+    ws.emit('chat', { n: 14, role: 'assistant' });
+    assert.deepEqual([receipts, heard], [[12, 13], []], 'settled at once, nothing drawn');
+    ws.emit('close');
+    socket.release();
+    assert.deepEqual([receipts, heard], [[12, 13], [['close', '']]], 'a close drops what was kept, not what was settled');
+});
+
+// The page socket gives each frame to every subscriber of its type and again as `message` (ws.js). A held room asks its
+// own routing once per frame, before counting or weighing it: another room's frames cost it nothing, and a frame from a
+// socket or serving profile other than the one it is shown on is never given to it; that gap is read on return.
+test('a held room asks about each frame once, before counting it, and gives nothing of an earlier socket or profile', () => {
+    const listeners = new Map();
+    let scope = 'scope-a';
+    const ws = {
+        on(event, fn) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(fn); return () => listeners.get(event).delete(fn); },
+        emit(event, data) { [...(listeners.get(event) || [])].forEach((fn) => fn(data)); },
+        isConnected: () => true, ws: { id: 1 }, servingProfileScope: () => scope,
+    };
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'chat', 'message', 'open']) socket.on(event, (msg) => heard.push([event, msg?.n ?? '']));
+    const asked = [];
+    let weighed = 0;
+    const frame = (n, room) => ({ n, room, toJSON() { weighed += 1; return { n, room }; } });
+    const both = (msg) => { ws.emit('message', msg); ws.emit('chat', msg); };
+    socket.hold((event, msg) => { asked.push([event, msg.n]); return event !== 'message' && msg.room === 'mine'; });
+    for (let n = 0; n < 600; n += 1) both(frame(n, 'other'));
+    both(frame(600, 'mine'));
+    assert.equal(asked.length, 1202, 'one question per frame and event, never per subscriber');
+    assert.equal(weighed, 1, 'only the frame it keeps is weighed, once');
+    socket.release();
+    assert.deepEqual(heard, [['chat', 600], ['chat', 600]], 'its own frame, to each subscriber, past 600 of another room');
+
+    heard.length = 0;
+    socket.hold((event) => event !== 'message');
+    both(frame(1, 'mine'));
+    ws.ws = { id: 2 };  // a new socket whose close this room did not hear
+    both(frame(2, 'mine'));
+    socket.release();
+    assert.deepEqual(heard, [['chat', 2], ['chat', 2], ['open', '']], 'the earlier socket\'s frame is a gap, read on return');
+
+    heard.length = 0;
+    socket.hold((event) => event !== 'message');
+    both(frame(3, 'mine'));
+    scope = 'scope-b';  // the serving profile changed
+    socket.release();
+    assert.deepEqual(heard, [['open', '']], 'a frame of another serving profile is never given to the room');
+
+    // A frame kept with no socket to prove it (none open yet, or one gone): no proof matches nothing, read on return.
+    heard.length = 0;
+    socket.hold((event) => event !== 'message');
+    ws.ws = null;
+    both(frame(4, 'mine'));
+    socket.release();
+    ws.ws = { id: 3 };
+    assert.deepEqual(heard, [['open', '']], 'a frame of no proven socket is never given to the room');
+});
+
+// The page socket's real handshake (ws.js): `connect` empties the serving scope, `open` comes under it, and the core's
+// `connection_profile` (its first frame) sets it before any other frame passes. A room in a hidden window across a
+// reconnect gives its handlers that open first, then the profile and what came after it: one open, one read. A frame
+// kept before the profile was known is uncertain once a scope serves; past the bound only the open and profile stay.
+test('a held room replays a reconnect in its true order and hears one open, however much it could not keep', () => {
+    const listeners = new Map();
+    let scope = 'scope-a', foreign = false;
+    const ws = {
+        on(event, fn) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(fn); return () => listeners.get(event).delete(fn); },
+        emit(event, data) { [...(listeners.get(event) || [])].forEach((fn) => fn(data)); },
+        isConnected: () => true, ws: { id: 1 }, servingProfileScope: () => scope, foreignProfile: () => foreign,
+    };
+    const reconnect = (id) => { ws.emit('close'); ws.ws = { id }; scope = ''; ws.emit('open', { n: 'open' }); };
+    const profile = (next) => { scope = next; ws.emit('connection_profile', { n: 'profile' }); };
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['chat', 'close', 'open', 'connection_profile']) socket.on(event, (msg) => heard.push([event, msg?.n ?? '']));
+
+    socket.hold();
+    ws.emit('chat', { n: 1 });
+    reconnect(2);
+    profile('scope-a');
+    ws.emit('chat', { n: 2 });
+    assert.deepEqual(heard, [['close', '']], 'hidden, only the close is heard');
+    assert.equal(socket.release(), true, 'the room heard an open');
+    assert.deepEqual(heard.slice(1), [['open', 'open'], ['connection_profile', 'profile'], ['chat', 2]],
+        'the open under the empty scope first, then its profile and what came after it');
+
+    heard.length = 0;
+    socket.hold();
+    reconnect(3);
+    ws.emit('chat', { n: 3 });  // before the profile: no scope proves it
+    profile('scope-a');
+    assert.equal(socket.release(), true);
+    assert.deepEqual(heard, [['close', ''], ['open', 'open'], ['connection_profile', 'profile']],
+        'a frame from before the profile is not given; the socket\'s own open reads it, and no second open follows');
+
+    heard.length = 0;
+    socket.hold();
+    reconnect(4);
+    profile('scope-a');
+    for (let n = 0; n < 501; n += 1) ws.emit('chat', { n });
+    assert.equal(socket.release(), true);
+    assert.deepEqual(heard, [['close', ''], ['open', 'open'], ['connection_profile', 'profile']],
+        'past its bound it keeps the open and profile, in order, and hears one open');
+
+    heard.length = 0;
+    socket.hold();
+    ws.emit('chat', { n: 5 });
+    assert.equal(socket.release(), false, 'a healthy return hears no open');
+    assert.deepEqual(heard, [['chat', 5]]);
+
+    heard.length = 0;
+    socket.hold();
+    reconnect(5);
+    foreign = true;  // ws.js reloads the page for another profile
+    profile('scope-b');
+    assert.equal(socket.release(), false);
+    assert.deepEqual(heard, [['close', '']], 'another profile is given nothing, not even an open');
+});
+
+// The room's own routing (chat.js): a card or question it kept during one hold is its own in that hold only; a
+// question state it shows not is owed to one state read on return.
+test('a hidden window\'s admission remembers what it kept for that hold alone', () => {
+    const listeners = new Map();
+    const ws = {
+        on(event, fn) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event).add(fn); return () => listeners.get(event).delete(fn); },
+        emit(event, data) { [...(listeners.get(event) || [])].forEach((fn) => fn(data)); },
+        isConnected: () => true, ws: { id: 1 }, servingProfileScope: () => 'scope-a',
+    };
+    const held = createHeldAdmission({ feed: { querySelectorAll: () => [] }, thread: () => true, log: () => true, showsQuestion: () => false });
+    const socket = roomSocket(ws);
+    const heard = [];
+    for (const event of ['quiz', 'quiz_state']) socket.on(event, (msg) => heard.push(event));
+    const question = { task_id: 't', quiz_id: 'q' };
+    socket.hold(held.admits);
+    ws.emit('quiz', { ...question, quiz: { quiz_id: 'q' } });
+    ws.emit('quiz_state', { ...question, state: 'answered' });
+    socket.release();
+    assert.deepEqual(heard, ['quiz', 'quiz_state'], 'a state of a question it kept is kept with it');
+    assert.equal(held.owed(), false);
+
+    heard.length = 0;
+    socket.hold(held.admits);
+    ws.emit('quiz', { ...question, quiz: { quiz_id: 'q' } });
+    socket.pause();  // the room left while hidden: what it kept goes, and what it knew of it
+    socket.resume();
+    heard.length = 0;
+    socket.hold(held.admits);
+    ws.emit('quiz_state', { ...question, state: 'closed' });
+    socket.release();
+    assert.deepEqual(heard, [], 'a later hold does not know the earlier one\'s question');
+    assert.equal(held.owed(), true, 'its state is owed to one read on return');
+    assert.equal(held.owed(), false);
 });
 
 test("a room's socket view offers every public method of the page socket that a room may call", async () => {

@@ -1,6 +1,5 @@
 """Full-result redaction precedes preview clipping in every manifest writer."""
 
-import gzip
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.loop_tool_execution import _execute_single_tool, _make_timeout_result, tool_timeout_text
+from ouroboros.observability import read_blob_ref
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.utils import sanitize_tool_result_for_log, truncate_for_log
 
@@ -52,5 +52,4 @@ def test_manifest_redacts_full_result_before_url_or_assignment_boundary(tmp_path
     assert canary not in manifest["error_preview"]
     assert manifest["tool_code"] == {"argument_error": "TOOL_ARG_ERROR", "tool_error": "EXECUTOR_ERROR",
                                       "timeout": "TOOL_TIMEOUT"}[writer]
-    with gzip.open(manifest["full_payload_ref"]["path"], "rt", encoding="utf-8") as source:
-        assert canary not in json.load(source)["result"]
+    assert canary not in read_blob_ref(tmp_path, manifest["full_payload_ref"])["result"]

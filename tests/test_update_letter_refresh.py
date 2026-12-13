@@ -136,8 +136,10 @@ def test_unknown_baseline_never_uses_disk_head_or_reads_a_range(tmp_path, monkey
 
 def _panel_reads(data):
     """The real panel projector reading the producer's serialized status, as the page receives it."""
-    script = ("import fs from 'node:fs'; import { updateLetterView } from './web/modules/updates.js';"
-              "const view = updateLetterView(JSON.parse(fs.readFileSync(0, 'utf8')));"
+    script = ("import fs from 'node:fs'; import { updateLetterView } from './web/modules/update_letter_view.js';"
+              "import { updateVerdict } from './web/modules/updates.js';"
+              "const data = JSON.parse(fs.readFileSync(0, 'utf8'));"
+              "const view = updateLetterView(data, '', {}, updateVerdict(data, ''));"
               "console.log(JSON.stringify({ markdown: view.markdown, label: view.label, note: view.note,"
               " action: view.action?.label ?? null }));")
     return json.loads(subprocess.run(["node", "--input-type=module", "-e", script], cwd=REPO, check=True,
@@ -207,7 +209,7 @@ def test_the_check_judges_an_earlier_target_in_the_whole_range_and_the_panel_rea
                          "note": f"This description covers an earlier update ({base[:8]} → {earlier[:8]}); "
                                  "changes found since are not in it."}
     else:
-        assert shown == {"markdown": "", "label": "What's new", "action": "Check and describe",
+        assert shown == {"markdown": "", "label": "What's new", "action": "Describe this update",
                          "note": "No description of this update yet."}
     # The judgement belongs to that one range: another target or another running base reads none of it.
     record = ul.read_record(drive)

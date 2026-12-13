@@ -26,7 +26,7 @@ from ouroboros.tools import knowledge as tools
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._shared import configure_test_subagent
 from tests._store_shared import seed_result
-from tests.test_subagent_optional_role import _supervisor
+from tests._helper_owner_words_shared import _supervisor
 from tests.test_subagent_role_texts import _env
 
 pytestmark = pytest.mark.usefixtures("provider_catalog_offline")

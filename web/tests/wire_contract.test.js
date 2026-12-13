@@ -98,12 +98,13 @@ test('the Updates panel reads only fields the published update letter shape decl
     assert.ok(promised.size >= 8, 'too few fields found — the regex or the source moved');
     // Ordinary and optional-chained reads on the panel must both be in that shape.
     // Whole names: a wire field is snake_case; `observedOffer` is the panel's own note on its kept view (#4723), set and
-    // read in updates.js alone, never a field of the letter the server sends.
-    const read = new Set([...moduleFile('updates.js').matchAll(/\bletter\??\.([A-Za-z_]+)/g)].map((m) => m[1]));
+    // read in the panel's own projection alone (update_letter_view.js), never a field of the letter the server sends.
+    const read = new Set(['updates.js', 'update_letter_view.js'].flatMap((name) =>
+        [...moduleFile(name).matchAll(/\bletter\??\.([A-Za-z_]+)/g)].map((m) => m[1])));
     assert.ok(read.delete('observedOffer'), 'the panel no longer keeps its observed offer on the letter view');
     assert.ok(read.size >= 6, 'no letter reads found — the regex or the module moved');
     const unknown = [...read].filter((field) => !promised.has(field));
-    assert.deepEqual(unknown, [], `updates.js reads letter fields the public shape does not declare: ${unknown}`);
+    assert.deepEqual(unknown, [], `the panel reads letter fields the public shape does not declare: ${unknown}`);
 });
 
 test('the live progress path forwards every progress field the endpoint emits and the chat UI consumes', () => {

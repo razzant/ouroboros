@@ -355,13 +355,17 @@ def test_triad_mixed_panel_builds_the_pack_once_for_api_rows_only(tmp_path, fake
     assert "git diff --cached" in session_prompt
     assert "INSTRUCTIONS BODY" not in session_prompt
     # And the pack never reaches the session slot's DURABLE record either: the
-    # api pack text must appear only in the api row's persisted prompt (gzip
-    # content-addressed blobs), never in the session row's request payload.
-    import gzip
+    # api pack text must appear only in the api row's persisted prompt (each
+    # recorded call's body, read back through the product reader), never in the
+    # session row's request payload.
+    from ouroboros.observability import read_blob_ref
 
     hits = []
-    for record in tmp_path.rglob("*.gz"):
-        text = gzip.decompress(record.read_bytes()).decode("utf-8", errors="replace")
+    for record in (tmp_path / "observability" / "calls").glob("*/*.json"):
+        manifest = json.loads(record.read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("full_payload_ref"), dict):
+            continue
+        text = json.dumps(read_blob_ref(tmp_path, manifest["full_payload_ref"]), ensure_ascii=False, sort_keys=True)
         if "INSTRUCTIONS BODY" in text:
             hits.append(text)
     assert hits, "the api row's own durable prompt record should carry the pack"

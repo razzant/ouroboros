@@ -8,8 +8,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from ouroboros.extension_late_result import (
-    LateResultUnavailable, LateResultWaiting, binding_for_report, check_address, inline_delivery, project_handoff,
-    report_input,
+    LateResultUnavailable, LateResultWaiting, binding_for_report, check_address,
+    inline_delivery, project_handoff, report_input,
 )
 from ouroboros.store import StoreError
 
@@ -44,13 +44,38 @@ def _accept(ctx, skill: str, content_hash: str, report_id: str, fingerprint: str
     raise LateResultUnavailable("consideration not confirmed")
 
 
+def _admit(ctx, skill: str, token: dict) -> None:
+    """A connector's ``presence`` grant; or, for a skill that provides no Place, the app's own unmodified release
+    (``app_release``, the same exact proof its send was bound by) under the content hash this token was issued
+    for. Nothing else: a connector always needs its grant, and the call itself is still matched to its recorded
+    reference (``_accept``)."""
+    from ouroboros.gateway.host_service import HostServiceAuthError
+    from ouroboros.skill_builtin import app_release
+    from ouroboros.skill_loader import find_skill
+
+    loaded = find_skill(ctx.data_dir, skill)
+    try:
+        ctx.require_permission(skill, token, "presence", loaded)
+    except HostServiceAuthError:
+        manifest = getattr(loaded, "manifest", None)
+        place = any(isinstance(entry, dict) and entry.get("provides") == "place"
+                    for entry in (getattr(manifest, "contributes", None) or ()))
+        digest = str(getattr(loaded, "content_hash", "") or "")
+        payload = {"location": getattr(loaded, "location", ""), "content_hash": digest,
+                   "skill_dir": str(getattr(loaded, "skill_dir", "") or "")}
+        if loaded is None or manifest is None or place or digest != str(token.get("content_hash") or "") \
+                or not app_release(skill, payload):
+            raise
+
+
 async def api_late_result(request: Request) -> JSONResponse:
     from ouroboros.gateway import host_service as host
     from supervisor.message_ingress import ClientMessageIdConflict
 
     ctx = request.app.state.host_service_context
     try:
-        skill, token = await host._authenticated(ctx, request.headers.get("x-skill-token", ""), "presence")
+        skill, token = await host._authenticated(ctx, request.headers.get("x-skill-token", ""))
+        await host._bounded_host_read(ctx, functools.partial(_admit, ctx, skill, token))
     except host.HostServiceAuthError:
         return JSONResponse({"ok": False, "code": "not_available"}, status_code=403)
     except OSError:

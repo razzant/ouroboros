@@ -11,11 +11,12 @@ import stat
 
 import pytest
 
-from ouroboros import evidence_packer as packer
 from ouroboros import evidence_packs as packs
 from ouroboros import observability as obs
 from ouroboros.observability import _json_bytes
 from ouroboros.shared_values import SharedValueMissing, token_digests
+from tests import _legacy_packs as legacy
+from tests._source_store_helpers import delete_source
 
 TOOLS = [{"type": "function", "function": {"name": f"tool_{i}", "description": "Ω " * 40 + str(i),
                                              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}
@@ -48,12 +49,30 @@ def _persist(root, call_id, payload, call_type="llm_request", task_id="task", **
     refs = obs.persist_call(root, task_id=task_id, call_id=call_id, call_type=call_type, payload=payload, **kw)
     after = _files(root)
     manifest = json.loads(pathlib.Path(refs["manifest_ref"]["path"]).read_text(encoding="utf-8"))
-    written = sum(size for path, size in after.items() if path not in before)
+    written = sum(size - before.get(path, 0) for path, size in after.items())  # new files and a container's growth
     return refs, manifest, written
 
 
+def _row(root, ref, *, shared):
+    """The stored bytes of a task's body (a view's skeleton with ``shared``) in its private call container."""
+    from ouroboros import task_source_store as tss
+
+    name, task = obs.call_body_name(ref["sha256"], ref["kind"], shared=shared), ref["task_id"]
+    return tss.get_source_bytes(root, task, name, container_path=tss.call_container_path(root, task))
+
+
+def _replace_row(root, task_id, name, data):
+    from ouroboros import task_source_store as tss
+
+    delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
+    if data is not None:
+        obs._store_bodies(root, task_id, {name: data})
+
+
 def _skeleton(root, ref) -> bytes:
-    return packs.read_loose_gzip(packs.shared_placement_path(root, ref["sha256"]))
+    """A view's skeleton: the task's call container row, else (a taskless or refused write) its loose placement."""
+    held = _row(root, ref, shared=True) if ref.get("task_id") else None
+    return held if held is not None else packs.read_loose_gzip(packs.shared_placement_path(root, ref["sha256"]))
 
 
 def _task_row(root, task_id, status="completed"):
@@ -83,12 +102,13 @@ def test_a_request_view_stores_each_element_once_and_keeps_the_whole_digest(root
     ref = manifest["full_payload_ref"]
     redacted = obs.redact_projection(first).value
     assert ref["sha256"] == hashlib.sha256(_json_bytes(redacted)).hexdigest() and ref["size"] == len(_json_bytes(redacted))
-    assert not pathlib.Path(ref["path"]).exists() and packs.shared_placement_path(root, ref["sha256"]).is_file()
+    assert not pathlib.Path(ref["path"]).exists() and _row(root, ref, shared=True) is not None
+    assert _row(root, ref, shared=False) is None, "the view is stored as its skeleton, not as a whole"
     assert ref["path"].endswith(f"{ref['sha256']}.json.gz"), "the ref names the canonical loose address"
     elements = {hashlib.sha256(_json_bytes(e)).hexdigest() for e in first["messages"] + first["tools"]}
     assert {part["sha256"] for part in manifest["shared_parts"]} == elements
     assert set(token_digests(_skeleton(root, ref))) == elements
-    assert all(set(part) == {"sha256", "kind", "encoding", "size"} for part in manifest["shared_parts"])
+    assert all(set(part) == {"sha256", "kind", "encoding", "size", "task_id"} for part in manifest["shared_parts"])
     for part in manifest["shared_parts"]:
         assert hashlib.sha256(packs.blob_bytes(root, part)).hexdigest() == part["sha256"]
     _manifest, payload, _ = obs.read_call_payload(root, task_id="task", call_id="llm_1_request")
@@ -151,9 +171,11 @@ def test_the_public_skeleton_names_only_public_parts(root):
     private_only = private - public
     assert len(private_only) == 1 and len(public - private) == 1, "the secret-bearing element: one private, one public part"
     for digest in private_only:
-        assert secret.encode() in packs.blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"})
+        assert secret.encode() in packs.blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
+                                                   task_id="task")
     for digest in public:
-        assert secret.encode() not in packs.blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"})
+        assert secret.encode() not in packs.blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
+                                                       task_id="task")
     assert {p["sha256"] for p in manifest["shared_parts"]} == private | public
     assert manifest["redaction"]["redacted"] is True
     assert secret not in json.dumps(obs.read_blob_ref(root, manifest["redacted_projection_ref"]))
@@ -165,7 +187,7 @@ def test_other_records_and_views_without_elements_are_written_whole(root):
                                ("llm_response", {"message": {"role": "assistant", "content": "ok", "tool_calls": [{"id": "c"}]}})):
         _refs, manifest, _ = _persist(root, f"{call_type}_1", payload, call_type=call_type)
         ref = manifest["full_payload_ref"]
-        assert pathlib.Path(ref["path"]).is_file() and not packs.shared_placement_path(root, ref["sha256"]).exists()
+        assert _row(root, ref, shared=False) is not None and _row(root, ref, shared=True) is None
         assert "shared_parts" not in manifest
         assert obs.read_blob_ref(root, ref) == json.loads(_json_bytes(obs.redact_projection(payload).value))
 
@@ -185,30 +207,27 @@ def test_the_reader_admits_every_physical_file_bounds_bytes_and_types_missing_an
     seen = []
     assert obs.read_blob_ref(root, ref, admit=seen.append) == json.loads(_json_bytes(obs.redact_projection(_view(_transcript(2))).value))
     names = {p.name for p in seen}
-    assert f"{ref['sha256']}.json.gz" in names and f"{ref['sha256']}.json{packs.SHARED_PLACEMENT_SUFFIX}" in names
-    assert all(f"{p['sha256']}.json.gz" in names for p in manifest["shared_parts"]), "each part is admitted before it is opened"
+    assert f"{ref['sha256']}.json.gz" in names and "task.sqlite" in names, "the loose address, then the container"
     with pytest.raises(ValueError, match="byte limit"):
         obs.read_blob_ref(root, ref, max_bytes=ref["size"] - 1)
     with pytest.raises(ValueError, match="byte limit"):
         packs.blob_bytes(root, {**ref, "size": None}, max_bytes=ref["size"] - 1)
     with pytest.raises(PermissionError):
         obs.read_blob_ref(root, ref, admit=lambda path: (_ for _ in ()).throw(PermissionError(path.name))
-                          if path.name.endswith(".json.gz") and path.name != f"{ref['sha256']}.json.gz" else None)
+                          if path.name.endswith(".sqlite") else None)
 
     part = manifest["shared_parts"][0]
-    part_path = root / "observability" / "blobs" / f"{part['sha256']}.json.gz"
-    kept = part_path.read_bytes()
-    with gzip.open(part_path, "wb") as handle:
-        handle.write(b'{"damaged": true}')
+    part_name = obs.call_body_name(part["sha256"], "json")
+    kept = _row(root, part, shared=False)
+    _replace_row(root, "task", part_name, b'{"damaged": true}')
     with pytest.raises(packs.EvidenceCorrupt):
         obs.read_blob_ref(root, ref)
-    part_path.unlink()
+    _replace_row(root, "task", part_name, None)
     with pytest.raises(FileNotFoundError, match=part["sha256"]):
         obs.read_blob_ref(root, ref)
-    part_path.write_bytes(kept)
+    _replace_row(root, "task", part_name, kept)
     assert obs.read_blob_ref(root, ref, raw_bytes=True)
-    with gzip.open(packs.shared_placement_path(root, ref["sha256"]), "wb") as handle:
-        handle.write(b'{"tampered": true}')
+    _replace_row(root, "task", obs.call_body_name(ref["sha256"], "json", shared=True), b'{"tampered": true}')
     with pytest.raises(packs.EvidenceCorrupt):
         obs.read_blob_ref(root, ref)
     with pytest.raises(SharedValueMissing):
@@ -220,12 +239,12 @@ def test_the_packer_keeps_the_whole_and_every_part_and_retires_the_placement(roo
     first, second = _view(_transcript(4)), _view(_transcript(6))
     _r1, manifest1, _ = _persist(root, "llm_1_request", first, task_id="settled")
     _r2, manifest2, _ = _persist(root, "llm_2_request", second, task_id="settled")
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     _task_row(root, "settled")
     wholes = {manifest1["full_payload_ref"]["sha256"], manifest2["full_payload_ref"]["sha256"]}
     parts = {p["sha256"] for m in (manifest1, manifest2) for p in m.get("shared_parts", [])}
-    report = packer.run_pass(root)
-    assert report["packed"] == 1
-    sidecar = packs.published_generations(root, "settled")[0]
+    assert legacy.pack_settled(root)["packed"] == 1
+    [(_pack, sidecar)] = packs.list_sidecars(root, names=set(packs._task_sidecar_names(root, "settled")))
     members = {m["sha256"] for m in sidecar["members"]}
     assert wholes <= members and parts <= members and len(members) == len(wholes | parts)
     assert not any(packs.shared_placement_path(root, sha).exists() for sha in wholes), "placements retired"
@@ -243,7 +262,6 @@ def test_the_packer_keeps_the_whole_and_every_part_and_retires_the_placement(roo
     for sha in wholes:
         loose = root / "observability" / "blobs" / f"{sha}.json.gz"
         assert hashlib.sha256(packs.read_loose_gzip(loose)).hexdigest() == sha
-    assert packer.run_pass(root)["packed"] == 0
 
 
 def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(root):
@@ -251,13 +269,13 @@ def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(ro
     _r1, manifest_settled, _ = _persist(root, "llm_1_request", _view(shared_messages), task_id="settled")
     _r2, manifest_live, _ = _persist(root, "llm_1_request", _view(shared_messages + [{"role": "user", "content": "more"}]),
                                      task_id="live")
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     _task_row(root, "settled")
     _task_row(root, "live", status="running")
     shared_parts = {p["sha256"] for p in manifest_settled["shared_parts"]}
     live_parts = {p["sha256"] for p in manifest_live["shared_parts"]}
     assert shared_parts < live_parts, "each task lists every part it uses once: reachability is per task"
-    report = packer.run_pass(root)
-    assert report["packed"] == 1 and report["kept"] == len(shared_parts), "parts the live task lists stay loose"
+    assert legacy.pack_settled(root)["packed"] == 1
     settled_ref = manifest_settled["full_payload_ref"]
     assert not packs.shared_placement_path(root, settled_ref["sha256"]).exists(), "the settled view's placement retired"
     assert all((root / "observability" / "blobs" / f"{sha}.json.gz").is_file() for sha in shared_parts)
@@ -270,37 +288,11 @@ def test_a_part_shared_with_a_live_task_stays_loose_and_each_view_still_reads(ro
         (root / "observability" / "blobs" / f"{sha}.json.gz").unlink()
     assert packs.blob_bytes(root, manifest_live["full_payload_ref"]) == live_whole, "parts come from the other task's pack"
     _task_row(root, "live")
-    members = packs.loose_members(root, "live", missing=(missing := []))
-    assert not missing and {m["sha256"] for m in members} == live_parts | {manifest_live["full_payload_ref"]["sha256"]}
-    assert packer.run_pass(root)["packed"] == 1
+    members = legacy.task_members(root, "live")  # every member's bytes at hand, loose or packed
+    assert {m["sha256"] for m in members} == live_parts | {manifest_live["full_payload_ref"]["sha256"]}
+    assert legacy.pack_settled(root)["packed"] == 1
     assert not packs.shared_placement_path(root, manifest_live["full_payload_ref"]["sha256"]).exists()
     assert packs.blob_bytes(root, manifest_live["full_payload_ref"]) == live_whole
-
-
-def test_a_missing_part_is_reported_missing_and_a_damaged_one_refuses_the_pack(root):
-    _refs, manifest, _ = _persist(root, "llm_1_request", _view(_transcript(2)), task_id="gap")
-    _task_row(root, "gap")
-    part = manifest["shared_parts"][-1]
-    part_path = root / "observability" / "blobs" / f"{part['sha256']}.json.gz"
-    kept = part_path.read_bytes()
-    with gzip.open(part_path, "wb") as handle:
-        handle.write(b"damaged")
-    packs.ensure_index(root)  # as a pass does first: only an index can say no pack holds a sound copy of the part
-    with pytest.raises(packs.EvidenceCorrupt):
-        packs.write_pack(root, "gap", 1, packs.loose_members(root, "gap"))
-    part_path.unlink()
-    (packs.packs_dir(root) / packs.INDEX_NAME).unlink()
-    # A pass builds the index first (``pack_sweep``); only through it can this direct call prove the part absent.
-    with pytest.raises(packs.EvidenceUnavailable):
-        packs.loose_members(root, "gap", missing=[])
-    packs.ensure_index(root)
-    members = packs.loose_members(root, "gap", missing=(missing := []))
-    assert missing == [("json", part["sha256"], part["size"])]
-    assert any(m["source"].name.endswith(packs.SHARED_PLACEMENT_SUFFIX) for m in members)
-    with pytest.raises(FileNotFoundError):
-        packs.write_pack(root, "gap", 1, members)  # the whole cannot be spliced without the part
-    part_path.write_bytes(kept)
-    assert packer.run_pass(root)["packed"] == 1
 
 
 def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
@@ -317,9 +309,10 @@ def test_a_child_root_promotion_leaves_a_readable_whole_in_the_parent(tmp_path):
     assert restored == json.loads(_json_bytes(obs.redact_projection(payload).value))
     ref = manifest["full_payload_ref"]
     assert ref["path"].endswith(f"{ref['sha256']}.json.gz") and not pathlib.Path(ref["path"]).exists()
-    assert packs.shared_placement_path(parent, ref["sha256"]).is_file(), "the parent holds the placement, not a materialized whole"
-    members = packs.loose_members(parent, task, missing=(missing := []))
-    assert not missing and {p["sha256"] for p in manifest["shared_parts"]} < {m["sha256"] for m in members}, "every part came along"
+    assert _row(parent, ref, shared=True) is not None and _row(parent, ref, shared=False) is None, \
+        "the parent holds the skeleton, not a materialized whole"
+    for part in manifest["shared_parts"]:  # every part came along
+        assert hashlib.sha256(_row(parent, part, shared=False)).hexdigest() == part["sha256"]
 
 
 def test_a_child_whose_later_call_sorts_first_is_promoted_complete_in_one_pass(root, tmp_path):
@@ -374,8 +367,9 @@ def test_a_child_view_beside_a_packed_task_proves_each_shared_part_once_then_che
 
     settled = _transcript(2)
     _persist(root, "llm_1_request", _view(settled), task_id="settled")
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     _task_row(root, "settled")
-    assert packer.run_pass(root)["packed"] == 1  # the shared parts are pack members only now
+    assert legacy.pack_settled(root)["packed"] == 1  # the shared parts are pack members only now
     task = "promoted"
     child = headless.prepare_task_drive(root, task, "empty")
     views = [_view(settled[:2] + [{"role": "user", "content": f"Question {index}"}]) for index in range(3)]

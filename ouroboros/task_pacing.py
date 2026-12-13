@@ -654,14 +654,17 @@ def restore_cost_ceiling(ctx: Any, saved: Any, *, producer_resume=None) -> Optio
 
 
 def cost_ceiling_disclosure(ceiling: CostCeiling) -> Dict[str, Any]:
-    """The start-of-task shape of the ceiling the loop will actually decide on."""
+    """The start-of-task shape of the ceiling the loop decides on; a known disabled stop says what still stops it."""
+    shown = {"state": ceiling.state, "ceiling_usd": ceiling.ceiling_usd, "root_cap_usd": ceiling.root_cap_usd,
+             "planning_margin_usd": ceiling.planning_margin_usd, "basis": ceiling.basis,
+             "allocation": "unreserved_shared_pool"}
+    if ceiling.state == COST_CEILING_DISABLED and not str(ceiling.basis or "").startswith(COST_BASIS_POLICY_UNVERIFIED):
+        return {**shown, "rule": ("No early in-task cost stop for this task: monetary caps stop new model calls only "
+            "when known spend (confirmed and estimated, subagents included) reaches a configured hard tree cap or "
+            "whole-work group cap, and new paid calls at the shared Total budget. At any of these a task with an exact "
+            "continuation pauses with its work saved; an actor without one ends budget_exhausted instead. Nothing here reserves money.")}
     return {
-        "state": ceiling.state,
-        "ceiling_usd": ceiling.ceiling_usd,
-        "root_cap_usd": ceiling.root_cap_usd,
-        "planning_margin_usd": ceiling.planning_margin_usd,
-        "basis": ceiling.basis,
-        "allocation": "unreserved_shared_pool",
+        **shown,
         "rule": (
             "The early in-task cost stop of THIS task's whole tree, if any. Ordinary tasks have none: new model calls "
             "are refused only when known spend (confirmed and estimated, subagents included) reaches the hard tree "
@@ -831,11 +834,13 @@ def prospective_wrapup_attempt_request(
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
+    from ouroboros.tools.vision_media import bind_for_target, bind_projected_originals
 
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     if use_local:
+        # The copy the send dispatches: an original bound to its destination, the marker off (``LLMClient.chat``).
         target, candidate = llm._prepared_local_candidate(
-            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
+            bind_projected_originals(messages, model, {}, False), tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
             model_role=work_role or model_role, paged=True)  # the form its send takes
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
 
@@ -856,6 +861,9 @@ def prospective_wrapup_attempt_request(
             force_unknown_reservation=True,
         ))[0]
 
+    # priced, never dispatched: the send's binding (``LLMClient.chat``), its record untouched, so a wire read only
+    # now (native Ollama) notes each original from the history the send's own notes read
+    messages, resolved = bind_for_target(messages, model, resolved, record=False)
     processing_preference = processing_on_target(resolved, processing_preference, processing_connection)
     target = {**resolved, "processing_preference": processing_preference,
               "chat_conversation_id": task_chat_conversation_id(task_id)}

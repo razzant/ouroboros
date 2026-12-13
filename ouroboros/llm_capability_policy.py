@@ -52,6 +52,16 @@ def _records_prices() -> bool:
         return False
 
 
+def _records_media() -> bool:
+    """Whether a live read of this version left the public catalog's fresh video, audio and file input statements."""
+    from ouroboros.vision_routing import catalog_states_media
+
+    try:
+        return catalog_states_media("openrouter", "https://openrouter.ai/api/v1")
+    except Exception:
+        return False
+
+
 def recorded_openrouter_catalog() -> tuple[dict, str]:
     """Read the host's dated catalogue without fetching or asserting freshness.
 
@@ -279,10 +289,11 @@ class _CapabilityPolicyMixin:
 
     @classmethod
     def prefetch_openrouter_catalog(cls) -> None:
-        """At boot, off every turn: observe the catalogue unless a process recorded a current one with its prices (a
-        record from before prices were kept is observed once more, so Costs can split a period from the first look)."""
+        """At boot, off every turn: observe the catalogue unless a process recorded a current one with its prices and
+        this version's input-modality statements (a record from before prices were kept, or one whose read predates
+        the video, audio and file input evidence, is observed once more)."""
         adopted = cls._adopt_recorded_catalog()
-        if not adopted or not _records_prices():
+        if not adopted or not _records_prices() or not _records_media():
             cls._fetch_openrouter_capabilities()
             if adopted and not cls._CAPABILITIES_FETCH_OK:
                 cls._adopt_recorded_catalog()  # a failed extra read keeps the record it had adopted

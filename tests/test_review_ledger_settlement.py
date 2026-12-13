@@ -51,6 +51,20 @@ def test_stale_writer_cannot_replace_answer_or_provenance(tmp_path):
     assert settled["verdict"]["aggregate"] == "PASS"
 
 
+@pytest.mark.parametrize("late_status", ["not_dispatched", "responded"])
+def test_collection_keeps_a_pending_seats_preparation_gap_unless_nothing_was_sent(tmp_path, late_status):
+    pending = _raw("a", "a", "timeout", parts=BOTH, operation_id="a", operation_state="in_flight",
+                   usage={"review_source_delivery": {"service_gap": "scratch_unavailable"}})
+    record = ledger.write_record(tmp_path, ledger.build_commit_gate_record(_facts([pending]), drive_root=tmp_path))
+    assert record["rows"][0]["service_gap"] == "scratch_unavailable"
+    late = _raw("a", "a", late_status, parts=BOTH, operation_id="a",
+                operation_state="settled" if late_status == "responded" else "not_dispatched")
+    settled = ledger.settle_from_collected(tmp_path, record["record_id"], [late])
+    [seat] = settled["rows"]
+    assert not ledger.seat_open(seat)
+    assert seat.get("service_gap") == ("scratch_unavailable" if late_status == "responded" else None)
+
+
 @pytest.mark.parametrize(("status", "role", "writer"), [
     ("responded", "response", "collected"),
     ("error", "failure", "pending_payload"),

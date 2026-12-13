@@ -644,29 +644,33 @@ def capture_review_history_messages(runtime_data: dict, *, task_id: str, drive_r
         if "operative_subject" in review:
             review["operative_subject"] = {"representation": "resident_review_index", **metas[0]}
         messages.extend(rows)
-        if view["actor_account"]:
+        if view["actor_account"]:  # checked and deduplicated as stored; the new view takes each as the host's input
             for capsule in selected_actor_capsules(view["actor_account"]):
                 if _sha(capsule) not in accounts:
-                    messages.append(copy.deepcopy(capsule))
+                    messages.append({**copy.deepcopy(capsule), "role": "user"})
                     accounts.add(_sha(capsule))
         messages.extend(_body_message(body, task_id) for body in view["bodies"])
     return result, messages
 
 
+def _note_meta(row: Any) -> dict:
+    """An actor note row's metadata by its structure alone, else {}: one block carrying ``_context_capsule`` with actor
+    authorship and no calls, in the host's input row or, saved before notes returned as host rows, an assistant row."""
+    blocks = row.get("content") if isinstance(row, dict) and row.get("role") in ("user", "assistant") else None
+    one = blocks[0] if isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict) else {}
+    meta = one.get("_context_capsule")
+    return meta if isinstance(meta, dict) and meta.get("authorship") == "actor" and not row.get("tool_calls") else {}
+
+
 def _actor_capsule(capsule: Any) -> dict:
-    """Check attribution/integrity without depending on an unmerged compactor."""
-    if not isinstance(capsule, dict) or capsule.get("role") != "assistant":
+    """Check an actor note row (``_note_meta``): its one exact text and visible hash, without the compactor."""
+    if not (meta := _note_meta(capsule)):
         raise ValueError("Selection is not an applied actor capsule")
-    blocks = capsule.get("content")
-    if not isinstance(blocks, list) or len(blocks) != 1 or not isinstance(blocks[0], dict):
-        raise ValueError("Actor capsule content is not one exact text block")
-    block = blocks[0]
-    meta = block.get("_context_capsule")
+    block = capsule["content"][0]
     text = block.get("text")
     if (block.get("type") != "text" or not isinstance(text, str) or not text.strip()
-            or not isinstance(meta, dict) or meta.get("authorship") != "actor"
             or meta.get("visible_sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest()):
-        raise ValueError("Actor capsule attribution or visible hash mismatch")
+        raise ValueError("Actor capsule text or visible hash mismatch")
     return meta
 
 
@@ -1396,9 +1400,7 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import load_task_result
 
-    capsules = [row for row in candidate if row.get("role") == "assistant" and isinstance(row.get("content"), list)
-        and len(row["content"]) == 1 and isinstance(row["content"][0], dict)
-        and (row["content"][0].get("_context_capsule") or {}).get("authorship") == "actor"]
+    capsules = [row for row in candidate if str(_note_meta(row).get("unit_id")).startswith("view:")]  # never ``unit:``
     capsule = next((row for row in capsules if _actor_capsule(row).get("unit_id") ==
                     "view:" + str(receipt.get("selection_fingerprint") or "")), None)
     if capsule is None:
@@ -1585,11 +1587,8 @@ def retain_transfer_only_checkpoint(ctx: Any, messages: list, receipt: dict) -> 
     view before changing the protected index; preserve the actual actor capsule.
     """
     from ouroboros.artifacts import store_actor_source_bytes
-    capsule = next((row for row in messages if row.get("role") == "assistant" and isinstance(row.get("content"), list)
-        and len(row["content"]) == 1 and isinstance(row["content"][0], dict)
-        and (row["content"][0].get("_context_capsule") or {}).get("authorship") == "actor"
-        and (row["content"][0].get("_context_capsule") or {}).get("unit_id") ==
-            "view:" + str(receipt.get("selection_fingerprint") or "")), None)
+    capsule = next((row for row in messages if _note_meta(row).get("unit_id") ==
+                    "view:" + str(receipt.get("selection_fingerprint") or "")), None)
     if capsule is None:
         raise ValueError("Attachment transfer has no applied actor account")
     meta = _actor_capsule(capsule)

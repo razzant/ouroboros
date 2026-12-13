@@ -480,9 +480,7 @@ def test_closed_historical_window_cannot_reappear_from_its_export(tmp_path):
     from ouroboros.store_switch import _retire
 
     ensure_current_store(tmp_path, with_children=False)
-    window = hold.HistoricalWindow("p")
-    with store.open_store(tmp_path, write=True) as txn:
-        window.read(txn, "/fixture/project", {"daemon_store_id": "s"}, {})
+    hold.HistoricalWindow("p").open(tmp_path, "/fixture/project", {"daemon_store_id": "s"}, [])
     export_facts(tmp_path)
     path = set_file_path(tmp_path, hold.HISTORICAL_WINDOWS)
     assert set(json.loads(path.read_bytes())) == {"!p"}

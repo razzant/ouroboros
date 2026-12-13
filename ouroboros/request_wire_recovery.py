@@ -73,6 +73,7 @@ from ouroboros.request_wire_receipts import (
     rebind_clock_candidate,
 )
 from ouroboros.request_wire_resolution import resolve_wire_actions
+from ouroboros.request_wire_google import refused_tool_marker
 from ouroboros.request_wire_temperature import allowed_temperatures, structured_temperatures
 from ouroboros.usage_accounting import PhysicalAttemptCapture
 
@@ -191,6 +192,7 @@ def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
     keys = (
         "provider", "resolved_model", "usage_model", "base_url", "contract_headers", "processing_preference",
         "processing_native_origin", "requested_reasoning_effort", "temperature_hint", "openrouter_session_base",
+        "profile", "requires_reasoning_echo",
     )
     return {key: copy.deepcopy(target.get(key)) for key in keys if target.get(key) is not None}
 
@@ -568,7 +570,7 @@ def _prepare_durable_candidate(
     )
 
 
-def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: bool = False,
+def refresh_wire_clock(payload: Dict[str, Any], *, api_surface: str, alternating: Any = False,
                        joined: bool = False) -> Dict[str, Any]:
     """Refresh a NEW physical candidate without losing its canonical recovery source.
 
@@ -1339,7 +1341,8 @@ def plan_nonlearning_optional_retry(
             or any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS)):
         return None
     provider = str((target or {}).get("provider") or "").strip().lower()
-    if (_named_message_reasoning_content(payload, evidence, low, provider=provider)
+    if not (target or {}).get("requires_reasoning_echo") and (
+            _named_message_reasoning_content(payload, evidence, low, provider=provider)
             or (_field_less_hint_drop(payload, evidence, low, provider=provider) or {}).get("fields") == [MESSAGE_REASONING_CONTENT_FIELD]):
         repaired = copy.deepcopy(dict(payload))
         _drop_message_reasoning_content(repaired)
@@ -1453,6 +1456,14 @@ def plan_next_wire_retry(
     from ouroboros.transport_custody import is_processing_refusal
     if processing_only or is_processing_refusal(error):
         return _processing_retry(current, error, target)
+    if (not body_error and registered is not None and registered.target.get("provider") == "openai-compatible"
+            and registered.candidate.source_profile.api_surface == "chat.completions"
+            and refused_tool_marker(error, current)):
+        # Google's own refusal (#5269), direct or forwarded: the generic classifier does not read it.
+        google = _plan_retry(_wire_rejection(error), classify=lambda send, **_: PendingWireAction(
+            send.candidate.accepted_profile, _field_drop("tools.cache_control")))
+        if google is not None:
+            return google
     planned = (
         plan_wire_retry_from_body_error(error)
         if body_error else

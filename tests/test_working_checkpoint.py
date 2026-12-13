@@ -350,7 +350,7 @@ def _mail_sources(call):
             for fact in verified_contributions(wire, bound.contribution_input)["entries"] if fact["family"] == "task_mail"]
 
 
-def _saved_working_state(tmp_path, monkeypatch, task_id):
+def _saved_working_state(tmp_path, monkeypatch, task_id, usage=None):
     """The dead attempt 1: a batch accepted, one call answered, one not."""
     from types import SimpleNamespace
 
@@ -365,8 +365,8 @@ def _saved_working_state(tmp_path, monkeypatch, task_id):
         {"role": "tool", "tool_call_id": "done", "content": "Saved object 42"},
     ]
     limit = SimpleNamespace(tools=registry, messages=messages, llm_trace={"tool_calls": []},
-                            accumulated_usage={"cost": 3.0}, round_idx=7, tool_schemas=[], owner_msg_seen=set(),
-                            budget_tail="tool")
+                            accumulated_usage=usage or {"cost": 3.0}, round_idx=7, tool_schemas=[],
+                            owner_msg_seen=set(), budget_tail="tool")
     wc.save_round(limit, "pre_effect")
     task: dict = {"id": task_id}
     assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause="worker_crash")
@@ -410,6 +410,70 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert registry._ctx.working_recovery is None
     assert usage.get("cost", 0.0) == (0.0 if new_id else 3.0), "a new id keeps its own accounting"
     assert not wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the consumer retired the captured file"
+
+
+@pytest.mark.parametrize("attempt", [2, 1], ids=["crash-retry", "control-same-attempt"])
+def test_a_new_attempt_names_no_last_call_its_predecessors_provider_answered(tmp_path, monkeypatch, attempt):
+    """A crash retry continues the saved usage (its cost, its predecessor's Standard mark, its model request), but its
+    ending names a Last call only once its own provider answers. Control: the same attempt's continuation keeps it
+    (an exact Pause/Resume and an owner wait restore through ``owner_wait.restore_continuation_state`` alone)."""
+    from ouroboros import owner_wait
+    from ouroboros.lead_fact import PROCESSING_LAST_KEY, STANDARD_RETRY_KEY
+    from ouroboros.task_finalization import model_execution_projection
+
+    last = {"requested": "economy", "submitted": "economy", "observed": "standard"}
+    saved = {"cost": 3.0, "_task_attempt": 1, STANDARD_RETRY_KEY: 1, PROCESSING_LAST_KEY: last,
+             "initial_model_request": {"model": "same-model"}}
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait", usage=saved)
+    registry = _registry(tmp_path, monkeypatch, "t-wait", attempt)
+    registry._ctx.working_recovery = handoff
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: True)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    usage: dict = {}
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), [], {}, usage, set())
+    assert usage["cost"] == 3.0 and usage[STANDARD_RETRY_KEY] == 1 and usage["_task_attempt"] == attempt
+    execution = model_execution_projection(usage)
+    assert execution["requested_model"] == "same-model"
+    if attempt == 1:
+        assert usage[PROCESSING_LAST_KEY] == last and execution["processing"] == last
+        assert execution["standard_retry"] is True
+    else:
+        assert PROCESSING_LAST_KEY not in usage and not {"processing", "standard_retry"} & execution.keys()
+
+
+@pytest.mark.parametrize("new_id", [False, True])
+def test_a_resumed_task_is_told_its_own_held_paid_waves_and_nothing_is_woken(tmp_path, monkeypatch, new_id):
+    """The restore notice ends with an inventory of the resumed task's own paid waves review custody still holds
+    outside this process, one line of facts each (surface, attempt, when started), and nothing after it: no other
+    task's wave, a predecessor execution's included, no call to make, and nothing launched, parked or woken."""
+    from ouroboros import owner_wait
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait")
+    task_id = "t-retry" if new_id else "t-wait"
+    if new_id:
+        write_task_result(tmp_path, task_id, "running")
+    for number, holder in enumerate(("t-wait", "t-other", "t-retry"), start=1):
+        update_state(tmp_path, lambda state, task=holder, n=number: state.record_attempt(CommitAttemptRecord(
+            ts=f"2026-12-0{n}T00:00:00+00:00", commit_message="review", status="reviewing", phase="late_wait",
+            task_id=task, repo_key=f"/repo-{task}", tool_name="review_change", attempt=n, paid=True,
+            review_record_id=f"rl-{task}", review_retry_key=f"round-{task}", late_result_pending=True,
+            review_owner_pid=4_194_301, review_owner_session_id="gone", triad_raw_results=[
+                {"slot_id": "s1", "model_id": "m", "status": "error", "operation_id": f"op-{task}",
+                 "operation_state": "in_flight", "late_result_pending": True}])))
+    registry = _registry(tmp_path, monkeypatch, task_id, 2)
+    registry._ctx.working_recovery = handoff
+    woken = []
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: woken.append(a) or True)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    messages: list = []
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), messages, {}, {}, set())
+    notice = next(str(row.get("content") or "") for row in messages
+                  if "continued from its working checkpoint" in str(row.get("content") or ""))
+    _head, *waves = notice.split("[Review custody]", 1)[1].split("\n")  # the head's own line, then one line per wave
+    own = 3 if new_id else 1
+    assert len(waves) == 1 and waves[0].endswith(f"change review, attempt #{own}, started 2026-12-0{own}T00:00:00+00:00"), waves
+    assert woken == []
 
 
 @pytest.mark.parametrize("start", ["first", "restored", "unfrozen", "unusable"])

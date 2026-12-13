@@ -13,6 +13,7 @@
  *   question    the instance's revealQuestion (chat_decision.js); it navigates and never answers
  *   reading     the instance's reading intent and timeline anchors (`Back to reading`); an unloaded row reads
  *               the page around its task through the instance's pager (`around`), Back its own page (`revisit`)
+ *               unless a moved work's portal stands for it (the work facts, through the instance's Continue links)
  *   commands    the list's last group, Room commands: the room's `search` (chat_search.js) first, then what a narrow
  *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
@@ -20,7 +21,7 @@ import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
 import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
-import { compareHistoryPosition } from './chat_history_replay.js';
+import { compareTimelineOrder } from './chat_timeline_order.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
 import { fmt, tr, tx } from './i18n.js';
@@ -63,11 +64,16 @@ const ASKS = ['question', 'unanswered'];
 
 /** The latest represented root card: the newest unfinished one, else the newest of all. */
 export function latestRepresentedRoot(records = []) {
-    const roots = records.filter((record) => !record.isSubagent && record.root?.isConnected)
-        .sort((a, b) => Number(a.root.dataset?.ts || 0) - Number(b.root.dataset?.ts || 0)
-            || compareHistoryPosition(a.historyPosition, b.historyPosition));
+    const roots = records.filter((record) => !record.isSubagent && drawnCard(record))
+        .sort((a, b) => compareTimelineOrder(a.root.dataset || {}, b.root.dataset || {}));
     return roots.filter((record) => !record.finished).at(-1) || roots.at(-1) || null;
 }
+
+/** A card drawn where the reader sees it: neither a folded earlier episode's hidden shell nor inside one. */
+const drawnCard = (record) => {
+    const root = record?.root;
+    return Boolean(root?.isConnected) && !root.hidden && !root.closest?.('[hidden]');
+};
 
 /** A card's own words as a row's view (a settled row, the Project's latest root): a known outcome keeps its tone and
  *  its dot; any other state of a card is unconfirmed here (a ring). The owner's move is a work's turn, never a card's. */
@@ -83,7 +89,10 @@ export function cardRowView(view = {}, { settled = false, closing = '' } = {}) {
 export function workCard(work, records) {
     for (const id of [work?.episode?.task_id, work?.work_id, ...listOf(work?.members?.ids)]) {
         const record = records?.get?.(String(id || ''));
-        if (record && !record.isSubagent && record.root?.isConnected && !record.root.hidden) return record;
+        // A folded earlier episode keeps a hidden shell: the successor card shown in its place is the work's card.
+        const owner = !record?.isSubagent && record?.root?.dataset?.episodeOf && records?.get?.(record.root.dataset.episodeOf);
+        const shown = record && !record.isSubagent ? owner || record : null;
+        if (shown && !shown.isSubagent && drawnCard(shown)) return shown;
     }
     return null;
 }
@@ -163,8 +172,17 @@ export function createRoomWork({
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
     historyPager = null, showLatest = null, search = null, surfaceRow = (node) => node,
+    episodes: { predecessorOf = () => undefined, successorOf = () => undefined } = {},
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
+    // A card's task with the episodes this chat saw Continue link to it (task_episodes.js keeps a host-admitted link
+    // after its cards leave), both ways.
+    const chained = (id) => {
+        const ids = new Set([id]);
+        for (const step of [predecessorOf, successorOf]) for (let at = step(id); at && !ids.has(at); at = step(at)) ids.add(at);
+        return ids;
+    };
+    const readingEpisodes = anchor => listOf(anchor?.cardChain).flatMap(link => link?.taskId ? [...chained(String(link.taskId))] : []);
     const doc = page.ownerDocument;
     const uid = `room-work-${(sequence += 1)}`;
     const scope = asPanel ? 'project' : 'main';
@@ -440,7 +458,7 @@ export function createRoomWork({
 
     function decorate(item) {
         const { view, record, work } = item;
-        const card = record?.root?.isConnected ? record.root : null;
+        const card = drawnCard(record) ? record.root : null;
         const bubble = item.cmid && !card ? bubbleFor(item.cmid) : null;
         const name = nameOf(item, bubble);
         const finished = Boolean(item.latest && record?.finished);
@@ -477,7 +495,7 @@ export function createRoomWork({
     function settled(row) {
         const record = records.get(row.episode) || records.get(row.id);
         const outcome = record?.finished ? desiredLiveCardPhase(record, replayTerminalPhase(record)) : null;
-        const card = record?.root?.isConnected ? record.root : null;
+        const card = workCard({ episode: { task_id: row.episode }, work_id: row.id }, records)?.root || null;
         const target = card || (row.cmid ? bubbleFor(row.cmid) : null);
         const view = outcome ? cardRowView(outcome, { settled: true, closing: closingLine(record) })
             : { word: tr('room_work.ended', 'No longer listed as active'), secondary: '', tone: 'ended', mark: 'ring',
@@ -1118,26 +1136,32 @@ export function createRoomWork({
         reading.scroll();
     }
 
+    // Where a work's card stands: a Project keeps its one merged card at the current episode (task_episodes.js);
+    // Main keeps its portal at the original request, so its jump stays the work's own id.
+    const placeId = (row) => (asPanel && row.kind === 'task' && row.episode ? row.episode : row.id);
+
     // Going to a card closes the list: the reader came to read it. Back to reading undoes the trip.
     function navigate(row) {
         const target = row?.target;
-        if (!target?.isConnected) return;
+        if (!drawnCard({ root: target })) return;
         navigationIntent += 1;
-        arrive(row, target, departure());
+        arrive(target, departure());
     }
 
     const captureReturnAnchor = () => captureVisibleTimelineAnchor(null, { inPlace: false });
     const departure = () => (history ? history.departure(captureReturnAnchor())
         : { anchor: captureReturnAnchor(), present: reading?.stick === true && reading.nearBottom?.() === true });
 
-    function arrive(row, target, place) {
+    function arrive(target, place) {
         close({ restoreFocus: false });
         history?.surface?.(target);
         scrollToNode(target);
         showBack(place.anchor, place);
         // The card's one control of its own, "Details", takes the keyboard; a portal (which hides it) takes it itself.
-        const disclosure = records.get(row.id)?.disclosureEl;
-        const focus = disclosure?.isConnected && disclosure.getClientRects?.().length ? disclosure : target;
+        // The episode the reader actually reached can differ from the row's work and current episode IDs.
+        const owner = records.get(target.dataset?.taskId);
+        const disclosure = owner?.root === target ? owner.disclosureEl : null;
+        const focus = disclosure?.getClientRects?.().length ? disclosure : target;
         if (focus === target && !target.hasAttribute?.('tabindex')) target.setAttribute('tabindex', '-1');
         focus.focus?.({ preventScroll: true });
     }
@@ -1151,14 +1175,18 @@ export function createRoomWork({
         expanded.add(row.key);
         live.textContent = tr('room_work.lookup.loading', 'Loading its message…');
         schedule();
-        const found = await history.task(row.id, () => intent === navigationIntent);
+        const placed = placeId(row);
+        const current = () => intent === navigationIntent;
+        let found = await history.task(placed, current);
+        // A new episode may not have written a row yet. Only a confirmed absence warrants trying the work's first row.
+        if (found?.state === 'absent' && placed !== row.id && current()) found = await history.task(row.id, current);
         if (!found) {
             if (intent === navigationIntent) live.textContent = '';
             if (lookups.get(row.id)?.intent === intent) { lookups.delete(row.id); expanded.delete(row.key); schedule(); }
             return;
         }
         lookups.delete(row.id);
-        if (found.target) { arrive(row, found.target, place); return; }
+        if (found.target) { arrive(found.target, place); return; }
         if (found.left) showBack(place.anchor, place);  // its page was drawn yet shows nothing of it: Back undoes that
         // The owner's own message is a message: a row that carries one is never told it has none.
         const state = found.state === 'absent' && row.cmid ? 'unknown' : found.state;
@@ -1207,9 +1235,40 @@ export function createRoomWork({
         // The reader was following the present: Back is the return to it.
         if (place?.present && showLatest) { backAnchor = null; hideBack(); await showLatest(); return; }
         reading.cancel();
-        const restore = () => (restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
-            : restoreVisibleTimelineAnchor(anchor, { cardOnly: true }) ? 'near' : '');
-        let returned = restore();
+        // The member card the reader was reading under a team's map shows again first (a later pick may have put it
+        // away), its notes open when a line of them was read (a page read again draws the card folded), so its line
+        // lands exactly.
+        const reshow = () => {
+            const link = anchor.cardChain?.[0], record = records.get(link?.taskId || '');
+            const card = link?.node?.isConnected ? link.node : record?.root;
+            if (!card?.isConnected || !card.matches?.('.chat-live-card.subagent')) return;
+            const notes = anchor.lineKey && record?.root === card ? record.timelineEl : null;
+            surfaceRow(notes && card.contains(notes) ? notes : card);
+        };
+        // The work left went on in a Project after its page was let go: its portal here (its Project's, so a landing
+        // opens and reads nothing under it) stands for the saved cards when the work facts tie it to them (a work's first
+        // root or current episode, as the room's snapshot lists it or the portal kept it once listed, so also after that
+        // episode ended) or the Continue links this chat saw (task_episodes.js); one such card only, never by that page's
+        // cursor, a neighbour or a name.
+        const portal = () => {
+            const ids = new Set(readingEpisodes(anchor));
+            const found = new Set([...(works()?.episodes?.values?.() || [])]
+                .filter((work) => ids.has(String(work.work_id)) || ids.has(String(work.episode?.task_id || '')))
+                .map((work) => String(work.episode?.task_id || '')));
+            for (const [id, record] of records) {
+                if (record.root?.dataset?.portal === '1' && drawnCard(record) && (ids.has(id) || ids.has(record.portalWork))) found.add(id);
+            }
+            const card = found.size === 1 ? records.get([...found][0])?.root : null;
+            return card?.dataset?.portal === '1' && drawnCard({ root: card }) ? card : null;
+        };
+        // In that order: the passage itself, the work's own portal, the page left read again when it was let go, and only
+        // then a mere neighbour (also when that page cannot be read again: 409, a binding changed the room's view since).
+        const restore = (neighbours = true) => {
+            reshow();
+            return restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
+                : restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal, neighbours }) ? 'near' : '';
+        };
+        let returned = restore(!(place?.cursor && history && place.held?.() === false));
         if (!returned && place?.cursor && history) {  // the page the reader left was let go: read it again
             const drawn = await history.revisit(place.cursor, () => intent === navigationIntent);
             if (drawn === null) return;
@@ -1217,7 +1276,7 @@ export function createRoomWork({
                 live.textContent = 'The earlier reading place could not be read. Try again.';
                 return;
             }
-            if (drawn === true) returned = restore();
+            returned = restore();  // drawn again (200), or refused for good ('gone'): what stays loaded
         }
         reading.stick = false;
         reading.scroll();
@@ -1367,6 +1426,7 @@ export function createRoomWork({
     render();
     return {
         update() { schedule(); remote.update(); },
+        holdsReadingEpisode: id => !backPlace?.present && readingEpisodes(backAnchor).includes(id),
         extras,
         close: () => close({ restoreFocus: false }),
         // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved

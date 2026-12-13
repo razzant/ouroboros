@@ -62,6 +62,24 @@ def list_retained_sources(root: Any, task_id: str, category: str = "context_chec
     return sorted(names)
 
 
+def delete_source(drive_root: Any, task_id: str, rel_path: Any, *, container_path: Any = None) -> bool:
+    """Remove one source row from its container (its spans, then the pieces no row references any more), as an older
+    body's drain did once a pack held the bytes; the container file stays. ``False`` when it holds no such row."""
+    norm_rel = tss._normalize_rel_path(rel_path)
+    db_path = tss._resolve_db_path(drive_root, task_id, container_path)
+    with tss._container_lock(db_path, create_parent=False) as locked:
+        conn = tss._connect(db_path, create=False, drive_root=drive_root) if locked else None
+        if conn is None:
+            return False
+        with contextlib.closing(conn), tss._rollback_on_error(conn):
+            conn.execute("DELETE FROM span WHERE rel_path = ?", (norm_rel,))
+            if not conn.execute("DELETE FROM source WHERE rel_path = ?", (norm_rel,)).rowcount:
+                conn.execute("ROLLBACK")
+                return False
+            tss._delete_orphan_pieces(conn)
+    return True
+
+
 def delete_retained_source(root: Any, task_id: str, ref_or_rel: RefOrRel) -> None:
     """Delete ``ref_or_rel`` from loose storage and/or ``sources.sqlite``; raise ``FileNotFoundError`` if absent."""
     rel = source_rel(ref_or_rel)
@@ -71,7 +89,7 @@ def delete_retained_source(root: Any, task_id: str, ref_or_rel: RefOrRel) -> Non
         loose.unlink()
         removed = True
     if tss.get_source_info(root, task_id, rel) is not None:
-        removed = bool(tss.delete_source(root, task_id, rel)) or removed
+        removed = delete_source(root, task_id, rel) or removed
     if not removed:
         raise FileNotFoundError(str(loose))
 

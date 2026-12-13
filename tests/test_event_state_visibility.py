@@ -135,7 +135,8 @@ def test_the_atomic_signature_is_each_writer_s_form_and_no_other_name():
                f".usage.jsonl.tmp.{pid}.{tid}.{made[:8]}",  # utils, usage_journal, evidence_packs
                f".events.jsonl.tmp.{pid}.{made[:8]}",  # observability
                f".betterleaks.tmp.{pid}.{made}",  # betterleaks_runtime, verified_download
-               f".chat.jsonl.tmp.{made}", f".token.json.tmp.{made}",  # chat_annotations, source_retention, peer_links
+               f".chat.jsonl.tmp.{made}",  # chat_annotations, source_retention
+               f".token.json.tmp.{made}",  # peer_link_store
                ".state.json.tmp.1.2.12345678"]  # a uuid of digits alone
     others = [".report.tmp.2026", ".report.tmp.20261205", ".report.tmp.2026.12.05", ".config.tmp.backup",
               ".state.json.tmp.", ".state.json.tmp.1.2.abcdef123", ".state.json.tmp.1.2.ABCDEF12",

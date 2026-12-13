@@ -892,7 +892,9 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
 
     Reuses the test-environment owner: its own HOME, data root, settings, caches
     and temp beside the candidate, so candidate code never resolves the serving
-    ``DATA_DIR`` or repository. ``None`` for every other cwd. When the cwd IS
+    ``DATA_DIR`` or repository; a process on this host is also told where its test runs
+    record (the copy owner's task evidence: the only data-root path this adds; a carried pinned
+    Node names its own). ``None`` for every other cwd. When the cwd IS
     inside the candidate and the isolated environment cannot be prepared, the
     refusal is typed (``CANDIDATE_ENVIRONMENT_UNAVAILABLE``): the process is not
     started with the serving environment instead.
@@ -930,12 +932,20 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
         if source is None:  # a process on this host; an executor's container runs its own runtime, never a host path
             from ouroboros.config import DATA_DIR
             from ouroboros.node_runtime import carry_pinned_node, forward_playwright_node
+            from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, private_copy_evidence_parent
 
             # The serving installation's pinned Node as one carried executable, never its store: the candidate's
             # lookups find it by its record (``claudexor_node_seed.generation_roots``), a nested safe_test keeps it.
             # An operator's literal driver stays the driver's, unmarked, even when it equals that executable.
             forward_playwright_node(env)
             carry_pinned_node(env, str(DATA_DIR))
+            # Where this work's test runs record: the copy owner's task evidence in the data root that holds the
+            # copy's record, which the commit gate's exhibit reads (``preflight_receipts._host_runs``). Only that
+            # folder is named, and named again as the host's default (while the parent still equals it, one that
+            # cannot be created falls back to retained scratch, unlike an author's explicit choice); an
+            # unregistered copy keeps its checkout-parent default.
+            if evidence := private_copy_evidence_parent(candidate, str(_wt._data_dir())):
+                env[EVIDENCE_ENV] = env[EVIDENCE_DEFAULT_ENV] = str(evidence)
         return env
     except Exception as exc:
         log.warning("candidate process environment unavailable", exc_info=True)
@@ -1100,10 +1110,11 @@ def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None) ->
     disposable. A failed read is reported as unique: unknown never means empty.
     """
     from ouroboros.workspace_patch_rules import _patch_exclude_reason
+    from ouroboros.workspace_residual import safe_checkout_work
 
     path = pathlib.Path(str(row.get("path") or ""))
     try:
-        raw = raw if raw is not None else checkout_work(path)
+        raw = raw if raw is not None else safe_checkout_work(path)
         # The static rules name env/cache DIRECTORIES and runtime junk tails; a plain file that
         # merely carries such a directory's name ("env", "venv") is the author's own and unique.
         loose = [rel for rel in raw["untracked"]
@@ -1117,21 +1128,6 @@ def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None) ->
                 "unadopted_commits": int(ahead or 0), "excluded": sorted((set(raw["untracked"]) - set(loose)) | set(raw["ignored"]))}
     except Exception as exc:
         return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
-
-
-def checkout_work(path: pathlib.Path) -> Dict[str, Any]:
-    """A checkout's raw state beyond its HEAD, no path judged by its name: changed tracked paths,
-    untracked and ignored files, and its tip. A failed read raises."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", env=env).stdout
-    ignored = _wt._git_env(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env).stdout
-    tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
-               if chunk and not chunk.startswith(b"??")]
-    untracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
-                 if chunk.startswith(b"??")]
-    return {"tracked": tracked, "untracked": untracked,
-            "ignored": [chunk.decode("utf-8", "surrogateescape") for chunk in ignored.split(b"\0") if chunk],
-            "tip": _git(path, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()}
 
 
 def has_unique_work(work: Dict[str, Any]) -> bool:

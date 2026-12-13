@@ -268,7 +268,7 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
     from ouroboros.project_dialogue import MAIN_NOTICE_TYPE
     from ouroboros.task_store import patch_document, read_document
     from ouroboros.tool_access import canonical_data_root
-    from ouroboros.tools.owner_delivery import deliver_owner_event, stamp_lineage
+    from ouroboros.tools.owner_delivery import deliver_owner_event, own_words, stamp_lineage
     from ouroboros.utils import utc_now_iso
     from supervisor.terminal_delivery import register_pending_delivery
 
@@ -288,8 +288,10 @@ def send_main_message(ctx, text: str, origin: dict, request_id: str = "") -> str
              "delivery_id": did,
              "progress_meta": {"presence_contact": origin}}
     # The owner-contact event is frozen and registered before its live/deferred
-    # delivery. Stamp origin before either durable copy is written.
-    stamp_lineage(ctx, event)
+    # delivery. Stamp origin before either durable copy is written; this call's own words, shown
+    # unchanged (no repair, saved or new, and no binding), name this attempt as their author,
+    # while a frozen request rejoins below with its own fact.
+    stamp_lineage(ctx, event, said=own_words(ctx, "send_user_message", "text", text))
 
     def freeze(row):
         nonlocal event, rejoined, reply_scope, retrying_refusal

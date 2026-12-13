@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindTabStrip, renderTabStrip } from '../modules/page_header.js';
+import { bindScrollFade } from '../modules/scroll_fade.js';
 import { bindDialogFocus, bindEnterSubmit, bindMenu, bindPopoverPosition } from '../modules/ui_interactions.js';
 
 // Small event/geometry double, following the existing DOM tests. Native Tab
@@ -86,7 +87,10 @@ function environment() {
     doc.defaultView = Object.assign(new Events(), {
         innerWidth: 320, innerHeight: 240,
         ResizeObserver: Observer, MutationObserver: Observer,
-        requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+        // Frames run only when a test asks (`frame()`): a scroll is answered on its frame, never inside its event.
+        frames: new Map(), requestAnimationFrame(fn) { this.frames.set(this.frames.size + 1, fn); return this.frames.size; },
+        cancelAnimationFrame(id) { this.frames.delete(id); },
+        frame() { const due = [...this.frames.values()]; this.frames.clear(); for (const fn of due) fn(); },
         getComputedStyle: (node) => ({ visibility: node.visibility || 'visible',
             scrollPaddingLeft: node.scrollPadding || '0px', scrollPaddingRight: node.scrollPadding || '0px',
             scrollPaddingTop: node.scrollPadding || '0px', scrollPaddingBottom: node.scrollPadding || '0px',
@@ -435,15 +439,18 @@ test('outside and owner teardown do not refocus the trigger or dispatch an actio
 
 test('scroll inside the menu stays open; scrolling the page closes without a focus jump', () => {
     const { doc, anchor, menu, closed } = menuFixture();
-    doc.defaultView.emit('scroll', { target: menu });
-    doc.defaultView.emit('scroll');
+    const scroll = (event) => { doc.defaultView.emit('scroll', event); doc.defaultView.frame(); };
+    scroll({ target: menu });
+    scroll();
     assert.deepEqual(closed, [], 'a queued event without movement does not close a just-opened menu');
     // A row lifting under its long-press menu grows about its middle: the feed reflowing under it keeps the menu.
     anchor.rect = { left: 274.5, right: 315.5, top: 207.8, bottom: 238.2, width: 41, height: 30.4 };
-    doc.defaultView.emit('scroll');
+    scroll();
     assert.deepEqual(closed, [], 'a lifted anchor has not moved');
     anchor.rect = { ...anchor.rect, top: anchor.rect.top - 10 };
     doc.defaultView.emit('scroll');
+    assert.deepEqual(closed, [], 'measured on the scroll\'s frame, never inside its event');
+    doc.defaultView.frame();
     assert.deepEqual(closed, ['scroll']);
 });
 
@@ -482,6 +489,103 @@ test('Tab leaves a portalled menu from its trigger, even when close removes the 
     next.destroy();
 });
 
+// Focus as a browser moves it: focusout, then focusin, and unless asked not to scroll, each scroller up the chain moves
+// just enough to show the control inside its scroll padding. A node stands `y` below the top of its parent's scrolled
+// content, `h` tall, so a scroll moves everything inside it.
+class Placed extends Node {
+    constructor(doc, tag, attrs, y, h = 30) { super(doc, tag, attrs); Object.assign(this, { y, h }); }
+    getBoundingClientRect() {
+        const parent = this.parent instanceof Placed ? this.parent : null;
+        const top = (parent ? parent.getBoundingClientRect().top - (parent.scrollTop || 0) : 0) + this.y;
+        return { left: 0, right: 300, width: 300, top, bottom: top + this.h, height: this.h };
+    }
+    getClientRects() { return super.getClientRects().length ? [this.getBoundingClientRect()] : []; }
+    get offsetHeight() { return this.h; }
+    focus({ preventScroll = false } = {}) {
+        const doc = this.ownerDocument, previous = doc.activeElement;
+        if (!this.isConnected || previous === this) return;
+        previous.emit('focusout', { target: previous });
+        doc.activeElement = this;
+        for (let box = this.parent; !preventScroll && box instanceof Placed; box = box.parent) {
+            if (box.overflowY !== 'auto') continue;
+            const view = box.getBoundingClientRect(), own = this.getBoundingClientRect();
+            const top = view.top + (parseFloat(box.scrollPadding) || 0);
+            if (own.top < top) box.scrollTop -= top - own.top;
+            else if (own.bottom > view.bottom) box.scrollTop += own.bottom - view.bottom;
+        }
+        this.emit('focusin', { target: this });
+    }
+}
+
+// A feed read at 500 under its 60px header (its scroll padding) holds a decorated list, on screen from 20 to 220 and read
+// at 100 (its fade is 32px deep at an edge it can travel past). The opener stands on screen at 30, under the header and
+// the list's fade; the menu was opened by a pointer, so the opener never held focus (the fade's own memory of a row the
+// keyboard left does not cover its return).
+function readingFixture({ openerTabbable = true } = {}) {
+    const { doc, node } = environment();
+    const at = (tag, attrs, y, h) => new Placed(doc, tag, attrs, y, h);
+    const feed = Object.assign(at('main', {}, 0, 400),
+        { overflowY: 'auto', scrollPadding: '60px', clientHeight: 400, scrollHeight: 3000, scrollTop: 500 });
+    const list = Object.assign(at('section', {}, 520, 200),
+        { overflowY: 'auto', clientHeight: 200, scrollHeight: 600, scrollTop: 100 });
+    const before = at('button', { id: 'before' }, 40);
+    const fallback = at('div', { id: 'fallback', tabindex: '-1' }, 80);
+    const opener = at('button', { id: 'opener', ...(openerTabbable ? {} : { tabindex: '-1' }) }, 110);
+    const after = at('button', { id: 'after' }, 1000);
+    list.append(before, fallback, opener);
+    feed.append(list, after);
+    const menu = node('div', { role: 'menu' });
+    menu.rect = { width: 170, height: 100 };
+    const item = node('button', { role: 'menuitem' });
+    menu.append(item);
+    doc.body.append(feed, menu);
+    const disposeFade = bindScrollFade(list);
+    const binding = bindMenu(menu, { anchor: opener });
+    return { doc, feed, list, opener, fallback, menu, item, binding, disposeFade, place: () => [feed.scrollTop, list.scrollTop] };
+}
+
+for (const [how, close] of [
+    ['Escape', ({ menu, item }) => menu.emit('keydown', { target: item, key: 'Escape' })],
+    ['an action', ({ binding }) => binding.close({ restoreFocus: true })],
+    ['the caller\'s fallback for a hidden opener', ({ binding, opener, fallback }) => {
+        opener.setAttribute('hidden', '');
+        binding.close({ restoreFocus: true, focusTarget: fallback, reason: 'hidden' });
+    }],
+]) {
+    test(`focus handed back by ${how} leaves the feed and a faded list where the reader put them`, () => {
+        const fixture = readingFixture();
+        close(fixture);
+        const { doc, opener, fallback, place } = fixture;
+        assert.equal(doc.activeElement, opener.getAttribute('hidden') === null ? opener : fallback);
+        assert.deepEqual(place(), [500, 100]);
+        fixture.disposeFade();
+    });
+}
+
+for (const [shiftKey, id] of [[false, 'after'], [true, 'before']]) {
+    test(`${shiftKey ? 'Shift+Tab' : 'Tab'} from a menu brings the next control clear of the header and the list's fade`, () => {
+        const fixture = readingFixture();
+        const { doc, feed, list, menu, item } = fixture;
+        assert.equal(menu.emit('keydown', { target: item, key: 'Tab', shiftKey }).defaultPrevented, true);
+        assert.equal(doc.activeElement.getAttribute('id'), id);
+        const box = doc.activeElement.getBoundingClientRect(), feedBox = feed.getBoundingClientRect();
+        assert.ok(box.top >= feedBox.top + 60 && box.bottom <= feedBox.bottom, `${id} is in view below the header (its top: ${box.top})`);
+        if (list.contains(doc.activeElement)) {
+            const listBox = list.getBoundingClientRect();
+            assert.ok(box.top >= listBox.top + 32 && box.bottom <= listBox.bottom - 32, `${id} is clear of the list's fade (its top: ${box.top})`);
+        }
+        fixture.disposeFade();
+    });
+}
+
+test('Tab from a menu whose row the keyboard cannot reach hands focus back to that row in place', () => {
+    const fixture = readingFixture({ openerTabbable: false });
+    fixture.menu.emit('keydown', { target: fixture.item, key: 'Tab' });
+    assert.equal(fixture.doc.activeElement, fixture.opener);
+    assert.deepEqual(fixture.place(), [500, 100]);
+    fixture.disposeFade();
+});
+
 test('listbox positioning follows its input without claiming keyboard, ARIA or focus', () => {
     const { doc, node } = environment();
     const input = node('input');
@@ -498,6 +602,8 @@ test('listbox positioning follows its input without claiming keyboard, ARIA or f
     assert.equal(popup.getAttribute('role'), 'listbox');
     input.rect.bottom = 80;
     doc.defaultView.emit('scroll');
+    assert.equal(popup.css.get('--ui-popup-top'), '64px', 'placed on the scroll\'s frame, not inside its event');
+    doc.defaultView.frame();
     assert.equal(popup.css.get('--ui-popup-top'), '84px');
     binding.destroy();
     input.rect.bottom = 90;
@@ -721,11 +827,12 @@ test('the shared dialog body fades while mounted and releases its binding on clo
 
 test('an owner that moved its own anchor places the menu again and keeps it through the following scroll', () => {
     const { doc, anchor, closed, binding } = menuFixture();
+    const scroll = () => { doc.defaultView.emit('scroll'); doc.defaultView.frame(); };  // answered on its frame
     anchor.rect = { ...anchor.rect, top: 150, bottom: 238, height: 88 };  // its content grew
     binding.reposition();
-    doc.defaultView.emit('scroll');
+    scroll();
     assert.deepEqual(closed, []);
     anchor.rect = { ...anchor.rect, top: 120, bottom: 208 };
-    doc.defaultView.emit('scroll');
+    scroll();
     assert.deepEqual(closed, ['scroll'], 'a later scroll that moves the anchor still closes it');
 });

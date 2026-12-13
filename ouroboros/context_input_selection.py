@@ -95,7 +95,6 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
     from ouroboros.chat_chain import _FULL_DIGEST
     from ouroboros.context_compaction import WIRE_TEXT_TYPES
     from ouroboros.llm_messages import whole_system_blocks
-    from ouroboros.memory_view import snapshot_from_json
     from ouroboros.owner_words import REPLY_TARGET, SCHEDULE_TEXT
     from ouroboros.section_floor import render_sections, section_views
 
@@ -130,21 +129,22 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         The comparison is the lane's own declared projection of the same message
         (``llm_messages.split_leading_system_prefix``): its leading system items and the one
         notice row it puts before the task, at their own positions, with the same roles and
-        text. The ``after_task`` placement and a route that keeps more marked blocks are other
-        shapes, and keep the ordinary delivery.
+        text, in either form a sender takes: resident memory cut at its shared head (an item-end
+        cache) or whole (``keep_marked``, a route whose marks are breakpoints). The ``after_task``
+        placement is another shape, and keeps the ordinary delivery.
         """
         from ouroboros.llm_messages import split_leading_system_prefix
 
-        sent, moved = split_leading_system_prefix([composed, {"role": "user", "content": ""}],
-                                                  placement="before_task")
-        if not moved:
-            return False
-        lead = next((index for index, row in enumerate(sent) if row.get("role") != "system"), len(sent))
-        if len(rows) <= lead or not all(isinstance(row, dict) for row in rows[:lead + 1]):
-            return False
-        return all(row.get("role") == sent[index].get("role")
-                   and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
-                   for index, row in enumerate(rows[:lead + 1]))
+        for marked in (False, True):
+            sent, moved = split_leading_system_prefix([composed, {"role": "user", "content": ""}],
+                                                      placement="before_task", keep_marked=marked)
+            lead = next((index for index, row in enumerate(sent) if row.get("role") != "system"), len(sent))
+            if (moved and len(rows) > lead and all(isinstance(row, dict) for row in rows[:lead + 1])
+                    and all(row.get("role") == sent[index].get("role")
+                            and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
+                            for index, row in enumerate(rows[:lead + 1]))):
+                return True
+        return False
 
     def local_matches(composed, rows):
         """Whether the sealed rows open with the local projection of the composed message its insertion
@@ -193,10 +193,10 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
-    if not getattr(core, "memory_view_json", "") or core.section_task_id != getattr(ctx, "task_id", None):
+    if getattr(core, "memory_view", None) is None or core.section_task_id != getattr(ctx, "task_id", None):
         return {}
     try:
-        snapshot = snapshot_from_json(core.memory_view_json)
+        snapshot = core.memory_view
         if snapshot.spec.role != "child" or not snapshot.owner_words or not snapshot.owner_words_sources.get("rows"):
             return {}
         projection = plan.projection(getattr(ctx, "active_context_mode", None) or plan.initial_mode)
@@ -531,6 +531,7 @@ def start_view(plan: Any, user_content_json: str) -> Tuple[Any, str]:
         preferred=plan.preferred_mode, window_tokens=record.total_equivalent, known_window=record.usable is not None,
         output_reserve=plan.output_reserve_tokens, window_record=record, **cf.counterfactual_start_shape(plan),
         working_reserve_tokens=plan.working_reserve_tokens, provider=plan.provider,
+        ordinary_start=cf.ordinary_text_start(core, getattr(plan, "view_kind", ""), getattr(plan, "start_nano_base", None)),
         nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
         base_url=getattr(plan, "route_base_url", ""))
 
@@ -540,7 +541,7 @@ def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot
     deliver it by a source (``loop_model_call._project_wake_input``, ``project_start_input``). A response consumed
     it when a reply read it (``transcript_prefix.note_prefix_answer``, an empty or output-limited one included), the
     work came back cold (``slot``), or an assistant row follows it beyond the start's own rows
-    (``plan.core.supplementary_messages_json``: a review history's applied capsules, never a reply)."""
+    (``plan.core.supplementary_messages_json``, never a reply; a review history's applied capsules are host rows)."""
     from ouroboros.loop_round_limits import COLD_RETURN_ATTR
     from ouroboros.transcript_prefix import _answer
 
@@ -706,14 +707,13 @@ def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
     """Require a first physical row and no earlier history in its captured logical room, not the Main fallback."""
     from ouroboros import dialogue_store
-    from ouroboros.memory_view import snapshot_from_json
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.project_dialogue import owner_message_ref_is_valid
 
     origin = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     if not owner_message_ref_is_valid(origin) or origin["chat_id"] != task.get("chat_id") or origin["chat_id"] <= 0:
         return False
-    view = snapshot_from_json(core.memory_view_json)
+    view = core.memory_view
     room = view.room or {}
     facts = room.get("facts", {})
     if not view.active or view.frontier.get("status") != "exact" or (room.get("room_id") == str(origin["chat_id"]) and (
@@ -730,8 +730,67 @@ def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
                 and owner_row_source(first.row)[0] == origin)
 
 
+def fit_start_input(env, task, user_content_json, preferred, fit, *, local, probe_prices, accepted_prices):
+    """Choose the original input or its rescue; only physical evidence may make an unpriced local offer yield."""
+    from ouroboros.context_measurement import MinimumViewUnfit, exact_whole_start_count
+
+    intact = None
+    try:
+        initial = fit(user_content_json)
+        while probe_prices is not None and probe_prices.unpriced_overflow:
+            forms, usable = local  # this probe exists only for a known window and the ordinary local wire shape
+            contents, mode = initial
+            addressed = {r["section_id"] for r in contents[mode][1].get("host_sections_addressed", ())}
+            key = probe_prices.index_form(addressed)
+            design = getattr(accepted_prices[0], "design", None) if accepted_prices else None
+            offer = ({**contents, mode: design.outline}, mode) if design else initial
+            if (key in probe_prices.refused_index_forms
+                    or exact_whole_start_count(offer, forms, probe_prices.instance) <= usable):
+                break
+            intact, intact_price = (*initial, {}), accepted_prices[:]
+            # A refused offer permits the next index step, not skipping the intermediate offer.
+            probe_prices.refused_index_forms.add(key)
+            probe_prices.unpriced_overflow = False
+            initial = fit(user_content_json)
+        return (*initial, {})
+    except MinimumViewUnfit as unfit:
+        result = rescued_start(env, task, user_content_json, unfit, preferred, fit, local=local,
+                               intact=intact, instance=probe_prices.instance if intact else "")
+        if result is intact:  # the selected offer gets its own price back if the minimum could not be counted
+            accepted_prices[:] = intact_price
+        return result
+
+
+def adopt_start_view(ctx, refused):
+    """Replace the unconsumed system view; this offer is the next refusal's baseline."""
+    from dataclasses import replace
+
+    from ouroboros.context_measurement import _request_tokens
+    from ouroboros.loop_messages import _unsent_facts_row
+    from ouroboros.loop_model_call import _adopt_view_facts
+    from ouroboros.section_floor import projection_fields
+
+    plan = ctx.context_fit_plan
+    selected = plan.projection("nano")
+    system, facts, data = refused.view
+    size = _request_tokens(system, selected.user_content_json or plan.user_content_json,
+                           supplementary_messages_json=plan.core.supplementary_messages_json, room_data=data,
+                           provider=plan.provider, base_url=plan.route_base_url, api_surface=plan.route_api_surface)
+    projection = replace(selected, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
+                         **projection_fields(system, facts), estimated_tokens=size,
+                         calibrated_tokens=int(size * selected.calibration_ratio))
+    plan = replace(plan, nano_projection=projection, start_index_forms=refused.price)
+    if (index := _unsent_facts_row(ctx.messages, ctx.accumulated_usage, ctx.round_idx)) is not None:
+        del ctx.messages[index]  # it described the unsent whole offer, not the newly selected view
+    ctx.messages[0] = projection.system_message()
+    ctx.refusal_view = ctx.active_context_mode, ctx.messages[0]
+    ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
+    _adopt_view_facts(ctx.tools._ctx, plan, "nano")
+
+
 def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit: Any, preferred: str,
-                  fit: Callable[..., Tuple[Any, str]], local: Any = None) -> Tuple[Any, str, Dict[str, str]]:
+                  fit: Callable[..., Tuple[Any, str]], local: Any = None, *, intact=None,
+                  instance: str = "") -> Tuple[Any, str, Dict[str, str]]:
     """The start a physical refusal of the whole input leaves: ``(contents, mode, {mode: delivered input JSON})``.
 
     Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view of the
@@ -760,7 +819,7 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
         raise unfit
     if local and preferred == "nano" and not is_own_clock_wake(task.get("metadata")):
         from ouroboros.context_fit import _request_rows
-        from ouroboros.context_measurement import exact_view_fits, messages_carry_native_images
+        from ouroboros.context_measurement import exact_view_count, exact_view_fits, messages_carry_native_images
 
         (forms, usable), walked = local, []
         supplementary = forms.core.supplementary_messages_json
@@ -771,9 +830,17 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
             system, _facts, data = contents[mode]
             return _request_rows(system, user_content_json, supplementary, room_data=data)
 
+        fits = False
         # Its images ride the input (a server counts their placeholders): such a view is never walked to be counted.
-        if (not messages_carry_native_images(_request_rows([], user_content_json, supplementary))
-                and exact_view_fits(view, forms.schemas("nano"), usable, forms)):
+        if not messages_carry_native_images(_request_rows([], user_content_json, supplementary)):
+            if intact is not None:
+                minimum = exact_view_count(view, forms.schemas("nano"), forms, instance=instance)
+                if not minimum:
+                    return intact  # an unavailable count isn't physical pressure on the minimum
+                fits = minimum <= usable
+            else:
+                fits = exact_view_fits(view, forms.schemas("nano"), usable, forms)
+        if fits:
             (contents, mode), counted = walked[-1], forms.exact_view[1]
             system, facts, data = contents[mode]
             return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}

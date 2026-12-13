@@ -22,7 +22,6 @@ def test_pause_returns_from_actual_loop_fallback_before_sender_finishes(tmp_path
     monkeypatch.setattr("ouroboros._usage_wait.ABANDON_POLL_SEC", 0.02)
     monkeypatch.setattr("ouroboros.loop_model_call._route_candidates", lambda *_: [
         ("fallback-model", "fallback", False, False)])
-    monkeypatch.setattr("ouroboros.fallback_cooldown.is_cooling_down", lambda *_a, **_k: False)
     monkeypatch.setattr("ouroboros.llm.LLMClient.chat", lambda *_a, **_k: pytest.fail("no provider"))
     write_task_result(tmp_path, "t-wait", "running", root_task_id="t-wait")
     registry = _registry(tmp_path, monkeypatch, "t-wait", 1)

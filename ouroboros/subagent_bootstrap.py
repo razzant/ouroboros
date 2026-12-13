@@ -198,15 +198,16 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
         try:
             from ouroboros.delegate_accepted import saved_start
             from ouroboros.delegate_custody_current import task_snapshot
+            from ouroboros.helper_receipt import service_gap_fact
 
             known = task_snapshot(custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or task.get("id") or ""))
             facts = {  # an uncollected run with what is saved of its end and of its start's own answer beside it
                 "runs": [{"run_id": run.run_id, "settled": run.settled, "terminal_state": run.terminal_state,
-                          "liveness": "unobserved", **({} if run.settled else saved_start(
+                          "liveness": "unobserved", **(service_gap_fact(run.request_event) if run.settled else saved_start(
                               custody.custody_root(ctx), run.invocation_id, run.run_id))}
                          for run in known["runs"].values() if not run.review_owned],
                 "pending_invocations": [{"pending_invocation_id": item["invocation_id"],
-                                         "retry_of": item["invocation_id"]}
+                                         "retry_of": item["invocation_id"], **service_gap_fact(item)}
                                         for item in known["pending"] if not custody.review_owned_source(item.get("source"))],
             }
         except Exception:
@@ -733,8 +734,7 @@ def _prepare_actor_first_bootstrap(
     """Freeze exact actor authority while keeping a new physical start pending."""
     snapshot = task.get("configured_subagent") if isinstance(task.get("configured_subagent"), dict) else {}
     route = snapshot.get("route") if isinstance(snapshot.get("route"), dict) else {}
-    start_rows: dict = {}
-    versions = dict(work_order_versions(task, start_rows=start_rows))
+    versions = dict(work_order_versions(task))
     work_order_fingerprint = next(iter(versions))
     work_order = versions.pop(work_order_fingerprint)
     work_order_chars = len(work_order)
@@ -748,7 +748,7 @@ def _prepare_actor_first_bootstrap(
         "config_fingerprint": str(snapshot.get("config_fingerprint") or ""),
         "canonical_work_order": work_order,
         "work_order_fingerprint": work_order_fingerprint,
-        "start_owner_rows": start_rows,
+        "queued_task": task,  # the physical request reads its legacy Reply sources before the immutable send is recorded
         # A read-only alternate fingerprint for an older model-issued start, never the next request body.
         "legacy_work_order_fingerprint": next(iter(versions), ""),
         "work_order_chars": work_order_chars,

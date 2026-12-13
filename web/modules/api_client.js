@@ -573,9 +573,6 @@ export function updateStrategyForPlan(plan = {}) {
 /** Storage actions may have started when the answer is cut: an unreadable OK body is an error, not a reply. */
 const STORAGE_READ = { requireBody: true };
 
-// One fetching check in flight per declared channel selection: callers that believe the same selection share a
-// running answer; another selection (the channel just changed) fetches its own, so no answer for an old selection is
-// attributed to the new one.
 const updateCheckInFlight = new Map();
 
 function hasUpdateStatus(body) {
@@ -606,10 +603,9 @@ export const apiClient = {
     cancelHarnessMaintenance,
     /** Read a recent window, replay a room-bound page, or read around a task or exact row address.
      * Independently of socket readiness, a scoped document consumes only a match from the serving generation.
-     * `requestedAt` (Date.now() as it was asked for) dates the rows: a question's delivery a live frame stated since
-     * is newer than they are (chat_decision observe). `tags` say why the read is made (`reason`, `mode`, `decision`,
-     * `detail`): the server counts them, nothing more. */
-    chatHistory: async ({ chatId = 1, cursor = null, around = null, repair = '', signal, tags = null } = {}) => {
+     * `requestedAt` is Date.now() at request time; later live question deliveries outrank these rows (chat_decision observe).
+     * `tags` explain the read (`reason`, `mode`, `decision`, `detail`); the server only counts them. */
+    chatHistory: async ({ chatId = 1, cursor = null, around = null, limit = null, repair = '', signal, tags = null } = {}) => {
         const requestedAt = Date.now();
         const readOrder = nextRevisionOrder();
         const scope = documentScope(globalThis.document);
@@ -617,6 +613,7 @@ export const apiClient = {
         if (chatId !== 1) params.set('chat_id', String(chatId));
         if (cursor) params.set('cursor', cursor);
         if (around) params.set('around', around);  // `task:<id>` or canonical `row:…`
+        if (limit !== null) for (const key of ['n_human', 'n_progress']) params.set(key, String(limit));
         if (repair) params.set('repair', repair);  // the `repairs` its caller applies (CLIENT_CONTRACT "Reading history")
         for (const name of ['reason', 'mode', 'decision', 'detail']) if (tags?.[name]) params.set(name, tags[name]);
         const query = params.toString();
@@ -702,6 +699,17 @@ export const apiClient = {
     desktopBackground: () => fetchJson('/api/desktop/background', { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
     setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
+    /** Windows hosting readiness on Settings → Host computer; `{supported: false}` off Windows. */
+    windowsHostingStatus: (init = {}) => fetchJson('/api/windows-hosting/status', { cache: 'no-store', ...init }),
+    /** Changes name `approval`: the preview (`windowsHostingPreview`, passive) the owner approved (desktop app on that PC, or a passkey). */
+    setWindowsHosting: (enabled, force = false, approval = '') => jsonPost('/api/windows-hosting/enable', { enabled: Boolean(enabled), ...(force ? { force: true } : {}), approval: String(approval || '') }),
+    /** 202 `{operation_id}`: one UAC prompt runs in the background; poll `windowsHostingStatus().operation`. */
+    windowsHostingSetup: (payload = {}) => jsonPost('/api/windows-hosting/setup', payload),
+    windowsHostingUndo: (approval = '') => jsonPost('/api/windows-hosting/undo', { approval: String(approval || '') }),
+    windowsHostingAuthorizeKey: (key, approval = '') => jsonPost('/api/windows-hosting/authorize-key', { key: String(key || ''), approval: String(approval || '') }),
+    windowsHostingPreview: (payload = {}) => jsonPost('/api/windows-hosting/preview', payload),
+    windowsHostingPreviewState: (id) => fetchJson(`/api/windows-hosting/preview/${encodeURIComponent(String(id || ''))}`, { cache: 'no-store' }),
+    windowsHostingCommands: (payload = {}) => jsonPost('/api/windows-hosting/commands', payload),
     githubOrigin: () => fetchJson('/api/settings/github-origin', { cache: 'no-store' }),
     githubOriginChange: (payload) => jsonPost('/api/settings/github-origin', payload, { headers: APP_SETTINGS_ORIGIN }),
     /** `headers`: the caller's declared origin (`APP_SETTINGS_ORIGIN` from the app's own pages). */
@@ -779,7 +787,6 @@ export const apiClient = {
     engineConnectionCatalog: (name) => fetchJson(`/api/engine-connections/${encodeURIComponent(name)}/catalog`, { cache: 'no-store' }),
     /** Concrete Host aliases of this computer's ~/.ssh/config, for Add computer's Host field. */
     engineSshHosts: () => fetchJson('/api/engine-connections/ssh-hosts', { cache: 'no-store' }),
-    /** A Project's computer for new agent sessions ('' as Settings, 'local' or a saved computer's name). */
     /** "If MacBook Pro goes silent" for one running remote session: `{policy, finish_until?}`, applied at once. */
     remoteSessionPermission: (invocation, payload) => jsonPost(`/api/remote-sessions/${encodeURIComponent(invocation)}/permission`, payload),
     /** Let a remote session's files still on its computer go. */
@@ -863,31 +870,31 @@ export const apiClient = {
      */
     cancelStorageMeasure: () => jsonPost('/api/storage/measure/cancel', {}, STORAGE_READ),
     /**
-     * List, without side effects, the finished work the app's own retirers would remove now (202; a second
+     * List, without sizes or side effects, the finished work the app's own retirers would remove now (202; a second
      * preview joins the running one).
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
     previewStorageFree: () => jsonPost('/api/storage/free/preview', {}, STORAGE_READ),
+    /** Count just this plan's sizes (202; see `started` and `reason`). The next `revision` keeps ids and choices.
+     * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`. */
+    measureStorageFree: (plan) => jsonPost('/api/storage/free/measure', { plan }, STORAGE_READ),
     /**
-     * Free exactly the previewed items of the chosen whole groups under the named plan (202; `started` and
-     * `reason` say whether it ran).
+     * Free exactly what the named plan previewed and the owner chose (202; `started` and `reason` say whether it ran),
+     * in one of two forms: `{groups}`, the chosen whole groups, or `{items}`, these items of the ordinary pool by their
+     * ids (one bad id refuses the whole request). Never resent after a dropped connection.
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
-    freeStorage: (plan, groups) => jsonPost('/api/storage/free', { plan, groups }, STORAGE_READ),
-    /**
-     * Free exactly these items of the plan's ordinary pool, by their ids (202; `started` and `reason` say whether
-     * it ran; one bad id refuses the whole request). Never resent after a dropped connection.
-     * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
-     */
-    freeStorageItems: (plan, items) => jsonPost('/api/storage/free', { plan, items }, STORAGE_READ),
+    freeStorage: (plan, { groups, items }) => jsonPost('/api/storage/free', groups ? { plan, groups } : { plan, items }, STORAGE_READ),
     /**
      * Discard, whole, exactly these finished copies of the plan's `view=manual` list, each chosen by the owner (202;
      * `started` and `reason` say whether it ran). The form is its own: it carries no `items` or `groups`. `acceptLoss`
      * is `true` only after the owner was told the whole copy goes with whatever is not proven saved in it; the server
-     * refuses anything else as `loss_not_accepted`. Never resent after a dropped connection.
+     * refuses anything else as `loss_not_accepted`, and a `version` other than that of the `view=manual` page the
+     * confirmation read (`free.version`; none to a server without it) as `view_changed`. Never resent after a dropped connection.
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
-    freeStorageManual: (plan, manual, acceptLoss) => jsonPost('/api/storage/free', { plan, manual, accept_loss: acceptLoss === true }, STORAGE_READ),
+    freeStorageManual: (plan, manual, acceptLoss, version = '') => jsonPost('/api/storage/free',
+        { plan, manual, accept_loss: acceptLoss === true, ...(version ? { version } : {}) }, STORAGE_READ),
     /**
      * One page of a plan's list: the pool, what it leaves out, the finished copies discarded by hand, or the outcomes of its run. `version` comes from
      * the first page and goes on every next one; a 409 `view_changed` means start again from `cursor=0`.
@@ -899,18 +906,16 @@ export const apiClient = {
         return fetchJson(`/api/storage/free/items?${query}`, { cache: 'no-store', ...init }, STORAGE_READ);
     },
     /**
-     * Stop the listing or the run; what was freed stays freed.
+     * Stop the listing, the size count (the plan stays) or the run; what was freed stays freed. `operation` is the
+     * `free.operation` this page saw, so a late Stop never reaches a later one; without it the Stop is unqualified.
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
-    cancelStorageFree: () => jsonPost('/api/storage/free/cancel', {}, STORAGE_READ),
+    cancelStorageFree: (operation = '') => jsonPost('/api/storage/free/cancel', operation ? { operation } : {}, STORAGE_READ),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::UpdateStatusResponse`. */
     updateStatus: (init = {}) => fetchJson('/api/update/status', { cache: 'no-store', ...init }, { requireBody: true }).then(readUpdateStatus),
     /**
-     * One fetching check for every surface (Dashboard → Updates, the sidebar's version), coalesced per declared
-     * channel `selection` (the caller's latest status's `update_channel`, '' when it knows none): a call while one
-     * runs for the same selection shares its answer instead of fetching again; one for another selection fetches its
-     * own, so an answer for an old selection is never attributed to the new one.
-     * @param {string} [selection]
+     * The dashboard and sidebar share an in-flight check for the same selection; a different selection fetches its own answer.
+     * @param {string} [selection] — the caller's last observed `update_channel`, or '' if unknown.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::UpdateStatusResponse`.
      */
     updateCheck: (selection = '') => {
@@ -932,10 +937,8 @@ export const apiClient = {
         return fetchJson(`/api/update/remote-impact${query ? `?${query}` : ''}`, { cache: 'no-store' });
     },
     /**
-     * The owner's Write/Rewrite: one ordinary Main task describes this exact range.
-     * An answer that arrives unreadable is an unknown outcome (no HTTP status), never a reply: the server may
-     * already have admitted that writer, so the press says the outcome is unknown instead of returning in
-     * silence.
+     * Write/Rewrite asks one ordinary Main task for this exact range. An unreadable answer has no HTTP status;
+     * the press reports an unknown outcome because the server may already have admitted the writer.
      * @param {'write'|'rewrite'} mode
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionResponse`.
      */
@@ -944,12 +947,20 @@ export const apiClient = {
     }, { requireBody: true }).then(body => descriptionReply(body, false)),
     /**
      * Check and describe: the server checks the channel, then asks for the range that check found at most once.
-     * An answer that arrives unreadable is an unknown outcome (no HTTP status), never a reply.
      * A usable task receipt survives an unreadable update snapshot; only its update field becomes null.
      * @returns {Promise<Omit<Object, 'update'> & {update: Object|null}>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionLatestResponse`.
      */
     updateDescribeLatest: () => jsonPost('/api/update/description', { mode: 'latest' }, { requireBody: true })
         .then(body => descriptionReply(body, true)),
+    /**
+     * Describe this update: the offer the page shows, by its four fields, with no fetch (works offline). Answers
+     * as Check and describe does; 409 `offer_changed` once that offer is no longer the last check's.
+     * @returns {Promise<Omit<Object, 'update'> & {update: Object|null}>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionLatestResponse`.
+     */
+    updateDescribeOffer: (key = {}) => jsonPost('/api/update/description', {
+        mode: 'offer', ...Object.fromEntries(['base_sha', 'target_sha', 'update_channel', 'target_ref']
+            .map(name => [name, String(key[name] || '')])),
+    }, { requireBody: true }).then(body => descriptionReply(body, true)),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateApplySuccessResponse`. */
     updateApply: (strategy, plan = {}, { confirmRecovery = false } = {}) => jsonPost('/api/update/apply', {
         strategy,

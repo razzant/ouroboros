@@ -22,8 +22,10 @@ def default_temp_parent() -> Path:
     on macOS, 108 on Linux): rooted in an inherited, already nested TMPDIR, a nested forkserver
     or manager address outgrew it (#2110). Other platforms keep their temporary directory.
 
-    The parent of preflight, commit-admission and safe_test roots. New task-owned kept preflight
-    containers have an ownership record; unrecorded roots still have only the OS's temp cleaners."""
+    The former parent of a new top-level gate and launcher-less safe_test root, which now start from
+    ``bulky_temp_parent()`` and fall back here; the parent of commit-admission roots and the slot ledger.
+    New task-owned kept preflight containers have an ownership record; unrecorded roots still have only
+    the OS's temp cleaners."""
     return Path("/tmp") if _short_temp_platform() else Path(tempfile.gettempdir())
 
 
@@ -31,10 +33,130 @@ def session_scratch_parent() -> Path:
     """Where a writable session's recorded scratch (``workspace_preflight._session_scratch``) lives:
     ``/var/tmp`` on macOS and Linux, four bytes longer than ``default_temp_parent()`` and still
     inside the socket bound (a nested ``w/`` layout binds at 97 of 104 bytes under
-    ``/private/var/tmp``), outside the macOS ``/tmp`` cleaners and Linux ``tmpfs``. Host release
-    follows its holder, not age; system policy can still age ``/var/tmp`` (see PERSISTENCE).
+    ``/private/var/tmp``), outside the macOS ``/tmp`` cleaners and usually on disk where Linux keeps
+    ``/tmp`` in memory (not always: a host may mount ``/var/tmp`` as tmpfs too, which ``disk_alternate``
+    reads before a bulky gate goes there). Host release follows its holder, not age; system policy can
+    still age ``/var/tmp`` (see PERSISTENCE).
     Other platforms keep their temporary directory."""
     return Path("/var/tmp") if _short_temp_platform() else Path(tempfile.gettempdir())
+
+
+def temp_parents() -> tuple[Path, ...]:
+    """The two short parents a test scratch container may sit under, resolved: ``default_temp_parent()`` and
+    ``session_scratch_parent()``. A record is judged by this fixed pair, never by re-reading a mount (#5072)."""
+    return tuple(dict.fromkeys(parent.resolve() for parent in (default_temp_parent(), session_scratch_parent())))
+
+
+# Linux filesystems whose files live in memory, and local disk filesystems a bulky gate checkout may use instead.
+MEMORY_FILESYSTEMS = frozenset({"tmpfs", "ramfs"})
+DISK_FILESYSTEMS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "jfs", "reiserfs", "zfs"})
+# The usual peak of one bulky run (PERSISTENCE "Outside the data root": 0.3-0.5 GiB): a disk alternate with less
+# free for an unprivileged writer when it is chosen keeps the former parent. A reading, never a reservation.
+BULKY_PEAK_BYTES = 1 << 29
+
+
+def _mount_id(path) -> int:
+    """The mount ID of the directory PATH opens to in this process (Linux ``/proc/self/fdinfo``'s ``mnt_id``):
+    the mount that actually serves it, whatever a mount table's paths say about stacked or hidden mounts."""
+    descriptor = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with open(f"/proc/self/fdinfo/{descriptor}", encoding="ascii") as stream:
+            return int(next(line.split()[1] for line in stream if line.startswith("mnt_id:")))
+    finally:
+        os.close(descriptor)
+
+
+def mount_facts(mount_id: int, mountinfo: str):
+    """``(fstype, options)`` of the mount MOUNT_ID in MOUNTINFO, the text of ``/proc/<pid>/mountinfo``: the line
+    whose first field is that ID, its per-mount and superblock options joined (a bind of one filesystem may add
+    ``ro`` or ``noexec`` of its own). None when no line parses with that ID."""
+    for line in mountinfo.splitlines():
+        fields = line.split(" ")
+        try:
+            dash = fields.index("-", 6)
+            if int(fields[0]) == mount_id:
+                return fields[dash + 1], frozenset(fields[5].split(",")) | frozenset(fields[dash + 3].split(","))
+        except (ValueError, IndexError):
+            continue
+    return None
+
+
+def disk_alternate(primary: Path, alternate: Path, mountinfo: str):
+    """ALTERNATE when PRIMARY is served by a memory filesystem and ALTERNATE by a local disk one
+    (``DISK_FILESYSTEMS``; overlay, network and unknown types are not judged), each judged by the mount its opened
+    directory reports (``_mount_id``), mounted read-write without ``noexec``, a directory this process may write
+    and enter, outside Git, short (its resolved path, in bytes, leaves the room ``SOCKET_LAYOUT`` needs below it:
+    25 bytes on Linux; ``/var/tmp`` linked to a long path fails) and with ``BULKY_PEAK_BYTES`` free to an
+    unprivileged writer (``statvfs``); else None (the caller keeps PRIMARY). Reads only; anything unknown is None."""
+    try:
+        primary, alternate = Path(os.path.realpath(primary)), Path(os.path.realpath(alternate))
+        if len(os.fsencode(str(alternate))) > SUN_PATH - 1 - len(SOCKET_LAYOUT):
+            return None
+        held, other = mount_facts(_mount_id(primary), mountinfo), mount_facts(_mount_id(alternate), mountinfo)
+        if held is None or other is None or held[0] not in MEMORY_FILESYSTEMS or other[0] not in DISK_FILESYSTEMS:
+            return None
+        if {"ro", "noexec"} & other[1] or not os.access(alternate, os.W_OK | os.X_OK):
+            return None
+        if git_ancestor(alternate) is not None:
+            return None
+        room = os.statvfs(alternate)
+        if room.f_bavail * room.f_frsize < BULKY_PEAK_BYTES:
+            return None
+    except (OSError, ValueError, RuntimeError, AttributeError, StopIteration):  # no O_PATH, fdinfo or mnt_id
+        return None
+    return alternate
+
+
+def bulky_temp_parent(*, mountinfo=None) -> Path:
+    """Where NEW bulky test scratch goes: a top-level gate (``gate_root``) and a ``scripts/safe_test.py`` run without
+    ``--temp-parent``. ``default_temp_parent()``, except on Linux when that is ``/tmp`` on a memory filesystem
+    (tmpfs/ramfs) and ``session_scratch_parent()`` qualifies by ``disk_alternate`` as read from this process's
+    ``/proc/self/mountinfo`` at the mount each opened directory reports (its own mount namespace, so a
+    service's private ``/tmp`` counts, and a ``/var/tmp`` hidden under a later ``/var`` mount does not): then a gate's
+    candidate checkout fills disk rather than the service's memory (#5072). Decided once per allocation
+    (``bulky_temp_dir``); release names the issued path, and ``temp_parents()`` holds both. An outer owner
+    (``OUROBOROS_TEST_TEMP_ROOT``), an explicit ``--temp-parent``, the slot ledger and the temp a process
+    inherits are not this choice."""
+    primary = default_temp_parent()
+    if not sys.platform.startswith("linux") or primary != Path("/tmp"):
+        return primary
+    if mountinfo is None:
+        try:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as stream:
+                mountinfo = stream.read()
+        except OSError:
+            return primary
+    return disk_alternate(primary, session_scratch_parent(), mountinfo) or primary
+
+
+def bulky_temp_dir(prefix: str, suffix: str = "", *, repo=None) -> Path:
+    """A fresh ``mkdtemp`` for new bulky scratch under ``bulky_temp_parent()``, resolved. When that is the automatic
+    disk alternate and its allocation fails (full, over quota: ``os.access`` cannot tell), the former viable
+    ``default_temp_parent()``; only this allocation is retried, never a path a caller chose or a tree in use.
+    ``repo`` (``scripts/safe_test.py``'s; a gate passes none) judges each parent before anything is made there
+    (``disposable_parent_problem``): a refused bulky parent yields to the former, a refused former is never the
+    fallback, both refused raise ``OSError``."""
+    primary, chosen = default_temp_parent(), bulky_temp_parent()
+
+    def allocate(parent: Path) -> Path:
+        return Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=parent)).resolve()
+
+    if repo is not None:
+        if disposable_parent_problem(chosen, repo):
+            if problem := disposable_parent_problem(primary, repo):
+                raise OSError(f"the default temp parent {primary} {problem}")
+            return allocate(primary)
+        if chosen != primary and disposable_parent_problem(primary, repo):
+            return allocate(chosen)  # a failed allocation there is not retried in the refused former one
+    made = None
+    if chosen != primary:
+        try:
+            made = tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=chosen)
+        except OSError:
+            pass  # nothing was made: the former parent once
+    if made is None:
+        made = tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=primary)
+    return Path(made).resolve()  # a failure from here on is the caller's, with this one directory made
 
 
 def git_ancestor(path: Path):
@@ -45,6 +167,17 @@ def git_ancestor(path: Path):
         if (directory / ".git").exists():
             return directory
     return None
+
+
+def disposable_parent_problem(parent, repo) -> str:
+    """Why a disposable root may not be made under PARENT for the checkout at REPO, "" when it may: inside that
+    checkout (a ``git`` started in the root walks up into the operator's source), or any enclosing Git working
+    tree. Read before anything is made in PARENT, for each place a launcher may write (``scripts/safe_test.py``)."""
+    parent, repo = Path(parent).resolve(), Path(repo).resolve()
+    if parent == repo or repo in parent.parents:
+        return "must be outside the repository working tree"
+    ancestor = git_ancestor(parent)
+    return f"must not be inside a Git working tree ({ancestor})" if ancestor is not None else ""
 
 
 # A strict socket consumer (#4093) refuses a socket below any directory others may write, which ``/var/tmp`` is,
@@ -288,31 +421,45 @@ def declare_scratch(root, role: str, *, owner: str = "") -> None:
 
 
 def retain_tree(root, reason: str) -> bool:
-    """Mark ``root`` retained; False when the marker itself could not be written."""
+    """Mark ``root`` retained; False when the marker could not be written, or when a declaration above ``root`` whose
+    metadata cannot be read kept this nested retention from being published to it."""
     try:
         with (Path(root) / RETENTION_MARKER).open("a", encoding="utf-8") as stream:
             stream.write(reason.rstrip() + "\n")
         # A quiescent body environment may have recorded an empty walk. Publish
-        # this nested retention to its addressed declaration before returning.
+        # this nested retention to its addressed declaration before returning: an
+        # ordinary local declaration file only, a link's target another tree's (#5072).
         for parent in Path(root).resolve().parents:
             declaration = parent / SCRATCH_MARKER
+            if not _declared_scratch(declaration):
+                continue  # absent or a link: no declaration of this run's to touch
             try:
                 os.utime(declaration, None)
             except FileNotFoundError:
                 continue
     except OSError:
-        return False
+        return False  # an unreadable declaration too: not published, so never reported as published
     return True
 
 
 def retention_markers(root) -> list[Path]:
-    """Markers beneath ``root``. A subtree that cannot be walked counts as one."""
+    """Markers beneath ``root``, one ``os.walk`` that never goes through a link (``_linked``: a symlink, or a
+    Windows junction, which ``os.walk`` would enter; its folders are another tree's). A subtree that cannot be
+    walked, or a folder whose kind cannot be read, counts as one."""
     found: list[Path] = []
-    for directory, _dirs, files in os.walk(
+    for directory, dirs, files in os.walk(
             root, followlinks=False,
             onerror=lambda error: found.append(Path(error.filename or root))):
         if RETENTION_MARKER in files:
             found.append(Path(directory) / RETENTION_MARKER)
+        entered = []
+        for name in dirs:
+            try:
+                if not _linked(os.path.join(directory, name)):
+                    entered.append(name)
+            except OSError:
+                found.append(Path(directory) / name)
+        dirs[:] = entered
     return found
 
 
@@ -324,58 +471,111 @@ def marker_text(found) -> str:
         return "retention marker or unreadable subtree"
 
 
-def _kept_folder(root: Path, folder: Path) -> Path:
-    """The folder retention at ``folder`` keeps: its test's folder in a declared pytest basetemp
-    (``b<N>/t/<test>``, or ``b<N>/t/popen-gw<K>/<test>`` in an xdist worker's own basetemp), else the
-    direct child of ``root``. Never deeper: a test's processes work anywhere in its folder."""
-    parts = folder.relative_to(root).parts
+def _test_depth(root: Path, parts) -> int:
+    """How many of PARTS (a folder's, below ROOT) name its test's folder: 3 in a declared pytest basetemp
+    (``b<N>/t/<test>``), 4 in an xdist worker's own (``b<N>/t/popen-gw<K>/<test>``), else 1 (ROOT's direct child)."""
     try:
-        with (root / parts[0] / SCRATCH_MARKER).open(encoding="utf-8") as stream:
-            basetemp = stream.readline().strip() == "pytest-basetemp"
+        declaration = root / parts[0] / SCRATCH_MARKER
+        if not _declared_scratch(declaration):
+            return 1  # a linked or unreadable declaration is not this tree's to read
+        with declaration.open(encoding="utf-8") as stream:
+            if stream.readline().strip() != "pytest-basetemp":
+                return 1
     except (IndexError, OSError, UnicodeError):
-        basetemp = False
-    depth = 1 if not basetemp else 4 if parts[2:3] and parts[2].startswith("popen-") else 3
-    return root.joinpath(*parts[:depth])
+        return 1
+    return 4 if parts[2:3] and parts[2].startswith("popen-") else 3
+
+
+def _kept_folder(root: Path, folder: Path) -> Path:
+    """The folder retention at ``folder`` keeps: its test's folder in a declared pytest basetemp, else the direct
+    child of ``root`` (``_test_depth``). Never deeper: a test's processes work anywhere in its folder."""
+    parts = folder.relative_to(root).parts
+    return root.joinpath(*parts[:_test_depth(root, parts)])
+
+
+def _selected_children(folder, marker):
+    """The test folders a child marker in FOLDER names, spelled from FOLDER as given, or None when it is not one
+    readable narrow hold: each line a child line (``selected_child_reason``) whose name is one real folder there,
+    never a link or a path. Any other line (ordinary text, an older format, a second kind of hold in the same
+    marker) keeps the whole folder."""
+    if marker is None:
+        return None
+    folder, children = Path(folder), set()
+    for line in marker_text(marker).split("\n"):
+        name, end, _destination = line[len(SELECTED_CHILD_REASON):].partition("/")
+        if not line.startswith(SELECTED_CHILD_REASON) or not end or name in ("", ".", "..") or not name.isprintable():
+            return None
+        child = folder / name
+        try:
+            if child.parent != folder or _linked(child) or not os.path.isdir(child):
+                return None
+        except OSError:
+            return None
+        children.add(child)
+    return children or None
 
 
 def retained_folders(root) -> dict[Path, list[Path]]:
     """``{kept folder: [markers or unreadable subtrees]}`` beneath a run root: a marker keeps only its own
-    folder (``_kept_folder``), and one at the top of ``root`` all of it (then ``root`` is a key)."""
+    folder (``_kept_folder``; a child marker in a basetemp keeps the test folders it names), and one at the top
+    of ``root`` all of it (then ``root`` is a key)."""
     root, kept = Path(root), {}
     for found in retention_markers(root):
+        marker = found if found.name == RETENTION_MARKER else None
         folder = found.parent if found.name == RETENTION_MARKER else found
-        kept.setdefault(_kept_folder(root, folder), []).append(found)
+        children = _selected_children(folder, marker)
+        if children:
+            for child in children:
+                kept.setdefault(child, []).append(found)
+        else:
+            kept.setdefault(_kept_folder(root, folder), []).append(found)
     return kept
 
 
 def kept_facts(kept) -> list[dict]:
-    """``retained_folders`` as a record: each kept path with each marker's first line."""
-    return [{"path": str(folder), "reasons": [marker_text(found).split("\n")[0] for found in markers]}
-            for folder, markers in kept.items()]
+    """``retained_folders`` as a record: each kept path with each marker's line for it, the one naming that folder
+    in a child marker, else the first."""
+    facts = []
+    for folder, markers in kept.items():
+        named = SELECTED_CHILD_REASON + folder.name + "/"
+        facts.append({"path": str(folder), "reasons": [
+            next((line for line in lines if line.startswith(named)), lines[0])
+            for lines in (marker_text(found).split("\n") for found in markers)]})
+    return facts
 
 
 def release_except_retained(root, kept, remove, *, declared_only=False) -> list[str]:
     """Remove what ``root`` holds beyond ``kept`` (``retained_folders``); the removed paths.
 
-    The caller proved its run's processes gone. ``remove`` takes a directory tree; links go as links,
-    never followed. ``declared_only`` leaves direct children no scratch declaration names: unknown
-    command data, links included. The folders on the way to a kept one stay, declared as they were."""
+    The caller proved its run's processes gone. ``remove`` takes a directory tree; links (``_linked``: a
+    symlink or a Windows junction) go as links, never entered, never read for a declaration. ``declared_only``
+    leaves direct children no scratch declaration names (``_declared_scratch``, an ordinary local file only):
+    unknown command data, a link for a declaration among them, and a direct child that is only on the way to a
+    deeper hold (what a hold beneath it protects gives no authority over its neighbours, #5072). The folders
+    on the way to a kept one stay, declared as they were, a link among them as it is; inside a declared child
+    the narrow release goes on. A declaration whose metadata cannot be read raises ``OSError`` there: an
+    unconfirmed declaration is no permission to release, and the release stops."""
     released: list[str] = []
     passed = {parent for folder in kept for parent in folder.parents}
 
     def release(directory: Path, top: bool) -> None:
         for entry in list(os.scandir(directory)):
-            path, is_dir = Path(entry.path), entry.is_dir(follow_symlinks=False)
-            if path in kept or entry.name == SCRATCH_MARKER:
+            path = Path(entry.path)
+            if path in kept or entry.name in (SCRATCH_MARKER, RETENTION_MARKER):
                 continue
+            linked = _linked(path)
+            is_dir = not linked and entry.is_dir(follow_symlinks=False)
+            if top and declared_only and not (is_dir and _declared_scratch(path / SCRATCH_MARKER)):
+                continue  # unknown command data or a linked declaration: nothing below it is this run's to release
             if path in passed:
-                release(path, False)
-            elif not (top and declared_only) or is_dir and (path / SCRATCH_MARKER).is_file():
                 if is_dir:
-                    remove(path)
-                else:
-                    os.unlink(path)
-                released.append(str(path))
+                    release(path, False)
+                continue
+            if is_dir:
+                remove(path)
+            else:
+                os.unlink(path)  # a file, or a link itself: where it leads is not this run's
+            released.append(str(path))
 
     if Path(root) not in kept:
         release(Path(root), True)
@@ -415,9 +615,12 @@ def scratch_retention(root, *, previous=None, classify=False) -> dict:
                 not relative or previous.get("identity") is not None
                 and _retention_identity(root / relative) == previous["identity"]):
             return previous
+    try:
+        declared = _declared_scratch(root / SCRATCH_MARKER)
+    except OSError:
+        declared = False  # unconfirmed: no permission to release, whatever a walk would find
     if (not classify or observed["root"] == "unreadable" or observed["declaration"] in (None, "unreadable")
-            or root.is_symlink() or not root.is_dir()
-            or (root / SCRATCH_MARKER).is_symlink() or not (root / SCRATCH_MARKER).is_file()):
+            or root.is_symlink() or not root.is_dir() or not declared):
         return {**empty, "retained": True}
     markers = retention_markers(root)
     if not markers:
@@ -427,8 +630,204 @@ def scratch_retention(root, *, previous=None, classify=False) -> dict:
             "identity": _retention_identity(marker), "retained": True}
 
 
+# The first words of a plain hold ``retain_selected_output`` writes: an explicit output's, not a process's; the
+# destination follows as spelled, on one line (``one_line``).
+SELECTED_OUTPUT_REASON = "explicit diagnostics remain inside scratch: "
+# The first words of a child marker's line, a kind of its own before any spelled word: it sits in the folder holding
+# a test's folder (its declared pytest basetemp, an undeclared one inside the run, or an outer test's basetemp
+# outside the run) and names that one entry as the folder lists it, so healthy siblings still go
+# (``selected_child_reason``). No plain hold, free text such as ``child=report`` or an older format reads as one; any
+# other line, an unreadable marker or a name that is not one real folder there keeps the whole folder
+# (``_selected_children``).
+SELECTED_CHILD_REASON = "explicit diagnostics keep the test folder "
+
+
+def one_line(text) -> str:
+    """TEXT as one marker line: each character a reader could break a line at or choke on (``str.splitlines``'
+    separators, NUL and other controls, a lone surrogate) written as its Python escape; a printable path, its
+    backslashes included, is unchanged."""
+    return "".join(char if char.isprintable() else repr(char)[1:-1] for char in str(text))
+
+
+def selected_child_reason(child, destination) -> str:
+    """A child marker's line: CHILD's name as its folder lists it (no folder name holds ``/``), then ``/ for`` and
+    DESTINATION on one line. ``ValueError`` for a name no such line can carry."""
+    name = Path(child).name
+    if name in ("", ".", "..") or not name.isprintable():
+        raise ValueError(f"no child marker names {name!r}")
+    return f"{SELECTED_CHILD_REASON}{name}/ for {one_line(destination)}"
+
+
+def _identity(path) -> tuple[int, int]:
+    seen = os.stat(path)
+    return seen.st_dev, seen.st_ino
+
+
+def _within(place_id, folder: Path):
+    """FOLDER's parts below the folder whose identity is PLACE_ID (``()`` for that folder itself), or None when
+    neither it nor an ancestor is that folder. By identity, so every spelling of one folder is placed alike: another
+    case on a case-insensitive volume, a linked ``/tmp``, a junction's ``\\\\?\\`` target."""
+    for depth, place in enumerate((folder, *folder.parents)):
+        if _identity(place) == place_id:
+            return folder.parts[len(folder.parts) - depth:]
+    return None
+
+
+def _linked(path) -> bool:
+    """Whether PATH, by its own lstat, is a link the OS follows by name: a symlink, or a Windows junction or other
+    name-surrogate reparse point (``delegate_named_evidence._linked_stat``); a deduplicated or cloud file is the
+    entry it is, and ``readlink`` refuses it. Absent: no link."""
+    try:
+        seen = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return _name_surrogate(seen)
+
+
+def _name_surrogate(seen) -> bool:
+    """Whether one ``os.lstat`` result SEEN is a link the OS follows by name, the one rule ``_linked`` and
+    ``_declared_scratch`` share: a symlink, or a Windows junction or other name-surrogate reparse point
+    (``delegate_named_evidence._linked_stat``); a deduplicated or cloud file is the entry it is."""
+    return seen.st_mode & 0o170000 == 0o120000 or bool(  # S_IFLNK
+        getattr(seen, "st_file_attributes", 0) & 0x400 and getattr(seen, "st_reparse_tag", 0) & 0x20000000)
+
+
+def _declared_scratch(path) -> bool:
+    """Whether PATH names one ordinary local scratch declaration (``SCRATCH_MARKER``) to read, count or update, by a
+    single lstat of its own: an absent name, a link (``_linked``: a symlink, or a Windows junction, whose target is
+    another tree's) and any other special point are no declaration of this tree's, and never permission to release
+    (#5072). Metadata that cannot be read is no answer at all: the ``OSError`` reaches the caller, so
+    ``retain_tree`` does not report a publication it could not make and no check reads an unreadable declaration
+    as an absent one."""
+    try:
+        seen = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # absent: no such name here
+    if _name_surrogate(seen):
+        return False  # where it leads is another tree's
+    return seen.st_mode & 0o170000 == 0o100000  # S_IFREG: one ordinary local file, and nothing else
+
+
+def _walk(spelled: Path):
+    """``(resolved, passed)`` for SPELLED as the OS reads it, a step at a time: each link read where it sits, a chain
+    of them included, and each ``..`` from the folder it leaves (Windows has already collapsed those by name,
+    ``retain_selected_output``). A component not there yet is read as written: nothing below it can be a link.
+    ``passed``: those folders, which a reader of SPELLED needs besides where it ends. ``RuntimeError`` on a loop."""
+    resolved, pending, passed, hops = Path(spelled.anchor), list(spelled.parts[1:]), [], 0
+    while pending:
+        name = pending.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            passed.append(resolved)
+            resolved = resolved.parent
+            continue
+        step = resolved / name
+        if not _linked(step):
+            resolved = step
+            continue
+        hops += 1
+        if hops > 40:
+            raise RuntimeError(f"too many links on the way to {spelled}")
+        passed.append(resolved)
+        text = Path(os.readlink(step))
+        resolved, pending = (Path(text.anchor), [*text.parts[1:], *pending]) if text.is_absolute() else (
+            resolved, [*text.parts, *pending])
+    return resolved, passed
+
+
+def _entry(folder: Path, place_id):
+    """FOLDER's own name for its one real directory whose identity is PLACE_ID, as FOLDER lists it; None for none,
+    several, or a name no marker line can carry."""
+    names = []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False) and _identity(entry.path) == place_id:
+                    names.append(entry.name)
+            except FileNotFoundError:
+                continue  # a sibling going meanwhile
+    return names[0] if len(names) == 1 and names[0].isprintable() else None
+
+
+def _selected_marks(root: Path, spelled: Path, active) -> dict:
+    """``{folder: None, or the one entry it names}``: the markers ``retain_selected_output`` writes for SPELLED."""
+    root_id = _identity(root)
+    active_id = _identity(active) if active is not None else None
+    away = active_id if active is not None and _within(root_id, active) is None else None
+    end, passed = _walk(spelled)  # an existing destination is walked itself: a link there is read too
+    report = _identity(end) if os.path.isdir(end) else None  # a report folder: all it holds goes with it
+    if report == root_id:
+        return {root: None}  # the run root itself selected
+    marks = {}
+    for index, folder in enumerate((end.parent, *passed)):  # first the folder holding what it reaches
+        while not os.path.isdir(folder) and folder != folder.parent:
+            folder = folder.parent
+        if report is not None and _within(report, folder) is not None:
+            continue
+        parts = _within(root_id, folder)
+        if parts is None:  # outside the run: only the outer test's folder, held from its basetemp
+            if away is not None and active.parent not in marks and (
+                    report == away or _within(away, folder) is not None):
+                marks[active.parent] = _entry(active.parent, away)
+            continue
+        places = [root.joinpath(*parts[:depth]) for depth in range(1, len(parts) + 1)]
+        if not parts or any(os.path.lexists(place / ".git") for place in places):
+            return {root: None}  # ROOT itself, or a folder in a checkout below it (a gate's candidate)
+        folder, named = places[-1], None
+        if not index and report is not None and len(parts) == _test_depth(root, parts) - 1:
+            named = _entry(folder, report)  # the report is a test's own folder: named, not the whole basetemp
+        elif not index and active_id is not None and report == active_id:
+            named = _entry(folder, active_id)  # ACTIVE itself, under a basetemp no declaration names
+        marks[folder] = None if folder in marks else named  # a folder on the way keeps all it holds
+    return marks
+
+
+def retain_selected_output(root, destination, *, active="") -> tuple[str, ...]:
+    """Keep an explicitly selected output DESTINATION (a report folder or file its producer writes later) that a
+    reader of its spelling reaches through the run root ROOT, or through ACTIVE, the shared run's active test folder
+    when it lies outside ROOT (an outer session's explicit ``--basetemp`` elsewhere,
+    ``tests/_test_folders.shared_active_folder``); the folders marked, none when it enters neither. A marker goes
+    into the folder holding what DESTINATION reaches (the nearest existing folder above it, or the folder of its
+    target) and into each folder where the spelling's way takes a link or ``..`` (``_walk``), never into the report
+    or anything in it; nothing is made at DESTINATION. In ROOT every layer that judges by what a folder holds then
+    keeps it: a test's own folder when the report is in it, whatever its basetemp (its passed siblings still go at
+    their teardown), else the direct child of ROOT holding it (``retained_folders``); an existing test folder that
+    is the report is held from its declared basetemp by a child marker naming it (``selected_child_reason``), and
+    from a basetemp inside ROOT that no declaration names when it is ACTIVE. ACTIVE, holding the report or being it,
+    is held so from its own basetemp, never by a file inside it. Inside is judged by directory identity, so every
+    spelling of a folder counts; links and ``..`` elsewhere hold nothing. ROOT itself, every sibling with it, when
+    such a folder is ROOT or in a checkout below it (a gate's candidate), or when the way cannot be read; also for
+    a folder that cannot take its marker. A plain reason starts with ``SELECTED_OUTPUT_REASON``, a child marker's
+    with ``SELECTED_CHILD_REASON``, each with the destination on one line (``one_line``); a test that needs the
+    report only until its end gives the session a run of its own (``owned_process_temp``), so nothing is kept.
+    ``OSError`` when any holder can be marked neither itself nor through the root: success is told only when all
+    are held."""
+    root = Path(root).resolve()
+    try:
+        # Windows collapses ``..`` by name before it opens anything; POSIX takes each from the folder it reaches.
+        spelled = Path(os.path.abspath(destination)) if os.name == "nt" else Path(destination).absolute()
+        marks = _selected_marks(root, spelled, Path(active) if active else None)
+    except (OSError, RuntimeError, ValueError):
+        marks = {root: None}
+    plain, marked, bare = SELECTED_OUTPUT_REASON + one_line(destination), set(), []
+    for folder, named in sorted(marks.items()):
+        reason = plain if named is None else selected_child_reason(folder / named, destination)
+        if retain_tree(folder, reason):
+            marked.add(folder)
+        elif root in marked or retain_tree(root, plain):
+            marked.add(root)
+        else:
+            bare.append(folder)
+    if bare and root not in marked:
+        raise OSError(f"cannot retain selected diagnostic destination: {sorted(bare)}")
+    return tuple(str(folder) for folder in sorted(marked))
+
+
 def retain_diagnostic_outputs(root, env, *, cwd=None) -> None:
-    """An explicit output inside this owner's scratch keeps that tree, not a dangling path."""
+    """An explicit output inside this owner's scratch keeps that tree, not a dangling path: the whole root, which
+    holds every such key at once, because a gate's direct children include its candidate checkout, where no marker
+    may go. A pytest session's own selected destination is narrower (``retain_selected_output``)."""
     root = Path(root).resolve()
     child_cwd = Path(cwd or Path.cwd())
     for key in DIAGNOSTIC_OUTPUT_KEYS:
@@ -467,8 +866,8 @@ def gate_root(*, evidence=None) -> Path:
     nested = owned_process_temp()
     if nested is not None:
         root = nested.resolve()  # its outer owner already holds and releases the entire allocation
-    else:
-        container = Path(tempfile.mkdtemp(prefix="obs-preflight-", dir=default_temp_parent())).resolve()
+    else:  # its former parent as ever, whatever Git tree holds it; the disk alternate only outside Git (disk_alternate)
+        container = bulky_temp_dir("obs-preflight-")
         identity = new_scratch_identity(container)
         write_scratch_marker(container, identity["nonce"])
         with (container / PREFLIGHT_OWNER_MARKER).open("xb") as stream:

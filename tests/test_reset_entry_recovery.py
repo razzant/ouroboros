@@ -6,13 +6,14 @@ the pool-never-started case supplies the actual empty census shape produced by `
 
 from __future__ import annotations
 
-import asyncio
 import json
 from types import SimpleNamespace
 
 import pytest
 
 from supervisor import queue, state, state_initialization
+from tests._shared import call_reset as _call
+from tests._shared import reset_request as _request
 
 
 @pytest.fixture
@@ -24,27 +25,6 @@ def root(tmp_path, monkeypatch):
     yield tmp_path
     state.init(prior_state)
     queue.init(prior_queue)
-
-
-def _request(root, body, *, path="/api/reset/v1", alive=True, restarts=None, with_callback=True):
-    async def payload():
-        return body
-
-    app_state = {
-        "drive_root": root,
-        "restart_consumer": SimpleNamespace(is_alive=lambda: alive),
-        "reset_launch_protection": lambda _root: "local",
-    }
-    if with_callback:
-        app_state["request_restart"] = lambda *, owner: restarts.append(owner) if restarts is not None else None
-    return SimpleNamespace(method="POST", json=payload, url=SimpleNamespace(path=path),
-                           app=SimpleNamespace(state=SimpleNamespace(**app_state)))
-
-
-def _call(request):
-    from ouroboros.gateway import control
-
-    return asyncio.run(control.api_reset(request))
 
 
 @pytest.mark.parametrize("body", [{}, {"confirm": "reset_all_data"}, None, "reset_all_data"])

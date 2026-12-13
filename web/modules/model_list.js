@@ -33,7 +33,7 @@ const NAMED_SOURCES = 2;
 
 // Words composed into lines the translation overlay leaves alone (they name models and sources): each is asked for
 // by its own code, the composed ones by their template. Words standing alone in the page are the overlay's.
-const payWords = (said) => tr(`model.pay.${said.lane}`, said.pay);
+const payWords = (said) => tr(`model.pay.${said.payKind || said.lane}`, said.pay);
 
 /** A route's facts in the owner's words: its source, how that source is paid, its window when one is known. */
 export function routeFacts(said) {

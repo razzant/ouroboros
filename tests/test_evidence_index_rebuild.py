@@ -1,6 +1,8 @@
 """The evidence index's one builder never holds the index lock while it parses and keeps a competing usable
-index; every access checks the cache's O(1) facts and writes it by its keys. An idle install recovers it through
-startup, a switch and maintenance, on the main root and a retained child."""
+index; every access checks the cache's O(1) facts and writes it by its keys. No body writes a pack any more: the
+packs here are written by the tests' legacy fixture, in the format the retired writer left. An idle install
+recovers the index through startup, a switch and the ``evidence_index`` maintenance job, on the main root and a
+retained child."""
 import contextlib
 import errno
 import hashlib
@@ -15,9 +17,12 @@ from contextlib import ExitStack, closing
 
 import pytest
 
-from ouroboros import (evidence_index_retry, evidence_packer, evidence_packs as packs, maintenance, maintenance_jobs,
-                       obligations, store, store_import, store_journal, store_switch)
+from ouroboros import (evidence_index_retry, evidence_packs as packs, maintenance, maintenance_jobs, obligations, store,
+                       store_import, store_journal, store_switch)
+from tests import _legacy_packs as legacy
 from tests._store_journal_shared import use_journal
+
+JOB, CHILD_INDEX = evidence_index_retry.NAME, evidence_index_retry.CHILD_INDEX
 
 
 @pytest.fixture(params=[(store.TIER_ENFORCED, "PERSIST"), (store.TIER_ENFORCED, "WAL"),
@@ -32,17 +37,22 @@ def root(tmp_path, monkeypatch, request):
 def _publish(root, task, generation=1):
     raw = f"retained checkpoint for {task}".encode()
     sha = hashlib.sha256(raw).hexdigest()
-    source = root / f"{task}.source"
-    source.write_bytes(raw)
-    return packs.write_pack(root, task, generation, [{
-        "sha256": sha, "kind": packs.CHECKPOINT, "size": len(raw), "source": source,
-        "path": (packs.CHECKPOINTS_REL / f"{task}-{sha}.md").as_posix(),
-    }])
+    return legacy.write_pack(root, task, generation, [
+        legacy.member(raw, path=(packs.CHECKPOINTS_REL / f"{task}-{sha}.md").as_posix())])
 
 
 def _tasks(root):
     with packs.open_index(root) as conn:
         return {row[0] for row in conn.execute("SELECT task_id FROM packs")}
+
+
+def _due(root, *, child=False):
+    """Whether the ordinary lane's look (``child``: the look of a child that runs anyway) finds the job due."""
+    return JOB in maintenance.due(root, lane="ordinary", child=child)
+
+
+def _members(root):
+    return obligations.members(root, CHILD_INDEX)
 
 
 @contextlib.contextmanager
@@ -148,7 +158,7 @@ def test_concurrent_winner_and_its_later_write_survive(root, monkeypatch):
 @pytest.mark.parametrize("tier", [store.TIER_ENFORCED, store.TIER_NAME], ids=["enforced", "name"])
 def test_a_rebuild_never_publishes_beside_the_replaced_file_s_journal(tmp_path, monkeypatch, tier):
     """A writer stopped between a generation's rows and COMMIT leaves the index's hot journal; the main file then
-    gone, the pass rebuilds from the sidecars, and the replaced file's journal must never roll back into the new
+    gone, the builder rebuilds from the sidecars, and the replaced file's journal must never roll back into the new
     one: it goes under the index lock before the new file takes the name, so both generations stay indexed and the
     blob reads by its sha alone. The ordinary rebuild and the competing winner keep their own tests above."""
     import pathlib
@@ -161,7 +171,7 @@ def test_a_rebuild_never_publishes_beside_the_replaced_file_s_journal(tmp_path, 
     packs.ensure_index(tmp_path)
     raw = b'"the second generation"'
     ref = _blob(tmp_path, raw)
-    pack, sidecar = packs.write_pack(tmp_path, "b", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+    pack, sidecar = legacy.write_pack(tmp_path, "b", 1, [legacy.member(raw, ref["kind"])])
     pathlib.Path(ref["path"]).unlink()  # only its pack holds it now
     index = packs.packs_dir(tmp_path) / packs.INDEX_NAME
     journal, hot, rows = index.with_name(index.name + "-journal"), tmp_path / "hot-journal", packs._index_rows
@@ -175,7 +185,7 @@ def test_a_rebuild_never_publishes_beside_the_replaced_file_s_journal(tmp_path, 
 
     monkeypatch.setattr(packs, "_index_rows", stopped)
     with pytest.raises(RuntimeError):
-        packs.index_upsert(tmp_path, pack, sidecar)
+        legacy.index(tmp_path, pack, sidecar)  # the rows a writer of an earlier body added to an existing index
     monkeypatch.setattr(packs, "_index_rows", rows)
     assert hot.read_bytes()[:8] == bytes.fromhex("d9d505f920a163d7")  # a hot journal: its pages reached the file
     index.unlink()
@@ -196,7 +206,7 @@ def _wal_index_with_b(tmp_path, monkeypatch):
     packs.ensure_index(tmp_path)
     raw = b'"the second generation"'
     ref = _blob(tmp_path, raw)
-    pack, sidecar = packs.write_pack(tmp_path, "b", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+    pack, sidecar = legacy.write_pack(tmp_path, "b", 1, [legacy.member(raw, ref["kind"])])
     pathlib.Path(ref["path"]).unlink()  # only its pack holds it now
     index = packs.packs_dir(tmp_path) / packs.INDEX_NAME
     return index, index.with_name(index.name + "-wal"), ref, raw, (pack, sidecar)
@@ -257,7 +267,7 @@ def test_a_stale_wal_beside_a_missing_index_never_rolls_into_the_rebuilt_one(tmp
     """The WAL of a writer killed before its checkpoint, its main file then gone: the pass rebuilds from the
     sidecars, and that WAL never rolls into the new file: every pack and member stays, the blob reads by its sha."""
     index, wal, ref, raw, (pack, sidecar) = _wal_index_with_b(tmp_path, monkeypatch)
-    packs.index_upsert(tmp_path, pack, sidecar)
+    legacy.index(tmp_path, pack, sidecar)
     _killed_before_checkpoint(index, wal, lambda conn: [conn.execute(f"DELETE FROM {table}") for table in ("members", "packs")])
     index.unlink()
     assert packs.index_owed(tmp_path) and packs.ensure_index(tmp_path)["sidecars"] == 2
@@ -317,43 +327,12 @@ def test_name_lock_wait_respects_budget_and_ordinary_wait_still_succeeds(root, m
     assert not thread.is_alive() and not failures
 
 
-def test_busy_upsert_keeps_existing_index_and_retries_successfully(root):
-    _publish(root, "first")
-    packs.ensure_index(root)
-    assert _tasks(root) == {"first"}
-    late_path, late = _publish(root, "late")
-    path = packs.packs_dir(root) / packs.INDEX_NAME
-    before = path.read_bytes(), store.file_identity(path)
-    with store.name_lock(root, packs.INDEX_LOCK_NAME, timeout_sec=0), store.acquisition_budget(0):
-        with pytest.raises(store.StoreBusy):
-            packs.index_upsert(root, late_path, late)
-    assert (path.read_bytes(), store.file_identity(path)) == before
-    packs.index_upsert(root, late_path, late)
-    assert _tasks(root) == {"first", "late"}
-
-
-def test_pack_publication_obeys_index_lock_and_leaves_its_generation_free(root):
-    """A pack and its sidecar publish under one hold of the index lock: a lock held past the wait
-    publishes neither (never a pack without its sidecar, no scratch left), so the retry takes the same
-    generation; a free lock publishes the pair as before."""
-    directory = packs.packs_dir(root)
-    with store.name_lock(root, packs.INDEX_LOCK_NAME, timeout_sec=0), store.acquisition_budget(0):
-        with pytest.raises(store.StoreBusy):
-            _publish(root, "first")
-    assert list(directory.iterdir()) == [] and list(packs._task_sidecar_names(root, "first")) == []
-    path, sidecar = _publish(root, "first")
-    assert sidecar["generation"] == 1 and sorted(p.name for p in directory.iterdir()) == ["first.members.json", "first.xz"]
-    packs.verify_pack(path, sidecar)
-    packs.ensure_index(root)
-    assert _tasks(root) == {"first"}
-
-
 def test_index_access_checks_o1_facts_never_the_whole_file(root, monkeypatch):
     """Writing the cache and reading it after another writer's commit run no whole-file check (each
     ran one ``PRAGMA quick_check`` before: the bytes this process had validated changed) and build
     nothing: the header names the tier, the meta row the schema, a damaged page its own SQLite error."""
     _publish(root, "first")
-    packs.ensure_index(root)  # the packing pass's builder leaves a cache
+    packs.ensure_index(root)  # the index job's builder leaves a cache
     index = packs.packs_dir(root) / packs.INDEX_NAME
     built, statements, connect = store.file_identity(index), [], store.connect
 
@@ -364,7 +343,7 @@ def test_index_access_checks_o1_facts_never_the_whole_file(root, monkeypatch):
 
     monkeypatch.setattr(store, "connect", traced)
     late_path, late = _publish(root, "late")
-    packs.index_upsert(root, late_path, late)
+    legacy.index(root, late_path, late)  # a write through ``open_index(write=True)``
     with contextlib.closing(store.connect(index, packs.index_tier(root))) as other:  # another process's commit
         with store.transaction(other, write=True):
             other.execute("INSERT OR REPLACE INTO swept VALUES ('elsewhere', '[]')")
@@ -378,9 +357,13 @@ def test_indexing_a_recorded_generation_again_is_keyed_and_restores_a_lost_membe
     """A generation is immutable, so its rows go in by their keys: indexing it again scans no table (a
     delete by task and generation scanned every member, whose key leads with the sha), refreshes the
     ``verified_at`` of its ``packs`` row, brings back a member row the cache lost and adds none twice."""
+    def index_again(path, sidecar):  # the keyed write the in-place repair uses (``_index_rows``)
+        with packs.open_index(root, write=True) as conn:
+            packs._index_rows(conn, path, sidecar)
+
     path, sidecar = _publish(root, "first")
-    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
-    packs.index_upsert(root, path, {**sidecar, "verified_at": "v1"})
+    packs.ensure_index(root)
+    index_again(path, {**sidecar, "verified_at": "v1"})
     index = packs.packs_dir(root) / packs.INDEX_NAME
     with contextlib.closing(store.connect(index, packs.index_tier(root))) as conn:
         with store.transaction(conn, write=True):
@@ -393,9 +376,9 @@ def test_indexing_a_recorded_generation_again_is_keyed_and_restores_a_lost_membe
         return conn
 
     monkeypatch.setattr(store, "connect", traced)
-    packs.index_upsert(root, path, {**sidecar, "verified_at": "v2"})
-    packs.index_upsert(root, path, {**sidecar, "verified_at": "v2"})
-    packs.index_upsert(root, path, sidecar)  # receipt recovery only, no new verification
+    index_again(path, {**sidecar, "verified_at": "v2"})
+    index_again(path, {**sidecar, "verified_at": "v2"})
+    index_again(path, sidecar)  # a repair by keys only, no new verification
     monkeypatch.setattr(store, "connect", connect)
     writes = [sql for sql in statements if sql.split()[0].upper() in {"INSERT", "DELETE", "UPDATE", "REPLACE"}]
     with contextlib.closing(store.connect(index, packs.index_tier(root))) as conn:
@@ -414,7 +397,7 @@ def test_valid_cache_avoids_sidecar_reads_and_an_open_never_rebuilds(root, monke
     with packs.open_index(root, wait_sec=0) as conn:
         assert conn.execute("SELECT count(*) FROM packs").fetchone()[0] == 1
     (packs.packs_dir(root) / packs.INDEX_NAME).unlink()
-    with pytest.raises(packs.EvidenceUnavailable, match="awaits the packing pass"):
+    with pytest.raises(packs.EvidenceUnavailable, match="awaits its rebuild by maintenance"):
         with packs.open_index(root, wait_sec=0):
             pytest.fail("missing index was opened")
     assert not (packs.packs_dir(root) / packs.INDEX_NAME).exists() and packs.index_owed(root)
@@ -422,13 +405,15 @@ def test_valid_cache_avoids_sidecar_reads_and_an_open_never_rebuilds(root, monke
 
 @pytest.mark.parametrize("failure", ["disk", "lock"])
 def test_maintenance_rebuild_defers_until_the_publication_blocker_moves(root, monkeypatch, failure):
+    """The ``evidence_index`` job's rebuild meets a full disk or a held index lock at its publication: its row keeps
+    the space or lock witness, the old file stays, and while that blocker is still observed (the disk not gained what
+    the build needs, the same lock) no look finds the job due and no run builds again; once it moves, one run does."""
+    store_import.ensure_current_store(root, with_children=False)
     _publish(root, "archived")
     index = packs.packs_dir(root) / packs.INDEX_NAME
     original = b"not an index; packs are still authoritative"
     index.write_bytes(original)
     (index.parent / packs.DAMAGED_MARK).touch()
-    terminal = evidence_packer.terminal_revision(root)
-    maintenance_jobs.record(root, "evidence_packing", terminal=terminal, census=terminal, quiet=True, pending=[])
     monkeypatch.setattr(packs, "_index_wait", lambda *_: 0)
     free, builds = [4 * 1024 * 1024], []
     original_usage, listing, replace = shutil.disk_usage, packs.list_sidecars, packs.replace_atomic
@@ -449,31 +434,31 @@ def test_maintenance_rebuild_defers_until_the_publication_blocker_moves(root, mo
         monkeypatch.setattr(packs, "list_sidecars", counted)
         monkeypatch.setattr(packs, "replace_atomic", publish)
         result = maintenance.run(root)
-        assert result["jobs"]["evidence_packing"]["state"] == "pending"
+        assert result["jobs"][JOB] == {"state": "done", "items": 0}
         assert index.read_bytes() == original and builds == [1]
-        # Another real maintenance pass can complete without unblocking packing.
+        # Another real maintenance pass can complete without unblocking the index job.
         maintenance_jobs.record(root, "sqlite_analyze", state="pending")
         assert maintenance.run_job(root, "sqlite_analyze")["state"] == "done"
-        assert "evidence_packing" not in maintenance.due(root)
-        assert maintenance.run_job(root, "evidence_packing") is None
+        assert not _due(root)
+        assert maintenance.run_job(root, JOB) is None
         assert builds == [1] and packs.index_owed(root)
-        row = maintenance_jobs.job(root, "evidence_packing")
-        assert row["census"] == terminal
+        row = maintenance_jobs.job(root, JOB)
+        assert row["retry"]["kind"] == {"disk": "space", "lock": "lock"}[failure]
         if failure == "disk":
-            assert row["index_retry"]["retry_free"] > free[0] + 31
+            assert row["retry"]["retry_free"] > free[0] + 31
             for jitter in (1, 11, -8, 27):
                 free[0] += jitter
                 for _ in range(3):
-                    assert "evidence_packing" not in maintenance.due(root, lane="packing")
-                    assert maintenance.run_job(root, "evidence_packing") is None
+                    assert not _due(root) and not _due(root, child=True)
+                    assert maintenance.run_job(root, JOB) is None
                 assert builds == [1]
 
     free[0] += 1024 * 1024
-    assert "evidence_packing" in maintenance.due(root)
-    assert maintenance.run_job(root, "evidence_packing")["state"] == "done"
+    assert _due(root)
+    assert maintenance.run_job(root, JOB)["state"] == "done"
     assert builds == [1, 1] and _tasks(root) == {"archived"}
-    assert evidence_packer.terminal_revision(root) == terminal
-    assert "evidence_packing" not in maintenance.due(root)
+    assert not maintenance_jobs.job(root, JOB).get("retry") and not packs.index_owed(root)
+    assert not _due(root)
 
 
 @pytest.mark.parametrize("lifecycle", ["boot", "switch"])
@@ -542,6 +527,7 @@ def test_a_switch_hands_off_past_an_index_it_cannot_demote_and_owes_its_rebuild(
 
 
 def test_a_space_witness_measures_the_failure_and_holds_only_beside_the_index_it_left(root, monkeypatch):
+    store_import.ensure_current_store(root, with_children=False)
     _publish(root, "kept")
     packs.ensure_index(root)
     index = packs.packs_dir(root) / packs.INDEX_NAME
@@ -565,70 +551,14 @@ def test_a_space_witness_measures_the_failure_and_holds_only_beside_the_index_it
     assert retry["free"] == 4096 and 4096 < retry["retry_free"] < 4096 + 1024**2
     assert packs.index_owed(root)  # the debt outlives the process that failed
     free[0] = retry["retry_free"] - 1
-    assert packs.index_retry_blocked(root, retry)
+    assert not evidence_index_retry.due(root, {"retry": retry}, {}, False)  # the job's row holds this witness
     free[0] = 10 * 1024**3 - 1024**2  # less than before the build, more than it needs
-    assert not packs.index_retry_blocked(root, retry)
+    assert evidence_index_retry.due(root, {"retry": retry}, {}, False)
 
     monkeypatch.setattr(packs, "replace_atomic", replace)
     assert packs.ensure_index(root)["sidecars"] == 1 and not packs.index_owed(root)
-    free[0] = 4096  # full again; the pass that rebuilt was killed before its row cleared the witness
-    assert not packs.index_retry_blocked(root, retry)  # the index it measured beside is gone
-    (root / "observability/calls/waiting").mkdir(parents=True)
-    row = {"index_retry": retry, "quiet": False, "packet_reader_backfill": True}
-    assert maintenance._packing_due(root, row, {"revision": None}, child=False)
-
-
-def test_the_pass_owes_a_refused_write_once_and_never_rebuilds_per_pack(root, monkeypatch):
-    _publish(root, "first")
-    packs.ensure_index(root)
-    (packs.packs_dir(root) / packs.DAMAGED_MARK).touch()
-    with monkeypatch.context() as patch:
-        patch.setattr(packs, "list_sidecars", lambda *_a, **_kw: pytest.fail("the pass rebuilt per pack"))
-        path, sidecar = _publish(root, "second")
-        packs.index_upsert(root, path, sidecar)  # owed: no rows, no rebuild, no error
-    assert packs.index_owed(root)
-    assert packs.ensure_index(root)["sidecars"] == 2 and _tasks(root) == {"first", "second"}
-
-
-def test_only_a_confirmed_debt_counts_as_written_and_the_cache_is_never_removed_for_it(root, monkeypatch):
-    """The pass's writer owes a rebuild only for SQLite's damage verdict, and only once its mark is confirmed; a full
-    cache is no debt: the write raises (the caller keeps its receipt), unmarked, every earlier row still answering."""
-    _publish(root, "first")
-    packs.ensure_index(root)
-    index = packs.packs_dir(root) / packs.INDEX_NAME
-    path, sidecar = _publish(root, "second")
-
-    def refused(error):
-        def write(*_args):
-            raise error
-        return write
-
-    for error in (sqlite3.IntegrityError("UNIQUE constraint failed"), sqlite3.OperationalError("database or disk is full")):
-        with monkeypatch.context() as patch:  # any other failure, a full cache among them, is raised and owes nothing
-            patch.setattr(packs, "_index_rows", refused(error))
-            before = index.read_bytes()
-            with pytest.raises(type(error)):
-                packs.index_upsert(root, path, sidecar)
-        assert index.read_bytes() == before and not packs.index_owed(root) and _tasks(root) == {"first"}
-    touch = pathlib.Path.touch
-
-    def read_only(self, *args, **kwargs):
-        if self.name == packs.DAMAGED_MARK:
-            raise PermissionError(13, "read-only volume")
-        return touch(self, *args, **kwargs)
-
-    damaged = sqlite3.DatabaseError("database disk image is malformed")
-    with monkeypatch.context() as patch:  # damaged, but the debt cannot be confirmed: raised, the cache kept
-        patch.setattr(packs, "_index_rows", refused(damaged))
-        patch.setattr(pathlib.Path, "touch", read_only)
-        before = index.read_bytes()
-        with pytest.raises(sqlite3.DatabaseError):
-            packs.index_upsert(root, path, sidecar)
-        assert index.read_bytes() == before and not packs.index_owed(root)
-    with monkeypatch.context() as patch:
-        patch.setattr(packs, "_index_rows", refused(damaged))
-        packs.index_upsert(root, path, sidecar)
-    assert packs.index_owed(root) and index.exists()
+    free[0] = 4096  # full again; the run that rebuilt was killed before its row cleared the witness
+    assert evidence_index_retry.due(root, {"retry": retry}, {}, False)  # the index it measured beside is gone
 
 
 def test_a_marked_index_answers_no_read_by_sha_alone_while_the_task_s_own_sidecars_do(root):
@@ -636,7 +566,7 @@ def test_a_marked_index_answers_no_read_by_sha_alone_while_the_task_s_own_sideca
 
     raw = b'"marked"'
     ref = _blob(root, raw)
-    packs.write_pack(root, "t", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+    legacy.write_pack(root, "t", 1, [legacy.member(raw, ref["kind"])])
     packs.ensure_index(root)
     pathlib.Path(ref["path"]).unlink()
     assert packs.blob_bytes(root, ref) == raw
@@ -658,30 +588,23 @@ def _owed_child(tmp_path):
     return child
 
 
-def test_boot_records_an_owed_child_index_and_the_parent_lane_rebuilds_it_at_that_address(tmp_path, monkeypatch):
+def test_boot_records_an_owed_child_index_and_the_job_rebuilds_it_at_that_address(tmp_path):
     child = _owed_child(tmp_path)
-    assert set(obligations.members(tmp_path, evidence_packer.CHILD_INDEX)) == {"state/headless_tasks/child/data"}
-    assert evidence_packer.child_index_due(tmp_path) and not packs.index_owed(tmp_path)
-    assert maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
+    assert set(_members(tmp_path)) == {"state/headless_tasks/child/data"}
+    assert evidence_index_retry.due(tmp_path, {}, {}, False) and not packs.index_owed(tmp_path)
+    assert _due(tmp_path)
     with pytest.raises(packs.EvidenceUnavailable):
         _tasks(child)
-    claimed, lock = [], store.name_lock
-
-    def name_lock(drive, name, **kwargs):
-        if name == "packs_sweep.lock":
-            claimed.append(pathlib.Path(drive).resolve())
-        return lock(drive, name, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(store, "name_lock", name_lock)
-        assert maintenance.run(tmp_path, lane="packing")["jobs"]["evidence_packing"]["state"] == "done"
-    assert claimed == [tmp_path.resolve(), child.resolve()]  # the parent gets its turn before the child backlog
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}
     assert _tasks(child) == {"kept"} and not packs.index_owed(child)
-    assert not evidence_packer.child_index_due(tmp_path)
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    assert not evidence_index_retry.due(tmp_path, {}, {}, False) and not _due(tmp_path)
+    assert not _members(tmp_path)
 
 
-def test_a_child_s_own_packer_holds_its_record_and_an_unrecognized_address_owes_nothing(tmp_path, monkeypatch):
+def test_an_address_that_names_no_own_child_is_retired_and_nothing_is_read_there(tmp_path, monkeypatch):
+    """A recorded address is accepted as a chain of own child layouts before anything is read there, its witness
+    included: an address outside the root, absolute, not a drive or through a link is due only to be retired, and the
+    run retires it with nothing created where it points; the proven child beside them is rebuilt."""
     child = _owed_child(tmp_path)
     outside = tmp_path / "elsewhere"
     (outside / "data" / packs.PACKS_REL).mkdir(parents=True)
@@ -692,42 +615,47 @@ def test_a_child_s_own_packer_holds_its_record_and_an_unrecognized_address_owes_
         foreign.append("state/headless_tasks/linked/data")
     witness = {"retry": {"kind": "space", "device": 1, "free": 1, "retry_free": 2, "index": None}}
     for address in foreign:
-        obligations.add(tmp_path, evidence_packer.CHILD_INDEX, address, witness)
-    folder = evidence_index_retry.file_identity(packs.packs_dir(child))
+        obligations.add(tmp_path, CHILD_INDEX, address, witness)
     address = "state/headless_tasks/child/data"
-    obligations.add(tmp_path, evidence_packer.CHILD_INDEX, address, {"retry": {"kind": "fault", "folder": folder}})
+    obligations.add(tmp_path, CHILD_INDEX, address, {"retry": {"kind": "fault", "class": "Kept"}})
+    accepted, owed = {tmp_path.resolve(), child.resolve()}, packs.index_owed
+
+    def looked(drive):
+        assert pathlib.Path(drive).resolve() in accepted, f"read an unaccepted address: {drive}"
+        return owed(drive)
+
     with monkeypatch.context() as patch:  # an address is accepted before anything is read there, its witness included
-        patch.setattr(packs, "index_retry_blocked", lambda drive, _retry: pytest.fail(f"read an unaccepted address: {drive}"))
-        assert evidence_packer.child_index_due(tmp_path)  # the proven child is held: the others are due, to be retired
-    obligations.add(tmp_path, evidence_packer.CHILD_INDEX, address, {})
-    with store.name_lock(child, "packs_sweep.lock", timeout_sec=0):
-        assert evidence_packer.repair_children(tmp_path) == 0
-        assert set(obligations.members(tmp_path, evidence_packer.CHILD_INDEX)) == {"state/headless_tasks/child/data"}
-        assert not evidence_packer.child_index_due(tmp_path)  # held by the child's own packer
-        assert packs.index_owed(child) and not list((outside / "data" / packs.PACKS_REL).iterdir())
-    assert evidence_packer.child_index_due(tmp_path)
-    assert evidence_packer.repair_children(tmp_path) == 1 and _tasks(child) == {"kept"}
+        patch.setattr(packs, "index_owed", looked)
+        patch.setattr(evidence_index_retry, "blocked", lambda *_a, **_kw: pytest.fail("a space witness was read"))
+        assert evidence_index_retry.due(tmp_path, {}, {}, False)  # the proven child is held: the others are due
+        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}
+    assert not _members(tmp_path) and _tasks(child) == {"kept"}
+    assert not list((outside / "data" / packs.PACKS_REL).iterdir())
+    assert not evidence_index_retry.due(tmp_path, {}, {}, False)
 
 
 def test_a_child_that_cannot_be_opened_now_keeps_its_record_and_starts_nothing(tmp_path, monkeypatch):
-    """A refusal is unknown, never absence: the debt stays as it was, no pass is spawned for it, and the first look
+    """A refusal is unknown, never absence: the debt stays as it was, no run is started for it, and the first look
     that can open the layout returns it. A layout proven gone owes nothing."""
     from ouroboros import confined_files
 
     child = _owed_child(tmp_path)
-    owed = obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    owed = _members(tmp_path)
     with monkeypatch.context() as patch:
         def refused(*_args, **_kwargs):
             raise PermissionError(13, "not now")
 
         patch.setattr(confined_files, "confined_directory", refused)
-        assert not evidence_packer.child_index_due(tmp_path)
-        assert evidence_packer.repair_children(tmp_path) == 0
-    assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX) == owed and packs.index_owed(child)
-    assert evidence_packer.child_index_due(tmp_path)
+        assert not evidence_index_retry.due(tmp_path, {}, {}, False)
+        assert not evidence_index_retry.due(tmp_path, {}, {}, True)
+        assert maintenance.run_job(tmp_path, JOB) is None
+        assert evidence_index_retry.run(tmp_path, lambda: False) == {"state": "done", "items": 0}
+    assert _members(tmp_path) == owed and packs.index_owed(child)
+    assert evidence_index_retry.due(tmp_path, {}, {}, False)
     child.rename(tmp_path / "gone")
-    assert evidence_packer.child_index_due(tmp_path) and evidence_packer.repair_children(tmp_path) == 0
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    assert evidence_index_retry.due(tmp_path, {}, {}, False)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
+    assert not _members(tmp_path) and not evidence_index_retry.due(tmp_path, {}, {}, False)
 
 
 def test_boot_records_a_child_through_any_spelling_of_the_root(tmp_path):
@@ -742,7 +670,9 @@ def test_boot_records_a_child_through_any_spelling_of_the_root(tmp_path):
     except (OSError, NotImplementedError):
         pytest.skip("links are unavailable here")
     store_journal.prepare_children(alias)
-    assert set(obligations.members(root, evidence_packer.CHILD_INDEX)) == {"state/headless_tasks/child/data"}
+    assert set(_members(root)) == {"state/headless_tasks/child/data"}
+    assert maintenance.run_job(alias, JOB)["state"] == "done"  # the job at that address, through the same spelling
+    assert _tasks(child) == {"kept"} and not packs.index_owed(child) and not _members(root)
 
 
 def test_first_sha_lookup_enrolls_child_old_schema_without_reboot(tmp_path, monkeypatch):
@@ -756,43 +686,49 @@ def test_first_sha_lookup_enrolls_child_old_schema_without_reboot(tmp_path, monk
             store_import.ensure_current_store(drive, with_children=False)
         raw = b"sha-only predecessor read"
         ref = _blob(child, raw, kind="txt")
-        packs.write_pack(child, "entry", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+        legacy.write_pack(child, "entry", 1, [legacy.member(raw, "txt")])
         packs.ensure_index(child)
         pathlib.Path(ref["path"]).unlink()
         with packs.open_index(child, write=True) as conn:
             conn.execute("UPDATE meta SET value='0' WHERE key='schema_version'")
         store_journal.prepare_children(tmp_path)
-        assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+        assert not _members(tmp_path)
         with monkeypatch.context() as patch:
             patch.setattr(packs, "ensure_index", lambda *_a: pytest.fail("reader rebuilt the index"))
             for _ in range(2):
                 with pytest.raises(packs.EvidenceUnavailable):
                     packs.blob_bytes(tmp_path, ref)
-                assert set(obligations.members(tmp_path, evidence_packer.CHILD_INDEX)) == {"state/headless_tasks/child/data"}
-        assert evidence_packer.repair_children(tmp_path) == 1 and packs.blob_bytes(tmp_path, ref) == raw
-        assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+                assert set(_members(tmp_path)) == {"state/headless_tasks/child/data"}
+        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}
+        assert packs.blob_bytes(tmp_path, ref) == raw and not _members(tmp_path)
 
 
-def test_transient_child_rebuild_fault_returns_on_reconcile_with_no_directory_change(tmp_path, monkeypatch):
+def test_transient_child_rebuild_fault_returns_on_a_running_child_s_look_with_no_directory_change(tmp_path,
+                                                                                                  monkeypatch):
+    """A child's rebuild that fails for a transient cause keeps a fault witness on its record: the ordinary look
+    starts nothing for it alone, the look of a child that runs anyway (``child=True``) retries it."""
     child = _owed_child(tmp_path)
+    address = "state/headless_tasks/child/data"
     before = evidence_index_retry.file_identity(packs.packs_dir(child))
     with monkeypatch.context() as patch:
         def failed(drive):
             assert drive == child
             raise PermissionError("the file is open")
         patch.setattr(packs, "ensure_index", failed)
-        assert evidence_packer.repair_children(tmp_path) == 0
+        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
     assert before == evidence_index_retry.file_identity(packs.packs_dir(child))
-    assert not evidence_packer.child_index_due(tmp_path)
-    assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == ["evidence_packing"]
-    assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done" and _tasks(child) == {"kept"}
+    assert _members(tmp_path)[address] == {"retry": {"kind": "fault", "class": "PermissionError"}}
+    assert not evidence_index_retry.due(tmp_path, {}, {}, False) and not _due(tmp_path)
+    assert evidence_index_retry.due(tmp_path, {}, {}, True) and _due(tmp_path, child=True)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1} and _tasks(child) == {"kept"}
+    assert not _members(tmp_path)
 
 
 def test_a_record_of_unread_sidecars_that_cannot_be_read_now_is_a_fault_never_none(tmp_path, monkeypatch):
-    """After a child's rebuild the repair reads what the new index records unread (``sidecar_retry``). An index that
+    """After a child's rebuild the job reads what the new index records unread (``_missing``). An index that
     cannot answer now is a fault witness, never "none": the child's record stays, held from the ordinary look and
-    asked again at the retry look, which retires it once the index answers. An index owed its rebuild (the mark) is
-    that debt, never this witness."""
+    asked again at the look of a running child, which retires it once the index answers. An index owed its rebuild
+    (the mark) is that debt, never this witness."""
     child, address = _owed_child(tmp_path), "state/headless_tasks/child/data"
     fault, real = {"kind": "fault", "class": "OperationalError"}, packs.open_index
 
@@ -805,142 +741,36 @@ def test_a_record_of_unread_sidecars_that_cannot_be_read_now_is_a_fault_never_no
 
     with monkeypatch.context() as patch:
         patch.setattr(packs, "open_index", refused)
-        assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "pending"  # the child's record waits
-        assert evidence_packer.sidecar_retry(child) == fault
+        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}  # rebuilt; its record waits
+        assert evidence_index_retry._missing(child) == fault
         (packs.packs_dir(child) / packs.DAMAGED_MARK).touch()
-        assert evidence_packer.sidecar_retry(child) is None
+        assert evidence_index_retry._missing(child) is None
         (packs.packs_dir(child) / packs.DAMAGED_MARK).unlink()
-    assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[address] == {"retry": fault}
+    assert _members(tmp_path)[address] == {"retry": fault}
     assert _tasks(child) == {"kept"} and not packs.index_owed(child)
     assert evidence_index_retry.sidecars_read(packs.packs_dir(child), fault, packs.read_sidecar)
-    assert not evidence_packer.child_index_due(tmp_path) and evidence_packer.child_index_due(tmp_path, retry_fault=True)
-    assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == ["evidence_packing"]
-    assert maintenance.run_job(tmp_path, "evidence_packing", retry=True)["state"] == "done"
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    assert not evidence_index_retry.due(tmp_path, {}, {}, False) and evidence_index_retry.due(tmp_path, {}, {}, True)
+    assert not _due(tmp_path) and _due(tmp_path, child=True)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
+    assert not _members(tmp_path)
 
 
-@pytest.mark.parametrize("stopped", [False, True], ids=["repaired", "stopped"])
-def test_a_failed_parent_pass_still_repairs_its_children_and_keeps_its_error_and_owner(tmp_path, monkeypatch, stopped):
-    """The parent's pass fails before its census: its retained children's indexes are repaired all the same, after
-    the parent's claim, while the row still says ``running``, unless Stop came (the record then waits as it was); the
-    row then ends ``pending`` with the parent's error, which is the one raised. Only the runner that owns a
-    ``running`` row publishes its end."""
-    child, stop, seen = _owed_child(tmp_path), [False], []
-    repair = evidence_packer.repair_children
-
-    def failed(*_args, **_kwargs):
-        stop[0] = stopped
-        raise OSError(5, "parent pass failed")
-
-    def repairing(root, should_stop=None):
-        seen.append(maintenance_jobs.job(root, "evidence_packing")["state"])
-        return repair(root, should_stop)
-
-    monkeypatch.setattr(evidence_packer, "prepare_sweep", failed)
-    monkeypatch.setattr(evidence_packer, "repair_children", repairing)
-    with pytest.raises(OSError, match="parent pass failed"):
-        maintenance.run_job(tmp_path, "evidence_packing", should_stop=lambda: stop[0])
-    row = maintenance_jobs.job(tmp_path, "evidence_packing")
-    assert (row["state"], row["last_error"]["class"]) == ("pending", "OSError")
-    assert seen == ([] if stopped else ["running"]) and packs.index_owed(child) is stopped
-    assert bool(obligations.members(tmp_path, evidence_packer.CHILD_INDEX)) is stopped
-    maintenance_jobs.record(tmp_path, "evidence_packing", state="running", runner={"pid": 1, "birth": "another"})
-    assert not maintenance_jobs.finish_runner(tmp_path, "evidence_packing", {"pid": os.getpid(), "birth": "mine"}, "done")
-    assert maintenance_jobs.job(tmp_path, "evidence_packing")["state"] == "running"
-
-
-@pytest.mark.parametrize("stop_at", ["between", "during", "after"])
-def test_stop_does_not_mark_archives_done_before_the_child_index(tmp_path, monkeypatch, stop_at):
-    from ouroboros.storage_removers import place_removers
-
-    child, stopped = _owed_child(tmp_path), False
-    name = "evidence_packing"
-    packing_pass, repair = maintenance._packing_pass, evidence_packer.repair_children
-
-    def parent_finished(*args):
-        nonlocal stopped
-        result = packing_pass(*args)
-        assert result["state"] == "done"
-        stopped = stop_at == "between"
-        return result
-
-    def repairing(root, stop):
-        nonlocal stopped
-        stopped = stop_at == "during"
-        rebuilt = repair(root, stop)
-        stopped = True
-        return rebuilt
-
-    def archives_state():
-        return next(item["state"] for item in place_removers(tmp_path, engine=False)["archives"] if item["id"] == name)
-
-    expected = "done" if stop_at == "after" else "pending"
-    with monkeypatch.context() as patch:
-        patch.setattr(maintenance, "_packing_pass", parent_finished)
-        patch.setattr(evidence_packer, "repair_children", repairing)
-        assert maintenance.run_job(tmp_path, name, should_stop=lambda: stopped)["state"] == expected
-    assert archives_state() == expected
-    row = maintenance_jobs.job(tmp_path, name)
-    assert row["census"] == row["terminal"] and row["cursor"] is None
-    if expected == "pending":
-        assert packs.index_owed(child) and maintenance.due(tmp_path, lane="packing") == [name]
-        assert maintenance.run_job(tmp_path, name)["state"] == "done"
-    assert archives_state() == "done" and _tasks(child) == {"kept"}
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-
-
-def test_held_child_keeps_the_completed_parent_pass_pending_without_stop(tmp_path):
-    from ouroboros.server_liveness import job_facts
-    from ouroboros.storage_removers import place_removers
-
-    child, name = _owed_child(tmp_path), "evidence_packing"
-    with store.name_lock(child, "packs_sweep.lock", timeout_sec=0):
-        assert maintenance.run_job(tmp_path, name)["state"] == "pending"
-        row = maintenance_jobs.job(tmp_path, name)
-        assert row["census"] == row["terminal"] and row["cursor"] is None
-        assert job_facts(tmp_path)[name]["state"] == "pending"
-        assert next(item["state"] for item in place_removers(tmp_path, engine=False)["archives"]
-                    if item["id"] == name) == "pending"
-        assert maintenance.due(tmp_path, lane="packing") == []
-    assert maintenance.due(tmp_path, lane="packing") == [name]
-    assert maintenance.run_job(tmp_path, name)["state"] == "done" and _tasks(child) == {"kept"}
-
-
-def test_a_runner_that_lost_its_row_while_repairing_leaves_the_later_runner_s_row_as_that_runner_wrote_it(tmp_path,
-                                                                                                         monkeypatch):
-    """The parent's error is written while its own claim holds, never after: a later runner that takes the claim and
-    the row while this one repairs its children (its pass forgets the row's ``last_error`` and says ``running`` as its
-    own) keeps that row as it wrote it, neither given this runner's error nor ended by it; the error is still raised."""
-    _owed_child(tmp_path)
-    later, claims, write = {"pid": 1, "birth": "later"}, [], maintenance._last_error
-
-    def failed(*_args, **_kwargs):
-        raise OSError(5, "parent pass failed")
-
-    def recorded(root, name, exc):
-        claims.append((pathlib.Path(root) / "state" / "packs_sweep.lock").exists())
-        write(root, name, exc)
-
-    def taken(root, should_stop=None):
-        with evidence_packer.claim_sweep(root), store.open_store(root, write=True) as txn:
-            maintenance_jobs.forget_in(txn, "evidence_packing", "last_error")
-            maintenance_jobs.record_in(txn, "evidence_packing", state="running", runner=later)
-
-    monkeypatch.setattr(evidence_packer, "prepare_sweep", failed)
-    monkeypatch.setattr(maintenance, "_last_error", recorded)
-    monkeypatch.setattr(evidence_packer, "repair_children", taken)
-    with pytest.raises(OSError, match="parent pass failed"):
-        maintenance.run_job(tmp_path, "evidence_packing")
-    row = maintenance_jobs.job(tmp_path, "evidence_packing")
-    assert claims == [True] and (row["state"], row["runner"]) == ("running", later) and "last_error" not in row
+def test_stop_leaves_the_recorded_children_pending_for_the_next_run(tmp_path):
+    """Stop before a recorded child is rebuilt leaves its record and its debt as they were: the run is pending, the
+    next look is due and the next run rebuilds it."""
+    child, address = _owed_child(tmp_path), "state/headless_tasks/child/data"
+    assert maintenance.run_job(tmp_path, JOB, should_stop=lambda: True) == {"state": "pending", "items": 0}
+    assert _members(tmp_path) == {address: {}} and packs.index_owed(child) and _due(tmp_path)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}
+    assert _tasks(child) == {"kept"} and not _members(tmp_path) and not _due(tmp_path)
 
 
 @pytest.mark.parametrize("unusable", ["format", "meta"])
 def test_an_index_whose_own_header_or_meta_refuses_the_read_is_rebuilt_with_no_mark_before_it(tmp_path, monkeypatch,
                                                                                                unusable):
     """A file whose own header or meta refuses the O(1) read (a schema format number no SQLite reads, a meta table
-    without its key and value) is not this schema: the pass's builder rebuilds it from the sidecars with no mark left
-    before it, while a reader marks it and answers unavailable and the pass's writer owes it, neither rebuilding. An
+    without its key and value) is not this schema: the index job's builder rebuilds it from the sidecars with no mark
+    left before it, while a reader marks it and answers unavailable, never rebuilding. An
     I/O error or a refused open at that read proves nothing of the file: a read by sha alone is ``unreadable``, never
     ``damaged``, and marks nothing, yet a builder that cannot open it finds its way back to a working index: it
     rebuilds from the sidecars and replaces the file, marking nothing for that unknown."""
@@ -950,7 +780,7 @@ def test_an_index_whose_own_header_or_meta_refuses_the_read_is_rebuilt_with_no_m
     monkeypatch.setattr(packs, "index_tier", lambda _root: store.TIER_ENFORCED)
     raw = b'"kept bytes"'
     ref = _blob(tmp_path, raw)
-    pack, sidecar = packs.write_pack(tmp_path, "kept", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+    legacy.write_pack(tmp_path, "kept", 1, [legacy.member(raw, ref["kind"])])
     pathlib.Path(ref["path"]).unlink()  # only its pack holds it now
     packs.ensure_index(tmp_path)
     index, mark = packs.packs_dir(tmp_path) / packs.INDEX_NAME, packs.packs_dir(tmp_path) / packs.DAMAGED_MARK
@@ -986,9 +816,6 @@ def test_an_index_whose_own_header_or_meta_refuses_the_read_is_rebuilt_with_no_m
     with pytest.raises(packs.EvidenceUnavailable) as owed:  # a reader: unavailable and owed, never its own rebuild
         packs.blob_bytes(tmp_path, ref)
     assert owed.value.reason == "damaged" and mark.exists() and index.read_bytes() == spoiled
-    mark.unlink()
-    packs.index_upsert(tmp_path, pack, sidecar)  # the pass's writer: owed durably, nothing raised
-    assert mark.exists() and index.read_bytes() == spoiled
 
 
 def test_a_sidecar_a_rebuild_could_not_read_is_repaired_by_its_keys_once_it_reads(root, monkeypatch):
@@ -1021,19 +848,19 @@ def test_a_sidecar_a_rebuild_could_not_read_is_repaired_by_its_keys_once_it_read
 
 
 def test_a_child_settled_to_the_trash_before_its_custody_is_taken_is_never_recreated(tmp_path, monkeypatch):
-    """Settlement moves a drive only under its owner's custody lock: the repair takes it without waiting (a held
-    one defers the child to the reconcile look) and accepts the address again under it, so a drive moved in
-    between is retired with its record and nothing, ``state/`` included, appears where it was."""
+    """Settlement moves a drive only under its owner's custody lock: the job takes it without waiting (a held one
+    leaves a fault witness for the look of a running child) and accepts the address again under it, so a drive moved
+    in between is retired with its record and nothing, ``state/`` included, appears where it was."""
     from ouroboros import task_custody
 
     child = _owed_child(tmp_path)
     address = "state/headless_tasks/child/data"
     with task_custody.task_custody_lock(tmp_path, "child", timeout_sec=0) as held:
         assert held
-        assert evidence_packer.repair_children(tmp_path) == 0
-    assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[address]["retry"]["class"] == "CustodyBusy"
-    assert packs.index_owed(child) and not evidence_packer.child_index_due(tmp_path)
-    assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == ["evidence_packing"]
+        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
+    assert _members(tmp_path)[address]["retry"]["class"] == "CustodyBusy"
+    assert packs.index_owed(child) and not evidence_index_retry.due(tmp_path, {}, {}, False)
+    assert _due(tmp_path, child=True)
     trash, real = tmp_path / ".trash" / "child-settled", task_custody.task_custody_lock
 
     def settled_first(parent, owner, **kwargs):
@@ -1043,8 +870,8 @@ def test_a_child_settled_to_the_trash_before_its_custody_is_taken_is_never_recre
         return real(parent, owner, **kwargs)
 
     monkeypatch.setattr(task_custody, "task_custody_lock", settled_first)
-    assert evidence_packer.repair_children(tmp_path) == 0
-    assert not child.parent.exists() and not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
+    assert not child.parent.exists() and not _members(tmp_path)
     assert not [path.name for path in (trash / "data" / "state").iterdir() if path.name.startswith("packs_")]
     assert packs.index_owed(trash / "data")  # the moved drive was not rebuilt either: nothing was opened there
 
@@ -1068,7 +895,7 @@ def test_boot_owes_an_index_of_another_lock_tier_whatever_its_journal_and_reader
                 (packs.packs_dir(drive) / packs.INDEX_NAME).unlink(missing_ok=True)
                 raw = f"{journal} bytes of {drive.name}".encode()
                 refs[drive] = (_blob(drive, raw, kind="txt"), raw)
-                packs.write_pack(drive, f"t-{journal}", 1, [{k: refs[drive][0][k] for k in ("sha256", "kind", "size")}])
+                legacy.write_pack(drive, f"t-{journal}", 1, [legacy.member(raw, "txt")])
                 packs.ensure_index(drive)
                 pathlib.Path(refs[drive][0]["path"]).unlink()
             if journal == "WAL":
@@ -1082,15 +909,16 @@ def test_boot_owes_an_index_of_another_lock_tier_whatever_its_journal_and_reader
                 with pytest.raises(packs.EvidenceUnavailable) as raised:
                     packs._indexed_placements(drive, "SELECT 1", ())
                 assert raised.value.reason == "tier_mismatch" and not packs.index_owed(drive)
-            obligations.add(tmp_path, evidence_packer.CHILD_INDEX, "state/headless_tasks/child/data",
+            obligations.add(tmp_path, CHILD_INDEX, "state/headless_tasks/child/data",
                             {"retry": {"kind": "fault", "class": "Kept"}})
             store_journal.prepare_archive(tmp_path)
             store_journal.prepare_children(tmp_path)
             assert packs.index_owed(tmp_path) and packs.index_owed(child)
-            assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX)["state/headless_tasks/child/data"] == {
+            assert _members(tmp_path)["state/headless_tasks/child/data"] == {
                 "retry": {"kind": "fault", "class": "Kept"}}  # boot's enrollment keeps the recorded cause
-            obligations.add(tmp_path, evidence_packer.CHILD_INDEX, "state/headless_tasks/child/data", {})
-            assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done"
+            obligations.add(tmp_path, CHILD_INDEX, "state/headless_tasks/child/data", {})
+            assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 2}
+            assert not _members(tmp_path)
             for drive in (tmp_path, child):
                 assert packs.blob_bytes(drive, refs[drive][0]) == refs[drive][1] and not packs.index_owed(drive)
                 assert store.header_tier(packs.packs_dir(drive) / packs.INDEX_NAME, packs._APPLICATION_ID) == store.TIER_NAME
@@ -1117,18 +945,18 @@ def test_a_link_settled_before_the_first_custody_is_taken_is_never_recreated_at_
     def owe():
         packs.ensure_index(c)
         (packs.packs_dir(c) / packs.DAMAGED_MARK).touch()
-        obligations.add(tmp_path, evidence_packer.CHILD_INDEX, address, {})
+        obligations.add(tmp_path, CHILD_INDEX, address, {})
 
     owe()
     with task_custody.task_custody_lock(a, "B", timeout_sec=0) as held:  # B's settlement holds it
-        assert held and evidence_packer.repair_children(tmp_path) == 0
-    assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[address]["retry"]["class"] == "CustodyBusy"
+        assert held and maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
+    assert _members(tmp_path)[address]["retry"]["class"] == "CustodyBusy"
     assert packs.index_owed(c)
     real, calls, moved = task_custody.task_custody_lock, [], []
     monkeypatch.setattr(task_custody, "task_custody_lock",
                         lambda parent, owner, **kwargs: calls.append(owner) or real(parent, owner, **kwargs))
-    assert evidence_packer.repair_children(tmp_path) == 1 and calls == ["A", "B", "C"]
-    assert _tasks(c) == {"kept"} and not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1} and calls == ["A", "B", "C"]
+    assert _tasks(c) == {"kept"} and not _members(tmp_path)
     owe()
     trash, calls[:] = tmp_path / ".trash" / "A-settled", []
 
@@ -1141,9 +969,9 @@ def test_a_link_settled_before_the_first_custody_is_taken_is_never_recreated_at_
         return real(parent, owner, **kwargs)
 
     monkeypatch.setattr(task_custody, "task_custody_lock", settled_first)
-    assert evidence_packer.repair_children(tmp_path) == 0
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
     assert calls == ["A"] and not a.exists() and _tree(trash) == moved[0]
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
+    assert not _members(tmp_path)
     assert packs.index_owed(trash / "task_drives" / "B" / "task_drives" / "C")  # nothing was opened there
 
 
@@ -1154,7 +982,7 @@ def _unreadable_sidecar(drive, how):
     for task in ("a", "b"):
         raw = f"{task} bytes kept in {drive.name}".encode()
         ref = _blob(drive, raw, kind="txt")
-        packs.write_pack(drive, task, 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+        legacy.write_pack(drive, task, 1, [legacy.member(raw, "txt")])
         pathlib.Path(ref["path"]).unlink()  # only the pack holds them now
         refs[task] = (ref, raw)
     sidecar = packs.packs_dir(drive) / "b.members.json"
@@ -1177,17 +1005,16 @@ def _waits(read):
 
 @pytest.mark.parametrize("how", ["rewritten", "chmod", "changed_in_the_pass", "released"])
 @pytest.mark.parametrize("where", ["main", "child"])
-def test_a_sidecar_unreadable_at_the_build_returns_by_the_dispatcher_once_it_reads(tmp_path, monkeypatch, where, how):
+def test_a_sidecar_unreadable_at_the_build_returns_by_the_job_once_it_reads(tmp_path, monkeypatch, where, how):
     """An idle install. The build that met an unreadable sidecar records, in the index, that file's stamp from before
     the read that failed; the job row or the child's record carries it, and while the file stays as it was the
-    ordinary look dispatches nothing (no loop). A rewrite or a ``chmod`` changes the stamp, and so does a change made
-    while the pass still ran: the ordinary ``maintenance.due`` -> ``run_job`` rebuilds. A refusal is read again, by its
-    name alone, at the reconcile cadence's retry look: while it holds that look spawns nothing and a pass that other
-    work starts repeats nothing; once released with the file's bytes and stat as they were, the look's child
-    (``--retry``, the real dispatch pair) rebuilds the same way. Each time the read by sha returns the exact bytes:
-    no task write, restart, deleted index or direct builder call."""
+    ordinary look finds nothing due (no loop). A rewrite or a ``chmod`` changes the stamp, and so does a change made
+    while the run still ran: the ordinary ``maintenance.due`` -> ``run_job`` rebuilds. A refusal is read again, by its
+    name alone, only at the look of a child that runs anyway (``child=True``): while it holds, that look finds nothing
+    and a run other work starts repeats nothing; once released with the file's bytes and stat as they were, that look
+    and its run rebuild the same way. Each time the read by sha returns the exact bytes: no task write, restart,
+    deleted index or direct builder call."""
     from ouroboros.install_identity import acting_as
-    from tests.test_evidence_packing_mandatory_census import _dispatch
 
     if how == "chmod" and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("mode 000 refuses a read only to a POSIX non-root; the simulated refusals run everywhere")
@@ -1213,54 +1040,50 @@ def test_a_sidecar_unreadable_at_the_build_returns_by_the_dispatcher_once_it_rea
         monkeypatch.setattr(packs, "read_sidecar", read_sidecar)
         if where == "child":
             store_journal.prepare_children(tmp_path)
-        for _ in range(1 if how == "changed_in_the_pass" else 2):  # a second pass of an unchanged file: no rebuild
-            maintenance.run_job(tmp_path, "evidence_packing")
+        for _ in range(1 if how == "changed_in_the_pass" else 2):  # a second run of an unchanged file: no rebuild
+            maintenance.run_job(tmp_path, JOB)
         assert _tasks(drive) == {"a"}
         with pytest.raises(OSError):  # the index does not have it yet
             packs.blob_bytes(drive, refs["b"][0])
         if where == "main":
-            witness = maintenance_jobs.job(tmp_path, "evidence_packing")["sidecar_retry"]
+            witness = maintenance_jobs.job(tmp_path, JOB)["retry"]
         else:
-            witness = obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[child_address]["retry"]
+            witness = _members(tmp_path)[child_address]["retry"]
             store_journal.prepare_children(tmp_path)  # a later boot's enrollment keeps the observation
-            assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[child_address]["retry"] == witness
+            assert _members(tmp_path)[child_address]["retry"] == witness
         assert witness["kind"] == "sidecar" and witness["names"].keys() == {"b.members.json"}
         if how != "changed_in_the_pass":
-            assert maintenance.due(tmp_path, lane="packing") == []
+            assert not _due(tmp_path)
         if where == "child" and how == "rewritten":  # damage met since is never held by the sidecar's witness
             (packs.packs_dir(drive) / packs.DAMAGED_MARK).touch()
-            assert maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-            assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "pending"  # rebuilt, b still waits
-            assert not packs.index_owed(drive) and maintenance.due(tmp_path, lane="packing") == []
+            assert _due(tmp_path)
+            assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}  # rebuilt, b still waits
+            assert not packs.index_owed(drive) and not _due(tmp_path)
         retry = how == "released"
-        if retry:  # still refused: the retry look reads the name and spawns no child; a pass other work starts repeats nothing
-            assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == []
-            assert _dispatch(tmp_path, monkeypatch, retry=True) == []
-            index, repairs, real_repair = packs.packs_dir(drive) / packs.INDEX_NAME, [], evidence_packer._repair_child
+        if retry:  # still refused: a running child's look reads the name, finds nothing; another run repeats nothing
+            assert not _due(tmp_path, child=True) and maintenance.run_job(tmp_path, JOB) is None
+            index, rebuilds, real_ensure = packs.packs_dir(drive) / packs.INDEX_NAME, [], packs.ensure_index
             built = index.stat().st_ino
-            monkeypatch.setattr(evidence_packer, "_repair_child", lambda *a: repairs.append(a[1]) or real_repair(*a))
-            waits = "pending" if where == "child" else "done"  # a child's held record is that run's unfinished part
-            assert maintenance._packing_run(tmp_path, lambda: False)["state"] == waits  # the job's own run, unasked
-            monkeypatch.setattr(evidence_packer, "_repair_child", real_repair)
-            assert repairs == [] and index.stat().st_ino == built and _tasks(drive) == {"a"}
-            assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == []
+            monkeypatch.setattr(packs, "ensure_index", lambda at: rebuilds.append(at) or real_ensure(at))
+            assert evidence_index_retry.run(tmp_path, lambda: False) == {"state": "done", "items": 0}  # unasked
+            monkeypatch.setattr(packs, "ensure_index", real_ensure)
+            assert rebuilds == [] and index.stat().st_ino == built and _tasks(drive) == {"a"}
+            assert not _due(tmp_path, child=True)
             stat = sidecar.stat()
             refusing[0] = False  # released: same bytes, same stat
             assert sidecar.read_bytes() == good and sidecar.stat() == stat
-            assert maintenance.due(tmp_path, lane="packing") == []  # the ordinary look stays a stat
-            if where == "main":  # a child's run retries its children's records whatever started it
-                assert maintenance.run_job(tmp_path, "evidence_packing") is None
+            assert not _due(tmp_path)  # the ordinary look stays a stat
         elif how == "rewritten":
             sidecar.write_bytes(good)
         elif how == "chmod":
             sidecar.chmod(0o644)
-        assert maintenance.due(tmp_path, lane="packing", retry_child_fault=retry) == ["evidence_packing"]
-        assert _dispatch(tmp_path, monkeypatch, retry=retry) == [("--lane", "packing", *(("--retry",) if retry else ()))]
-        assert _tasks(drive) == {"a", "b"} and maintenance.due(tmp_path, lane="packing") == []
+        assert _due(tmp_path, child=retry)
+        assert maintenance.run_job(tmp_path, JOB)["state"] == "done"
+        assert _tasks(drive) == {"a", "b"} and not _due(tmp_path) and not _due(tmp_path, child=True)
         for task in ("a", "b"):
             assert packs.blob_bytes(drive, refs[task][0]) == refs[task][1]
-        assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-        assert not maintenance_jobs.job(tmp_path, "evidence_packing").get("sidecar_retry")
+        assert not _members(tmp_path)
+        assert not (maintenance_jobs.job(tmp_path, JOB) or {}).get("retry")
 
 
 @pytest.mark.parametrize("where", ["main", "child"])
@@ -1268,13 +1091,11 @@ def test_an_earlier_body_s_index_without_a_sidecar_is_enrolled_by_the_read_by_sh
                                                                                                 where):
     """An index an earlier body built records an unread sidecar only in its fault words (``sidecar_errors``: no names,
     no stamps), the job row holds no witness and a retained child's record may be gone. The cache stays usable for all
-    else, so a boot owes nothing and no look dispatches. The public read by sha that misses beside that record waits
-    (``evidence_unavailable``: the address stays good) and, past the index lock, enrolls the witness of the name those
-    words carry: while the file stays refused the reconcile cadence's retry look spawns nothing; once it reads with its
-    bytes and stat as they were, the next retry look's child (``--retry``) rebuilds it and the same read returns the
-    exact bytes."""
+    else, so a boot owes nothing and no look finds the job due. The public read by sha that misses beside that record
+    waits (``evidence_unavailable``: the address stays good) and, past the index lock, enrolls the witness of the name
+    those words carry: while the file stays refused the look of a running child (``child=True``) finds nothing; once it
+    reads with its bytes and stat as they were, that look's run repairs it and the same read returns the exact bytes."""
     from ouroboros.install_identity import acting_as
-    from tests.test_evidence_packing_mandatory_census import _dispatch
 
     use_journal(monkeypatch, "PERSIST")
     child_address = "state/headless_tasks/child/data"
@@ -1300,43 +1121,40 @@ def test_an_earlier_body_s_index_without_a_sidecar_is_enrolled_by_the_read_by_sh
                                                                                   "sidecar_errors"}
         store_journal.prepare_archive(tmp_path)
         store_journal.prepare_children(tmp_path)  # the boot after the update
-        assert not packs.index_owed(drive) and not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-        assert not (maintenance_jobs.job(tmp_path, "evidence_packing") or {}).get("sidecar_retry")
-        assert maintenance.due(tmp_path, lane="packing") == [] == maintenance.due(tmp_path, lane="packing",
-                                                                                  retry_child_fault=True)
+        assert not packs.index_owed(drive) and not _members(tmp_path)
+        assert not (maintenance_jobs.job(tmp_path, JOB) or {}).get("retry")
+        assert not _due(tmp_path) and not _due(tmp_path, child=True)
         assert packs.blob_bytes(drive, refs["a"][0]) == refs["a"][1]  # what it indexed answers as before
         _waits(lambda: packs.blob_bytes(drive, refs["b"][0]))
         if where == "main":
-            witness = maintenance_jobs.job(tmp_path, "evidence_packing")["sidecar_retry"]
+            witness = maintenance_jobs.job(tmp_path, JOB)["retry"]
         else:
-            witness = obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[child_address]["retry"]
+            witness = _members(tmp_path)[child_address]["retry"]
         assert witness["kind"] == "sidecar" and witness["names"].keys() == {"b.members.json"}
-        assert maintenance.due(tmp_path, lane="packing") == [] == maintenance.due(tmp_path, lane="packing",
-                                                                                  retry_child_fault=True)
-        assert _dispatch(tmp_path, monkeypatch, retry=True) == []  # still refused: no child for it
+        assert not _due(tmp_path) and not _due(tmp_path, child=True)  # still refused: nothing to run for it
+        assert maintenance.run_job(tmp_path, JOB) is None
         index = packs.packs_dir(drive) / packs.INDEX_NAME
         built = index.stat().st_ino
-        waits = "pending" if where == "child" else "done"  # a child's held record is that run's unfinished part
-        assert maintenance._packing_run(tmp_path, lambda: False)["state"] == waits  # a pass other work starts
+        assert evidence_index_retry.run(tmp_path, lambda: False) == {"state": "done", "items": 0}  # another run
         assert index.stat().st_ino == built and _tasks(drive) == {"a"}  # no rebuild that could not add the file
         stat = sidecar.stat()
         refusing[0] = False  # released: same bytes, same stat
         assert sidecar.read_bytes() == good and sidecar.stat() == stat
-        assert maintenance.due(tmp_path, lane="packing") == []  # the ordinary look stays a stat
-        assert _dispatch(tmp_path, monkeypatch, retry=True) == [("--lane", "packing", "--retry")]
+        assert not _due(tmp_path)  # the ordinary look stays a stat
+        assert _due(tmp_path, child=True)
+        assert maintenance.run_job(tmp_path, JOB)["state"] == "done"
         assert _tasks(drive) == {"a", "b"}
         for task in ("a", "b"):
             assert packs.blob_bytes(drive, refs[task][0]) == refs[task][1]
-        assert maintenance.due(tmp_path, lane="packing") == [] and not obligations.members(tmp_path,
-                                                                                            evidence_packer.CHILD_INDEX)
-        assert not maintenance_jobs.job(tmp_path, "evidence_packing").get("sidecar_retry")
+        assert not _due(tmp_path) and not _members(tmp_path)
+        assert not (maintenance_jobs.job(tmp_path, JOB) or {}).get("retry")
 
 
 @pytest.mark.parametrize("where", ["main", "child"])
-def test_a_sidecar_changed_but_still_unreadable_is_witnessed_again_and_starts_one_pass(tmp_path, monkeypatch, where):
+def test_a_sidecar_changed_but_still_unreadable_is_witnessed_again_and_starts_one_run(tmp_path, monkeypatch, where):
     """A sidecar the build could not read is rewritten, still unreadable: its changed stamp is due once, and that
-    pass, finding it still unreadable, records the file as it is now (in the index, so in the job row's witness or
-    the child's record): the lane rests instead of passing again and again. Its good bytes then rebuild it."""
+    run, finding it still unreadable, records the file as it is now (in the index, so in the job row's witness or
+    the child's record): the job rests instead of running again and again. Its good bytes then repair it."""
     from ouroboros.install_identity import acting_as
 
     use_journal(monkeypatch, "PERSIST")
@@ -1351,25 +1169,25 @@ def test_a_sidecar_changed_but_still_unreadable_is_witnessed_again_and_starts_on
 
         def witness():
             if where == "main":
-                return maintenance_jobs.job(tmp_path, "evidence_packing")["sidecar_retry"]
-            return obligations.members(tmp_path, evidence_packer.CHILD_INDEX)[child_address]["retry"]
+                return maintenance_jobs.job(tmp_path, JOB)["retry"]
+            return _members(tmp_path)[child_address]["retry"]
 
         for _ in range(2):
-            maintenance.run_job(tmp_path, "evidence_packing")
+            maintenance.run_job(tmp_path, JOB)
         first = witness()
-        assert _tasks(drive) == {"a"} and maintenance.due(tmp_path, lane="packing") == []
+        assert _tasks(drive) == {"a"} and not _due(tmp_path) and not _due(tmp_path, child=True)
         sidecar.write_bytes(b"{still not json, and longer than before")
-        assert maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-        assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == ("pending" if where == "child" else "done")
+        assert _due(tmp_path)
+        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 0}
         assert witness() != first
         assert witness()["names"]["b.members.json"] == evidence_index_retry.sidecar_stamp(sidecar)
-        assert maintenance.due(tmp_path, lane="packing") == [] and maintenance.run_job(tmp_path, "evidence_packing") is None
+        assert not _due(tmp_path) and maintenance.run_job(tmp_path, JOB) is None
         assert _tasks(drive) == {"a"}
         sidecar.write_bytes(good)
-        assert maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-        assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done"
+        assert _due(tmp_path)
+        assert maintenance.run_job(tmp_path, JOB)["state"] == "done"
         assert _tasks(drive) == {"a", "b"} and packs.blob_bytes(drive, refs["b"][0]) == refs["b"][1]
-        assert maintenance.due(tmp_path, lane="packing") == []
+        assert not _due(tmp_path)
 
 
 def test_each_child_on_the_root_s_device_gets_the_root_s_tier_whatever_a_store_before_it_read(tmp_path, monkeypatch):
@@ -1417,7 +1235,7 @@ def _blobs(root, task, count):
 
     raws = [json.dumps({"task": task, "n": n}).encode() for n in range(count)]
     refs = [_blob(root, raw) for raw in raws]
-    pack, sidecar = packs.write_pack(root, task, 1, [{key: ref[key] for key in ("sha256", "kind", "size")} for ref in refs])
+    pack, sidecar = legacy.write_pack(root, task, 1, [legacy.member(raw) for raw in raws])
     for ref in refs:
         pathlib.Path(ref["path"]).unlink()  # only the pack holds them now
     return refs, raws, (pack, sidecar)
@@ -1517,37 +1335,6 @@ def test_the_in_place_repair_rebuilds_only_for_sqlite_s_verdict_of_damage(root, 
     assert [packs.blob_bytes(root, ref) for ref in new_refs] == new_raws and packs.ensure_index(root) is None
 
 
-def test_a_usage_folder_that_refuses_its_listing_is_never_read_as_having_no_segments(tmp_path):
-    """A usage folder whose listing is refused is no proof of no segments: the pass that meets it is a fault and ends
-    pending, the segment stays as it was, the ordinary look spawns nothing for it alone and the retry look asks again;
-    other debt (an owed index) is still due. Once the folder lists again the segment is archived and the run is done."""
-    if os.name == "nt" or os.geteuid() == 0:
-        pytest.skip("a folder without its read bit refuses a listing only to a POSIX non-root")
-    store_import.ensure_current_store(tmp_path, with_children=False)
-    folder = tmp_path / packs.USAGE_ARCHIVE_REL
-    folder.mkdir(parents=True)
-    segment = folder / "segment_ep1.jsonl"
-    segment.write_text('{"attempt_id": "a"}\n', encoding="utf-8")
-    folder.chmod(0o300)  # entries still open by name; the folder lists nothing to this user
-    try:
-        assert evidence_packer.archive_pending(tmp_path) is None
-        assert maintenance.due(tmp_path, lane="packing") == []
-        assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == ["evidence_packing"]
-        assert maintenance.run_job(tmp_path, "evidence_packing", retry=True)["state"] == "pending"
-        rows = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text().splitlines()]
-        assert any(row.get("phase") == "fault" and row.get("exception_class") == "PermissionError" for row in rows)
-        assert segment.read_text(encoding="utf-8") == '{"attempt_id": "a"}\n'
-        (packs.packs_dir(tmp_path) / packs.DAMAGED_MARK).parent.mkdir(parents=True, exist_ok=True)
-        (packs.packs_dir(tmp_path) / packs.DAMAGED_MARK).touch()  # unrelated debt is never hidden by the refusal
-        assert maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-    finally:
-        folder.chmod(0o755)
-    assert evidence_packer.archive_pending(tmp_path) is True
-    assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done"
-    assert not segment.exists() and (folder / "segment_ep1.jsonl.xz").exists()
-    assert evidence_packer.archive_pending(tmp_path) is False and maintenance.due(tmp_path, lane="packing") == []
-
-
 @pytest.fixture
 def local_archive_install(tmp_path):
     """These archive tests open current.sqlite as the same temporary install throughout."""
@@ -1569,7 +1356,7 @@ def test_the_last_indexed_copy_failing_enrolls_the_unread_sidecars_and_keeps_its
     waits (``evidence_unavailable``, ``damaged``: the address stays good) and keeps that copy's own verdict, ``absent``
     or ``corrupt``, in fixed words naming neither a path nor the unread sidecar, while the missing sidecar is enrolled;
     an open that fails with no verdict on the file, like the loose miss before it, leaves no verdict to keep.
-    If the main current store is held, the witness waits on disk until that install's packing lane records it."""
+    If the main current store is held, the read never waits for it and records nothing; the next read records it."""
     from tests._store_journal_shared import exclusive_hold
     from tests.test_evidence_packs import _blob
 
@@ -1579,9 +1366,8 @@ def test_the_last_indexed_copy_failing_enrolls_the_unread_sidecars_and_keeps_its
     store_import.ensure_current_store(root, with_children=False)
     raw = b'"the same bytes twice"'
     ref = _blob(root, raw)
-    member = [{key: ref[key] for key in ("sha256", "kind", "size")}]
-    first, _ = packs.write_pack(root, "a", 1, member)
-    packs.write_pack(root, "b", 1, member)
+    first, _ = legacy.write_pack(root, "a", 1, [legacy.member(raw)])
+    legacy.write_pack(root, "b", 1, [legacy.member(raw)])
     pathlib.Path(ref["path"]).unlink()
     unread = packs.packs_dir(root) / "b.members.json"
     good = unread.read_bytes()
@@ -1611,336 +1397,162 @@ def test_the_last_indexed_copy_failing_enrolls_the_unread_sidecars_and_keeps_its
     verdict, words = {"absent": "absent", "broken": "corrupt"}.get(copy, ""), str(raised.value)
     assert (raised.value.reason, raised.value.copy) == ("damaged", verdict), raised.value
     assert str(root) not in words and (not verdict or (verdict in words and unread.name not in words)), words
-    job = "evidence_packing"
-    waiting = root / evidence_packer.ENROLLMENTS
     if main_held:
-        assert not (maintenance_jobs.job(root, job) or {}).get("sidecar_retry")
-        (entry,) = waiting.glob("*.json")
+        assert not (maintenance_jobs.job(root, JOB) or {}).get("retry") and not _due(root)
+        with pytest.raises(packs.EvidenceUnavailable) as again:  # the next read, the store free again
+            packs.blob_bytes(root, ref)
+        assert (again.value.reason, again.value.copy) == ("damaged", verdict), again.value
         witness = {"kind": "sidecar", "names": {unread.name: evidence_index_retry.sidecar_stamp(unread)}}
-        assert json.loads(entry.read_text(encoding="utf-8")) == {"address": "", "retry": witness}
-        assert maintenance.due(root, lane="packing") == [job]
-        assert maintenance.run_job(root, job)["state"] == "done"
-        assert not list(waiting.glob("*.json"))
-        assert maintenance_jobs.job(root, job)["sidecar_retry"] == witness
-        assert not obligations.members(root, evidence_packer.CHILD_INDEX)
-    retry = maintenance_jobs.job(root, job)["sidecar_retry"]
+        assert maintenance_jobs.job(root, JOB)["retry"] == witness and not _members(root)
+    retry = maintenance_jobs.job(root, JOB)["retry"]
     assert retry["kind"] == "sidecar" and list(retry["names"]) == [unread.name]
+    assert not _due(root)  # an unchanged unreadable sidecar starts nothing
     unread.write_bytes(good)
-    assert evidence_index_retry.sidecars_changed(packs.packs_dir(root), retry)  # the lane is due by stats alone
+    assert evidence_index_retry.sidecars_changed(packs.packs_dir(root), retry)  # the job is due by stats alone
     if main_held:
-        assert maintenance.due(root, lane="packing") == [job]
-        assert maintenance.run_job(root, job)["state"] == "done"
-        assert not maintenance_jobs.job(root, job).get("sidecar_retry")
+        assert _due(root)
+        assert maintenance.run_job(root, JOB)["state"] == "done"
+        assert not maintenance_jobs.job(root, JOB).get("retry")
     else:
         assert packs.ensure_index(root) == {"repaired": 1}
     assert packs.blob_bytes(root, ref) == raw  # first SHA read after repair; still no loose copy
 
 
-def test_a_read_s_enrollment_the_held_parent_store_refused_waits_on_disk_until_the_lane_records_it(tmp_path, monkeypatch):
-    """A read meets a retained child's owed index while another writer holds the parent's store: the enrollment never
-    waits, yet is not lost. The address waits in the parent's ``state/evidence_enrollments/``, which makes the packing
-    lane due with no further read; the lane's next look records it, repairs the child and removes the file."""
-    from ouroboros.install_identity import acting_as
+def test_a_read_the_held_parent_store_refused_records_nothing_and_the_next_read_records_it(local_archive_install):
+    """A read meets a retained child's owed index while another writer holds the parent's store: the read never waits
+    for it and records nothing (no file on disk, no record), so the job is not due for it yet; the next read that meets
+    the same debt records it at its address, and the job rebuilds the child there."""
     from tests._store_journal_shared import exclusive_hold
 
-    child = _owed_child(tmp_path)
-    address = "state/headless_tasks/child/data"
-    obligations.remove(tmp_path, evidence_packer.CHILD_INDEX, address)  # as if boot's own record had been refused
-    assert not evidence_packer.child_index_due(tmp_path)
-    holder = exclusive_hold(store.store_path(tmp_path))
-    try:
-        with acting_as(tmp_path):
-            evidence_packer.enroll_observed_child(child)
-    finally:
-        holder.execute("ROLLBACK")
-        holder.close()
-    waiting = list((tmp_path / evidence_packer.ENROLLMENTS).glob("*.json"))
-    assert len(waiting) == 1 and json.loads(waiting[0].read_text(encoding="utf-8"))["address"] == address
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-    assert evidence_packer.child_index_due(tmp_path) and evidence_packer.child_index_pending(tmp_path)
-    assert maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-    assert maintenance.run(tmp_path, lane="packing")["jobs"]["evidence_packing"]["state"] == "done"
-    assert not list((tmp_path / evidence_packer.ENROLLMENTS).glob("*.json"))
-    assert _tasks(child) == {"kept"} and not packs.index_owed(child)
-    assert not evidence_packer.child_index_due(tmp_path) and not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-
-
-def test_an_unreadable_enrollment_listing_keeps_the_pass_pending_until_the_files_can_be_read(local_archive_install, monkeypatch):
-    from ouroboros.storage_removers import place_removers
-    from tests.test_evidence_packs import _task
-
-    root, job = local_archive_install, "evidence_packing"
-    child, spool = _owed_child(root), root / evidence_packer.ENROLLMENTS
-    assert not spool.exists() and maintenance.run_job(root, job)["state"] == "done"
-    (packs.packs_dir(child) / packs.DAMAGED_MARK).touch()
-    spool.mkdir()
-    waiting = spool / "enrollment.json"  # the record a reader already left when the store was held
-    words = json.dumps({"address": child.relative_to(root).as_posix(), "retry": None})
-    waiting.write_text(words, encoding="utf-8")
-    real_iterdir = pathlib.Path.iterdir
-
-    def iterdir(path):
-        if path == spool:
-            raise PermissionError(errno.EACCES, "enrollment listing refused")
-        yield from real_iterdir(path)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(pathlib.Path, "iterdir", iterdir)
-        assert maintenance.due(root, lane="packing") == []
-        assert maintenance.due(root, lane="packing", retry_child_fault=True) == [job]
-        assert maintenance.run_job(root, job, retry=True)["state"] == "pending"
-        assert next(row["state"] for row in place_removers(root, engine=False)["archives"] if row["id"] == job) == "pending"
-        assert maintenance.due(root, lane="packing") == []
-
-        other = child.parent.with_name("other") / "data"
-        store_import.ensure_current_store(other, with_children=False)
-        _publish(other, "other")
-        (packs.packs_dir(other) / packs.DAMAGED_MARK).touch()
-        evidence_packer.owe_child_index(root, other.resolve())
-        _task(root, "healthy", blobs=1, payloads=[b'{"ok":true}'], handle=b"ordinary checkpoint")
-        assert maintenance.due(root, lane="packing") == [job]
-        assert maintenance.run_job(root, job)["state"] == "pending"
-        assert _tasks(other) == {"other"} and "healthy" in _tasks(root)
-        assert not obligations.members(root, evidence_packer.CHILD_INDEX)
-        assert waiting.read_text(encoding="utf-8") == words and packs.index_owed(child)
-
-    assert maintenance.due(root, lane="packing") == [job]  # no new archive read or enrollment
-    assert maintenance.run_job(root, job)["state"] == "done"
-    assert not waiting.exists() and not packs.index_owed(child) and _tasks(child) == {"kept"}
-
-
-def test_a_different_enrollment_of_one_child_is_never_lost_to_the_one_before_it(local_archive_install):
-    """Two reads of one child meet different unread sidecars while the parent's store is held: each witness has its own
-    file, and the record the lane makes of them, like one a later read joins directly, names every sidecar they saw."""
-    from tests._store_journal_shared import exclusive_hold
-
-    root = local_archive_install
-    child, address = _owed_child(root), "state/headless_tasks/child/data"
-    packs.ensure_index(child)  # usable again: its records are witnesses, no owed rebuild
-    obligations.remove(root, evidence_packer.CHILD_INDEX, address)
-
-    def enroll(*names):
-        evidence_packer.enroll_observed_child(
-            child, recorded={evidence_index_retry.FAULT_NAMES_KEY: json.dumps([f"{name}.members.json" for name in names])})
-
-    holder = exclusive_hold(store.store_path(root))
-    try:
-        for names in ("b", "c", "c"):  # the same witness again is the same file
-            enroll(names)
-    finally:
-        holder.execute("ROLLBACK")
-        holder.close()
-    assert len(list((root / evidence_packer.ENROLLMENTS).glob("*.json"))) == 2
-    evidence_packer.drain_enrollments(root)
-    assert not list((root / evidence_packer.ENROLLMENTS).glob("*.json"))
-    enroll("c", "d")
-    retry = obligations.members(root, evidence_packer.CHILD_INDEX)[address]["retry"]
-    assert retry["kind"] == "sidecar" and set(retry["names"]) == {f"{name}.members.json" for name in "bcd"}
-
-
-@pytest.mark.parametrize("observed", [True, False], ids=["observed", "quiet"])
-@pytest.mark.parametrize("outcome", ["retired", "waits"])
-def test_a_child_observed_again_while_its_repair_runs_stays_recorded_for_the_next_look(local_archive_install, monkeypatch,
-                                                                                    outcome, observed):
-    """A read observes a retained child's owed index after the repair has looked at the child and before the parent's
-    record takes the repair's outcome, with the same address and the same words the record already holds. That
-    observation outlives the outcome, whether it retires the record (rebuilt) or records what it waits for (a fault):
-    the record stays as the observation left it, the next ordinary look is due and repairs the child, no further read
-    by sha needed. Without the observation the outcome is written as before, the debt retired or held."""
     tmp_path = local_archive_install
     child, address = _owed_child(tmp_path), "state/headless_tasks/child/data"
-    real_repair, real_ensure, fault = evidence_packer._repair_child, packs.ensure_index, {"kind": "fault",
-                                                                                         "class": "PermissionError"}
-
-    def ensure(drive):
-        if outcome == "waits" and pathlib.Path(drive).resolve() == child.resolve():
-            raise PermissionError("the file is open")
-        return real_ensure(drive)
-
-    def repair(root, at, drive):
-        result = real_repair(root, at, drive)
-        if observed:  # a read meets the damage again: the same mark, the same enrollment words
-            (packs.packs_dir(child) / packs.DAMAGED_MARK).touch()
-            evidence_packer.enroll_observed_child(child)
-        return result
-
-    with monkeypatch.context() as patch:
-        patch.setattr(evidence_packer, "_repair_child", repair)
-        patch.setattr(packs, "ensure_index", ensure)
-        assert evidence_packer.repair_children(tmp_path) == (outcome == "retired")
-    records = obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-    if not observed:
-        assert records == ({} if outcome == "retired" else {address: {"retry": fault}})
-        assert not evidence_packer.child_index_due(tmp_path) and maintenance.due(tmp_path, lane="packing") == []
-        return
-    assert records == {address: {}} and packs.index_owed(child) and not list(
-        (tmp_path / evidence_packer.ENROLLMENTS).glob("*"))
-    assert evidence_packer.child_index_due(tmp_path) and maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-    assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done"
-    assert not obligations.members(tmp_path, evidence_packer.CHILD_INDEX) and not packs.index_owed(child)
-    assert _tasks(child) == {"kept"} and maintenance.due(tmp_path, lane="packing") == []
-
-
-def test_a_read_s_enrollment_written_again_while_the_lane_records_it_stays_for_the_next_look(tmp_path, monkeypatch):
-    """The lane takes a waiting enrollment before recording it: the same words a read leaves again meanwhile, its store
-    still held, make a new file under the same name, which that drain never removes. It stays, the lane stays due, and
-    the next look records it. A drain stopped after taking its file leaves that copy, which the next look reads."""
-    from ouroboros.install_identity import acting_as
-    from tests._store_journal_shared import exclusive_hold
-
-    child, address = _owed_child(tmp_path), "state/headless_tasks/child/data"
-    obligations.remove(tmp_path, evidence_packer.CHILD_INDEX, address)
+    obligations.remove(tmp_path, CHILD_INDEX, address)  # as if boot's own record had been refused
+    assert not evidence_index_retry.due(tmp_path, {}, {}, False)
     holder = exclusive_hold(store.store_path(tmp_path))
     try:
-        with acting_as(tmp_path):
-            evidence_packer.enroll_observed_child(child)
+        with pytest.raises(packs.EvidenceUnavailable):
+            _tasks(child)
     finally:
         holder.execute("ROLLBACK")
         holder.close()
-    (waiting,) = (tmp_path / evidence_packer.ENROLLMENTS).glob("*.json")
-    words, real_enroll = waiting.read_bytes(), evidence_packer._enroll
-
-    def enroll(parent, at, witness):
-        assert not waiting.exists()  # taken before it is read
-        waiting.write_bytes(words)  # the same read's words again, while this drain records the first copy
-        return real_enroll(parent, at, witness)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(evidence_packer, "_enroll", enroll)
-        evidence_packer.drain_enrollments(tmp_path)
-    assert waiting.read_bytes() == words and list(waiting.parent.iterdir()) == [waiting]
-    assert obligations.members(tmp_path, evidence_packer.CHILD_INDEX) == {address: {}}
-    assert evidence_packer.child_index_pending(tmp_path)
-    os.replace(waiting, waiting.with_name(f"{evidence_packer.TAKEN}0123456789abcdef-{waiting.name}"))  # a stopped drain's
-    assert evidence_packer.child_index_due(tmp_path) and maintenance.due(tmp_path, lane="packing") == ["evidence_packing"]
-    assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done"
-    assert not list(waiting.parent.iterdir()) and not obligations.members(tmp_path, evidence_packer.CHILD_INDEX)
-    assert not packs.index_owed(child) and _tasks(child) == {"kept"}
+    assert not _members(tmp_path) and not evidence_index_retry.due(tmp_path, {}, {}, False)
+    assert not [path for path in (tmp_path / "state").iterdir() if "enroll" in path.name]
+    with pytest.raises(packs.EvidenceUnavailable):
+        _tasks(child)
+    assert _members(tmp_path) == {address: {}} and _due(tmp_path)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}
+    assert _tasks(child) == {"kept"} and not packs.index_owed(child) and not _members(tmp_path)
 
 
-def test_a_drain_overlapping_another_never_removes_the_copy_that_one_took(local_archive_install, monkeypatch):
-    """The lane runs a child repair, and so a drain, after releasing its sweep lock: two drains can overlap. One has
-    recorded its taken copy and not yet removed it when a read leaves the same words again and the other drain takes
-    them, its store then refused. Each drain's copy has a name of its own: the first removes only its own, the copy
-    the second took stays and the next look records it, though the record the first made is gone meanwhile."""
-    from tests._store_journal_shared import exclusive_hold
+def test_an_unreadable_sidecar_never_stops_an_unhinted_read_of_a_healthy_pack_and_the_job_restores_it(tmp_path,
+                                                                                                    monkeypatch):
+    """A6. With pack B's sidecar unreadable, the index its build left is incomplete, not damaged: a lookup by sha
+    alone (``blob_bytes`` without ``task_id``) of healthy pack A answers before and after a lookup of B, B answers
+    ``EvidenceUnavailable`` (never absent), and nothing marks the index damaged or owes it a rebuild. B's read records
+    the unread sidecar on the job's row; once B's sidecar reads again, the ``evidence_index`` job repairs the same
+    index and B reads by sha alone."""
+    from ouroboros.install_identity import acting_as
+    from tests.test_evidence_packs import _blob
 
-    root = local_archive_install
-    child, address = _owed_child(root), "state/headless_tasks/child/data"
-    obligations.remove(root, evidence_packer.CHILD_INDEX, address)
-    holder = exclusive_hold(store.store_path(root))
-    try:
-        evidence_packer.enroll_observed_child(child)
-    finally:
-        holder.execute("ROLLBACK")
-        holder.close()
-    (waiting,) = (root / evidence_packer.ENROLLMENTS).glob("*.json")
-    words, real_enroll, second, seen = waiting.read_bytes(), evidence_packer._enroll, [], {}
-
-    def enroll(parent, at, witness):
-        if second:
-            raise store.StoreBusy("the second drain finds the store held")
-        real_enroll(parent, at, witness)
-        if "first" not in seen:  # recorded, its copy not yet removed: the overlap
-            (seen["first"],) = waiting.parent.iterdir()
-            obligations.remove(parent, evidence_packer.CHILD_INDEX, at)  # as if retired meanwhile
-            waiting.write_bytes(words)  # a read's same words again
-            second.append(True)
-            evidence_packer.drain_enrollments(parent)
-            second.clear()
-            seen["second"] = set(waiting.parent.iterdir()) - {seen["first"]}
-
-    with monkeypatch.context() as patch:
-        patch.setattr(evidence_packer, "_enroll", enroll)
-        evidence_packer.drain_enrollments(root)
-    (other,) = seen["second"]
-    assert other.name.startswith(evidence_packer.TAKEN) and other != seen["first"]
-    assert list(waiting.parent.iterdir()) == [other] and other.read_bytes() == words
-    assert not obligations.members(root, evidence_packer.CHILD_INDEX) and evidence_packer.child_index_due(root)
-    assert maintenance.run_job(root, "evidence_packing")["state"] == "done"
-    assert not list(waiting.parent.iterdir()) and not obligations.members(root, evidence_packer.CHILD_INDEX)
-    assert not packs.index_owed(child) and _tasks(child) == {"kept"}
+    use_journal(monkeypatch, "PERSIST")
+    with acting_as(tmp_path):
+        store_import.ensure_current_store(tmp_path, with_children=False)
+        refs = {}
+        for task in ("A", "B"):
+            raw = f"the bytes of pack {task}".encode()
+            ref = _blob(tmp_path, raw, kind="txt")
+            legacy.write_pack(tmp_path, task, 1, [legacy.member(raw, "txt")])
+            pathlib.Path(ref["path"]).unlink()  # only the pack holds them now
+            refs[task] = ({key: ref[key] for key in ("sha256", "kind", "encoding", "size")}, raw)
+        directory = packs.packs_dir(tmp_path)
+        sidecar, index = directory / "B.members.json", directory / packs.INDEX_NAME
+        mark = directory / packs.DAMAGED_MARK
+        good = sidecar.read_bytes()
+        sidecar.write_bytes(b"{not json")
+        assert packs.ensure_index(tmp_path)["unreadable"] == 1 and _tasks(tmp_path) == {"A"}
+        built = evidence_index_retry.file_identity(index)[:2]
+        assert packs.blob_bytes(tmp_path, refs["A"][0]) == refs["A"][1]
+        _waits(lambda: packs.blob_bytes(tmp_path, refs["B"][0]))
+        assert packs.blob_bytes(tmp_path, refs["A"][0]) == refs["A"][1]
+        assert not mark.exists() and not packs.index_owed(tmp_path)
+        assert maintenance_jobs.job(tmp_path, JOB)["retry"]["names"].keys() == {"B.members.json"}
+        assert not _due(tmp_path)  # unchanged and still unreadable: nothing to run
+        sidecar.write_bytes(good)  # repaired
+        assert _due(tmp_path)
+        assert maintenance.run_job(tmp_path, JOB)["state"] == "done"
+        assert packs.blob_bytes(tmp_path, refs["B"][0]) == refs["B"][1]
+        assert packs.blob_bytes(tmp_path, refs["A"][0]) == refs["A"][1]
+        assert evidence_index_retry.file_identity(index)[:2] == built and not mark.exists()  # the same index, repaired
+        assert not maintenance_jobs.job(tmp_path, JOB).get("retry") and not _due(tmp_path)
 
 
-def test_a_usage_journal_path_that_is_a_file_is_never_read_as_having_no_segments(tmp_path):
-    """The usage folder replaced by an ordinary file is no folder of no segments: the pass meets a fault and ends
-    pending, the retry look asks again, the ordinary look starts nothing for it alone. A missing folder is still none,
-    and a receipts folder that is a file is still no receipt, as before."""
-    from ouroboros import evidence_pack_publication
-
-    store_import.ensure_current_store(tmp_path, with_children=False)
-    folder = tmp_path / packs.USAGE_ARCHIVE_REL
-    assert evidence_packer.archive_pending(tmp_path) is False  # missing: none
-    folder.parent.mkdir(parents=True)
-    folder.write_text("not a folder", encoding="utf-8")
-    assert evidence_packer.archive_pending(tmp_path) is None
-    assert maintenance.due(tmp_path, lane="packing") == []
-    assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == ["evidence_packing"]
-    assert maintenance.run_job(tmp_path, "evidence_packing", retry=True)["state"] == "pending"
-    rows = [json.loads(line) for line in (tmp_path / "logs" / "supervisor.jsonl").read_text().splitlines()]
-    assert any(row.get("phase") == "fault" and row.get("exception_class") == "NotADirectoryError" for row in rows)
-    receipts_at = tmp_path / "receipts-holder"
-    receipts_at.mkdir()
-    (receipts_at / evidence_pack_publication.RECEIPTS).write_text("", encoding="utf-8")
-    assert evidence_pack_publication.receipts(receipts_at) == []
-    folder.unlink()
-    folder.mkdir()
-    (folder / "segment_ep1.jsonl").write_text('{"attempt_id": "a"}\n', encoding="utf-8")
-    assert maintenance.run_job(tmp_path, "evidence_packing")["state"] == "done"
-    assert (folder / "segment_ep1.jsonl.xz").exists() and evidence_packer.archive_pending(tmp_path) is False
+def test_the_idle_index_due_check_reads_the_owed_markers_and_never_walks_the_descendant_drives(tmp_path, monkeypatch):
+    """The job's due-check on a root with several retained child drives answers from the markers alone: the root's own
+    mark or missing file, its row's witness, the root's ``CHILD_INDEX`` records and a few stats at each recorded
+    address; a walk of the descendant drives (``store_import.descendant_drives``) on a look fails this test. With no
+    record and no owed root it is not due; a recorded owed child makes it due, and the run rebuilds it there."""
+    children = [tmp_path / "state/headless_tasks/one/data", tmp_path / "state/headless_tasks/two/data",
+                tmp_path / "task_drives" / "three"]
+    for drive in (tmp_path, *children):
+        store_import.ensure_current_store(drive, with_children=False)
+        _publish(drive, "kept")
+        packs.ensure_index(drive)
+    monkeypatch.setattr(store_import, "descendant_drives",
+                        lambda *_a, **_kw: pytest.fail("the due-check walked the descendant drives"))
+    for child in (False, True):
+        assert not evidence_index_retry.due(tmp_path, {}, {}, child)
+        assert JOB not in maintenance.due(tmp_path, child=child)
+    (packs.packs_dir(children[1]) / packs.DAMAGED_MARK).touch()
+    evidence_index_retry.owe_child_index(tmp_path, children[1].resolve())  # boot's record of the debt
+    for child in (False, True):
+        assert evidence_index_retry.due(tmp_path, {}, {}, child)
+        assert JOB in maintenance.due(tmp_path, child=child)
+    assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}
+    assert _tasks(children[1]) == {"kept"} and not _members(tmp_path)
+    assert not evidence_index_retry.due(tmp_path, {}, {}, False) and JOB not in maintenance.due(tmp_path)
 
 
-@pytest.mark.parametrize("observed", [True, False], ids=["observed", "quiet"])
-def test_an_absent_child_accepted_again_while_its_record_retires_stays_recorded(local_archive_install, monkeypatch,
-                                                                                observed):
-    """The repair finds a recorded child with no packs folder: nothing owed there, the record retires. If the folder is
-    back and a read records the child's owed index after that look and before the record retires, the record stays as
-    that read left it, due to the next look, which repairs the child. Without the read it retires as before."""
-    root = local_archive_install
-    child, address = _owed_child(root), "state/headless_tasks/child/data"
-    folder = packs.packs_dir(child)
-    aside = folder.with_name(folder.name + "-aside")
-    os.replace(folder, aside)
-    real_record = packs.record_storage_pack
+def test_start_made_archives_read_byte_exact_after_the_index_is_deleted_and_rebuilt_by_the_job(tmp_path, monkeypatch):
+    """Archives as an earlier body's packer left them (``tests/_legacy_packs``, proven byte-identical to that
+    writer): two settled tasks whose packs hold their call blobs (one blob shared by both), a shared request view
+    stored as a skeleton placement with parts, and each task's checkpoint handle; every loose copy gone. With
+    ``index.sqlite`` deleted the root owes its index; the ``evidence_index`` job rebuilds it, and then every blob
+    reads by its sha alone and every handle through ``handle_bytes``, byte-exact."""
+    from ouroboros import observability as obs
+    from ouroboros.install_identity import acting_as
+    from tests.test_evidence_packs import _task
 
-    def record(drive, **row):
-        if row.get("phase") == "child_absent" and observed:
-            os.replace(aside, folder)
-            evidence_packer.enroll_observed_child(child)
-        return real_record(drive, **row)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(packs, "record_storage_pack", record)
-        assert evidence_packer.repair_children(root) == 0
-    records = obligations.members(root, evidence_packer.CHILD_INDEX)
-    if not observed:
-        assert records == {} and not evidence_packer.child_index_due(root)
-        return
-    assert records == {address: {}} and packs.index_owed(child) and evidence_packer.child_index_due(root)
-    assert maintenance.run_job(root, "evidence_packing")["state"] == "done"
-    assert not obligations.members(root, evidence_packer.CHILD_INDEX) and not packs.index_owed(child)
-
-
-def test_a_pass_s_sidecar_witness_is_a_fault_from_its_claim_until_it_reads_its_own(tmp_path, monkeypatch):
-    """The job row's ``sidecar_retry`` is a ``fault`` witness from the pass's claim, so a pass that ends before it reads
-    its index's own record (a failure once the sweep is prepared, a kill) leaves the reconcile look a reason to ask
-    again; a pass that finishes replaces it with what it read."""
-    store_import.ensure_current_store(tmp_path, with_children=False)
-    _publish(tmp_path, "kept")  # no index yet: the pass's preparation builds it, so only the witness is left due
-    seen, prepare = [], evidence_packer.prepare_sweep
-
-    def stopped(root, sweep, **kwargs):
-        prepare(root, sweep, **kwargs)
-        seen.append(maintenance_jobs.job(root, "evidence_packing")["sidecar_retry"])
-        raise OSError("the pass stopped after its preparation")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(evidence_packer, "prepare_sweep", stopped)
-        with pytest.raises(OSError, match="stopped after its preparation"):
-            maintenance.run_job(tmp_path, "evidence_packing")
-    row = maintenance_jobs.job(tmp_path, "evidence_packing")
-    assert seen == [{"kind": "fault", "class": "unsettled"}] and row["sidecar_retry"] == seen[0]
-    assert _tasks(tmp_path) == {"kept"} and maintenance.run_job(tmp_path, "evidence_packing") is None
-    assert maintenance.due(tmp_path, lane="packing", retry_child_fault=True) == ["evidence_packing"]
-    assert maintenance.run_job(tmp_path, "evidence_packing", retry=True)["state"] == "done"
-    assert maintenance_jobs.job(tmp_path, "evidence_packing").get("sidecar_retry") is None
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    with acting_as(root):
+        store_import.ensure_current_store(root, with_children=False)
+        shared = json.dumps({"message": {"content": "an answer both tasks received " + "s" * 3000}}).encode()
+        view = {"messages": [{"role": "user", "content": f"Shared turn {n} " + "x" * 2000} for n in range(8)]}
+        obs.persist_call(root, task_id="first", call_id="llm_9_request", call_type="llm_request", payload=view)
+        legacy.as_an_earlier_body_wrote_it(root)  # the view's skeleton and parts loose, as that body wrote them
+        handles = {}
+        for task in ("first", "second"):
+            handle = f"# focus of {task}\n".encode() + b"h" * 2000
+            _refs, handle_ref = _task(root, task, blobs=2, payloads=[shared, f'{{"own": "{task}"}}'.encode()],
+                                      handle=handle)
+            handles[task] = (handle_ref["path"], handle)
+        blobs = {}
+        for task in ("first", "second"):
+            for kind, sha, size in legacy._manifest_refs(root, task):
+                ref = {"sha256": sha, "kind": kind, "encoding": "gzip", "size": size}
+                blobs[(kind, sha)] = (ref, packs.blob_bytes(root, ref))
+        views = [sha for kind, sha in blobs if kind == "json" and packs.shared_placement_path(root, sha).is_file()]
+        assert views and (("json", hashlib.sha256(shared).hexdigest()) in blobs)
+        assert legacy.pack_settled(root)["packed"] == 2
+        assert not any((root / "observability" / "blobs").glob("*.gz"))  # every loose copy gone
+        assert not any(packs.shared_placement_path(root, sha).exists() for sha in views)
+        index = packs.packs_dir(root) / packs.INDEX_NAME
+        index.unlink()
+        assert packs.index_owed(root) and _due(root)
+        assert maintenance.run_job(root, JOB)["state"] == "done"
+        assert not packs.index_owed(root) and index.is_file() and not _due(root)
+        for ref, raw in blobs.values():
+            assert packs.blob_bytes(root, ref) == raw  # by its sha alone
+        for task, (path, raw) in handles.items():
+            assert packs.handle_bytes(root, task, path) == raw

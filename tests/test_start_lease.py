@@ -6,6 +6,7 @@ process restores it from that source with a fresh capture. The stub provider kee
 
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import dataclasses
 import datetime
@@ -172,6 +173,71 @@ def test_a_work_that_sleeps_again_keeps_the_same_start(main_call, monkeypatch, t
     assert sum("You slept" in row for row in last) == 2
     for standing in ("[CAPABILITY_OMISSION_MANIFEST", "[INDEPENDENT_ROOTS]"):  # what did not change is not said again
         assert sum(standing in row for row in last) == 1, standing
+
+
+@pytest.mark.parametrize("by_hand", [False, True], ids=["its time came", "resumed by hand"])
+def test_a_pool_workers_return_captures_through_its_job_and_sends_its_next_request_once(main_call, monkeypatch, tmp_path,
+                                                                                      by_hand):
+    """A cold return and a resumed sleeper build their start before the loop takes the grant: in a pool worker that
+    build's capture is a memory-view job, and the return's next request goes out once. (The harness captures under its
+    own task and root and then stands a synthetic view in the plan: this proves the door, not the same tree's fence;
+    the owner's Pause over the task's own tree is ``tests/test_memory_view_job.py``'s.)"""
+    import time
+
+    from ouroboros import memory_view_job as job
+
+    work = Sleeper(main_call, monkeypatch, tmp_path)
+    work.sleeps()
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})
+    monkeypatch.setattr(job, "_captured", lambda *_a, **_k: pytest.fail("the return's capture ran in the worker"))
+    work.wakes(by_hand=by_hand)
+    [back] = work.returns
+    assert job.LAST_JOB["peak_bytes"] > 0
+    assert len(work.sent) - back == 2  # the return's next request, once, then the one after its read
+    assert [row["class"] for row in work.rows()].count("first_request") == 1
+
+
+@pytest.mark.parametrize("by_hand", [False, True], ids=["its time came", "resumed by hand"])
+def test_a_sleepers_own_row_reads_through_its_job_once_granted_and_its_grant_opens_no_owner_pause(main_call, monkeypatch,
+                                                                                               tmp_path, by_hand):
+    """On the row the queue itself holds, at the moment a worker builds the return's start (the grant issued, the loop
+    not yet at it): the view comes from a job, told to read with that row's grant. Asleep without a grant the job is
+    told nothing; and the grant of a sleep opens no Pause of the owner's, pressed after the look."""
+    import time
+
+    from ouroboros import budget_pause, memory_view as mv, memory_view_job as job, owner_pause
+
+    class Done(Exception):
+        pass
+
+    def held(task, *, look_saw_open=False):
+        with monkeypatch.context() as patch:
+            patch.setattr(job, "JOBS_SINCE", time.time())
+            patch.setattr(job, "LAST_JOB", {})
+            if look_saw_open:
+                patch.setattr(job, "_paused", lambda *_a: False)
+            return vars(job.held_view(work.root, task, mv.view_spec_for_task(task, work.root))).get("_job") or {}
+
+    work, seen = Sleeper(main_call, monkeypatch, tmp_path), {}
+    work.sleeps()
+    asleep = {"id": "task-one", "type": "task", "chat_id": 0, "root_task_id": "task-one"}
+    assert "captured_here" in held(asleep), "asleep, no grant: no job reads"
+
+    def meanwhile():
+        row = dict(work.workers.PENDING[0])
+        seen["granted"] = held(row)
+        owner_pause.install_fence(work.root, "task-one", request_id="pause-after-the-look")
+        seen["paused"] = held(row, look_saw_open=True)
+        raise Done
+
+    try:
+        with pytest.raises(Done):
+            work.wakes(by_hand=by_hand, meanwhile=meanwhile)
+    finally:
+        budget_pause.end_dispatch_fence("task-one")
+    assert seen["granted"].get("peak_bytes", 0) > 0, seen
+    assert "was not told to read (OwnerPauseRefused" in seen["paused"].get("captured_here", ""), seen
 
 
 def _narrowed(work, plan):
@@ -476,7 +542,6 @@ def test_words_the_work_has_not_heard_are_met_by_a_new_start(main_call, monkeypa
     however the view places them now, leave the start as it is. A new one does not, nor one whose delivery names it
     only by a room and client id another row can share, nor a store or a Project's journal that cannot say. What my
     human told another turn of Main is not this work's, and a marked row is told with its mark."""
-    from ouroboros.memory_view import snapshot_from_json, snapshot_json
     from tests._memory_view_synthetic import said
 
     def row(i, client=None):
@@ -490,10 +555,10 @@ def test_words_the_work_has_not_heard_are_met_by_a_new_start(main_call, monkeypa
         return {"address": told["address"], "ref": told["ref"], "line": told["line"], "short": told["head"]}
 
     def seen(plan, room=None, status=None, **own):
-        view = snapshot_from_json(plan.core.memory_view_json)
+        view = plan.core.memory_view
         view = dataclasses.replace(view, room={**view.room, **(room or {})}, owner_words_sources=own,
                                    store_status=status or view.store_status)
-        return dataclasses.replace(plan, core=dataclasses.replace(plan.core, memory_view_json=snapshot_json(view)))
+        return dataclasses.replace(plan, core=dataclasses.replace(plan.core, memory_view=canonical_view(view)))
 
     opened, old, heard, new, told, legacy = map(row, range(6))
     unnamed, aliased, again = {**row(6), "ref": "chat 54 / "}, row(7, client=4), row(8, client=5)
@@ -664,7 +729,6 @@ def test_a_reordered_list_keeps_the_start_only_where_its_sender_sorts_it(monkeyp
 def test_a_mark_changed_during_the_sleep_is_told_once_at_the_end(main_call, monkeypatch, tmp_path):
     """The new capture's block holds it, but that block is not shown: the kept start's own boundary decides."""
     from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.memory_view import snapshot_from_json, snapshot_json
     from tests.test_mark_anchors import ctx_for, mark
 
     work = Sleeper(main_call, monkeypatch, tmp_path, parts=4)
@@ -672,11 +736,11 @@ def test_a_mark_changed_during_the_sleep_is_told_once_at_the_end(main_call, monk
 
     def plan(**options):  # the capture as production makes it: its marks and its journal's end, from the work's own store
         built = captured(**options)
-        view = snapshot_from_json(built.core.memory_view_json)
+        view = built.core.memory_view
         view = dataclasses.replace(view, marks=tuple({**entry, "scope": "global", "room": "Main", "by": "root", "quote": "",
                                                       "target": "a note", "anchor": "", "date": "2026-12-03"} for entry in held))
         return dataclasses.replace(built, core=dataclasses.replace(
-            built.core, memory_view_json=snapshot_json(view), memory_view_sequence=ChronicleStore(work.root).mark_changes(0)[1]))
+            built.core, memory_view=canonical_view(view), memory_view_sequence=ChronicleStore(work.root).mark_changes(0)[1]))
 
     monkeypatch.setattr(work.world, "plan", plan)
     assert mark(peer, "EARLY_LESSON: read the diff.", {"tool": "edit_text"}, scope="global")["ok"]

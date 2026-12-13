@@ -431,7 +431,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           # Lockstep pair: must equal pin.node_version in ouroboros/claudexor_runtime_pin.json.
-          node-version: '24.22.3'
+          node-version: '24.24.0'
       - name: Stage the host-owned bundled Node layout
         run: |
           set -euo pipefail

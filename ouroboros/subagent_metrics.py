@@ -543,6 +543,8 @@ def seat_facts(root, seats):
     session row's plan-mode runs count under ``plan`` too) on its current target (``seats`` = ``(row_id,
     target)`` pairs), for ``## Review seat activity``, with the coverage a reader shows (``_shown``): one display
     read for the pool (the usage display wait, then unknown); ``"unknown"`` without an observation, never a zero."""
+    if root is None:  # a reference install has no measurement history to open
+        return {"coverage": {"state": "unknown", "stream": "not_observed"}, "seats": ["unknown"] * len(seats)}
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
 
     found, coverage = [{} for _ in seats], {"state": "unknown", "stream": "unavailable"}

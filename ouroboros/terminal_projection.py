@@ -190,6 +190,117 @@ def _refresh_card(root: Any, row: dict, attempt: Any) -> None:
         log.debug("Live delivery repaint unavailable; history reads the committed revision", exc_info=True)
 
 
+STANDARD_RETRY_FIELD = "standard_retry_attempt"  # the work's one host fact of its answered Standard retry
+_REPAINT_OWED = "_standard_retry_repaint"  # the attempt whose ending a frame's writer marked: its card's repaint, owed
+# The one attested hand-on of a first direct or Presence launch (its stamp: physical 0) to its queue's own attempt 1,
+# recorded by the write that made it (``keep_standard_retry``): a proof its first sender gives late belongs to 1.
+CONTINUED_FIELD = "_continued_attempt"
+INTERNAL_RETRY_FIELDS = (STANDARD_RETRY_FIELD, _REPAINT_OWED, CONTINUED_FIELD)
+
+
+def standard_retry_for_attempt(row: Any, attempt: Any = None) -> bool:
+    """Whether a canonical result ``row`` proves that ``attempt`` (default: the row's own) had its Standard retry
+    answered: the row is of that attempt and names it. Strict and IO-free: a late proof of a continued first launch is
+    already stored as its continuation's (``mark_standard_retry``), so no reader equates two attempts."""
+    from ouroboros.project_completion_facts import recorded_attempt
+
+    if not isinstance(row, dict):
+        return False
+    own, fact = recorded_attempt(row), row.get(STANDARD_RETRY_FIELD)
+    attempt = own if attempt is None else attempt
+    return type(attempt) is int and attempt >= 0 and type(fact) is int and fact == attempt and own == attempt
+
+
+def _proven_attempt(current: dict, attempt: int) -> int | None:
+    """The attempt of ``current`` a proof for ``attempt`` names: that attempt itself, or the attempt 1 a first launch
+    0 was handed on to (``CONTINUED_FIELD``); else ``None``."""
+    from ouroboros.project_completion_facts import recorded_attempt
+
+    own = recorded_attempt(current)
+    if own == attempt:
+        return attempt
+    link = current.get(CONTINUED_FIELD)
+    return own if own == 1 and attempt == 0 and type(link) is int and link == 0 else None
+
+
+def mark_standard_retry(root: Any, tid: str, attempt: int, *, repaint: bool = True, by_frame: bool = False) -> dict:
+    """The attempt whose own Standard retry its provider answered, as the work's one host fact
+    (``STANDARD_RETRY_FIELD``) on its canonical row, written at the first proof (``standard_retry_marker``, the host's
+    handler of its frame, a Claudexor recovery) and kept by every write (``keep_standard_retry``). Only that exact
+    attempt's row in the store its host stamped (``execution_owner.data_root``) takes it, or the attempt 1 its first
+    launch was handed on to (``CONTINUED_FIELD``), the late answer of that launch's sender; another attempt's, a forked
+    child's execution store or none stays as it is. An ended row also says it in its ``model_execution``, so a cold
+    read has it whatever live frame is lost, and its card is repainted once, unless its terminal event is about to
+    paint it (``repaint=False``). ``by_frame``: a writer that holds no owner's bridge (a pooled worker's marker) leaves
+    that repaint owed (``_REPAINT_OWED``) to the host's handler of its frame, which takes it once: a repeated frame
+    repaints nothing. Returns the current row."""
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.task_store import patch_document
+
+    if type(attempt) is not int or attempt < 0:
+        return {}
+    changed, store, target = False, str(pathlib.Path(root).resolve()), None
+
+    def mark(current: dict) -> dict | None:
+        nonlocal changed, target
+        owner = current.get("execution_owner") if isinstance(current.get("execution_owner"), dict) else {}
+        execution = current.get("model_execution") if isinstance(current.get("model_execution"), dict) else {}
+        ended = str(current.get("status") or "").lower() in SETTLED_STATUSES
+        target = _proven_attempt(current, attempt)
+        if target is None or owner.get("data_root", store) != store:
+            return None
+        fact, owed = current.get(STANDARD_RETRY_FIELD), current.get(_REPAINT_OWED)
+        if type(fact) is int and fact == target and (not ended or execution.get("standard_retry") is True):
+            if by_frame or type(owed) is not int or owed != target:
+                return None
+            changed = True  # the ending a frame's writer marked: its repaint, taken here once
+            return {key: value for key, value in current.items() if key != _REPAINT_OWED}
+        changed = ended and execution.get("standard_retry") is not True  # its ending already saying it: no repaint
+        marked = {**current, STANDARD_RETRY_FIELD: target}
+        return {**marked, "updated_at": utc_now_iso(), "model_execution": {**execution, "standard_retry": True},
+                **({_REPAINT_OWED: target} if changed and repaint and by_frame else {})} if ended else marked
+
+    try:
+        stored = patch_document(root, tid, mark)
+    except (OSError, StoreError):
+        log.warning("Could not keep the Standard retry mark of task %s attempt %s", tid, attempt, exc_info=True)
+        return {}
+    if changed and repaint and not by_frame:
+        _refresh_card(root, {**stored, "task_id": tid}, target)
+    return stored
+
+
+def keep_standard_retry(existing: dict, fields: dict, *, status: str, task_id: str) -> dict:
+    """A result write's view of ``STANDARD_RETRY_FIELD``: only ``mark_standard_retry`` writes it (and the repaint it
+    owes) and every other write keeps it. The write that hands an unsettled first direct or Presence launch on as
+    attempt 1 (``terminal_time.first_launch_continued``: a Resume, its own return, an owner's answer) records that
+    hand-on (``CONTINUED_FIELD``) and carries a fact already stored for 0; any other attempt drops the hand-on (a crash
+    retry is 2, Continue another task). A write ending the attempt the fact names says so in its ``model_execution``."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.terminal_time import first_launch_continued
+
+    for key in INTERNAL_RETRY_FIELDS:
+        fields.pop(key, None)
+    attempt = recorded_attempt({**existing, **fields, "task_id": task_id})
+    link, fact = existing.get(CONTINUED_FIELD), existing.get(STANDARD_RETRY_FIELD)
+    if link is not None and attempt != 1:
+        fields[CONTINUED_FIELD] = None
+    elif (recorded_attempt({**existing, "task_id": task_id}) == 0
+          and str(existing.get("status") or "").lower() not in SETTLED_STATUSES
+          and first_launch_continued(task_id, existing.get("execution_owner"), attempt)):
+        fields[CONTINUED_FIELD] = 0
+        if type(fact) is int and fact == 0:
+            fields[STANDARD_RETRY_FIELD] = fact = 1
+    if type(fact) is not int:
+        return fields
+    execution = fields.get("model_execution", existing.get("model_execution"))
+    execution = execution if isinstance(execution, dict) else {}
+    if fact == attempt and status.lower() in SETTLED_STATUSES and execution.get("standard_retry") is not True:
+        fields["model_execution"] = {**execution, "standard_retry": True}
+    return fields
+
+
 def _pending_finish(row: dict) -> bool:
     """A published card beside an unsigned finish whose ordinary send was not confirmed yet (#3418)."""
     from ouroboros.project_completion_facts import finished_unsigned, publication_for_attempt, recorded_attempt
@@ -647,6 +758,18 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     role = str(row.get("role") or ("root" if is_root else "child"))
     parent = str(lineage["parent_task_id"] or "")
     chat_id = int(ready.get("chat_id", row.get("chat_id", event.get("chat_id", 0))) or 0)
+    from ouroboros.presence_recovery import call_start_failure, retained_turn_facts
+
+    if failure := call_start_failure(row):
+        from ouroboros.dialogue_provenance import presence_provenance_fields
+
+        # This room needs a visible System line, not a task card or an authored answer.
+        return {"ts": utc_now_iso(), "type": "terminal_incident", "direction": "system", "text": failure["detail"],
+                "task_id": tid, "chat_id": chat_id, "status": row["status"],
+                "summary_id": ready["summary_id"], "summary_kind": "terminal_root_projection",
+                "terminal_projection_token": ready["token"], "terminal_time": ready["terminal_time"],
+                "presence_recovery": retained_turn_facts(row, tid),
+                **presence_provenance_fields(row)}
     delivery = {key: value for key, value in (delivery or {}).items()
                 if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")}
     # Honest delivery state (owner 20:48): an exhausted or unknown delivery is a
@@ -702,8 +825,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
         **recorded_task_name(row),
-        **{key: row[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if row.get(key) and not (report and key == "wake_summary")},
+        **{key: row[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if row.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(row)),  # from the whole result, which this row does not keep
         "outcome_authority": "canonical_task_result_after_finalization",
         # Memory stamps copy the recorded objective; readers interpret it using answer provenance.
@@ -1120,9 +1243,10 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
                 return SETTLEMENT_DEFERRED
             effective = {**(task or {}), **stored, "id": tid}
             done = {**(event or {}), **stored, "ts": ready["task_done_ts"], "chat_id": ready["chat_id"]}
+            from ouroboros.presence_recovery import call_start_failure
             from ouroboros.task_finalization import quiet_finish
 
-            already_quiet = quiet_finish(stored)
+            already_quiet = bool(call_start_failure(stored)) or quiet_finish(stored)
             if not already_quiet:
                 source_delivery = current_answer_delivery(
                     drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,

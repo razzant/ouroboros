@@ -582,8 +582,12 @@ def record_token_density(
     route_fp: str = "",
     basis: str = "raw",
     view_kind: str = "",
+    local_start: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist one timestamped raw witness, best-effort and write-throttled.
+
+    ``local_start`` carries prices and digests of the accepted local Nano start's text sections (``local_index_form``).
+    An unchanged scalar density may not suppress a new section price.
 
     ``basis`` names how ``prompt_chars`` was measured — "raw" (base64 bytes,
     pre-fix rows), the retired "bounded_proxy" or ``MAIN_DENSITY_BASIS`` (the
@@ -600,10 +604,11 @@ def record_token_density(
     # the same numeric density must not throttle the FIRST witness as "no drift" —
     # that left the resolver cold for the whole freshness window on an
     # upgraded store (final-lane finding, probe-reproduced).
-    memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}"
+    carried = bool(local_start)
+    memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}\0{carried}"
     memo = _DENSITY_MEMO.get(memo_key)
     if (
-        memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
+        not carried and memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
         and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
         and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
     ):
@@ -638,6 +643,7 @@ def record_token_density(
                 and _age_seconds(str(newest.get("observed_at") or "")) < _TOKEN_DENSITY_FRESH_SEC
                 and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
                 and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
+                and (not carried or local_start == newest.get("local_start"))
             ):
                 _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
                 return
@@ -654,6 +660,7 @@ def record_token_density(
                 "route_fp": route,
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
+                **({"local_start": dict(local_start)} if carried else {}),
             })
             other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
             indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
@@ -735,19 +742,26 @@ _SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
 
 
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: str, *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``)."""
+                            view_kind: str, *, include_parent_turn: bool = False, estimate_tokens: Optional[int] = None
+                            ) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+    """Fresh Main witnesses of this view; a supplied estimate requires a comparable (0.5x..2x) raw input."""
     route = str(route_fp or "").strip()
     allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
-    def same_view(item):
-        return str(item[0].get("view_kind") or "") in allowed
+    def eligible(item):
+        row = item[0]
+        return str(row.get("view_kind") or "") in allowed and (estimate_tokens is None or
+                estimate_tokens / 2 <= int(row["prompt_chars"]) / 4 <= estimate_tokens * 2)
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
-                   if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
+                   if route and str(item[0].get("route_fp") or "") == route and eligible(item)]
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)]
+                   if _engine_route(model_id) and item[0].get("route_fp") and eligible(item)]
     return route_pairs, model_pairs
+
+
+def _recency(item):
+    return (*_density_recency_key(item[1][0]), item[0])
 
 
 def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
@@ -770,22 +784,14 @@ def resolve_main_token_density(
     ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-
-        def comparable(item):
-            return estimate_tokens is None or estimate_tokens / 2 <= int(item[0]["prompt_chars"]) / 4 <= estimate_tokens * 2
-
         def newest(items):
-            return max(enumerate(items), key=lambda item: (*_density_recency_key(item[1][0]), item[0]))[1][1]
+            return max(enumerate(items), key=_recency)[1][1]
 
-        route_pairs, model_pairs = ([item for item in pairs if comparable(item)]
-                                    for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
+        route_pairs, model_pairs = _main_density_witnesses(store, route_fp, model_id, view_kind, estimate_tokens=estimate_tokens)
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
         if view_kind in _SUBAGENT_TREE_VIEWS:
-            parent_route, parent_model = (
-                [item for item in pairs if comparable(item)]
-                for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
-            )
+            parent_route, parent_model = _main_density_witnesses(store, route_fp, model_id, "owner_turn", estimate_tokens=estimate_tokens)
             if parent_route:
                 return newest(parent_route), "fresh_route_usage"
             model_pairs = model_pairs or parent_model
@@ -797,6 +803,18 @@ def resolve_main_token_density(
     from ouroboros.provider_models import parse_model_route
     native = parse_model_route(str(model_id).lower(), use_local=False).model
     return (4 / 2.7 if "claude" in native else 1.0), "cold_estimate"
+
+
+def comparable_main_density_witnesses(
+    drive_root: Any, route_fp: str, model_id: str, view_kind: str, *, estimate_tokens: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """The exact route/view's whole comparable density witnesses, newest first, without role or model fallback."""
+    try:
+        store = _read(drive_root).get("token_density", {}) or {}
+        route, _ = _main_density_witnesses(store, route_fp, model_id, view_kind, estimate_tokens=estimate_tokens)
+        return [pair[0] for _, pair in sorted(enumerate(route), key=_recency, reverse=True)]
+    except Exception:
+        return []
 
 
 def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
@@ -1079,21 +1097,13 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
 def _openai_compatible_metadata_window(
     model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None, *, provider: str = "", evidence_root=None,
 ) -> int:
-    """The window ``_openai_compatible_metadata_reading`` reads, as a number that names its source."""
-    window, source = _openai_compatible_metadata_reading(model, base_url, allow_fetch, api_key, provider=provider,
-                                                         evidence_root=evidence_root)
-    return MetadataWindow(window, source or SOURCE_PROVIDER_METADATA)
-
-
-def _openai_compatible_metadata_reading(
-    model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None, *, provider: str = "", evidence_root=None,
-) -> Tuple[int, str]:
-    """Read through the server owner, binding the key and persistence root here."""
+    """Read through the server owner, binding the key and persistence root here, as a number that names its source."""
     if not allow_fetch or not str(base_url or "").strip() or not str(model or "").strip():
-        return 0, ""
+        return MetadataWindow(0)
     from ouroboros.server_window import read_metadata_window
-    return read_metadata_window(model, base_url, _route_api_key(model) if api_key is None else api_key,
-                                provider=provider, evidence_root=evidence_root or canonical_evidence_root())
+    window, source = read_metadata_window(model, base_url, _route_api_key(model) if api_key is None else api_key,
+                                          provider=provider, evidence_root=evidence_root or canonical_evidence_root())
+    return MetadataWindow(window, source or SOURCE_PROVIDER_METADATA)
 
 
 def _route_api_key(model: str) -> str:
@@ -1168,6 +1178,7 @@ def _probe_window(
     force: bool = False,
     target: Optional[dict] = None,
     api_key: Optional[str] = None,
+    serving_window: Optional[int] = None,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
     own metadata read: ``answered``, ``failed`` (the failure of the attempt, also when a prior record is kept), or
@@ -1184,19 +1195,19 @@ def _probe_window(
         "source_id", "credential_profile_id", "account_fingerprint",
     ))
 
-    if use_local:
-        # Stored local rows have no serving-instance binding and may contain
-        # training metadata or an invented fallback. Keep them as history only.
-        window = _local_health_window(model)
+    if use_local or serving_window is not None:
+        # The meter brings a physical MetadataWindow from its own bound read. Never publish or re-probe it here.
+        window = _local_health_window(model) if serving_window is None else serving_window
         return stamp_receipt(CapabilityEvidence(
-            window, STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
-            SOURCE_LOCAL_HEALTH if window > 0 else SOURCE_NONE, fp, model, provider,
+            int(window), STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
+            getattr(window, "source", SOURCE_LOCAL_HEALTH) if window > 0 else SOURCE_NONE, fp, model, provider,
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
-    cache_key = fp
-    from ouroboros.server_window import ollama_window_request, private_host, read_metadata_window, read_ollama_window
+    from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
+    from ouroboros.server_window import ollama_window_request, private_host, read_bound_metadata_window, read_metadata_window, read_ollama_window
     from ouroboros.llm_ollama import OllamaRouteUnsettledError, OllamaUpgradeRequired
+    cache_key = metadata_cache_key(fp, target, model)
     try:
         native = ollama_window_request(provider, model, base_url, api_key=api_key, headers=headers,
                                        target=target, allow_fetch=allow_fetch, force=force, probes=data.get("probes"))
@@ -1263,8 +1274,11 @@ def _probe_window(
             raise
         except OllamaRouteUnsettledError as exc:
             return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
-    if native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
-        # A private gateway can route the same model name to a different runner by header.
+    if native is None and is_kimi_code(target):
+        window, source = read_bound_metadata_window(model, target, evidence_root=drive_root)
+        observed_at, stated = utc_now_iso(), [source]
+    elif native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
+        # A private gateway uses the routing headers of its resolved connection.
         window, source = read_metadata_window(model, base_url, target.get("api_key", ""), provider=provider,
                                               evidence_root=drive_root, headers=headers)
         observed_at, stated = utc_now_iso(), [source]
@@ -1329,7 +1343,7 @@ def _probe_window(
         ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
                                 detail="no provider window metadata; sizing evidence is unknown")
     _store_evidence(drive_root, "probes", cache_key, ev.to_json())
-    return ev, "failed" if ev.status == STATUS_FAILED else ""
+    return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_code(target) else ""  # do not repeat Kimi's read for output
 
 
 def with_role_window(evidence: CapabilityEvidence, window: int) -> CapabilityEvidence:
@@ -1408,7 +1422,8 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
                             detail="recorded capacity of the pinned account (catalog unavailable)")
 
 
-def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None, **route) -> CapabilityEvidence:
+def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None,
+          include_response_limit: bool = True, **route) -> CapabilityEvidence:
     """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
 
     Declaration precedence, owned here: a role window (``with_role_window``) > the route's acknowledgement > fresh
@@ -1430,9 +1445,13 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     from ouroboros.response_limits import probe_response_limit
 
     from ouroboros.qwencloud import is_qwencloud_target
+    from ouroboros.kimi_code import is_kimi_code
     from ouroboros.server_window import private_host
     if is_qwencloud_target(target):  # its endpoint serves no model list (``ouroboros.qwencloud``): nothing to read
         route["allow_fetch"] = False
+    elif is_kimi_code(target):
+        # The installed app's honest User-Agent goes over HTTP, not into the route's capability identity.
+        route.update(base_url=target["base_url"], api_key=target["api_key"])
     elif target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):
         if target.get("default_headers"):
             route["headers"] = target["default_headers"]
@@ -1473,8 +1492,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}",
             **{key: str(options.get(key) or "") for key in (
                 "source_id", "credential_profile_id", "account_fingerprint")})
-    evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
-        **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # this read's failure is never that account's
+    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
+        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
+            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
     evidence.read = read
     return evidence
 

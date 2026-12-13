@@ -302,16 +302,10 @@ def test_closing_the_setup_window_without_saving_is_non_fatal(monkeypatch, caplo
             {}, 8765, open_external_url=launcher._open_external_url,
         )["saved"] is False
     assert "Setup was closed without saving. Launching anyway" in caplog.text
-
-    src = inspect.getsource(launcher.main)
-    call_at = src.index("onboarding = _present_first_run_onboarding(")
-    next_at = src.index('onboarding["restart_required"]')
-    # Between the window and the restart check nothing aborts startup or skips the UI.
-    assert "sys.exit" not in src[call_at:next_at] and "return" not in src[call_at:next_at]
-    assert "closed without saving" not in src
+    # The actual launcher outcome (Main vs terminal two-404 Close) is driven in test_launcher_startup_quit.py.
 
 
-def test_completion_reporting_restart_required_recycles_the_managed_server(monkeypatch):
+def test_setup_bridge_reports_restart_required_on_completion(monkeypatch):
     import launcher
     from ouroboros import launcher_onboarding
 
@@ -326,11 +320,7 @@ def test_completion_reporting_restart_required_recycles_the_managed_server(monke
 
     assert outcome == {"saved": True, "restart_required": True}
     assert all(window.destroyed for window in fake.windows)
-
-    src = inspect.getsource(launcher.main)
-    restart_at = src.index('onboarding["restart_required"]')
-    assert "_request_agent_restart()" in src[restart_at:restart_at + 800]
-    assert "_await_server_ready(port, _shutdown_event, lifecycle_thread)" in src[restart_at:restart_at + 800]
+    # The launcher consumer exercises the recycle and second readiness wait in test_launcher_startup_quit.py.
 
 
 def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(monkeypatch):
@@ -637,7 +627,7 @@ def test_terminal_setup_notice_is_not_started_if_quit_arrives_during_render(monk
 
     monkeypatch.setattr(host, "window_page", render)
     host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                      register_notice=background.register_setup_notice)
+                                      background=background)
     assert not created and not webview.windows
 
 
@@ -729,13 +719,14 @@ def test_quit_during_terminal_notice_registration_closes_it_at_native_readiness(
     monkeypatch.setattr(webview, "start", start)
     try:
         assert host.present_first_run_onboarding({}, 8765, open_external_url=lambda _url: {}, stopping=stop.is_set,
-                                                  register_notice=background.register_setup_notice) is None
+                                                  background=background) is None
     finally:
         finish_teardown.set()
         shown_latch.set()
         if quit_thread.ident is not None:
             quit_thread.join(2)
     assert shown_latch.is_set() and teardown_done.is_set() and not webview.windows
+    assert background._setup_notice is None
 
 
 def _answering(status: int):
@@ -1111,7 +1102,7 @@ def test_server_boot_never_writes_the_settings_file():
     assert applied_at < env_at < baseline_at
 
 
-def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch):
+def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch, request):
     """The behavioural half of the pin above. A REAL lifespan boot over a document
     whose provider normalization reports a change (a product-authored Heavy default
     the normalization clears — the kind of change the retired boot write persisted)
@@ -1159,6 +1150,9 @@ def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(srv.uvicorn, "Server", _NoServer)
     monkeypatch.setattr("ouroboros.launcher_bootstrap.ensure_data_skills_seeded", lambda: None)
     monkeypatch.setattr("ouroboros.server_auth.get_configured_network_password", lambda: "")
+    from tests._room_history_lifespan import own_room_history_generations
+
+    own_room_history_generations(monkeypatch, request)  # the reader its live lifespan publishes (#4877)
     before = settings_path.read_bytes()
     before_mtime = settings_path.stat().st_mtime_ns
     running = set(threading.enumerate())

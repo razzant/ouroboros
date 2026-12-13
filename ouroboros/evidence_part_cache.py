@@ -8,7 +8,7 @@ import os
 import pathlib
 from typing import Any, Iterator, Optional
 
-PART_CACHE_BYTES = 64 << 20  # memory one pack write lends to reassembling views that share most parts
+PART_CACHE_BYTES = 64 << 20  # memory one walk lends to reassembling views that share most parts
 
 
 class PartCache:
@@ -45,7 +45,7 @@ active_part_cache: contextvars.ContextVar[Optional[PartCache]] = contextvars.Con
 
 @contextlib.contextmanager
 def part_cache_scope(*, packed_only: bool = False) -> Iterator[None]:
-    """One read per unique part of a root while reassembling views (``write_pack``, one walk); nesting joins."""
+    """One read per unique part of a root while reassembling views (one walk); nesting joins."""
     if active_part_cache.get() is not None:
         yield
         return

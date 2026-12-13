@@ -72,7 +72,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
     // Rows the latest census named while the socket was open: only these mount with their form
     // live. One kept from an older read (a gap, a failed read, a reconnect) mounts withheld until
     // its own canonical read confirms it.
-    let fresh = new Set();
+    let fresh = new Set(), censusAt;
     let connected = true;
     let cursor = '';     // the last target shown: the next press continues after it
     const waits = createModelWaitController({ getRecord: id => records.get(id), openSettings,
@@ -327,6 +327,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const position = reading();
         if (position) { position.claim(); position.stick = false; }
         messagesDiv.scrollTop += node.getBoundingClientRect().top - view().top - 12;
+        position?.scroll();  // the app's own move: its place is where it put the feed, read at once
         (door || node.querySelector('.chat-quiz-question') || node).focus?.({ preventScroll: true });
     }
     // The action target's own Resume button while a press of it would act and can be made now: the owner's
@@ -348,7 +349,8 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             // Outside the loaded history: a Project question's copy mounts at its own date; Main's
             // own question opens through its canonical read.
             if (target.row.project_id) {
-                owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row)) ? { canonical: true } : { stale: true });
+                owner().appendQuestionPointer?.(target.row, fresh.has(rowKey(target.row))
+                    ? { canonical: true, requestedAt: censusAt } : { stale: true });
                 node = nodeOf(target);
             }
             else {
@@ -390,6 +392,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
             owner().syncCurrentQuestions?.(data ? data.current_questions : [], vouched, requestedAt);
             const rows = (Array.isArray(data?.current_questions) ? data.current_questions : []).filter(waitsOwner);
             // A partial read keeps what it cannot see: never a count that silently drops to zero.
+            censusAt = requestedAt;
             fresh = new Set(rows.map(rowKey));
             questions = [...rows, ...questions.filter(row => !fresh.has(rowKey(row)) && !vouched(row.task_id, row.quiz_id))];
             const actions = Array.isArray(data?.main_attention) ? data.main_attention : [];

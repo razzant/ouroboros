@@ -49,14 +49,15 @@ def _client_options(target, no_proxy, timeout, *, async_client=False):
     server directly (``net_transport.reaches_directly``: ``no_proxy``, the one the send's check recorded on the target
     as ``ollama_probe_no_proxy``, which the queue reads too)."""
     from ouroboros.credential_refusal import require_key
-    from ouroboros.net_transport import cuttable_transport, reaches_directly, verify_kwargs
+    from ouroboros.net_transport import cuttable_transport, model_proxy_required, reaches_directly, verify_kwargs
     require_key(target)
     headers = dict(target.get("default_headers") or {})
     if str(target.get("api_key") or "").strip():
         headers["Authorization"] = "Bearer " + target["api_key"]
+    trust_env = model_proxy_required() or not no_proxy
     direct = reaches_directly(target, no_proxy)
-    return dict(headers=headers, trust_env=not no_proxy, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
-                **({"transport": cuttable_transport(async_client, trust_env=not no_proxy)} if direct else verify_kwargs()))
+    return dict(headers=headers, trust_env=trust_env, follow_redirects=False, timeout=llm_transport_timeout_sec(timeout),
+                **({"transport": cuttable_transport(async_client, trust_env=trust_env)} if direct else verify_kwargs()))
 
 
 _rejected = OrderedDict()  # identity -> monotonic expiry of a "not Ollama" verdict
@@ -278,6 +279,8 @@ def _metadata(target, path, body=None):
             f"Could not read the {path} metadata of {_address(target)} (HTTP {response.status_code}); "
             "model request not sent")
         error.status_code = response.status_code
+        from ouroboros.failure_classification import parse_retry_after_header
+        error.retry_after_sec = parse_retry_after_header(response.headers)
         raise error from None
 
 
@@ -677,6 +680,10 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
             return None
     from dataclasses import replace
     from ouroboros.send_clock import alternating_layout
+    from ouroboros.tools.vision_media import omit_unmapped_originals
+    # The native send's own copy (``_chat_remote``): an original this read found no native form for is priced as its
+    # note, read from the bound target's history as the send reads it; pricing records nothing, the send its own.
+    messages = omit_unmapped_originals(messages, "native Ollama chat", target, record=False)
     args = messages, tools, effort, max_tokens, "auto", None, stream, None, window
     request = _prepare(target, *args, tools_optional=tools_optional)[1]  # with or without the catalogue, as sent
     if names_go_template(target):  # a named Go template joins turns itself: its ordinary form is the one admitted
@@ -692,6 +699,7 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
 
 def _result(response, target, payload):
     from ouroboros._usage_response import preserve_round_finish
+    from ouroboros._usage_settlement import settled_cost_facts
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
     msg = response["choices"][0]["message"]
@@ -712,6 +720,7 @@ def _result(response, target, payload):
             usage["route_caution"], usage["route_caution_key"] = template_caution(
                 OLLAMA, target, withheld["digest"] or withheld["model"], history=withheld["tool_history"])
     attach_processing_receipt(target, usage)
+    usage.update(settled_cost_facts(usage))  # the amount its attempt row's pinned tariff settled, as the ledger has it
     preserve_round_finish(usage, msg, value=response.get("done_reason"), present="done_reason" in response)
     ordinary_accepted(target, "ollama/chat", payload, response)  # a strict route's record ends (``local_role_order``)
     return msg, usage

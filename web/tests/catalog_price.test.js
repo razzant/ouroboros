@@ -189,6 +189,104 @@ test('a DeepSeek row its published entry prices only for text off-peak in USD sa
     editor.destroy();
 });
 
+test('an AI/ML API role says its calls count when the service reports a price, listed in its catalog or not', async () => {
+    assert.equal(modelPriceWords(undefined, { kind: 'aimlapi' }), 'Counted when AI/ML API reports a price');
+    assert.equal(modelPriceWords(undefined, { kind: 'openai' }), '', 'another direct key keeps no price of its own');
+    const { contract } = JSON.parse(readFileSync(new URL('./fixtures/onboarding_bootstrap.json', import.meta.url), 'utf8'));
+    const { doc } = domDouble();
+    const host = doc.createElement('div');
+    host.id = 'roles';
+    doc.body.append(host);
+    Object.defineProperty(host, 'innerHTML', { set(html) { host.replaceChildren(); appendHtml(host, html); }, get: () => '' });
+    const editor = createModelRolesEditor({ hostId: 'roles', doc, showContext: false, store: { snapshot: {}, accountsKnown: false },
+        catalogFetch: async () => ({ items: [], model_sources: [] }) });
+    editor.load({ AIMLAPI_API_KEY: 'k', OUROBOROS_MODEL: 'aimlapi::anthropic/claude-sonnet-5.5',
+        OUROBOROS_MODEL_LIGHT: 'aimlapi::google/gemini-3.8-flash' }, contract);
+    editor.adoptCatalog({ model_sources: [], items: [{ provider_id: 'aimlapi', id: 'anthropic/claude-sonnet-5.5',
+        value: 'aimlapi::anthropic/claude-sonnet-5.5', name: 'anthropic/claude-sonnet-5.5' }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    const said = (group) => host.querySelectorAll(`[data-model-role-group="${group}"] [data-model-role-status]`)
+        .map((node) => node.textContent);
+    assert.deepEqual(said('main'), ['Counted when AI/ML API reports a price'], 'a listed row states no price of its own');
+    assert.deepEqual(said('light'), ['Counted when AI/ML API reports a price'], 'a model its catalog does not list');
+    // A catalog that could not be read at all keeps its own note (unlike the missing row above); the fact stands beside.
+    editor.adoptCatalog({ model_sources: [], items: [], read_state: 'failed', errors: [{ error: 'quota reached' }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    for (const group of ['main', 'light']) assert.deepEqual(said(group), ['Model catalog could not be read. Existing suggestions '
+        + 'and your selection are kept. Counted when AI/ML API reports a price'], group);
+    editor.destroy();
+    // A Flex tier, Main's own and Light's inherited, hides a listed figure, never the price its replies state.
+    const tiered = await mainRole({ AIMLAPI_API_KEY: 'k', OUROBOROS_MODEL: 'aimlapi::anthropic/claude-sonnet-5.5',
+        OUROBOROS_MODEL_LIGHT: 'aimlapi::google/gemini-3.8-flash', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"economy"}' });
+    for (const group of ['main', 'light']) {
+        const line = tiered.host.querySelector(`[data-model-role-group="${group}"] [data-model-role-status]`);
+        assert.equal(line.textContent, 'Counted when AI/ML API reports a price', group);
+        assert.equal(line.dataset.i18nFmt, 'model price', 'composed words: the overlay leaves them alone');
+    }
+    tiered.editor.destroy();
+    // Without its key the line says why it cannot send, and nothing of a price; another direct key keeps `Price unknown`.
+    const keyless = await mainRole({ OUROBOROS_MODEL: 'aimlapi::anthropic/claude-sonnet-5.5' });
+    assert.match(keyless.status.textContent, /Accounts/);
+    assert.doesNotMatch(keyless.status.textContent, /Counted when|Price unknown/);
+    keyless.editor.destroy();
+    const direct = await mainRole({ OPENAI_API_KEY: 'k', OUROBOROS_MODEL: 'openai::gpt-6' });
+    assert.equal(direct.status.textContent, 'Price unknown');
+    direct.editor.destroy();
+});
+
+test('the chat model sheet and a place’s Model field say an AI/ML API key’s reported price on Standard as the role line does', async () => {
+    const said = 'Counted when AI/ML API reports a price';
+    const named = { provider_id: 'aimlapi@work', id: 'anthropic/claude-sonnet-5.5',
+        value: 'aimlapi@work::anthropic/claude-sonnet-5.5', name: 'anthropic/claude-sonnet-5.5' };
+    const builtIn = { provider_id: 'aimlapi', id: 'anthropic/claude-sonnet-5.5',
+        value: 'aimlapi::anthropic/claude-sonnet-5.5', name: 'anthropic/claude-sonnet-5.5' };
+    const connections = (enabled, configured = true) => [{ id: 'aimlapi@work', kind: 'aimlapi', label: 'work', enabled, configured }];
+    const index = (state, items = [named]) => buildModelIndex({ catalog: { items }, connections: state });
+    // A named key, listed or not, on Standard or the default tier; a tier that hides listed figures hides this too.
+    for (const tier of [undefined, '', 'standard']) {
+        assert.equal(describeRoute(index(connections(true)), { model: named.value }, { tier }).price, said, String(tier));
+    }
+    for (const tier of ['fast', 'economy', 'ultrafast']) {
+        assert.equal(describeRoute(index(connections(true)), { model: named.value }, { tier }).price, '', tier);
+        assert.equal(describeRoute(index(null, [builtIn]), { model: builtIn.value }, { tier }).price, '', `built-in ${tier}`);
+    }
+    assert.equal(describeRoute(index(connections(true), []), { model: 'aimlapi@work::google/gemini-3.8-flash' }).price, said,
+        'unlisted, its key known configured');
+    assert.match(describeRoute(index(connections(true)), { model: named.value }).facts, /Counted when AI\/ML API reports a price/);
+    // Before the settings are read, the current catalog's own source is the evidence: the built-in key or a named one.
+    assert.equal(describeRoute(index(null, [builtIn]), { model: builtIn.value }).price, said, 'the built-in key, in the catalog');
+    assert.equal(describeRoute(index(null), { model: 'aimlapi@work::google/gemini-3.8-flash' }).price, said, 'its source listed');
+    assert.equal(describeRoute(index([{ id: 'aimlapi', kind: 'aimlapi', label: 'AI/ML API', enabled: true, configured: true }], []),
+        { model: builtIn.value }).price, said, 'the built-in key, known configured');
+    // A saved route's name alone, with neither the settings nor the catalog read, promises no price.
+    for (const value of [named.value, builtIn.value]) {
+        assert.equal(describeRoute(index(null, []), { model: value }).price, '', value);
+        assert.equal(describeRoute(buildModelIndex(), { model: value }).price, '', `${value}, empty index`);
+        assert.equal(describeRoute(null, { model: value }).price, '', `${value}, no index`);
+    }
+    // A key switched off, holding no credential or removed cannot send: its status stays, and no price is inferred
+    // for it, even while a catalog read before still lists it.
+    for (const state of [connections(false), connections(true, false), []]) {
+        for (const tier of [undefined, 'standard']) {
+            const route = describeRoute(index(state), { model: named.value }, { tier });
+            assert.equal(route.cannotSend, true);
+            assert.match(route.sourceLabel, /\(.+\)$/);
+            assert.equal(route.price, '');
+            assert.doesNotMatch(route.facts, /Counted when/);
+        }
+    }
+    assert.equal(describeRoute(index(null), { model: 'openai::gpt-6' }).price, '', 'another direct key keeps no price of its own');
+    // A place's or a circle's Model field: off a priced tier it says so; on one (`tierPriced`) it says nothing.
+    const { modelSuggestions } = await import('../modules/place_sheet.js');
+    const items = [named, builtIn, { provider_id: 'openai', id: 'gpt-6', value: 'openai::gpt-6' }];
+    const [offered, flat, other] = modelSuggestions({ items }, { tierPriced: false });
+    assert.equal(offered.meta, said);
+    assert.equal(flat.meta, said);
+    assert.equal(other.meta, undefined);
+    for (const item of modelSuggestions({ items }, { tierPriced: true })) assert.equal(item.meta, undefined, item.value);
+    for (const item of modelSuggestions({ items })) assert.equal(item.meta, undefined, `${item.value}, default tierPriced`);
+});
+
 test('every list of models says a conditional price the role line says, and drops it where the price is not the one paid', async () => {
     const pro = { provider_id: 'deepseek', id: 'deepseek-v4-pro', value: 'deepseek::deepseek-v4-pro', name: 'deepseek-v4-pro',
         price_condition: 'off_peak_usd' };

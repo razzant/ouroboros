@@ -28,6 +28,7 @@ from supervisor import events_chat_delivery, message_bus
 from tests.test_delegated_activity import Daemon, _gateway, _harness, _run_event
 from tests.test_reconnect_feed_browser import HISTORY_LANDED
 from tests._room_browser_shared import history_client
+from tests._task_map_shared import pick_on_map
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, PROFILE_FRAME, capture, subscription_ui as subscription_ui
 from tests.test_task_file_serving import _client
 
@@ -234,6 +235,8 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     root_card.wait_for()
     root_card.locator("[data-live-disclosure]").first.click()
     kid_card = page.locator(f'.chat-live-card[data-task-id="{KID}"]').first
+    kid_card.wait_for(state="attached")
+    pick_on_map(page, KID)  # the helper is read under its root's map once the reader picks it there
     kid_card.wait_for()
     kid_card.locator("[data-live-disclosure]").first.click()
     page.wait_for_function(f"() => document.querySelector('#chat-live-timeline-{KID} .chat-delegated-final')")
@@ -316,7 +319,8 @@ def test_delegated_rows_live_reconnect_reload_root_child_source_and_final_gap(en
     page.reload()
     page.locator(f'#chat-messages .chat-live-card[data-task-id="{ROOT}"]').first.wait_for()
     page.evaluate(EXPAND, [ROOT])
-    page.locator(f'.chat-live-card[data-task-id="{KID}"]').first.wait_for()
+    page.locator(f'.chat-live-card[data-task-id="{KID}"]').first.wait_for(state="attached")
+    pick_on_map(page, KID)  # a reloaded page opens with no helper picked
     page.evaluate(EXPAND, [KID])
     page.wait_for_function(f"() => document.querySelectorAll('#chat-live-timeline-{KID} > .chat-live-line').length > 3")
     reloaded = page.evaluate(SNAPSHOT, [ROOT, KID])

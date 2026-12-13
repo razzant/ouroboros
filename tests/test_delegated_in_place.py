@@ -420,8 +420,9 @@ def test_a_refused_in_place_start_prepares_no_scratch(tmp_path):
 
     (tmp_path / "repo" / ".git").mkdir(parents=True)
     for adopted, root in ((object(), tmp_path / "repo"), (None, tmp_path)):  # an undisposed copy; no Git tree
-        snapshot, refusal, _ref, binding = in_place_start(adopted, str(root), prepared)
-        assert snapshot is None and json.loads(refusal.text)["reason"] == REFUSED and binding == ""
+        snapshot, refusal, _ref, binding, service = in_place_start(adopted, str(root), prepared)
+        assert snapshot is None and json.loads(refusal.text)["reason"] == REFUSED
+        assert (binding, service) == ("", None)
 
 
 # --------------------------------------------------------------------------- the terminal side

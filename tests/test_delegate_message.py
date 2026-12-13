@@ -1242,7 +1242,11 @@ def test_placement_follows_the_outcome_rules_and_never_a_review_a_settled_or_ano
     _durable_run(tmp_path, "run-foreign", task_id="t-other")
     a, b = _owner_row("Build it", "msg-a"), _owner_row("Add the charts too", "msg-b", ts="2026-10-04T06:00:00+00:00")
     ctx = _starter(tmp_path, a, b)
-    target = {"address": "row:1@2026-10-04T06:10:00+00:00#0123456789ab", "author": "Ouroboros", "text": "Which charts?"}
+    from ouroboros import dialogue_store
+
+    asked = dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "direction": "out", "text": "Which charts?",
+                                                      "ts": "2026-10-04T06:10:00+00:00"}).row
+    target = {"address": format_address(row_address(asked))}  # an address the host can read back, not a claimed body
     held = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:20:00+00:00", "text": "Bar charts", "task_id": "",
             "client_message_id": "msg-h", "reply_to": target}  # a held row replying to my message: context beside it
     ctx._held_owner_messages = {format_address(row_address(held)): held}
@@ -1254,8 +1258,9 @@ def test_placement_follows_the_outcome_rules_and_never_a_review_a_settled_or_ano
                "(reached this work); handle row:1@" in line for _run, _addr, line in placed)
     texts = [json.loads(p["text"])["text"] for p in stub.posts]
     assert [text.split("\n")[1] for text in texts] == [a["text"], b["text"], "Bar charts"]
-    assert ("[Host reference: the message these owner words reply to; context, not the owner's words]\n"
-            + json.dumps(target, ensure_ascii=False)) in texts[2] and "Which charts?" not in "".join(texts[:2])
+    reference = "[Host reference: the message these owner words reply to; context, not the owner's words]\n"
+    shown = {**target, "text": "Which charts?", "author": "Ouroboros", "source_available": True}  # read back, never claimed
+    assert (reference + json.dumps(shown, ensure_ascii=False)) in texts[2] and "Which charts?" not in "".join(texts[:2])
     assert len(lines) == 3 and all(line.startswith("[Host fact: my human's row row:1@") and
                                    "for session run run-open: delivered]" in line for line in lines)
     assert [row["outcome"] for row in frames.placed_words(ctx, "run-open")] == ["delivered"] * 3
@@ -1327,6 +1332,34 @@ def test_placement_follows_the_outcome_rules_and_never_a_review_a_settled_or_ano
     assert [run for run, _a, _l in _placed(found)] == ["run-open"]
     assert json.loads(found.posts[0]["text"])["text"].split("\n")[1] == f["text"]
     assert len(frames.placed_words(ctx, "run-open")) == before + 1 and len(frames.placed_words(ctx, "run-deaf")) == 6
+
+
+def test_a_reply_target_the_host_cannot_read_back_is_framed_unread_whatever_the_held_row_claims(tmp_path, monkeypatch):
+    """An address alone, with an author and words that no stored row proves, is not read as known: the frame names
+    the address and ``source_available: false`` and carries neither the claimed author nor the claimed words; the
+    marker owes the source (``unread``) until a read finds it. Its twin, a row the host reads back, shows both."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.delegate_interactions import place_rows_into_runs
+
+    _durable_run(tmp_path, "run-open")
+    asked = dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "direction": "out", "text": "Which charts?",
+                                                      "ts": "2026-10-04T06:10:00+00:00"}).row
+    claimed = {"address": "row:1@2026-10-04T06:11:00+00:00#0123456789ab", "author": "Ouroboros", "text": "Which maps?"}
+    read = {"address": format_address(row_address(asked))}
+    seen = {}
+    for name, target in (("claimed", claimed), ("read", read)):
+        word = _owner_row(f"Answer {name}", f"msg-{name}", ts="2026-10-04T06:20:00+00:00")
+        held = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:20:00+00:00", "text": f"Answer {name}",
+                "task_id": "", "client_message_id": f"msg-{name}", "reply_to": target}
+        ctx = _starter(tmp_path, word)
+        ctx._held_owner_messages = {format_address(row_address(held)): held}
+        stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""}))
+        place_rows_into_runs(ctx)
+        seen[name] = json.loads(stub.posts[0]["text"])["text"].split("context, not the owner's words]\n", 1)[1].split("\n")[0]
+    assert json.loads(seen["claimed"]) == {"address": claimed["address"], "source_available": False}
+    assert "Which maps?" not in seen["claimed"]
+    assert json.loads(seen["read"]) == {**read, "text": "Which charts?", "author": "Ouroboros", "source_available": True}
 
 
 def test_placement_runs_from_the_round_top_alone(tmp_path, monkeypatch):

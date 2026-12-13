@@ -16,6 +16,7 @@ SDK's default host.
 As a transport's receipt that nothing was dispatched (``transport_custody.ProviderNotDispatched``) a configured route
 without its key is an unsent alternative of a fallback walk (``loop_transport.fallback_trial_evidence``), and the acting
 route's own refusal takes no salvage send (``llm_substitution.same_route_refusal``).
+The account a target's client sends as, which recipients and observations digest, is read here too (``target_account``).
 """
 
 from __future__ import annotations
@@ -80,6 +81,21 @@ def gigachat_effective_access_token(target: Mapping[str, Any]) -> str:
     return os.environ.get("GIGACHAT_ACCESS_TOKEN", "")
 
 
+def target_credentials(target: Mapping[str, Any]) -> dict:
+    """The credentials ``target``'s client is built with (GigaChat's effective access token, as its client takes it)."""
+    token = gigachat_effective_access_token(target) if target.get("provider") == "gigachat" else ""
+    return ({key: target.get(key, "") for key in ("api_key", "user", "password", "scope")}
+            | ({"access_token": token} if token else {}))
+
+
+def target_account(target: Mapping[str, Any]) -> dict:
+    """The account ``target``'s client sends as: its credentials with the organization and project the direct OpenAI
+    SDK sends (``sdk_account``), in clear, so only a digest of it leaves this process's memory
+    (``context_window.bound_target_scope``, ``vision_media.media_route_key``). What the SDK's environment would add
+    beyond it holds an attached original back (``net_transport.sdk_environment_identity``)."""
+    return target_credentials(target) | (target.get("sdk_account") or {})
+
+
 def gigachat_auth_ready(target: Mapping[str, Any]) -> bool:
     """Whether a GigaChat ``target`` carries an auth the library can use: an authorization key, a complete user and
     password pair, or a non-blank effective access token (``gigachat_effective_access_token``). Readiness asks the
@@ -102,4 +118,4 @@ def require_gigachat_auth(target: Mapping[str, Any]) -> None:
 
 
 __all__ = ["CredentialMissing", "gigachat_auth_ready", "gigachat_effective_access_token", "require_endpoint",
-           "require_gigachat_auth", "require_key"]
+           "require_gigachat_auth", "require_key", "target_account", "target_credentials"]

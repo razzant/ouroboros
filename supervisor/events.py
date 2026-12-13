@@ -242,6 +242,20 @@ def _handle_main_llm_call_state(evt: Dict[str, Any], ctx: Any) -> None:
         updated = {**active, "model_activity": {**activity, **identity}}
     else:
         updated = None
+        # The work's Last call once its provider answered this call (``llm_observability.emit_main_call_state``): its
+        # receipt, or None for an answer without one; a call nothing proves answered sends none and the older stays.
+        # This control frame keeps its call's order, which a telemetry usage row never did. An inline turn publishes
+        # no tier, so only a RUNNING row keeps it.
+        if direct is None and "processing_last" in evt:
+            from copy import deepcopy
+
+            from ouroboros.lead_fact import RECEIPT_FIELDS
+
+            last = evt["processing_last"]
+            if isinstance(last, dict):  # the card keeps its own copy of what the call reported
+                meta["processing_last"] = {key: deepcopy(last[key]) for key in RECEIPT_FIELDS if key in last}
+            else:
+                meta.pop("processing_last", None)
     if direct is not None:
         direct.active_llm_call = updated
         direct.phase = "working"  # starting a call proves no provider reasoning
@@ -258,6 +272,7 @@ from supervisor.events_budget import (  # noqa: E402, F401 -- intentional public
     _handle_budget_resume_child,
     _handle_budget_root_fence,
     _handle_llm_usage,
+    _handle_processing_standard_retry,
     _set_root_budget_pause_locked,
 )
 from supervisor.telemetry_events import (  # noqa: E402
@@ -412,6 +427,7 @@ EVENT_HANDLERS = {
     **_MWH,
     **_CDE,
     "main_llm_call_state": _handle_main_llm_call_state,
+    "processing_standard_retry": _handle_processing_standard_retry,
     "work_lead": _handle_work_lead,
     "budget_pause": _handle_budget_pause,
     "budget_root_fence": _handle_budget_root_fence,

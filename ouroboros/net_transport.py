@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import os
 import socket
 import sys
 import threading
@@ -547,12 +548,35 @@ def local_http_client(async_client: bool = False, *, follow_redirects: bool = Tr
 
 def reaches_directly(target: Mapping[str, Any], no_proxy: bool = False) -> bool:
     """Whether this process reaches ``target``'s server itself, through no proxy: by the send's own no-proxy setting
-    (``utils.transport_no_proxy``, or its caller's), at a loopback address, or with no proxy configured that a client
-    would honor (its mounts need the default transport). Only such a client of the person's own server records its
-    connections, so only there can a send be cut, and only there does a blank limit queue it (``model_concurrency``)."""
+    (``utils.transport_no_proxy``, or its caller's) unless the launcher requires the proxy (``model_proxy_required``),
+    at a loopback address, or with no proxy configured that a client would honor (its mounts need the default
+    transport). Only such a client of the person's own server records its connections, so only there can a send be
+    cut, and only there does a blank limit queue it (``model_concurrency``)."""
     from ouroboros.transport_custody import is_loopback_base_url
 
-    return bool(no_proxy) or is_loopback_base_url(target.get("base_url")) or not env_proxies_configured()
+    url = target.get("base_url")
+    if not model_proxy_required():
+        return bool(no_proxy) or is_loopback_base_url(url) or not env_proxies_configured()
+    if is_loopback_base_url(url):
+        return True
+    if not url:
+        return not env_proxies_configured()
+    # Match the client's actual scheme and NO_PROXY mounts, without building a client/TLS pool for a queue decision.
+    from httpx import URL
+    from httpx._utils import URLPattern, get_environment_proxies
+
+    target_url = URL(str(url))
+    mounts = {URLPattern(pattern): proxy for pattern, proxy in get_environment_proxies().items()}
+    return next((mounts[p] is None for p in sorted(mounts) if p.matches(target_url)), True)
+
+
+def proxy_may_answer(client: Any, url: str) -> bool:
+    """A forward proxy can originate a plaintext reply. Let httpx select its mount, including NO_PROXY;
+    an HTTPS tunnel still has to complete the client's verified TLS handshake with the origin."""
+    import httpx
+
+    target = httpx.URL(url)
+    return target.scheme != "https" and client._transport_for_url(target) is not client._transport
 
 
 def sdk_http_client(target: Mapping[str, Any], async_client: bool = False, *, follow_redirects: bool = True):
@@ -582,6 +606,14 @@ def env_proxies_configured() -> bool:
 
     proxies = urllib.request.getproxies()
     return any(scheme in ("http", "https", "all") for scheme in proxies)
+
+
+def redirect_free_sdk_client() -> bool:
+    """Whether this openai SDK has the Default client classes, sync and async, that ``keepalive_http_client`` and
+    ``local_http_client`` build to refuse redirects; without them the SDK's own client serves, which follows one."""
+    import openai
+
+    return all(getattr(openai, name, None) is not None for name in ("DefaultHttpxClient", "DefaultAsyncHttpxClient"))
 
 
 def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool = True):
@@ -671,12 +703,41 @@ def _keeps_query_after_path(target: Dict[str, Any]) -> bool:
                 and private_host(base_url))
 
 
+def ouroboros_client_headers() -> dict[str, str]:
+    """Our own client identity for routes that ask callers to identify themselves."""
+    from ouroboros import __version__
+
+    return {"User-Agent": f"Ouroboros/{__version__}"}
+
+
+_profiled_client_classes: dict = {}
+
+
+def _profiled_client_class(base):
+    """Do not inherit ambient SDK headers or allow redirects for a bound key (``profiled_client``).
+
+    The SDK rereads OPENAI_CUSTOM_HEADERS and organization/project even in copy/with_options.
+    In particular an ambient Authorization header can replace or duplicate the bound key.
+    """
+    if base not in _profiled_client_classes:
+        class Profiled(base):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                if getattr(self._client, "follow_redirects", True):
+                    raise RuntimeError("A profiled client must not follow redirects; nothing was sent")
+                self.organization = self.project = None
+                self._custom_headers = dict(kwargs.get("default_headers") or {})
+
+        _profiled_client_classes[base] = Profiled
+    return _profiled_client_classes[base]
+
+
 def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
-    """The openai SDK client class for ``target``: the SDK's own, its keyless form, its query form, or both.
+    """The openai SDK client class for ``target``: ordinary, profiled, keyless or query-bearing as needed.
 
     Only the route declares an endpoint keyless (``target["keyless"]``: the dedicated
     OpenAI-compatible endpoint saved without a key, "Leave empty for no auth"); a key on
-    the target always wins, and every other target gets the SDK class unchanged. openai 2.x
+    the target always wins. openai 2.x
     refuses a blank key twice before any HTTP: construction raises "Missing credentials"
     and each request "Could not resolve authentication method". A route that needs its key
     and has none refuses here instead, typed (``credential_refusal.require_key``; a compatible route with no address,
@@ -694,21 +755,40 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     require_endpoint(target)  # a compatible route without its address never reaches the SDK's default host
     require_key(target)
     client = openai.AsyncOpenAI if async_client else openai.OpenAI
-    if target.get("keyless") and not str(target.get("api_key") or "").strip():
+    if _keyless(target):
         keyless = _keyless_client_classes.get(client)
         if keyless is None:
             keyless = _keyless_client_classes[client] = _keyless_client_class(client, async_client)
         client = keyless
-    else:
-        from ouroboros.qwencloud import is_qwencloud_target, qwencloud_client_class
-
-        if is_qwencloud_target(target):
-            client = qwencloud_client_class(client)  # its own key and headers alone, nothing from the SDK's environment
+    elif profiled_client(target):
+        client = _profiled_client_class(client)
     return _queried_client_class(client) if _keeps_query_after_path(target) else client
+
+
+def _keyless(target: Dict[str, Any]) -> bool:
+    return bool(target.get("keyless")) and not str(target.get("api_key") or "").strip()
+
+
+def profiled_client(target: Dict[str, Any]) -> bool:
+    """Whether ``target``'s client is the profiled one, which drops the SDK's environment (``_profiled_client_class``):
+    a compatible row's ``profile`` (QwenCloud, Kimi Code) or AI/ML API, the one predicate client construction and
+    ``sdk_environment_identity`` share; a keyless target is never it."""
+    profiled = target.get("provider") == "aimlapi" or (
+        target.get("provider") == "openai-compatible" and bool(target.get("profile")))
+    return profiled and not _keyless(target)
 
 
 _SDK_ACCOUNT_ENV = {"organization": "OPENAI_ORG_ID", "project": "OPENAI_PROJECT_ID"}
 _SDK_ACCOUNT_HEADERS = {"openai-organization": "organization", "openai-project": "project"}
+
+
+def _sdk_header_lines():
+    """``OPENAI_CUSTOM_HEADERS`` as the SDK itself parses it while building a client: each line with a colon is a
+    header, name and value stripped (a later line of the same name replaces an earlier one)."""
+    for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):
+        colon = line.find(":")
+        if colon >= 0:
+            yield line[:colon].strip(), line[colon + 1:].strip()
 
 
 def openai_sdk_account() -> Dict[str, str]:
@@ -718,15 +798,33 @@ def openai_sdk_account() -> Dict[str, str]:
     ``OPENAI_CUSTOM_HEADERS`` over them; a line naming either header, in any case, decides it (the last such line).
     The direct OpenAI target carries the result (``sdk_account``), so its client, the client cache and the digested
     recipient (``context_window.bound_target_scope``) share one read. Values stay in the target, as its key does."""
-    import os
-
     account = {field: os.environ[name] for field, name in _SDK_ACCOUNT_ENV.items() if name in os.environ}
-    for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):  # the SDK's own parse of the variable
-        colon = line.find(":")
-        field = _SDK_ACCOUNT_HEADERS.get(line[:colon].strip().lower()) if colon >= 0 else None
-        if field:
-            account[field] = line[colon + 1:].strip()
+    for name, value in _sdk_header_lines():
+        if field := _SDK_ACCOUNT_HEADERS.get(name.lower()):
+            account[field] = value
     return account
+
+
+def sdk_environment_identity(target: Dict[str, Any]) -> list:
+    """What the openai SDK would add to ``target``'s requests from this process's environment beyond the account the
+    target resolved, by name only (values are never read out): each ``OPENAI_CUSTOM_HEADERS`` line, and
+    ``OPENAI_ORG_ID``/``OPENAI_PROJECT_ID`` where the target resolved no ``sdk_account``. A gateway may read any of
+    them as another account or tenant, so a send carrying an attached original goes only when none is listed
+    (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
+    organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
+    ``Authorization`` a keyless endpoint omits from every request, and all of it on a profiled client
+    (``profiled_client``: QwenCloud, Kimi Code, AI/ML API)."""
+    if profiled_client(target):
+        return []  # its client drops the SDK's environment (``_profiled_client_class``)
+    direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}
+    keyless = _keyless(target)
+    added = [] if direct else [name for name in _SDK_ACCOUNT_ENV.values() if name in os.environ]
+    for name, _value in _sdk_header_lines():
+        lower = name.lower()
+        if name and name not in routed and not (direct and lower in _SDK_ACCOUNT_HEADERS) and not (
+                keyless and lower == "authorization"):
+            added.append("OPENAI_CUSTOM_HEADERS")
+    return list(dict.fromkeys(added))
 
 
 def new_openai_client(target: Dict[str, Any], *, async_client: bool = False, **kwargs: Any):
@@ -787,21 +885,59 @@ def _keyless_client_class(base, async_client: bool):
     return client
 
 
+MODEL_PROXY_REQUIRED_ENV = "OUROBOROS_MODEL_PROXY_REQUIRED"
+
+
+def model_proxy_required() -> bool:
+    """Honor the launcher's proxy in compatible model clients and HTTP recovery probes."""
+    return os.environ.get(MODEL_PROXY_REQUIRED_ENV) == "1"
+
+
+def _one_shot_model_transport(target: Mapping[str, Any], *, async_client: bool = False) -> dict[str, Any]:
+    """Keep direct local sends cancellable; leave proxy mounts to httpx for a proxied send."""
+    from ouroboros.llm_openai_compatible import local_server_route
+
+    if model_proxy_required() and not reaches_directly(target):
+        # Explicit transports disable httpx's environment proxy mounts.
+        return {"trust_env": True, **verify_kwargs()}
+
+    # With the flag, trust the launcher's certificate paths even when the destination is direct.
+    return {
+        "trust_env": False,
+        "mounts": {},
+        "transport": (cuttable_transport if local_server_route(target) else remote_httpx_transport)(
+            async_client, trust_env=model_proxy_required()),
+    }
+
+
+def model_read_client_options(target: Mapping[str, Any]) -> dict[str, Any]:
+    """Share the send's route and trust under the flag. Otherwise keep the recovery probe direct."""
+    return _one_shot_model_transport(target) if model_proxy_required() else {"trust_env": False, **verify_kwargs()}
+
+
+def model_read_get(url: str, **request: Any) -> Any:
+    """Read model metadata. Only an opted-in launch supplies its own HTTP client transport."""
+    import httpx
+
+    if not model_proxy_required():
+        return httpx.get(url, **request, **verify_kwargs())
+    with httpx.Client(**model_read_client_options({"base_url": url})) as client:
+        return client.get(url, **request)
+
+
 def make_no_proxy_client(target: Dict[str, Any], timeout: Any) -> Tuple[Any, Any]:
-    """Per-call OpenAI client fully isolated from proxy/SSL environment; a route to the person's own model sends on a
-    ``cuttable_transport`` (a forked macOS worker's sends take this client: ``utils.transport_no_proxy``).
+    """Per-call OpenAI client isolated from the proxy/SSL environment unless the launcher requires a proxy
+    (``model_proxy_required``); a route to the person's own model sends on a ``cuttable_transport`` (a forked macOS
+    worker's sends take this client: ``utils.transport_no_proxy``).
 
     ``timeout`` is the caller's explicit per-call bound (an ``httpx.Timeout``
     or a float); no default is applied here.
     """
     import httpx
-    from ouroboros.llm_openai_compatible import local_server_route
 
     http_client = httpx.Client(
-        trust_env=False,
-        mounts={},
         timeout=timeout,
-        transport=(cuttable_transport if local_server_route(target) else remote_httpx_transport)(trust_env=False),
+        **_one_shot_model_transport(target),
     )
     oa_client = new_openai_client(
         target,
@@ -820,13 +956,10 @@ def make_no_proxy_async_client(target: Dict[str, Any], timeout: Any) -> Tuple[An
     ``timeout`` is the caller's explicit per-call bound, as above.
     """
     import httpx
-    from ouroboros.llm_openai_compatible import local_server_route
 
     http_client = httpx.AsyncClient(
-        trust_env=False,
-        mounts={},
         timeout=timeout,
-        transport=(cuttable_transport if local_server_route(target) else remote_httpx_transport)(True, trust_env=False),
+        **_one_shot_model_transport(target, async_client=True),
     )
     oa_client = new_openai_client(
         target, async_client=True,

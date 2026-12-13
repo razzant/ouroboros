@@ -47,11 +47,11 @@ def test_r5a1_confirm_aborts_with_place_gone_when_disconnect_lands_in_the_confir
     """A disconnect completing between the pending-row check and the remote write must
     abort the confirm with 409 place_gone, retire the pairing holder (not leave it running
     beside a gone place), and never mark the remote side confirmed."""
-    import ouroboros.peer_links as peer_links
+    import ouroboros.peer_link_store as peer_link_store
 
     mac_root, mac = two_node_stand["mac_root"], two_node_stand["mac_client"]
     lid = _pair_pending_link(mac)
-    place_id = peer_links.read_registry(mac_root)["links"][lid]["place_id"]
+    place_id = peer_link_store.read_registry(mac_root)["links"][lid]["place_id"]
 
     manager = peer_ssh_manager.get_manager(mac_root)
     assert manager is not None
@@ -73,10 +73,10 @@ def test_r5a1_confirm_aborts_with_place_gone_when_disconnect_lands_in_the_confir
     assert _wait_until(lambda: lid not in manager._holders), sorted(manager._holders)
     # The remote side was never confirmed either: on the base tree the remote confirm
     # write already landed before the local place read noticed the disconnect.
-    srv_stored = peer_links.read_registry(two_node_stand["srv_root"])["links"][lid]
+    srv_stored = peer_link_store.read_registry(two_node_stand["srv_root"])["links"][lid]
     assert not srv_stored.get("code_confirmed_at"), srv_stored
     # Nor the local one.
-    stored = peer_links.read_registry(mac_root)["links"][lid]
+    stored = peer_link_store.read_registry(mac_root)["links"][lid]
     assert not stored.get("code_confirmed_at")
 
 
@@ -89,7 +89,7 @@ def test_channel_deadline_bounds_headers_and_body_to_the_same_clock(monkeypatch,
     """A small receipt must finish on time even if the first line or final EOF is late."""
     import httpx
 
-    import ouroboros.peer_links as peer_links
+    import ouroboros.peer_link_store as peer_link_store
 
     async def exercise():
         loop = asyncio.get_running_loop()
@@ -122,7 +122,7 @@ def test_channel_deadline_bounds_headers_and_body_to_the_same_clock(monkeypatch,
 
         transport = httpx.MockTransport(stalled_before_headers if delayed_phase == "headers" else handle)
         monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: transport)
-        with pytest.raises(peer_links.PeerLinkError) as exc:
+        with pytest.raises(peer_link_store.PeerLinkError) as exc:
             await peer_channel._bounded_channel_answer(
                 (Path("fixture.sock"), {}), {"check": "000000000001"}, check=True, deadline_sec=10,
             )

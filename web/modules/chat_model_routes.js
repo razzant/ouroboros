@@ -10,6 +10,7 @@ import {
 import { fmt } from './i18n.js';
 import { API_PROVIDER_LABELS, sourcePresentation } from './harness_presentation.js';
 import { ownSourceMark, sourceMark } from './model_source_mark.js';
+import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
 
 export const MAIN_CHOICE = Object.freeze({ kind: 'main' });
 export const LOCAL_SOURCE = 'local';
@@ -130,7 +131,7 @@ const shortModel = (model) => String(model || '').slice(String(model || '').last
  *  name — and `label` is that name alone, so a caller can mark it authored (`data-i18n-authored`) while the
  *  interface words around it stay translatable. A route on a named engine names that engine by its saved label
  *  (`engines`: the OUROBOROS_ENGINE_CONNECTIONS rows). No read starts here. */
-export function routeWords(value, { local = false, account = '', follows = 'Main', modelSources = [], engines = [] } = {}) {
+export function routeWords(value, { local = false, account = '', follows = 'Main', modelSources = [], engines = [], connections = [] } = {}) {
     if (local) return { name: 'Local model', source: 'On this computer', mark: '', label: '' };
     const { source, model } = parseModelSource(value);
     if (!String(value || '').trim()) return { name: `${follows} model`, source: '', mark: '', label: '', follows: true };
@@ -143,7 +144,8 @@ export function routeWords(value, { local = false, account = '', follows = 'Main
     const harness = source.startsWith('subscription:') ? source.slice(13) : '';
     const kind = source.split('@')[0];
     if (!harness) return { name: shortModel(model), mark: '', label: '',
-        source: `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
+        source: kimiCodeSource(source, connections) ? `${apiProviderLabel(source, {}, connections)} · ${KIMI_CODE_PAY}`
+            : `${API_PROVIDER_LABELS[kind] || kind}${source.includes('@') ? ` (${source.split('@')[1]})` : ''} · by API key` };
     // The one visual answer of the source's name (harness_presentation.sourcePresentation); the id's spelling
     // alone never picks a brand.
     const label = sourcePresentation(harness, modelSources).label;
@@ -242,8 +244,10 @@ export function buildModelIndex({ catalog = {}, connections = null, cacheTier = 
                 : lane === 'remote' ? sourcePresentation(sub, [remote.get(id)?.entry].filter(Boolean)) : null;
             const { kind, name } = connectionParts(id);
             const branded = lane === 'subscription' || lane === 'remote';
+            const membership = kimiCodeSource(id, connections);
             sources.set(id, {
-                id, lane, pay: PAY_WORDS[lane], leads: false, count: 0, problems: [],
+                id, lane, payKind: membership ? 'membership' : lane, pay: membership ? KIMI_CODE_PAY : PAY_WORDS[lane],
+                leads: false, count: 0, problems: [],
                 label: lane === 'local' ? 'Local' : presented ? presented.label : apiProviderLabel(id, {}, connections || []),
                 // The program whose mark presents it: never the id's spelling.
                 harness: presented ? presented.harnessId : '',
@@ -468,8 +472,9 @@ export function describeRoute(index, raw, { tier } = {}) {
     const id = routeSource(route);
     const lane = laneOf(id);
     // This is a published route: its flag, not the spelling of the model ID, says which transport runs it.
-    const pay = PAY_WORDS[lane];
     const own = index?.source(id);
+    const payKind = own?.payKind || (kimiCodeSource(id, index?.connections) ? 'membership' : lane);
+    const pay = payKind === 'membership' ? KIMI_CODE_PAY : PAY_WORDS[lane];
     const listed = index?.row(route) || null;
     // The one visual answer of a subscription source's name and mark (harness_presentation.sourcePresentation),
     // read from whatever the index holds; an API source keeps its connection's own label.
@@ -489,13 +494,17 @@ export function describeRoute(index, raw, { tier } = {}) {
     // published entry prices it under, nor its cache write.
     const tierPriced = tier === 'fast' || tier === 'economy' || tier === 'ultrafast';
     const showCatalogRate = lane !== 'local' && !tierPriced;
-    const listedPrice = showCatalogRate ? modelPriceWords(listed) : '';
+    // On Standard a kind whose replies price its calls says so, listed or not, for a key known to send: the settings'
+    // connections once read, else the current catalog's own source; a saved route's name alone promises nothing.
+    const sends = Array.isArray(index?.connections) ? !cannotSend : Boolean(own?.leads);
+    const priceKind = lane === 'api' && showCatalogRate && sends ? connectionParts(id).kind : '';
+    const listedPrice = showCatalogRate ? modelPriceWords(listed, { kind: priceKind }) : '';
     const omitted = tier === '' && connectionParts(id).kind === 'openrouter';
     const price = omitted && listedPrice ? fmt('Catalog rate · {price}', { price: listedPrice }) : listedPrice;
     return {
         route, key: routeKey(route), id: modelPart(route), short: shortName(route), source: id, lane,
         // Said only while the settings name the cache tier the figure is of (`cacheTier`, model_catalog_store.js).
-        sourceLabel, cannotSend, pay, price,
+        sourceLabel, cannotSend, pay, payKind, price,
         cacheWrite: !showCatalogRate || omitted ? '' : cacheWriteWords(listed?.price, index?.cacheTier),
         window, listed: Boolean(listed),
         available: listed?.available ?? null,

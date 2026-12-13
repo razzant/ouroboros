@@ -1545,13 +1545,43 @@ def test_a_promoted_root_in_a_spawned_worker_process_wakes_on_an_untagged_messag
         assert first["pid"] == proc.pid != os.getpid() and first["in_worker"] == "1" and first["task"] == task["id"]
         until(lambda: author_intake_accepting(world.data, task["id"], key, attempt=1), "its loop to read its conversation")
         assert json.loads(_intake_path(world.data, task["id"]).read_text())["pid"] == proc.pid
+
+        def slot_wait(phase):  # the worker's own typed lease fact for this task's wait in its slot
+            return [frame for frame in list(frames) if isinstance(frame, dict) and frame.get("type") == "cognitive_operation"
+                    and frame.get("kind") == "in_slot_wait" and frame.get("phase") == phase
+                    and frame.get("task_id") == task["id"] and frame.get("task_attempt") == 1]
+        def empty_mailbox():
+            return [frame for frame in list(frames) if isinstance(frame, dict)
+                    and frame.get("type") == "fixture_empty_mailbox"
+                    and frame.get("task_id") == task["id"] and frame.get("task_attempt") == 1]
+
+        # The start frame precedes the first peek. Send only after the real wait found no wakable mail.
+        waiting, = until(lambda: slot_wait("started"), "the worker's wait in its slot", 120)
+        empty, = until(empty_mailbox, "a complete empty peek in the worker's wait", 60)
+        assert empty["operation_id"] == waiting["operation_id"] and not slot_wait("finished")
         source, reply = post(world, text="Also check the backup job.")
         assert reply.status_code == 200 and attention(world, source)["recipient"] == task["id"], reply.text
         until(lambda: (facts / "call-2.json").exists(), "the woken wait's next model call", 60)
         second = json.loads((facts / "call-2.json").read_text())
-        assert PLACE_EVENT in second["messages"] and "Also check the backup job." in second["messages"]
+        assert (second["pid"], second["task"], second["attempt"]) == (proc.pid, task["id"], 1), "the same worker woke"
+        messages = json.loads(second["messages"])
+        arrivals = [row["content"] for row in messages if row.get("role") == "user"
+                    and isinstance(row.get("content"), str) and PLACE_EVENT in row["content"]]
+        assert any("Also check the backup job." in arrival for arrival in arrivals)
+        # A timed-out wait can also be followed by a call that sees the mail. Read the addressed tool result.
+        wait_rows = [row for row in messages
+                     if row.get("role") == "tool" and row.get("tool_call_id") == "await_messages-1"]
+        assert len(wait_rows) == 1, "the next model call must see exactly one answer to its await_messages call"
+        # The handler writes one JSON object; the host may append delivery notes after it.
+        outcome, _ = json.JSONDecoder().raw_decode(wait_rows[0]["content"])
+        assert isinstance(outcome, dict), "await_messages must return an object"
+        assert outcome.get("reason") == "owner_mailbox_pending", f"the in-slot wait ended for {outcome.get('reason')!r}"
+        assert outcome.get("pending") is True and outcome.get("slot") == "held", "mail ended the wait in its original slot"
         assert world.focus_inputs == [], "no second focus: the work itself read it"
+        ended, = until(lambda: slot_wait("finished"), "its wait's end", 60)
+        assert ended["operation_id"] == waiting["operation_id"] and len(slot_wait("started")) == 1, "one wait, ended"
         until(lambda: (load_task_result(world.data, task["id"]) or {}).get("status") == "completed", "its terminal", 120)
+        assert not (facts / "call-3.json").exists(), "the read message brought one answer, the finish, and no other call"
         until(lambda: author_intake_closed(world.data, task["id"], key, attempt=1), "its loop's end to close its own fact")
         msg_id = place_rows(world.data, task["id"])[0]["msg_id"]
         assert msg_id in acknowledged_task_message_ids(world.data, task["id"], attempt_key=1), "its drain acknowledged it"

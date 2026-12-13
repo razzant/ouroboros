@@ -485,7 +485,7 @@ export const HAND_WRITTEN = [
     // provider's built-in key is its flat settings, written by that page's Save; the keys added beside it are the
     // entries of OUROBOROS_CONNECTIONS, written one at a time by a head's switch and by a key's Save and Remove.
     { id: 'OUROBOROS_CONNECTIONS', keys: ['OUROBOROS_CONNECTIONS'], page: 'accounts', name: 'API keys',
-        meta: 'Paid by use. A role or an agent names the key it uses.', aliases: ['Add key', 'Providers', 'API key'] },
+        meta: 'A role or an agent names the key it uses.', aliases: ['Add key', 'Providers', 'API key'] },
     { id: 'accounts:key:openrouter', keys: ['OPENROUTER_API_KEY'], page: 'accounts/key/openrouter', name: 'OpenRouter key', aliases: ['OpenRouter'] },
     { id: 'accounts:key:openai', keys: ['OPENAI_API_KEY', 'OPENAI_API_SURFACE'], page: 'accounts/key/openai', name: 'OpenAI key',
         aliases: ['OpenAI', 'Responses API', 'Chat Completions API'] },
@@ -528,7 +528,7 @@ export const HAND_WRITTEN = [
     { id: 'models:safety', keys: ['OUROBOROS_MODEL_SAFETY'], page: 'models', name: 'Safety Supervisor',
         meta: 'Checks selected actions before they run. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
     { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision model',
-        meta: 'Describes images for models without vision.', aliases: ['Vision'], writer: 'generic' },
+        meta: 'Reads images for models that cannot; empty uses Main. A separate model gets video, audio and PDF files only when chosen here.', aliases: ['Vision'], writer: 'generic' },
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',
@@ -569,9 +569,12 @@ export const HOME_ROWS = [
 ];
 
 // Doors search offers to pages no home row opens (settings_home.js searchEntries): the list of the forms skills
-// registered, which stood under Advanced as "Extension Settings" (a page of Extensions over Skills now).
+// registered, which stood under Advanced as "Extension Settings" (a page of Extensions over Skills now), and the
+// new Kimi Code key behind Accounts and keys › More providers, saying where it lives.
 export const SEARCH_DOORS = [
     { id: 'door:skill', name: 'Skill settings', to: 'skills:skill', glyph: 'skills', aliases: ['Extension Settings', 'Advanced', 'Settings of skills'] },
+    { id: 'door:kimi-code', name: 'Kimi Code', where: 'Accounts and keys › More providers', to: 'accounts/key/new/kimi-code', glyph: 'key',
+        aliases: ['Kimi Code membership key', 'More providers'] },
 ];
 
 /** A page's rows in order; `fold` true or false keeps only the rows behind (or before) the page's fold. */

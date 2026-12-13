@@ -2,9 +2,9 @@
 
 I collect browser/CLI routes in `gateway/router.py`; `server.py` adds `/` and static mounts. Host Service: §12. Update this two-way tested table with routes; review unchanged paths too. Shapes: `GET /api/contract`.
 
-`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters (§12). POSIX peer-only `door.sock`: `/api/letters*` (channel announce resumes delivery; check only reads) and `POST /api/peer-links/introduce`. Widget leases cover their reads (CLIENT_CONTRACT §3).
+`NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters. Peer-only door: `/api/letters*`, `POST /api/peer-links/introduce` (§12). Widget leases cover their reads (CLIENT_CONTRACT §3).
 
-`server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. The builtin index names each program file by its content version (`ProgramVersions`: 12 hex of SHA-256; an import map with the exact address of every `.js`, `?v=` on its own tags), so a `/static` GET whose `v` is the digest of the bytes it carries (read once and checked, so a write mid-request is never kept) may be kept without asking again (`private, max-age=31536000, immutable`) and any other is revalidated; the Telegram bridge says it keeps that value (`X-Ouroboros-Telegram-Static-Versions`), and a Mini App index asked for without it carries no versions (it is still compressed: every bridge relays bodies raw). Program bytes a browser keeps after its session ends are the builtin program only: the index and every API call still need the session. `GzipText` gzips GET 200 text from 1 KiB (checked against declared `Content-Length`, else the first body chunk, so a stream without `Content-Length` whose first chunk is short passes uncompressed; weak ETag) and the builtin index, the one HTML page that opts in (`gzip_page`; the sign-in page reflects `next`), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
+`server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. Each mount serves a requested `.js`/`.mjs` as `text/javascript` whatever the host maps; its version and ETag fold that type in, so only the current tag earns a 304, never a date. The builtin index names each program file by content version (`ProgramVersions`: 12 hex of SHA-256; an import map with the exact address of every `.js`, `?v=` on its own tags), so a `/static` GET whose `v` names the bytes it carries (read once and checked: a write mid-request is never kept) may be kept without asking again (`private, max-age=31536000, immutable`), any other revalidated; the Telegram bridge says it keeps that value (`X-Ouroboros-Telegram-Static-Versions`), and without it a Mini App index carries no versions (still compressed: every bridge relays bodies raw). Bytes kept past a session are the builtin program only: the index and every API call still need the session. `GzipText` gzips GET 200 text from 1 KiB (by declared length, else the first chunk; weak ETag) and the builtin index, the one HTML page that opts in (`gzip_page`; the sign-in page reflects `next`), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
 
 Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity: §11) resolve inside the configured root: in-root symlinks work, while outside links may list (`is_symlink: true`) but are never read, written, downloaded, deleted or traversed. Chat downloads (`?upload=<id>`) use `chat_uploads.open_upload` in `data/uploads`, independent of the Files root.
 
@@ -78,11 +78,11 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens (§7) |
+| GET | `/api/settings` | effects, tokens (§7); `main_memory_budget=1` (§6.6) |
 | POST | `/api/settings` | origin, conditions, receipt (§7) |
 | POST | `/api/settings/secret` | |
-| GET | `/api/settings/github-origin` | Current local code copy and saved choice; HEAD gives the same status without a body. No GitHub request. |
-| POST | `/api/settings/github-origin` | Preview a destination, confirm it or keep code local. A timed-out write has unknown outcome (§7). |
+| GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
+| POST | `/api/settings/github-origin` | Preview, confirm destination or keep local. Write timeout: outcome unknown (§7). |
 | GET | `/api/review-pool` | |
 | GET | `/api/claudexor/status` | `last_exit`/`memory` (§9), catalog evidence (§3); never wakes |
 | POST | `/api/claudexor/quota/refresh` | full/exact; joins an identical attempt in flight (§3) |
@@ -137,6 +137,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/peer-links/accept` | |
 | POST | `/api/peer-links/connect-ssh` | |
 | POST | `/api/peer-links/introduce` | invite token |
+| GET | `/api/peer-links/door` | owner |
 | GET | `/api/peer-links/{link_id}` | pairing read |
 | POST | `/api/peer-links/{link_id}/remote-code` | owner |
 | POST | `/api/peer-links/{link_id}/confirm` | |
@@ -160,6 +161,22 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/desktop/autostart` | host-OS state, `owner_audit`, no settings mirror |
 | GET | `/api/desktop/background` | |
 | POST | `/api/desktop/background` | persists `OUROBOROS_DESKTOP_KEEP_RUNNING`; `owner_audit` |
+| GET | `/api/windows-hosting/status` | Windows hosting (§12; CLIENT_CONTRACT §11) |
+| POST | `/api/windows-hosting/enable` | `owner_audit`; approved preview |
+| POST | `/api/windows-hosting/setup` | 202; approved preview |
+| POST | `/api/windows-hosting/undo` | 202; approved preview |
+| POST | `/api/windows-hosting/authorize-key` | 200/202; approved preview |
+| POST | `/api/windows-hosting/commands` | |
+| POST | `/api/windows-hosting/revoke-key` | one managed key; approved preview |
+| POST | `/api/windows-hosting/preview` | passive; approved by the desktop app's private channel or, when `remote`, a passkey |
+| GET | `/api/windows-hosting/preview/{preview_id}` | |
+| GET | `/api/windows-hosting/passkeys` | passkeys that approve own-key and passkey changes (python-fido2) |
+| POST | `/api/windows-hosting/passkeys/register/begin` | https origin |
+| POST | `/api/windows-hosting/passkeys/register/finish` | pending until added |
+| POST | `/api/windows-hosting/passkeys/add` | approved preview (desktop app first) |
+| POST | `/api/windows-hosting/passkeys/remove` | approved preview; withdraws unused approvals |
+| POST | `/api/windows-hosting/passkeys/approve/begin` | `remote` preview only |
+| POST | `/api/windows-hosting/passkeys/approve/finish` | user verification, counter |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
 | POST | `/api/providers/test` | |
@@ -196,9 +213,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
 | GET | `/api/git/log` | |
 | POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | |
+| POST | `/api/git/promote` | off-loop recovery-point promotion under the managed update lock |
 | GET | `/api/update/status` | passive, no network/prose |
-| POST | `/api/update/check` | |
+| POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
@@ -206,14 +223,15 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
 | DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
-| POST | `/api/storage/measure` | start/join child count |
-| POST | `/api/storage/measure/cancel` | stop child; saved count stays |
-| POST | `/api/storage/free/preview` | pure preview; 202 start/join |
-| POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`/`groups` or `manual` ids of `view=manual` (`accept_loss: true`); 202 `started`/`reason` |
-| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: `pool`/`excluded`/`manual`/`outcomes` page |
+| POST | `/api/storage/measure` | start/join child |
+| POST | `/api/storage/measure/cancel` | stop; keep saved count |
+| POST | `/api/storage/free/preview` | 202 start/join; list only |
+| POST | `/api/storage/free/measure` | `StorageFreeMeasureRequest`: size this plan |
+| POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`, `groups` or `manual` ids (`accept_loss: true`, `version`); 202 `started`/`reason` |
+| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
-| POST | `/api/storage/free/cancel` | stop preview/run; freed stays freed |
+| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: stop listing/count/run; no undo |
 | GET | `/api/evolution-data` | |
 | GET | `/api/projects` | list/lookup; unavailable ≠ empty (CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | |
@@ -265,16 +283,17 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/history` | |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/presence/work/{work_ref}` | retains transport queue observations |
-| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | return through an admitted call reference (§12) |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/late_result` | `presence` grant, or an unmodified Place-less built-in: return through an admitted call reference (§12) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/ui/ws-message` | |
 | GET | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/accounts` | caller's declared-service accounts (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/token` | caller's own access token (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/sign-in/handover` | take over caller's earlier sign-ins (§13) |
 | POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/notify` | `notify_owner` grant: one signed `skill_notice` System row, no model turn |
+| POST | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/project-notice` | `project_notice` grant: one signed System row in the Project named (`null`: Main, `notify_owner`), key replays |
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | `host_telegram_feed.py`, `telegram_owner_bot.py` |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/events` | |
 
-Update-status, log-tail and schedule-list reads run off-loop. `/api/state` adds `current_questions`/`main_attention` and work projections (`works`, `rooms`) with completeness and typed gaps (§3); `active_chat_activities` stays root-only. GET neither scans chat nor writes: requests share one `gateway/state_publication.py` display publication rebuilt only on revision change (never authority), and actions reuse `/api/decisions` and task endpoints.
+Update-status, log-tail and schedule-list run off-loop. `/api/state` gives `current_questions`/`main_attention`, `works` and `rooms` with completeness and typed gaps (§3); `active_chat_activities` is root-only. GET scans no chat and changes no work. `gateway/state_publication.py` shares display by revision and park clock unless the census reports a failed or unconfirmed read. Actions use `/api/decisions` and task endpoints.
 
 ### WebSocket protocol
 

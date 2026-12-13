@@ -246,7 +246,7 @@ export function allowOffer(form) {
  */
 export function createSecretRequestForms({ apiFetch, accept = () => {}, showToast = () => {}, canUse = () => true,
     host = () => document.body, bindFocus = bindDialogFocus, bindReveal = bindSecretReveal,
-    paintHead = () => false, waitMs = WAIT_MS } = {}) {
+    paintHead = () => false, waitMs = WAIT_MS, confirm: confirmLook = () => null } = {}) {
     let disposed = false;
     const views = new Map();  // card node -> its view
     const forms = new Map();  // request -> its form: outlives any one card node
@@ -287,7 +287,7 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         card.append(box);
         views.set(card, { card, form, status, outcome, readers, actions, open, cancel });
         open.addEventListener('click', () => openDialog(form, card));
-        cancel.addEventListener('click', () => cancelRequest(form));
+        cancel.addEventListener('click', () => cancelRequest(form, card));
     }
 
     // The card's settled or pending facts; returns whether the DOM changed.
@@ -774,12 +774,24 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         await refreshStatus(form);
     }
 
-    async function cancelRequest(form) {
+    async function cancelRequest(form, card) {
         if (form.pending || !usable(form)) return;
         const attempt = { cancel: true };
         form.attempt = attempt;
         form.pending = true;
         repaintCards(form);
+        const check = confirmLook(card);
+        if (check) {
+            const current = await check;
+            if (disposed || form.attempt !== attempt) return;
+            if (!OPEN_STATES.includes(current?.state) || !form.cards.has(card) || !usable(form)) {
+                form.attempt = null;
+                form.pending = false;
+                repaintCards(form);
+                if (!current) showToast(tr('quiz.close_unchecked', 'Not closed: the question could not be checked. Try again.'), 'error');
+                return;
+            }
+        }
         const call = Promise.resolve().then(() => apiClient.cancelSecretRequest({ request_id: nonce(),
             decision_id: decisionOf(form) }, transport)).then((body) => ({ body, failed: false }),
             (error) => ({ body: error?.body && typeof error.body === 'object' ? error.body : null, failed: true }));

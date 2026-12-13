@@ -4,6 +4,7 @@ Run through scripts/safe_test.py. Echoes prove our consumers, not vendor accepta
 Raw wire/ledger receipts are exported even when assertions fail.
 """
 from __future__ import annotations
+from ouroboros.memory_view_job import canonical_view
 import asyncio
 import base64
 import copy
@@ -381,6 +382,22 @@ def test_captions_are_crash_durable_but_checkpoint_at_completed_turn(host_world,
     assert checkpoints == ['ready']
 
 
+def test_a_spoken_row_records_the_attempt_of_its_call_and_no_heard_row_does(host_world):
+    """What I said in a call records which attempt of the call's work generated it, by that attempt's host-stamped
+    owner (a first launch's is 0); my human's caption and words the call only heard record none."""
+    from ouroboros.dialogue_store import iter_rows
+    host = host_world.host
+    host.ctx.task_metadata['_execution_owner'] = {'kind': 'direct', 'task_id': host.ctx.task_id, 'task_attempt': 0}
+    async def run():
+        await host.caption('owner', 'What I asked.', 'owner-9')
+        await host.caption('owner', 'What the room said.', 'room-9', heard=True)
+        await host.caption('ouroboros', 'What I answered.', 'answer-9', completed=True)
+    asyncio.run(run())
+    said = {entry.row['text']: entry.row.get('reply_attempt', 'none') for entry in iter_rows(host.ctx.drive_root, 'chat')
+            if entry.row.get('source') == 'live_call'}
+    assert said == {'What I asked.': 'none', 'Heard in the call: What the room said.': 'none', 'What I answered.': 0}
+
+
 def test_finished_call_both_halves_reach_later_turn_memory(host_world):
     from tests._memory_view_context import room_text
     host = host_world.host
@@ -610,7 +627,7 @@ def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_u
     kept) is paid by the old pages' written beginnings and the Body Map stays whole; the same preparation without the
     ``unsent_start`` that ``session_candidate`` hands its floor rung keeps the Map whole too, while this window holds
     my tellings beside it. An opened session whose request fits asks no start room and is not touched."""
-    from ouroboros import context_fit as fit, memory_view
+    from ouroboros import context_fit as fit
     from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.realtime_setup import measure_session_wire, session_candidate
     from tests import _memory_view_synthetic as syn
@@ -621,7 +638,7 @@ def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_u
              for n, page in enumerate(syn.pages(80, 0))]
     real = host.plan.core
     assert real.body_map_parts and real.section_root and real.section_task_id  # the Map can step to its parts here
-    core = replace(real, memory_view_json=memory_view.snapshot_json(syn.snapshot(story=story)))
+    core = replace(real, memory_view=canonical_view(syn.snapshot(story=story)))
     base = fit.build_context_fit_plan(host_world.env, core, host_world.task, preferred_mode='max', tool_schemas=host.schemas,
                                       nano_base=host.plan.start_nano_base, route_resolver=host.turn.resolve_route)
     options = LiveOptions(instructions='Call feature instructions. ' * 20, languages=('en-US',))

@@ -54,6 +54,14 @@ def captured_task_attempt(task: dict, queue_attempt=None) -> int | None:
     return 0 if ordinal == 1 and owner == 0 else ordinal
 
 
+def first_launch_continued(task_id, owner, attempt) -> bool:
+    """A first direct or Presence launch (``owner``, its stamp: physical 0) going on as attempt 1, its queue's own
+    number: a Resume, its own return or an owner's answer hands the same work on. A crash retry is 2 and Continue
+    another task (``supervisor.task_admission._working_attempt_refusal``)."""
+    return (type(attempt) is int and attempt == 1 and isinstance(owner, dict)
+            and owner.get("kind") in ("direct", "presence") and execution_owner_attempt(task_id, owner) == 0)
+
+
 def same_attempt_witness(left: dict, right) -> bool:
     return isinstance(right, dict) and left.keys() == right.keys() and all(
         value == right[key] and type(value) is type(right[key]) for key, value in left.items())

@@ -4,15 +4,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 
+import { initDashboard } from '../modules/dashboard.js';
 import { initPagePlaces } from '../modules/page_places.js';
+import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 function world() {
     const listeners = { doc: new Map(), win: new Map() };
     const on = (where) => (type, fn) => listeners[where].set(type, fn);
     const pages = new Map();
     const doc = { addEventListener: on('doc'), getElementById: (id) => pages.get(id) || null };
-    const win = { addEventListener: on('win') };
+    const frames = [];
+    const win = { addEventListener: on('win'), requestAnimationFrame: (fn) => frames.push(fn), cancelAnimationFrame() {} };
     const restore = initPagePlaces({ doc, win });
     const box = (root, { owned = false } = {}) => {
         const node = { nodeType: 1, isConnected: true, scrollTop: 0, scrollLeft: 0, matches: () => owned };
@@ -28,6 +32,7 @@ function world() {
         node.scrollTop = top;
         node.scrollLeft = left;
         listeners.doc.get('scroll')({ target: node });
+        frames.splice(0).forEach((fn) => fn());  // the frame that follows a scroll event comes before any later task
     };
     return { doc, win, listeners, page, box, scrolled, restore };
 }
@@ -43,6 +48,84 @@ test('a box scrolled on a page goes back when the page or its tab is shown again
     assert.deepEqual([list.scrollTop, list.scrollLeft, panel.scrollTop], [400, 12, 0]);
     w.listeners.win.get('ouro:dashboard-subtab-shown')({ detail: { tab: 'activity' } });
     assert.equal(panel.scrollTop, 90);
+});
+
+// Laid out inside a scroll event, WebKit can drop the scrolled box's own scroll anchoring: a scroll is read
+// on its frame. A box out of sight by then reads 0, so it keeps the place it had; whatever reads the places first takes
+// a box still waiting.
+test('a scroll is read on its frame; a box hidden before it keeps its place; a page read before it takes it', () => {
+    const listeners = new Map(), frames = new Map();
+    let ids = 0, reads = 0, raw = 0, shown = true;
+    const box = { nodeType: 1, isConnected: true, scrollLeft: 0, scrollHeight: 2000, matches: () => false,
+        get scrollTop() { reads += 1; return shown ? raw : 0; }, set scrollTop(value) { if (shown) raw = value; },
+        getClientRects: () => (shown ? [{}] : []) };
+    const root = { contains: (node) => node === box, matches: () => false, querySelectorAll: () => [] };
+    const win = { addEventListener() {}, requestAnimationFrame: (fn) => { frames.set(++ids, fn); return ids; },
+        cancelAnimationFrame: (id) => frames.delete(id) };
+    const restore = initPagePlaces({ doc: { addEventListener: (type, fn) => listeners.set(type, fn) }, win, later() {} });
+    const scrolled = (top) => { raw = top; listeners.get('scroll')({ target: box }); };
+    const frame = () => { for (const [id, fn] of [...frames]) { frames.delete(id); fn(); } };
+    const away = () => { shown = false; raw = 0; };  // display: none, as WebKit shows it again: at the top
+    scrolled(400);
+    scrolled(600);
+    assert.deepEqual({ reads, frames: frames.size }, { reads: 0, frames: 1 }, 'nothing is read inside the scroll event');
+    frame();
+    away(); shown = true; restore(root);
+    assert.equal(raw, 600, 'taken on its frame');
+    scrolled(800);
+    away();
+    frame();
+    shown = true; restore(root);
+    assert.equal(raw, 600, 'hidden before its frame: the place it had, never the 0 a hidden box reads');
+    scrolled(700);
+    restore.capture(root);
+    assert.equal(frames.size, 0, 'read before its frame: taken there');
+    away(); shown = true; restore(root);
+    assert.equal(raw, 700);
+    // A page or a Dashboard tab hidden by a click before the scroll's frame once lost its last scroll.
+    // What hides it reads the scrolls still waiting first (app.js commitPage, dashboard.js showTab).
+    scrolled(900);
+    restore.take();
+    away();
+    frame();
+    shown = true; restore(root);
+    assert.deepEqual([raw, frames.size], [900, 0], 'taken by what hides it, before it is hidden');
+});
+
+test('a page shown in place of another, and a Dashboard tab in place of another, read the waiting scrolls before hiding', (t) => {
+    // The two owners of hiding read what still waits while the page or tab going still shows. app.js is a boot script,
+    // so its page switch and the line that hands the Dashboard the places run here lifted out of its source.
+    const app = readFileSync(new URL('../app.js', import.meta.url), 'utf8').replace(/\r\n?/g, '\n');
+    const from = app.search(/\nfunction commitPage\(/), until = app.indexOf('\n}\n', from + 1);
+    const handed = app.indexOf('\ndashboardControls = initDashboard(');
+    assert.ok(from >= 0 && until > from && handed >= 0, 'commitPage and the Dashboard\'s start are top-level in app.js');
+    const shown = new Set(['chat']), taken = [], restorePlaces = { take: () => taken.push([...shown]) };
+    const pages = new Map(['chat', 'files'].map((name) => [`page-${name}`,
+        { classList: { add: () => shown.add(name), remove: () => shown.delete(name) } }]));
+    const context = vm.createContext({
+        state: { activePage: 'chat' }, navState: { activeProjectId: null }, projectInstances: new Map(), restorePlaces,
+        mainChat: { closeTransient() {} }, rooms: { suspend() {}, rememberSelection() {} },
+        document: { querySelectorAll: () => [...pages.values()], getElementById: (id) => pages.get(id) || null },
+        window: { dispatchEvent() {} }, CustomEvent: class { constructor(type, init) { Object.assign(this, { type, ...init }); } },
+        updateUnreadBadge() {}, enterMain() {}, closeProjectPanel() {}, syncNavigationState() {},
+        ctx: {}, layers: null, dashboardControls: null, initDashboard: ({ places }) => places,
+    });
+    vm.runInContext(app.slice(from + 1, until + 2) + app.slice(handed + 1, app.indexOf('\n', handed + 1) + 1), context);
+    context.commitPage('files');
+    assert.deepEqual([taken, [...shown]], [[['chat']], ['files']], 'a page: read while the page going still shows');
+    assert.equal(context.dashboardControls, restorePlaces, 'the Dashboard is handed the places');
+
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const seen = [];
+    let dashboard = null;
+    const open = () => ['logs', 'costs'].filter((name) => !dashboard.page.querySelector(`#dashboard-panel-${name}`).hidden);
+    dashboard = initDashboard({ state: { activePage: 'dashboard', dashboardActiveSubtab: 'logs' },
+        places: { take: () => { if (dashboard) seen.push(open()); } } });
+    try {
+        dashboard.activateTab('costs');
+        assert.deepEqual([seen, open()], [[['logs']], ['costs']], 'a Dashboard tab: read while the tab going still shows');
+    } finally { dashboard.destroy(); }
 });
 
 test('a kept room\'s inner box returns with the room; its feed and the Logs list own their place; a removed box is forgotten', () => {

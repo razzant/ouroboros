@@ -81,7 +81,7 @@ THINKING_FACTS = RouteFacts(conversation_window_tokens=118_000, accepted_input_t
     observed='2026-11-27')
 CATALOG = ProviderCatalog(
     label='Gemini \u00b7 Google', credential_settings=('GEMINI_API_KEY',),
-    privacy='Call audio and the frames you show go to Google.',
+    privacy='Call audio, the frames you show and the call\'s context — including whatever Ouroboros memory and this room\'s messages entered the call — go to Google.',
     models=(
         CatalogModel('gemini-3.8-live', 'gemini-3.8-live \u2014 Google\u2019s live voice model', FACTS, default=True,
                      vision=True, silent_tool_results=True, voices=VOICES, honours=frozenset({'pause', 'interruptions', 'search', 'languages'}),

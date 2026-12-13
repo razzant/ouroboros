@@ -462,7 +462,7 @@ def test_the_heads_and_the_rails_own_controls_leave_the_column_where_it_is(shell
 # The rail measured where it stands: its box, each place's target and the word that is its name.
 RU = {'Circles': 'Круги', 'Files': 'Файлы', 'Extensions': 'Расширения', 'Widgets': 'Виджеты', 'Dashboard': 'Панель управления',
       'Settings': 'Настройки', 'Update': 'Обновить', 'Up to date': 'Обновлений нет', 'Check failed': 'Не удалось проверить',
-      'Updating…': 'Обновляю…'}
+      'Updating…': 'Обновляю…', 'Restoring…': 'Возвращаю…', 'Restart': 'Перезапуск', 'Failed': 'Сбой'}
 REST = {'managed': True, 'available': False, 'checked_at': '2026-11-21T10:00:00Z', 'local_changes': 'absent'}
 # The rail's places in the registry (pages.js), in its order: Extensions opens through Settings (owner 24.11).
 NAMES = ('Circles', 'Files', 'Widgets', 'Dashboard', 'Settings')
@@ -555,7 +555,9 @@ ROW = """() => { const meta = document.querySelector('.sidebar-foot-meta').getBo
     const v = range.getBoundingClientRect();
     const name = document.querySelector('#nav-projects-list .nav-project-row');
     const pad = name ? parseFloat(getComputedStyle(name).paddingInlineStart) : 0;
+    const gear = document.querySelector('.nav-rail [data-nav-page="settings"]').getBoundingClientRect();
     return {height: meta.height, versionTop: v.top, versionBottom: v.bottom, versionLeft: v.left,
+            middle: (meta.top + meta.bottom) / 2, gearMiddle: (gear.top + gear.bottom) / 2, gearHeight: gear.height,
             nameLeft: name ? name.getBoundingClientRect().left + pad : null,
             lineHeight: parseFloat(getComputedStyle(document.getElementById('nav-version')).lineHeight)}; }"""
 STATE = """() => {
@@ -582,8 +584,8 @@ STATE = """() => {
 
 def test_the_version_row_keeps_one_height_and_its_number_never_moves(shell_ui, tmp_path):
     """The version is the check (owner 21.11): rest, hover, checking, Up to date and a failure stand in one row height,
-    the answer a glyph in the version's glyph's place with its words read; the Update capsule and an attempt stand
-    beside the version, which keeps its place on its one line (owner 25.11); one press is one request."""
+    the answer a glyph in the version's glyph's place with its words read; the Update capsule and an attempt end the
+    version's line, a rail row centred on Settings (owner 8.12, B), the version keeping its place; one press is one request."""
     page, world = rail_page(shell_ui, 1440, 900)
     facts = {'engine': shell_ui['engine'], 'rows': {}, 'states': {}}
 
@@ -654,14 +656,64 @@ def test_the_version_row_keeps_one_height_and_its_number_never_moves(shell_ui, t
         'the number never moves', facts)
     assert max(r['versionLeft'] for r in rows.values()) - min(r['versionLeft'] for r in rows.values()) <= 0.5, (
         'the number never moves sideways', facts)
-    # One line's space: the row is a small control's height (not the old card), in every state, the capsule included,
-    # which stands after the number; the number starts on the Project names' line.
+    # One rail row (owner 8.12, B): the line is as tall as Settings' row and centred on it in every state, the capsule
+    # included, which stands after the number; the number starts on the Project names' line.
     rest = rows['rest']
-    assert rest['height'] <= 2 * rest['lineHeight'], ('one line\'s room', facts)
+    for name, row in rows.items():
+        assert abs(row['height'] - row['gearHeight']) <= 0.5 and abs(row['middle'] - row['gearMiddle']) <= 0.5, (
+            'centred on Settings', name, facts)
     assert abs(rows['update']['height'] - rest['height']) <= 0.5, ('the capsule keeps the line', facts)
     for name in ('update', 'attempt'):
         assert states[name]['pillBox']['left'] >= states[name]['text']['right'] - 0.5, ('beside the version', name, facts)
     assert rest['nameLeft'] is None or abs(rest['versionLeft'] - rest['nameLeft']) <= 1, ('on the names\' line', facts)
+
+
+@pytest.mark.parametrize('width', [320, 360, 390])
+@pytest.mark.parametrize('word, progress', [
+    ('Обновить', None),
+    ('Обновляю…', {'active': True, 'stage': 'applying'}),
+    ('Возвращаю…', {'active': True, 'stage': 'rolling_back'}),
+    ('Перезапуск', {'active': False, 'result': 'restart_required', 'restart_required': True}),
+    ('Сбой', {'active': False, 'outcome': 'failed', 'result': 'failed'}),
+])
+def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell_ui, tmp_path, word, progress, width):
+    """A phone's foot (owner 8.12, B): the capsule, whole, ends the line on Settings' centre at every phone width. At
+    390 px the version fits beside every state tested, and at 360 px beside the ordinary offer. The narrower drawer
+    can ellipsize the version, but the plain #nav-version keeps the full number as its text and title."""
+    status = dict(REST, available=True, current_version='7.11.1-alpha.0', latest_version='7.12.0')
+    if progress:
+        status['update_progress'] = {'operation_id': 'a', 'generation': 'g', 'current_generation': True, **progress}
+    page, _ = rail_page(shell_ui, width, 844, touch=True, status=status)
+    facts = {'engine': shell_ui['engine'], 'word': word, 'width': width}
+    try:
+        open_drawer(page)
+        page.wait_for_function("w => document.getElementById('update-pill')?.textContent === w", arg=word)
+        settle(page)
+        facts.update(page.evaluate("""() => {
+            const v = document.getElementById('nav-version'), pill = document.getElementById('update-pill');
+            const box = (e) => e.getBoundingClientRect(), n = box(pill.parentElement), m = box(v.closest('.sidebar-foot-meta'));
+            const text = document.createRange(); text.selectNodeContents(v);
+            const edge = parseFloat(getComputedStyle(v).paddingInlineEnd), gear = box(document.querySelector('.nav-rail [data-nav-page="settings"]'));
+            const check = document.getElementById('nav-version-check');
+            return {room: box(v).right - edge - box(text).right, gap: n.left - box(text).right, end: m.right - n.right,
+                    middle: (n.top + n.bottom) / 2 - (gear.top + gear.bottom) / 2, cut: pill.scrollWidth - pill.clientWidth,
+                    versionCut: v.scrollWidth - v.clientWidth, versionText: v.textContent, versionTitle: v.title,
+                    versionHidden: v.closest('[hidden], [aria-hidden="true"]') !== null,
+                    checkHidden: !check || check.hidden, versionInCheck: Boolean(check && check.contains(v))}; }"""))
+        if facts['versionCut'] > 0:
+            page.screenshot(path=str(tmp_path / f'sidebar-phone-foot-cut-{width}-{word}-{shell_ui["engine"]}.png'))
+    finally:
+        evidence(tmp_path, f'sidebar-phone-foot-{width}-{word}-{shell_ui["engine"]}', facts)
+        page.close()
+    assert abs(facts['middle']) <= 0.5 and abs(facts['end']) <= 0.5 and facts['cut'] <= 0, facts
+    # Beside a capsule the version is plain text, outside the hidden check: its own text and title carry it whole.
+    assert facts['checkHidden'] and not facts['versionInCheck'], facts
+    assert facts['versionText'] == 'v7.11.1-alpha.0' and facts['versionTitle'] == 'v7.11.1-alpha.0', facts
+    assert not facts['versionHidden'], ('the plain version stays in the accessibility tree', facts)
+    # Measured (run-2yqwb3kj): at 390 every word leaves the number whole; at 360 the offer's word does; at 320 even
+    # `Обновить` ellipsizes it, and the version's own text and title above carry it there.
+    if width >= 390 or (width >= 360 and word == 'Обновить'):
+        assert facts['room'] >= -0.05 and facts['gap'] >= 3.5 and facts['versionCut'] <= 0, ('the number stays whole', facts)
 
 
 # The docked zones in a window: Main's row and the rail's places inside the column, the list's own box and offsets.
@@ -895,25 +947,70 @@ FOOT_FOCUS = """() => {
     const bottom = s.top + side.clientTop + side.clientHeight;
     const left = s.left + side.clientLeft, right = left + side.clientWidth;
     const x = (hitLeft + hitRight) / 2, y = (hitTop + hitBottom) / 2;
-    const clearHits = [[x, hitTop + 0.5], [x, hitBottom - 0.5], [hitLeft + 0.5, y], [hitRight - 0.5, y]]
-        .map(([i, j]) => f.contains(document.elementFromPoint(i, j)));
+    // The production scrollbar stays: a classic bar answers elementFromPoint over its own room, and desktop
+    // WebKit's overlay bar over its span while it shows. The target a finger actually finds is the control's
+    // reach clear of whatever answers for the column, so each usable edge is scanned outward from the centre
+    // — the first point another element answers marks it — and no assumed bar width, hidden bar or shifted
+    // layout (hiding overflow re-lays the column) enters the probe. The covered facts name what each edge lost.
+    const own = (el) => Boolean(el && (el === f || f.contains(el)));
+    const reach = (from, dx, dy) => {
+        let good = 0, span = 1;
+        while (own(document.elementFromPoint(from[0] + dx * span, from[1] + dy * span))) { good = span; span *= 2; }
+        let lo = good, hi = span;
+        while (hi - lo > 0.5) {
+            const mid = (lo + hi) / 2;
+            if (own(document.elementFromPoint(from[0] + dx * mid, from[1] + dy * mid))) { lo = mid; } else { hi = mid; }
+        }
+        return lo;
+    };
+    const clearRight = x + reach([x, y], 1, 0), clearLeft = x - reach([x, y], -1, 0);
+    const clearBottom = y + reach([x, y], 0, 1), clearTop = y - reach([x, y], 0, -1);
+    const clearHits = [[x, clearTop + 0.5], [x, clearBottom - 0.5], [clearLeft + 0.5, y], [clearRight - 0.5, y]]
+        .map(([i, j]) => own(document.elementFromPoint(i, j)));
     return {focusRing: f.matches(':focus-visible') && outer.outlineStyle === 'solid' && px(outer.outlineWidth) > 0,
             ringInside: r.top - ring >= top - 0.5 && r.bottom + ring <= bottom + 0.5
                 && r.left - ring >= left - 0.5 && r.right + ring <= right + 0.5,
             hitInside: hitTop >= top - 0.5 && hitBottom <= bottom + 0.5
                 && hitLeft >= left - 0.5 && hitRight <= right + 0.5,
-            hitSize: [hitRight - hitLeft, hitBottom - hitTop], clearHits, touch,
+            hitSize: [hitRight - hitLeft, hitBottom - hitTop],
+            hitClear: [clearRight - clearLeft, clearBottom - clearTop],
+            covered: [hitRight - clearRight, hitLeft - clearLeft, hitBottom - clearBottom, hitTop - clearTop],
+            barRoom: side.offsetWidth - side.clientWidth,
+            said: (f.getAttribute('title') || f.getAttribute('aria-label') || f.textContent || '').trim(),
+            clearHits, touch,
             remainingScroll: side.scrollHeight - side.clientHeight - side.scrollTop,
             bottomRoom: bottom - r.bottom,
             scrollMargins: [outer.scrollMarginBlockStart, outer.scrollMarginBlockEnd]};
 }"""
 
 
-@pytest.mark.parametrize(('width', 'height', 'touch'), [(1100, 480, False), (390, 570, True)],
-                         ids=['desk', 'phone-drawer'])
+# Measure to the column's inner edge: a classic scrollbar has already reduced its client width.
+CAP = """() => {
+    const side = document.getElementById('primary-sidebar');
+    const notice = document.querySelector('.update-notice');
+    const close = notice.querySelector('.update-notice-close'), pill = document.getElementById('update-pill');
+    const n = notice.getBoundingClientRect(), c = close.getBoundingClientRect(), p = pill.getBoundingClientRect();
+    const s = side.getBoundingClientRect(), rtl = getComputedStyle(side).direction === 'rtl';
+    const noticeStyle = getComputedStyle(notice), sideStyle = getComputedStyle(side);
+    const noticeEnd = rtl ? n.left : n.right, closeEnd = rtl ? c.left : c.right;
+    const columnEnd = rtl ? s.left + side.clientLeft : s.left + side.clientLeft + side.clientWidth;
+    return {rtl, tail: Math.abs(noticeEnd - closeEnd), room: Math.abs(columnEnd - noticeEnd),
+            marginEnd: parseFloat(rtl ? noticeStyle.marginLeft : noticeStyle.marginRight) || 0,
+            paddingEnd: parseFloat(rtl ? sideStyle.paddingLeft : sideStyle.paddingRight) || 0,
+            barRoom: side.offsetWidth - side.clientWidth, closeH: c.height, pillH: p.height};
+}"""
+
+
+@pytest.mark.parametrize(('width', 'height', 'touch'), [(1100, 480, False), (390, 570, True), (360, 570, True),
+                                                         (320, 570, True)],
+                         ids=['desk', 'phone-drawer', 'phone-drawer-360', 'phone-drawer-320'])
 def test_short_column_keyboard_reveals_the_whole_footer_control(shell_ui, tmp_path, width, height, touch):
     """The whole column scrolls although the rail fits. A real keyboard step must expose the ring and touch reach,
-    not merely the bottom control's border box. No button in the footer is focused programmatically."""
+    not merely the bottom control's border box, with the production scrollbar present — the reachable target is the
+    control clear of whatever the column's own furniture answers for it, never a probe with the bar hidden. No
+    button in the footer is focused programmatically. The narrowest drawers (360, 320) keep the version, its full
+    accessible sentence and the attempt's close reachable; in a right-to-left drawer the close stands beside the
+    bar instead and stays reachable too."""
     page, world = rail_page(shell_ui, width, height, lang='en', touch=touch)
     facts = {'engine': shell_ui['engine'], 'size': [width, height]}
     try:
@@ -952,16 +1049,52 @@ def test_short_column_keyboard_reveals_the_whole_footer_control(shell_ui, tmp_pa
                                                     'outcome_at': '2026-11-21T10:13:00Z'})
         page.evaluate("window.__ouroWs.emit('update_progress_changed', {})")
         page.locator('.update-notice-close').wait_for(state='visible')
+        facts['cap'] = page.evaluate(CAP)
         measure('pill', fwd, '#update-pill', from_projects=True)
         measure('close', fwd, '.update-notice-close')
         measure('pill_reverse', rev, '#update-pill')
+        if touch:
+            # The drawer's other reading: the column's end — and its scrollbar — move to the other side, the
+            # close with them. The same keyboard step must keep it reachable there.
+            page.evaluate("document.documentElement.dir = 'rtl'")
+            settle(page)
+            facts['cap_rtl'] = page.evaluate(CAP)
+            measure('close_rtl', fwd, '.update-notice-close')
+            page.evaluate("document.documentElement.dir = 'ltr'")
+            settle(page)
     finally:
         evidence(tmp_path, f'short-footer-keyboard-{width}x{height}-{shell_ui["engine"]}', facts)
         page.close()
-    for name in ('version', 'pill', 'close', 'pill_reverse'):
+    for name in ('version', 'pill', 'close', 'pill_reverse', 'close_rtl'):
+        if name == 'close_rtl' and not touch:
+            continue
         stop = facts[name]
         assert stop['focusRing'] and stop['ringInside'] and stop['hitInside'] and all(stop['clearHits']), (name, facts)
-        assert stop['touch'] == touch and (not touch or min(stop['hitSize']) >= 43.5), (name, facts)
+        assert stop['touch'] == touch, (name, facts)
+        if touch:
+            # The halo keeps the touch minimum, and the usable target keeps it too less the scan's own
+            # half-pixel tolerance on each edge (a clear read cannot exceed the reach it measures).
+            assert min(stop['hitSize']) >= 43.5, (name, facts)
+            assert min(stop['hitClear']) >= 43, (name, facts)
+        # What the column's own furniture may take from the reach is its own span (a scrollbar), never the
+        # control: the clear target keeps all but that, and the covered facts name each edge's loss.
+        assert min(stop['hitClear']) >= min(stop['hitSize']) - 16, (name, facts)
+        assert max(stop['covered']) <= 16, (name, facts)
+        # The accessible sentence travels with the control at every width: a title or label, not a bare glyph.
+        assert stop['said'], (name, facts)
+    for name in ('cap', 'cap_rtl'):
+        if name == 'cap_rtl' and not touch:
+            continue
+        cap = facts[name]
+        # The paint ends at the ×: the baseline's short-window clearance lived inside the capsule, a 16px patch of
+        # colour past the × (the dead tail); the ×'s box is now the capsule's end.
+        assert cap['tail'] <= 1, (name, facts)
+        # The bar's clearance stands outside the coloured surface: the column's own end inset plus the capsule's
+        # trailing margin, measured to the edge a classic bar's own span has already left.
+        assert cap['room'] >= cap['paddingEnd'] + cap['marginEnd'] - 0.5, (name, facts)
+        assert cap['marginEnd'] >= 15.5, (name, facts)
+        # One height for the row's controls: the × keeps the foot line's height, the pill's own.
+        assert abs(cap['closeH'] - cap['pillH']) <= 0.5, (name, facts)
 
 
 def test_a_very_short_drawer_reveals_rail_version_and_update_controls_by_keyboard(shell_ui, tmp_path):

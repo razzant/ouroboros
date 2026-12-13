@@ -1,18 +1,16 @@
 """Desktop background mode: what closing the window does, the one consent question, the way back.
 
-The owner's choice is ``OUROBOROS_DESKTOP_KEEP_RUNNING`` (``desktop_autostart``), read
-when the window closes. A close hides the window only while a platform indicator is
-live (``launcher_tray`` on Windows, ``launcher_tray_macos`` on macOS); otherwise it quits
-as before, and a window hidden on purpose is shown again if its indicator goes away.
-Windows keeps its one icon for the whole desktop run, because system notifications are
-balloons on it (owner decision 1A); macOS shows its item only while background is on.
-Until the owner decides, the first close asks once and stores the answer; dismissing
-the question quits. A quit request (the indicator's Quit, Cmd+Q, sign-out, shutdown)
-and Panic never reach the question and are never cancelled. A quit latches shutdown at
-once and runs the launcher's close body once, off the UI/STA thread that received it; the
-window, its event loop and the indicator with its Panic stay until that body's terminal
-exit, which an accepted Panic overrides (``exit_launcher``, ``leave``). An alert never raises a
-window hidden on purpose. Linux and other hosts have no indicator: closing quits.
+The owner's choice is ``OUROBOROS_DESKTOP_KEEP_RUNNING`` (``desktop_autostart``), read when the window closes. A close
+hides the window only while a platform indicator is live (``launcher_tray`` on Windows, ``launcher_tray_macos`` on
+macOS); otherwise it quits as before, and a window hidden on purpose is shown again if its indicator goes away. Once
+the crash fuse ended a server that served (``stopped``, #5185), a close is a terminal notice's: Quit unless kept.
+Windows keeps its one icon for the whole desktop run, because system notifications are balloons on it (owner
+decision 1A); macOS shows its item only while background is on. Until the owner decides, the first close asks once
+and stores the answer; dismissing the question quits. A quit request (the indicator's Quit, Cmd+Q, sign-out,
+shutdown) and Panic never reach the question and are never cancelled. A quit latches shutdown at once and runs the
+launcher's close body once, off the UI/STA thread that received it; the window, its event loop and the indicator
+with its Panic stay until that body's terminal exit, which an accepted Panic overrides (``exit_launcher``,
+``leave``). An alert never raises a window hidden on purpose. Linux and other hosts have no indicator: closing quits.
 
 Second launch: a manual one shows the running window (``activate_running_instance`` -> ``Background.listen``),
 an automatic one only logs. Windows signals a named auto-reset kernel event derived from the PID-lock
@@ -21,12 +19,11 @@ ignores it). A lock loser never truncates the lock file. The listener starts rig
 taken; a request that arrives before pywebview has shown the window is kept until then and cancels a
 quiet start.
 
-``DesktopApi`` is inherited by ``launcher.MainApi``: the independent Panic stop,
-attention cue, shell facts, and system notifications of ``desktop_notifications``,
-whose click opens the window and hands the page its token; it also carries the painted palette to
-the window's native caption (``launcher_appearance``). On macOS the window's title bar and appearance
-follow each document it shows (``launcher_window_chrome``). The owner's Interface size is the window's own page zoom
-(``launcher_page_zoom``).
+``DesktopApi`` is inherited by ``launcher.MainApi``: the independent Panic stop, attention cue, shell facts, a Windows
+hosting change's approval (``win_hosting_consent``), system notifications of ``desktop_notifications`` (a click
+opens the window and hands the page its token) and the painted palette for the window's native caption
+(``launcher_appearance``). On macOS the window's title bar and appearance follow each document it shows
+(``launcher_window_chrome``). The owner's Interface size is the window's own page zoom (``launcher_page_zoom``).
 """
 from __future__ import annotations
 
@@ -41,15 +38,18 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 
 from ouroboros.config import PANIC_EXIT_CODE, read_version
 from ouroboros.desktop_autostart import BACKGROUND_ENV, keep_running_choice, set_keep_running
 from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_notifier, platform_name, refused
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
+from ouroboros.launcher_pre_main import PreMainClose
 from ouroboros.launcher_server_reaper import yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.platform_layer import request_native_attention, signal_pid
+from ouroboros.win_hosting_consent import DesktopHostingApproval
 
 log = logging.getLogger("launcher.background")
 _MACOS = sys.platform == "darwin"
@@ -59,7 +59,7 @@ CONSENT_MESSAGE = ("Ouroboros will keep working in the background: tasks, schedu
                    "Keep it running in the background, or quit?")
 INDICATOR_WAIT_SEC = 3.0
 CAPTURED_STOP_WAIT_SEC = 3.5  # Panic's coordinator waits this long for the captured walk (``ps``: 3 s)
-# Every first-party ``webview.start`` passes ``private_mode=False`` (launcher.py, launcher_onboarding.py):
+# Launcher, onboarding and startup notices pass ``private_mode=False`` to every ``webview.start``:
 # pywebview's private mode erases the WebView's website data each time a window opens (ARCHITECTURE §3).
 PERSISTENT_WEBVIEW_STORAGE = True
 _SHELL_VERSION = read_version()  # the loaded code; a later in-place Update is not a new shell
@@ -436,7 +436,7 @@ class Background:
         self._sealed = False  # the terminal exit made its last Quit decision: no exit is admitted after it
         self._admitted = False  # an exit reached the close body, which decides Quit (``ended_before_main``)
         self._closer_lock = threading.Lock()
-        self._setup_notice = None  # exact two-404 window and its readiness-bound close request
+        self._setup_notice = None  # the live pre-main window and its readiness-bound close request
         self._terminal = threading.Lock()  # orders the ordinary exit against an accepted Panic; held for no I/O
         try:  # the data folder's real path, pinned now: never resolved on Panic's path (#5015)
             from ouroboros.config import DATA_DIR
@@ -454,6 +454,7 @@ class Background:
         self.panic = threading.Event()
         self.panic_exiting = panic_exiting or threading.Event()  # the lifecycle's Panic exit owns the process (#5015)
         self.window = None
+        self.stopped = ""  # the indicator's line once the crash fuse ended a server that served (#5185)
         self.native_ready = False
         self.indicator = cls(self) if cls is not None else None
         self.appearance = NativeAppearance()  # the window's caption tint follows its page (Windows)
@@ -520,40 +521,27 @@ class Background:
             window.events.before_show += self._attach_app
         return window
 
-    def register_setup_notice(self, create):
-        """Bind the two-404 notice to Quit before native startup can show it.
-
-        On the launcher thread create only registers the Python window. Quit's close body
-        may finish before the native window is shown; do not use destroy's finite wait to
-        carry that request. Neither path calls native code while holding the lock.
-        """
+    @contextmanager
+    def pre_main_window(self, create, windows, *, startup_failed=False):
+        """Own the window through its GUI loop. Only Startup Failed may follow its own shutdown latch."""
+        closer = None
         with self._closer_lock:
-            if self.shutdown.is_set():
-                return None
-            notice = create()
-            requested_windows, dispatched = None, False
+            if not (self._admitted or self.quit.is_set() or self.panic.is_set() or self.panic_exiting.is_set()
+                    or (self.shutdown.is_set() and not startup_failed)):
+                # create_window registers a Python window; the native loop starts outside the lock.
+                self._setup_notice = closer = PreMainClose(create(), windows, self._closer_lock)
+        try:
+            yield (closer.window, closer.close) if closer is not None else (None, None)
+        finally:
+            with self._closer_lock:
+                if self._setup_notice is closer:
+                    self._setup_notice = None
 
-            def close_when_ready(*, live_windows=None):
-                nonlocal requested_windows, dispatched
-                if live_windows is None:
-                    # pywebview 5.4 starts the shown handler's thread just before setting the bit.
-                    notice.events.shown.wait()
-                with self._closer_lock:
-                    if dispatched:
-                        return
-                    if live_windows is not None:
-                        requested_windows = live_windows
-                    if requested_windows is None or not notice.events.shown.is_set():
-                        return
-                    dispatched = True
-                    still_registered = notice in requested_windows
-                    requested_windows = None
-                if still_registered:
-                    notice.destroy()
-
-            notice.events.shown += close_when_ready
-            self._setup_notice = notice, close_when_ready
-            return notice
+    def create_main_window(self, create):
+        """Order Python-window publication against Quit, without holding a lock in the native loop or Panic."""
+        with self._closer_lock:
+            if not (self._admitted or self.shutdown.is_set() or self.panic.is_set() or self.panic_exiting.is_set()):
+                return create()  # only registers the window; the caller publishes it before returning
 
     def quit_app(self) -> None:
         """AppKit's terminate before the main window (Cmd+Q, Dock Quit, logout), answered ``NSTerminateLater``: the
@@ -571,8 +559,8 @@ class Background:
             self.leave(release_lock)  # returns only when an accepted Panic owns the exit
         notice = self._setup_notice
         for window in list(windows):
-            if notice is not None and notice[0] is window:
-                notice[1](live_windows=windows)
+            if notice is not None and notice.window is window:
+                notice.quit_when_ready()
             else:
                 window.destroy()
 
@@ -695,15 +683,17 @@ class Background:
     def window_closed(self):
         """The owner closed the window (never a quit request). False cancels the close."""
         choice = keep_running_choice()
-        if choice == "true":  # the owner chose to keep running: a failed indicator or hide is no Quit
-            if self._indicator_up() and self.indicator.hide_on_close(self.window):
-                return False
-            return self.exit_launcher(owner=False)
-        if choice == "":
+        if choice == "" and not self.stopped:  # a stopped server's window closes as a terminal notice
             if self._asking.acquire(blocking=False):
                 threading.Thread(target=self._ask, name="ouroboros-background-consent", daemon=True).start()
             return False
-        return self.exit_launcher()
+        return self._close_with_choice(choice == "true")
+
+    def _close_with_choice(self, keep: bool):
+        if keep and not self.stopped and self._indicator_up() and not self.stopped:
+            if self.indicator.hide_on_close(self.window) and not self.stopped:
+                return False
+        return self.exit_launcher(owner=not keep)  # a failed hide or stopped window keeps the chosen engine policy
 
     def request_quit(self) -> None:
         """The indicator's Quit: a plain exit; no Panic flag, sign-in startup untouched. Returns at once."""
@@ -875,11 +865,8 @@ class Background:
                 set_keep_running(keep)
             except Exception:
                 log.warning("Could not save the background choice; it applies to this close only.", exc_info=True)
-            if self.quit.is_set():
-                return
-            if keep and self._indicator_up() and self.indicator.hide_on_close(self.window):
-                return
-            self.exit_launcher(owner=not keep)  # the owner chose to keep running: a failed hide is no Quit
+            if not self.quit.is_set():
+                self._close_with_choice(keep)
         finally:
             self._asking.release()
 
@@ -893,7 +880,8 @@ class Background:
             if (not self.indicator.carries_notifications and keep_running_choice() != "true"
                     and self.indicator.stop_if_visible()):
                 return  # the owner turned background off: no icon while the window is visible
-            self.indicator.set_status("Ouroboros: starting" if self.window is None else status_line(self.read_port()))
+            line = self.stopped or ("Ouroboros: starting" if self.window is None else status_line(self.read_port()))
+            self.indicator.set_status(self.stopped or line)  # the fuse may have tripped during the status read
             if self.shutdown.wait(STATUS_POLL_SEC):
                 return
 
@@ -926,8 +914,8 @@ def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict
     return {"submitted": True, "confirmed": False}
 
 
-class DesktopApi:
-    """The page's alerts, shell facts and emergency stop. A page feature-detects each method per call: a launcher
+class DesktopApi(DesktopHostingApproval):
+    """Alerts, shell facts, emergency stop, hosting approval. A page feature-detects each method per call: a launcher
     built before one of them simply lacks it (the page then falls back and says so, DESIGN §9)."""
 
     _background = None  # set by the inheriting MainApi; a leading underscore keeps it off the bridge

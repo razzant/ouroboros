@@ -18,10 +18,11 @@ cold recount, a request read as the first's. Profiles: fresh memory; mature gibb
 under M_test = min(20 000, M(W) of its measured frame) (less beside a frame over 36 808: said, not failed), where
 the knowledge index must yield to its outline; the same memory in an active mark beside the room's chronicle; that mark
 BAND_MARGIN over its frame's M(W), inside the round's own lines that the start's exact count of its minimum view leaves
-out, whose send must move the work to its exact source (r12); and memory over this frame's measured M(W), a negative
-control refused for its size, by its numbers, or sent with its work moved to a source the lane reads back and its
-memory whole. A plan's counts are reported apart: a cold route's calibration (cold_count) and its refused minimum
-view's (rescue_count).
+out, whose send must move the work to its exact source (r12); and memory over the measured at-limit profile's own
+M(W) — never a probe's: its smaller profile holds a fuller Body Map, a smaller M(W) than the yielded frame the
+control seeds — a negative control refused for its size, by its numbers, or sent with its work moved to a source
+the lane reads back and its memory whole. A plan's counts are reported apart: a cold route's calibration
+(cold_count) and its refused minimum view's (rescue_count).
 It neither connects to a model nor qualifies any serving tokenizer or window; the report holds numbers and hashes,
 never prompt text. The pinned public anti-slop text is installed as an enabled, reviewed Hub skill of the synthetic
 profile, so the product draws its card and body: never run.
@@ -427,12 +428,12 @@ def memory_spans(observed):
 
 
 def first_round(llm, registry, ctx, plan, tools, task, drive):
-    """This start's first Main round, the product's own (``loop._call_round_model``) set up as ``run_llm_loop`` sets
-    up a turn, its refusal passes included; returns the round context, the stub's answer and the passes' checkpoints."""
+    """This start's first Main round, including its refusal passes and last unread-input rescue in ``run_llm_loop``."""
     import queue
 
     from ouroboros import loop
     from ouroboros.agent_dispatch import _initial_effort_for
+    from ouroboros.context_input_selection import project_start_input
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.loop_model_call import _RoundModelCallContext
 
@@ -452,6 +453,8 @@ def first_round(llm, registry, ctx, plan, tools, task, drive):
         active_use_local=True, active_context_mode=plan.initial_mode, drive_root=drive,
         emit_progress=lambda *_args, **_kwargs: None)
     message, _cost, _mode = loop._call_round_model(call)
+    if message is None and project_start_input(call, last=True):
+        message, _cost, _mode = loop._call_round_model(call)
     kinds = []
     while not events.empty():  # each emitted event's data, or the event itself
         event = events.get_nowait()
@@ -461,19 +464,24 @@ def first_round(llm, registry, ctx, plan, tools, task, drive):
 
 
 @patch("ouroboros.contracts.skill_manifest.host_platform", lambda: REFERENCE_PLATFORM)
-def capture_start(text, model, count, source, *, present, sizes, installed=None):
+def capture_start(text, model, count, source, *, present, sizes, installed=None, tokens=None):
     """One ordinary Nano start on a fresh synthetic profile served by ``model``, through its first Main round; a cold
     start counts its uncut request on the instance (``cold_start_witness``). ``installed``: an earlier start's results
     on this profile, whose installation, memory and evidence a second start reuses. The whole start reads the host as
-    ``REFERENCE_PLATFORM``: install, turn-on, discovery and the round."""
+    ``REFERENCE_PLATFORM``: install, turn-on, discovery and the round. ``tokens``: the reference counter's own
+    text counter (the second callable of ``reference_counter``), which a start's index-form prices ask; without
+    it that seam answers unsupported, as a server that cannot count."""
     from ouroboros import config, context, context_fit, context_health, context_measurement, local_model, memory_view
     from ouroboros import context_budget, send_clock
     from ouroboros.agent import Env
     from ouroboros.agent_dispatch import _initial_effort_for
-    from ouroboros.client_surface import normalize_client_surface
     from ouroboros.context_fit import MinimumViewUnfit
+    from ouroboros.nano_budget_reference import web_reference_ingress
     from ouroboros.llm import LLMClient
-    from ouroboros.local_model_server import input_fingerprint, template_arguments
+    from ouroboros.local_model_server import (
+        COUNT_TEXT_MAX_CHARS, COUNT_TEXT_MAX_TEXTS, count_text_batches, input_fingerprint, template_arguments,
+        text_fingerprint,
+    )
     from ouroboros.memory import Memory
     from ouroboros.queue_observation import load_queue_document
     from ouroboros.safety_config import OWNER_RULES_KEY, owner_rules_section
@@ -502,11 +510,10 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     snapshot = load_queue_document(drive)
     router = SimpleNamespace(DRIVE_ROOT=drive, RUNNING={}, PENDING=[])
     roots = RootSnapshot(gap="queue_snapshot_unreadable") if snapshot.get("_snapshot_invalid") else addressable_roots(router)
-    surface = normalize_client_surface({"ua": "Synthetic Web Main sizing probe", "pywebview": False,
-        "narrow_layout": False, "coarse_pointer": False, "viewport": {"w": 1440, "h": 900},
-        "interface_size": 100, "device_pixel_ratio": 1, "captured_at": WHEN.isoformat(), "timezone": "UTC"})
-    metadata = _decision_turn_metadata(router, 1, "nano-reference", {"source": "web", "origin_suppressed": True,
-        "client_surface": {**surface, "received_at": WHEN.isoformat()}}, roots, decided_project_id="")
+    ingress = web_reference_ingress()
+    if ingress["client_surface"]["captured_at"] != WHEN.isoformat():
+        raise ValueError("the reference Web and round clocks disagree")
+    metadata = _decision_turn_metadata(router, 1, "nano-reference", ingress, roots, decided_project_id="")
     registry = ToolRegistry(ROOT, drive)
     task = {"type": "task", "id": "nano-reference", "chat_id": 1, "source": "web", "use_local_model": True,
             "text": f"Use this synthetic work material:\n{text}\nEnd of synthetic work material.", "metadata": metadata}
@@ -517,7 +524,9 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
     names = [row["function"]["name"] for row in tools]
     if missing := NANO_RESIDENT_SCHEMA_NAMES - {"presence_finish", *names}:
         raise ValueError(f"ordinary Nano tool registry is incomplete: {sorted(missing)}")
+    identity = "nano-reference:" + model  # this oracle pins its tokenizer and template together
     serving = {"context_window": WINDOW, "confirmed": True, "process_id": PID, "port": PORT,
+               "calibration_identity": identity,
                "source": "published_server_arguments"}
     counted, sent = [], []
 
@@ -537,7 +546,29 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         reply = {"choices": [{"message": {"role": "assistant", "content": "Reference reply."}}], "usage": usage}
         return SimpleNamespace(model_dump=lambda: json.loads(json.dumps(reply)))
 
-    manager = SimpleNamespace(serving_context_evidence=lambda **_kw: serving, measure_prepared_input=measure_input)
+    text_counted = []  # every vocabulary count a start asked for, apart from the request counts above
+
+    def count_texts(texts, *, expected_port=None):
+        """The owned manager's ``count_text_tokens`` on the same contract: every text counted, one server call per
+        batch its limits accept (``count_text_batches``), and an oversized single text refused as the server refuses
+        it, so this lane cannot price a start the real server would not."""
+        if expected_port not in (None, PORT):  # None: the managed server's own instance, this synthetic one
+            raise ValueError("reference text count escaped its synthetic local binding")
+        if tokens is None:
+            return {**serving, "supported": False, "input_is_exact": False, "counts": None,
+                    "native_input_sha256": text_fingerprint(texts), "reason": "text_count_unavailable"}
+        counts = []
+        for batch in count_text_batches(texts):
+            if len(batch) > COUNT_TEXT_MAX_TEXTS or sum(len(text) for text in batch) > COUNT_TEXT_MAX_CHARS:
+                return {**serving, "supported": False, "input_is_exact": False, "counts": None,
+                        "native_input_sha256": text_fingerprint(texts), "reason": "text_count_refused"}
+            counts.extend(tokens(text) for text in batch)
+        text_counted.append(counts)
+        return {**serving, "supported": True, "input_is_exact": True, "counts": counts,
+                "native_input_sha256": text_fingerprint(texts), "reason": None}
+
+    manager = SimpleNamespace(serving_context_evidence=lambda **_kw: serving, measure_prepared_input=measure_input,
+                              count_text_tokens=count_texts)
     evidence = SimpleNamespace(route_fp="nano-reference", status="confirmed", stale=False, window_tokens=WINDOW,
                                source="published_server_arguments", window_instance_id=str(PID), provider="local")
     route = {"model": "local-model", "provider": "local", "use_local": True, "model_role": "main"}
@@ -549,8 +580,10 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         system, facts = capture(core, governance, story, room, mode, addressed, receipts, whole, **kwargs)
         if mode == "nano":  # every Nano projection, the refusal passes' too: the sent one is chosen below
             text_ = "\n\n".join(block["text"] for block in system if block.get("type") == "text")
+            shown = kwargs["shown"]
             projections[text_] = {"core": core, "governance": governance, "addressed": dict(addressed),
-                                  "story": story, "room": room, "system": text_}
+                                  "story": story, "room": room, "system": text_,
+                                  "floor_note": getattr(shown, "note", ""), "room_pieces": getattr(shown, "room_pieces", ())}
         return system, facts
 
     def remember_marks(*args, **kwargs):
@@ -559,6 +592,7 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         return span
 
     witness, count_cold = [], context_measurement._count_cold_start
+    intact, count_whole = [], context_measurement.exact_whole_start_count
 
     def cold_witness(*args, **kwargs):  # r12 (Astra 4): which of the plan's counts calibrated a cold route
         before = len(counted)
@@ -567,11 +601,21 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         finally:
             witness.extend(range(before, len(counted)))
 
-    ceilings, allowance = {}, context_budget.reply_allowance_tokens
+    def whole_probe(*args, **kwargs):  # separate from the admissible minimum and from the cold density sample
+        before = len(counted)
+        try:
+            return count_whole(*args, **kwargs)
+        finally:
+            intact.extend(range(before, len(counted)))
 
-    def reply_ceiling(**terms):  # r15 (Astra r14): the ceiling the send's own reply rule was asked, by its exact input
-        if terms.get("exact"):
-            ceilings[int(terms["input_tokens"])] = int(terms["caller_max_tokens"])
+    ceiling, allowance = None, context_budget.reply_allowance_tokens
+
+    def reply_ceiling(**terms):
+        # The first exact reply decision in the round. A counted form may yield before asking this rule
+        # (optional DESIGN); an actual overflow retry may ask for less, even with the same input count.
+        nonlocal ceiling
+        if ceiling is None and terms.get("exact"):
+            ceiling = int(terms["caller_max_tokens"])
         return allowance(**terms)
 
     llm = LLMClient(api_key="unused")
@@ -585,12 +629,13 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
           patch.object(send_clock, "_now", return_value=WHEN),
           patch.object(local_model, "local_dispatch_port", return_value=PORT),
           patch.object(local_model, "get_manager", return_value=manager),
+          patch("ouroboros.llm_local.local_calibration_identity", return_value=identity),
           patch.object(llm, "_get_local_client", lambda: stub),
           patch.object(context_fit, "capture_system_projection", track),
           patch.object(context_fit, "resolve_context_fit_route", lambda *_a, **_kw: (route, evidence)),
           patch.object(memory_view, "_marks_text", remember_marks),
           patch.object(context_measurement, "_count_cold_start", cold_witness),
-          patch.object(context_budget, "reply_allowance_tokens", reply_ceiling),
+          patch.object(context_measurement, "exact_whole_start_count", whole_probe),
           # A fixed process-health observation: another installation's server on this machine changes no count.
           patch.object(context_health, "_stray_server_note", lambda *_args: ""),
           # The synthetic server's port as an installation configures it: the round's dispatch reads the setting.
@@ -611,9 +656,11 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         if plan.initial_mode != "nano" or system_text(rows) not in projections:
             raise ValueError(f"the start did not select and render Nano ({plan.initial_mode!r})")
         planned = len(counted) - before_plan  # a cold route's uncut request, then a refused minimum view's (r11)
-        cold, rescue = ([counted[i] for i in range(before_plan, len(counted)) if (i in witness) == kind]
-                        for kind in (True, False))
-        call, message, passes = first_round(llm, registry, ctx, plan, tools, task, drive)
+        planned_counts = range(before_plan, len(counted))
+        cold, whole, rescue = ([counted[i] for i in planned_counts if classify(i)] for classify in (
+            witness.__contains__, intact.__contains__, lambda i: i not in witness and i not in intact))
+        with patch.object(context_budget, "reply_allowance_tokens", reply_ceiling):
+            call, message, passes = first_round(llm, registry, ctx, plan, tools, task, drive)
         from ouroboros.capability_breakage import START_KIND
         from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY as KIND
         from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
@@ -621,8 +668,9 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         results["host_rows"] = {name: [row["content"] for row in call.messages if row.get(KIND) == kind]  # by maker
                                 for name, kind in (("notices", START_KIND), ("round_facts", CONTEXT_FACTS_NAME))}
         round_facts = {"cold_count": cold[0] if cold else None, "rescue_count": rescue[0] if rescue else None,
+                       **({"whole_probe_count": whole[0]} if whole else {}),
                        "counts": counted[before_plan + planned:], "sent": len(sent), "passes": passes,
-                       "plan_counts": planned}
+                       "plan_counts": planned, "text_counts": text_counted}
         results.update(plan=call.context_fit_plan, round=round_facts, prepared={}, drive=drive, task_id=task["id"])
         if not sent:
             usage = call.accumulated_usage
@@ -642,11 +690,10 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None)
         if not round_facts["counts"] or round_facts["counts"][-1] != size:
             raise ValueError("the local lane did not count the sent candidate exactly")
         results.update(observed=observed)
-        # r16 (Astra r15): the ceiling is the round's original request's (its first count's), before a retry could ask less
         results["prepared"][model] = {"messages": candidate["messages"], "tools": candidate.get("tools") or [],
                                       "input_tokens": size, "max_tokens": candidate.get("max_tokens"),
                                       "template_arguments": arguments,
-                                      "reply_ceiling": ceilings.get(round_facts["counts"][0])}
+                                      "reply_ceiling": ceiling}
     return results
 
 
@@ -928,10 +975,17 @@ def overflow_problems(row, problems):
     """(г) r12: memory over M(W) is seen only refused for its size, by its numbers (any other refusal stopped the lane in
     ``fit_problems``), or sent with its work moved to a source the lane read back, every memory part whole, (r13,
     Astra r12) its reply floor kept and (r15, Astra r14) its knowledge index on the wire as its view rendered it, whole
-    or its outline, never cut; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11)."""
+    or its outline, never cut; any other sent request is the lane's own failure, named (Astra, Grok, Opus, Neon r11).
+    A sent request whose memory sits under its own frame's measured M(W) never overflowed, whatever the target priced
+    on a fuller frame said (11.12: both controls fit whole — Qwen 23 585 under its own M(W) 24 187): the lane names
+    its own mis-seeded control, not a product error there."""
     if row.get("refused") or (row.get("work_moved") and not row.get("memory_parts_missing") and not reply_problems(row)
                               and row.get("index_form") in ("whole", "outline")):
         return []
+    if row.get("memory") is not None and row.get("M_measured") is not None and row["memory"] <= row["M_measured"]:
+        return [f"the overflow control seeded {row['memory']} tokens of memory under the frame it ran with, its own "
+                f"M(W) {row['M_measured']} (target {row.get('target')}, priced on a fuller frame's smaller M(W)): "
+                f"nothing overflowed; seed the control over the measured at-limit profile's own frame"]
     return [f"memory over M(W) {'was sent: ' + '; '.join(problems) if problems else 'fit'}; neither refused for its "
             f"size nor moved its work to a source with its memory whole, its index whole or outlined and its reply "
             f"floor kept, the lane cannot see an overflow"]
@@ -975,7 +1029,8 @@ def round_facts(start):
     prepared = next(iter(start.get("prepared", {}).values()), {})
     counts = facts.get("counts") or []
     facts.update(first_count=counts[0] if counts else None, refused_first=len(counts) > 1 or not facts.get("sent"),
-                 W=prepared.get("input_tokens"), max_tokens=prepared.get("max_tokens"))
+                 W=prepared.get("input_tokens"), max_tokens=prepared.get("max_tokens"),
+                 text_count_calls=len(facts.get("text_counts") or []))  # the vocabulary counts, apart from the request's
     return {**facts, **({"reply_room": WINDOW - facts["W"]} if facts["W"] is not None else {})}
 
 
@@ -997,13 +1052,13 @@ def run_profile(label, counters, text, instruction, *, sizes, present=True, grow
                   patch.object(socket.socket, "connect_ex", no_connect)):
                 try:
                     start = capture_start(text, model, count, {"instruction": instruction}, present=present,
-                                          sizes=sizes)
+                                          sizes=sizes, tokens=tokens)
                     row = decompose(count, tokens, start, model, text, grow=grow, dump=dump and dump / f"{model}.txt")
                     if not start.get("refused"):
                         row.update(round=round_facts(start), extension_tools=len(start["extension_tools"]))
                     if again and (start.get("prepared") or {}).get(model, {}).get("messages"):  # read as the first
                         second = capture_start(text, model, count, {"instruction": instruction}, present=present,
-                                               sizes=sizes, installed=start)
+                                               sizes=sizes, installed=start, tokens=tokens)
                         row["second"] = {**decompose(count, tokens, second, model, text), **round_facts(second)}
                     if blocked:
                         raise ValueError("reference profile tried to connect while assembling its request")
@@ -1022,40 +1077,49 @@ def second_problems(row):
     if not second.get("sent"):
         return [f"the second start sent nothing: {e}" for e in fit_problems({"refused": "not_sent", **second})]
     counts, errors = second.get("counts") or [], []
-    if len(counts) > 1:
-        errors.append(f"the second start was refused before dispatch again: exact input {counts[0]} > "
-                      f"{WINDOW - REPLY_FLOOR}; the first send taught its route nothing")
-    elif len(counts) != 1 or any(second.get(key) is not None for key in ("cold_count", "rescue_count")):
-        errors.append(f"the second start counted {counts} after a cold count of {second.get('cold_count')} and a "
-                      f"rescue count of {second.get('rescue_count')}: one exact count of what it sends was expected, "
-                      f"nothing counted before it")
+    if second["sent"] != 1:
+        errors.append(f"the second start sent {second['sent']} requests; exactly one was expected")
+    if len(counts) != 1 or second.get("plan_counts", 0) != 0 or any(second.get(key) is not None for key in (
+            "cold_count", "rescue_count", "whole_probe_count")):
+        errors.append(f"the second start counted {counts} at send after a cold count of {second.get('cold_count')} and a "
+                      f"rescue count of {second.get('rescue_count')} (whole-offer count {second.get('whole_probe_count')}, "
+                      f"{second.get('plan_counts', 0)} planning counts): one exact count of what it sends was expected, "
+                      "nothing counted before it")
     return errors + [f"the second start: {e}" for e in fit_problems(second)]
 
 
 def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, probe_lines=60, sizes=mature_sizes,
-                  part="identity"):
+                  part="identity", baseline=None):
     """A profile at the limit: lines of ``part`` (identity, or the mark of ``marked_sizes``) whose outline-form
-    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the probe's frame: the Body Map yields under
-    pressure), or ``over`` above that M(W) for the negative control. One fitting probe prices the frame and the other
-    producers, then ``part`` alone grows by its own exact count; a probe that does not fit is the result."""
+    memory sits in MATURE_BAND under M_test = min(PROMISED_M, M(W) of the base's frame: the Body Map yields under
+    pressure), or ``over`` above that M(W) for the negative control. The base that prices the frame and the other
+    producers is one fitting probe — or, for the negative control with ``baseline``, the at-limit profile already
+    measured, grown from its own ``{part}_lines``: the probe's smaller profile carries a fuller Body Map, a larger
+    frame and so a smaller M(W) than the yielded frame the control's seeded profile runs with, and a target priced
+    on it fits whole beside that frame (11.12: Qwen 23 585 sent under its own M(W) 24 187, both models red on a
+    control that overflowed nothing). ``part`` alone then grows by its own exact count; a base that does not fit
+    is the result."""
     from ouroboros.memory_view_legacy import indented
 
     _count, tokens = counters[model]
-    probe = probe or run_profile(f"{model}-{part}-probe", {model: counters[model]}, text, instruction,
-                                 sizes=sizes(probe_lines))[model]
-    facts = {key: probe.get(key) for key in PROBE_FACTS if probe.get(key) is not None}
-    if probe.get("refused") or probe.get("F") is None:
-        return dict(probe), None, {"probe": facts, "probe_lines": probe_lines, "row": probe}
+    from_baseline = bool(over and baseline is not None and baseline.get(f"{part}_lines")
+                         and baseline.get("F") is not None and baseline.get("memory_outline") is not None)
+    base = baseline if from_baseline else probe or run_profile(
+        f"{model}-{part}-probe", {model: counters[model]}, text, instruction, sizes=sizes(probe_lines))[model]
+    base_lines = baseline[f"{part}_lines"] if from_baseline else probe_lines
+    facts = {key: base.get(key) for key in PROBE_FACTS if base.get(key) is not None}
+    if base.get("refused") or base.get("F") is None:
+        return dict(base), None, {"probe": facts, "probe_lines": probe_lines, "row": base}
 
     def grown(lines):  # a mark's lines stand indented under its entry
         text = abracadabra(f"Nano {part}", lines)
         return tokens(indented(text) if part == "mark" else text)
 
-    limit = memory_limit(WINDOW, probe["F"])
+    limit = memory_limit(WINDOW, base["F"])
     tested = min(PROMISED_M, limit)  # M_test: the promise, or less beside a frame larger than 36 808 (r5)
-    rest = probe["memory_outline"] - grown(probe_lines)
+    rest = base["memory_outline"] - grown(base_lines)
     goal = limit + over if over else tested - MATURE_BAND // 2
-    lines = probe_lines
+    lines = base_lines
     while rest + grown(lines + 1) <= goal or (over and rest + grown(lines) < goal):
         lines += 1
     row = run_profile(f"{model}-{part}-{lines}", {model: counters[model]}, text, instruction, sizes=sizes(lines),
@@ -1063,7 +1127,8 @@ def fill_to_limit(counters, text, instruction, model, *, over=0, probe=None, pro
     measured = limit if row.get("F") is None else memory_limit(WINDOW, row["F"])
     row.update({f"{part}_lines": lines, "memory_expected": rest + grown(lines), "M_measured": measured,
                 "M_promised": PROMISED_M, "M_test": tested, "target": limit + over if over else tested})
-    return row, lines, {"probe": facts, "probe_lines": probe_lines, "probe_M": limit, "row": probe}
+    which = "baseline" if from_baseline else "probe"
+    return row, lines, {which: facts, f"{which}_lines": base_lines, f"{which}_M": limit, "row": base}
 
 
 def limit_problems(row, lines, model, label):
@@ -1140,8 +1205,15 @@ def main():
                 if framed.get("governance") is not None:
                     errors += [f"mature/{model}: {e}" for e in frame_problems(framed, model)]
                 # (г) The same profile with its memory over this frame's M(W) loses the guarantee: refused for its size, by
-                # its numbers (r6), or its work moved to a source (r11); any other refusal stops the lane (exit 2).
-                overflow = at_limit("overflow", model, over=OVERFLOW_MARGIN, probe=probe)[0]
+                # its numbers (r6), or its work moved to a source (r11); any other refusal stops the lane (exit 2). The
+                # control grows from the mature profile's own measured frame and lines, never the probe's: the probe's
+                # smaller profile holds a fuller Body Map, a smaller M(W) than the yielded frame the control seeds
+                # (11.12: both controls fit whole, Qwen 23 585 under its own M(W) 24 187); a mature profile that
+                # measured nothing falls back to the probe. The band keeps its probe: its margin is the round's own
+                # lines, not a frame's.
+                overflow = at_limit("overflow", model, over=OVERFLOW_MARGIN, probe=probe,
+                                    baseline=mature if mature.get("F") is not None
+                                    and mature.get("memory_outline") is not None else None)[0]
                 problems = fit_problems(overflow)
                 if args.negative_control == "overflow":
                     errors += [f"overflow/{model}: {e}" for e in problems]

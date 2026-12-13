@@ -155,8 +155,12 @@ test('an ACK keeps the server-confirmed cursor, not the requested revision', asy
     assert.equal(rows[0]._unread, true, 'revision 7 stays unread until a read covers it');
 });
 
-test('an observer view acknowledges no Project; its room stays unread', async () => {
+test('an observer view acknowledges no Project; its room stays unread', async (t) => {
     const view = await import('../modules/read_ahead.js?observer-project');
+    // An isolated module import still uses the process's sessionStorage on Node with Web Storage.
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: memoryStorage() });
+    t.after(() => previous ? Object.defineProperty(globalThis, 'sessionStorage', previous) : delete globalThis.sessionStorage);
     view.captureObserverMode({ href: 'http://127.0.0.1:8765/?observer=1' }, { state: null, replaceState() {} });
     const rows = [{ id: 'p1', visible_revision: 3, _unread: true }];
     const h = cursorHarness({ seen: { p1: 1 }, rows, view, answer: () => ({ project_seen_revision: { p1: 3 } }) });
@@ -324,11 +328,25 @@ const pageProfile = (proven, serving = proven ? PREVIEW_SCOPE : '') => ({ ws: { 
     isConnected: () => true, canShowSavedProfile: () => true }, document: { scope: PREVIEW_SCOPE },
     documentScope: doc => doc.scope, provenScope });
 
+// These polls stand for the owner's own view: an observer view moves no cursor (DESIGN
+// "Unread"), so a leaked observer mode would turn every expected POST into none and make the
+// negative cases pass for the wrong reason. Checked apart from the poll's own completion, so a
+// leak (#5282) and an unfinished request (#3804) fail with different messages.
+function assertOwnerReads() {
+    let observer;
+    try { observer = globalThis.sessionStorage?.getItem?.('ouroboros.observer') ?? null; } catch (err) {
+        observer = `unreadable: ${err}`;
+    }
+    assert.equal(readAhead.ownerReads(), true, `the test process reads as an observer: ${JSON.stringify({
+        node: process.version, sessionStorage: typeof globalThis.sessionStorage, observer })}`);
+}
+
 // A state snapshot that still shows the open room unread offers the read decision
 // again through the real renderProjectsNav → acknowledgeProjectAfterPaint path: a
 // failed POST is retried by the next poll even when the snapshot is unchanged, and
 // the retry still posts only a read (painted, shown, the reader at the newest message).
 function pollHarness({ read = true, hidden = false, failures = 1 } = {}) {
+    assertOwnerReads();
     const posts = [], refreshes = [];
     let failing = failures;
     const inst = {
@@ -340,6 +358,7 @@ function pollHarness({ read = true, hidden = false, failures = 1 } = {}) {
         state: { projectSeenRevision: {} }, navState: { activeProjectId: 'p1' },
         projectInstances: new Map([['p1', inst]]), projectPaintRequests: new Map(), projectReveals: new Map(),
         projectActivityIndex: null, knownProjectsJson: '', lastProjectRows: [], projectsNav: { unreadRows: () => [] }, rooms: { forget() {} },
+        document: { hidden: false },
         closeProjectPanel() {}, paintProjectsNav() {}, syncNavigationState() {}, patchProjectActivityMarkers() {},
         refreshSharedProjectSeen() {},
         fetchJson: async (_url, init = {}) => {
@@ -354,20 +373,42 @@ function pollHarness({ read = true, hidden = false, failures = 1 } = {}) {
         ${lift('renderProjectsNav')}
         globalThis.poll = () => renderProjectsNav([{ id: 'p1', name: 'P', chat_id: 9, lifecycle: 'active',
             visible_revision: 5 }], [9]);`, context);
-    const poll = async () => { context.poll(); for (let i = 0; i < 5; i++) await flush(); };
+    // One poll, awaited to its own end. renderProjectsNav registers the read request it starts for p1
+    // before it returns, and that request's promise settles only after the paint, the decision, any
+    // POST and the request's own cleanup; the old five event-loop turns only assumed the chain fits in
+    // them. What withheld #3804's first POST was not established. Resolves to whether this poll started
+    // a request of its own: a poll that must not read starts none, and there is then nothing to wait for.
+    const poll = async () => {
+        const before = context.projectPaintRequests.get('p1');
+        context.poll();
+        const request = context.projectPaintRequests.get('p1');
+        const started = request !== undefined && request !== before;
+        if (started) await request.promise;
+        return started;
+    };
     return { context, posts, refreshes, poll, unread: () => context.lastProjectRows[0]?._unread };
 }
 
+test('a late state poll while the window is hidden makes no Project history read or credit', async () => {
+    const h = pollHarness({ failures: 0 });
+    h.context.document.hidden = true;  // the Project itself remains mounted and selected
+    assert.equal(await h.poll(), false, 'a hidden window starts no read');
+    assert.deepEqual([h.refreshes, h.posts, h.unread()], [[], [], true]);
+    h.context.document.hidden = false;
+    assert.equal(await h.poll(), true, 'the shown window starts the read');
+    assert.deepEqual([h.refreshes, h.posts, h.unread()], [[5], [{ p1: 5 }], false]);
+});
+
 test('a failed read acknowledgement is retried by the next unchanged state poll', async () => {
     const h = pollHarness();
-    await h.poll();
+    assert.equal(await h.poll(), true, 'the unread open room starts a read');
     assert.deepEqual(h.posts, [{ p1: 5 }], 'the reader at the newest message is acknowledged');
     assert.equal(h.unread(), true, 'the failed POST leaves the room unread');
-    await h.poll();
+    assert.equal(await h.poll(), true, 'the room still unread starts the read again');
     assert.deepEqual(h.posts, [{ p1: 5 }, { p1: 5 }], 'the same snapshot retries the same revision');
     assert.equal(h.context.state.projectSeenRevision.p1, 5);
     assert.equal(h.unread(), false, 'the confirmed cursor clears the dot');
-    await h.poll();
+    assert.equal(await h.poll(), false, 'a read room starts no read');
     assert.equal(h.posts.length, 2, 'a read room posts nothing more');
 });
 
@@ -376,7 +417,10 @@ for (const [name, options, refreshes] of [
     ['that is hidden', { hidden: true }, 0],
 ]) test(`state polls never acknowledge a room ${name}`, async () => {
     const h = pollHarness({ ...options, failures: 0 });
-    for (let i = 0; i < 3; i++) await h.poll();
+    const started = [];
+    for (let i = 0; i < 3; i++) started.push(await h.poll());
+    // A shown room starts its read on every poll and decides not to acknowledge; a hidden one starts none.
+    assert.deepEqual(started, Array(3).fill(refreshes > 0));
     assert.deepEqual(h.posts, [], 'retrying the decision is not acknowledging');
     assert.equal(h.refreshes.length, refreshes, 'a shown room re-reads through the existing receipt; a hidden one does nothing');
     assert.equal(h.unread(), true);

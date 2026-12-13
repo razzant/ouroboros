@@ -9,6 +9,28 @@ from dataclasses import asdict, replace
 from ouroboros.contracts.realtime import RealtimeSetupError
 
 
+def prepare_turn_step(agent, task, step, *args):
+    """Attribute connector call preparation failures here, not after voice dispatch."""
+    try:
+        return step(*args)
+    except Exception as exc:
+        turn = getattr(agent, "_realtime_turn", None)
+        if task.get("_presence_turn"):
+            from ouroboros.presence_call import raise_call_preparation_failure
+
+            raise_call_preparation_failure(turn, task, exc)
+        raise
+
+
+def refuse_call_authority(agent, task, refusal):
+    """A connector call refused for an unavailable authority source fails its start; other turns answer it."""
+    code = refusal.get("reason_code")
+    if task.get("_presence_turn") and code == "authority_source_unavailable":
+        from ouroboros.presence_call import raise_call_preparation_failure
+
+        raise_call_preparation_failure(getattr(agent, "_realtime_turn", None), task, None, refused=code)
+
+
 def recovery_refusal(task, turn):
     """A persisted transport intent cannot recreate its process-local authority."""
     request = (task.get("metadata") or {}).get("execution_transport")

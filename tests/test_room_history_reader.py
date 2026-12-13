@@ -1100,8 +1100,9 @@ def test_live_lane_rows_share_one_nonblocking_queue_lease(tmp_path, monkeypatch)
         assert not lock.held
         return [{"activity_id": "inline", "chat_id": 1}]
 
-    def presence(_root, *, availability, listed):
+    def presence(_root, *, availability, listed, authors):
         assert not lock.held
+        assert authors is None, "the live lane read pre-probes no authors; Presence observes its own fallback"
         assert listed == {"inline", "carried"}
         return []
 

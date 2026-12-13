@@ -554,6 +554,9 @@ class Txn:
             "json_extract(extra, '$.cache_write_tokens_invalid') AS cache_write_tokens_invalid, "
             "json_extract(extra, '$.service_tier') AS service_tier, "
             "json_type(extra, '$.provider_reported_cost_only')='true' AS provider_reported_cost_only, "
+            "json_extract(extra, '$.manual_tariff') AS manual_tariff, "
+            "json_extract(extra, '$.cost_evidence.tariff_pricing.unpriced') AS tariff_unpriced, "
+            "json_extract(extra, '$.provider_receipt_binding.endpoint') AS receipt_endpoint, "
             "CASE WHEN COALESCE(json_type(extra, '$.processing'), 'null')='null' THEN 1 ELSE "
             "json_extract(extra, '$.processing.observed')='standard' AND json_array_length(extra, '$.processing.observedNative')=1 "
             "AND json_extract(extra, '$.processing.observedNative[0]')='default' END AS base_router_processing, "
@@ -848,6 +851,18 @@ def _header_tier(path: pathlib.Path) -> Optional[str]:
     return _core.header_tier(path, _APPLICATION_ID)
 
 
+def _store_io(action, *args, before_transaction=False, **kwargs):
+    try:
+        return action(*args, **kwargs)
+    except _core.StoreBusy as exc:
+        error = UsageLockUnavailable(str(exc), reason=exc.reason)
+        if before_transaction:
+            error.rollback_confirmed = True
+        raise error from exc
+    except sqlite3.Error as exc:
+        raise _typed(exc) from exc
+
+
 def hand_off(root: pathlib.Path | str) -> bool:
     """``store.hand_off`` for the money store: a WAL file is checkpointed into DELETE mode."""
     path = pathlib.Path(root) / STORE_REL
@@ -856,10 +871,7 @@ def hand_off(root: pathlib.Path | str) -> bool:
     tier = _header_tier(path)
     if tier is None:
         raise UsageLedgerCorrupt(f"usage store unreadable at handoff: {path}")
-    try:
-        _core.prepare_handoff(path, tier, wait_sec=USAGE_LOCK_TIMEOUT_SEC)
-    except _core.StoreBusy as exc:
-        raise UsageLockUnavailable(str(exc), reason=exc.reason) from exc
+    _store_io(_core.prepare_handoff, path, tier, wait_sec=USAGE_LOCK_TIMEOUT_SEC)
     return True
 
 
@@ -899,7 +911,7 @@ def store_tier(root: pathlib.Path, *, wait_sec: float, migrate: bool = True, rem
     if cached is not None and identity is not None and cached[0] == identity:
         return cached[1]
     if cached is not None:
-        forget(root)
+        forget(root, before_transaction=True)
     lock = _process_lock(path)
     if not lock.acquire(timeout=max(0.0, _remaining_wait(wait_sec, remaining_sec))):
         error = UsageLockUnavailable("usage store migration in progress", reason="contention")
@@ -927,7 +939,8 @@ def _stored_meta(path: pathlib.Path, tier: str, wait_sec: float, *, remaining_se
             stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name,
                                             timeout_sec=_remaining_wait(wait_sec, remaining_sec), stale_sec=90.0))
         if path.name == STORE_REL.name:
-            conn = stack.enter_context(_core.connection(path, tier, wait_sec=_remaining_wait(wait_sec, remaining_sec), opener=_connect))
+            conn = _store_io(stack.enter_context, _core.connection(path, tier, opener=_connect,
+                             wait_sec=_remaining_wait(wait_sec, remaining_sec)), before_transaction=True)
         else:  # retired copies must be closed before abandonment can rename them back
             conn = stack.enter_context(contextlib.closing(_connect(path, tier, wait_sec=_remaining_wait(wait_sec, remaining_sec))))
         if remaining_sec is not None:
@@ -974,12 +987,12 @@ def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SE
         if tier == TIER_NAME:
             stack.enter_context(_named_lock(root, LOCK_REL.name,
                                             timeout_sec=_remaining_wait(timeout_sec, remaining_sec), stale_sec=90.0))
-        conn = stack.enter_context(_core.connection(root / STORE_REL, tier,
-                                                    wait_sec=_remaining_wait(timeout_sec, remaining_sec), opener=_connect))
+        conn = _store_io(stack.enter_context, _core.connection(root / STORE_REL, tier, opener=_connect,
+                         wait_sec=_remaining_wait(timeout_sec, remaining_sec)), before_transaction=True)
         if remaining_sec is not None:
             conn.execute(f"PRAGMA busy_timeout = {int(_remaining_wait(timeout_sec, remaining_sec) * 1000)}")
         txn = Txn(conn, root, write=write)
-        handoff = False
+        handoff = completed = False
         try:  # the enforced tier's COMMIT waits for readers to drain
             with _core.transaction(conn, write=write, finish=txn.commit,
                                    commit_wait_sec=USAGE_LOCK_TIMEOUT_SEC if tier == TIER_ENFORCED else None):
@@ -988,21 +1001,16 @@ def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SE
                     raise UsageExportInProgress(f"usage store is being exported for a switch; writes and inspections "
                                                 f"are refused until it completes or is abandoned: {root / STORE_REL}")
                 yield txn
-            handoff = handoff or txn._handoff
+            handoff, completed = handoff or txn._handoff, True
         except sqlite3.Error as exc:
             raise _typed(exc) from exc
         finally:
             if handoff:
-                stack.close()
-                with _named_lock(root, LOCK_REL.name, timeout_sec=timeout_sec, stale_sec=90.0) \
-                        if tier == TIER_NAME else contextlib.nullcontext():
-                    try:
-                        _core.prepare_handoff(root / STORE_REL, tier, wait_sec=timeout_sec)
-                    except _core.StoreBusy as exc:
-                        raise UsageLockUnavailable(str(exc), reason=exc.reason) from exc
-                    except sqlite3.Error as exc:
-                        raise _typed(exc) from exc
-
+                with _core.handoff_outcome(completed=completed, write=write), contextlib.ExitStack() as locks:
+                    stack.close()
+                    if tier == TIER_NAME:
+                        locks.enter_context(_named_lock(root, LOCK_REL.name, timeout_sec=timeout_sec, stale_sec=90.0))
+                    _store_io(_core.prepare_handoff, root / STORE_REL, tier, wait_sec=timeout_sec)
 
     if txn._receipt_tasks:
         from ouroboros.swarm_receipt import usage_changed
@@ -1585,7 +1593,7 @@ def abandon_export(root: pathlib.Path | str, *, retired_as: Optional[str] = None
     return moved
 
 
-def forget(root: pathlib.Path | str) -> None:
+def forget(root: pathlib.Path | str, *, before_transaction: bool = False) -> None:
     """Close this process's cached connections and readiness memo (tests, export)."""
-    _core.close_connections(pathlib.Path(root) / STORE_REL)
+    _store_io(_core.close_connections, pathlib.Path(root) / STORE_REL, before_transaction=before_transaction)
     _READY.pop(str(pathlib.Path(root) / STORE_REL), None)

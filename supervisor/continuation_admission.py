@@ -233,14 +233,29 @@ def _publication_unconfirmed(drive_root: Any, members: Any) -> bool:
         for lane in ("pending", "running") for row in document.get(lane) or ())
 
 
-def _root_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
-    """A root episode's stored result, ``{}`` when it has none; a row of another task or of a child proves no lineage."""
+def _stored_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
     from ouroboros.task_results import load_task_result
 
-    row = load_task_result(drive_root, task_id, strict=True) or {}
+    return load_task_result(drive_root, task_id, strict=True) or {}
+
+
+def _checked_root(row: Dict[str, Any], task_id: str) -> Dict[str, Any]:
+    """A root episode's stored result, ``{}`` when it has none; a row of another task or of a child proves no lineage."""
     if row and (row.get("task_id") != task_id or row.get("parent_task_id")):
         raise ValueError("unverified Continue root")
     return row
+
+
+def _root_result(drive_root: Any, task_id: str) -> Dict[str, Any]:
+    return _checked_root(_stored_result(drive_root, task_id), task_id)
+
+
+def _delegated_child_episode(row: Dict[str, Any], task_id: str) -> bool:
+    """This task's own row is a delegated child's: it continues no root, so its account is itself alone. A child row
+    that names a continuation is not this case and still has to prove itself as a root."""
+    metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    return (bool(row.get("parent_task_id")) and row.get("task_id") == task_id
+            and not row.get("continuation_admission") and not metadata.get("continuation"))
 
 
 def _durable_admission(parent: Dict[str, Any], child: Dict[str, Any], predecessor: str) -> Optional[Dict[str, Any]]:
@@ -266,13 +281,17 @@ def continuation_ancestry(drive_root: Any, task_id: str, gaps: Optional[list] = 
     names it and is marked admitted, never by one merely prepared. A hop that cannot be proved (an unreadable
     result, a claim naming another task, a mismatched receipt) ends the walk at the last proved episode; ``gaps``,
     when given, receives that episode when a read or check failed there (the lineage behind it is then unproven,
-    not absent). The walk's answer is the same either way.
+    not absent). The walk's answer is the same either way. A delegated child's own row ends the walk at the child
+    with no gap: it continues nothing, which is the true answer, not an unread lineage.
     """
     from ouroboros.owner_continue import continued_by_binding
 
     chain = [str(task_id or "")]
     try:
-        row = _root_result(drive_root, chain[0])
+        row = _stored_result(drive_root, chain[0])
+        if _delegated_child_episode(row, chain[0]):
+            return tuple(chain)
+        row = _checked_root(row, chain[0])
         while True:
             hint = (row.get("metadata") or {}).get("continuation") if isinstance(row.get("metadata"), dict) else None
             hint = hint if isinstance(hint, dict) else {}

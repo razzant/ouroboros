@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -103,7 +104,7 @@ def test_fake_scanner_two_pass_classification_env_and_neutral_projection(
 
     assert result.status == "findings"
     assert result.engine == "betterleaks"
-    assert result.version == "1.8.1"
+    assert result.version == "1.10.1"
     assert result.ruleset_sha256 == hashlib.sha256(b"resolved fake ruleset\n").hexdigest()
     assert len(result.scan_contract_sha256) == 64
     assert result.blocker_count == 1
@@ -162,6 +163,24 @@ def test_fake_scanner_two_pass_classification_env_and_neutral_projection(
         "skill_publish_scanner_ruleset",
         "skill_publish_scanner_detect",
     }
+
+
+def test_host_config_supplies_prior_path_prefilter_over_default_rules():
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        tomllib = pytest.importorskip("tomli")
+
+    parsed = tomllib.loads(scanner._HOST_CONFIG_BYTES.decode("ascii"))
+
+    assert set(parsed) == {"title", "prefilter", "extend"}
+    assert parsed["extend"] == {"useDefault": True}
+    assert parsed["prefilter"] == scanner._PRIOR_PATH_PREFILTER.decode("ascii")
+    patterns = re.findall(r"`([^`]*)`", parsed["prefilter"])
+    assert len(patterns) == 25
+    assert r"(?:^|/)(?:deno\.lock|npm-shrinkwrap\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$" in patterns
+    assert r"bun\.lock" not in parsed["prefilter"]
+    assert scanner._HOST_CONFIG_SHA256 == hashlib.sha256(scanner._HOST_CONFIG_BYTES).hexdigest()
 
 
 def test_safe_finding_allowlist_discards_candidate_bearing_schema(tmp_path):
@@ -281,6 +300,11 @@ def test_clean_null_legacy_path_unknown_confidence_and_detector_sanitization(tmp
     clean = _scan(fake, tmp_path, {"clean.txt": b"ordinary\n"})
     assert clean.status == "clean"
     assert clean.findings == ()
+
+    fake.mode("report_null")
+    clean_null = _scan(fake, tmp_path, {"clean-null.txt": b"ordinary\n"})
+    assert clean_null.status == "clean"
+    assert clean_null.findings == ()
 
     fake.mode("report_legacy_path")
     legacy = _scan(

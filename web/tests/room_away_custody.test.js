@@ -7,13 +7,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createChatInstance } from '../modules/chat.js';
-import { createEarlyTextBubbles, createTextBubbles } from '../modules/chat_text_bubble.js';
-import { enhanceChatMarkdown } from '../modules/chat_markdown.js';
-import { isWindowText } from '../modules/chat_row_placement.js';
-import { createRoomRetirement, createWindowReturn, roomSocket } from '../modules/room_retire.js';
-import { installDesktopShellLinkInterceptor } from '../modules/ui_helpers.js';
+import { createRoomRetirement, roomSocket } from '../modules/room_retire.js';
 import { installDom, PREVIEW_SCOPE, restoreDom, roomKey, walkCard } from './chat_dom_fixture.js';
-import { installCardDom } from './helpers/card_dom.js';
 
 const ME = 'session-me';
 const TS = '2026-11-04T09:40:00Z';
@@ -84,13 +79,6 @@ function fixture({ detail = null, chatId = 7, observeDocument = false } = {}) {
         .flatMap((note) => note.children.filter((child) => child.tagName === 'BUTTON')).map((button) => button.textContent);
     return {
         instance, socket, rooms, messages, bubbleOf, actions, reads,
-        hide() { document.hidden = true; rooms.suspend(instance, true); },
-        show() { document.hidden = false; rooms.restore(instance); },
-        delayHistory() {
-            let deliver;
-            history = new Promise(resolve => { deliver = (messages, facts) => resolve({ messages, window: { complete: true }, ...facts }); });
-            return deliver;
-        },
         async send(text) {
             document.byId.get('chat-input').value = text;
             for (const fn of document.byId.get('chat-send').listeners.get('click')) fn();
@@ -225,341 +213,11 @@ test('a room away draws no status when another room\'s send is written; back, it
     } finally { f.close(); }
 });
 
-const speech = (chatId, n, content = 'old answer', extra = {}) => ({ role: 'assistant', chat_id: chatId,
+const speech = (chatId, n, content, extra = {}) => ({ role: 'assistant', chat_id: chatId,
     content, ts: TS, row_address: `row:${chatId}@${TS}#${String(n).padStart(12, '0')}`, ...extra });
 
-test('a delivered direct answer opens its ordinary link on return and keeps equal words during adoption', (t) => {
-    const { doc, win, restore } = installCardDom();
-    let disposeMarkdown;
-    t.after(() => { try { disposeMarkdown?.(); } finally { restore(); } });
-    const prior = { marked: globalThis.marked, DOMPurify: globalThis.DOMPurify, hljs: globalThis.hljs };
-    t.after(() => Object.assign(globalThis, prior));
-    const parser = {};
-    vm.runInNewContext(readFileSync(new URL('../marked.min.js', import.meta.url), 'utf8'), parser);
-    globalThis.marked = parser.marked;
-    // The home double records entry through the sanitizer, not the sanitizer's own behavior.
-    const sanitized = t.mock.fn(html => html);
-    globalThis.DOMPurify = { sanitize: sanitized };
-    // The card double implements compound selectors only. Supply the three code selectors used by Markdown.
-    const element = Object.getPrototypeOf(doc.body);
-    const select = element.querySelectorAll;
-    t.mock.method(element, 'querySelectorAll', function (selector) {
-        const insidePre = code => code.parentElement?.tagName === 'PRE';
-        if (selector === 'pre > code') return select.call(this, 'code').filter(insidePre);
-        if (selector === 'code:not(pre code)') return select.call(this, 'code').filter(code => !code.closest('pre'));
-        if (selector === '.md-code-block pre > code') {
-            return select.call(this, 'code').filter(code => insidePre(code) && code.closest('.md-code-block'));
-        }
-        return select.call(this, selector);
-    });
-    const create = doc.createElement;
-    doc.createElement = (tag) => {
-        const node = create(tag);
-        if (tag === 'template') Object.defineProperty(node, 'innerHTML', {
-            get: () => node.content.innerHTML, set: value => { node.content.innerHTML = value; },
-        });
-        if (tag === 'a') for (const attr of ['target', 'rel']) Object.defineProperty(node, attr, {
-            set: value => node.setAttribute(attr, value),
-        });
-        return node;
-    };
-    const opened = [];
-    win.pywebview = { api: { async open_external_url(url) { opened.push(url); return { ok: true }; } } };
-    doc.addEventListener = (...args) => doc.body.addEventListener(...args);
-    doc.removeEventListener = (...args) => doc.body.removeEventListener(...args);
-    installDesktopShellLinkInterceptor({ win, doc });
-
-    const feed = doc.createElement('main');
-    doc.body.append(feed);
-    const decorate = t.mock.fn();
-    const draw = createTextBubbles({ chatMedia: { attachCopyControl() {} }, replies: { decorate }, feed });
-    const early = createEarlyTextBubbles(feed, draw, node => feed.append(node), node => node.remove());
-    const target = 'https://docs.example.test/guide';
-    const frame = speech(1, 1, [`Read **these words** in the [guide](${target}).`, '',
-        '```js', 'answer()', '```', '', '```js', 'control()', '```'].join('\n'), { markdown: true, _is_direct_chat: true });
-    early.show([{ address: frame.row_address, text: frame.content, ts: frame.ts, markdown: frame.markdown }]);
-    const bubble = early.get(frame.row_address);
-    const body = bubble.querySelector('.message');
-    const link = body.querySelector('a[href]');
-    const selectedWord = body.querySelector('strong').firstChild;
-    const [selectedCode, otherCode] = body.querySelectorAll('code');
-    const selectedText = selectedCode.firstChild;
-    assert.ok(body.querySelector('.md-code-copy'));
-    assert.equal(bubble.dataset.windowWords, '', 'the provisional code Copy is hidden by the window-words rule');
-    assert.equal(link.getAttribute('href'), target);
-    assert.ok(sanitized.mock.calls.some(call => call.arguments[0].includes(target)));
-    assert.equal(link.click().defaultPrevented, true, 'the ordinary shell interceptor owns this link');
-    assert.deepEqual(opened, [target]);
-    assert.equal(body.hasAttribute('data-reply-body'), false);
-    assert.equal(bubble.dataset.historyId, undefined);
-    assert.equal(decorate.mock.callCount(), 0);
-
-    const saved = { ts: frame.ts, markdown: true, meta: {}, opts: { historyId: 'saved-direct', reply: frame,
-        evidenceRef: { href: '/api/tasks/test/evidence', label: 'Evidence' } } };
-    body.querySelector('strong').setAttribute('tabindex', '0'); // stand-in for the scroller's live enhancement
-    const adopted = draw(frame.content, 'assistant', { ...saved, existing: bubble }).bubble;
-    assert.equal(adopted.querySelector('.message'), body);
-    assert.equal(body.querySelector('a[href]'), link);
-    assert.equal(body.querySelector('strong').firstChild, selectedWord);
-    assert.equal(body.hasAttribute('data-reply-body'), true);
-    assert.equal(adopted.dataset.historyId, 'saved-direct');
-    doc.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: node => node === selectedCode }) });
-    const highlight = source => ({ value: `<span>${source}</span>` });
-    globalThis.hljs = { getLanguage: () => true, highlight, highlightAuto: highlight };
-    disposeMarkdown = enhanceChatMarkdown(adopted);
-    assert.equal(selectedCode.firstChild, selectedText, 'canonical enhancement must not detach the selected text');
-    assert.equal(otherCode.classList.contains('hljs'), true, 'an unselected block is still highlighted');
-    assert.equal(adopted.dataset.windowWords, undefined, 'normal Copy is offered after adoption');
-    assert.equal(decorate.mock.callCount(), 1);
-    assert.equal(link.click().defaultPrevented, true);
-    assert.deepEqual(opened, [target, target]);
-
-    // A second confirmed row corrects its early destination; a normal new bubble paints the same canonical route.
-    const next = { address: speech(1, 2).row_address, text: frame.content, ts: frame.ts, markdown: true };
-    early.delete(frame.row_address);
-    early.show([next]);
-    const canonical = frame.content.replace('/guide)', '/reference)');
-    const corrected = draw(canonical, 'assistant', { ...saved, existing: early.get(next.address) }).bubble;
-    const ordinary = draw(canonical, 'assistant', saved).bubble;
-    const canonicalHref = 'https://docs.example.test/reference';
-    for (const row of [corrected, ordinary]) {
-        assert.equal(row.querySelector('.message').querySelector('a[href]').getAttribute('href'), canonicalHref);
-    }
-    assert.ok(sanitized.mock.calls.some(call => call.arguments[0].includes(canonicalHref)));
-});
-
-for (const chatId of [1, 7]) test(`hidden follower ${chatId}: show words before HTTP, not a live conclusion or read`, async () => {
-    const f = fixture({ chatId });
-    try {
-        await f.instance.refreshHistory({ revision: 1 });
-        await settle();
-        const deliver = f.delayHistory();
-        const legacy = speech(chatId, 1);
-        const sameMs = speech(chatId, 2);  // different saved row, identical words and milliseconds
-        const root = speech(chatId, 3, 'root answer', { task_id: 'root', root_task_id: 'root',
-            task_phase: 'finalizing', task_terminal_status: 'completed', delivery_id: 'final:root' });
-        const live = speech(chatId, 4, 'live speech from work', { task_id: 'root', root_task_id: 'root', system_type: 'proactive_message' });
-        const child = speech(chatId, 5, 'child belongs to a card', { task_id: 'child', root_task_id: 'root' });
-        const ambiguous = speech(chatId, 6, 'task without proved lineage', { task_id: 'unproved' });
-        const retry = speech(chatId, 7, 'physical retry answer', { task_id: 'retry', root_task_id: 'root',
-            delegation_role: 'root', task_phase: 'finalizing', task_terminal_status: 'completed', delivery_id: 'final:retry' });
-        const unprovedRetry = speech(chatId, 10, 'retry role unproved', { task_id: 'unproved-retry', root_task_id: 'root' });
-        const conflictingRetry = speech(chatId, 11, 'retry has a parent', { ...retry, content: 'retry has a parent',
-            task_id: 'nested-retry', parent_task_id: 'root', row_address: speech(chatId, 11).row_address });
-        const other = speech(19, 1, 'another room', { also_rooms: [chatId] });
-        const nodes = text => f.messages.children.filter(node => node.innerHTML.includes(text));
-
-        f.hide();
-        for (const frame of [sameMs, legacy, root, live, child, ambiguous, retry, unprovedRetry, conflictingRetry, other, legacy]) f.socket.fire('chat', frame);
-        assert.equal(nodes('old answer').length, 0, 'words never repaint the hidden feed');
-        f.show();
-        const early = nodes('old answer');
-        assert.equal(early.length, 2, 'different physical rows are not deduped by text or time');
-        assert.equal(nodes('root answer').length, 1);
-        assert.equal(nodes('live speech from work').length, 1);
-        assert.equal(nodes('child belongs to a card').length + nodes('another room').length, 0);
-        assert.equal(nodes('task without proved lineage').length, 0);
-        assert.equal(nodes(retry.content).length, 1, 'a host-marked root retry is standalone speech');
-        assert.equal(nodes(unprovedRetry.content).length + nodes(conflictingRetry.content).length, 0);
-        assert.equal(nodes(retry.content)[0].dataset.rowAddress, undefined, 'a retry gains no early Reply target');
-        assert.equal(early[0].dataset.historyId, undefined);
-        assert.equal(early[0].dataset.rowAddress, undefined, 'no Reply target until the row is confirmed');
-        assert.equal(early[0].querySelector('[data-reply-body]'), null);
-        assert.ok(!walkCard(f.messages, 'root'), 'early rendering does not give finalizing authority');
-        assert.ok(!walkCard(f.messages, 'retry'));
-
-        f.hide();
-        f.show();
-        assert.deepEqual(nodes('old answer'), early, 'an empty repeat return keeps the actual nodes');
-        f.hide();
-        const twin = { ...live, row_address: speech(chatId, 8).row_address, delivery_id: 'proactive:second' };
-        f.socket.fire('chat', twin);
-        const firstProactive = nodes(live.content)[0];
-        assert.equal(nodes(live.content).length, 1, 'no hidden paint');
-        f.show();
-        assert.deepEqual(nodes('old answer'), early, 'a return with new words keeps the old nodes too');
-        assert.equal(nodes(live.content)[0], firstProactive);
-        const secondProactive = nodes(live.content)[1];
-        assert.ok(secondProactive);
-        const visibleTwin = { ...live, row_address: speech(chatId, 9).row_address, delivery_id: 'proactive:third' };
-        f.socket.fire('chat', visibleTwin);
-        const visibleProactive = nodes(live.content).find(node => node.dataset.rowAddress === visibleTwin.row_address);
-        assert.ok(visibleProactive, 'a physically different equal live reply is not deduplicated');
-
-        const cmid = await f.send('a new question');
-        const sending = () => document.byId.get('chat-status').textContent;
-        assert.match(sending(), /Sending/);
-        f.socket.fire('chat', legacy);
-        assert.equal(nodes('old answer').length, 2);
-        assert.match(sending(), /Sending/, 'a delayed legacy repeat cannot settle a different send');
-
-        deliver([legacy, sameMs, root, live, twin, visibleTwin, retry].map((frame, index) => ({ ...frame, text: frame.content,
-            history_id: `row-${index}`, history_position: { source: 'chat', offset: index } })));
-        await settle();
-        assert.deepEqual(nodes('old answer').map(node => node.dataset.rowAddress), [legacy.row_address, sameMs.row_address]);
-        assert.deepEqual(nodes('old answer').map(node => node.dataset.historyId), ['row-0', 'row-1']);
-        assert.equal(nodes('old answer')[0], early[1], 'the stamped saved row moves the same early node into its canonical slot');
-        for (const [node, frame, index] of [[firstProactive, live, 3], [secondProactive, twin, 4], [visibleProactive, visibleTwin, 5]]) {
-            assert.equal(node.dataset.rowAddress, frame.row_address, 'each Reply retains the exact physical row');
-            assert.equal(node.dataset.historyId, `row-${index}`);
-        }
-        assert.equal(nodes(retry.content)[0].dataset.rowAddress, retry.row_address);
-        f.socket.fire('chat', legacy);
-        assert.match(sending(), /Sending/, 'an exact late repeat after canonical adoption is also not a live conclusion');
-        assert.equal(nodes('old answer').length, 2);
-        assert.ok(f.bubbleOf(cmid));
-    } finally { f.close(); }
-});
-
-test('window return declines overflow and loses its lease on a scope change or socket close', () => {
-    const socket = pageSocket();
-    const doc = { hidden: true, querySelector: () => ({ content: PREVIEW_SCOPE }) };
-    const lease = createWindowReturn({ socket, doc, chatId: 7, projectId: 'p1', accepts: () => true, knownChild: () => false });
-    for (const invalidate of [
-        () => { for (let n = 0; n < 13; n++) socket.fire('chat', speech(7, n)); },
-        () => socket.fire('chat', speech(7, 7, 'x'.repeat(32768))),
-        () => { socket.scope = '1111111111111111'; },
-        () => socket.fire('close'),
-        () => socket.fire('projects_changed', {}),
-    ]) {
-        doc.hidden = true;
-        socket.scope = PREVIEW_SCOPE;
-        lease.hold();
-        socket.fire('chat', speech(7, 88));
-        assert.equal(socket.listening('log'), 0);
-        invalidate();
-        doc.hidden = false;
-        assert.equal(lease.take(), null);
-        for (const event of ['chat', 'close', 'projects_changed']) assert.equal(socket.listening(event), 0, event);
-    }
-});
-
-test('window return leaves an older reading position alone and waits for canonical history', async () => {
-    const f = fixture();
-    try {
-        await f.instance.refreshHistory({ revision: 1 });
-        await settle();
-        const feed = f.messages;
-        feed.scrollHeight = 1200;
-        feed.scrollTop = 220;
-        for (const wheel of feed.listeners.get('wheel')) wheel({ type: 'wheel', target: feed, deltaY: -100, timeStamp: 1000 });
-        for (const scroll of feed.listeners.get('scroll')) scroll({ target: feed });
-        await settle();
-        const deliver = f.delayHistory();
-        const frame = speech(7, 1, 'new while reading earlier');
-        f.hide();
-        f.socket.fire('chat', frame);
-        f.show();
-        assert.equal(feed.scrollTop, 220);
-        assert.ok(feed.children.every(node => !node.innerHTML.includes(frame.content)));
-        deliver([{ ...frame, text: frame.content, history_id: 'reading-control-latest', history_position: { source: 'chat', offset: 1 } }]);
-        await settle();
-        assert.ok(feed.children.some(node => node.dataset.rowAddress === frame.row_address));
-        assert.equal(feed.scrollTop, 220, 'canonical arrival does not jump to the latest row');
-    } finally { f.close(); }
-});
-
-test('leaving the live edge disables early collection until this window sequence settles', () => {
-    const socket = pageSocket();
-    const doc = { hidden: true, querySelector: () => ({ content: PREVIEW_SCOPE }) };
-    const lease = createWindowReturn({ socket, doc, chatId: 7, projectId: 'p1', accepts: () => true, knownChild: () => false });
-    const hide = following => { doc.hidden = true; lease.hold(following); };
-    const show = (following = true) => { doc.hidden = false; return lease.take(following).map(row => row.text); };
-    hide(true); socket.fire('chat', speech(7, 1, 'first')); assert.deepEqual(show(), ['first']);
-    hide(false); socket.fire('chat', speech(7, 2, 'while reading')); assert.deepEqual(show(false), []);
-    hide(true); socket.fire('chat', speech(7, 3, 'after the gap')); assert.deepEqual(show(), []);
-    lease.drop();
-    hide(true); socket.fire('chat', speech(7, 4, 'fresh sequence')); assert.deepEqual(show(), ['fresh sequence']);
-    lease.drop();
-});
-
-const savedSpeech = (frame, offset) => ({ ...frame, text: frame.content, history_id: `saved-${offset}`,
-    history_position: { source: 'chat', offset } });
-
-for (const chatId of [1, 7]) test(`saved-only, early and live replies in one millisecond follow time before offsets (${chatId})`, async () => {
-    const f = fixture({ chatId });
-    try {
-        await f.instance.refreshHistory({ revision: 1 });
-        await settle();
-        const deliver = f.delayHistory();
-        const frames = [0, 1, 2].map(n => speech(chatId, n, `ordered words ${n}`, { ts: `2026-11-04T09:40:00.00000${n}Z` }));
-        const bubbles = () => f.messages.children.filter(node => node.innerHTML.includes('ordered words'));
-        f.hide(); f.socket.fire('chat', frames[1]); f.show();
-        f.socket.fire('chat', frames[2]);
-        const [early, live] = bubbles();
-        assert.ok(early && live && early !== live);
-        deliver(frames.map((frame, index) => savedSpeech(frame, [3, 1, 2][index])));
-        await settle();
-        const rows = bubbles();
-        assert.deepEqual(rows.map(node => node.dataset.historyOffset), ['3', '1', '2']);
-        assert.deepEqual(rows.map(node => node.dataset.rowAddress), frames.map(frame => frame.row_address));
-        assert.equal(rows[1], early);
-        assert.equal(rows[2], live);
-    } finally { f.close(); }
-});
-
-test('a redelivered early legacy row after project invalidation cannot settle a later send', async () => {
-    const f = fixture();
-    try {
-        await f.instance.refreshHistory({ revision: 1 });
-        await settle();
-        const deliver = f.delayHistory();
-        const frame = speech(7, 1, 'legacy words');
-        const rows = () => f.messages.children.filter(node => node.innerHTML.includes(frame.content));
-        f.hide(); f.socket.fire('chat', frame); f.show();
-        assert.equal(rows().length, 1);
-        f.socket.fire('projects_changed', { chat_id: 7 });
-        assert.equal(rows().length, 0);
-        const cmid = await f.send('newer pending question');
-        const status = () => document.byId.get('chat-status').textContent;
-        assert.match(status(), /Sending/);
-        f.socket.fire('chat', frame);
-        assert.match(status(), /Sending/);
-        assert.ok(f.bubbleOf(cmid));
-        assert.equal(rows().length, 1, 'the fresh ordinary visible delivery can still draw the words');
-        assert.equal(rows()[0].dataset.historyId, undefined);
-        deliver([savedSpeech(frame, 0)]);
-        await settle();
-        assert.equal(rows().length, 1);
-        assert.equal(rows()[0].dataset.historyId, 'saved-0');
-    } finally { f.close(); }
-});
-
-test('a second hide while reading back keeps the shown early words but no longer collects', async () => {
-    const f = fixture();
-    try {
-        await f.instance.refreshHistory({ revision: 1 });
-        await settle();
-        const deliver = f.delayHistory();
-        const early = speech(7, 1, 'the first return');
-        const later = speech(7, 2, 'the non-following hide');
-        const bubble = frame => f.messages.children.find(node => node.innerHTML.includes(frame.content));
-        f.hide(); f.socket.fire('chat', early); f.show();
-        const first = bubble(early);
-        assert.ok(first);
-        const feed = f.messages;
-        feed.scrollHeight = 1200;
-        feed.scrollTop = 220;
-        for (const wheel of feed.listeners.get('wheel')) wheel({ type: 'wheel', target: feed, deltaY: -100, timeStamp: 1000 });
-        for (const scroll of feed.listeners.get('scroll')) scroll({ target: feed });
-        await settle();
-        f.hide();
-        // This exceeds the batch limit only if the non-following hide kept collecting.
-        for (let n = 10; n < 23; n++) f.socket.fire('chat', speech(7, n));
-        f.socket.fire('chat', later);
-        f.show();
-        assert.equal(bubble(early), first, 'unrelated arrivals cannot evict already shown words');
-        assert.equal(bubble(later), undefined);
-        assert.equal(feed.scrollTop, 220);
-        deliver([savedSpeech(early, 0), savedSpeech(later, 1)]);
-        await settle();
-        assert.equal(bubble(early), first);
-        assert.equal(bubble(later).dataset.historyId, 'saved-1');
-    } finally { f.close(); }
-});
-
-// Only Main's actual shell resumes reading after it restores the room.
-function mainVisibility(f, unread) {
+// Main's actual shell listener (app.js) beside the room's own (chat.js), as one window change dispatches both.
+function mainVisibility(f) {
     const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
     const functions = ['mainOnScreen', 'enterMain', 'syncMainLifetime'].map(name =>
         source.match(new RegExp(`^function ${name}\\([^\\n]*\\{[\\s\\S]*?^}`, 'm'))[0]);
@@ -568,112 +226,35 @@ function mainVisibility(f, unread) {
     vm.runInNewContext([...functions, listener].join('\n'), {
         document: { get hidden() { return document.hidden; }, addEventListener(_type, fn) { change = fn; } },
         state: { activePage: 'chat' }, navState: { activeProjectId: null }, rooms: f.rooms, mainChat: f.instance,
-        projectInstances: new Map(), mainUnreadCount: () => unread,
-        acknowledgeMainAfterPaint: () => assert.fail('the window return leaves read credit to canonical history'),
+        projectInstances: new Map(), mainUnreadCount: () => 1, roomCoversMain: () => false, refreshProjectsNav() {},
+        acknowledgeMainAfterPaint: () => assert.fail('a window change offers no read of its own'),
     });
-    return hidden => { document.hidden = hidden; change(); };
+    return hidden => { document.hidden = hidden; change(); document.dispatchEvent({ type: 'visibilitychange' }); };
 }
 
-for (const [unread, back] of [[0, false], [2, false], [2, true]]) {
-    test(`Main's visibility change keeps collecting while resume waits (${unread} unread, reading back: ${back})`, async () => {
-        const f = fixture({ chatId: 1 });
-        try {
-            await f.instance.refreshHistory({ revision: 1 }); await settle();
-            const change = mainVisibility(f, unread), deliver = f.delayHistory();
-            const first = speech(1, 1, 'first hidden reply'), second = speech(1, 2, 'second hidden reply');
-            const bubble = frame => f.messages.children.find(node => node.innerHTML.includes(frame.content));
-            change(true); f.socket.fire('chat', first); change(false);
-            const kept = bubble(first);
-            assert.ok(kept);
-            await settle();  // Main's automatic resume now waits for HTTP
-            if (back) {
-                const feed = f.messages;
-                feed.scrollHeight = 1200; feed.scrollTop = 220;
-                for (const wheel of feed.listeners.get('wheel')) wheel({ type: 'wheel', target: feed, deltaY: -100, timeStamp: 1000 });
-                for (const scroll of feed.listeners.get('scroll')) scroll({ target: feed });
-            }
-            change(true); f.socket.fire('chat', second); change(false);
-            assert.equal(bubble(first), kept);
-            assert.equal(Boolean(bubble(second)), !back, 'only the human ends early collection');
-            if (back) assert.equal(f.messages.scrollTop, 220);
-            deliver([savedSpeech(first, 0), savedSpeech(second, 1)]); await settle();
-            assert.equal(bubble(second).dataset.rowAddress, second.row_address);
-        } finally { f.close(); }
-    });
-}
-
-for (const outcome of ['selection ends', 'focus ends', 'older adoption', 'registry revokes', 'complete miss', 'placement mismatch']) {
-    test(`retiring early words after history: ${outcome}`, async () => {
-        const f = fixture({ observeDocument: true });
-        try {
-            await f.instance.refreshHistory({ revision: 1 }); await settle();
-            const deliver = f.delayHistory(), early = speech(7, 1, 'the provisional words');
-            const bubble = () => f.messages.children.find(node => node.innerHTML.includes(early.content));
-            f.hide(); f.socket.fire('chat', early); f.show();
-            const row = bubble(), body = row.querySelector('.message');
-            const text = document.createTextNode(early.content);
-            body.append(text);  // the fixture's HTML parser doesn't create text nodes
-            const range = { startContainer: text, endContainer: text, startOffset: 0, endOffset: 3,
-                intersectsNode: node => node.contains(text) };
-            if (outcome === 'focus ends') document.activeElement = body;
-            else document.getSelection = () => ({ rangeCount: 1, isCollapsed: false, getRangeAt: () => range });
-
-            const owners = Array.from({ length: 150 }, (_, i) => savedSpeech(speech(7, i + 5, `owner text ${i}`,
-                { role: 'user', ts: '2026-11-04T09:41:00Z' }), i + 5));
-            const bounded = { has_more: true, page_cursor: 'present', next_cursor: 'older',
-                window: { complete: false, truncated_by: ['quota'] } };
-            const mismatch = outcome === 'placement mismatch', absent = outcome === 'complete miss';
-            deliver(mismatch ? [savedSpeech({ ...early, role: 'system', content: 'a canonical System row' }, 0), ...owners] : owners,
-                absent ? { has_more: false, page_cursor: 'present' } : bounded);
-            await settle();
-            if (mismatch || absent) {
-                assert.equal(bubble(), undefined, 'canonical disproof outranks the interaction');
-                if (mismatch) assert.ok(f.messages.children.some(node => node.dataset.rowAddress === early.row_address
-                    && node.classList.contains('system')));
-                return;
-            }
-            assert.equal(bubble(), row, 'bounded omission is not disproof');
-            assert.equal(text.parentNode, body);
-            assert.equal(row.dataset.historyId, undefined);
-            assert.equal(row.dataset.rowAddress, undefined);
-            assert.equal(body.hasAttribute('data-reply-body'), false);
-            if (outcome === 'registry revokes') f.socket.fire('projects_changed', { chat_id: 7 });
-            else if (outcome === 'older adoption') {
-                const older = f.delayHistory(), button = f.instance.page.querySelector('.chat-load-older-btn');
-                for (const click of button.listeners.get('click')) click();
-                older([savedSpeech(early, 0)], { has_more: false, page_cursor: 'older' });
-                await settle();
-                assert.equal(bubble(), row, 'an older exact row adopts, never duplicates');
-                assert.equal(row.dataset.rowAddress, early.row_address);
-                assert.equal(row.dataset.historyId, 'saved-0');
-                return;
-            } else {
-                document.getSelection = () => null; document.activeElement = null;
-                if (outcome === 'focus ends') {
-                    for (const release of f.messages.listeners.get('focusout') || []) release({ target: body });
-                } else document.dispatchEvent(new Event('selectionchange'));
-            }
-            await settle();
-            assert.equal(bubble(), undefined);
-        } finally { f.close(); }
-    });
-}
-
-test('only standalone local assistant words are eligible for window return', () => {
-    const known = id => id === 'known-child';
-    const root = { task_id: 'root', root_task_id: 'root' };
-    for (const [note, extra, eligible] of [
-        ['ordinary reply', {}, true], ['root speech', { ...root, system_type: 'proactive_message' }, true],
-        ['typed root final', { ...root, task_terminal_status: 'completed' }, true],
-        ['physical root retry', { ...root, task_id: 'retry', delegation_role: 'root' }, true],
-        ['owner', { role: 'user' }, false], ['System', { role: 'system' }, false],
-        ['progress', { is_progress: true }, false], ['narration', { narration: true }, false],
-        ['placed review', { ...root, card_row: 'reviews' }, false], ['task summary', { ...root, system_type: 'task_summary' }, false],
-        ['relay', { relay: {} }, false], ['origin projection', { origin_projected: true }, false],
-        ['media', { msg_type: 'photo' }, false], ['attachment', { attachments: [{}] }, false],
-        ['attachment placeholder', { text_placeholder: true }, false], ['connector attribution', { presence_contact: {} }, false],
-        ['child speech', { ...root, task_id: 'child', delegation_role: 'subagent', system_type: 'proactive_message' }, false],
-        ['known child', { task_id: 'known-child', root_task_id: 'known-child' }, false],
-        ['unproved root retry', { ...root, task_id: 'retry' }, false],
-    ]) assert.equal(isWindowText(speech(7, 1, 'some words', extra), known), eligible, note);
+// Owner 2026-12-10: a hidden window leaves the room shown in it live. Read back above the end, what arrives while
+// hidden is kept and lands the moment the window is shown, without moving the passage; the draft stays as typed.
+test('in a hidden window Main stays live and keeps a passage read above the end and its draft', async () => {
+    const f = fixture({ chatId: 1, observeDocument: true });
+    try {
+        await f.instance.refreshHistory({ revision: 1 }); await settle();
+        const change = mainVisibility(f), feed = f.messages, input = document.byId.get('chat-input');
+        // A long feed (the fixture otherwise sizes it by its few rows), read back above its end.
+        Object.defineProperty(feed, 'scrollHeight', { get: () => 1200, set() {} });
+        feed.clientHeight = 400; feed.scrollTop = 220;
+        for (const wheel of feed.listeners.get('wheel')) wheel({ type: 'wheel', target: feed, deltaY: -100, timeStamp: 1000 });
+        await settle();
+        input.value = 'half-typed';
+        change(true);
+        f.socket.fire('chat', speech(1, 1, 'arrived while the window was hidden'));
+        await settle();
+        const arrived = () => f.messages.children.some(node => node.innerHTML.includes('arrived while the window was hidden'));
+        assert.equal(f.instance.ws.paused, false, 'the room is not suspended');
+        assert.equal(arrived(), false, 'kept, not drawn while hidden');
+        change(false);
+        assert.ok(arrived(), 'drawn the moment the window is shown');
+        await settle();
+        assert.equal(feed.scrollTop, 220, 'shown again, the passage is where it was read');
+        assert.equal(input.value, 'half-typed');
+    } finally { f.close(); }
 });

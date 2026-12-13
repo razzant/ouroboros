@@ -211,21 +211,22 @@ def test_continue_admission_holds_while_the_predecessors_timed_out_call_still_ru
     assert not tool_holds(), "the settled call releases the hold; its result already exists"
 
 
-def test_evidence_packing_keeps_late_manifests_loose_and_the_source_readable(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer
+def test_a_late_settlement_of_a_packed_task_is_paired_and_its_payload_read_from_the_pack(tmp_path, monkeypatch):
     from ouroboros.late_tool_results import late_settlement, record_call_id
     from ouroboros.observability import call_manifest_path
+    from tests import _legacy_packs as legacy
 
     registry, slow = _timed_out(tmp_path, monkeypatch, task_id="packed-task")
     slow.release.set()
     settled = _settled(tmp_path / "logs")
     ref = settled["result_ref"]
+    legacy.as_an_earlier_body_wrote_it(tmp_path)  # the bodies an earlier body packed
     write_task_result(tmp_path, "packed-task", "completed", result="done")
     manifest = json.loads(call_manifest_path(tmp_path, "packed-task", ref["call_id"]).read_text(encoding="utf-8"))
     blob = manifest["redacted_projection_ref"]
     loose_blob = tmp_path / "observability" / "blobs" / f"{blob['sha256']}.{blob['kind']}.gz"
     assert loose_blob.is_file()
-    report = evidence_packer.run_pass(tmp_path)
+    report = legacy.pack_settled(tmp_path)
     assert report["packed"] >= 1 and not loose_blob.exists(), report
     timeout_id = record_call_id("tool_timeout", settled["invocation_id"])
     for call_id in (ref["call_id"], timeout_id):

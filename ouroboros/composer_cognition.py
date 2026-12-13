@@ -275,7 +275,8 @@ def model_choice_token(project_id: str, choice: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(said, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
 
 
-def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str, Any] | None = None) -> dict:
+def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str, Any] | None = None,
+                 settings: Mapping[str, Any] | None = None) -> dict:
     """The model and tier new work starts on in the named Project, or in the Main chat, as saved now, with the
     model's token; ``model_choice_copied`` beside a room's model its owner did not choose there. ``ValueError`` when the
     Project is unavailable. ``project``: its strict registry row where the caller's own read already holds it, so the
@@ -288,7 +289,7 @@ def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str,
         if project.get("id") != project_id or project.get("lifecycle") != PROJECT_ACTIVE:
             raise ValueError(f"Project {project_id!r} is unavailable")
     if project is None:
-        saved = main_chat_choice()
+        saved = main_chat_choice(settings)
     else:
         saved = {"model_choice": project_model_choice(project), "processing_choice": project_processing_choice(project)}
         if saved["model_choice"]["kind"] == "model" and not model_choice_binds(project):
@@ -296,6 +297,86 @@ def saved_choice(drive_root: Any, project_id: str = "", *, project: Mapping[str,
         if saved["processing_choice"] and project.get("processing_choice_copied") is True:
             saved["processing_choice_copied"] = True
     return {**saved, "choice_token": model_choice_token(project_id, saved["model_choice"])}
+
+
+class ModelChoiceChanged(ValueError):
+    """A message sent as new work named a saved model choice that is no longer the room's: refused before
+    anything was saved or handed over. ``reason_code`` is the typed fact a page acts on."""
+
+    reason_code = "model_choice_changed"
+
+
+def _room_saved_choice(root, chat_id: int, *, settings=None) -> dict:
+    from ouroboros.project_admission import reserved_project_for_chat
+
+    project = reserved_project_for_chat(root, chat_id) if chat_id != 1 else None
+    if project is not None and not project:
+        raise ValueError(f"Chat {chat_id!r} is not a room")
+    return saved_choice(root, str(project["id"]) if project else "", project=project, settings=settings)
+
+
+def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any, *, settings=None) -> dict | None:
+    """What a web message sent as new work starts on: the room's saved model and tier as this first acceptance reads
+    them, kept on the accepted row so every later reader takes the same answer. The frame only names the choice its
+    owner's pick was answered with (``composer_cognition.model_choice_token``): one that is no longer saved raises
+    ``ModelChoiceChanged``. ``None`` for a frame that asks for none, a slash command, and a Reply addressed to a
+    work (it reaches that work): none of them spends the choice."""
+    if not isinstance(token, str) or not token or text.startswith("/") or (isinstance(reply, dict) and "work_task_id" in reply):
+        return None
+    try:
+        saved = _room_saved_choice(root, chat_id, settings=settings)
+    except Exception as exc:
+        raise ModelChoiceChanged("The model for new work here could not be confirmed, so nothing was sent. "
+                                 "Check the model, then send again.") from exc
+    if saved["choice_token"] != token:
+        raise ModelChoiceChanged("The model for new work here was changed elsewhere before this message was saved. "
+                                 "Nothing was sent: check the model, then send again.")
+    # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
+    return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"],
+            **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}
+
+
+def accepted_web_choices(root, chat_id, text, reply, token, attachments, shown=None):
+    """The chat choice and attachment recipient share the first Send's route reading (not worker staging). An
+    original's recipient is also the model the window showed at Send (``shown``): another, or none, withholds it."""
+    if text.startswith("/") or (isinstance(reply, dict) and "work_task_id" in reply):
+        return None, None  # an addressed work's acting route is not the chat's choice
+    from ouroboros.tools.vision_media import chosen_media_route, media_uploads
+
+    if not media_uploads(attachments):
+        return new_work_choice(root, chat_id, text, reply, token), None
+    from ouroboros.route_choice import live_route_scope, route_settings_view
+
+    with live_route_scope() as read:
+        view = route_settings_view()
+        settings = view[0] if view and view[0] else None
+        assigned = new_work_choice(root, chat_id, text, reply, token, settings=settings)
+        if view is None:
+            return assigned, None  # no current route was confirmed from an unreadable Settings document
+        try:
+            saved = assigned or _room_saved_choice(root, chat_id, settings=settings)
+            return assigned, _as_shown(chosen_media_route(saved["model_choice"], read=read), shown)
+        except (OSError, ValueError, RuntimeError):
+            return assigned, None  # unavailable route means no native original, not a lost message
+
+
+def _as_shown(pin, shown):
+    """``pin`` when the window showed its model and that model's recipient at Send, else why the original is
+    withheld. The recipient is the host's opaque word for the destination (``vision_media.media_recipient_witness``,
+    published in ``/api/state``): the same model name on another endpoint, key or account is another recipient."""
+    if not isinstance(pin, dict) or not pin.get("model"):
+        return pin
+    from ouroboros.tools.vision_media import media_recipient_witness
+
+    said = str(shown.get("model") or "") if isinstance(shown, dict) and shown.get("use_local") is not True else ""
+    if said != pin["model"]:
+        return {"none": (f"the window showed {said or 'no model'} when it was sent, and the room's model is now "
+                         f"{pin['model']}")}
+    witness = str(shown.get("witness") or "")
+    if witness and witness == media_recipient_witness(pin):
+        return pin
+    return {"none": (f"the connection of {said} the window showed when it was sent was "
+                     f"{'not confirmed' if not witness else 'another'} (endpoint, key or account)")}
 
 
 def read_room(drive_root: Any, project_id: str = "", *, unregistered: bool = False) -> Mapping[str, Any] | None:

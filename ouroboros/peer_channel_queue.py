@@ -60,9 +60,9 @@ def _canonical_root(root: Any) -> str:
 
 
 def _queued_dir(root: Any, link_id: str) -> pathlib.Path:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    return peer_links.token_path(root, link_id).parent / "queued"
+    return peer_link_store.token_path(root, link_id).parent / "queued"
 
 
 def _queued_path(root: Any, link_id: str, letter_id: str) -> pathlib.Path:
@@ -76,22 +76,23 @@ def record_queued_message(
     retry_post: bool = False, control_required: bool = False, fresh_approval: bool = True,
 ) -> dict[str, Any]:
     """Persist one intent before waking its server. A fresh approval changes only its speech facts, never its age."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.utils import json_update_lock
 
     path, now = _queued_path(root, link_id, letter_id), utc_now_iso()
     try:
-        with json_update_lock(peer_links.registry_path(root)):
-            row = peer_links.read_registry(root)["links"].get(link_id)
+        with json_update_lock(peer_link_store.registry_path(root)):
+            row = peer_link_store.read_registry(root)["links"].get(link_id)
             if (not isinstance(row, dict) or row.get("revoked_at")
                     or str(row.get("peer_install_id") or "") != account_id):
-                raise peer_links.PeerLinkError("peer_link_unavailable", "the link changed; nothing was sent", 409)
+                raise peer_link_store.PeerLinkError("peer_link_unavailable", "the link changed; nothing was sent", 409)
             old = queued_message(root, link_id, letter_id)
             channel = str(row.get("transport") or "url") == _TRANSPORT_CHANNEL
             if old is not None:
                 if (old.get("account_id"), old.get("place_id"), old.get("text"), old.get("reply_to")) != (
                         account_id, place_id, text, reply_to):
-                    raise peer_links.PeerLinkError("queued_identity_mismatch", "different queued letter identity", 409)
+                    raise peer_link_store.PeerLinkError("queued_identity_mismatch",
+                                                        "different queued letter identity", 409)
             if old is not None and (channel or old.get("pending", True)):
                 record = old
                 if fresh_approval:
@@ -102,7 +103,8 @@ def record_queued_message(
                 record = old
             else:
                 old = old or {}
-                sent = peer_links.sending_record(root, link_id, letter_id) or {} if retry_post and not channel else {}
+                sent = (peer_link_store.sending_record(root, link_id, letter_id) or {}
+                        if retry_post and not channel else {})
                 record = {
                     "letter_id": letter_id, "link_id": link_id, "place_id": place_id, "account_id": account_id,
                     "text": text, "reply_to": reply_to, "origin": dict(origin), "root_task_id": root_task_id,
@@ -116,7 +118,8 @@ def record_queued_message(
                 atomic_write_json(path, record, fsync=True)
                 path.with_suffix(".parked").unlink(missing_ok=True)
     except OSError as exc:
-        raise peer_links.PeerLinkError("peer_links_unreadable", f"the queued message could not be saved: {exc}", 503) from exc
+        raise peer_link_store.PeerLinkError(
+            "peer_links_unreadable", f"the queued message could not be saved: {exc}", 503) from exc
     if wake:
         trigger_link_flush(root, link_id)
     return record
@@ -124,10 +127,10 @@ def record_queued_message(
 
 def _write_queue_outcome(root: Any, link_id: str, letter_id: str, seen: tuple, outcome: dict, *,
                          observed_retry: int, park: bool = False) -> bool:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.utils import json_update_lock
 
-    with json_update_lock(peer_links.registry_path(root)):
+    with json_update_lock(peer_link_store.registry_path(root)):
         if queued_version(root, link_id, letter_id) != seen:
             return False  # a new approval or revoke won
         path = _queued_path(root, link_id, letter_id)
@@ -152,7 +155,7 @@ def _write_queue_outcome(root: Any, link_id: str, letter_id: str, seen: tuple, o
 
 
 def queued_message(root: Any, link_id: str, letter_id: str) -> dict[str, Any] | None:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     active = _queued_path(root, link_id, letter_id)
     for path in (active.with_suffix(".parked"), active, active.with_suffix(".parked")):
@@ -161,18 +164,19 @@ def queued_message(root: Any, link_id: str, letter_id: str) -> dict[str, Any] | 
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as exc:
-            raise peer_links.PeerLinkError(
+            raise peer_link_store.PeerLinkError(
                 "peer_links_unreadable", f"the queued message {path.name} cannot be read now: {exc}", 503,
             ) from exc
         if not isinstance(row, dict) or row.get("letter_id") != letter_id:
-            raise peer_links.PeerLinkError("peer_links_unreadable", f"the queued message {path.name} needs repair", 503)
+            raise peer_link_store.PeerLinkError(
+                "peer_links_unreadable", f"the queued message {path.name} needs repair", 503)
         return row
     return None
 
 
 def queued_version(root: Any, link_id: str, letter_id: str) -> tuple | None:
     """Exact file version of a queued message (inode, mtime_ns, size, sha256) for compare-and-delete."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     path = _queued_path(root, link_id, letter_id)
     try:
@@ -183,7 +187,7 @@ def queued_version(root: Any, link_id: str, letter_id: str) -> tuple | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise peer_links.PeerLinkError(
+        raise peer_link_store.PeerLinkError(
             "peer_links_unreadable", f"the queued message {path.name} cannot be read now: {exc}", 503,
         ) from exc
     return st.st_ino, st.st_mtime_ns, st.st_size, hashlib.sha256(data).hexdigest()
@@ -192,10 +196,10 @@ def queued_version(root: Any, link_id: str, letter_id: str) -> tuple | None:
 def settle_queued_message(root: Any, link_id: str, letter_id: str, *, seen: tuple | None = None,
                           wire_terminal: bool = False) -> bool:
     """Compare and retire, without forgetting an unsettled letter's wait."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.utils import json_update_lock
 
-    with json_update_lock(peer_links.registry_path(root)):
+    with json_update_lock(peer_link_store.registry_path(root)):
         if seen is not None and queued_version(root, link_id, letter_id) != seen:
             return False
         _queued_path(root, link_id, letter_id).unlink(missing_ok=True)
@@ -208,10 +212,10 @@ def settle_queued_message(root: Any, link_id: str, letter_id: str, *, seen: tupl
 
 def queued_messages(root: Any, link_id: str = "") -> list[tuple[str, dict[str, Any]]]:
     """``(link_id, record)`` of every queued tool message waiting for a channel, oldest first."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     found: list[tuple[str, str, dict[str, Any]]] = []
-    links = peer_links.read_registry(root)["links"]
+    links = peer_link_store.read_registry(root)["links"]
     target_ids = ([link_id] if link_id in links else []) if link_id else list(links)
     for lid in target_ids:
         folder = _queued_dir(root, lid)
@@ -363,7 +367,7 @@ def retire_link_waits(root: Any, link_id: str) -> None:
 
 def deadline(root: Any, lid: str, letter_id: str, sending: Mapping[str, Any]) -> tuple[bool, float | None, float]:
     """Observable deadline of one letter. An in-process unpersisted deadline never grants a send."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     key = (_canonical_root(root), lid, letter_id)
     with _FLUSHING_LOCK:
@@ -374,7 +378,7 @@ def deadline(root: Any, lid: str, letter_id: str, sending: Mapping[str, Any]) ->
     else:
         wall, mono, step = memory
         at = max(at, wall)
-        if step and not peer_links.set_sending_deadline(root, lid, letter_id, at, step):
+        if step and not peer_link_store.set_sending_deadline(root, lid, letter_id, at, step):
             return False, None, at
         wait = max(at - time.time(), wall - time.time(), mono - time.monotonic())
         with _FLUSHING_LOCK:
@@ -391,14 +395,14 @@ def delay_letter(root: Any, lid: str, letter_id: str, record: Mapping[str, Any],
                  receiver_wait: float, place_id: str, account_id: str, task_id: str, text: str,
                  automatic: bool = True) -> tuple[float | None, float]:
     """Keep one deadline on the addressed envelope; a failed write parks only this letter."""
-    from ouroboros import peer_links, peer_replies
+    from ouroboros import peer_link_store, peer_replies
     from ouroboros.place_reply import record_notice
 
     delays, _maximum = peer_replies.follow_up_schedule() if automatic else ((), 0.0)
     step = int(record.get("retry_step") or 0)
     delay = max(float(receiver_wait), delays[min(step, len(delays) - 1)] if delays else 0.0)
     at, mono = time.time() + delay, time.monotonic() + delay
-    saved = peer_links.set_sending_deadline(root, lid, letter_id, at, step + 1)
+    saved = peer_link_store.set_sending_deadline(root, lid, letter_id, at, step + 1)
     key = (_canonical_root(root), lid, letter_id)
     with _FLUSHING_LOCK:
         if _FLUSHING_LINKS.get(key[:2], {}).get("revoked"):
@@ -581,7 +585,7 @@ def _observe_terminal(root: Any, link_id: str, account_id: str, letter_id: str) 
 
 def _retry_observation(root: Any, lid: str, *, after: int | None = None) -> int:
     """Order retry observations across workers and the server without depending on clock resolution."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     def observe(registry: dict) -> int:
         link = registry["links"].get(lid)
@@ -596,16 +600,16 @@ def _retry_observation(root: Any, lid: str, *, after: int | None = None) -> int:
         return ordinal
 
     try:
-        return (observe(peer_links.read_registry(root)) if after is None
-                else peer_links.update_registry(root, observe))
-    except (ValueError, peer_links.PeerLinkError):
+        return (observe(peer_link_store.read_registry(root)) if after is None
+                else peer_link_store.update_registry(root, observe))
+    except (ValueError, peer_link_store.PeerLinkError):
         log.warning("could not coordinate a retry observation for link %s", lid, exc_info=True)
         return 0
 
 
 def _observe_pass(root: pathlib.Path, lid: str, letter_id: str, initial: dict, *, until: float,
                   requested_retry: int | None = None) -> dict:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     while True:
         try:
@@ -621,7 +625,7 @@ def _observe_pass(root: pathlib.Path, lid: str, letter_id: str, initial: dict, *
             left = until - time.monotonic()
             if left <= 0:
                 return _pending_outcome()
-        except peer_links.PeerLinkError:
+        except peer_link_store.PeerLinkError:
             return {"state": "pending", "code": "delivery_pending",
                     "message": "the server accepted the letter, but its current queue record cannot be read"}
         time.sleep(min(0.05, left))
@@ -643,7 +647,7 @@ def submit_tool_message(root: Any, lid: str, letter_id: str, *, place_id: str, a
                         root_task_id: str, retry: bool, control_required: bool = False,
                         retry_envelope: Mapping[str, Any] | None = None) -> dict:
     """Enqueue, then observe: a worker can never run the physical submission rail."""
-    from ouroboros import peer_links, peer_replies
+    from ouroboros import peer_link_store, peer_replies
 
     until = time.monotonic() + _OUTCOME_WAIT_SEC
     root = pathlib.Path(root)
@@ -678,9 +682,10 @@ def submit_tool_message(root: Any, lid: str, letter_id: str, *, place_id: str, a
                                     coverage_kind=coverage_kind, root_task_id=root_task_id, wake=False,
                                     retry_post=retry or repeat, control_required=control_required,
                                     fresh_approval=not retry)
-    except peer_links.PeerLinkError as exc:
-        kept = peer_links.retain_unsent_envelope(root, lid, letter_id, place_id=place_id, account_id=account_id, text=text,
-                                reply_to=reply_to, origin=dict(origin)) if exc.code == "peer_links_unreadable" else False
+    except peer_link_store.PeerLinkError as exc:
+        kept = peer_link_store.retain_unsent_envelope(
+            root, lid, letter_id, place_id=place_id, account_id=account_id, text=text, reply_to=reply_to,
+            origin=dict(origin)) if exc.code == "peer_links_unreadable" else False
         return {"state": "queue_failed", "code": exc.code, "message": str(exc), "envelope_retained": kept}
     if not row.get("pending", True):
         return dict(row.get("last_outcome") or _pending_outcome())
@@ -691,61 +696,61 @@ def submit_tool_message(root: Any, lid: str, letter_id: str, *, place_id: str, a
 
 def matching_queued(root: Any, link_id: str, *, producer: str, text: str, reply_to: str) -> bool:
     """A matching pending tool letter is handled by the queue pass, never reported under a new output id."""
-    from ouroboros import peer_links, peer_replies
+    from ouroboros import peer_link_store, peer_replies
 
     if not producer:
         return False
     try:
         row = queued_message(root, link_id, peer_replies.message_letter_id(link_id, producer, reply_to, text))
         return row is not None and bool(row.get("pending", True))
-    except (peer_links.PeerLinkError, OSError):
+    except (peer_link_store.PeerLinkError, OSError):
         return True
 
 
 def is_parked_queue_name(name: str) -> bool:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    return bool(name.endswith(".parked") and peer_links._RECEIPT_NAME.fullmatch(name[:-7] + ".json"))
+    return bool(name.endswith(".parked") and peer_link_store._RECEIPT_NAME.fullmatch(name[:-7] + ".json"))
 
 
 def _retire_parked(root: Any, link_id: str, path: pathlib.Path, task_id: str) -> None:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.utils import json_update_lock
 
     try:
-        with json_update_lock(peer_links.registry_path(root)):
+        with json_update_lock(peer_link_store.registry_path(root)):
             row = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(row, dict) and str((row.get("origin") or {}).get("task_id") or "") == task_id:
                 path.with_suffix(".json").unlink(missing_ok=True)
                 path.unlink()
-    except (KeyError, OSError, ValueError, peer_links.PeerLinkError):
+    except (KeyError, OSError, ValueError, peer_link_store.PeerLinkError):
         return
 
 
 def retire_parked_messages(root: Any, task_id: str) -> None:
     """No active pass reads these retry-only rows; retire this producer's at its proved end."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    for lid in peer_links.read_registry(root)["links"]:
+    for lid in peer_link_store.read_registry(root)["links"]:
         for path in _queued_dir(root, lid).glob("*.parked"):
             if is_parked_queue_name(path.name):
                 _retire_parked(root, lid, path, task_id)
 
 
 def _active_queue_entry(path: pathlib.Path) -> bool:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    return bool(peer_links._RECEIPT_NAME.fullmatch(path.name) and not path.with_suffix(".parked").exists())
+    return bool(peer_link_store._RECEIPT_NAME.fullmatch(path.name) and not path.with_suffix(".parked").exists())
 
 
 def _dir_has_receipt_files(folder: pathlib.Path, *, queue: bool = False, if_unreadable: bool = False) -> bool:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     try:
         with os.scandir(folder) as entries:
             if queue:
                 return any(_active_queue_entry(pathlib.Path(entry.path)) for entry in entries)
-            return any(peer_links._RECEIPT_NAME.fullmatch(entry.name) for entry in entries)
+            return any(peer_link_store._RECEIPT_NAME.fullmatch(entry.name) for entry in entries)
     except FileNotFoundError:
         return False
     except OSError:
@@ -753,25 +758,25 @@ def _dir_has_receipt_files(folder: pathlib.Path, *, queue: bool = False, if_unre
 
 
 def _has_pending_files_for_link(root: pathlib.Path, link_id: str, *, if_unreadable: bool = False) -> bool:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    base = peer_links.token_path(root, link_id).parent
+    base = peer_link_store.token_path(root, link_id).parent
     return (_dir_has_receipt_files(base / "queued", queue=True, if_unreadable=if_unreadable)
             or _dir_has_receipt_files(base / "owed", if_unreadable=if_unreadable))
 
 
 def wake_for_task_control(root: Any, *, task_id: str = "") -> None:
     """Wake links with queued messages after an applicable task control changes."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     if in_worker_process():
         _emit_worker_link_wake(root)
         return
     try:
-        for lid in peer_links.read_registry(root)["links"]:
+        for lid in peer_link_store.read_registry(root)["links"]:
             if _dir_has_receipt_files(_queued_dir(root, lid), queue=True):
                 trigger_link_flush(root, lid)
-    except (peer_links.PeerLinkError, OSError):
+    except (peer_link_store.PeerLinkError, OSError):
         log.debug("peer wake after control %s failed", task_id, exc_info=True)
 
 
@@ -811,14 +816,14 @@ def outgoing_switch_hold(root: Any) -> tuple[str, str] | None:
 
 
 def _delivery_pass(root: pathlib.Path, lid: str, *, results: dict | None = None) -> float | None:
-    from ouroboros import peer_links, peer_replies
+    from ouroboros import peer_link_store, peer_replies
     from ouroboros.install_identity import acting_as
 
     with acting_as(root):
         observed_retry = _retry_observation(root, lid)
         hold = outgoing_switch_hold(root)
         queued = queued_messages(root, lid)
-        refs = peer_links.owed_refs(root, lid) if hold is None or hold[0] == "switch_unreadable" else ()
+        refs = peer_link_store.owed_refs(root, lid) if hold is None or hold[0] == "switch_unreadable" else ()
         waits = []
         for _, row in queued:
             try:

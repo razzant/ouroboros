@@ -4,30 +4,34 @@ A session (``tests/fixtures/feed_sessions/*.json``) is what reaches a room's fee
 then its events in order: openings, replies arriving, history reads held and released, photos loading, the window's
 width and height, the phone keyboard, wheel, keys and touch. Its rows are synthetic, never live data. ``rooms`` maps
 ``main`` or a Project's key to its ``rows`` (``Stand.rows``) and ``unread``; each event names one action and its
-value: ``open``, ``arrive`` (``words``, ``role``), ``wheel`` / ``swipe`` (px, + toward the end), ``key``, ``image``,
+value: ``open``, ``arrive`` (``words``, ``role``), ``wheel`` / ``swipe`` (px, + toward the end; a wheel turns in
+``steps`` ``every`` ms, and the photo it names, ``image``, arrives after its step ``at``), ``key``, ``image``,
 ``viewport`` ([w, h]), ``drag`` (a handle, px), ``keyboard`` (visible height, null: down), ``older``, ``quote``,
 ``hold`` (``latest`` | ``older`` | ``after``), ``release``, ``latest`` (↓), ``pause`` (ms); ``expect`` (``following`` |
 ``reading``) names what the reader is doing after it when the rules alone do not say.
 On a Project opening, ``hold_open_history`` delays the history response to test what the page marks before it lands.
-``reply_in_view`` says whether an entire line of the newest reply should be readable after the step; ``buried_unread``
+``reply_in_view`` says whether an entire line of the newest reply should be readable after the step; ``reads_words``
+that the read band's top then crosses a line of text (the words read are the place); ``buried_unread``
 requires its row to be outside the read band and that Project revision to remain uncredited, including late receipts.
 
 The stand serves the production page (``web/index.html``, no runtime) and answers each ``/api/chat/history`` read with
 the real endpoint over a dialogue store built from the session, so cursors, coverage and the newest arrival are the
 server's own; the shell's other reads get quiet answers, the socket is a stand-in the player pushes frames into, and a
-photo's bytes wait for the session's ``image`` event. The page samples a Project's view when it dispatches a read
-write; the stand keeps that sample when delivery advances the room's cursor. A room can change between dispatch,
-delivery and the settled frame. Time is real: no fake clock, no replaced animation frames.
+photo's bytes wait for the session's ``image`` event (or the wheel's that names it). The page samples a Project's view
+when it dispatches a read write; the stand keeps that sample when delivery advances the room's cursor. A room can change
+between dispatch, delivery and the settled frame. Time is real: no fake clock, no replaced animation frames.
 
 After every event the player reads the feed (``FACTS``) and ``Reader`` checks the rules of docs/DESIGN.md the event
 touches: a room first opens at its newest message, an unread one on its newest arrival, and is read once its newest
 reply is shown, never before (a room not shown is never read while another is, so a reply there leaves it unread and
 marked in the list; a read room loses the mark); a return finds it as left; a quote lands on its row; the live edge
 follows replies while a passage being read stays put through replies, older pages, photos, width, height and the
-keyboard; a late picture grows away from the place read (up out of view when it starts above the band, so its bottom
-and the passage after it stay; down when read); a gesture moves the text by its own way, as far as it went;
-↓ reaches the retained end at once. The checks hold for every engine, the WebKit without
-scroll anchoring that the macOS window runs too (``overflow-anchor: none``).
+keyboard (the words read where the band's top crosses a line of text, however a width wraps it; else the row at the
+band's top); a late picture grows away from the place read (up out of view when it starts above the band, so its bottom
+and the passage after it stay; down when read); a gesture moves the text by its own way, as far as it went, and
+exactly so when a picture above the passage arrives while the wheel moves it; ↓ reaches the retained end at once. The
+checks hold for every engine: the feed opts out of the engine's scroll anchoring (style.css), so the page holds the place
+itself whether an engine anchors or not.
 """
 from __future__ import annotations
 
@@ -49,6 +53,7 @@ START = datetime(2026, 11, 1, 9, 0, tzinfo=timezone.utc)
 WORDS = ('the', 'reply', 'reads', 'history', 'passage', 'owner', 'room', 'feed', 'width', 'keeps', 'place', 'newest',
          'message', 'older', 'page', 'lands', 'while', 'reading', 'scrolls', 'wheel', 'photo', 'below', 'above', 'line')
 TOLERANCE = 2  # px: a passage that stays may move by subpixel rounding, never by a line
+READER_MOVES = ('open', 'wheel', 'swipe', 'key', 'quote', 'latest')  # what the reader moves to reads anew
 LIVE_EDGE = 48  # px: a gesture toward the end that stops this close to it follows (chat_reading_position.js nearBottom)
 PHOTO_HOLD = 120  # s: a held photo's bytes wait at most this long for its event (its picture is checked to wait)
 RECEIPT_VIEW_HEADER = 'X-Feed-Receipt-View'
@@ -139,8 +144,9 @@ class Stand:
             self.seen[key] = revision - (1 if room.get('unread') else 0)
 
     def rows(self, key: str, spec: dict) -> list[dict]:
-        """A row spec's rows: ``count`` replies (or the owner's, ``role``) of ``words`` [low, high]; a ``photo`` of
-        ``height`` px whose bytes wait for its ``image`` event; a ``reply`` quoting the room's row number ``to``."""
+        """A row spec's rows: ``count`` replies (or the owner's, ``role``) of ``words`` [low, high], each ending with an
+        inline Markdown link of the text ``link`` when given (one long mixed paragraph); a ``photo`` of ``height`` px whose
+        bytes wait for its ``image`` event; a ``reply`` quoting the room's row number ``to``."""
         if 'photo' in spec:
             self.photos[spec['photo']] = threading.Event()
             self.photo_heights[spec['photo']] = spec.get('height', 360)
@@ -156,7 +162,8 @@ class Stand:
             return [{'direction': 'out', 'text': text, 'reply_to': reference_from_row(target)}]
         low, high = spec.get('words', [24, 80])
         direction = 'in' if spec.get('role') == 'owner' else 'out'
-        return [{'direction': direction, 'text': words(self.minute + index, low + (index * 37) % (high - low + 1))}
+        link = f' [{spec["link"]}](https://example.invalid/source)' if spec.get('link') else ''
+        return [{'direction': direction, 'text': words(self.minute + index, low + (index * 37) % (high - low + 1)) + link}
                 for index in range(spec.get('count', 1))]
 
     def _next_timestamp(self) -> str:
@@ -488,20 +495,15 @@ INIT = """((targets) => {
     };
 })""".replace('READ_BAND', READ_BAND).replace('TEXT_VIEW', TEXT_VIEW).replace('RECEIPT_VIEW_HEADER', RECEIPT_VIEW_HEADER)
 
-# The macOS window's WebKit (WKWebView, macOS 26) has no scroll anchoring: this engine mode removes it from the feeds.
-NO_ANCHOR = """(() => {
-    const style = document.createElement('style');
-    style.textContent = '#chat-messages, .chat-messages { overflow-anchor: none !important; }';
-    (document.head || document.documentElement).append(style);
-})()"""
-
 # The room's feed as the reader sees it, in the page's coordinates: the read band between the bar's reach and the
-# composer (project_read_state.js readBand), the row at its top, the row read before (``place``, by its identity), a
+# composer (project_read_state.js readBand), the row at its top, the row read before (``place``, by its identity), the
+# words read where the band's top crosses a line of text in that row (``word``) and where the words read before lie now
+# (``wordThen``, by a token the page keeps), a
 # message named by its words (``named``: an unread room's newest arrival, a quote's target), a photo's picture named
 # by its caption (``picture``: whether it still loads, its row and the row after it), whether the newest reply's row
 # intersects the band and which lines are readable, the live edge, the newest row, ↓ and duplicated rows. A row is a keyed bubble, or the
 # keyed item inside an unkeyed one (a photo's).
-FACTS = """([sel, place, words, reply, photo]) => {
+FACTS = """([sel, place, words, reply, photo, read]) => {
     const feed = document.querySelector(sel);
     if (!feed || !feed.getClientRects().length) return null;
     const page = feed.parentElement, band = window.__feedBand(feed);
@@ -517,6 +519,33 @@ FACTS = """([sel, place, words, reply, photo]) => {
     };
     const first = rows.find(node => node.getBoundingClientRect().bottom > top + 1);
     const held = place && rows.find(node => id(node) === place);
+    // The words read: in a block of text begun above the band's top and reaching past it, the character the engine's
+    // caret finds just below that top at the block's left 16 px in (where the reading owner looks,
+    // chat_reading_position.js wordAt).
+    const tokens = window.__feedWords ??= [];
+    const caret = (x, y) => {
+        const hit = document.caretPositionFromPoint?.(x, y) || document.caretRangeFromPoint?.(x, y);
+        const node = hit?.offsetNode || hit?.startContainer, at = hit?.offset ?? hit?.startOffset;
+        return node?.nodeType === 3 && node.length ? {node, at: Math.min(at, node.length - 1)} : null;
+    };
+    const glyph = ({node, at}) => {
+        const range = document.createRange();
+        range.setStart(node, at); range.setEnd(node, at + 1);
+        return range.getBoundingClientRect();
+    };
+    let word = null;
+    const start = first && caret((first.querySelector('.message') || first).getBoundingClientRect().left + 2, top + 1);
+    let block = start && first.contains(start.node) ? start.node.parentElement : null;
+    while (block && getComputedStyle(block).display === 'inline') block = block.parentElement;
+    const line = block?.getBoundingClientRect();
+    if (line && line.top < top && line.bottom > top + 1) {
+        const found = caret(line.left + Math.min(16, line.width / 2), top + 1);
+        if (found && block.contains(found.node)) {
+            word = {id: tokens.push(found) - 1, y: glyph(found).top, text: found.node.data.slice(found.at, found.at + 24)};
+        }
+    }
+    const then = Number.isInteger(read) ? tokens[read] : null;
+    const wordThen = then?.node.isConnected ? {y: glyph(then).top} : null;
     // A message by its words: its keyed bubble, or the keyed item in an unkeyed one (a photo's), the row a landing aims at.
     const bubble = text => {
         const node = text && [...feed.querySelectorAll('.chat-bubble')].find(item => item.querySelector('.message')?.textContent.includes(text));
@@ -537,7 +566,7 @@ FACTS = """([sel, place, words, reply, photo]) => {
     const twice = [...count(rows.map(id)), ...count(texts)].filter(([, n]) => n > 1).map(([key]) => key);
     return {scrollTop: feed.scrollTop, scrollHeight: feed.scrollHeight, clientHeight: feed.clientHeight,
         gap: feed.scrollHeight - feed.scrollTop - feed.clientHeight, band,
-        first: first ? at(first) : null, place: held ? at(held) : null, named: named ? at(named) : null,
+        first: first ? at(first) : null, place: held ? at(held) : null, word, wordThen, named: named ? at(named) : null,
         picture: img ? {top: img.top - top, bottom: img.bottom - top, height: img.height, loading: !image.complete,
             row: own ? id(own) : null, next: after ? at(after) : null} : null,
         replyShown: replyView.shown, replyView,
@@ -547,19 +576,20 @@ FACTS = """([sel, place, words, reply, photo]) => {
         reads: window.__feedReads?.done || 0, inflight: window.__feedReads?.inflight || 0};
 }"""
 
-# A feed at rest: its scroll box and size unchanged for eight frames, no history read in flight (unless one is held
-# on purpose) and no width still moving. Real frames: the engine's own animation clock.
+# A feed at rest: its scroll box and size unchanged for eight frames, no take-back still drawn (the reading owner writes
+# it into the scroll once the feed's motion ends), no history read in flight (unless one is held on purpose) and no
+# width still moving. Real frames: the engine's own animation clock.
 REST = """([sel, held]) => new Promise((done, fail) => {
     let last = '', still = 0;
     const deadline = performance.now() + 20000;
     const tick = () => {
         const feed = document.querySelector(sel);
-        const reads = window.__feedReads?.inflight || 0;
+        const reads = window.__feedReads?.inflight || 0, drawn = feed?.style.getPropertyValue('--feed-owed');
         const now = !feed ? 'none' : [feed.scrollTop, feed.scrollHeight, feed.clientHeight,
-            feed.hasAttribute('data-resizing'), held ? 0 : reads].join('|');
+            feed.hasAttribute('data-resizing'), held ? 0 : reads, drawn].join('|');
         still = now === last ? still + 1 : 0;
         last = now;
-        if (feed && still >= 8 && !feed.hasAttribute('data-resizing') && (held || !reads)) return done(still);
+        if (feed && still >= 8 && !feed.hasAttribute('data-resizing') && !drawn && (held || !reads)) return done(still);
         if (performance.now() > deadline) return fail(new Error(`the feed ${sel} never rested: ${now}`));
         requestAnimationFrame(tick);
     };
@@ -590,7 +620,9 @@ class Reader:
         return after['gap'] <= TOLERANCE and bool(after['newest'] and after['newest']['shown'])
 
     def kept(self, room: str, after: dict) -> tuple[bool, str]:
-        """The row that was at the read band's top is where it was, by its identity, within subpixel rounding."""
+        """The passage read is where it was, within subpixel rounding: the words read where the read band's top crossed
+        a line of text (a width wraps anew what lies above them in their row, never them: DESIGN "Resizing"), else the
+        row that was at the band's top, by its identity."""
         place, now = self.place.get(room), after.get('place')
         if not place:
             return False, 'no row read was recorded before this event (a stand error)'
@@ -598,6 +630,10 @@ class Reader:
             return False, f'the row read ({place["id"]}) is gone from the feed'
         # On the screen: when a phone keyboard rises or falls the room's height and its composer's air change, the text
         # read must not move.
+        word, then = place.get('word'), after.get('wordThen')
+        if word and then:
+            moved = then['y'] - word['y']
+            return abs(moved) <= TOLERANCE, f'the words read in {place["id"]} ({word["text"]!r}) moved {moved:+.1f}px on the screen'
         moved = now['y'] - place['y']
         return abs(moved) <= TOLERANCE, f'the row read ({place["id"]}) moved {moved:+.1f}px on the screen'
 
@@ -622,6 +658,49 @@ class Reader:
         self.note('image: a picture above the passage grows up out of view' if above else 'image: a picture read grows down',
                   abs(moved) <= TOLERANCE, after, f'its {"bottom" if above else "top"} moved {moved:+.1f}px')
 
+    def key_growth(self, event: dict, after: dict, pair: dict):
+        """A row above the line read grows while the key still animates its page: the line travels by the key's own way.
+        The same key runs twice alone from the same place, the matched controls, then with the growth, which must land
+        between that run's first and last step of the engine's own (a scroll the app's own write makes is none), or the
+        run tested nothing and the check fails. No frame draws the line back, and at rest the line stands where the key
+        alone took it, within what the two runs alone differ by: a write that stops the page (WebKit) or a growth left
+        in view leaves it short by more."""
+        alone, again, grown = pair.get('alone'), pair.get('again'), pair.get('grown')
+        if not (alone and again and grown):
+            self.note('key: the same key ran alone twice and with a growth (a stand error)', False, after, json.dumps(pair))
+            return
+        way = -1 if event['key'] in ('PageUp', 'ArrowUp', 'Home') else 1
+        travel = {name: way * (run['start']['y'] - run['end']['y']) for name, run in pair.items()}
+        own = min(grown['writes'], default=None)
+        steps = [time for time in grown['scrolls'] if own is None or time < own]
+        self.note('key: the row grows that much between the first and the last step of the key\'s own in that run '
+                  '(else the run tested nothing)',
+                  grown['grown'] >= event['grow'] - TOLERANCE and grown['grownAt'] is not None
+                  and bool(steps) and steps[0] <= grown['grownAt'] < steps[-1], after,
+                  f'grew {grown["grown"]:.0f}px at {grown["grownAt"]}ms; the key\'s steps {steps[:1]}..{steps[-1:]}ms, '
+                  f'the app\'s first write at {own}ms')
+        self.note('key: alone, the key moves the feed by the engine\'s animation, the app writing nothing',
+                  not alone['writes'] and not again['writes'], after, f'writes {alone["writes"]}, {again["writes"]}')
+        starts = [run['start']['y'] for run in (alone, again, grown)]
+        self.note('key: the reader is back where the key started (else a stand error)',
+                  max(starts) - min(starts) <= TOLERANCE, after, f'the line at {starts} px')
+        # A page is as tall as the feed above the composer: every run starts from one height of each, and the key alone
+        # really pages (at least half the feed), or the runs compare different keys.
+        heights = [(run['start'].get('feed'), run['start'].get('composer')) for run in (alone, again, grown)]
+        self.note('key: every run starts with the same feed and composer heights (else a stand error)',
+                  heights.count(heights[0]) == 3 and None not in heights[0], after, f'feed and composer {heights}')
+        self.note('key: the key alone pages the line at least half the feed (else a stand error)',
+                  min(travel['alone'], travel['again']) >= (alone['start'].get('feed') or 0) / 2 > 0, after,
+                  f'alone {travel["alone"]:.0f}px and {travel["again"]:.0f}px in a feed of {alone["start"].get("feed")}px')
+        for name, run in pair.items():
+            back = max((way * (later - before) for before, later in zip(run['ys'], run['ys'][1:])), default=0)
+            self.note(f'key: no frame draws the line read back ({name})', back <= TOLERANCE and len(run['ys']) > 2,
+                      after, f'{back:+.1f}px back over {len(run["ys"])} frames')
+        low, high = sorted((travel['alone'], travel['again']))
+        self.note('key: a row growing above takes nothing from the key\'s way and adds nothing',
+                  low - TOLERANCE <= travel['grown'] <= high + TOLERANCE, after,
+                  f'alone {low:.0f} to {high:.0f}px, with {grown["grown"]:.0f}px grown {travel["grown"]:.0f}px')
+
     def receipts(self, receipts: list[dict], facts: dict | None):
         """A POST earned in the shown room may arrive late. Its reply must intersect the band at dispatch."""
         for receipt in receipts:
@@ -637,11 +716,15 @@ class Reader:
         named = after.get('named')
         return bool(named) and -TOLERANCE <= named['top'] <= after['band']['height'] - min(24, named['height'])
 
-    def settle(self, room: str, after: dict, edge: float = TOLERANCE):
+    def settle(self, room: str, after: dict, edge: float = TOLERANCE, kind: str = ''):
         """What the reader is doing once an event has settled: following when the feed rests at its live edge (a
-        gesture toward the end that stops within the app's live edge, 48 px, follows: wheel, swipe or key)."""
+        gesture toward the end that stops within the app's live edge, 48 px, follows: wheel, swipe or key). The words
+        read stay those the reader last moved to while the app keeps them (a wrap moves the line they begin)."""
         self.mode[room] = 'following' if after['gap'] <= edge else 'reading'
-        self.place[room] = dict(after['first']) if after.get('first') else None
+        was, then, word = self.place.get(room) or {}, after.get('wordThen'), after.get('word')
+        if kind not in READER_MOVES and was.get('word') and then and abs(then['y'] - was['word']['y']) <= TOLERANCE:
+            word = was['word']
+        self.place[room] = {**after['first'], 'word': word} if after.get('first') else None
 
     def check(self, event: dict, before: dict | None, after: dict | None, extra: dict | None = None):
         kind = next(iter(event))
@@ -662,9 +745,9 @@ class Reader:
             self.note('the buried revision stays unread at the jump', (extra or {}).get('read') is False,
                       after, f'{room}: {revision}')
         self.receipts((extra or {}).get('receipts', []), after)
-        if kind == 'image':  # its bytes come with this event: a picture loaded before (a hold run out) compares nothing
+        if 'image' in event:  # its bytes come with the event: a picture loaded before (a hold run out) compares nothing
             was = (before or {}).get('picture')
-            self.note('image: the picture still loads until its event (else a stand error)',
+            self.note(f'{kind}: the picture still loads until its event (else a stand error)',
                       bool(was and was['loading']), before or after, f'picture {was}')
         away = (extra or {}).get('away')
         if away:  # a reply in a Project room not shown
@@ -690,6 +773,9 @@ class Reader:
             readable = after['replyView']['readable'] > 0
             self.note('the fixture puts the newest reply where intended', event['reply_in_view'] == readable,
                       after, f'reply lines {after["replyView"]}')
+        if 'reads_words' in event:
+            self.note("the fixture puts the read band's top where intended", event['reads_words'] == bool(after.get('word')),
+                      after, f'the words read {after.get("word")}')
         toward_end = (kind in ('wheel', 'swipe') and event[kind] > 0
                       or kind == 'key' and event['key'] in ('PageDown', 'End'))
         edge = LIVE_EDGE if toward_end else TOLERANCE
@@ -744,6 +830,26 @@ class Reader:
                 self.note(f'{kind}: the text travels by the gesture, never a jump',
                           travelled * delta >= -TOLERANCE and abs(travelled) <= reach, after,
                           f'the row read travelled {travelled:+.0f}px for a gesture of {delta}')
+                if kind == 'wheel' and 'image' in event:
+                    # A photo above the passage that arrives while the wheel moves it adds nothing to the gesture and
+                    # takes nothing from it: the row read travels exactly the wheel's way. The fixture keeps the
+                    # picture above the band and the passage off both edges, where the wheel itself would stop short.
+                    was, pic, step = before.get('picture'), after.get('picture'), (extra or {}).get('loaded_at_step')
+                    self.note('wheel: the picture arrives while the wheel still moves (else a stand error)',
+                              step is not None, after, f'{extra}')
+                    self.note('wheel: the picture grows above the band, the passage off the edges (a fixture error)',
+                              bool(was and pic and max(was['bottom'], pic['bottom']) < -TOLERANCE
+                                   and pic['height'] > was['height'] + TOLERANCE)
+                              and not at_edge and after['scrollTop'] > 0 and after['gap'] > TOLERANCE,
+                              after, f'picture {was} -> {pic}')
+                    self.note('wheel: a picture arriving above moves the text by the wheel, exactly',
+                              abs(travelled - delta) <= TOLERANCE, after,
+                              f'the row read travelled {travelled:+.1f}px for a wheel of {delta}')
+            elif kind == 'wheel' and 'image' in event:
+                self.note('wheel: a picture arriving above moves the text by the wheel, exactly', False, after,
+                          f'no row read to follow ({place and place["id"]} is now {now})')
+            if kind == 'key' and 'grow' in event:
+                self.key_growth(event, after, (extra or {}).get('key_pair') or {})
         elif kind == 'quote':
             self.note('quote: a quote lands on the row it quotes', self.landed(after), after,
                       f'the quoted row at {after.get("named")}')
@@ -753,7 +859,7 @@ class Reader:
             if not (extra or {}).get('held'):
                 self.note('latest: ↓ then follows the present', self.following(after), after)
         if kind != 'hold':
-            self.settle(room, after, edge)
+            self.settle(room, after, edge, kind)
         if kind == 'latest' and (extra or {}).get('held'):
             self.mode[room] = 'following'
 
@@ -761,5 +867,6 @@ class Reader:
 def _brief(facts: dict | None) -> dict:
     if not facts:
         return {}
-    return {key: facts.get(key) for key in ('scrollTop', 'scrollHeight', 'clientHeight', 'gap', 'first', 'place', 'named',
+    return {key: facts.get(key) for key in ('scrollTop', 'scrollHeight', 'clientHeight', 'gap', 'first', 'place', 'word',
+                                            'wordThen', 'named',
                                             'picture', 'newest', 'rows', 'resizing', 'latest', 'reads', 'inflight')}

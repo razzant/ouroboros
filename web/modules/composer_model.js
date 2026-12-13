@@ -98,8 +98,9 @@ export function createModelControl({
     // (`main_chat.processing_withheld`), so its tier reads Default and the strip says why. `keepsChat`: whether the running server keeps the Main chat's own model
     // and tier apart from Main the role, which its state body says by carrying `main_chat` (null until one is read).
     // `computers`: the state body's engines (computers.js `computersOf`, null until read), for the sheet's server note.
+    // `recipients`: the state body's `media_recipients`, an opaque word per shown route naming where its original goes.
     const state = { main: null, choice: { ...MAIN_CHOICE }, tier: '', tierCopied: false, withheld: false, keepsChat: null,
-        computers: null, saving: null, tierSaving: null, lastOk: true, destroyed: false };
+        computers: null, recipients: {}, saving: null, tierSaving: null, lastOk: true, destroyed: false };
     // The scope each save names: a room by its id, the Main chat by `scope` (a body with neither is an older page's
     // write of Main the role, which the host refuses).
     const scoped = (body) => (projectId ? { ...body, project_id: projectId } : { ...body, scope: 'main_chat' });
@@ -511,6 +512,7 @@ export function createModelControl({
             if (state.destroyed || !data) return;
             if (data.computers !== undefined) state.computers = computersOf(data);
             if (data.processing_tiers) store.adoptTiers?.(data.processing_tiers);
+            if (data.media_recipients && typeof data.media_recipients === 'object') state.recipients = { ...data.media_recipients };
             // A whole state body names Main's route; the server that also keeps the Main chat's own choice names it.
             if (isMain && data.main_route) {
                 state.keepsChat = Boolean(data.main_chat);
@@ -543,6 +545,14 @@ export function createModelControl({
         /** The capsule's one save path: a route, or null in a room (follow Main). */
         pick,
         chooseTier,
+        /** The model the capsule shows now and the host's word for its recipient, `{model, use_local, witness}` or
+         *  null (an attachment's recipient, composer.js); `witness` is '' when the host confirmed none. */
+        shownRoute: () => {
+            const route = shown();
+            if (!route) return null;
+            const local = Boolean(route.use_local);
+            return { model: route.model, use_local: local, witness: String(state.recipients[`${route.model}|${local ? 1 : 0}`] || '') };
+        },
         /** What this window's next message is sent as (composer.js). */
         newWork: {
             /** Null for an ordinary message; else the saved choice's `token` the frame names, the `model` in the

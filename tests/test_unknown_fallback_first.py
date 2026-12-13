@@ -87,8 +87,6 @@ def data_root(tmp_path, monkeypatch):
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     # A lost answer opens the round's wait. Its entry step returns at once here and the upstream is
     # not observed unless a test says so, so the round goes on to its configured routes.
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)

@@ -35,7 +35,9 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     assert GIST_RULE == expected  # shrinking the constant cannot weaken this delivery check
     registry = ToolRegistry(repo_dir=tmp_path / "repo", drive_root=tmp_path / "data")
     schema = registry.get_schema_by_name("finish_task")
-    assert schema["function"]["description"].startswith(expected + "\n\n")
+    lead = schema["function"]["description"].split("\n\n", 1)[0]
+    assert "answer" in lead and "answer_sha256" in lead and "summary" in lead
+    assert "\n\n" + expected + "\n\n" in schema["function"]["description"]
     field = schema["function"]["parameters"]["properties"]["summary"]
     assert field["description"].startswith("The gist, as this tool's description says; a held cause takes precedence.")
     # Fresh owner-source selection is explained at the held-draft offer, not on every request.
@@ -52,7 +54,9 @@ def test_finish_gist_rule_reaches_every_real_tool_projection(tmp_path, dialect):
     else:
         projected = _request({"source": "codex", "resolved_model": "test-model"}, [], [schema],
                              {"model_account_override": ""})["tools"][0]["function"]
-    assert projected["description"].startswith(expected)
+    # The answer contract leads every projection; the custom codec collapses whitespace, so order is the pin.
+    gist_at = projected["description"].index(expected)
+    assert -1 < projected["description"].index("answer_sha256") < gist_at
     if dialect == "openai_custom":
         parameters = json.loads(projected["description"].rsplit("Input must be one JSON object matching this schema: ", 1)[1])
     else:

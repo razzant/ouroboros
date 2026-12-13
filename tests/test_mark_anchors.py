@@ -7,6 +7,7 @@ another room's mark and a second call in the same task get nothing.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import pathlib
 
@@ -241,7 +242,7 @@ def test_an_anchored_publication_keeps_its_receipt_and_its_pass(tmp_path, monkey
     snapshot, ruleset, repo = "a" * 64, "b" * 64, "OuroborosHub/OuroborosHub"
     payload = serialize_skill_publish_result(
         ok=True, status="pr_opened", reason_code="", skill="demo", snapshot_hash=snapshot,
-        scanner={"engine": "betterleaks", "version": "1.8.1", "ruleset_sha256": ruleset}, completed_stage="pr_opened",
+        scanner={"engine": "betterleaks", "version": "1.10.1", "ruleset_sha256": ruleset}, completed_stage="pr_opened",
         completed_effects=[{"stage": "branch_created", "kind": "branch", "branch": "submit/demo-v1"},
                            {"stage": "commit_created", "kind": "commit", "commit_sha": "c" * 40},
                            {"stage": "pr_opened", "kind": "pull_request"}],
@@ -300,7 +301,7 @@ def _running(root: pathlib.Path, task_id: str, chat_id: int = 1, metadata=None) 
     ctx, task = ctx_for(root, task_id, chat_id), {"id": task_id, "chat_id": chat_id, **(metadata or {})}
     ctx.task_metadata = dict(metadata or {})
     view = mv.capture_memory_view(root, task, mv.view_spec_for_task(task, root, ctx=ctx))
-    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(view),
+    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(view),
                                                                 memory_view_sequence=view.chronicle_sequence))
     return ctx
 

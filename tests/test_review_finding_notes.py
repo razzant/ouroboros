@@ -25,6 +25,7 @@ from tests.test_review_ledger import BOTH, CHANGE, _answer, _facts, _raw
 from tests.test_review_local_accounts import apply_local
 from tests import _legacy_plan_shared as legacy
 from tests.test_review_view_integration import _capture, harness as _harness
+from tests._source_store_helpers import delete_source
 
 harness = _harness
 
@@ -221,9 +222,8 @@ def test_words_whose_source_is_gone_or_unreachable_for_this_actor_stay_whole(wor
         assert not any(entry.get("findings") for entry in view.review_note_options(world.ctx)["entries"])
         _rows, receipt, _ = apply_local(world.ctx, after, "No reader here.", review_notes=[{"bound_decision": ref + "#2", **FIXED}])
         assert receipt["request_exceptions"][0]["reason"].startswith("finding_not_foldable")
-    from ouroboros import task_source_store as tss
     source = record_view(before, world.core)["addresses"][_failed(before, world.core)["source"]]["source_ref"]
-    tss.delete_source(world.drive, TASK, source["path"])
+    delete_source(world.drive, TASK, source["path"])
     cold = _cold(world.ctx)
     assert ONE in str(record_view(cold, world.core)) and FIXED["reason"] not in json.dumps(record_view(cold, world.core))
 
@@ -496,7 +496,7 @@ def test_an_address_whose_arguments_are_refused_shows_the_original_until_its_byt
     source = record_view(after, world.core)["addresses"][_failed(after, world.core)["source"]]["source_ref"]
     kept = tss.get_source_bytes(world.drive, TASK, source["path"])
     assert isinstance(kept, bytes)
-    tss.delete_source(world.drive, TASK, source["path"])
+    delete_source(world.drive, TASK, source["path"])
     cold = _cold(world.ctx)
     assert not _letters(cold, _head(ONE)) and ONE in str(record_view(cold, world.core))  # the words from the record
     assert not _choices(cold)

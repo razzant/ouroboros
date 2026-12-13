@@ -18,6 +18,7 @@ from tests.test_main_project_consistency import admit_main
 from tests.test_project_hold_recovery import accepted, worker
 from tests.test_restart_saved_work import _ack, _stop_and_boot
 from tests.test_swarm_host_admission import host  # noqa: F401
+from tests._source_store_helpers import delete_source
 
 
 
@@ -364,7 +365,7 @@ def test_valid_exact_resume_never_reads_a_broken_saved_work_source(host, tmp_pat
     row = _granted(host)
     rel = str(row["_working_recovery"]["source_ref"]["path"])
     assert tss.get_source_bytes(host.root, "held", rel) is not None
-    tss.delete_source(host.root, "held", rel)
+    delete_source(host.root, "held", rel)
     tss.put_source(host.root, "held", rel, b"{torn", category="context_checkpoints", source_id="torn")
     with pytest.raises((OSError, ValueError)):
         wc.recovery_source_for_task(host.root, row)

@@ -366,7 +366,7 @@ function restartPanel(t) {
     const panel = Function('apiClient', 'ws', 'statusReadFailed', 'restartStatusCanSettle', `'use strict'; let phase = 'restarting', latestStatus = null,
         unrefreshedReceipt = null, restartNeeded = true, restartReconcileInFlight = false,
         restartReconcileQueued = false, restartReconcileAfterBootNotice = false;
-        const render = () => {}; const setPhase = (next) => { phase = next; }; const retainUnreadLetter = (data) => data; const tookRead = () => {};
+        const render = () => {}; const setPhase = (next) => { phase = next; }; const keepUnreadLetter = (data) => data; const tookRead = () => {};
         let latestTicket = 0; const updateReadTicket = () => 0;
         ${body}
         return { reconcileRestartStatus, phase: () => phase };`)(apiClient, ws, statusReadFailed, restartStatusCanSettle);

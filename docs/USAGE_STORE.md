@@ -279,17 +279,18 @@ download, a file or folder copy) can hold an older state (newer commits stay in
 its `-wal`), be torn by a checkpoint running meanwhile, or fail to open when a
 folder copy pairs the file with a `-wal` taken at another moment; an exact copy
 comes from a stopped Ouroboros, whose last close checkpoints the log into the
-file. The connection, tier,
-file-identity and transaction core is `ouroboros/store.py`, shared with the
-current-facts store; `usage_store` keeps the money error vocabulary over it.
+file. `store.py` supplies connection, tier, identity and transaction mechanics.
+A busy usage lease entry confirms non-entry (`UsageLockUnavailable`). A handoff
+refusal after COMMIT never confirms rollback; failed writes keep their error.
 
-Ordinary transactions lease one lazy connection per process, file and thread.
-Durability pragmas run at connection open; acquisition and commit waits retain
-their existing per-operation budgets. Returning a lease leaves no transaction
-open. Thread exit, fork, file replacement, export and a folder's move
-(`close_connections_under`, each process its own) release cached handles;
-the raw descriptor follows the last connection. Fork callers must be outside
-transactions. Export/retire closes all idle handles and leaves DELETE mode
+Each thread lazily leases cached handles (`store_connections`); open sets
+durability pragmas. Acquisition and commit keep their budgets; return rolls
+back any remaining transaction. Eviction and retiering reserve the target
+before closing off-lock. Moves refuse active or closing handles; ordinary
+thread cleanup leaves an in-flight close to its owner. POSIX raw descriptors
+close off-lock while excluding same-inode SQLite opens. Fork waits outside
+transactions for both kinds of close.
+Export/retire closes all idle handles and leaves DELETE mode
 after checkpointing, before a rename; an active lease refuses handoff with the
 usual busy outcome. Any switch that retains a store while changing to an older
 SQLite runtime must also call `store.prepare_handoff` after quiescing writers.
@@ -522,12 +523,24 @@ without a valid upstream figure it is unknown, never $0. Every other reply keeps
 its charge (OpenRouter repeats it in that field), and settled history is not
 rewritten. `_usage_response.provider_cost_value` validates incoming cash; malformed prices
 stay unknown despite available tariffs. The host-derived `cost_invalid` fact
-survives settlement, loop and Safety telemetry. Valid alternate evidence wins. Absent prices permit nonfinal
+survives settlement, loop and Safety telemetry. On AI/ML API alone an unreadable `usd_spent` of the stream, body or error object marks a failure no reported amount settles, which keeps its `response_provider`; an explicit zero beside it settles. Valid alternate evidence wins. Absent prices permit nonfinal
 text-token estimates, never text tariffs for media usage. A sealed OpenRouter request
 with an `unpriced_add_on` requires a reported total even after reconciliation.
 `provider_reported_cost_only` attempts (non-public namespaces, compatible or
 relocated endpoints) get no tariff reservation or estimate, and Costs splits no
-such total by public ratios. Older unflagged rows are neither guessed nor repriced.
+such total by public ratios. A call no catalog prices may carry the owner's `OUROBOROS_MANUAL_PRICING`
+tariff, read live and pinned as it is built (`manual_tariff`, `manual_pricing.attempt_fields`): it reserves (an
+unknown write rate or a non-finite amount leaves the bound unknown), settles an unreported bill and splits a recorded total by that pin alone, never for Cloud.ru or DeepSeek (relocated too), AI/ML API
+(reply-stated prices only, 07), public OpenRouter, OpenCode Go Chat or the Z.ai Coding Plan, nor where settlement's one verdict (`cost_evidence.tariff_pricing`)
+finds the text counts cannot carry the bill: a provider-run tool asked or reported, media, a special or conflicting processing mode,
+a partial bill, a missing or contradicted total, or reads and writes beyond it.
+The client returns the last top-level `service_tier` of a Chat stream, including an explicit null.
+On success without a usable manual tariff (`manual_pricing.pinned`), that field alone supplies the tier.
+With a usable tariff or on failure (including an error finish), `StreamTiers` also contributes frame reports;
+conflicting tiers give `mixed`. For example, on OpenAI with a usable tariff, a billed `priority` followed by
+null leaves `priority` in the ledger and `fast` in both `processing` receipts. The public `service_tier` stays null.
+Older unflagged rows are neither guessed nor repriced; an OpenRouter one whose binding names a non-public
+endpoint is not split by public ratios either.
 
 On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
 `usage.opencode.estimated` marks an estimate; list price, plan allowance and

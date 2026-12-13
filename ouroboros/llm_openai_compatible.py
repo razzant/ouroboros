@@ -33,6 +33,7 @@ from ouroboros.openai_responses import (
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.qwencloud import qwencloud_completion_tokens, qwencloud_effort
+from ouroboros.kimi_code import is_kimi_code, project_reasoning_echo, stamp_reasoning_echo, tool_schemas
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
@@ -41,6 +42,7 @@ from ouroboros.llm_capability_policy import (
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
+    apply_pdf_engine_policy,
     disable_context_compression,
     is_public_openrouter_api,
     seal_openrouter_session_id,
@@ -60,8 +62,8 @@ from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
     _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
-    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, provider_cost_value,
-    response_reported_price, sdk_choice_has_finish_reason, text_token_counts,
+    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, reply_upstream,
+    response_reported_price, chat_usage_receipt, sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -98,19 +100,6 @@ def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[st
     keep_marked = bool(target.get("supports_openrouter_extensions")) and supports_message_cache_control(
         str(target.get("resolved_model") or ""))
     return project_declared_system_prefix(target, messages, keep_marked=keep_marked)
-
-
-def aimlapi_reported_cost(resp_dict: Any) -> Optional[float]:
-    """The USD amount AI/ML API charged for one reply, read from ``meta.usage.usd_spent``.
-
-    A non-streamed reply carries ``meta`` at the top level; a stream carries it on its last frame, which the
-    stream assembler keeps on the assembled body. Absent or malformed (and a stream cut before that frame) stays
-    unknown (``None``); an explicit ``0`` is a reported zero."""
-    meta = resp_dict.get("meta") if isinstance(resp_dict, dict) else None
-    usage = meta.get("usage") if isinstance(meta, dict) else None
-    if not isinstance(usage, dict) or "usd_spent" not in usage:
-        return None
-    return provider_cost_value(usage["usd_spent"])
 
 
 def local_server_route(target: Dict[str, Any]) -> bool:
@@ -329,7 +318,7 @@ class _OpenAICompatibleLaneMixin:
         # Image blocks are encoded as received: whether this route gets pixels,
         # a caption or a marker was decided by the send policy (vision_routing),
         # never by this builder from a model name.
-        messages = paged_route_system(target, messages, tools, max_tokens)
+        messages = paged_route_system(target, project_reasoning_echo(messages, target), tools, max_tokens)
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)
@@ -340,13 +329,14 @@ class _OpenAICompatibleLaneMixin:
         modern = direct_openai or qwencloud_completion_tokens(target, resolved_model)
         token_limit_key = "max_completion_tokens" if modern else "max_tokens"
         if not target.get("supports_openrouter_extensions"):
+            kimi = is_kimi_code(target)
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
                 for tool in self._sanitize_chat_completion_tools(tools)
             ]
-            # A generic compatible server gets the canonical cache hints (unknown is not
-            # no); one that refuses a hint is repaired and remembered by request-wire
-            # recovery on that exact route. The other direct lanes keep their strip.
+            # Generic compatible cache_control and TTL use exact-route recovery. The
+            # Kimi Hermes guide (2026-12-09) does not establish membership API support;
+            # send the hints and verify on the first live exchange.
             # The person's own server reads no hints: its tool results stay strings,
             # which a template printing ``content|string`` prints as text (#4691); the
             # marks those rows' text carried keep their slots and hours where the send-time
@@ -377,9 +367,8 @@ class _OpenAICompatibleLaneMixin:
                         _msg.get("role") != "assistant" or not isinstance(_msg.get("reasoning_content"), str)
                     ):
                         _msg.pop("reasoning_content", None)
-            if target.get("requires_reasoning_echo"):
-                # A reasoning-echo route (DeepSeek) REQUIRES every assistant
-                # turn's ``reasoning_content`` on tool-bearing requests (v4-pro
+            if target.get("requires_reasoning_echo") and not kimi:
+                # DeepSeek requires each assistant's ``reasoning_content`` on tool requests (v4-pro
                 # 400s otherwise; probed 2026-09-01). Foreign or non-string
                 # values become the explicit empty string the gate accepts —
                 # the honest value for reasoning that does not exist. Harmless
@@ -418,12 +407,11 @@ class _OpenAICompatibleLaneMixin:
                     str(target.get("usage_model") or resolved_model), cache_affinity,
                 )
                 if cache_identity:
-                    # OpenAI's named affinity key keeps requests sharing the
-                    # stable governance prefix on the same cache bucket; a
-                    # request without a leading system (a Light prompt) uses
-                    # its caller-declared affinity instead.
+                    # Prefix affinity, including Light's caller-supplied key. Kimi's Hermes guide
+                    # (2026-12-09) does not establish prompt_cache_key support: keep it on
+                    # the wire and use existing exact-route recovery on a refusal.
                     kwargs["prompt_cache_key"] = cache_identity
-            if provider not in {"deepseek", "minimax", "zai"}:
+            if not kimi and provider not in {"deepseek", "minimax", "zai"}:
                 # Every Chat Completions route carries the owner's effort in the
                 # standard field: direct OpenAI, Cloud.ru and any
                 # OpenAI-compatible server alike. No provider or model list
@@ -464,30 +452,28 @@ class _OpenAICompatibleLaneMixin:
                     requested_effort, applied, resolved_model,
                     reason="provider_forced_tool_choice" if forced_tool else "provider_wire_mapping",
                 )
-            elif provider == "zai":
-                # Use Z.ai's map, not DeepSeek's; see the scoped evidence at
-                # ZAI_REASONING_EFFORT_ALIASES in provider_models.py. Send the
-                # applied tier (unmapped -> low), disclosing changes on usage.
+            else:  # Z.ai and the Kimi Code membership API use the same low/high/max tiers.
                 applied = normalize_zai_reasoning_effort(requested_effort)
                 kwargs["reasoning_effort"] = applied
                 _stage_effort_clamp_disclosure(requested_effort, applied, resolved_model)
-            if temperature is not None:
+            # Kimi Code k3.1-pro: live "only 1 is allowed" reported in razzant/ouroboros#2588 (2026-11-04); recheck live.
+            if temperature is not None and not (kimi and resolved_model == "k3.1-pro"):
                 kwargs["temperature"] = temperature
             if response_format:
                 kwargs["response_format"] = dict(response_format)
             if prepared_tools:
-                kwargs["tools"] = prepared_tools
+                kwargs["tools"] = tool_schemas(prepared_tools) if kimi else prepared_tools
                 kwargs["tool_choice"] = tool_choice
             if headers := go_chat_headers(target):
                 kwargs["extra_headers"] = headers
-            if bypass_response_cache and provider == "openai-compatible":
-                # Must ride in extra_body: the OpenAI SDK rejects unknown top-level
-                # kwargs with TypeError, so a raw `cache=` argument never reaches
-                # the wire.
+            if bypass_response_cache and compatible:
+                # The SDK needs extra_body. Kimi's support for this hint is unconfirmed
+                # (Hermes guide, 2026-12-09); follow the compatible lane's named-field retry.
                 _eb = kwargs.setdefault("extra_body", {})
                 if isinstance(_eb, dict):
                     _eb["cache"] = {"no-cache": True}
             apply_chat_compression_policy(target.get("base_url"), kwargs)
+            apply_pdf_engine_policy(target.get("base_url"), kwargs)
             apply_processing_preference(target, kwargs)
             return kwargs
 
@@ -593,6 +579,7 @@ class _OpenAICompatibleLaneMixin:
         if routing:
             extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
+        apply_pdf_engine_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
         seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
@@ -627,9 +614,8 @@ class _OpenAICompatibleLaneMixin:
         and terminal facts attached (``attach_reply_facts``); every other step is the one Chat takes."""
         responses_facts = None
         cost, cost_invalid, cost_basis = response_reported_price(
-            resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
-        if target.get("provider") == "aimlapi" and cost is None and not cost_invalid:
-            cost = aimlapi_reported_cost(resp_dict)  # the reply's own charged amount; unknown stays None
+            resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None),
+            provider=str(target.get("provider") or ""))
         if responses_route(target):
             # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
             details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None
@@ -653,7 +639,9 @@ class _OpenAICompatibleLaneMixin:
         usage.pop("service_tier", None)
         if "service_tier" in resp_dict:
             usage["service_tier"] = resp_dict["service_tier"]
-        attach_processing_receipt(target, usage)
+        # The reply keeps the wire's own tier field; its receipt reads the stream's tiers as its settled row does.
+        receipt = chat_usage_receipt(wire_completion)
+        attach_processing_receipt(target, usage, stated=receipt.tiers.for_reply() if receipt else ())
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
         # Physical timings are ledger facts (settlement reads the attempt's own), never returned usage.
         usage.pop("duration_ms", None)
@@ -710,7 +698,7 @@ class _OpenAICompatibleLaneMixin:
         later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}
         if isinstance(wire_completion, AssembledResponse) and (label := later.get(str(first_choice.get("index")))):
             usage[LATER_OUTPUT_LIMIT_USAGE_KEY] = label
-        response_provider = _bounded_response_metadata_label(resp_dict.get("provider"))
+        response_provider = reply_upstream(resp_dict, str(target.get("provider") or ""))
         if response_provider is not None:
             # This optional upstream serving label never replaces the accounting
             # provider assigned below.
@@ -815,10 +803,10 @@ class _OpenAICompatibleLaneMixin:
         prompt_cache_ttl = _applied_payload_cache_ttl(terminal.physical_payload()) if terminal is not None else prompt_cache_ttl
         if prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
             usage["prompt_cache_ttl"] = prompt_cache_ttl
-        if usage["provider"] == "deepseek" and usage.get("cost") is None and not usage.get("cost_invalid"):
+        if usage.get("cost") is None and not usage.get("cost_invalid"):
             from ouroboros._usage_settlement import settled_cost_facts
 
-            usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount, never a fresh price
+            usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount (DeepSeek, manual), never a fresh price
         counts = text_token_counts(usage)  # the ledger's reading: an unreported count stays None, never 0
         has_nontext_input = bool(target.get("received_has_nontext_input"))
         if (usage.get("cost") is None and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")
@@ -876,7 +864,7 @@ class _OpenAICompatibleLaneMixin:
         msg, usage = normalize_direct_openai_completion(msg, usage, wire_completion)
         _custom_receipts = usage.get("_request_wire_custom_receipts", ())
         finalize_wire_response(msg, usage, custom_receipts=_custom_receipts)
-        return msg, usage
+        return stamp_reasoning_echo(msg, target), usage
 
     @staticmethod
     def extract_display_reasoning(msg: Dict[str, Any]) -> str:

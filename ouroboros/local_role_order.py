@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from threading import Lock
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
-from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, alternating_turns
+from ouroboros.llm_messages import ALTERNATING_TURNS_KEY, NOTE_ROWS_KEY, alternating_turns
 from ouroboros.send_clock import alternating_layout
 
 _TERM_SEC = 600.0  # as ``llm_ollama``'s "not Ollama" verdict: a model swapped behind one address and name is sent
@@ -315,7 +315,8 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
     if not role_order_refused(target, sent, error):
         return None
     facts, joined, notices = [], joined_tail_layout(target), []  # the refused copy's line, wherever its form put it
-    paged = (target.get("wire_layout") or {}).get("notice")
+    layout = target.get("wire_layout") or {}
+    paged, notes = layout.get("notice"), layout.get(NOTE_ROWS_KEY) or ()  # the refused copy's notes, from its end
 
     def alternate(payload: Dict[str, Any]) -> Dict[str, Any]:
         from ouroboros.local_request_pages import one_notice_rows
@@ -325,9 +326,9 @@ def role_order_retry(target: Dict[str, Any], sent: Any, candidate: Dict[str, Any
         if (single := one_notice_rows(rows, paged)) is not None:  # a paged copy's other form is its one notice's
             rows = single[0]
             notices.append(single[1])
-        messages, fact = alternating_turns(rows)
+        messages, fact = alternating_turns(rows, notes)  # each note a turn of its own, as a strict build keeps it
         facts.append(fact)
-        return stamp_clock_note({**clock_free, "messages": messages}, alternating=True, fresh_source=True)
+        return stamp_clock_note({**clock_free, "messages": messages}, alternating=fact, fresh_source=True)
 
     retry = rebind_registered_source(sent, alternate)
     retry = alternate(candidate) if retry is None else retry

@@ -156,11 +156,17 @@ class TestSyncReleaseMetadata:
 
     def test_syncs_editable_root_version_in_uv_lock(self, tmp_path):
         repo = _make_repo(tmp_path, "1.2.3-rc.4")
-        changed = sync_release_metadata(str(repo))
-
-        assert "uv.lock" in changed
-        lock_text = (repo / "uv.lock").read_text(encoding="utf-8")
-        assert 'name = "ouroboros"\nversion = "1.2.3rc4"' in lock_text
+        path = repo / "uv.lock"
+        lock = path.read_text(encoding="utf-8") + '\n[[package]]\nname = "another"\nversion = "0.0.0"\n'
+        for eol in ("\n", "\r\n"):
+            before = lock.replace("\n", eol)
+            expected = before.replace('version = "0.0.0"', 'version = "1.2.3rc4"', 1)
+            path.write_bytes(before.encode("utf-8"))
+            texts = {"uv.lock": before}
+            assert sync_release_metadata(str(repo), texts=texts, version="1.2.3-rc.4") == ["uv.lock"]
+            assert texts == {"uv.lock": expected} and path.read_bytes() == before.encode("utf-8")
+            assert "uv.lock" in sync_release_metadata(str(repo))
+            assert path.read_bytes() == expected.encode("utf-8")
 
     def test_stale_uv_lock_root_version_is_reported(self, tmp_path):
         repo = _make_repo(tmp_path, "1.2.3-rc.4")

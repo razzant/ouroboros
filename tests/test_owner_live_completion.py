@@ -9,7 +9,7 @@ import json
 
 import pytest
 
-from ouroboros import delegate_message_store, dialogue_provenance, owner_quiz, owner_words
+from ouroboros import chat_references, delegate_message_store, dialogue_provenance, owner_quiz, owner_words
 from ouroboros.delegate_message_store import placement_text
 from ouroboros.owner_relay import SOURCE_AVAILABLE, _quote_body, reply_source_available, with_reply_source
 from tests._delegated_transport_shared import _owned_gateway_uses_each_test_transport  # noqa: F401  (autouse)
@@ -66,11 +66,12 @@ def test_the_card_frame_keeps_its_assumption_and_names_no_words_it_was_not_shown
 def _reading(monkeypatch, found):
     calls = []
 
-    def read(root, reference, with_source=False):
+    def read(root, reference, with_source=False, visible=False):
         calls.append((dict(reference), with_source))
         return dict(found)
     monkeypatch.setattr(dialogue_provenance, "excerpt_citation", lambda reply: "> north" if reply.get("excerpt") else "")
     monkeypatch.setattr(owner_words, "reply_target", read)
+    monkeypatch.setattr(chat_references, "reply_target", read)
     return calls
 
 
@@ -118,18 +119,60 @@ def test_an_ordinary_reply_frame_reads_the_message_it_answers_by_the_typed_fact(
     assert SOURCE_AVAILABLE not in _quote_body(dict(row), "[Owner words quoted verbatim; handle row:1@later]") and not calls
     text, marker = placement_text({"attachments": [], "source": {"chat_id": 1, "ts": "2026-10-04T08:00:00+00:00"},
                                     "owner_row": row}, "row:1@later", "")
-    assert [with_source for _reference, with_source in calls] == [True] and bool(marker.get("unread")) is (fact is False)
-    assert _shown(text) == (row["reply_to"] if fact is None else
-                            {**WHOLE, **({"text": found["text"]} if fact else {}), SOURCE_AVAILABLE: fact})
+    assert [with_source for _reference, with_source in calls] == ([] if fact is None and "kind" in held else [True])
+    assert bool(marker.get("unread")) is (fact is False)
+    expected = dict(row["reply_to"])
+    if fact is False:
+        expected.pop("author_label")
+    elif fact is True:
+        expected["text"] = found["text"]
+    if fact is not None:
+        expected[SOURCE_AVAILABLE] = fact
+    assert _shown(text) == expected
 
 
-def test_an_ordinary_reply_holding_its_messages_body_is_not_read_again(monkeypatch, tmp_path):
+def test_an_ordinary_reply_holding_proved_authored_bytes_is_not_read_again(monkeypatch, tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+
+    source = dialogue_store.append(tmp_path, "chat", {"chat_id": 7, "direction": "out", "text": "The north leads.",
+                                                       "ts": "2026-10-04T06:30:00+00:00"}).row
+    proof = chat_references.reply_target(tmp_path, {"address": format_address(row_address(source))}, with_source=True)
+    assert proof.get(AUTHORED_SOURCE)
     calls = _reading(monkeypatch, {"text": "", SOURCE_AVAILABLE: False})
-    row = {"text": "Change that line", "reply_to": {**WHOLE, "text": "The north leads."}, "_owner_source_root": str(tmp_path)}
+    row = {"text": "Change that line", "reply_to": proof, "_owner_source_root": str(tmp_path)}
     assert with_reply_source(row, whole=True) is row and not calls  # the body rides by value: nothing to read
     text, marker = placement_text({"attachments": [], "source": {"chat_id": 1, "ts": "2026-10-04T08:00:00+00:00"},
                                     "owner_row": row}, "row:1@later", "")
-    assert _shown(text) == row["reply_to"] and "unread" not in marker and not calls
+    assert _shown(text) == {k: v for k, v in proof.items() if k != AUTHORED_SOURCE} and "unread" not in marker and not calls
+
+
+@pytest.mark.parametrize("replied", ["project-card", "ordinary-row"])
+def test_an_ordinary_reply_to_a_project_card_frames_the_answer_my_human_saw_and_keeps_the_stored_notice(tmp_path, replied):
+    """A live frame of an ordinary Reply to a Project lifecycle card shows what my human saw on it: its authored answer
+    under Ouroboros (``reply_source.shown_target``), context beside their words. The held row is not changed, and the
+    target the Safety check reads (``owner_words.reply_target``) keeps the stored notice. A Reply to any other row is
+    framed as read."""
+    from ouroboros import dialogue_store
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chat_references import resolve_reply
+
+    answer = "The East Gallery tour stays on Thursday; the printed programme is updated."
+    stored = ({"direction": "system", "type": "project_completion_summary", "text": "Project completed",
+               "completion_answer": answer} if replied == "project-card" else {"direction": "out", "text": answer})
+    address = format_address(row_address(dialogue_store.append(tmp_path, "chat", {
+        **stored, "chat_id": 1, "ts": "2026-10-04T07:30:00+00:00", "client_message_id": "replied"}).row))
+    # The reference the Reply's acceptance stored on my human's row (``resolve_reply``), its source not yet read.
+    row = {"text": "Print it.", "reply_to": resolve_reply(tmp_path, address), "_owner_source_root": str(tmp_path)}
+    held = json.loads(json.dumps(row))
+    text, marker = placement_text({"attachments": [], "source": {"chat_id": 1, "ts": "2026-10-04T08:00:00+00:00"},
+                                   "owner_row": row}, "row:1@later", "")
+    shown, checked = _shown(text), owner_words.reply_target(tmp_path, {"address": address})
+    assert (shown["address"], shown["text"], shown[SOURCE_AVAILABLE]) == (address, answer, True)
+    assert shown.get("author") == "Ouroboros"
+    assert "Project completed" not in text and "unread" not in marker and row == held
+    assert checked["text"] == stored["text"]  # the check reads the stored row: a Project card's notice stays its own
 
 
 def test_a_source_proved_available_is_not_read_again_and_a_locator_alone_stays_as_it_was(monkeypatch, tmp_path):

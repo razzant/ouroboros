@@ -87,7 +87,7 @@ def test_successor_startup_brief_notes_row_exact_read_and_new_gate_unchanged(har
     assert tail == [], 'a fresh successor has no review rows of its own'
     # The notes row: the predecessor's notes as its last fold named them (here with its selected
     # review account), verbatim, right after the assignment, naming their exact retained source.
-    assert NOTE in note['content'] and note['content'].count('[Actor-authored working view') == 1
+    assert NOTE in note['content'] and note['content'].count('[Self-authored working note') == 1
     assert f"get_task_result(task_id={ctx.task_id!r}, include_authority=True)" in note['content']
     working = load_task_result(ctx.drive_root, ctx.task_id)[WORKING_NOTES_FIELD]
     assert working['path'] in note['content'] and working['sha256'] in note['content']

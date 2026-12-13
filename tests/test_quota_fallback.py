@@ -16,7 +16,7 @@ from tests._store_shared import seed_result
 def test_quota_proof_follows_the_refused_route_through_the_fallback_walk(
     tmp_path, monkeypatch, selected, uncertain_last_route, all_quota,
 ):
-    from ouroboros import fallback_cooldown, loop_llm_call as calls, loop_model_call as walk
+    from ouroboros import failure_classification, loop_llm_call as calls, loop_model_call as walk
     from ouroboros import model_slots, model_wait, primary_route_observation
     from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, record_quota_refusal
     from ouroboros.task_finalization import _terminal_resource_observation
@@ -72,9 +72,7 @@ def test_quota_proof_follows_the_refused_route_through_the_fallback_walk(
     ])
     monkeypatch.setattr(model_wait, "current_model_wait", lambda: None)
     monkeypatch.setattr(model_slots, "route_binding", lambda model, local, role, **kw: (model, local, role))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *args: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *args: None)
-    monkeypatch.setattr(fallback_cooldown, "attempts_per_model", lambda: 1)
+    monkeypatch.setattr(failure_classification, "attempts_per_model", lambda: 1)
     monkeypatch.setattr(primary_route_observation, "fallback_route_words", lambda slot, model, *args, **kw: model)
     monkeypatch.setattr(walk, "_route_follows", bool)
     monkeypatch.setattr(walk._loop(), "_task_deadline_epoch", lambda tools: None)

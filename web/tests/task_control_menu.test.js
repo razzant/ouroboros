@@ -243,7 +243,14 @@ test('a compensated feed scroll keeps an anchored menu; moving or losing its tri
         constructor(callback) { observed = callback; }
         observe() {} disconnect() {} takeRecords() { return []; }
     };
-    t.after(() => { closeTaskControlMenu(); globalThis.IntersectionObserver = prior; env.restore(); });
+    // A scroll is measured on its frame, never inside its event (task_control_menu.js closeForViewportChange).
+    const frames = [], priorFrame = globalThis.requestAnimationFrame, priorCancel = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = (fn) => frames.push(fn);
+    globalThis.cancelAnimationFrame = (id) => { frames[id - 1] = null; };
+    t.after(() => {
+        closeTaskControlMenu(); globalThis.IntersectionObserver = prior; env.restore();
+        globalThis.requestAnimationFrame = priorFrame; globalThis.cancelAnimationFrame = priorCancel;
+    });
     const feed = env.el('div'), other = env.el('div'), anchor = env.el('button');
     feed.nodeType = other.nodeType = 1;
     env.doc.body.append(feed, other);
@@ -251,6 +258,7 @@ test('a compensated feed scroll keeps an anchored menu; moving or losing its tri
     const open = () => openTaskControlMenu(anchor, { actions: [ACTION_HURRY, ACTION_STOP_NOW] });
     const scroll = (target) => {
         for (const listener of [...env.doc.captures.get('scroll') || []]) listener({ type: 'scroll', target });
+        for (const fn of frames.splice(0)) fn?.();
     };
     let menu = open();
     feed.scrollTop = 26;  // a late card fact grew above the trigger; the feed restored its place

@@ -94,7 +94,10 @@ def _ran(raws, ts="2026-10-07T00:00:01+00:00"):
 
 
 def test_record_round_trip_schema_version_and_read_by_id(tmp_path):
-    record = rl.build_commit_gate_record(_facts(_panel()), drive_root=tmp_path)
+    # The author's test request travels inside the frozen exhibit the record keeps (``with_author_request``).
+    exhibit = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "author_request": {
+        "skip_tests": True, "extra_tests": ["tests/test_widened.py"], "full_tests": False, "test_reason": "a consumer"}}
+    record = rl.build_commit_gate_record(_facts(_panel(), preflight_execution=exhibit), drive_root=tmp_path)
     written = rl.write_record(tmp_path, record)
     assert read_schema_version(written) == 1 and written["_schema_version"] == 1
     loaded = rl.load_record(tmp_path, record.record_id)
@@ -117,6 +120,7 @@ def test_record_round_trip_schema_version_and_read_by_id(tmp_path):
     assert set(fingerprints) == {"review_contract", "binding", "reuse_key", "retry_key"}
     assert rl.recent_records(tmp_path, "task-1", 5)[0]["reuse_key"] == fingerprints["reuse_key"]
     assert loaded["review_wave_id"] == "wave-1" and loaded["state"] == "settled"
+    assert loaded["preflight_execution"] == exhibit, "the author's test request is kept as the author gave it"
     assert json.loads(rl.record_path(tmp_path, record.record_id).read_text(encoding="utf-8")) == loaded
     assert rl.load_record(tmp_path, "rl-missing") is None and rl.load_record(tmp_path, "../evil") is None
     rows = rl.recent_records(tmp_path, "task-1", 5)

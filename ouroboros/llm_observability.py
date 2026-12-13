@@ -8,6 +8,7 @@ round's ``llm_round`` also carries what the host did to prepare it (``round_wind
 from __future__ import annotations
 
 import contextlib
+import copy
 import pathlib
 import logging
 import queue
@@ -22,13 +23,23 @@ from ouroboros.utils import append_jsonl, emit_cognitive_operation_event, emit_l
 from ouroboros.physical_attempt_context import attempt_fact
 
 
+# Last call (``lead_fact.PROCESSING_LAST_KEY``): the newest processing receipt of the work's own Main calls, on its
+# card while it runs (a terminal ``main_llm_call_state``'s ``processing_last``) and once it ended. A call its provider
+# answered, usable or not, puts its own receipt there, or None when it has none: an older call's never speaks for it.
+# A call nothing proves answered leaves the older one and sends no ``processing_last`` (``NO_NEW_ANSWER``).
+NO_NEW_ANSWER = object()
+
+
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
-                        phase: str, activity: Any = None, capture: Any = None) -> None:
+                        phase: str, activity: Any = None, capture: Any = None, *,
+                        processing_last: Any = NO_NEW_ANSWER) -> None:
     """Exact-call lifecycle and display observations; only terminal facts close the idle lease. Once this round's
-    attempt is dispatched, its frames carry its context (``physical_attempt_context.attempt_fact`` of ``capture``).
+    attempt is dispatched, its frames carry its context (``physical_attempt_context.attempt_fact`` of ``capture``),
+    and a terminal frame the call's Last call, when its provider answered (``answered_receipt``, ``failed_call_last``).
     Event delivery failure cannot change the provider loop's send or retry decision."""
     task_id, task_attempt, llm_call_id, execution_id, round_id, call_attempt = identity
-    if phase in {"finished", "failed"}:
+    terminal = phase in {"finished", "failed"}
+    if terminal:
         timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
               phase=phase, kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
     fact = attempt_fact(capture, str(round_id or ""))  # ``dispatched``: the ledger's own dispatch, while it waits
@@ -41,9 +52,79 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
             "round_id": str(round_id or ""), "call_attempt": int(call_attempt), "phase": phase,
             **({"model_activity": activity} if phase == "observed" else {}),
             **({"context_attempt": fact} if fact else {}),
+            **({"processing_last": processing_last} if terminal and processing_last is not NO_NEW_ANSWER else {}),
         })
     except Exception:
         logging.getLogger(__name__).debug("Failed to emit main LLM call state event", exc_info=True)
+
+
+def work_attempt(ctx: Any, task_id: Any) -> int | None:
+    """The physical attempt of the work ``ctx`` runs (``source_task_attempt`` of its host-stamped owner): a first direct
+    turn's 0, which its unset ``_attempt`` and queue 1 never give; ``None`` for no context or another work's."""
+    if ctx is None or not task_id or str(getattr(ctx, "task_id", "") or "") != str(task_id):
+        return None
+    from ouroboros.task_carrier import execution_owner
+    from ouroboros.terminal_time import source_task_attempt
+
+    return source_task_attempt({"id": str(task_id), "_execution_owner": execution_owner(ctx) or None,
+                                "_attempt": getattr(ctx, "task_attempt", None)})
+
+
+def standard_retry_marker(usage: Dict[str, Any], event_queue: Optional[queue.Queue], task_id: str,
+                          attempt: Any = None, *, drive_root: Any = None) -> Callable[[], None]:
+    """One execution attempt's sink for ``transport_custody.note_standard_retry_answer``: once, the attempt whose
+    Standard retry its provider answered (``lead_fact.STANDARD_RETRY_KEY``), first as its work's one host fact in its
+    canonical store ``drive_root`` (``terminal_projection.mark_standard_retry``, an ended row too, so a lost frame loses
+    no fact), then one ``processing_standard_retry`` frame: the host marks its live card, or repaints that attempt's
+    ended one, the repaint a worker without the owner's bridge owes it. ``mark.resume()``: a saved attempt going on
+    reads that fact back and says it again, so its card and its ending keep it. Its ``task_attempt`` (a first stored
+    0 too) names that attempt in a Claudexor send's durable request record. ``attempt``: that physical attempt
+    (``work_attempt``), else the loop's ``_task_attempt`` when it marks."""
+    from ouroboros.lead_fact import STANDARD_RETRY_KEY
+
+    bound, work = (attempt if type(attempt) is int and attempt >= 0 else None), str(task_id or "")
+
+    def say(current: int) -> None:
+        usage[STANDARD_RETRY_KEY] = current
+        if event_queue is not None:
+            event_queue.put({"type": "processing_standard_retry", "task_id": work, "task_attempt": current})
+
+    def mark() -> None:
+        current = usage.get("_task_attempt") if bound is None else bound
+        if type(current) is not int or current < 0 or usage.get(STANDARD_RETRY_KEY) == current:
+            return
+        try:
+            if drive_root is not None:
+                from ouroboros.terminal_projection import mark_standard_retry
+
+                mark_standard_retry(drive_root, work, current, by_frame=event_queue is not None)
+        except Exception:  # its frame still says it, and the host's handler stores it
+            logging.getLogger(__name__).warning("Standard retry mark of %s not stored here", work, exc_info=True)
+        say(current)
+
+    def resume() -> None:
+        try:
+            if bound is not None and drive_root is not None:
+                from ouroboros.task_results import load_task_result
+                from ouroboros.terminal_projection import STANDARD_RETRY_FIELD
+
+                if (load_task_result(drive_root, work) or {}).get(STANDARD_RETRY_FIELD) == bound:
+                    say(bound)
+        except Exception:
+            logging.getLogger(__name__).debug("Saved Standard retry mark of %s unreadable", work, exc_info=True)
+    mark.task_attempt = usage.get("_task_attempt") if bound is None else bound  # type: ignore[attr-defined]
+    mark.resume = resume  # type: ignore[attr-defined]
+    return mark
+
+
+def solve_send_mark(usage: Dict[str, Any], event_queue: Optional[queue.Queue], task_id: str, attempt: Any = None, *,
+                    drive_root: Any = None):
+    """Bind the attempt's sink around its solve send only (``transport_custody.standard_retry_sink``): that send's own
+    Standard retry, its sender's late answer too, may mark it, first in its work's canonical store ``drive_root``;
+    Safety, reviews and tools around it never inherit it."""
+    from ouroboros.transport_custody import standard_retry_sink
+
+    return standard_retry_sink(standard_retry_marker(usage, event_queue, task_id, attempt, drive_root=drive_root))
 
 
 def emit_main_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, Any], *, now: Callable[[], str]) -> None:
@@ -435,12 +516,15 @@ def record_main_request(
     call_ids: Dict[str, Any], context_fit_event_fields: Dict[str, Any],
     persist: Any = persist_observed_call, writer: Any = persist_call, now: Any = utc_now_iso,
 ) -> Dict[str, Any]:
-    """Persist the Main call's request projection and return its manifest reference."""
+    """Persist the Main call's request projection and return its manifest reference. An attached original's bytes
+    stay out of it: its reference text names the file and digest (``tools/vision_media.media_record_view``)."""
+    from ouroboros.tools.vision_media import media_record_view
+
     return persist(
         drive_root, task_id=task_id, call_id=f"{llm_call_id}_request", call_type="llm_request",
         payload={
             "messages": _without_working_fold_holds(messages),
-            "send_messages": _without_working_fold_holds(send_messages),  # equal elements are stored once
+            "send_messages": _without_working_fold_holds(media_record_view(send_messages)),  # equal elements are stored once
             "tools": tools or [],
             "model": model,
             "reasoning_effort": effort,
@@ -461,6 +545,54 @@ def record_main_request(
     )
 
 
+def answered_receipt(usage: Any) -> dict | None:
+    """An answered Main call's Last call: its own receipt as its card reads it (``lead_fact.RECEIPT_FIELDS``), an
+    unconfirmed one too, else None."""
+    from ouroboros.lead_fact import RECEIPT_FIELDS
+
+    receipt = usage.get("processing") if isinstance(usage, dict) else None
+    return {key: copy.deepcopy(receipt[key]) for key in RECEIPT_FIELDS if key in receipt} if isinstance(receipt, dict) else None
+
+
+def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) -> Any:
+    """A failed Main call's Last call. Only typed proof that its provider answered puts that answer's receipt, or None,
+    in the older one's place (``lead_fact.PROCESSING_LAST_KEY``): its HTTP answer, stream or engine answer on the
+    chain (``transport_custody.answer_on_chain``), an unusable reply or a tier its receipt saw. A receipt that saw
+    none proves nothing: else ``NO_NEW_ANSWER``, the older one stays. The newest carrier on the chain names it: its
+    usage's receipt, else the one settlement normalized for that send, else the tier its Chat stream reported
+    before it broke. The last is a display fact even when the bill remains unresolved."""
+    from ouroboros._usage_response import UnusableReplyError, chat_usage_receipt, processing_receipt
+    from ouroboros.lead_fact import PROCESSING_LAST_KEY
+    from ouroboros.transport_custody import _capture_on_chain, answer_on_chain, transport_exception_cause
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
+
+    usage, replied, seen, current = None, False, set(), error
+    capture = _capture_on_chain(error)
+    sent, stated = getattr(capture, "attempt_id", None), ()
+    while isinstance(current, BaseException) and id(current) not in seen:
+        seen.add(id(current))
+        replied = replied or isinstance(current, UnusableReplyError)
+        own, settled = getattr(current, "usage", None), getattr(current, "settled_processing", None)
+        exact = isinstance(settled, tuple) and len(settled) == 2 and bool(sent) and settled[0] == sent
+        settled = settled[1] if exact else None
+        if usage is None and (isinstance(own, dict) or isinstance(settled, dict)):
+            kept = isinstance(own, dict) and isinstance(own.get("processing"), dict)
+            usage = own if kept or not isinstance(settled, dict) else {"processing": settled}
+        if sent and not stated and (stream := chat_usage_receipt(current)) and stream.attempt_id == sent:
+            stated = stream.tiers.words()
+        current = transport_exception_cause(current)
+    receipt = (usage or {}).get("processing")
+    if not isinstance(receipt, dict) and stated and isinstance(capture, PhysicalAttemptCapture):
+        receipt = processing_receipt(capture.provider, {}, requested=capture.processing_preference,
+                                     submitted_native=capture.submitted_processing_mode, stated=stated)
+        usage = {"processing": receipt}
+    saw = isinstance(receipt, dict) and (receipt.get("observed") not in (None, "", "unknown") or bool(receipt.get("observedNative")))
+    if not (saw or replied or answer_on_chain(error)):
+        return NO_NEW_ANSWER
+    accumulated_usage[PROCESSING_LAST_KEY] = receipt if isinstance(receipt, dict) else None
+    return answered_receipt(usage)
+
+
 def record_main_response(
     drive_root: pathlib.Path, *, task_id: str, llm_call_id: str,
     msg: Dict[str, Any], usage: Dict[str, Any], accumulated_usage: Dict[str, Any],
@@ -469,9 +601,12 @@ def record_main_response(
     host_route: Dict[str, Any], model_account_override: Optional[str],
     persist: Any = persist_observed_call, writer: Any = persist_call, now: Any = utc_now_iso,
 ) -> Dict[str, Any]:
-    """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``."""
+    """Persist the Main call's response projection and append its call metadata to ``accumulated_usage``, its
+    processing receipt too (``lead_fact.PROCESSING_LAST_KEY``: the newest own one, an ended card's Details)."""
+    from ouroboros.lead_fact import PROCESSING_LAST_KEY
     from ouroboros.transport_custody import attempt_end_known
 
+    accumulated_usage[PROCESSING_LAST_KEY] = usage.get("processing")
     response_ref = persist(
         drive_root,
         task_id=task_id,

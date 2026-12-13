@@ -71,7 +71,7 @@ export function qwenCloudRefusal({ baseUrl = '', apiKey = '' } = {}) {
     return null;
 }
 
-/** Whether a saved row is a QwenCloud key: its `profile` word, the server's `is_qwencloud_row`. */
+/** Whether a saved row is a QwenCloud key: its `profile` word, as the server's `profile_of` reads it. */
 export function isQwenCloudRow(row) {
     return String(row?.kind ?? '').trim() === QWENCLOUD.kind && String(row.profile ?? '').trim().toLowerCase() === QWENCLOUD.profile;
 }
@@ -86,7 +86,7 @@ export function qwenCloudDraftProblem({ profile = false, kept = false, before = 
     if (!profile) return null;
     const said = qwenCloudRefusal({ baseUrl: after, apiKey });
     if (said) return said;
-    return kept && qwenCloudAddress(after) !== qwenCloudAddress(before)  // the server's `qwencloud_key_moves`
+    return kept && qwenCloudAddress(after) !== qwenCloudAddress(before)  // the server's `key_move_profile`
         ? { field: 'api_key', message: 'QwenCloud: a key works only in the region it was created in. Enter the key for the new Base URL.' } : null;
 }
 

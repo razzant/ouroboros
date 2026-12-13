@@ -331,9 +331,9 @@ class BrowserGuard:
                 data = self._plain_read(target, left)
             except FileNotFoundError:
                 from ouroboros.task_source_store import SourceSizeExceeded
-                from ouroboros.task_source_views import read_virtual_handle_bytes
+                from ouroboros.task_source_views import logical_virtual_path, read_virtual_handle_bytes
                 try:
-                    data = read_virtual_handle_bytes(target, max_bytes=left)
+                    data = read_virtual_handle_bytes(logical_virtual_path(self._ctx, binding, target), max_bytes=left)
                 except SourceSizeExceeded:
                     data = None
                 except Exception as exc:  # noqa: BLE001 - a damaged container/pack restores nothing; the file stays absent

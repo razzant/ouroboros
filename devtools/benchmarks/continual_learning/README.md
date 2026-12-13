@@ -113,9 +113,10 @@ python devtools/benchmarks/continual_learning/run_clb.py --collect-only bench_ru
 ```
 
 Provider keys are taken from the environment first (`OPENROUTER_API_KEY`,
-...), falling back to the live `data/settings.json`; they travel via the child
-environment only and are never written into run artifacts (the rendered
-`_run_settings.json` has all secret-shaped values blanked).
+...), falling back to the live `data/settings.json` (not a key it keeps for a
+built-in connection turned off there); they travel via the child environment
+only and are never written into run artifacts (the rendered `_run_settings.json`
+has all secret-shaped values and the added keys' rows blanked).
 
 ## Run layout (append-only, one fresh dir per launch)
 

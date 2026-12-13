@@ -65,26 +65,28 @@ async def serve_peer(websocket: WebSocket, hub: LiveCallHub, *, role: str,
     await websocket.accept()
     peer_id = uuid.uuid4().hex
     sender = None
+    stopping = False
     reason = "disconnected"
-    ending = asyncio.Event()
+    close_code, close_reason = 1000, ""
 
-    async def send_pending() -> None:
+    async def send_pending() -> tuple[int, str]:
         try:
-            while not ending.is_set():
+            while not stopping:
+                # Read closure before the queue: close enqueues the last state under the same hub lock.
+                closed = hub.closed
                 message = hub.next_outgoing(peer_id)
                 if isinstance(message, bytes):
                     await asyncio.wait_for(websocket.send_bytes(message), SOCKET_SEND_TIMEOUT_SECONDS)
                 elif isinstance(message, str):
                     await asyncio.wait_for(websocket.send_text(message), SOCKET_SEND_TIMEOUT_SECONDS)
-                elif hub.closed:
-                    await websocket.close(code=1000, reason="call_closed")
-                    return
+                elif closed:
+                    return 1000, "call_closed"
                 else:
                     await asyncio.sleep(SOCKET_POLL_SECONDS)
         except asyncio.TimeoutError:
-            await websocket.close(code=1008, reason="peer_send_timeout")
+            return 1008, "peer_send_timeout"
         except CallPeerError as exc:
-            await websocket.close(code=1008, reason=exc.code)
+            return 1008, exc.code
 
     # One receive stays pending across waits: cancelling a receive on a timeout can
     # drop a message it has already taken off the socket (asyncio.wait_for on 3.10).
@@ -101,13 +103,12 @@ async def serve_peer(websocket: WebSocket, hub: LiveCallHub, *, role: str,
                 # receive timeout beside the sender's poll held Windows' loop at a full core for the whole call:
                 # under its 15.6 ms monotonic clock two sub-tick timers keep each other due (#3796).
                 done, _ = await asyncio.wait({receiving, sender}, return_when=asyncio.FIRST_COMPLETED)
+            if sender is not None and sender in done:
+                close_code, close_reason = await sender
+                break
             if receiving not in done:
                 if sender is None and hub.closed:
-                    reason = "call_closed"
-                    await websocket.close(code=1000, reason=reason)
-                    break
-                if sender is not None and sender.done():
-                    await sender
+                    reason = close_reason = "call_closed"
                     break
                 continue
             event, receiving = receiving.result(), None
@@ -123,14 +124,20 @@ async def serve_peer(websocket: WebSocket, hub: LiveCallHub, *, role: str,
                 if isinstance(frame, cp.VideoFrame):
                     hub.receive_video(peer_id, frame)
                 else:
-                    while True:
+                    held = frame  # a refused microphone frame stays this door's, retained, until there is room
+                    while held is not None:
                         try:
-                            hub.receive_audio(peer_id, frame)
-                            break
+                            hub.receive_audio(peer_id, held)
+                            held = None
                         except CallPeerError as exc:
                             if exc.code != "input_backpressure":
                                 raise
-                            await asyncio.sleep(INPUT_RETRY_SECONDS)
+                            # The sender may have ended this peer while its frame waited on a full call input:
+                            # nothing else wakes this retry, so a stalled peer kept its socket past the send
+                            # deadline. Its end is read here and closed once, below, like any other.
+                            if sender.done():
+                                break
+                            await asyncio.wait({sender}, timeout=INPUT_RETRY_SECONDS)
                 continue
             message = _control(event.get("text") or "")
             if sender is None:
@@ -156,20 +163,29 @@ async def serve_peer(websocket: WebSocket, hub: LiveCallHub, *, role: str,
         pass
     except CallPeerError as exc:
         reason = exc.code
-        await websocket.close(code=1008, reason=reason)
+        if reason == "call_closed" and sender is not None:
+            # In particular, audio held by input backpressure can observe hub close first.
+            # Let the sender drain the closed state before the single socket close below.
+            with suppress(WebSocketDisconnect, RuntimeError):
+                close_code, close_reason = await sender
+        else:
+            close_code, close_reason = 1008, reason
     finally:
-        ending.set()
         if receiving is not None:
             receiving.cancel()
             with suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 await receiving
         if sender is not None:
+            # The sender ends by itself before any cancel: on Python 3.10 a cancel that lands as a finished
+            # send wakes its wait_for is swallowed there, and a sender left to the cancel alone kept the door's
+            # cleanup waiting for good.
+            stopping = True
             sender.cancel()
             with suppress(asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
                 await sender
         hub.leave(peer_id, reason)
         with suppress(RuntimeError, WebSocketDisconnect):
-            await websocket.close(code=1000)
+            await websocket.close(code=close_code, reason=close_reason)
 
 
 def _admit_owner_call(payload):

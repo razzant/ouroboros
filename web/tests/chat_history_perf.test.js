@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { ElementStub, installDom, nextFrame, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
 const page = (messages, cursor = 'recent', next = null) => ({
     profile_scope: PREVIEW_SCOPE, messages, page_cursor: cursor, next_cursor: next, has_more: next !== null,
@@ -25,7 +25,7 @@ function fixture(t, response, routes = new Map()) {
         if (/^\s*<div\s+class="chat-live-line\s/.test(String(value))) counters.timelineParses += 1;
         html.set.call(this, value);
     } });
-    const { prior, mount } = installDom(async url => {
+    const { prior, mount, frames } = installDom(async url => {
         const cursor = new URL(String(url), 'http://local').searchParams.get('cursor');
         return { ok: true, json: async () => String(url).startsWith('/api/chat/history')
             ? (cursor ? routes.get(cursor) : response) : { active_direct_turns: [] } };
@@ -50,7 +50,7 @@ function fixture(t, response, routes = new Map()) {
         Object.defineProperty(ElementStub.prototype, 'innerHTML', html);
     });
     return {
-        instance, messages, counters,
+        instance, messages, counters, frames,
         emit: row => handlers.get('chat')({ chat_id: 2, ...row }),
         async older() {
             const button = messages.querySelector('.chat-load-older').querySelector('.chat-load-older-btn');
@@ -90,9 +90,15 @@ test('idle scrolling does not rescan retained history or repaint pager controls'
         controlWrites += 1;
         text.set.call(this, value);
     } });
+    // Each scroll is read on its frame, the room's other readers after it (the pager among them): those frames run.
+    let framed = 0;
     for (let index = 0; index < 20; index += 1) {
+        f.messages.scrollTop = 400 + index * 10;
         for (const handler of f.messages.listeners.get('scroll')) handler({ target: f.messages });
+        framed += f.frames.size;
+        nextFrame();
     }
+    assert.ok(framed >= 20, 'every scroll asked for its frame');
     assert.equal(f.counters.historyScans, 0);
     assert.equal(controlWrites, 0);
 });

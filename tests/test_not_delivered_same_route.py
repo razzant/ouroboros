@@ -18,7 +18,6 @@ import pytest
 
 import ouroboros.loop as loop_mod
 import ouroboros.loop_transport as loop_transport
-from ouroboros import fallback_cooldown
 from ouroboros import usage_accounting as ua
 from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
 from ouroboros.model_concurrency import ModelSlotTimeout
@@ -89,13 +88,17 @@ def test_receipt_classifies_as_the_released_transport_kind():
         "transport_unavailable", True, "transport_not_delivered")
 
 
+def _jittered_ok(values, bases):
+    return len(values) == len(bases) and all(0.75 * b <= v <= 1.25 * b for v, b in zip(values, bases))
+
+
 @pytest.mark.parametrize("basis", ["incomplete_upload", "connect_failure"])
 def test_not_delivered_repeats_on_its_route_within_the_overload_bound(tmp_path, slept, basis):
     llm = _ScriptedLLM(fail_times=99, failure=lambda: _receipt(basis=basis))
     usage: dict = {}
     msg, _cost = _call(llm, tmp_path, usage)
     assert msg is None
-    assert llm.calls == 3 and slept == [4.0, 8.0]  # one attempt and two repeats, as overload is repeated
+    assert llm.calls == 3 and _jittered_ok(slept, (4.0, 8.0))  # one attempt and two repeats, as overload is repeated
     assert usage["_last_llm_error_kind"] == "transport_unavailable"
     assert usage[RETRY_WALL_EXHAUSTED_KEY] is True  # now true: the route's own bound was spent
     rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -109,7 +112,7 @@ def test_typed_daemon_prepare_failure_repeats_within_same_route_bound(tmp_path, 
     llm = _ScriptedLLM(fail_times=99, failure=lambda: _prepare_failure(code))
     usage = {}
     _call(llm, tmp_path, usage)
-    assert llm.calls == 3 and slept == [4.0, 8.0]
+    assert llm.calls == 3 and _jittered_ok(slept, (4.0, 8.0))
     assert usage["_last_llm_failure"]["operation_id"] == ""
     assert usage[RETRY_WALL_EXHAUSTED_KEY] is True
 
@@ -145,14 +148,14 @@ def test_a_repeat_that_answers_ends_the_burst(tmp_path, slept):
     llm = _ScriptedLLM(fail_times=1)
     msg, _cost = _call(llm, tmp_path, {})
     assert msg == {"role": "assistant", "content": "done"}
-    assert llm.calls == 2 and slept == [4.0]
+    assert llm.calls == 2 and _jittered_ok(slept, (4.0,))
 
 
 def test_the_transient_knob_does_not_widen_the_burst(tmp_path, slept, monkeypatch):
     monkeypatch.setenv("OUROBOROS_TRANSIENT_RETRY_MAX", "12")
     llm = _ScriptedLLM(fail_times=99)
     _call(llm, tmp_path, {})
-    assert llm.calls == 3 and slept == [4.0, 8.0]
+    assert llm.calls == 3 and _jittered_ok(slept, (4.0, 8.0))
 
 
 @pytest.mark.parametrize(("failure", "held"), [
@@ -193,9 +196,7 @@ def loop_env(monkeypatch, slept):
     # No configured route unless a test sets one: bare pytest keeps an inherited owner value (conftest), and a spent
     # live-engine burst would then walk a real chain instead of entering the episode these tests measure.
     monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS", raising=False)
-    fallback_cooldown.reset_for_tests()
     yield episode_sleeps
-    fallback_cooldown.reset_for_tests()
 
 
 @pytest.mark.parametrize("failure", [_receipt, _prepare_failure])
@@ -207,7 +208,7 @@ def test_a_recovered_repeat_never_dials_the_configured_route(tmp_path, monkeypat
     result, _usage, _trace = run_llm_loop(
         **_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], llm=llm))
     assert result == "done"
-    assert llm.calls == 3 and loop_env == [4.0, 8.0] and slept == []  # the repeats' waits wake for owner words
+    assert llm.calls == 3 and _jittered_ok(loop_env, (4.0, 8.0)) and slept == []  # the repeats' waits wake for owner words
     assert chain_calls["n"] == 0  # without the repeat the first receipt went straight to the paid route
     assert _read_network_wait_events(tmp_path) == []
 
@@ -232,8 +233,8 @@ def test_an_episode_redial_is_one_attempt_after_the_burst(tmp_path, loop_env, sl
     result, _usage, _trace = run_llm_loop(
         **_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], llm=llm))
     assert result == "done"
-    # The round's burst (three sends, waits of 4 s and 8 s), then the free wait: each redial is one send.
-    assert slept == [] and loop_env[:2] == [4.0, 8.0]
+    # The round's burst (three sends, waits of ~4 s and ~8 s), then the free wait: each redial is one send.
+    assert slept == [] and _jittered_ok(loop_env[:2], (4.0, 8.0))
     assert llm.calls == 5 and len(loop_env) == 4
     assert [row["phase"] for row in _read_network_wait_events(tmp_path)] == ["entered", "waiting", "waiting", "recovered"]
 
@@ -274,7 +275,7 @@ def test_owner_words_during_a_granted_repeat_ride_the_next_send(tmp_path, monkey
     result, _usage, _trace = run_llm_loop(
         **_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], llm=llm))
     assert result == "done" and llm.calls == 2 and chain_calls["n"] == 0  # same route, no configured route
-    assert waits == [4.0] and slept == []  # the repeat's wait, woken at once only when words are waiting
+    assert _jittered_ok(waits, (4.0,)) and slept == []  # the repeat's wait, woken at once only when words are waiting
     assert "Any reply yet?" not in sent[0]
     assert ("Any reply yet?" in sent[1]) is words
     rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]

@@ -202,6 +202,7 @@ def test_provider_test_gateway_contract_shape_is_exact():
         "error": {"type": "string"},
         "caution": {"type": "string"},
         "code": {"enum": ["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]},
+        "model": {"type": "string"},  # additive: a Kimi Code Test's requested model ID
     }
 
 

@@ -11,15 +11,20 @@ import { resolveModelRoleAssignments } from './model_role_values.js';
 import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
-import { apiProviderLabel, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
+import { apiConnections, apiProviderLabel, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
+import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
 import { computerLabel } from './computers.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
 
 const trim = (value) => String(value || '').trim();
+const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
-    ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+    ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+// A kind whose key's own note (the setup contract's field) says who routes its requests. Its field may stand folded in
+// More options or stay empty beside a key added under Accounts: Summary says it once before Start while a key can send.
+const ROUTING_NOTES = { aimlapi: 'AIMLAPI_API_KEY' };
 
 function localArtifact(draft) {
     // The direct file wins even if the draft still holds a filename from a Hub repository.
@@ -47,14 +52,17 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     let shownNotes = {};
 
     // One model role as Start saves it. The route's effective lane decides: the local runtime, else the subscription
-    // the full descriptor read names (whether or not it serves this setup), else the API source, always in words.
+    // the full descriptor read names (whether or not it serves this setup), else the API source, always in words; a
+    // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
         const { slot, local, source, model, account, inherits, context, processing, inheritedProcessing } = role;
         const remote = source.startsWith('remote:'), subscription = !local && isSubscriptionSource(source);
         const [, engine, ...name] = remote ? source.split(':') : [];
+        const connections = subscription ? [] : apiConnections(read.draft, profiles);
         const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : apiProviderLabel(source, profiles);
+            : kimiCodeSource(source, connections) ? `${apiProviderLabel(source, profiles, connections)} · ${KIMI_CODE_PAY}`
+                : apiProviderLabel(source, profiles);
         const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
             : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];
         if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
@@ -97,6 +105,15 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
+        const connections = apiConnections(read.draft, profiles);
+        const usesMembership = roles.some(({ local, source }) => !local && !isSubscriptionSource(source) && kimiCodeSource(source, connections));
+        const fallback = roles.some((role) => role.slot === 'fallback');
+        // Both wait for the reset, but a subscription's own pool is watched and continues by itself; a Kimi Code key is not
+        // watched: the work waits for the owner's Try again (after the Fallback, where one is chosen).
+        const subscriptionWait = fallback ? 'Tries the Fallback, then waits for the reset' : 'Waits for the reset, then continues';
+        const membershipWait = fallback ? 'Tries the Fallback, then waits for you to try again after the reset' : 'Waits for you to try again after the reset';
+        const quotaWait = usesSubscription && usesMembership ? `Subscriptions: ${lower(subscriptionWait)}. Kimi Code key: ${lower(membershipWait)}`
+            : usesMembership ? membershipWait : subscriptionWait;
         const routing = (contract.localRoutingModes || []).find((mode) => mode.value === state.localRoutingMode)?.label || 'Cloud models only';
         return {
             choices: [['Connected access', connected],
@@ -106,10 +123,9 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 ['Access level', accessLabel(state.runtimeMode)],
                 ...(trim(state.skillsRepoPath) ? [['Skills repo', trim(state.skillsRepoPath)]] : []),
                 ...consciousness.summaryRows()],
-            limits: [...(read.api || !read.subscription ? [['Total API budget', formatUsd2(state.totalBudget)],
+            limits: [...(!read.quota && (read.api || !read.subscription) ? [['Total API budget', formatUsd2(state.totalBudget)],
                 ['Per-task API cap', formatUsd2(state.perTaskCostUsd)]] : []),
-                ...(usesSubscription ? [['When quota runs out', roles.some((role) => role.slot === 'fallback') ? 'Tries the Fallback, then waits for the reset'
-                    : 'Waits for the reset, then continues']] : [])],
+                ...(usesSubscription || usesMembership ? [['When quota runs out', quotaWait]] : [])],
             assignments: [...(read.local ? [['Local routing', routing]] : []),
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
                     roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),
@@ -123,6 +139,12 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             ? 'Skipping kept the assigned reviewers if there was a saved list, and otherwise chose the Main model for them.' : 'Main changed; reviewers keep the assignments shown above.'} Check the assignments, then Start Ouroboros to save this draft. Later changes in Settings are manual.` : '';
         return { 'data-review-pool-warning': packetOnlyReviewPool(read.catalog) ? PACKET_ONLY_POOL_WARNING : '', 'data-recovery-note': recovery };
     }
+
+    // The routing words of every kind an enabled, configured key of this draft serves, each once.
+    const routingNotice = (read) => [...new Set(apiConnections(read.draft, profiles)
+        .filter((entry) => entry.enabled && entry.configured && ROUTING_NOTES[entry.kind])
+        .map((entry) => trim((contract.providerFields || []).find((field) => field.settingKey === ROUTING_NOTES[entry.kind])?.note)))]
+        .filter(Boolean).join(' ');
 
     function rememberNotes(notes) {
         const startsAsking = Object.entries(notes).some(([attr, text]) => text && !shownNotes[attr]);
@@ -157,6 +179,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             </div>
             ${noteHtml('data-tone="warn" data-review-pool-warning', notes['data-review-pool-warning'])}
             ${noteHtml('data-recovery-note', notes['data-recovery-note'])}
+            ${noteHtml('data-routing-notice', routingNotice(read))}
             ${languageBlockHtml({ onboarding: true })}`;
         },
         /** The owner's open or close of the assignments is kept across renders. */
@@ -179,6 +202,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 if (host && text !== shownNotes[attr]) Object.assign(host, { textContent: text, hidden: !text });
             }
             if (rememberNotes(notes)) details.open = true;
+            const routing = root.querySelector('[data-routing-notice]'), said = routingNotice(read);
+            if (routing && routing.textContent !== said) Object.assign(routing, { textContent: said, hidden: !said });
         },
     };
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { builtinTestRequest, providerTestResultIsCurrent, reachesAnotherPair } from '../modules/settings_connections.js';
-import { providerTestNetworkErrorStatus, providerTestStatusText, providerTestTone } from '../modules/connection_server_check.js';
+import { providerTestNetworkErrorStatus, providerTestStatusText, providerTestTone, testVerdict } from '../modules/connection_server_check.js';
 import { PROVIDER_CARDS, providerSettingsCard } from '../modules/settings_provider_cards.js';
 
 // Setup retains the shared provider cards, each with its keys and forms.
@@ -30,6 +30,10 @@ test('provider test status uses only the controlled compact vocabulary', () => {
     assert.equal(providerTestStatusText({ ok: true, caution }), `Works. ${caution}`);
     assert.equal(providerTestStatusText({ ok: false, error: 'Invalid key', caution }), `Not ready — Invalid key. ${caution}`);
     assert.deepEqual([{ ok: true }, { ok: true, caution }, { ok: false, caution }, { ok: false }].map(providerTestTone), ['ok', 'warn', 'danger', 'danger']);
+    // The line names the model when the server says which one it asked (Kimi Code); the short verdict a key's head keeps does not.
+    assert.equal(providerTestStatusText({ ok: true, model: 'k3.1-pro' }), 'Works · model tested: k3.1-pro');
+    assert.equal(providerTestStatusText({ ok: false, error: 'No credits', model: '  ' }), 'Not ready — No credits', 'a blank model is no model');
+    assert.equal(testVerdict({ ok: true, model: 'k3.1-pro' }).text, 'Works');
 });
 
 test('provider test responses apply only to the exact draft generation', () => {

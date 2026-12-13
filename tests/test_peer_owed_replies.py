@@ -1,4 +1,4 @@
-"""A reply a restart interrupted: the built-in connector's owed records (``peer_links.record_owed``) and their resume.
+"""A reply a restart interrupted: the built-in connector's owed records (``peer_link_store.record_owed``), resumed.
 
 Each test stands in for a restart by a new call of the start's own handler (``peer_replies.resume_owed``) over the
 state an earlier "process" left: in-process, not a process restart. Two real letter doors (``_both_sides``) and the
@@ -12,11 +12,11 @@ from tests.test_peer_messages import (_approve, _arrival, _both_sides, _enable_c
 
 
 def _owed(root) -> list:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.install_identity import acting_as
 
     with acting_as(root):
-        return peer_links.owed_refs(root)
+        return peer_link_store.owed_refs(root)
 
 
 def _unreported_turn(pair, monkeypatch, client_b, text):
@@ -134,7 +134,7 @@ def test_nothing_is_promised_to_a_revoked_or_unknown_link_and_a_heard_message_ow
     """A revoked link takes its owed records with it, so no start sends there; a registry that cannot be read keeps the
     records unread for a later start; a message heard with consciousness Off started no turn and owes nothing."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
 
     pair = introduce(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False)
@@ -145,14 +145,14 @@ def test_nothing_is_promised_to_a_revoked_or_unknown_link_and_a_heard_message_ow
                              headers=pair.headers()).status_code == 200
     assert _owed(pair.root_b) == [], "heard, no turn: nothing owed"
     with acting_as(pair.root_b):
-        peer_links.record_owed(pair.root_b, pair.link_id, "turn-unsent", place_id=pair.place_b)
-    real_registry = peer_links.read_registry
-    monkeypatch.setattr(peer_links, "read_registry", lambda root: (_ for _ in ()).throw(
-        peer_links.PeerLinkError("peer_links_unreadable", "needs repair", 503)))
+        peer_link_store.record_owed(pair.root_b, pair.link_id, "turn-unsent", place_id=pair.place_b)
+    real_registry = peer_link_store.read_registry
+    monkeypatch.setattr(peer_link_store, "read_registry", lambda root: (_ for _ in ()).throw(
+        peer_link_store.PeerLinkError("peer_links_unreadable", "needs repair", 503)))
     sent: list = []
     monkeypatch.setattr(replies, "_resume_quietly", lambda root, owed: sent.append(owed))
     replies.resume_owed(pair.root_b)
-    monkeypatch.setattr(peer_links, "read_registry", real_registry)
+    monkeypatch.setattr(peer_link_store, "read_registry", real_registry)
     assert sent == [] and _owed(pair.root_b) == [(pair.link_id, "turn-unsent")], "unknown: kept, unread"
     with acting_as(pair.root_b):
         peer_links.revoke(pair.root_b, pair.link_id)
@@ -172,7 +172,7 @@ def test_a_late_reply_leaves_only_under_the_rules_its_words_were_approved_under(
     the Safety coverage, a record naming no reading): said once in B's room with the words beside it, nothing sent,
     nothing owed after, no second model turn."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links, places, safety_config
+    from ouroboros import peer_link_store, places, safety_config
     from ouroboros.install_identity import acting_as
     from ouroboros.utils import atomic_write_json
 
@@ -219,8 +219,8 @@ def test_a_late_reply_leaves_only_under_the_rules_its_words_were_approved_under(
 
         turn = _unreported_turn(pair, monkeypatch, client_b, "Older.")
         with acting_as(pair.root_b):  # a record an earlier version wrote: it names no reading
-            record = peer_links.owed_record(pair.root_b, pair.link_id, turn)
-            atomic_write_json(peer_links._owed_path(pair.root_b, pair.link_id, turn),
+            record = peer_link_store.owed_record(pair.root_b, pair.link_id, turn)
+            atomic_write_json(peer_link_store._owed_path(pair.root_b, pair.link_id, turn),
                               {key: record[key] for key in ("work_ref", "place_id", "at")})
         resume()
         assert "Reply of an older record." not in texts_a(client_a) and _owed(pair.root_b) == []
@@ -417,7 +417,7 @@ def _abstract_sender(tmp_path, monkeypatch, *, states=(), record=None, link_usab
     from types import SimpleNamespace
 
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links, place_projection, presence_delivery
+    from ouroboros import peer_link_store, peer_links, place_projection, presence_delivery
     from ouroboros.gateways import peer as peer_gw
 
     journal, receipts, answers, held = [], [], [], {"record": dict(record) if record else None}
@@ -430,7 +430,7 @@ def _abstract_sender(tmp_path, monkeypatch, *, states=(), record=None, link_usab
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda *args: set(states))
     monkeypatch.setattr(peer_links, "link_of_place", lambda root, place_id: ("link-0001", {"peer_install_id": "install-a"}))
     monkeypatch.setattr(peer_links, "outgoing_link", lambda place_id, drive_root=None: link if link_usable else None)
-    monkeypatch.setattr(peer_links, "sending_record", lambda root, link_id, letter_id: held["record"])
+    monkeypatch.setattr(peer_link_store, "sending_record", lambda root, link_id, letter_id: held["record"])
 
     def record_sending(root, link_id, letter_id, **fields):
         journal.append("record")
@@ -460,10 +460,10 @@ def _abstract_sender(tmp_path, monkeypatch, *, states=(), record=None, link_usab
         journal.append("settle")
         held["record"] = None
 
-    monkeypatch.setattr(peer_links, "record_sending", record_sending)
-    monkeypatch.setattr(peer_links, "confirm_sending", confirm_sending)
-    monkeypatch.setattr(peer_links, "rollback_sending", rollback_sending)
-    monkeypatch.setattr(peer_links, "settle_sending", settle_sending)
+    monkeypatch.setattr(peer_link_store, "record_sending", record_sending)
+    monkeypatch.setattr(peer_link_store, "confirm_sending", confirm_sending)
+    monkeypatch.setattr(peer_link_store, "rollback_sending", rollback_sending)
+    monkeypatch.setattr(peer_link_store, "settle_sending", settle_sending)
     monkeypatch.setattr(replies, "_receipts", lambda root: SimpleNamespace(
         record=lambda connector, receipt: receipts.append(receipt["state"])))
     monkeypatch.setattr(replies, "_RETRY_PAUSE_SEC", 0.0)
@@ -524,7 +524,7 @@ def test_an_attempt_a_stop_interrupted_reads_as_unconfirmed_on_the_next_call_and
     at a start the reconciliation writes the owed ``uncertain`` receipt from the record alone, sends nothing, and a
     record whose settling receipt landed leaves."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links, presence_delivery
+    from ouroboros import peer_link_store, presence_delivery
     from ouroboros.gateways import peer as peer_gw
 
     refusal = peer_gw._unavailable("link_paused", "paused there", 403, "link_paused")
@@ -538,7 +538,7 @@ def test_an_attempt_a_stop_interrupted_reads_as_unconfirmed_on_the_next_call_and
     written, settled = [], []
     monkeypatch.setattr(replies, "_record_receipt", lambda root, link_id, account_id, letter_id, state, **kw: written.append(
         (link_id, account_id, letter_id, state, kw["text"], kw["reply_to"], kw["origin"])) or True)
-    monkeypatch.setattr(peer_links, "settle_sending", lambda root, link_id, letter_id: settled.append(letter_id))
+    monkeypatch.setattr(peer_link_store, "settle_sending", lambda root, link_id, letter_id: settled.append(letter_id))
     states = {"msg-a": set(), "msg-b": {"delivered"}, "msg-c": {"uncertain"}, "msg-d": set(), "msg-e": {"uncertain"}}
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda root, skill, account, letter_id, part:
                         states[letter_id])
@@ -590,7 +590,7 @@ def test_one_call_at_a_time_sends_a_letter_and_a_readable_delivery_outlives_an_u
     receipt in readable history answers ``delivered`` though the sending record cannot be read, while with no receipt
     that unreadable record is ``unknown`` (no POST, no fabricated ``uncertain`` receipt)."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     send, journal, receipts, held = _abstract_sender(tmp_path, monkeypatch)
     claim = f"{tmp_path.resolve()}\0link-0001\0msg-0001"
@@ -602,13 +602,13 @@ def test_one_call_at_a_time_sends_a_letter_and_a_readable_delivery_outlives_an_u
     assert (busy["state"], busy["code"], journal, receipts) == ("busy", "letter_in_flight", [], []), busy
 
     def unreadable(root, link_id, letter_id):
-        raise peer_links.PeerLinkError("peer_links_unreadable", "needs repair", 503)
+        raise peer_link_store.PeerLinkError("peer_links_unreadable", "needs repair", 503)
 
     send, journal, receipts, held = _abstract_sender(tmp_path / "d", monkeypatch, states={"delivered"})
-    monkeypatch.setattr(peer_links, "sending_record", unreadable)
+    monkeypatch.setattr(peer_link_store, "sending_record", unreadable)
     assert send()["state"] == "delivered" and journal == []
     send, journal, receipts, held = _abstract_sender(tmp_path / "u", monkeypatch, link_usable=False)
-    monkeypatch.setattr(peer_links, "sending_record", unreadable)
+    monkeypatch.setattr(peer_link_store, "sending_record", unreadable)
     kept = send()
     assert (kept["state"], kept["code"], kept["recorded"], journal, receipts) == (
         "unknown", "peer_links_unreadable", False, [], []), kept
@@ -811,7 +811,7 @@ def test_a_rules_change_before_a_send_tells_an_unfinished_attempt_from_unwritten
     its receipt), and whose rules then changed: its end reported again holds it without a POST, gives its room the
     ``uncertain`` receipt that attempt owed and says it may have arrived, never "nothing was sent"."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links, places
+    from ouroboros import peer_link_store, places
     from ouroboros.install_identity import acting_as
     from ouroboros.presence_continuation import output_ref
     from ouroboros.task_results import load_task_result
@@ -825,9 +825,10 @@ def test_a_rules_change_before_a_send_tells_an_unfinished_attempt_from_unwritten
         with acting_as(pair.root_b):
             event = load_task_result(pair.root_b, turn)["metadata"]["presence"]["event"]
             letter_id = replies.message_letter_id(pair.link_id, output_ref(turn, "terminal", event["conversation_key"]))
-            peer_links.record_sending(pair.root_b, pair.link_id, letter_id, account_id=event["account_id"],
-                                      text="Reply cut short.", reply_to="m-Cut.",
-                                      origin={"kind": "automatic", "task_id": turn, "source_event_id": "peer-msg:m-Cut."})
+            peer_link_store.record_sending(pair.root_b, pair.link_id, letter_id, account_id=event["account_id"],
+                                           text="Reply cut short.", reply_to="m-Cut.",
+                                           origin={"kind": "automatic", "task_id": turn,
+                                                   "source_event_id": "peer-msg:m-Cut."})
             places.edit_place(pair.root_b, pair.place_b, "add_note", author=places.AUTHOR_OWNER,
                               text="Ask me before replying to Laptop.")
         replies.deliver_owed(pair.root_b, turn)  # its end reported again: no start's reconciliation runs first
@@ -841,15 +842,15 @@ def test_a_rules_change_before_a_send_tells_an_unfinished_attempt_from_unwritten
 
 
 def test_an_address_written_beside_an_approval_reads_and_replaces_it_as_one_step(tmp_path, monkeypatch):
-    """A work's owed record is read and replaced under the registry's writer lock (``peer_links.record_owed``): a
-    writer of only its address keeps an approval another writer recorded, and the read happens inside that lock, so
-    no concurrent approval falls between them. Pure stand-ins: no store beyond the record files."""
+    """A work's owed record is read and replaced under the registry's writer lock (``peer_link_store.record_owed``):
+    a writer of only its address keeps an approval another writer recorded, and the read happens inside that lock,
+    so no concurrent approval falls between them. Pure stand-ins: no store beyond the record files."""
     import contextlib
 
-    from ouroboros import peer_links, utils
+    from ouroboros import peer_link_store, utils
 
     journal: list = []
-    real_read = peer_links.owed_record
+    real_read = peer_link_store.owed_record
 
     @contextlib.contextmanager
     def lock(path, **_kw):
@@ -858,10 +859,10 @@ def test_an_address_written_beside_an_approval_reads_and_replaces_it_as_one_step
         journal.append("unlock")
 
     monkeypatch.setattr(utils, "json_update_lock", lock)
-    monkeypatch.setattr(peer_links, "owed_record", lambda *a: journal.append("read") or real_read(*a))
-    peer_links.record_owed(tmp_path, "link-0001", "work-1", place_id="place-b", approved={"sha": "basis-1"})
+    monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: journal.append("read") or real_read(*a))
+    peer_link_store.record_owed(tmp_path, "link-0001", "work-1", place_id="place-b", approved={"sha": "basis-1"})
     journal.clear()
-    peer_links.record_owed(tmp_path, "link-0001", "work-1", place_id="place-b")  # an address only
+    peer_link_store.record_owed(tmp_path, "link-0001", "work-1", place_id="place-b")  # an address only
     assert journal == ["lock", "read", "unlock"], journal
     assert real_read(tmp_path, "link-0001", "work-1")["approved"] == {"sha": "basis-1"}
 
@@ -872,7 +873,7 @@ def test_automatic_reply_lost_receipt_reconciles_confirmed_even_under_pause_and_
     is revoked on startup reconciliation), reconciling writes the confirmed receipt with zero extra POSTs and never
     emits ``Reply held`` or downgrades to ``uncertain``."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links, places, presence_delivery
+    from ouroboros import peer_link_store, places, presence_delivery
     from ouroboros.gateways import peer as peer_gw
     from ouroboros.install_identity import acting_as
 
@@ -918,7 +919,7 @@ def test_automatic_reply_lost_receipt_reconciles_confirmed_even_under_pause_and_
     written, settled = [], []
     monkeypatch.setattr(replies, "_record_receipt", lambda root, link_id, account_id, letter_id, state, **kw:
                         written.append((letter_id, state)) or True)
-    monkeypatch.setattr(peer_links, "settle_sending", lambda root, link_id, letter_id: settled.append(letter_id))
+    monkeypatch.setattr(peer_link_store, "settle_sending", lambda root, link_id, letter_id: settled.append(letter_id))
     existing = {"m-del": {"uncertain"}, "m-fail": set()}
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda root, skill, acc, lid, part: existing[lid])
     replies._reconcile_sending(tmp_path, [
@@ -936,7 +937,7 @@ def test_transient_storage_pause_and_unreadable_switch_preserve_owed_while_revoc
     check and send all keep an unsent reply owed with no ``Reply held``; real revocation (even though it pauses the
     place) keeps its terminal hold."""
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_letters, peer_links, place_projection
+    from ouroboros import peer_letters, peer_link_store, peer_links, place_projection
     from ouroboros.gateways import peer as peer_gw
     from ouroboros.install_identity import acting_as
 
@@ -966,12 +967,12 @@ def test_transient_storage_pause_and_unreadable_switch_preserve_owed_while_revoc
         monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
 
         # 2. Transient owed_record PeerLinkError.
-        real_owed_read = peer_links.owed_record
-        monkeypatch.setattr(peer_links, "owed_record", lambda *a: (_ for _ in ()).throw(
-            peer_links.PeerLinkError("peer_links_unreadable", "busy", 503)))
+        real_owed_read = peer_link_store.owed_record
+        monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: (_ for _ in ()).throw(
+            peer_link_store.PeerLinkError("peer_links_unreadable", "busy", 503)))
         resume()
         assert _owed(pair.root_b) == [(pair.link_id, turn)] and _held_notices(client_b, pair) == []
-        monkeypatch.setattr(peer_links, "owed_record", real_owed_read)
+        monkeypatch.setattr(peer_link_store, "owed_record", real_owed_read)
 
         # 3. Transient speech_basis unreadable ("") while link & place are active -> rules_unreadable (still owed).
         real_basis = peer_letters.speech_basis
@@ -981,12 +982,12 @@ def test_transient_storage_pause_and_unreadable_switch_preserve_owed_while_revoc
         monkeypatch.setattr(peer_letters, "speech_basis", real_basis)
 
         # 4. Transient record_sending lock/IO failure -> sending_unrecorded (still owed).
-        real_rec_send = peer_links.record_sending
-        monkeypatch.setattr(peer_links, "record_sending", lambda *a, **kw: (_ for _ in ()).throw(
-            peer_links.PeerLinkError("peer_links_unreadable", "lock timeout", 503)))
+        real_rec_send = peer_link_store.record_sending
+        monkeypatch.setattr(peer_link_store, "record_sending", lambda *a, **kw: (_ for _ in ()).throw(
+            peer_link_store.PeerLinkError("peer_links_unreadable", "lock timeout", 503)))
         resume()
         assert _owed(pair.root_b) == [(pair.link_id, turn)] and _held_notices(client_b, pair) == []
-        monkeypatch.setattr(peer_links, "record_sending", real_rec_send)
+        monkeypatch.setattr(peer_link_store, "record_sending", real_rec_send)
 
         # 5. Lawful Pause occurring BETWEEN _deliver_output's check and gateway.send_message (mid-send race).
         real_send_msg = peer_gw.PeerGateway.send_message
@@ -1004,19 +1005,19 @@ def test_transient_storage_pause_and_unreadable_switch_preserve_owed_while_revoc
         # 7. Control: a revoked link (even though revoke() sets place state=paused!) keeps its terminal hold.
         rev_turn = _unreported_turn(pair, monkeypatch, client_b, "Revoke.")
         with acting_as(pair.root_b):
-            saved_owed = peer_links.owed_record(pair.root_b, pair.link_id, rev_turn)
+            saved_owed = peer_link_store.owed_record(pair.root_b, pair.link_id, rev_turn)
             peer_links.revoke(pair.root_b, pair.link_id)
             # Re-plant owed record to simulate a race where revoke ran while _deliver_output was about to deliver.
-            peer_links.record_owed(pair.root_b, pair.link_id, rev_turn, place_id=pair.place_b,
-                                   approved=saved_owed.get("approved"))
+            peer_link_store.record_owed(pair.root_b, pair.link_id, rev_turn, place_id=pair.place_b,
+                                        approved=saved_owed.get("approved"))
         assert replies._deliver_until_settled(pair.root_b, pair.link_id, rev_turn) is True
         assert _owed(pair.root_b) == []
         assert len(_held_notices(client_b, pair)) == 1 and "revoked" in _held_notices(client_b, pair)[0]["text"]
 
     # _prestart_unowed also keeps any owed record when owed_record raises PeerLinkError.
     from ouroboros.gateway import peer_letters_api
-    monkeypatch.setattr(peer_links, "owed_record", lambda *a: (_ for _ in ()).throw(
-        peer_links.PeerLinkError("peer_links_unreadable", "busy", 503)))
+    monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: (_ for _ in ()).throw(
+        peer_link_store.PeerLinkError("peer_links_unreadable", "busy", 503)))
     assert peer_letters_api._prestart_unowed(pair.root_b, pair.link_id, "turn-x", "conv-x", "id-x") is False
 
 
@@ -1026,7 +1027,7 @@ def test_resume_owed_does_not_head_of_line_block_healthy_peer_behind_unreachable
     import threading
 
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     release_a = threading.Event()
     a_entered = threading.Event()
@@ -1035,10 +1036,11 @@ def test_resume_owed_does_not_head_of_line_block_healthy_peer_behind_unreachable
 
     monkeypatch.setattr(replies, "_FOLLOW_UP_SEC", (60.0, 120.0))
     refs = [("link-slow", "turn-a"), ("link-fast", "turn-b")]
-    monkeypatch.setattr(peer_links, "owed_refs", lambda root, lid="": [row for row in refs if not lid or row[0] == lid])
+    monkeypatch.setattr(peer_link_store, "owed_refs",
+                        lambda root, lid="": [row for row in refs if not lid or row[0] == lid])
     monkeypatch.setattr("ouroboros.peer_channel_queue._has_pending_files_for_link", lambda *a: True)
-    monkeypatch.setattr(peer_links, "sending_records", lambda root: [])
-    monkeypatch.setattr(peer_links, "owed_version", lambda root, lid, ref: (lid, ref))
+    monkeypatch.setattr(peer_link_store, "sending_records", lambda root: [])
+    monkeypatch.setattr(peer_link_store, "owed_version", lambda root, lid, ref: (lid, ref))
     monkeypatch.setattr("ouroboros.place_projection.linked_speech_switch_state", lambda root: "on")
 
     def fake_deliver(root, ref, *, link_id, seen):
@@ -1082,7 +1084,7 @@ def test_prewire_unavailable_reclassification_and_silent_speech_basis_mismatch_s
     from types import SimpleNamespace
 
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_letters, peer_links, place_projection, places, presence_delivery
+    from ouroboros import peer_letters, peer_link_store, peer_links, place_projection, places, presence_delivery
     from ouroboros.gateways import peer as peer_gw
 
     link = peer_links.OutgoingLink(
@@ -1094,10 +1096,10 @@ def test_prewire_unavailable_reclassification_and_silent_speech_basis_mismatch_s
     notices: list[str] = []
     monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     monkeypatch.setattr(presence_delivery, "recorded_states", lambda *a: set())
-    monkeypatch.setattr(peer_links, "sending_record", lambda *a: None)
-    monkeypatch.setattr(peer_links, "record_sending", lambda *a, **kw: 1)
-    monkeypatch.setattr(peer_links, "rollback_sending", lambda *a, **kw: True)
-    monkeypatch.setattr(peer_links, "owed_record", lambda *a: {
+    monkeypatch.setattr(peer_link_store, "sending_record", lambda *a: None)
+    monkeypatch.setattr(peer_link_store, "record_sending", lambda *a, **kw: 1)
+    monkeypatch.setattr(peer_link_store, "rollback_sending", lambda *a, **kw: True)
+    monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: {
         "work_ref": "turn-1",
         "approved": {__import__("hashlib").sha256(b"Reply.").hexdigest(): "basis-active"},
     })
@@ -1156,7 +1158,7 @@ def test_prewire_unavailable_reclassification_and_silent_speech_basis_mismatch_s
         places={"place-b": SimpleNamespace(state=places.STATE_ACTIVE, label="Laptop")},
         peer=lambda pid: {"mine": True},
     ))
-    monkeypatch.setattr(peer_links, "_read_secret", lambda root, lid: "secret-key")
+    monkeypatch.setattr(peer_link_store, "_read_secret", lambda root, lid: "secret-key")
     state.update(speech_refusal=None, row={"peer_install_id": "install-a"}, outgoing=None)
     code, _msg = replies._explain_missing_outgoing(tmp_path, "place-b", "link-0001", expected_account_id="install-a")
     assert code == "peer_link_transient" and code in replies._STILL_OWED
@@ -1168,8 +1170,8 @@ def test_prewire_unavailable_reclassification_and_silent_speech_basis_mismatch_s
     posts: list[str] = []
     monkeypatch.setattr(replies, "_receipts", lambda root: SimpleNamespace(
         record=lambda conn, rcpt: receipts.append(rcpt["state"])))
-    monkeypatch.setattr(peer_links, "settle_sending", lambda *a: None)
-    monkeypatch.setattr(peer_links, "_read_secret", lambda root, lid: "")
+    monkeypatch.setattr(peer_link_store, "settle_sending", lambda *a: None)
+    monkeypatch.setattr(peer_link_store, "_read_secret", lambda root, lid: "")
     state.update(
         speech_refusal=None,
         row={"peer_install_id": "install-a", "created_at": "2026-11-25T00:00:00Z",
@@ -1189,7 +1191,7 @@ def test_prewire_unavailable_reclassification_and_silent_speech_basis_mismatch_s
         text="Reply.", reply_to="m-1", source_event_id="ev-1", kind="presence",
     )
     assert (settled_tmp, wait_tmp, posts, notices) == (False, None, [], [])
-    monkeypatch.setattr(peer_links, "_read_secret", lambda root, lid: "secret-key")
+    monkeypatch.setattr(peer_link_store, "_read_secret", lambda root, lid: "secret-key")
     state["outgoing"] = link
     settled_ok, wait_ok = replies._deliver_output(
         tmp_path, place, "conv-key", producer="turn-1", output_ref="out-1",
@@ -1206,7 +1208,7 @@ def test_automatic_output_repeat_freezes_original_empty_or_addressed_reply_to_an
     from types import SimpleNamespace
 
     import ouroboros.peer_replies as replies
-    from ouroboros import peer_letters, peer_links, place_projection, presence_delivery
+    from ouroboros import peer_letters, peer_link_store, peer_links, place_projection, presence_delivery
     from ouroboros.gateways import peer as peer_gw
 
     link = peer_links.OutgoingLink(
@@ -1224,10 +1226,10 @@ def test_automatic_output_repeat_freezes_original_empty_or_addressed_reply_to_an
     monkeypatch.setattr(replies, "_tool_sent", lambda *a: False)
     monkeypatch.setattr(replies, "_RETRY_PAUSE_SEC", 0.0)
     monkeypatch.setattr(replies, "_FOLLOW_UP_SEC", ())
-    monkeypatch.setattr(peer_links, "read_registry", lambda *a: {"links": {link.link_id: {
+    monkeypatch.setattr(peer_link_store, "read_registry", lambda *a: {"links": {link.link_id: {
         "peer_install_id": link.peer_install_id, "place_id": link.place_id,
     }}})
-    monkeypatch.setattr(peer_links, "owed_record", lambda *a: {
+    monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: {
         "work_ref": "turn-1",
         "approved": {__import__("hashlib").sha256(b"Early output.").hexdigest(): "basis-1"},
     })
@@ -1250,7 +1252,7 @@ def test_automatic_output_repeat_freezes_original_empty_or_addressed_reply_to_an
     )
     assert settled1 is False
     lid = replies.message_letter_id("link-0001", "turn-1:out:0")
-    assert peer_links.sending_record(tmp_path, "link-0001", lid)["reply_to"] == ""
+    assert peer_link_store.sending_record(tmp_path, "link-0001", lid)["reply_to"] == ""
 
     # Mismatched text or recipient on same letter_id is rejected with zero POSTs.
     wire_calls.clear()
@@ -1281,10 +1283,10 @@ def test_automatic_output_repeat_freezes_original_empty_or_addressed_reply_to_an
 
     # _reconcile_confirmed + confirm_sending also preserve original empty reply_to="" when called with reply_to="m-2".
     lid2 = "msg-empty-confirmed"
-    peer_links.record_sending(tmp_path, "link-0001", lid2, account_id="install-a", place_id="place-b",
-                              text="Empty confirmed.", reply_to="", origin={"kind": "automatic", "task_id": "t-2"})
-    peer_links.confirm_sending(tmp_path, "link-0001", lid2, state="delivered", reply_to="m-2")
-    assert peer_links.sending_record(tmp_path, "link-0001", lid2)["reply_to"] == ""
+    peer_link_store.record_sending(tmp_path, "link-0001", lid2, account_id="install-a", place_id="place-b",
+                                   text="Empty confirmed.", reply_to="", origin={"kind": "automatic", "task_id": "t-2"})
+    peer_link_store.confirm_sending(tmp_path, "link-0001", lid2, state="delivered", reply_to="m-2")
+    assert peer_link_store.sending_record(tmp_path, "link-0001", lid2)["reply_to"] == ""
     receipts.clear()
     done = replies.send_peer_message(
         tmp_path, "place-b", letter_id=lid2, text="Empty confirmed.", reply_to="m-2",

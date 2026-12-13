@@ -246,7 +246,7 @@ def test_compressed_patch_clone_and_streamed_fallback_keep_identity(tmp_path, mo
     published = tmp_path / "published.patch"
     assert artifacts.copy_artifact_file(source, published, expected=expected) == expected
     assert published.stat().st_flags & stat.UF_COMPRESSED
-    monkeypatch.setattr(artifacts, "clone_file", lambda *_: False)
+    monkeypatch.setattr(storage, "clone_file", lambda *_: False)
     streamed = tmp_path / "streamed.patch"
     assert artifacts.copy_artifact_file(source, streamed, expected=expected) == expected
     assert streamed.read_bytes() == raw

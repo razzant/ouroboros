@@ -517,6 +517,7 @@ def test_tray_quit_closes_the_active_git_setup_loop(settings, monkeypatch):
     import sys
     import types
     import launcher
+    from tests.test_launcher_startup_quit import _WindowEvent
     owners, events = [], []
     original = background.Background
 
@@ -532,7 +533,7 @@ def test_tray_quit_closes_the_active_git_setup_loop(settings, monkeypatch):
         events.append('setup destroyed')
         webview.windows.remove(window)
 
-    window = SimpleNamespace(destroy=destroy)
+    window = SimpleNamespace(destroy=destroy, events=SimpleNamespace(before_show=_WindowEvent(), shown=_WindowEvent()))
 
     def create_window(*args, **kwargs):
         webview.windows.append(window)
@@ -541,6 +542,7 @@ def test_tray_quit_closes_the_active_git_setup_loop(settings, monkeypatch):
     webview.create_window = create_window
 
     def run_setup(**kwargs):
+        window.events.shown.set()
         owners[0].request_quit()
         closer = next((t for t in threading.enumerate() if t.name == 'ouroboros-quit'), None)
         if closer is not None:
@@ -561,7 +563,7 @@ def test_tray_quit_closes_the_active_git_setup_loop(settings, monkeypatch):
                         ('_agent_proc', None), ('_agent_job', None), ('_webview_window', None),
                         ('DATA_DIR', settings.parent), ('acquire_pid_lock', lambda: True),
                         ('automatic_launch_allowed', lambda *a: True), ('Background', owner),
-                        ('paint_room', lambda window: None),  # the macOS leaf; this fake window has no events
+                        ('paint_room', lambda window: None),  # no native paint in this fixture
                         ('check_git', lambda: False), ('stop_agent', lambda: events.append('ordinary stop'))):
         monkeypatch.setattr(launcher, name, value)
     launcher.main([])

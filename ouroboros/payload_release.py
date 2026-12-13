@@ -551,9 +551,10 @@ def _hold_line(root: Any, task_id: str, reads: Any, held: contextlib.ExitStack) 
 
 
 def release(root: Any, row: Dict[str, Any], live: Callable[[str], Any], guard: Callable[[], Any], *,
-            actor: str = "owner") -> Tuple[str, int]:
+            actor: str = "owner", wake: bool = True) -> Tuple[str, int]:
     """The owner's exact choice of one previewed proposal: ``(why it stays, or "", bytes really moved)``.
-    ``release_partial`` when some moved: the rest is never deleted later without a new choice."""
+    ``release_partial`` when some moved: the rest is never deleted later without a new choice. WAKE asks the
+    maintenance child for the trash entry's deletion; Free asks itself once its run says what ROW has ``published``."""
     from ouroboros import maintenance
     from ouroboros.owner_keep import gate
     from ouroboros.store import StoreBusy, acquisition_budget
@@ -641,12 +642,13 @@ def release(root: Any, row: Dict[str, Any], live: Callable[[str], Any], guard: C
             try:
                 if accounted is not None:
                     _publish(root, staging, accounted["slots"])
+                    row["published"] = bool(accounted["slots"])  # in the trash now, zero-byte files too
             except OSError:  # recorded released, its bytes still staged: the next custody pass hands them over
                 log.warning("Released files of %s stay staged until the next custody pass", task_id, exc_info=True)
                 accounted = None
     if accounted is None:
         return "release_pending", 0  # moved into its staging; the next custody pass records and hands it over
-    if accounted["slots"]:
+    if accounted["slots"] and wake:
         maintenance.child.request()  # the trash entry's deletion is the maintenance child's job
     moved = int(accounted["bytes"])
     if not refusal and not accounted["held"]:
@@ -662,9 +664,10 @@ def _move_selected(source, target, root, stamp):
 
 
 def settle(root: Any, item: Any, live: Callable[[str], Any], guard: Callable[[], Any], *, owner: bool) -> Tuple[str, int]:
-    """Storage -> Free's run of one chosen proposal (its preview ``row``); a failure is ``other``, never raised."""
+    """Storage -> Free's run of one chosen proposal (its preview ``row``); a failure is ``other``, never raised.
+    The caller publishes the move, then asks the trash lane (``FreeSpace._settle``)."""
     try:
-        return release(root, item.row, live, guard, actor="owner" if owner else "mind")
+        return release(root, item.row, live, guard, actor="owner" if owner else "mind", wake=False)
     except Exception:
         log.warning("Stored files of %s were not released", getattr(item, "key", ""), exc_info=True)
         return "other", 0

@@ -113,6 +113,8 @@ def test_reference_resume_keeps_byte_gate(author, monkeypatch, changed):  # noqa
     if changed:  # the settled outcome reads back without the old bytes; changed bytes never inherit its PASS
         assert text.startswith("Review outcome already settled, returned read-only") and _commit_count(a) == 1, text
         assert "value = 3" in _git(a.repo, "diff", "--cached"), "the author's staged change is left as it was"
+        # The readback says what the wave's seats were shown about tests, from its record; this call ran none.
+        assert _handback(text)["tests_exhibit"]["tests_this_call"] == "not run in this call", text
     else:  # the exact bytes: the collected outcome returns, and only the author's continuation lands them
         assert text.startswith("Review outcome returned before commit. ") and _commit_count(a) == 1, text
         with _parent(a):
@@ -833,7 +835,9 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     """Trigger 1 (#2901): a mixed commit wave whose counted seats closed while an additional adviser is still open —
     whether initially ``state=pending`` or ``state=settled`` — must keep read-only collection live through a synthetic
     read-only gateway (no-op before terminal, zero dispatch), surface the adviser's late terminal answer on the same
-    reference, and preserve earlier counted answers, verdict/both questions, author decision and settled status."""
+    reference, and preserve earlier counted answers, verdict/both questions, author decision and settled status. The
+    scratch its start recorded as unavailable is said on its open row by both collectors (unbound, then bound and
+    running) without a write, and kept on the row its answer settles."""
     from dataclasses import asdict
 
     from ouroboros import claudexor_daemon, delegate_custody, observability, review_ledger as rl, review_substrate
@@ -858,7 +862,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         # Settle counted seats s1 & s2 onto a pending record while leaving additional adviser a1 open.
         running_a1 = {**world.attempt.triad_raw_results[-1], "surface": "multi_model_review", "parts": ["change"]}
         with monkeypatch.context() as mp:
-            mp.setattr(review_pause, "_left_seats", lambda _rec: (world.attempt, [_seat("s1"), _seat("s2"), running_a1], ""))
+            mp.setattr(review_pause, "_left_seats", lambda _rec, **_: (world.attempt, [_seat("s1"), _seat("s2"), running_a1], ""))
             assert review_pause._settled_aggregate(world.left) == ""
         a1_policy = {"parts": ["change"], "output_shape": "array", "additional": True}
         terminal_text = FAIL_TEXT
@@ -916,7 +920,13 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         slot_id="a1", operation_id="op-a1", route="codex",
         request={"primaryHarness": "codex", "harnesses": ["codex"], "mode": "ask", "access": "readonly",
                  "authPreference": "subscription", "scope": {"kind": "project", "root": str(world.repo)}},
+        work_order_source_request={"service_gap": "scratch_unavailable"},  # its preparation failed before the start
     )
+
+    def a1_said(payload):  # the adviser's row, and whether any other row says a gap
+        a1 = next(r for r in payload["rows"] if r["seat_id"] == "a1")
+        return a1["status"], a1["operation_id"], a1.get("service_gap"), any(
+            r.get("service_gap") for r in payload["rows"] if r["seat_id"] != "a1")
 
     gateway_state = {"detail": {"summary": {"runId": "run-a1", "state": "running"}}, "calls": []}
 
@@ -967,7 +977,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     assert "no new reviewer was sent" in unbound and "still running" in unbound, unbound
     unbound_payload = _handback(unbound)
     assert unbound_payload["state"] == initial_state
-    assert next(r for r in unbound_payload["rows"] if r["seat_id"] == "a1")["status"] == "pending"
+    assert a1_said(unbound_payload) == ("pending", "op-a1", "scratch_unavailable", False)  # rendered, never written
     assert rl.load_record(world.data, world.record_id) == before_rec
     assert rl.index_path(world.data).read_bytes() == before_index
     assert load_state(world.data).attempts[-1] == saved
@@ -985,7 +995,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     assert "no new reviewer was sent" in still_open and "still running" in still_open, still_open
     open_payload = _handback(still_open)
     assert open_payload["state"] == initial_state
-    assert next(r for r in open_payload["rows"] if r["seat_id"] == "a1")["status"] == "pending"
+    assert a1_said(open_payload) == ("pending", "op-a1", "scratch_unavailable", False)
     assert rl.load_record(world.data, world.record_id) == before_rec
     assert rl.index_path(world.data).read_bytes() == before_index
     assert load_state(world.data).attempts[-1] == saved
@@ -1004,7 +1014,9 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     assert payload["state"] == "settled", payload
     a1_row = next(r for r in payload["rows"] if r["seat_id"] == "a1")
     assert a1_row["status"] == "responded" and a1_row["operation_id"] == "op-a1", a1_row
+    assert a1_said(payload)[2:] == ("scratch_unavailable", False)  # now the settled row's own, as its answer wrote it
     after_rec = rl.load_record(world.data, world.record_id)
+    assert next(r for r in after_rec["rows"] if r["seat_id"] == "a1")["service_gap"] == "scratch_unavailable"
     assert after_rec["state"] == "settled" and after_rec["revision"] == before_rec["revision"] + 1
     assert after_rec["rows"][:2] == before_rec["rows"][:2], "earlier counted answers must remain untouched"
     assert after_rec["verdict"]["aggregate"] == before_rec["verdict"]["aggregate"] == "PASS"
@@ -1200,7 +1212,7 @@ def test_foreign_attempt_update_does_not_lose_saved_answer(tmp_path, monkeypatch
     ctx, ledger, source, record, attempt, ref = _retained_mixed_commit(tmp_path)
     calls = []
 
-    def collect_then_change_source(_coordinates):
+    def collect_then_change_source(_coordinates, **_):
         calls.append("attach-only read")
         if condition == "retired":
             source.rename(source.with_name("retired-source"))
@@ -1224,7 +1236,7 @@ def test_compacted_mixed_commit_returns_counted_evidence_without_a_live_adviser_
     from ouroboros.tools.review_collection import collect_commit_reference
 
     ctx, _ledger, _source, record, _attempt, ref = _retained_mixed_commit(tmp_path, compacted=True)
-    monkeypatch.setattr(review_pause, "_left_seats", lambda _record: pytest.fail("compacted row has no roster to collect"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: pytest.fail("compacted row has no roster to collect"))
     text = collect_commit_reference(ctx, ref)
     payload = _handback(text)
     assert payload["aggregate"] == "PASS" and payload["rows"] == record["rows"]

@@ -132,11 +132,13 @@ def test_reconcile_and_room_reads_open_no_archive_after_dialogue_import(data, op
 def _promotion_member(parent, task):
     """A settled child whose call inventory misses one blob: a deterministic refusal to remember."""
     from ouroboros import headless, observability
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
     from ouroboros.task_results import write_task_result
 
     child = headless.prepare_task_drive(parent, task, "empty")
     call = observability.persist_call(child, task_id=task, call_id="broken", call_type="tool_call",
                                       payload={"tool": "read_file", "result": f"original of {task}"})
+    as_an_earlier_body_wrote_it(child)
     manifest = json.loads(pathlib.Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))
     pathlib.Path(manifest["full_payload_ref"]["path"]).unlink()
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
@@ -149,8 +151,9 @@ def test_child_ref_promotion_rests_on_its_second_run(tmp_path, opened, monkeypat
     from the store, never from module memory) reads no evidence and no body and commits nothing."""
     parent = tmp_path / "canonical"
     child = _promotion_member(parent, "member")
-    assert "child_ref_promotion" in maintenance.due(parent)
-    assert maintenance.run_job(parent, "child_ref_promotion")["state"] == "done"
+    assert maintenance.due(parent, lane="promotion") == ["child_ref_promotion"]  # its own lane, never the ordinary one
+    assert "child_ref_promotion" not in maintenance.due(parent, lane="ordinary")
+    assert maintenance.run(parent, lane="promotion")["jobs"]["child_ref_promotion"]["state"] == "done"
     assert "child_ref_promotion" not in maintenance.due(parent)
     before, decodes = _revision(parent), _decodes(monkeypatch)
     opened.clear()
@@ -160,12 +163,12 @@ def test_child_ref_promotion_rests_on_its_second_run(tmp_path, opened, monkeypat
 
 
 def test_child_ref_promotion_killed_after_k_members_resumes_at_k(tmp_path, monkeypatch):
-    from ouroboros import observability
+    from ouroboros import child_promotion_retry
 
     parent = tmp_path / "canonical"
     for task in ("t1", "t2", "t3"):
         _promotion_member(parent, task)
-    walk, walked = observability._retry_pending_child_ref_promotion, []
+    walk, walked = child_promotion_retry._retry_pending_child_ref_promotion, []
 
     def killed_on_the_third(parent_root, child, task_id, result, **kwargs):
         if len(walked) == 2:
@@ -173,11 +176,11 @@ def test_child_ref_promotion_killed_after_k_members_resumes_at_k(tmp_path, monke
         walked.append(task_id)
         return walk(parent_root, child, task_id, result, **kwargs)
 
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion", killed_on_the_third)
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion", killed_on_the_third)
     with pytest.raises(_Killed):
         maintenance.run_job(parent, "child_ref_promotion")
     assert sorted(maintenance_jobs.job(parent, "child_ref_promotion")["observed"]) == walked
-    monkeypatch.setattr(observability, "_retry_pending_child_ref_promotion",
+    monkeypatch.setattr(child_promotion_retry, "_retry_pending_child_ref_promotion",
                         lambda parent_root, child, task_id, result, **kw: walked.append(task_id) or walk(
                             parent_root, child, task_id, result, **kw))
     assert maintenance.run_job(parent, "child_ref_promotion")["state"] == "done"
@@ -374,10 +377,10 @@ def _setup_job(name, data, monkeypatch):
         os.utime(orphan, (time.time() - 7200,) * 2)
     elif name == "sqlite_analyze":
         write_task_result(data, "task", "completed", result="answer")
-    elif name == "evidence_packing":
-        from tests.test_evidence_packs import _task
+    elif name == "evidence_index":
+        from tests import _legacy_packs as legacy
 
-        _task(data, "settled", blobs=1)
+        legacy.write_pack(data, "settled", 1, [legacy.member(b'"packed"')])  # a frozen archive whose index is owed
     elif name == "record_compression":
         write_task_result(data, "settled", "completed", result="answer")
         evidence = data / "task_results" / "artifacts" / "settled" / "delegated_runs" / "run" / "evidence" / "out.log"
@@ -437,7 +440,7 @@ def test_every_job_rests_on_unchanged_inputs(name, data, opened, monkeypatch):
     inputs reads only its facts (no history file opened, no task body decoded, nothing
     committed), and a fresh server process's dispatcher finds nothing due."""
     _setup_job(name, data, monkeypatch)
-    outcomes = [maintenance.run_job(data, name) for _ in range(3)]  # a packing pass that unlinked owes one look
+    outcomes = [maintenance.run_job(data, name) for _ in range(3)]
     assert outcomes[0] is not None and outcomes[-1] is None, outcomes
     before, decodes = _revision(data), _decodes(monkeypatch)
     opened.clear()
@@ -454,7 +457,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     maintenance child through the custodied spawn (own module, session custody, own group)."""
     import threading
 
-    from ouroboros import evidence_packer, observability, process_custody, server_maintenance as sm, task_custody, temp_sweep
+    from ouroboros import evidence_packs, observability, process_custody, server_maintenance as sm, task_custody, temp_sweep
     from tests.test_evidence_packs import REPO, _FakeChild
 
     ran = []
@@ -465,8 +468,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
             raise AssertionError(f"{name} ran in the server process")
         return run
 
-    monkeypatch.setattr(evidence_packer, "packing_pending", refuse("evidence discovery"))
-    monkeypatch.setattr(evidence_packer, "run_pass", refuse("evidence packing"))
+    monkeypatch.setattr(evidence_packs, "ensure_index", refuse("evidence index rebuild"))
     monkeypatch.setattr(observability, "retry_pending_child_ref_promotions", refuse("child-ref promotion"))
     monkeypatch.setattr(task_custody, "remove_custody_trash", refuse("trash removal"))
     sweep = temp_sweep.sweep_stale_temp_files
@@ -585,7 +587,7 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     listing. A drive added without a publication, a changed retention setting, a new server generation
     and a young drive reaching its retention instant each make the next pass walk again; a pass stopped
     by the generation token records no rest."""
-    from ouroboros import headless, maintenance_retirement, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, maintenance_retirement, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -597,8 +599,8 @@ def test_a_layout_whose_inputs_stand_is_not_listed_and_each_input_wakes_it(data,
     monkeypatch.setattr("ouroboros.retention.time.time", lambda: clock[0])
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings, compared = [], []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     verdict = task_custody.rested_verdict
     monkeypatch.setattr(task_custody, "rested_verdict", lambda rested, parent, task_id, *a: compared.append(task_id) or verdict(rested, parent, task_id, *a))
     old = "2026-01-01T00:00:00+00:00"  # ten days before the clock: past retention
@@ -680,7 +682,7 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
     and is looked at by the next. The publication is best-effort: a root nothing imported gets no store
     built for it, and a store that cannot take the write loses nothing (the creator still returns the
     drive; the layout directory's moved mtime makes the next pass walk whole, as every pass did before)."""
-    from ouroboros import headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -688,8 +690,8 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings, compared = [], []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     verdict = task_custody.rested_verdict
     monkeypatch.setattr(task_custody, "rested_verdict",
                         lambda rested, parent, task_id, *a: compared.append(task_id) or verdict(rested, parent, task_id, *a))
@@ -727,10 +729,10 @@ def test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_eff
         if not published:
             published.append(at_work("late"))
         return names(base)
-    monkeypatch.setattr(headless, "_drive_names", listing_with_an_arrival)
+    monkeypatch.setattr(drive_pruning, "_drive_names", listing_with_an_arrival)
     sm._run_drive_custody_pass()
     assert published and arrivals() == ["headless_tasks/late"] and rest(), "a publication during the walk survives it"
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     listings.clear(), compared.clear()
     sm._run_drive_custody_pass()
     assert listings == [] and set(compared) <= {"late"} and arrivals() == [] and rest(), "the next pass looks at it alone"
@@ -765,7 +767,7 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     import sqlite3
     import time
 
-    from ouroboros import headless, server_maintenance as sm, task_custody
+    from ouroboros import drive_pruning, headless, server_maintenance as sm, task_custody
     from ouroboros.startup_migrations import prepare_startup_state
     from ouroboros.task_results import write_task_result
 
@@ -773,8 +775,8 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
     monkeypatch.setattr(sm, "DATA_DIR", data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     listings = []
-    names = headless._drive_names
-    monkeypatch.setattr(headless, "_drive_names", lambda base: listings.append(base.name) or names(base))
+    names = drive_pruning._drive_names
+    monkeypatch.setattr(drive_pruning, "_drive_names", lambda base: listings.append(base.name) or names(base))
     (data / "state" / "headless_tasks").mkdir(parents=True)
 
     def arrivals():
@@ -807,9 +809,11 @@ def test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_fre
 
 def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, monkeypatch):
     assert maintenance.OWN_LANES == {"trash": ("custody_trash",), "checkpoint": ("wal_checkpoint",),
-                                     "packing": ("evidence_packing",)}
+                                     "promotion": ("child_ref_promotion",)}
+    assert maintenance.LANES == ("ordinary", "trash", "checkpoint", "promotion")
     assert [maintenance.lane_jobs(lane) for lane in maintenance.OWN_LANES] == list(maintenance.OWN_LANES.values())
-    assert not {"custody_trash", "wal_checkpoint", "evidence_packing"} & set(maintenance.lane_jobs("ordinary"))
+    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & set(maintenance.lane_jobs("ordinary"))
+    assert "evidence_index" in maintenance.lane_jobs("ordinary")
     assert sorted(job for lane in maintenance.LANES for job in maintenance.lane_jobs(lane)) == sorted(maintenance.JOB_NAMES)
     assert maintenance.lane_jobs() == maintenance.JOB_NAMES
     with pytest.raises(ValueError):
@@ -827,10 +831,15 @@ def test_the_lanes_partition_the_jobs_and_a_lane_child_runs_only_its_own(data, m
     monkeypatch.setattr(maintenance, "_store_facts", lambda root: facts_reads.append(root) or real_facts(root))
     for lane, (job,) in maintenance.OWN_LANES.items():
         ran.clear()
+        facts_reads.clear()
         assert set(maintenance.run(data, lane=lane)["jobs"]) == {job} and ran == [job]
-        assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
+        if lane == "promotion":  # the promotion inventory is a store fact its own look reads
+            assert facts_reads, "the promotion lane's look read no promotion inventory"
+        else:
+            assert facts_reads == [], f"a {lane}-only pass read the store facts and would replay ordinary producers"
     ran.clear()
-    assert not {"custody_trash", "wal_checkpoint"} & {*maintenance.run(data, lane="ordinary")["jobs"], *ran}
+    assert not {"custody_trash", "wal_checkpoint", "child_ref_promotion"} & {
+        *maintenance.run(data, lane="ordinary")["jobs"], *ran}
     ran.clear()
     maintenance.run(data)
     assert ran == list(maintenance.JOB_NAMES)
@@ -858,17 +867,18 @@ def test_a_busy_ordinary_lane_never_holds_a_lane_of_its_own_and_each_lane_is_one
             assert release.wait(10)
         return _FakeChild(quiet)
 
-    monkeypatch.setitem(maintenance.JOBS, "evidence_packing", (lambda *_: True, maintenance._packing_run))
+    promote = maintenance.JOBS["child_ref_promotion"][1]
+    monkeypatch.setitem(maintenance.JOBS, "child_ref_promotion", (lambda *_: True, promote))
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", spawn)
     unit = maintenance.MaintenanceChildren()
     assert unit.tick(data, REPO) and entered.wait(10)
-    for lane in (unit.trash, unit.checkpoint, unit.packing):
+    for lane in (unit.trash, unit.checkpoint, unit.promotion):
         lane._thread.join(10)
         assert not lane._thread.is_alive() and lane._lane in spawns, f"the busy ordinary lane held the {lane._lane} lane"
     assert not unit.ordinary.tick(data, REPO), "one child per lane"
     release.set()
     unit.ordinary._thread.join(10)
-    assert sorted(spawns) == ["checkpoint", "ordinary", "packing", "trash"] and unit.live_children() == []
+    assert sorted(spawns) == ["checkpoint", "ordinary", "promotion", "trash"] and unit.live_children() == []
 
 
 @pytest.mark.parametrize("report,looks,spawned,rows", [
@@ -1018,7 +1028,7 @@ def test_a_lost_retirement_wake_stays_owed_beside_an_unchanged_hold_and_is_sched
 
 
 def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, monkeypatch):
-    from ouroboros import maintenance_retirement, session_scratch, task_custody
+    from ouroboros import maintenance_retirement, session_scratch
 
     base = data / "state" / "custody_trash"
     (base / "held-0123456789ab").mkdir(parents=True)
@@ -1043,16 +1053,16 @@ def test_stop_mid_listing_records_removals_but_keeps_the_recorded_holds(data, mo
     # A previously stuck entry confirmed gone must wake retirement once even if Stop interrupts.
     entry = base / "stuck-0123456789ab"
     entry.mkdir()
-    real_remove = task_custody._remove_entry
+    real_remove = maintenance_retirement._remove_entry
 
     def held_open(path):
         raise PermissionError(13, "a file in it is held open", str(path))
 
-    monkeypatch.setattr(task_custody, "_remove_entry", held_open)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", held_open)
     assert maintenance.run_job(data, "custody_trash") == {"state": "failed", "items": 0}
     failed = maintenance_jobs.job(data, "custody_trash")
     assert set(failed["stuck"]) == {entry.name}
-    monkeypatch.setattr(task_custody, "_remove_entry", real_remove)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", real_remove)
     before = maintenance_jobs.job(data, maintenance_retirement.JOB)
     with monkeypatch.context() as ordered:
         paths = type(base).iterdir

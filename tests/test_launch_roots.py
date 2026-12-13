@@ -650,18 +650,21 @@ def test_deliverables_outside_home_are_reachable_while_their_siblings_and_jail_s
     deliverables = layout.app / "Deliverables"
     assert user_files_path_block_reason(ctx, deliverables / "report.md", operation="write_file") == ""
     assert resolve_user_file_path(ctx, "report.md", operation="write_file") == (deliverables / "report.md").resolve()
-    assert "outside user home" in user_files_path_block_reason(ctx, layout.app / "projects" / "x.md", operation="write_file")
-    assert "outside user home" in user_files_path_block_reason(ctx, layout.app / "x.md", operation="read_file")
+    # Owner 10.12 (4B/1B): without a jail, a host-shell principal reaches the siblings too (the jail below
+    # closes them again); the runtime's own data never opens.
+    assert user_files_path_block_reason(ctx, layout.app / "projects" / "x.md", operation="write_file") == ""
+    assert user_files_path_block_reason(ctx, layout.app / "x.md", operation="read_file") == ""
+    assert user_files_path_block_reason(ctx, data / "settings.json", operation="read_file")
     assert user_files_path_block_reason(ctx, deliverables / ".git" / "config", operation="write_file")
     (deliverables / "sub").mkdir(parents=True)
     (layout.app / "projects").mkdir()
-    for cwd in ("user_files", str(deliverables), str(deliverables / "sub")):  # the named and absolute forms agree
+    for cwd in ("user_files", str(deliverables), str(deliverables / "sub"), str(layout.app / "projects")):
         assert resolve_shell_cwd(ctx, cwd)[0] == (deliverables if cwd == "user_files" else pathlib.Path(cwd)).resolve()
     ran = _run_shell(ctx, [sys.executable, "-c", "print('ran in deliverables')"], cwd=str(deliverables))
     assert "ran in deliverables" in str(ran) and "CWD_BLOCKED" not in str(ran)
-    for sibling in (layout.app, layout.app / "projects", data):
+    for blocked_runtime in (data, layout.app):  # data itself and its containing parent stay closed
         with pytest.raises(ValueError):
-            resolve_shell_cwd(ctx, str(sibling))
+            resolve_shell_cwd(ctx, str(blocked_runtime))
     assert filesystem_affordance_map(ctx)["allowed_shell_cwd_roots"].count("user_files") == 1
     (deliverables / "escape").symlink_to(data, target_is_directory=True)
     assert user_files_path_block_reason(ctx, deliverables / "escape" / "settings.json", operation="write_file")
@@ -675,8 +678,10 @@ def test_deliverables_outside_home_are_reachable_while_their_siblings_and_jail_s
     jail = layout.home / "jail"
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(jail))
     assert "outside user home" in user_files_path_block_reason(ctx, deliverables / "r.md", operation="write_file")
-    with pytest.raises(ValueError):
-        resolve_shell_cwd(ctx, str(deliverables))
+    assert "outside user home" in user_files_path_block_reason(ctx, layout.app / "x.md", operation="read_file")
+    for blocked_cwd in (deliverables, layout.app, layout.app / "projects"):
+        with pytest.raises(ValueError):
+            resolve_shell_cwd(ctx, str(blocked_cwd))
     monkeypatch.delenv("OUROBOROS_DELIVERABLES_ROOT")
     assert resolve_user_file_path(ctx, "r.md", operation="write_file") == (jail / "Deliverables" / "r.md").resolve()
     with pytest.raises(UserFilesPathBlockedError):

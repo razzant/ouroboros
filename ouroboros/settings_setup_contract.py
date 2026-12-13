@@ -21,7 +21,7 @@ from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     normalize_model_role_options,
 )
-from ouroboros.provider_models import compatible_endpoint_configured, parse_claudexor_model, provider_for_model
+from ouroboros.provider_models import parse_claudexor_model, provider_for_model
 from ouroboros.provider_connections import canonical_builtin_consent, configured_connections, connection_rows, normalize_connections
 from ouroboros.gateway.secret_rows import mask_connections, rehydrate_connections, typed_connection_secrets
 from ouroboros.settings_integrity import operator_variables, skill_environ
@@ -156,7 +156,7 @@ _STEPS = _rows(("id", "title", "railTitle", "railCopy", "copy", "footer"), (
     ("review_mode", "Choose access", "Access", "Reach", "Choose how much access Ouroboros gets.", ""),
     ("consciousness", "Consciousness", "Consciousness", "When it acts", "", ""),
     ("skills", "Skills", "Skills", "What it can do", "Ouroboros starts with the ticked skills; clear any you do not want.", "Add or remove skills any time in Extensions."),
-    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and optional API spending limits.", ""),
+    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and API spending limits.", ""),
     ("summary", "Review before launch", "Review", "Final check", "Check your choices. Start Ouroboros saves them.", "The same onboarding values remain editable later in Settings."),
 ))
 _STEP_ORDER = [step["id"] for step in _STEPS]
@@ -177,8 +177,8 @@ _PROVIDER_FIELDS = _rows(("id", "stateKey", "settingKey", "settingsInputId", "la
     ("minimax-key", "minimaxKey", "MINIMAX_API_KEY", "s-minimax-key", "MiniMax API Key", "MiniMax API key", "", "password", "more"),
     ("minimax-region", "minimaxRegion", "MINIMAX_REGION", "s-minimax-region", "MiniMax Region", "global_en or cn_zh", "Choose global_en for the global endpoint or cn_zh for the China endpoint.", "text", "more"),
     ("deepseek-key", "deepseekKey", "DEEPSEEK_API_KEY", "s-deepseek-key", "DeepSeek API Key", "sk-...", "", "password", "more"),
+    ("aimlapi-key", "aimlapiKey", "AIMLAPI_API_KEY", "s-aimlapi-key", "AI/ML API Key", "...", "AI/ML API chooses the provider for each request. This connection does not request zero data retention.", "password", "more"),
     ("zai-key", "zaiKey", "ZAI_API_KEY", "s-zai-key", "Z.ai API Key (GLM)", "...", "", "password", "more"),
-    ("aimlapi-key", "aimlapiKey", "AIMLAPI_API_KEY", "s-aimlapi-key", "AI/ML API Key", "...", "One key for many vendors' models (OpenAI-compatible API, api.aimlapi.com).", "password", "more"),
     ("zai-plan", "zaiPlan", "ZAI_PLAN", "s-zai-plan", "Z.ai Plan", "payg or coding", "Choose payg (pay-as-you-go, default) or coding (Coding Plan endpoint; officially intended for supported coding tools only).", "text", "more"),
     ("anthropic-key", "anthropicKey", "ANTHROPIC_API_KEY", "s-anthropic", "Anthropic API Key", "sk-ant-...", "Saved for models routed straight to Anthropic, and for Claude tooling.", "password", "primary"),
     ("openai-compatible-url", "compatibleBaseUrl", "OPENAI_COMPATIBLE_BASE_URL", "s-compatible-url", "OpenAI-compatible Base URL", "http://localhost:11434/v1", "Base URL for your OpenAI-compatible endpoint (e.g. Ollama, LM Studio, vLLM). Required whenever a slot uses the OpenAI-compatible endpoint as its source.", "url", "more"),
@@ -212,7 +212,7 @@ _MODEL_SLOTS = _rows(("slot", "stateKey", "settingKey", "inputId", "label", "not
     ("main", "mainModel", "OUROBOROS_MODEL", "main-model", "Main Model", "Primary reasoning and long-form work.", "s-model", "s-local-main"),
     ("light", "lightModel", "OUROBOROS_MODEL_LIGHT", "light-model", "Light Model", "Memory consolidation, Light subagents, review verdicts, duplicate checks, names and translation; Safety when it inherits. Empty uses Main.", "s-model-light", "s-local-light"),
     ("safety", "safetyModel", "OUROBOROS_MODEL_SAFETY", "safety-model", "Safety Supervisor", "Empty uses the Light model.", "s-model-safety", ""),
-    ("vision", "visionModel", "OUROBOROS_MODEL_VISION", "vision-model", "Vision Model", "Caption and VLM lane. Empty uses Main.", "s-model-vision", ""),
+    ("vision", "visionModel", "OUROBOROS_MODEL_VISION", "vision-model", "Vision Model", "Reads images for models that cannot; empty uses Main for them. A separate model gets video, audio and PDF files only when one is chosen here; empty sends them to none.", "s-model-vision", ""),
     ("consciousness", "consciousnessModel", "OUROBOROS_MODEL_CONSCIOUSNESS", "consciousness-model", "Consciousness Model", "High-horizon background consciousness. Empty uses Main.", "s-model-consciousness", "s-local-consciousness"),
     ("fallback", "fallbackModel", "OUROBOROS_MODEL_FALLBACKS", "fallback-model", "Fallback Model", "Fallback and resilience path.", "s-model-fallback", "s-local-fallback"),
 ))
@@ -386,29 +386,34 @@ def _is_secret_placeholder(value: str) -> bool:
 
 
 def derive_provider_profile(settings: dict) -> str:
-    flags = {field["settingKey"]: bool(_string(settings.get(field["settingKey"]))) for field in _PROVIDER_FIELDS}
-    if flags["OPENROUTER_API_KEY"]:
-        return "openrouter"
-    # The legacy OPENAI_BASE_URL pair counts too: its OPENAI_API_KEY then belongs to that endpoint.
-    if compatible_endpoint_configured(lambda key: _string(settings.get(key))):
-        return "openai-compatible"
-    direct = [
-        ("OPENAI_API_KEY", "openai"),
-        ("CLOUDRU_FOUNDATION_MODELS_API_KEY", "cloudru"),
-        ("MINIMAX_API_KEY", "minimax"),
-        ("DEEPSEEK_API_KEY", "deepseek"),
-        ("ZAI_API_KEY", "zai"),
-        ("AIMLAPI_API_KEY", "aimlapi"),
-        ("ANTHROPIC_API_KEY", "anthropic"),
-    ]
-    configured = [name for key, name in direct if flags[key]]
-    if len(configured) > 1:
-        return "direct-multi"
-    from ouroboros.provider_connections import direct_provider_defaults
+    """The profile the settings propose: what the connections that serve NOW (enabled and credentialed, built-in key
+    or named row, the legacy compatible pair included, as ``provider_connections.configured_connections`` reads them)
+    say. OpenRouter, then a compatible endpoint, several kinds, the one kind, a local model alone, else OpenRouter's
+    shipped defaults. Several keys of one kind are one kind; a profiled compatible row (QwenCloud, Kimi Code) counts
+    only when nothing else serves, as in the wizard's ``setupProviderProfile`` and ``exclusive_direct_kind``. A flat key
+    the default override switched off does not serve."""
+    from ouroboros.compatible_profiles import profile_of
+    from ouroboros.provider_connections import BUILTIN_CONNECTION, direct_provider_defaults, find_row
+    from ouroboros.provider_models import proposal_connection
 
-    if configured == ["openai"] and direct_provider_defaults("openai", settings) is OPENAI_RESPONSES_DIRECT_DEFAULTS:
-        return "openai-responses"
-    return configured[0] if configured else ("local" if _string(settings.get("LOCAL_MODEL_SOURCE")) else "openrouter")
+    rows = list(connection_rows(settings.get("OUROBOROS_CONNECTIONS")))
+    served = [(kind, name) for kind, name in configured_connections(settings) if kind in _PROFILE_SPECS]
+    counted = [(kind, name) for kind, name in served
+               if not (name and name != BUILTIN_CONNECTION and profile_of(find_row(rows, kind, name)))]
+    serving = counted or served
+    kinds = list(dict.fromkeys(kind for kind, _name in serving))
+    if "openrouter" in kinds:
+        return "openrouter"
+    if "openai-compatible" in kinds:
+        return "openai-compatible"
+    if len(kinds) > 1:
+        return "direct-multi"
+    if kinds == ["openai"]:
+        # The surface is the serving key's own (the built-in one, or the only named one); several named keys and no
+        # built-in one leave it unguessed (``proposal_connection`` is None), so the chat profile stays.
+        if direct_provider_defaults("openai", settings, proposal_connection("openai", settings)) is OPENAI_RESPONSES_DIRECT_DEFAULTS:
+            return "openai-responses"
+    return kinds[0] if kinds else ("local" if _string(settings.get("LOCAL_MODEL_SOURCE")) else "openrouter")
 
 
 def derive_local_routing_mode(settings: dict) -> str:
@@ -573,6 +578,13 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     from ouroboros.server_runtime import local_fallback_only
 
     state["localFallbackOnly"] = bool(local_fallback_only(settings if document is None else document, settings))
+    # The shown named keys the operator's launch supplies (``provider_connections.launch_connection_ids``): Turn off,
+    # never Remove. Ids only, and only of rows ``connections`` already shows.
+    from ouroboros.provider_connections import launch_connection_ids
+    from ouroboros.provider_models import connection_id
+
+    shown = {connection_id(_string(row.get("kind")), _string(row.get("name"))) for row in state["connections"]}
+    state["launchBackedConnections"] = sorted(launch_connection_ids() & shown)
     return state
 
 

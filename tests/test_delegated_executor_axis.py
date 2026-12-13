@@ -135,17 +135,6 @@ def test_there_is_no_hurry_verb():
     assert names == NANNY_TOOLS
 
 
-def test_delegate_start_refuses_typed_when_no_route_is_configured(tmp_path, monkeypatch):
-    from ouroboros.tools.delegate import _delegate_start
-    from ouroboros.tools.registry import ToolContext
-
-    monkeypatch.setenv("OUROBOROS_SUBAGENT_HARNESS", "")
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
-    payload = json.loads(_delegate_start(ctx, "do a thing").text)
-    assert payload["status"] == "refused"
-    assert payload["reason"] == "subagent_selection_required"
-
-
 def test_one_exhausted_credential_profile_does_not_take_the_harness_offline():
     """Defect D (D28): the readiness predicate reported a blocker as soon as ANY window
     of the harness was spent, so one exhausted account took the WHOLE harness offline

@@ -28,22 +28,11 @@ from ouroboros.memory_view import _owner_words_block
 from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
 from ouroboros.owner_relay import held_owner_messages, owner_quote, write_relay
 from ouroboros.subagent_work_order import DECLARED_WORDS_FACT
-from ouroboros.tools.registry import ToolContext
 from tests._helper_owner_words_shared import (  # noqa: F401  (autouse: the helper's actor)
-    ASKED, LATER, LATEST, ORIGIN_REF, _drain, _one_api_actor, _root, _schedule)
+    ASKED, LATER, LATEST, ORIGIN_REF, _child, _drain, _one_api_actor, _root, _schedule)
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CARRIED = "[Owner words quoted verbatim; {ts}; Main; carried to this work by the host ({fact}); handle {address}]"
-
-
-def _child(tmp_path, payload):
-    """The child's run as its worker builds it: metadata from the payload, corpus from its first user turn."""
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=pathlib.Path(payload["drive_root"]),
-                      budget_drive_root=str(tmp_path), current_task_type="task")
-    ctx.task_id, ctx.task_depth, ctx.event_queue = payload["id"], payload["depth"], queue.Queue()
-    ctx.task_metadata, ctx.task_contract = dict(payload["metadata"]), payload["task_contract"]
-    _initialize_owner_directives(ctx, [{"role": "user", "content": payload["text"]}])
-    return ctx
 
 
 def _late_row(tmp_path, text=LATEST, client_message_id="msg-2", ts="2026-10-04T06:00:00+00:00", chat_id=1):
@@ -279,7 +268,9 @@ def test_a_direct_reply_reaches_a_helper_born_after_it_as_a_row_of_its_tree_as_o
     assert not entry.get("work_reply"), "only the root owes the answer"
     messages, controls = _drain(early, [{"role": "user", "content": early_payload["text"]}])
     assert controls["owner_carried_addressed"] == [address]
-    assert [str(item["content"]) for item in messages[1:]][0].startswith(f"{_carried_line(row, address)}\n{REPLIED}\n")
+    source, quote = (str(item["content"]) for item in messages[1:3])  # the passage's source in its row, then the quote
+    assert source.startswith("[Full source from Ouroboros at ") and source.endswith("]\nWhich regions?")
+    assert quote.startswith(f"{_carried_line(row, address)}\n{REPLIED}\n")
     seen = {helper.task_id: [(item["carrier"], item["ref"], item["row_sha256"]) for item in ow.work_words(helper)[0]
                              if item["text"] == REPLIED] for helper in (early, late)}
     digest = owner_row_identity(row)["row_sha256"]
@@ -510,7 +501,8 @@ def test_a_tree_running_across_the_update_at_its_roots_first_drain_after_it(tmp_
     shown = len(read_messages)
     _messages, controls = _drain(read_one, read_messages)
     assert controls["owner_carried_addressed"] == [address]
-    assert [str(item["content"]) for item in read_messages[shown:]][0].startswith(f"{_carried_line(row, address)}\n{REPLIED}\n")
+    source, quote = (str(item["content"]) for item in read_messages[shown:shown + 2])
+    assert source.endswith("]\nWhich regions?") and quote.startswith(f"{_carried_line(row, address)}\n{REPLIED}\n")
     unread_messages, controls = _drain(unread_one, [{"role": "user", "content": unread_payload["text"]}])
     assert controls["owner_carried_addressed"] == [address]
     said = "\n".join(str(item["content"]) for item in unread_messages[1:])

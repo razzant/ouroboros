@@ -55,13 +55,16 @@ def test_capture_selects_channels_without_removing_governance_or_own_process(tmp
     # One builder, one view: a declared child's draws the words, the marks and no story or room page.
     import json
 
-    spec = json.loads(core.memory_view_json)["spec"]
+    from ouroboros.memory_view import snapshot_json
+
+    view = snapshot_json(core.memory_view)
+    spec = json.loads(view)["spec"]
     assert spec["marks"] == "room_and_global" and spec["story"] == (selection != "declared")
     assert spec["room_page"] == (selection != "declared") and not spec["room_lanes"] and not spec["knowledge"]
     assert ("Input source selection" in core.dynamic_text) == (selection == "declared")
     # The owner's words ride the view's block for a shared child and for a declared child whose schedule recorded
     # that its selection carries them; never the dynamic text. Every memory channel above stays shut either way.
-    assert ("OWNER_ASKED" in core.memory_view_json) == (selection != "declared" or words)
+    assert ("OWNER_ASKED" in view) == (selection != "declared" or words)
     assert spec["owner_words"] == (selection != "declared" or words) and "OWNER_ASKED" not in core.dynamic_text
 
 

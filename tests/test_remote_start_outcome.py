@@ -433,7 +433,7 @@ def test_a_sent_refusal_closes_as_sent_only_under_its_own_admission(monkeypatch,
 def test_review_token_goes_only_with_its_own_recorded_fate(monkeypatch, remote_unrun, closure, raises, released):
     from ouroboros import delegate_custody, review_session_custody
 
-    calls, state = [], {'pending_invocation_id': 'inv'}
+    calls, state = [], {'pending_invocation_id': 'inv', 'service_gap': 'scratch_unavailable'}
     facts = dict(reason='run_deadline_passed', task_id='task', surface='review', slot_id='seat', start_sent=True)
     own = {'type': delegate_custody.START_FAILED, 'definite': True, 'run_id': '', 'invocation_id': 'inv', **facts}
     failure = {'own': own, 'pending': None, 'sweep': {**own, 'reason': 'remote_start_not_sent', 'surface': '',
@@ -451,7 +451,7 @@ def test_review_token_goes_only_with_its_own_recorded_fate(monkeypatch, remote_u
     assert review_session_custody.settle_unbound_review_start(
         custody, 'fixture-drive', state, 'inv', definite=True, remote_unrun=remote_unrun, retire=retire, **facts) is released
     assert calls == [{'definite_refusal': True, 'invocation_id': 'inv', **facts}]
-    assert ('pending_invocation_id' in state) is not released
+    assert ('pending_invocation_id' in state, 'service_gap' in state) == (not released, not released)
 
 
 def test_a_review_seat_sent_refusal_says_it_was_sent():

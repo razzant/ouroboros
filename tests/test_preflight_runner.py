@@ -1133,13 +1133,18 @@ def test_plugins_are_verified_before_the_candidate_tree_exists(tmp_path, two_pas
 
     events = stub_passes([])
     git_calls: list[list[str]] = []
-    real_run_git = pr._run_git
+    real_run_git, real_add = pr._run_git, pr._add_hermetic_worktree
 
     def _spy(repo_dir, args, **kwargs):
         git_calls.append(list(args))
         return real_run_git(repo_dir, args, **kwargs)
 
+    def _add_spy(*args, **kwargs):  # the add bypasses ``_run_git``: its own tracked process group
+        git_calls.append(["worktree", "add"])
+        return real_add(*args, **kwargs)
+
     monkeypatch.setattr(pr, "_run_git", _spy)
+    monkeypatch.setattr(pr, "_add_hermetic_worktree", _add_spy)
     repo = _make_repo(
         tmp_path,
         {
@@ -2145,6 +2150,36 @@ def test_a_raised_assembly_exception_is_owned_by_the_assembly_block(
     assert [event[0] for event in events].count("pass") == 0, (
         "a pass ran against a candidate whose assembly raised"
     )
+
+
+def test_a_timed_out_gate_command_is_named_as_the_gate_failing_not_as_a_test(
+    tmp_path, two_pass_env, stub_passes, monkeypatch
+):
+    """A command of the gate's own that outruns its budget reaches the author as the gate
+    not completing, with that command's program, first sub-command and budget named and
+    never its arguments (the gate's private checkout path among them); no pass ran, so no
+    test result is claimed."""
+    from ouroboros import preflight_runner
+    from ouroboros.preflight_runner import run_hermetic_pytest
+
+    repo = _make_repo(tmp_path, {"tests/test_plain.py": "def test_ok():\n    assert True\n"})
+    events = stub_passes([])
+    private = str(tmp_path / "gate-private" / "worktree")
+    from ouroboros import preflight_inventory
+    recorded = []
+    monkeypatch.setattr(preflight_inventory, "record_failed_attempt", lambda *args: recorded.append(dict(args[-1])))
+    for command in (["git", "worktree", "prune"],
+                    ["git", "-c", "core.autocrlf=false", "worktree", "add", "--detach", private, "HEAD"]):
+        def _stuck(*_args, command=command, **_kwargs):
+            raise subprocess.TimeoutExpired(cmd=command, timeout=30)
+
+        monkeypatch.setattr(preflight_runner, "run_node_tests", _stuck)
+        result = run_hermetic_pytest(repo, timeout=120)
+
+        assert result and "the gate could not complete: `git worktree` timed out after 30 seconds" in result
+        assert "the gate's own command, not a test" in result and private not in result and "--detach" not in result
+    assert "gate_command_timeout" in [evidence.get("block_cause") for evidence in recorded]
+    assert [event[0] for event in events].count("pass") == 0
 
 
 def test_a_staged_change_reverted_in_the_worktree_lands_as_head_content(

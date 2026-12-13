@@ -20,6 +20,7 @@ import { applyPolicyToRows } from './settings_policy.js';
 import { rowById, rowsOf } from './settings_rows.js';
 import { mountRulesPage, refreshSafetySkipCounter, safetyFacts } from './settings_safety.js';
 import { bindSecretRows, secretRowHtml } from './settings_secrets.js';
+import { bindWindowsHosting, windowsHostingCardHtml } from './settings_win_hosting.js';
 import { getSpeech } from './speech_providers.js';
 import { showToast } from './toast.js';
 import { copyTextWithToast } from './ui_helpers.js';
@@ -411,6 +412,7 @@ const mountComputer = rowsPage('computer', {
         const rows = (...ids) => ids.map((id) => (id === PASSWORD_KEY ? secretRowHtml(row(id)) : settingsRow(row(id), { custom }))).join('');
         return card({ title: 'Start and background', attrs: 'data-autostart-settings hidden', rows: rows('computer:autostart', 'OUROBOROS_DESKTOP_KEEP_RUNNING'),
                 after: note('id="settings-autostart-note" data-autostart-shared-note role="status" aria-live="polite" hidden') })
+            + windowsHostingCardHtml()  // Windows only: settings_win_hosting.js shows it when the host can accept connections
             + card({ title: 'Who can reach it', rows: rows(HOST_KEY, PASSWORD_KEY, 'computer:address') })
             + card({ rows: rows('computer:advanced', 'computer:about') });
     },
@@ -429,7 +431,8 @@ const mountComputer = rowsPage('computer', {
         passwordRows.set(container, password);
         const onSaved = (event) => { if (event.detail?.row === PASSWORD_KEY) password.close(PASSWORD_KEY); };
         globalThis.window?.addEventListener?.('ouro:settings-updated', onSaved);
-        const disposers = [bindAutostartControl(container), bindNetworkHintCopy(container)];
+        const disposers = [bindAutostartControl(container), bindNetworkHintCopy(container),
+            bindWindowsHosting(container, { ask: ctx.ask || openConfirmDialog, copy: copyTextWithToast })];
         return () => {
             typedPassword = '';
             container.removeEventListener('change', onTyped, true);

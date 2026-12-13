@@ -293,10 +293,12 @@ def fields_of(row: Mapping[str, Any], *, owner_voice: bool = False) -> List[Fiel
     else:
         carried = row.get("corpus_answer") if isinstance(row.get("corpus_answer"), Mapping) else {}
         text = str(row.get("text") or "")
-        if "declared_author" in row:  # an agent's note: its literal body as program data, the one shared projection
+        if "declared_author" in row or row.get("type") == "project_notice":
             from ouroboros.dialogue_provenance import agent_note_text  # pure; only a note reaches it, never a store
+            from ouroboros.host_notice import project_notice_skill
 
-            text = agent_note_text(row)
+            if "declared_author" in row or project_notice_skill(row):
+                text = agent_note_text(row)
         fields = [Field("press", text, "owner", words=False) if carried.get("source") == "owner_press"
                   else Field("text", text, "author")]
     return [field for field in fields if field.text.strip()]

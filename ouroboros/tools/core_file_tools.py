@@ -57,13 +57,14 @@ def _skill_owner_state_read_allowed(ctx: ToolContext) -> bool:
 
 def _runtime_data_read_check(ctx: ToolContext, *, listing: bool = False, root: str = "") -> Callable[[pathlib.Path], str]:
     """Prepare the parent's runtime rules once for this read/list/search call."""
-    from ouroboros.tools.core_secret_paths import runtime_data_roots, scoped_runtime_read_refusal
+    from ouroboros.tools.core_secret_paths import peer_state_refusal, runtime_data_roots, scoped_runtime_read_refusal
 
     roots = runtime_data_roots(ctx)
     owner_state_blocked = not listing and not _skill_owner_state_read_allowed(ctx)
+    peer_state = peer_state_refusal(ctx, roots)  # what a read refuses, a listing omits
 
     def check(target: pathlib.Path) -> str:
-        target = pathlib.Path(target).resolve(strict=False)
+        given, target = target, pathlib.Path(target).resolve(strict=False)
         if not listing and (reason := scoped_runtime_read_refusal(ctx, target, roots)):
             return reason
         # Explicit user_files keeps its own per-mode runtime-overlap policy.
@@ -72,7 +73,7 @@ def _runtime_data_read_check(ctx: ToolContext, *, listing: bool = False, root: s
                 relative = target.relative_to(data_root).as_posix()
             except ValueError:
                 continue
-            if reason := _project_store_access_block(relative):
+            if reason := _project_store_access_block(relative) or peer_state(given, target, root=data_root):
                 return str(reason)
             if (owner_state_blocked and _is_skill_owner_state_target(target, data_root)
                     and target.name.lower() != "review.json"):
@@ -424,10 +425,7 @@ def _list_user_files_dir(ctx: ToolContext, root: pathlib.Path, target: pathlib.P
             items.append(f"...(truncated at {max_entries})")
             break
         suffix = "/" if (kinds[entry.name] == "dir" if kinds is not None else entry.is_dir()) else ""
-        # An external-workspace listing outside the user_files home has no
-        # home-relative form — render the absolute path instead of crashing
-        # the whole listing on relative_to (v6.54.3: the TB2.1
-        # "'/app/…' is not in the subpath of '/root'" class).
+        # Outside-home user_files listings have no home-relative form; render the absolute path.
         try:
             rendered = entry.relative_to(root).as_posix()
         except ValueError:
@@ -460,8 +458,8 @@ def _tree_list(ctx: ToolContext, binding: ResolvedResourceBinding, depth: int, i
     base, target, user_files = binding.base_path, binding.target_path, binding.root == "user_files"
     work = work_domain.is_work(target)  # each folder listed from held descriptors: a link named, never followed
 
-    def shown(entry: pathlib.Path) -> str:  # an external user_files workspace has no home-relative form
-        return entry.relative_to(base).as_posix() if entry.is_relative_to(base) else str(entry)
+    def shown(entry: pathlib.Path) -> str:  # an outside-home user_files tree has no home-relative form
+        return str(entry) if not entry.is_relative_to(base) else entry.relative_to(base).as_posix()
 
     from ouroboros.task_source_views import logical_virtual_path, merge_virtual_tree_entries, tree_virtual_dir_entries
 
@@ -729,6 +727,7 @@ def _data_list(
     # one-element JSON listings (v6.54.3, review round 5).
     if (b := _project_store_access_block(norm_dir)):
         return str(b)
+    root, rel = pathlib.Path(ctx.drive_root), dir
     if _resolved_binding is not None:
         root = _resolved_binding.base_path
         try:
@@ -739,9 +738,7 @@ def _data_list(
                 code="DATA_BLOCKED",
                 text="⚠️ DATA_LIST_BLOCKED: resolved target escapes runtime_data root.",
             ))
-        items = _filter_out_project_store(norm_dir, _list_dir(root, rel, max_entries))
-        return json.dumps(items, ensure_ascii=False, indent=2)
-    if task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
+    elif task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
         try:
             root = resolve_payload_path(pathlib.Path(ctx.drive_root), task_constraint, dir)
         except ValueError as e:
@@ -750,9 +747,10 @@ def _data_list(
             ))
         items = _list_dir(root, ".", max_entries)
         return json.dumps(items, ensure_ascii=False, indent=2)
-    # Drop any projects/<id> entry so a generic root listing never exposes the store.
-    items = _filter_out_project_store(_normalize_data_read_path(ctx, dir), _list_dir(ctx.drive_root, dir, max_entries))
-    return json.dumps(items, ensure_ascii=False, indent=2)
+    # Drop any projects/<id> entry so a generic root listing never exposes the store, nor peer state (read check).
+    hidden = _runtime_data_read_check(ctx, listing=True)
+    items = _filter_out_project_store(norm_dir, _list_dir(root, rel, max_entries))
+    return json.dumps([item for item in items if not hidden(root / item.rstrip("/"))], ensure_ascii=False, indent=2)
 
 
 def _profile_roots_hint(ctx: ToolContext, operation: str) -> str:
@@ -939,7 +937,8 @@ def _read_file(
         from ouroboros.task_source_views import logical_virtual_path
 
         content = _read_source_text(target, extent, logical_virtual_path(ctx, binding, target))
-        rendered = _render_line_slice(_root_display_path(normalized, path), content,
+        header_path = f"{normalized}:{target}" if opened == str(target) else _root_display_path(normalized, path)
+        rendered = _render_line_slice(header_path, content,
                                       max_lines=max_lines, start_line=start_line,
                                       start_char=start_char, extent=extent, max_chars=max_chars)
         return _stamp_read_view(ctx, target, opened, opened_root, extent, rendered)

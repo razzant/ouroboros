@@ -15,10 +15,20 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { attemptTime } from '../modules/update_status.js';
-import { headlineAction, requestFailureText, retainUnreadLetter, updateLetterView, updateVerdict } from '../modules/updates.js';
+import { updateVerdict } from '../modules/updates.js';
+import {
+    checkFailureCause, checkFailureKind, headlineAction, requestFailureText, retainUnreadLetter as keepLetter,
+    updateLetterView as projectLetter,
+} from '../modules/update_letter_view.js';
 
 const SOURCE = readFileSync(new URL('../modules/updates.js', import.meta.url), 'utf8')
     .replace(/\r\n?/g, '\n');
+// The pure projection (and the content key it answers) lives in its own module now: pins on it read that file.
+const LETTER_SOURCE = readFileSync(new URL('../modules/update_letter_view.js', import.meta.url), 'utf8')
+    .replace(/\r\n?/g, '\n');
+// The controller hands the projection the verdict it paints (updates.js letterView, keepUnreadLetter); so do these.
+const updateLetterView = (data = {}, phase = '', operation = {}) => projectLetter(data, phase, operation, updateVerdict(data, phase));
+const retainUnreadLetter = (status, previous, receipt = null) => keepLetter(status, previous, receipt, updateVerdict(previous || {}));
 
 const CURRENT = {
     managed: true,
@@ -62,6 +72,8 @@ function letter(overrides = {}) {
 
 const REQUEST_KEY = { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) };
 const DESCRIBE = { id: 'describe', label: 'Check and describe', disabled: false };
+// Describe this update: the offer shown, as its last check recorded it (`checked_key`), asked for with no fetch.
+const OFFER = (key, label = 'Describe this update') => ({ id: 'describe', mode: 'offer', key, disabled: false, label });
 
 test('a payload without a description: hidden with nothing on offer, Check and describe when an update is', () => {
     for (const data of [CURRENT, { ...CURRENT, letter: null }, { ...CURRENT, letter: 'nope' }]) {
@@ -72,14 +84,14 @@ test('a payload without a description: hidden with nothing on offer, Check and d
         assert.equal(view.rewrite, null);
     }
     assert.equal(updateLetterView().state, 'none');
-    // An update on offer with nothing written yet keeps the section, with its one control: the server checks and
-    // asks for the range that check finds, so the press names no range of its own.
+    // An update on offer with nothing written yet keeps the section, with its one control: the offer its check
+    // recorded is asked for by its key with no fetch; one no check recorded is Check and describe (the server checks).
     for (const letterPart of [null, { state: 'none', text: '', checked_key: REQUEST_KEY, revision: 0 }]) {
         const view = updateLetterView({ ...AVAILABLE, letter: letterPart }, '');
         assert.equal(view.state, 'empty');
         assert.equal(view.label, "What's new");
         assert.equal(view.note, 'No description of this update yet.');
-        assert.deepEqual(view.action, DESCRIBE);
+        assert.deepEqual(view.action, letterPart ? OFFER(REQUEST_KEY) : DESCRIBE);
         assert.equal(view.rewrite, null);
         assert.deepEqual(view.writeKey, { ...(letterPart?.checked_key || {}), ...REQUEST_KEY });
         assert.equal(view.covers, '');
@@ -98,9 +110,9 @@ test('a pending description is "What\'s new" with its provenance, its range and 
     assert.equal(view.meta.authorVersion, '6.113.5');
     assert.equal(view.meta.targetVersion, '6.114.0');
     assert.equal(view.covers, `${'a'.repeat(8)} → ${'b'.repeat(8)}`);
-    // Check and describe stays the one action (the server reuses this text unless the channel moved on);
-    // asking again for this very range is Rewrite, in Details.
-    assert.deepEqual(view.action, DESCRIBE);
+    // Its offer is described: the next check is Check again beside Update (render), asking again for this very
+    // range is Rewrite, in Details.
+    assert.equal(view.action, null);
     assert.equal(view.rewrite.mode, 'rewrite');
     assert.equal(view.rewrite.label, 'Rewrite');
     assert.equal(view.rewrite.key.target_sha, 'b'.repeat(40));
@@ -142,7 +154,7 @@ test('an installed text hides entirely while an update is on offer and reads aga
     assert.deepEqual(hidden.rewrite, null, 'its Rewrite hides with it');
     assert.deepEqual(hidden.meta, { authorVersion: '', targetVersion: '', writtenAt: '', ageText: '' });
     assert.equal(hidden.label, "What's new");
-    assert.deepEqual(hidden.action, DESCRIBE, 'the offered range\'s own description is the visible next step');
+    assert.deepEqual(hidden.action, OFFER(onOffer.letter.checked_key), 'the offered range\'s own description is the visible next step');
     assert.equal(hidden.note, 'No description of this update yet.');
     const read = updateLetterView({ ...CURRENT, current_sha: 'b'.repeat(40), running_sha: 'b'.repeat(40),
         checked_target_sha: 'b'.repeat(40), letter: letter({ key: installed, relation: 'applied',
@@ -197,7 +209,7 @@ test('an earlier uninstalled description keeps its scope and can be updated', ()
         + 'changes found since are not in it.');
     assert.equal(view.covers, `${'a'.repeat(8)} → ${'b'.repeat(8)}`);
     assert.match(view.markdown, /explain itself/);
-    assert.deepEqual(view.action, { ...DESCRIBE, label: 'Update description' });
+    assert.deepEqual(view.action, OFFER(newer, 'Update description'));
     assert.equal(view.writeKey.target_sha, 'c'.repeat(40));
     assert.equal(view.rewrite, null, 'the visible action updates the description, not the old range');
 });
@@ -215,7 +227,7 @@ test('without the check\'s witness an earlier target is unrelated, whatever list
         assert.deepEqual([view.state, view.markdown, view.label, view.covers, view.meta.writtenAt, view.rewrite],
             ['empty', '', "What's new", '', '', null]);
         assert.equal(view.note, 'No description of this update yet.');
-        assert.deepEqual(view.action, DESCRIBE, 'the offer\'s own description is the next step');
+        assert.deepEqual(view.action, OFFER(offeredKey), 'the offer\'s own description is the next step');
         assert.equal(view.writeKey.target_sha, 'd'.repeat(40));
     }
 });
@@ -244,8 +256,9 @@ test('a description whose HEAD moved elsewhere is marked, and an unnamed relatio
 });
 
 
-test('a held request turns the action into a check that writes nothing and says what its task really does', () => {
-    const CHECK = { id: 'check', label: 'Check', disabled: false };
+test('a held request leaves only a check that writes nothing and says what its task really does', () => {
+    // Over an offer that check is Check again beside Update (render); where the headline offers none, the section's.
+    const CHECK = null;
     // Only a running task with no Stop being carried out writes: one waiting to run may be queued, paused or held (its
     // door shows which), an interrupted one says only that, and a Stop is the host's pending cancel beside the honest
     // status (or a legacy cancel_requested record).
@@ -284,6 +297,8 @@ test('a held request turns the action into a check that writes nothing and says 
                 + `(${base.repeat(8)} → ${target.repeat(8)}) can be described once that task ends.`);
             assert.deepEqual(changed.action, CHECK);
         }
+        const resolving = updateLetterView({ ...AVAILABLE, update_tx: { active: true, phase: 'other' }, letter: letter({ request }) });
+        assert.deepEqual(resolving.action, { id: 'check', label: 'Check', disabled: true }, status);
         // When the headline's own action already checks, the section adds no second check.
         const retained = { ...CURRENT, letter: { state: 'none', text: '', request,
             material: { key: { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) } } } };
@@ -299,7 +314,7 @@ test('a writer of an earlier range stays visible beside an independently saved c
     const view = updateLetterView({ ...AVAILABLE, latest_sha: key.target_sha,
         letter: letter({ key, checked_key: key, request, text: 'Already saved for the new update.' }) });
     assert.equal(view.markdown, 'Already saved for the new update.');
-    assert.equal(view.action.id, 'check');
+    assert.equal(view.action, null, 'Check again beside Update');
     assert.equal(view.request.taskId, 'successor');
     assert.equal(view.label, "What's new");
     assert.equal(view.note, 'This description covers the available update. Ouroboros is writing the description of '
@@ -339,7 +354,7 @@ test('a pending replacement shows actual task state; a failure restores only the
         assert.equal(visible.label, "What's new");
         assert.match(visible.note, note);
         if (state.status !== 'running' || state.stop_state || state.cancel_state) assert.doesNotMatch(visible.note, /is writing/);
-        assert.equal(visible.action.id, 'check');
+        assert.equal(visible.action, null);
     }
     const failed = view({ ...request, status: 'failed' });
     assert.equal(failed.markdown, offer.letter.text);
@@ -368,7 +383,7 @@ test('a writer asked before this text was saved never replaces it, whatever pack
     assert.equal(kept.note, 'This description covers an earlier update (aaaaaaaa → dddddddd); changes found since are not in '
         + 'it. Ouroboros is writing the description of aaaaaaaa → cccccccc (task c-writer). The available update '
         + '(aaaaaaaa → eeeeeeee) can be described once that task ends.');
-    assert.deepEqual(kept.action, { id: 'check', label: 'Check', disabled: false });
+    assert.equal(kept.action, null);
     // A legacy request may hold the slot even if its save CAS equals this revision. Only the admission's proof replaces it.
     assert.equal(updateLetterView(status({ ...writer, key: offered, revision_at_request: 4 })).markdown, letter().text);
     const asked = updateLetterView(status({ ...writer, key: offered, revision_at_request: 4, replaces_revision: 4 }));
@@ -389,7 +404,7 @@ test('a rewritten offer does not replace the partial text it excluded, even afte
         { target_ref: 'managed/another' }, { base_sha: 'f'.repeat(40) }]) {
         const kept = view({ ...intervening, ...foreign }, undefined, { taskId: 'old-receipt', replacesRevision: 2 });
         assert.deepEqual([kept.markdown, kept.label, kept.action?.id, kept.rewrite, kept.request?.taskId],
-            [letter().text, 'Earlier update', 'check', null, 'writer']);
+            [letter().text, 'Earlier update', undefined, null, 'writer']);
         assert.match(kept.note, /can be described once that task ends/);
     }
     assert.equal(view(intervening, 2).markdown, '', 'a proven replacement still owns the text after the line advances');
@@ -457,7 +472,7 @@ test('an unknown writer keeps its task and prose without claiming it is running 
         assert.match(view.note, /status is unknown \(task successor\)/);
         assert.doesNotMatch(view.note, /is writing|still running|nothing was saved/);
         assert.match(view.markdown, /explain itself/);
-        assert.deepEqual(view.action, { id: 'check', label: 'Check', disabled: false });
+        assert.equal(view.action, null);
         assert.equal(view.rewrite, null);
         assert.equal(headlineAction(updateVerdict(CURRENT), data.letter).id, 'check');
         const empty = updateLetterView({ ...CURRENT, letter: { state: 'none', request } });
@@ -475,7 +490,7 @@ test('an ended request that saved nothing says so once; a saved one says nothing
     assert.equal(ended('cancelled').note, 'The last description task was stopped without saving a description.');
     assert.equal(ended('missing').note, 'The last description task left no readable result; nothing was saved.');
     for (const status of ['completed', 'failed', 'cancelled']) {
-        assert.deepEqual(ended(status).action, DESCRIBE, 'the owner may ask again; the panel never does');
+        assert.deepEqual(ended(status).action, OFFER(REQUEST_KEY), 'the owner may ask again; the panel never does');
     }
     const saved = updateLetterView({ ...AVAILABLE, letter: letter({ request: {
         task_id: 'd3adb33f', mode: 'write', key: REQUEST_KEY, status: 'completed', saved: true } }) }, '');
@@ -550,11 +565,14 @@ test('a press without a usable answer says refused only when the answer establis
 
 
 test('a busy update phase disables the action and Rewrite but keeps the text', () => {
+    const newer = { ...letter().key, target_sha: 'c'.repeat(40) };
     for (const phase of ['preflighting', 'updating']) {
         const view = updateLetterView({ ...AVAILABLE, letter: letter() }, phase);
         assert.equal(view.state, 'ready', phase);
-        assert.equal(view.action.disabled, true, phase);
         assert.equal(view.rewrite.disabled, true, phase);
+        const partial = updateLetterView({ ...AVAILABLE, latest_sha: newer.target_sha, letter: letter({ relation: 'superseded',
+            description_current: false, checked_key: newer, target_in_offer: true }) }, phase);
+        assert.deepEqual([partial.state, partial.action.mode, partial.action.disabled], ['ready', 'offer', true], phase);
     }
 });
 
@@ -681,8 +699,8 @@ test('a live offer with stale check facts shows only its confirmed exact descrip
     const facts = { ...stale, landed_over_review: [{ sha: stale.target_sha, subject: 'Older review', outcome: 'FAIL' }] };
     const record = letter({ key: live, checked_key: stale, qualification: facts, text: 'The new package.' });
     const exact = updateLetterView({ ...status, letter: record });
-    assert.deepEqual([exact.markdown, exact.label, exact.descriptionCurrent, exact.rewrite?.key, exact.over, exact.overDetail],
-        ['The new package.', "What's new", true, live, '', '']);
+    assert.deepEqual([exact.markdown, exact.label, exact.descriptionCurrent, exact.rewrite?.key, exact.over, exact.overItems],
+        ['The new package.', "What's new", true, live, '', []]);
     for (const saved of [live, stale]) {
         const other = updateLetterView({ ...status, letter: { ...record, key: saved,
             description_current: false, relation: 'superseded', target_in_offer: true } });
@@ -706,15 +724,17 @@ test('the host\'s description_current settles which text this is; without it the
 });
 
 
-test('the host line about the update on offer shows with or without a description, only from that range\'s facts', () => {
+test('the review history of the update on offer is one summary with its items, with or without a description, only from that range\'s facts', () => {
     const range = { base_sha: 'a'.repeat(40), target_sha: 'b'.repeat(40) };
     const receipt = { checks: [], review: { observed: 'FAIL', declared: 'PASS' } };
     const facts = { ...range, landed_over_review: [], commits: [{ sha: 'm'.repeat(40), subject: 'merge', receipt }] };
     const line = 'Went in over a review FAIL or no verdict: 1 merge.';
     const described = updateLetterView({ ...AVAILABLE, letter: letter({ qualification: facts, checked_key: range }) });
     assert.equal(described.over, line);
-    assert.equal(described.overDetail, 'Went in over a review FAIL or no verdict: mmmmmmmm (merge; review FAIL).');
-    // No description yet: the section shows for the update on offer, and the line with it.
+    assert.equal(described.overCounted, true);
+    // Counted once by the summary, named once by its items: the summary names no commit, an item counts nothing.
+    assert.deepEqual(described.overItems, [{ label: 'mmmmmmmm', value: 'merge\nMerged over a review FAIL.' }]);
+    // No description yet: the section shows for the update on offer, and the summary with it.
     const bare = updateLetterView({ ...AVAILABLE, letter: { state: 'none', text: '', checked_key: range, qualification: facts } });
     assert.equal(bare.state, 'empty');
     assert.equal(bare.over, line);
@@ -728,8 +748,12 @@ test('the host line about the update on offer shows with or without a descriptio
     // where is the browser test's (tests/test_update_description_browser.py).
     const { landed_over_review: _unread, ...blind } = quiet;
     const unreadView = updateLetterView({ ...AVAILABLE, letter: letter({ qualification: blind, checked_key: range }) });
-    assert.equal(unreadView.over, '');
-    assert.match(unreadView.overDetail, /^Made on this computer: Not read for this range/);
+    assert.match(unreadView.over, /^Made on this computer: Not read for this range/);
+    assert.deepEqual([unreadView.overCounted, unreadView.overItems], [false, []], 'nothing counted, nothing named');
+    // Older receipts not read join the same summary once, after the count.
+    const short = { ...facts, commits: [...facts.commits, { sha: 'o'.repeat(40), subject: 'older', receipt: null, body_read: false }] };
+    assert.equal(updateLetterView({ ...AVAILABLE, letter: letter({ qualification: short, checked_key: range }) }).over,
+        `${line} The review receipts of 1 older commit were not read.`);
 });
 
 test('a description-bearing payload leaves the verdict byte-for-byte identical', () => {
@@ -867,7 +891,15 @@ test('the description section keeps one compact action and a quiet Rewrite outsi
     // Check and describe is ONE request whose server checks first; the check while a task writes never authors;
     // Write and Rewrite name their range to the same endpoint and never check.
     const fn = (name) => SOURCE.slice(SOURCE.indexOf(`async function ${name}(`)).split('\n    }\n')[0];
-    assert.match(fn('describeUpdate'), /apiClient\.updateDescribeLatest\(\)/);
+    assert.match(fn('describeUpdate'), /offer \? apiClient\.updateDescribeOffer\(offer\) : apiClient\.updateDescribeLatest\(\)/);
+    // Describe this update sends the key of the offer the section shows; its failure is never a failed check.
+    assert.match(SOURCE, /describeUpdate\(action\.mode === 'offer' \? action\.key : null\)/);
+    // (nor one whose unsaved check the refusal reports: that press's own finding is said instead)
+    assert.match(fn('describeUpdate'), /if \(!offer && !unsaved && err\?\.status !== 400/);
+    // Beside Update, the hero's Check again is the check that writes nothing (the sidebar's gives way to its badge).
+    assert.match(SOURCE, /id="btn-update-primary" hidden><\/button><button type="button" class="btn btn-default" id="btn-update-check" hidden>Check again<\/button>/);
+    assert.match(SOURCE, /checkBtn\.hidden = action\?\.id !== 'update' \|\| Boolean\(action\.disabled\);/);
+    assert.match(SOURCE, /checkBtn\.addEventListener\('click', \(\) => \{ if \(!checkBtn\.disabled && !checkBtn\.hidden\) checkChannel\(\); \}\);/);
     assert.doesNotMatch(fn('describeUpdate'), /updateCheck|fetchRemote: true/);
     assert.match(fn('checkChannel'), /loadStatus\(\{ fetchRemote: true, preservePhase: true \}\)/);
     assert.doesNotMatch(fn('checkChannel'), /updateDescri/);
@@ -898,8 +930,8 @@ test('the letter body goes through the sanitizing markdown pipeline and is dispo
     assert.match(render, /const nextKey = letterContentKey\(view\);\s*if \(nextKey === letterKey\) return;/);
     // Content identity is the CONTENT: two different paragraphs of equal length must not
     // share a key, and a rewrite that produced the same text must not throw the DOM away.
-    assert.match(SOURCE, /function letterContentKey\(view\) \{[\s\S]*?return view\.markdown;/);
-    assert.doesNotMatch(SOURCE, /view\.markdown\.length/);
+    assert.match(LETTER_SOURCE, /function letterContentKey\(view\) \{[\s\S]*?return view\.markdown;/);
+    assert.doesNotMatch(LETTER_SOURCE, /view\.markdown\.length/);
 });
 
 
@@ -921,8 +953,10 @@ test('the letter rides the existing render path and never writes the verdict sur
     }
     // Every unread observation (a press's answer, a restart, a notice, a failed read, another surface's read taken) is
     // the last readable view with this window's receipt, never the phase-bound panel view a restart or a press under way empties.
-    const kept = [...SOURCE.matchAll(/retainUnreadLetter\(([^;]+?)\);/gs)].map((call) => call[1].split(/,\s*/).at(-1));
-    assert.deepEqual(kept, Array(5).fill('unrefreshedReceipt'));
+    // They all pass through keepUnreadLetter, whose one call names that receipt and the shown view's own verdict.
+    const kept = [...SOURCE.matchAll(/retainUnreadLetter\(([^;]+?)\);/gs)].map((call) => call[1].split(/,\s*/).slice(1));
+    assert.deepEqual(kept, [['latestStatus', 'unrefreshedReceipt', 'updateVerdict(latestStatus || {})']]);
+    assert.equal(SOURCE.match(/keepUnreadLetter\(/g).length, 6, 'its definition and the five unread observations');
 });
 
 
@@ -1028,4 +1062,32 @@ test('the same target from another base: Write keeps the material, the old text 
     assert.equal(view.label, 'Different range');
     assert.equal(view.note,
         `This description covers the same target from another starting version (${'a'.repeat(8)} → ${'c'.repeat(8)}).`);
+});
+
+
+test('a failed check is said in owner words from its structure, never from its words', () => {
+    // A timeout, a full disk or a Git index fault is not proof that the channel is down: only a code says "set up".
+    const cases = [
+        [['fetch_error:git fetch origin exceeded 300s and was terminated'], 'did not finish'],
+        [['fetch_error:fatal: unable to access https://github.com/: Could not resolve host'], 'did not finish'],
+        [['fetch_error:error: could not write index-pack: No space left on device'], 'did not finish'],
+        [['remote_config_error:could not set the official remote'], 'could not run: the update source is not set up in this checkout'],
+        [['missing_remote:origin'], 'could not run: the update source is not set up in this checkout'],
+        [['branch_error:bad ref'], 'did not finish'],
+    ];
+    for (const [warnings, words] of cases) assert.equal(checkFailureCause(checkFailureKind({ warnings })), words, warnings[0]);
+    // A lost answer and one that could not be read prove neither that the check ran nor that it did not: the words name
+    // that gap, never a start or a completion. The hint, the toast, the last successful check left standing and the raw
+    // reason in Details are asserted where they are shown: update_read_order.test.js and test_update_description_browser.py.
+    assert.equal(checkFailureCause(checkFailureKind(null, Object.assign(new Error('x'), { unreadable: true }))),
+        'got an answer that could not be read; whether it ran is unknown');
+    assert.equal(checkFailureCause(checkFailureKind(null, new TypeError('Failed to fetch'))),
+        'got no answer from Ouroboros; whether it ran is unknown');
+    // An error ANSWER from Ouroboros (an HTTP error with no readable check result) proves neither that the check ran
+    // nor that it did not: it is its own kind and names that gap, never a completion.
+    assert.equal(checkFailureCause(checkFailureKind(null, Object.assign(new Error('HTTP 502'), { status: 502 }))),
+        'got an error answer from Ouroboros; whether it ran is unknown');
+    assert.equal(checkFailureKind(null, Object.assign(new Error('HTTP 500'), { status: 500 })), 'answered');
+    // The cause is never read back from words.
+    assert.equal(checkFailureKind({ warnings: ['fetch_error:remote_config_error missing_remote'] }), 'unfinished');
 });

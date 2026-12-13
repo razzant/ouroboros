@@ -642,8 +642,9 @@ def _select_process_target(
                     return _finish(record, target)
                 except ValueError:
                     continue
-    # External-workspace host scratch remains an exact user-files path, not `/`.
-    if is_external_workspace(ctx) and decide_tool_access(
+    # Host paths outside named roots remain an exact user-files cwd, not `/`.
+    from ouroboros.tool_access_reads import outside_home_allowed
+    if outside_home_allowed(ctx) and decide_tool_access(
         profile=profile, root="user_files", operation=operation,
     ).allow:
         for target in physical_candidates:
@@ -754,10 +755,11 @@ def _resolve_target_in_selected_base(
                         if anchored is not None:
                             return anchored if alias else candidate
         if is_absolute_path_text(path_text):
+            from ouroboros.tool_access_reads import host_reach_hint
             raise ValueError(
                 f"absolute path {path!r} is outside selected root={root} ({resolved_base}). "
                 f"Roots your profile can {operation}: "
-                f"{operation_roots(active_tool_profile(ctx), operation)}."
+                f"{operation_roots(active_tool_profile(ctx), operation)}.{host_reach_hint(ctx, root, operation, target=candidate)}"
             )
     if root == "artifact_store" and operation in _READ_OPS and alias:
         # Delegated captures and activity: written on the CANONICAL drive, read from
@@ -954,12 +956,8 @@ def build_resolved_resource_binding(
     logical_base_path = None
     container = None
     if normalized == "user_files":
-        try:
-            deliverables = _deliverables_root()
-            if path_is_relative_to(target, deliverables) or _path_is_relative_to_casefold(target, deliverables):
-                container = deliverables
-        except (OSError, TypeError, ValueError, RuntimeError):
-            pass
+        from ouroboros.tool_access_user_files import user_files_container_base
+        container = user_files_container_base(target, base)
     elif operation in _READ_OPS and not path_is_relative_to(target, base):
         from ouroboros.tool_access_reads import inherited_read_base
         container = (lineage_read_base(ctx, normalized, target)

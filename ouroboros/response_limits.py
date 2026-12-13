@@ -157,9 +157,9 @@ def _pinned_openrouter_endpoint_limits(target: dict, routing: Any = None, *, dri
     return top, top
 
 
-# These providers derive the endpoint from dispatch, not a preview's URL.
-# Only OpenRouter can dispatch its built-in and named routes to different endpoints.
-SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "openrouter", "claudexor"})
+# These providers derive the endpoint from dispatch, not a preview's URL: a fixed one (DeepSeek's, AI/ML API's) is the
+# same with or without its key. Only OpenRouter can dispatch its built-in and named routes to different endpoints.
+SINGLE_ENDPOINT_PROVIDERS = frozenset({"openai", "anthropic", "deepseek", "aimlapi", "openrouter", "claudexor"})
 # The source suffix of a record a failed metadata read wrote: no statement (``capability_evidence._later_statement``).
 FAILED_READ = "metadata read failed"
 
@@ -260,11 +260,13 @@ def metadata_limit(*, provider, model, base_url="", options=None, maximum=0,
                          observed_at or utc_now_iso(), route_fp=fp)
 
 
-def record_metadata_limit(drive_root, **observation) -> ResponseLimit:
+def record_metadata_limit(drive_root, *, target=None, **observation) -> ResponseLimit:
     from ouroboros.capability_evidence import _store_evidence
+    from ouroboros.kimi_code import metadata_cache_key
 
     record = metadata_limit(**observation)
-    _store_evidence(drive_root, "response_limits", record.route_fp, asdict(record))
+    cache_key = metadata_cache_key(record.route_fp, target, observation["model"])
+    _store_evidence(drive_root, "response_limits", cache_key, asdict(record))
     return record
 
 
@@ -334,7 +336,8 @@ def record_response_ack(drive_root, *, provider, model, base_url="", options=Non
 
 
 def resolve_response_limit(drive_root, *, provider, model, base_url="", options=None,
-                           allow_fetch=False, api_key=None, read_failed=False, observed=None) -> ResponseLimit:
+                           allow_fetch=False, api_key=None, read_failed=False, observed=None,
+                           target=None) -> ResponseLimit:
     """Resolve the owner's limit or the metadata just read for this route."""
     from ouroboros.capability_evidence import _read
 
@@ -346,32 +349,38 @@ def resolve_response_limit(drive_root, *, provider, model, base_url="", options=
         return ResponseLimit(**ack)
     limit = _resolve_metadata_limit(drive_root, data, fp, provider=provider, model=model, base_url=base_url,
                                     options=options, allow_fetch=allow_fetch, api_key=api_key,
-                                    read_failed=read_failed, observed=observed)
+                                    read_failed=read_failed, observed=observed, target=target)
     if legacy_ceiling and (limit.stale or not limit.max_output_tokens or legacy_ceiling <= limit.max_output_tokens):
         return ResponseLimit(legacy_ceiling, "reconfirmation_required", "legacy_owner_ceiling", route_fp=fp)
     return limit
 
 
 def _resolve_metadata_limit(drive_root, data, fp, *, provider, model, base_url, options,
-                            allow_fetch, api_key, read_failed, observed) -> ResponseLimit:
+                            allow_fetch, api_key, read_failed, observed, target) -> ResponseLimit:
     from ouroboros.capability_evidence import (_read, _age_seconds,
         _CONFIRMED_TTL_SEC, _FAILED_TTL_SEC, _openai_compatible_metadata_window, _claudexor_metadata_evidence)
     from ouroboros.openrouter_attribution import is_public_openrouter_api
+    from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
 
     if observed:
         ttl = _CONFIRMED_TTL_SEC if observed.get("max_output_tokens") else _FAILED_TTL_SEC
         return ResponseLimit(**{**observed, "stale": _age_seconds(observed.get("observed_at", "")) > ttl})
-    cached = data.get("response_limits", {}).get(fp)
+    cache_key = metadata_cache_key(fp, target, model)
+    cached = data.get("response_limits", {}).get(cache_key)
     if cached:
         ttl = _CONFIRMED_TTL_SEC if cached.get("max_output_tokens") else _FAILED_TTL_SEC
         if _age_seconds(cached.get("observed_at", "")) <= ttl:
             return ResponseLimit(**cached)
-    failed_refresh = data.get("response_limit_refresh_failures", {}).get(fp, {})
+    failed_refresh = data.get("response_limit_refresh_failures", {}).get(cache_key, {})
     if allow_fetch and _age_seconds(failed_refresh.get("observed_at", "")) > _FAILED_TTL_SEC:
         read = "no maximum observed for this route"
         try:
             if read_failed:  # this probe's own catalog read failed: it answers here too, never read a second time
                 read = FAILED_READ
+            elif is_kimi_code(target):
+                from ouroboros.server_window import read_bound_metadata_window
+
+                read_bound_metadata_window(model, target, evidence_root=drive_root)
             elif provider in {"openai-compatible", "minimax"}:
                 _openai_compatible_metadata_window(model, base_url, True, api_key, provider=provider,
                                                   evidence_root=drive_root)
@@ -393,7 +402,7 @@ def _resolve_metadata_limit(drive_root, data, fp, *, provider, model, base_url, 
                 read = ""  # No metadata source for this provider: nothing was read.
         except Exception:
             read = FAILED_READ  # No inferred maximum after a failed metadata read.
-        cached = _read(drive_root).get("response_limits", {}).get(fp)
+        cached = _read(drive_root).get("response_limits", {}).get(cache_key)
         absent = not cached or (not cached.get("max_output_tokens")
                                 and _age_seconds(cached.get("observed_at", "")) > _FAILED_TTL_SEC)
         if read and absent:
@@ -401,13 +410,13 @@ def _resolve_metadata_limit(drive_root, data, fp, *, provider, model, base_url, 
             # so a route its catalog omits never re-reads that catalog per call. An absence never
             # erases a prior maximum; that one stays and reads stale.
             return record_metadata_limit(drive_root, provider=provider, model=model, base_url=base_url,
-                                         options=options, source=f"{provider} metadata: {read}")
+                                         options=options, source=f"{provider} metadata: {read}", target=target)
         if read and cached and _age_seconds(cached.get("observed_at", "")) > _CONFIRMED_TTL_SEC:
             # A failed refresh (including a catalog omitting this route) must cool down
             # without renewing or erasing the prior maximum's independent observation.
             from ouroboros.capability_evidence import _store_evidence
             from ouroboros.utils import utc_now_iso
-            _store_evidence(drive_root, "response_limit_refresh_failures", fp, {"observed_at": utc_now_iso()})
+            _store_evidence(drive_root, "response_limit_refresh_failures", cache_key, {"observed_at": utc_now_iso()})
     if cached:
         ttl = _CONFIRMED_TTL_SEC if cached.get("max_output_tokens") else _FAILED_TTL_SEC
         return ResponseLimit(**{**cached, "stale": _age_seconds(cached.get("observed_at", "")) > ttl})
@@ -420,7 +429,8 @@ def response_limit_for_target(target: dict) -> ResponseLimit:
     identity = target.get("capability_route") or {}
     return resolve_response_limit(canonical_evidence_root(), provider=identity.get("provider", target.get("provider", "")),
         model=identity.get("model") or target.get("requested_model") or target.get("usage_model") or target.get("model") or target.get("resolved_model", ""),
-        base_url=identity.get("dispatch_base_url", target.get("base_url", "")), options=target.get("capability_options"))
+        base_url=identity.get("dispatch_base_url", target.get("base_url", "")), options=target.get("capability_options"),
+        target=target)
 
 
 def dispatch_target(model: str, settings: Any = None) -> dict:
@@ -430,13 +440,14 @@ def dispatch_target(model: str, settings: Any = None) -> dict:
     return resolve_target(model, settings)
 
 
-def bind_context_route(route: dict, settings: dict) -> None:
-    """Capture Main's executable target once, before metadata and observation lookup."""
+def bind_context_route(route: dict, settings: dict, *, target: dict | None = None) -> None:
+    """Use Main's executable target, resolving it only if the caller did not already bind it."""
     from ouroboros.context_window import route_observation_scope
     from ouroboros.llm_attempt import ConnectionUnavailable
 
     try:
-        target = None if route["use_local"] else dispatch_target(route["model"], settings)
+        if target is None and not route["use_local"]:
+            target = dispatch_target(route["model"], settings)
     except ConnectionUnavailable:
         target = None  # no executable route; retain its unknown observation scope
     route["_resolved_target"] = target
@@ -457,6 +468,19 @@ def probe_context_route(drive_root, route: dict, *, task: dict, **options):
         options=route["options"] or None, target=target,
         force=refresh_server or bool(task.get("route_read_again")),  # the horizon guard's repeat of its own failed early read
         **({"api_key": target.get("api_key", "")} if target is not None else {}), **options)
+
+
+def apply_context_role_window(evidence, route: dict, settings: dict):
+    """Apply Main fitting's role/route override after the server's own read and any acknowledgement."""
+    from ouroboros.capability_evidence import with_role_window
+    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+
+    target = route.get("_resolved_target") or {}
+    window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
+    if window is None:
+        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings,
+                                       model=route["model"], use_local=bool(route.get("use_local"))))
+    return with_role_window(evidence, window)
 
 
 def _dispatch_route(route: dict, *, target: dict | None = None) -> tuple:
@@ -509,7 +533,7 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
             _read_endpoint_catalog(route["model"], allow_live_fetch=True)
     res = resolve_response_limit(drive_root, provider=provider, model=route["model"], base_url=base_url,
         options=options or None, allow_fetch=allow_fetch, api_key=api_key, read_failed=read_failed,
-        observed=read or None)
+        observed=read or None, target=target)
     if provider == "openrouter" and res.source not in {"owner_ack", "legacy_owner_ceiling"}:
         pinned = _pinned_openrouter_endpoint_limits(eff_target, drive_root=drive_root)
         if pinned is not None:
@@ -530,6 +554,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
 
     model = route["model"]
     target = None
+    from ouroboros.kimi_code import PROFILE
+    from ouroboros.provider_connections import model_connection_profile
+
     if route["provider"] == "openrouter" and not route.get("use_local"):
         from ouroboros.llm_attempt import ConnectionUnavailable
         from ouroboros.openrouter_attribution import normalized_openrouter_api_base
@@ -541,6 +568,13 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
             raise ValueError(f"The selected OpenRouter connection is {reason}; refresh the selected route") from exc
         if not normalized_openrouter_api_base(target.get("base_url", "")):
             raise ValueError("The selected OpenRouter connection has no valid API endpoint")
+    elif not route.get("use_local") and model_connection_profile(model, settings, use_local=False) == PROFILE:
+        from ouroboros.llm_attempt import ConnectionUnavailable
+
+        try:
+            target = dispatch_target(model, settings)
+        except ConnectionUnavailable as exc:
+            raise ValueError(f"The selected Kimi Code connection is {exc.reason.replace('_', ' ')}") from exc
     provider, base_url, _key = _dispatch_route(route, target=target)
     options = ce.model_account_options(model, credential_profile_id=account, settings=settings) if provider == "claudexor" else {}
     data = ce._read(drive_root)
@@ -583,7 +617,7 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
             from ouroboros.llm_local import local_context_limits
             reserve = local_context_limits(reserve)[1]
         reserve = ResponseLimit(**response).ceiling(reserve)
-    scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings)
+    scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings, target=target)
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
                             bound=provider != "claudexor" or bool(account))
     window_route.pop("use_local", None)
@@ -612,8 +646,14 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
     try:
         if capability_route and not use_local:
             model = capability_route["model"]
-            target = {"provider": capability_route["provider"], "model": model,
-                      "base_url": capability_route["dispatch_base_url"]}
+            if capability_route.get("profile"):
+                # This public identity carries no key. Read the current matching target, cache-only.
+                allow_fetch, target = False, dispatch_target(model)
+                if target.get("capability_route") != capability_route:
+                    return requested
+            else:
+                target = {"provider": capability_route["provider"], "model": model,
+                          "base_url": capability_route["dispatch_base_url"]}
         else:
             target = {"provider": "local", "model": model, "base_url": ""} if use_local else dispatch_target(model)
     except (ValueError, ConnectionUnavailable):
@@ -634,7 +674,7 @@ def response_allowance(model: str, requested: int, *, use_local=False, model_rol
         model_route=model_route) if provider == "claudexor" else None
     limit = resolve_response_limit(canonical_evidence_root(), provider=provider, model=model,
         base_url=target.get("base_url", ""), options=options, allow_fetch=allow_fetch,
-        api_key=target.get("api_key"))
+        api_key=target.get("api_key"), target=target)
     capped = limit.route_ceiling(requested, target, pinned_routing)
     if not raise_proven or use_local or capped < requested:
         return capped

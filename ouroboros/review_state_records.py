@@ -217,6 +217,8 @@ class CommitAttemptRecord:
     # Review ledger record this attempt's authoritative wave was written to
     # (``state/review_ledger/<record_id>.json``); "" on rows older than the ledger.
     review_record_id: str = ""
+    # A terminal handback spent this wave's right to restore its carried index, even if cleanup failed.
+    staging_handback_consumed: bool = False
     # Exact preparation inputs (known prior record ids and a retained rebuttal).
     review_input: Dict[str, Any] = field(default_factory=dict)
     # Canonical reviewer selectors used to recover an adviser-only round after
@@ -326,6 +328,7 @@ def _merge_attempt(existing: CommitAttemptRecord, incoming: CommitAttemptRecord)
         # Once an attempt physically dispatched a paid triad/scope wave the fact is
         # durable: a later terminal update on the same row must never launder it.
         paid=bool(getattr(incoming, "paid", False) or getattr(existing, "paid", False)),
+        staging_handback_consumed=incoming.staging_handback_consumed or existing.staging_handback_consumed,
         review_budget_repo_key=existing.review_budget_repo_key or incoming.review_budget_repo_key,
         review_owner_pid=int(
             getattr(incoming, "review_owner_pid", 0)

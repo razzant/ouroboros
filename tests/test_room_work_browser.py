@@ -26,6 +26,7 @@ from ouroboros.consciousness_view import describe_consciousness_state
 from tests import test_subscription_setup_browser as setup_browser
 from tests._queue_state import gateway, make_queue_ready, read_state  # noqa: F401
 from tests._shared import answer_projects
+from tests._task_map_shared import pick_on_map
 from tests._work_projection_shared import work_fields
 
 subscription_ui = setup_browser.subscription_ui
@@ -539,14 +540,21 @@ def test_nested_cards_show_their_own_current_work(subscription_ui, tmp_path, mon
     sleeper = root.locator(f'.subagent[data-task-id="{reader}"]').locator(summary)
     sibling = root.locator(f'.subagent[data-task-id="{queued}"]').locator(summary)
     root.scroll_into_view_if_needed()
-    for head, word in [(root.locator(summary), "Working"), (sleeper, "Waiting"), (sibling, "Queued")]:
+    # The team's map stands one helper under it at a time: the reader picks each member, then reads its head where it stands.
+    for head, word, member in [(root.locator(summary), "Working", None), (sleeper, "Waiting", reader),
+                               (sibling, "Queued", queued)]:
+        if member:
+            pick_on_map(page, member, within="#chat-messages")
+            head.scroll_into_view_if_needed()
         chip = head.locator("[data-live-phase]")
         expect(chip).to_have_text(word)
         expect(chip).to_be_in_viewport()
-    cause = sleeper.locator("[data-live-phase-secondary]")
-    expect(cause).to_have_text("Sleeping until its external run finishes · 1 external run still working")
-    expect(cause).to_be_in_viewport()
-    expect(sibling).not_to_contain_text("external run")
+        if member == reader:
+            cause = head.locator("[data-live-phase-secondary]")
+            expect(cause).to_have_text("Sleeping until its external run finishes · 1 external run still working")
+            expect(cause).to_be_in_viewport()
+        if member == queued:
+            expect(head).not_to_contain_text("external run")
     out = producer_evidence_dir(tmp_path, "room-work", env="OUROBOROS_UI_EVIDENCE_DIR")
     page.screenshot(path=str(out / f"nested-members-{width}.png"), animations="disabled")
 
@@ -580,10 +588,15 @@ def test_only_the_nested_waiter_shows_that_its_selected_helper_needs_owner_resum
     def head(task_id):
         return page.locator(f'.chat-live-card[data-task-id="{task_id}"] > [data-live-summary-button]')
 
+    # A nested helper is read where the reader has picked it on its team's map.
+    pick_on_map(page, waiter)
+    expect(head(waiter)).to_be_visible()
     expect(head(waiter).locator("[data-live-phase]")).to_have_text("Waiting")
     phrase = "1 subagent it waits for is paused until you resume it"
     expect(head(waiter)).to_contain_text(phrase)
     expect(head(root)).not_to_contain_text(phrase)
+    pick_on_map(page, other)
+    expect(head(other)).to_be_visible()
     expect(head(other).locator("[data-live-phase]")).to_have_text("Waiting")
     expect(head(other)).not_to_contain_text(phrase)
 
@@ -1489,6 +1502,73 @@ def test_project_shade_hold_outside_press_switch_and_latest_root(room_ui):
     main = wait_facts(page, "main", lambda f: f["exists"], "Main's control")
     assert main["rows"] == [] and not main["disabled"], "Main keeps no finished list; its status opens for its commands"
     assert transport.decision_posts() == [] and transport.posts == []
+
+
+def test_a_live_episode_with_no_saved_row_falls_back_to_the_works_first_message(room_ui):
+    """One work-list press reaches an earlier saved page when the current episode has no saved rows yet."""
+    from ouroboros.owner_continue import binding_sha
+
+    predecessor, successor = "rw-first", "rw-next"
+    binding = {"predecessor_task_id": predecessor, "successor_task_id": successor, "action_nonce": "n-1",
+               "chat_id": PROJECT["chat_id"], "project_id": PROJECT["id"]}
+    claim_sha = binding_sha(binding)
+    stored = {
+        predecessor: {"task_id": predecessor, "status": "failed",
+                      "continued_by": {"state": "admitted", "successor_task_id": successor,
+                                       "binding": binding, "binding_sha256": claim_sha}},
+        successor: {"task_id": successor, "status": "running",
+                    "continuation": {"predecessor_task_id": predecessor},
+                    "continuation_admission": {"binding": binding, "binding_sha256": claim_sha}},
+    }
+    # The room's newest page: only words said after the work's beginning; its older history holds the work itself.
+    beginning = [owner("Please index the archive evidence cited this week.", "cm-rw-first", 0),
+                 progress(predecessor, "Reading the archive folders for the cited evidence.", 1,
+                          suggested_name="Index the archive evidence")]
+    transport = Transport(room_ui["page"], history={1: reading(4), 42: reading(4, 10, "Project")},
+                          projects=[PROJECT], details=stored,
+                          activities=[activity(successor, chat_id=42, project_id=PROJECT["id"])])
+    transport.results = stored  # the predecessor's admitted claim and the successor's own admission, as the server reads them
+    page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
+
+    def history_answer(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        chat_id, around = int(query.get("chat_id", ["1"])[0]), query.get("around", [""])[0]
+        if chat_id != PROJECT["chat_id"] or around != f"task:{predecessor}":
+            return route.fallback()  # Transport handles ordinary reads and absent anchors.
+        transport.around_reads.append(around)
+        route.fulfill(json={"profile_scope": setup_browser.PREVIEW_SCOPE, "messages": beginning, "progress": [],
+                            "has_more": False, "next_cursor": None, "page_cursor": "page:42-beginning",
+                            "window": {"complete": True, "truncated_by": []},
+                            "anchor": {"state": "found", "task_id": predecessor},
+                            "coverage": {"v": 1, "view": "chat:room-42", "upper": {"chat": len(beginning), "progress": 0},
+                                         "spans": {"chat": {"from": 0, "to": len(beginning), "chain": "chat:room-42",
+                                                           "gaps": []}, "progress": None}}})
+
+    page.route("**/api/chat/history*", history_answer)  # the later route answers; the Transport serves all else
+    open_project(page, PROJECT)
+    wait_facts(page, "project", lambda f: f["tone"] == "live", "the Project's control")
+    trigger(page, "project").click()
+    shade = wait_facts(page, "project", lambda f: [item["id"] for item in f["rows"]] == [predecessor]
+                       and row(f, predecessor)["target"] == "history", "the work's one row, its card drawn nowhere")
+    evidence("absent-fallback-open", shade)
+    row_main(page, predecessor, "project").click()
+    # The same press read the current episode — confirmed absent — then the work's own first message, and lands there:
+    # the list closes (the reader came to read), the work's beginning shows, and the row is never told "no message".
+    landed = wait_facts(page, "project", lambda f: f["surfaceHidden"], "the list closed by the landing", timeout=30)
+    assert transport.around_reads == [f"task:{successor}", f"task:{predecessor}"], transport.around_reads
+    assert "No message" not in json.dumps(landed), landed
+    from playwright.sync_api import expect
+    expect(page.locator("#project-panel .chat-live-card").first).to_be_in_viewport(timeout=15000)
+    expect(page.locator("#project-panel .chat-messages .chat-bubble.user",
+                        has_text="Please index the archive evidence cited this week")).to_be_visible()
+    capture(page, "absent-fallback-landed")
+    focus = page.evaluate("""() => { const el = document.activeElement;
+        return {card: el?.closest('#project-panel .chat-live-card')?.dataset.taskId,
+            disclosure: el?.hasAttribute('data-live-disclosure')}; }""")
+    evidence("absent-fallback-landed", {"around": transport.around_reads, "focus": focus})
+    assert focus == {"card": predecessor, "disclosure": True}, focus
+    assert transport.posts == [] and transport.decision_posts() == []
+    assert not [line for line in transport.console if "error" in line], transport.console
 
 
 # ------------------------------------------------------------------------------------------------

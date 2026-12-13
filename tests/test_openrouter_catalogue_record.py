@@ -7,6 +7,7 @@ on its first OpenRouter request, with a five-second timeout, before the request 
 from __future__ import annotations
 
 import datetime
+import contextlib
 import threading
 
 import pytest
@@ -41,6 +42,83 @@ def catalogue(tmp_path, monkeypatch):
 
 def _another_process(client) -> None:
     _restore_provider_catalog(client, _PROVIDER_CATALOG_PRISTINE)
+
+
+VIDEO = {"id": "vendor/known", "architecture": {"input_modalities": ["text", "image", "video"]},
+         "context_length": 200_000, "supported_parameters": ["max_tokens", "tools"],
+         "pricing": {"prompt": "0.000003", "completion": "0.000015"}}
+
+
+def _read_before_media_evidence(catalogue):
+    """The install after the upgrade, before any restart: a current record with prices, and the image-input record an
+    earlier version's read wrote (its image statements, no video, audio or file input)."""
+    from ouroboros import capability_evidence as evidence, vision_routing as vision
+    from ouroboros.utils import atomic_write_json
+
+    client, gets, record = catalogue
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    atomic_write_json(record, {"observed_at": now, "models": {
+        "vendor/known": {"context_length": 200_000, "supported_parameters": ["max_tokens", "tools"],
+                        "pricing": {"prompt": "0.000003", "completion": "0.000015"}}}})
+    key = vision.image_route_scope({"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"})
+    atomic_write_json(evidence._store_path(evidence.canonical_evidence_root()), {vision.EVIDENCE_NAMESPACE: {key: {
+        "source": "OpenRouter /models", "observed_at": now, "models": {"vendor/known": True}}}})
+    return client, gets, record, evidence
+
+
+@contextlib.contextmanager
+def _answers(catalogue_rows):
+    data, CATALOGUE["data"] = CATALOGUE["data"], catalogue_rows
+    try:
+        yield
+    finally:
+        CATALOGUE["data"] = data
+
+
+def test_a_current_record_whose_read_predates_media_evidence_is_observed_once_more_at_boot(catalogue):
+    """Without this read the older statement, fresh for 24 hours, keeps a video, audio or PDF original off every
+    compatible route for a day: no reader refreshes a current catalogue."""
+    from ouroboros import vision_routing as vision
+
+    client, gets, record, _evidence = _read_before_media_evidence(catalogue)
+    assert vision.route_media_input("vendor/known", "video").verdict is None  # the older statement says nothing
+    with _answers([VIDEO]):
+        client.prefetch_openrouter_catalog()  # the first boot after the upgrade
+    assert len(gets) == 1
+    for model in ("vendor/known", "openrouter::vendor/known"):  # a model's id, and the same route spelled in full
+        fact = vision.route_media_input(model, "video")
+        assert (fact.verdict, fact.source) == (True, "OpenRouter /models")
+        assert vision.route_image_input(model).verdict is True
+    assert client._get_supported_parameters("vendor/known") == {"max_tokens", "tools"}  # the record's facts kept
+    _another_process(client)
+    client.prefetch_openrouter_catalog()  # the read's statement answers the next boot
+    assert len(gets) == 1
+
+
+def test_a_failed_migration_read_keeps_the_older_facts_and_invents_no_support(catalogue, monkeypatch):
+    """Offline or refused on the first boot after the upgrade: prices, parameters and the image statements stay
+    what the earlier read saw; no video, audio or file input is claimed until a read states it."""
+    import requests
+
+    from ouroboros import capability_evidence as evidence, vision_routing as vision
+
+    client, gets, record, _evidence = _read_before_media_evidence(catalogue)
+    before = evidence._store_path(evidence.canonical_evidence_root()).read_bytes()
+
+    class Refused:
+        status_code = 503
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(requests, "get", lambda url, **_kwargs: gets.append(url) or Refused())
+    client.prefetch_openrouter_catalog()
+    assert len(gets) == 1 and not client.metadata_fetch_attempted_and_failed()
+    assert client._get_supported_parameters("vendor/known") == {"max_tokens", "tools"}
+    assert client.openrouter_context_length("vendor/known", allow_fetch=False) == 200_000
+    assert evidence._store_path(evidence.canonical_evidence_root()).read_bytes() == before
+    assert vision.route_media_input("vendor/known", "video").verdict is None
+    assert vision.route_image_input("vendor/known").verdict is True  # the older statement's own fact stands
 
 
 def test_a_second_process_adopts_the_recorded_catalogue_without_a_get(catalogue):

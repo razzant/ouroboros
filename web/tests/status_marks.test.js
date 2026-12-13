@@ -63,6 +63,10 @@ test('the painter writes only a change and hides the mark at rest', () => {
     assert.equal(paintStatusMark(node, { shape: 'none' }), true);
     assert.equal(node.hidden, true);
     assert.equal(paintStatusMark(null, { shape: 'dot' }), false);
+    // A node that stands for a member (a subagent map's bead) stays drawn at rest; only its shape and hue change.
+    assert.equal(paintStatusMark(node, { shape: 'none' }, { stands: true }), true);
+    assert.deepEqual([node.dataset.shape, node.dataset.hue, node.hidden], ['none', 'ink', false]);
+    assert.equal(paintStatusMark(node, { shape: 'none' }, { stands: true }), false);
 });
 
 test('the markup form is the same decorative anatomy', () => {

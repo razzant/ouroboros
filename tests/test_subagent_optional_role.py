@@ -13,6 +13,7 @@ import pytest
 from ouroboros.task_results import load_task_result
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
+from tests._helper_owner_words_shared import _supervisor
 from tests._shared import configure_test_subagent
 from tests.test_subagent_role_texts import _env
 from tests._store_shared import result_signature, seed_result, unreadable_result
@@ -45,20 +46,6 @@ def _request(tmp_path, monkeypatch, role_fields, *, depth=0):
         expected_output="Findings", memory_mode="empty", **role_fields,
     )
     return repo, drive, ctx, result
-
-
-def _supervisor(drive):
-    from ouroboros.utils import append_jsonl
-
-    sent, pending = [], []
-    return SimpleNamespace(
-        DRIVE_ROOT=drive, PENDING=pending, RUNNING={}, WORKERS={0: SimpleNamespace(busy_task_id=None)}, sent=sent,
-        load_state=lambda: {"owner_chat_id": 7}, save_state=lambda _state: None,
-        enqueue_task=lambda task: pending.append(task) or task,
-        persist_queue_snapshot=lambda **_kw: None, sort_pending=lambda: None,
-        append_jsonl=append_jsonl, bridge=SimpleNamespace(push_log=lambda _row: None),
-        send_with_budget=lambda chat_id, text, **kw: sent.append((chat_id, text, kw)),
-    )
 
 
 def _assert_role(record, role):

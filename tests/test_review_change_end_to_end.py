@@ -709,6 +709,109 @@ def test_a_rerun_after_a_restart_rejoins_the_pending_round_from_durable_state(tm
     assert not checkout.exists()
 
 
+@pytest.mark.parametrize("start", ["running", "refused", "refused_after_checkout_repair"])
+def test_the_same_request_after_a_restart_says_a_running_seats_failed_preparation_never_a_refused_ones(
+        tmp_path, monkeypatch, start):
+    """The delegated seat's start recorded that the host could not prepare its scratch (``service_gap``), and its
+    round settled pending. After a restart the identical request reads that seat cold and attach-only. A run bound to
+    the start and still running leaves the seat open, and the round's row now says the bare code beside its pending
+    identity, though its first row did not; neither the usage it rode in nor any detail is kept. A start the daemon
+    definitively refused sent nothing: the seat closes NOT_DISPATCHED and the code its first row carried leaves with
+    it, even if checkout maintenance learned the refusal before the author collected by reference. No path
+    sends again, and a running seat is only observed."""
+    import time
+
+    from ouroboros import claudexor_daemon, delegate_custody, review_checking_prune, review_custody
+    from ouroboros.tools.review_change import _handle_review_change
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    token, gap = "invocation-t2-gap", {"service_gap": "scratch_unavailable"}
+    requested = delegate_custody.record_start_requested
+    monkeypatch.setattr(delegate_custody, "record_start_requested",
+                        lambda root, **payload: requested(root, **payload, work_order_source_request=dict(gap)))
+
+    def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
+        if slot.slot_id != "t2":
+            return actor
+        pending_invocation_checkpoint(token)
+        actor.status, actor.error, actor.raw_text = "error", "delegated start outcome unknown", ""
+        # The refused seat's first row says the gap (its author's custody cell had it); the running one's does not.
+        actor.usage = {"pending_invocation_id": token, **({"review_source_delivery": dict(gap)} if start != "running" else {})}
+        return actor
+
+    sends: list[dict] = []
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
+    ask = dict(subject="index", goal="Bump", scope="app.py")
+    first = run_review_change(ctx, **ask)
+    assert first["state"] == "pending" and len(sends) == 3, first
+    [before] = [row for row in review_ledger.load_record(ctx.drive_root, first["record_id"])["rows"] if row["seat_id"] == "t2"]
+    assert review_ledger.seat_open(before) and before.get("service_gap", "") == ("scratch_unavailable" if start != "running" else "")
+
+    root = delegate_custody.custody_root(ctx)
+    start_row = delegate_custody.invocation_record(root, token)
+    if start == "running":
+        assert delegate_custody.record_started(root, delegate_custody.RunCustody(
+            run_id="run-t2", task_id=start_row["task_id"], root_task_id=start_row.get("root_task_id") or start_row["task_id"],
+            route_id="golden", model="golden", invocation_id=token))
+    else:
+        assert delegate_custody.emit(root, delegate_custody.START_FAILED, {
+            "invocation_id": token, "task_id": start_row["task_id"], "definite": True, "error": "refused"})
+    assert delegate_custody.invocation_record(root, token)["state"] == ("started" if start == "running" else "failed_definite")
+    calls: list = []
+
+    class _ReadOnlyEngine:  # the owned engine, only read: the bound run is still going
+        def get_run(self, run_id, *, timeout_sec=None):
+            calls.append(("get_run", run_id))
+            return {"summary": {"runId": run_id, "state": "running"}}
+
+        def close(self):
+            calls.append(("close",))
+
+        def __getattr__(self, name):
+            calls.append(("unexpected", name))
+            raise AttributeError(name)
+
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda *_a, **_k: _ReadOnlyEngine())
+    operation = next(send["operation_id"] for send in sends if send["slot_id"] == "t2")
+
+    def worker_gone():  # the first process's worker for the seat is gone: the reissue reads it cold
+        with review_custody._ACTIVE_LOCK:
+            return not any(entry.operation_id == operation for entry in review_custody._ACTIVE.values())
+
+    deadline = time.monotonic() + 60.0
+    while not worker_gone():
+        assert time.monotonic() < deadline, "the seat's worker never left the active registry"
+        time.sleep(0.02)
+    restarted = ToolContext(repo_dir=ctx.repo_dir, system_repo_dir=ctx.system_repo_dir, drive_root=ctx.drive_root,
+                            workspace_root=project, workspace_mode="external", task_id=ctx.task_id)
+    if start == "refused_after_checkout_repair":
+        [held] = _paid_rows(ctx.drive_root, project)
+        [seat] = [row for row in held.triad_raw_results if row["slot_id"] == "t2"]
+        assert seat["outcome"]["status"] == "pending" and seat["service_gap"] == gap["service_gap"]
+        review_checking_prune._review_rounds(root, repair=True)
+        [repaired] = _paid_rows(ctx.drive_root, project)
+        [seat] = [row for row in repaired.triad_raw_results if row["slot_id"] == "t2"]
+        assert seat["operation_state"] == "not_dispatched"
+        again = json.loads(_handle_review_change(restarted, first["review_reference"], read=True))
+    else:
+        again = run_review_change(restarted, **ask)
+    assert again["record_id"] == first["record_id"] and len(sends) == 3, again
+    [after] = [row for row in review_ledger.load_record(ctx.drive_root, again["record_id"])["rows"] if row["seat_id"] == "t2"]
+    [shown] = [row for row in again["rows"] if row["seat_id"] == "t2"]
+    assert after["operation_id"] == before["operation_id"] and not [call for call in calls if call[0] == "unexpected"]
+    if start == "running":
+        assert again["state"] == "pending" and review_ledger.seat_open(after) and ("get_run", "run-t2") in calls
+        assert after["service_gap"] == shown["service_gap"] == "scratch_unavailable"
+        assert "usage" not in after and "review_source_delivery" not in json.dumps(after)
+    else:
+        assert again["state"] == "settled" and calls == []
+        assert after["status"] == shown["status"] == "not_dispatched"
+        assert review_ledger.row_verdict(after) == review_ledger.VERDICT_NOT_DISPATCHED
+        assert "service_gap" not in after and "service_gap" not in shown
+
+
 class _ProcessDied(BaseException):
     """The review process dies mid-wave: nothing settles, no cleanup of ours runs."""
 

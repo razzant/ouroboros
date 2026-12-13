@@ -125,23 +125,15 @@ def test_unpriced_http_or_stream_fault_and_unsent_fallback(main_call, monkeypatc
     _check_project_history(tmp_path, ending)
 
 
-@pytest.mark.parametrize("cooling", [False, True])
-def test_native_timeout_retains_the_frame_without_any_alternative_send(main_call, monkeypatch, cooling):  # noqa: F811
+def test_native_timeout_retains_the_frame_without_any_alternative_send(main_call, monkeypatch):  # noqa: F811
     import requests
-
-    from ouroboros import fallback_cooldown
-    from ouroboros.model_slots import route_binding
 
     ctx, gateway, owner, events, *_ = main_call
     tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000)
     primary = "anthropic::claude-test"
     monkeypatch.setenv("OUROBOROS_MODEL", primary)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic")
-    if cooling:
-        binding = route_binding(MODEL, False, "fallback:0")
-        monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *args: args == binding)
-    else:
-        monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *_a, **_kw: [])
     ctx.context_fit_plan = replace(ctx.context_fit_plan, model=primary, provider="anthropic", model_route={})
     tools._ctx.context_fit_plan, tools._ctx.task_model_override = ctx.context_fit_plan, primary
@@ -422,7 +414,7 @@ def _ollama_alternatives(monkeypatch, install_http, mode, *, main_window=None):
 
 @pytest.mark.parametrize("mode", ["old-first", "old-last", "missing-maximum", "interleaved", "paid-last"])
 def test_server_reply_survives_actual_ollama_metadata_and_window_skips(main_call, monkeypatch, install_http, mode):
-    from ouroboros import fallback_cooldown
+    from ouroboros import failure_classification
 
     ctx, gateway, owner, events, *_ = main_call
     tools = _capacity_main(monkeypatch, ctx, owner, fallback_window=150_000, third=True)
@@ -430,7 +422,7 @@ def test_server_reply_survives_actual_ollama_metadata_and_window_skips(main_call
     old_last = mode == "old-last"
     model = OLLAMA_TARGET["requested_model"]
     paid = mode in {"interleaved", "paid-last"}
-    sent_c = fallback_cooldown.attempts_per_model() if paid else 0
+    sent_c = failure_classification.attempts_per_model() if paid else 0
     gateway.results = [_received_failure(ROUTE, 503)] * 6 + [_received_failure(ROUTE_C, 504)] * sent_c
     gateway.dispatch = ["response_received"] * len(gateway.results)
     _bounded_creates(monkeypatch, gateway, len(gateway.results))

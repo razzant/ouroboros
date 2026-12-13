@@ -33,7 +33,8 @@ _RESULTS_LOCK = threading.Lock()
 # The census's execution facts for a member (gateway/state.py), never a work's identity.
 _EXECUTION_FACTS = frozenset({"running", "owner_pause_warm", "owner_wait", "cancel_pending", "nothing_to_stop",
                               "tail_unknown", "convertible_to_project", "queue_custodied", "_presence_turn",
-                              "silence_attention"})
+                              "silence_attention", "task_attempt", "standard_retry", "close_unconfirmed",
+                              "deadline_expired"})
 
 
 def _first_name(*sources: Mapping[str, Any]) -> str:
@@ -292,6 +293,15 @@ def _continuation(source: Mapping[str, Any]) -> dict:
     return metadata.get("continuation") if isinstance(metadata.get("continuation"), dict) else {}
 
 
+def _episode_identity_source(task_id: str, raw: Mapping[str, Mapping[str, Any]],
+                             obs: _Observations) -> Mapping[str, Any]:
+    """Census facts that only describe execution cannot replace an episode's stored identity."""
+    facts = raw.get(task_id) or {}
+    if _EXECUTION_FACTS.issuperset(facts):
+        return obs.result(task_id) or {}
+    return facts
+
+
 def _work_of(root_id: str, raw: Mapping[str, Mapping[str, Any]], obs: _Observations,
              memo: Dict[str, Tuple[str, str]]) -> Tuple[str, str]:
     """(work_id, work name) of one episode root: its own stamp, else its recorded predecessor edges (a Continue's
@@ -305,9 +315,7 @@ def _work_of(root_id: str, raw: Mapping[str, Mapping[str, Any]], obs: _Observati
         if current in memo:
             work_id, name = memo[current]
             break
-        facts = raw.get(current) or {}
-        # A census entry that only says whether the episode runs carries no identity: its stored result does.
-        source = facts if set(facts) - _EXECUTION_FACTS else obs.result(current) or {}
+        source = _episode_identity_source(current, raw, obs)
         continuation = _continuation(source)
         if continuation.get("work_id"):
             work_id = str(continuation["work_id"])
@@ -323,6 +331,7 @@ def _work_of(root_id: str, raw: Mapping[str, Mapping[str, Any]], obs: _Observati
                 # confirmed separate object because a read the record can contradict failed (#3428).
                 obs.unverified.add(current)
             break
+        # Census facts can vouch for the predecessor's existence, not for its identity (read on the next hop).
         if not (raw.get(predecessor) or obs.result(predecessor)):
             # The edge names a record that cannot be read: the last known episode stands for the work.
             obs.gaps.append({"reason": "episode_record_unavailable", "task_id": predecessor})
@@ -647,7 +656,7 @@ def _work_convertible(
         while walk_cur and walk_cur not in seen_walk:
             seen_walk.add(walk_cur)
             family_ids.append(walk_cur)
-            wsrc = raw.get(walk_cur) or obs.result(walk_cur) or {}
+            wsrc = _episode_identity_source(walk_cur, raw, obs)
             wcont = _continuation(wsrc)
             walk_cur = str(wcont.get("predecessor_task_id") or wsrc.get("original_task_id") or "")
     family_ids_unique = tuple(dict.fromkeys(tid for tid in family_ids if tid))

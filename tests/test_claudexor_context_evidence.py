@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import json
 from dataclasses import replace
@@ -566,7 +567,7 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
     ladder, ``context_measurement._request_shapes``; the person's own server is sent its local copy,
     ``context_measurement.sends_local_copy``); otherwise the walk it has holds that view already (#4620). 15.11.2026 (Astra):
     the engine's walk stayed for direct OpenAI, 496 tokens of memory where its own fit holds 16,895."""
-    from ouroboros import context_fit as cf, memory_view as mv
+    from ouroboros import context_fit as cf
     from tests import _memory_view_synthetic as syn
 
     tools = [{"type": "function", "function": {"name": f"fixture_{n}", "description": "Read fixture.", "parameters": {
@@ -575,7 +576,7 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
     snap = syn.snapshot(room_facts=syn.room("1", lane2=100), conversations=[], story=syn.pages(10, 2_000))
     core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Whole source book. " * 2_000, "", "Identity", "Facts",
                           json.dumps("Assignment. " + "Retained evidence. " * 1_000),
-                          memory_view_json=mv.snapshot_json(snap))
+                          memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
     asked, walked, walk = [], [], cf._view_projections
@@ -615,7 +616,7 @@ def test_a_cold_required_book_is_checked_against_what_the_late_answer_admits(tmp
     differently, so the late answer walks again and refuses the 40,012-token handbook as a start on it does; without
     that refusal both admit alike and the walk it has stands. Astra on #4649, 01.12.2026: the late plan kept the early
     answer's book check (the provider in #4571's key covered only the provider move, by accident)."""
-    from ouroboros import context_fit as cf, held_notes, memory_view as mv
+    from ouroboros import context_fit as cf, held_notes
     from ouroboros.context_window import record_observation
     from tests import _memory_view_synthetic as syn
 
@@ -624,7 +625,7 @@ def test_a_cold_required_book_is_checked_against_what_the_late_answer_admits(tmp
     cold = held_notes.restored_capture({"messages": [{"role": "assistant", "content": "Continue."}]})  # no held heads
     core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Whole source book. " * 2_000, "Handbook. " * 16_000,
                           "Identity", "Facts", json.dumps("Assignment. " + "Retained evidence. " * 1_000),
-                          memory_view_json=mv.snapshot_json(snap), development_required=True, held_note_resume=cold)
+                          memory_view=canonical_view(snap), development_required=True, held_note_resume=cold)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
@@ -1374,7 +1375,6 @@ def _owner_mode_build(monkeypatch, root, mode, windows, snapshot, *, early=True)
     point's; a 0 times out), and the catalog calls it made."""
     from ouroboros import config, context_fit as cf, server_runtime
     from ouroboros.llm import LLMClient
-    from ouroboros.memory_view import snapshot_json
 
     monkeypatch.setattr(config, "runtime_settings", lambda: {"OUROBOROS_MODEL": MODEL, "OUROBOROS_CONTEXT_MODE": mode})
     monkeypatch.setattr(config, "DATA_DIR", root)
@@ -1397,7 +1397,7 @@ def _owner_mode_build(monkeypatch, root, mode, windows, snapshot, *, early=True)
         calls.append(1)
         return cf.resolve_context_fit_route(task, allow_fetch=allow_fetch)
     core = cf.ContextCore("Core governance. " * 1500, "BIBLE text. " * 300, "ARCH text. " * 800, "DEV text. " * 300,
-                          "Semi stable.", "Dynamic.", '"Assignment"', memory_view_json=snapshot_json(snapshot))
+                          "Semi stable.", "Dynamic.", '"Assignment"', memory_view=canonical_view(snapshot))
     task = {"model": MODEL, "model_role": "main", "task_metadata": {}}
     plan = cf.build_context_fit_plan(None, core, task, preferred_mode=mode, route_resolver=resolver(task, counted))
     return plan, len(calls)

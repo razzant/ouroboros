@@ -85,13 +85,13 @@ def earlier_state(root: Any, link_id: str, account_id: str, letter_id: str) -> t
     unreadable store yields ``unknown`` (never proof of none, and never downgraded to a fabricated ``uncertain``
     receipt). Returns ``(state, recorded_states_set, sending_record_dict, read_error_code)``.
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.presence_delivery import recorded_states
     states, states_err, record, record_err = set(), "", {}, ""
     # Writers publish the receipt before dropping sent/. Read in the opposite order.
     try:
-        record = peer_links.sending_record(root, link_id, letter_id) or {}
-    except peer_links.PeerLinkError:
+        record = peer_link_store.sending_record(root, link_id, letter_id) or {}
+    except peer_link_store.PeerLinkError:
         record_err = "peer_links_unreadable"
     try:
         states = recorded_states(root, peer_links.CONNECTOR, account_id, letter_id, MESSAGE_PART)
@@ -131,12 +131,12 @@ def resolve_message_retry(root: Any, link_id: str, account_id: str, letter_id: s
     """Read the exact original task, place, recipient, words and reply address from `sent/` or canonical receipts.
     This lookup cannot send, change address or designate a different task as the creator.
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
     record_err = ""
     try:
-        record = peer_links.sending_record(root, link_id, letter_id)
-    except peer_links.PeerLinkError:
+        record = peer_link_store.sending_record(root, link_id, letter_id)
+    except peer_link_store.PeerLinkError:
         record, record_err = None, "peer_links_unreadable"
     if isinstance(record, dict):
         return record, ""
@@ -192,12 +192,12 @@ def _pin_prior_envelope(prior: dict | None, *, account_id: str, text: str,
 def _check_link_and_place(root: Any, place_id: str, link_id: str, *,
                           expected_account_id: str = "") -> tuple[str, str] | None:
     """Validate registry row (link_id, recipient, revocation, confirmation, remote_unknown) and place speech state."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.gateways.peer import peer_outgoing_speech_refusal
 
     try:
         found = peer_links.link_of_place(root, place_id)
-    except peer_links.PeerLinkError:
+    except peer_link_store.PeerLinkError:
         return "peer_links_unreadable", "the link registry cannot be read now; nothing was sent"
     if found is None or found[0] != link_id:
         return "peer_link_unavailable", ("no usable link to that place here now (revoked, paused, its code "
@@ -234,7 +234,7 @@ def _explain_missing_outgoing(root: Any, place_id: str, link_id: str, *,
         return "place_paused", f"{place.label or place_id} is Paused here; nothing was sent"
     if place.state == places.STATE_SILENT:
         return "place_silent", f"{place.label or place_id} is Silent here; nothing was sent"
-    # Do not re-read peer_links._read_secret here: that helper collapses OSError/unavailability/corruption and absence
+    # Do not re-read peer_link_store._read_secret here: it collapses OSError/unavailability/corruption and absence
     # into "", so on a proven Active/mine/confirmed link an unreadable key must stay owed as peer_link_transient.
     return "peer_link_transient", "the link was temporarily unavailable before sending; nothing was sent"
 
@@ -333,13 +333,13 @@ def reconcile_confirmed(root: Any, link_id: str, account_id: str, letter_id: str
                         facts: dict | None = None) -> dict:
     """Finalize an already-confirmed ``delivered`` or ``failed`` outcome without any wire POST or current-permission
     check, recording its canonical receipt from ``sent/`` if the original receipt write had failed."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.peer_letters import audit
 
     if earlier in states:
         if record:
             with contextlib.suppress(OSError):
-                peer_links.settle_sending(root, link_id, letter_id)
+                peer_link_store.settle_sending(root, link_id, letter_id)
         return {"state": earlier, "letter_id": letter_id, "recorded": True, "earlier": True,
                 **({"code": "refused_earlier", "message": "the linked Ouroboros refused this letter earlier (its failed "
                     "receipt is in this room); it is not sent again"} if earlier == "failed" else {})}
@@ -353,7 +353,7 @@ def reconcile_confirmed(root: Any, link_id: str, account_id: str, letter_id: str
                                text=rec_text, reply_to=rec_reply_to, origin=rec_origin, refusal=failed_fields)
     if recorded:
         with contextlib.suppress(OSError):
-            peer_links.settle_sending(root, link_id, letter_id)
+            peer_link_store.settle_sending(root, link_id, letter_id)
     if facts:
         audit(root, f"peer_message_{earlier}", receipt_recorded=recorded,
               **({"code": str(record.get("confirmed_code") or "refused_earlier")} if earlier == "failed" else {}),
@@ -372,7 +372,7 @@ def send_peer_message(root: Any, place_id: str, *, letter_id: str, text: str, re
     uncertain (earlier attempt may have arrived), waiting (channel absent), or a typed hold/unknown/busy.
     `link_id` and `account_id` bind the original link and recipient across every recheck and attempt.
     """
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.utils import in_worker_process
 
     if in_worker_process():
@@ -381,7 +381,7 @@ def send_peer_message(root: Any, place_id: str, *, letter_id: str, text: str, re
     if not bound_link or not bound_account:
         try:
             found = peer_links.link_of_place(root, place_id)
-        except peer_links.PeerLinkError:
+        except peer_link_store.PeerLinkError:
             return _unknown(letter_id, "peer_links_unreadable", "the link registry cannot be read now; nothing was sent")
         if found is None or (bound_link and found[0] != bound_link):
             return _held(letter_id, "peer_link_unavailable", "no link to that place here; nothing was sent")
@@ -402,7 +402,7 @@ def send_peer_message(root: Any, place_id: str, *, letter_id: str, text: str, re
 
 def _send_claimed(root: Any, place_id: str, link_id: str, account_id: str, *, letter_id: str, text: str,
                   reply_to: str, origin: dict, ready: Any, gate: Any, max_attempts: int) -> dict:
-    from ouroboros import peer_channel_queue, peer_links
+    from ouroboros import peer_channel_queue, peer_link_store
     from ouroboros.gateways.peer import NOTHING_SENT, PeerGateway
     from ouroboros.peer_letters import audit
 
@@ -440,10 +440,10 @@ def _send_claimed(root: Any, place_id: str, link_id: str, account_id: str, *, le
     def rollback() -> None:
         nonlocal started
         if started and not transmitted:
-            with contextlib.suppress(OSError, peer_links.PeerLinkError):
-                peer_links.rollback_sending(root, link_id, letter_id, expected_passes=started,
-                                            keep_record=unconfirmed or retained_pre_tx,
-                                            pre_transmission=retained_pre_tx)
+            with contextlib.suppress(OSError, peer_link_store.PeerLinkError):
+                peer_link_store.rollback_sending(root, link_id, letter_id, expected_passes=started,
+                                                 keep_record=unconfirmed or retained_pre_tx,
+                                                 pre_transmission=retained_pre_tx)
             started = 0
 
     def final_ready() -> Any:
@@ -460,9 +460,10 @@ def _send_claimed(root: Any, place_id: str, link_id: str, account_id: str, *, le
         final_ready()
         if not started:
             try:
-                started = peer_links.record_sending(root, link_id, letter_id, account_id=account_id,
-                                                    place_id=str(place_id), text=text, reply_to=reply_to, origin=origin)
-            except peer_links.PeerLinkError as exc:
+                started = peer_link_store.record_sending(
+                    root, link_id, letter_id, account_id=account_id, place_id=str(place_id), text=text,
+                    reply_to=reply_to, origin=origin)
+            except peer_link_store.PeerLinkError as exc:
                 code = exc.code if exc.code == "sending_identity_mismatch" else "sending_unrecorded"
                 raise AttemptHeld(code, str(exc)) from exc
         gateway = PeerGateway(final_ready())
@@ -505,9 +506,9 @@ def _send_claimed(root: Any, place_id: str, link_id: str, account_id: str, *, le
                 if broken_channel and started and not transmitted:
                     # Transport loss may have reached the receiver, but it does not spend the
                     # retry allowance for a receiver that is offline. Keep the original envelope.
-                    with contextlib.suppress(OSError, peer_links.PeerLinkError):
-                        if peer_links.rollback_sending(root, link_id, letter_id, expected_passes=started,
-                                                       keep_record=True):
+                    with contextlib.suppress(OSError, peer_link_store.PeerLinkError):
+                        if peer_link_store.rollback_sending(root, link_id, letter_id, expected_passes=started,
+                                                            keep_record=True):
                             started -= 1
                 transmitted = True
                 if status == 429:
@@ -542,12 +543,13 @@ def _send_claimed(root: Any, place_id: str, link_id: str, account_id: str, *, le
     if outcome["state"] in {"delivered", "failed"}:
         if recorded:
             with contextlib.suppress(OSError):
-                peer_links.settle_sending(root, link_id, letter_id)
+                peer_link_store.settle_sending(root, link_id, letter_id)
         else:
-            with contextlib.suppress(OSError, peer_links.PeerLinkError):
-                peer_links.confirm_sending(root, link_id, letter_id, state=outcome["state"], account_id=account_id,
-                                           place_id=str(place_id), text=text, reply_to=reply_to, origin=origin,
-                                           code=str(outcome.get("code") or ""), message=str(outcome.get("message") or ""))
+            with contextlib.suppress(OSError, peer_link_store.PeerLinkError):
+                peer_link_store.confirm_sending(
+                    root, link_id, letter_id, state=outcome["state"], account_id=account_id, place_id=str(place_id),
+                    text=text, reply_to=reply_to, origin=origin, code=str(outcome.get("code") or ""),
+                    message=str(outcome.get("message") or ""))
         if outcome["state"] == "delivered":
             peer_channel_queue.note_verified_exchange(root, link_id)
     audit(root, f"peer_message_{outcome['state']}", receipt_recorded=recorded,
@@ -578,12 +580,12 @@ def deliver_owed(root: Any, task_id: str, record: Any = None) -> None:
 
 
 def _one_pass(root: pathlib.Path, link_id: str, ref: str, gate: Any = None) -> tuple[bool, float | None]:
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.install_identity import acting_as
 
     guard = gate if gate is not None else contextlib.nullcontext()
     with guard, acting_as(root):  # read and write as the install whose link it answers; never held across sleeps
-        seen = peer_links.owed_version(root, link_id, ref)
+        seen = peer_link_store.owed_version(root, link_id, ref)
         return _deliver_producer(root, ref, link_id=link_id, seen=seen)
 
 
@@ -613,12 +615,13 @@ def _deliver_until_settled(root: pathlib.Path, link_id: str, ref: str) -> bool:
 
 def resume_owed(root: Any, *, link_id: str = "", at_start: bool = True) -> None:
     """Reconcile addressed ``sending_records`` (at start) and wake each link's single coordinator."""
-    from ouroboros import peer_channel_queue, peer_links
+    from ouroboros import peer_channel_queue, peer_link_store
     from ouroboros.place_projection import linked_speech_switch_state
 
     root = pathlib.Path(root)
     try:
-        owed, sending = peer_links.owed_refs(root, link_id), peer_links.sending_records(root) if at_start else []
+        owed = peer_link_store.owed_refs(root, link_id)
+        sending = peer_link_store.sending_records(root) if at_start else []
         queued = list(dict.fromkeys(lid for lid, _row in peer_channel_queue.queued_messages(root, link_id)))
     except Exception:  # noqa: BLE001 - an unreadable registry is unknown: its records wait for a later start
         log.warning("owed peer replies of %s could not be read now", root, exc_info=True)
@@ -641,7 +644,7 @@ def resume_returned(root: Any, *, link_id: str = "") -> None:
 
 def _reconcile_sending(root: pathlib.Path, sending: list) -> None:
     """Reconcile unsettled ``sent/`` records without POSTing; skip live owners and provably unsent shells."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.presence_delivery import recorded_states
 
     for link_id, record, revoked in sending:
@@ -657,18 +660,18 @@ def _reconcile_sending(root: pathlib.Path, sending: list) -> None:
                         or _record_receipt(root, link_id, account_id, letter_id, confirmed,
                                            text=text, reply_to=reply_to, origin=origin,
                                            refusal=_refusal_fields(record) if confirmed == "failed" else None)):
-                    peer_links.settle_sending(root, link_id, letter_id)
+                    peer_link_store.settle_sending(root, link_id, letter_id)
                 continue
             said = bool(states & {"delivered", "failed"})
             if bool(record.get("pre_transmission")) and int(record.get("passes") or 0) == 0 and "uncertain" not in states:
                 if said or revoked:
-                    peer_links.settle_sending(root, link_id, letter_id)
+                    peer_link_store.settle_sending(root, link_id, letter_id)
                 continue
             if not said and "uncertain" not in states:
                 said = _record_receipt(root, link_id, account_id, letter_id, "uncertain",
                                                     text=text, reply_to=reply_to, origin=origin) and revoked
             if said or (revoked and "uncertain" in states):
-                peer_links.settle_sending(root, link_id, letter_id)
+                peer_link_store.settle_sending(root, link_id, letter_id)
         except Exception:  # noqa: BLE001 - one record's failure leaves the others and keeps it for a later start
             log.warning("sending record of %s was not reconciled", letter_id, exc_info=True)
 
@@ -701,7 +704,7 @@ def _peer_speaker(root: pathlib.Path, stored: Any) -> Any:
 
 def _no_live_turn(root: pathlib.Path, ref: str) -> bool:
     """No attempt of ``ref`` runs here now (the Host's execution of it or its live turn), so a newer attempt's owed
-    record is never the one a finished pass removes (``peer_links.settle_owed``)."""
+    record is never the one a finished pass removes (``peer_link_store.settle_owed``)."""
     from ouroboros.gateway.host_service_places import host_context
     from ouroboros.presence_runner import presence_turn_is_live
 
@@ -722,7 +725,7 @@ def _deliver_producer(root: pathlib.Path, task_id: str, visited: set | None = No
     recorded, never the outward view a place's state gives them for the while it lasts): the speech it released (a
     parked author's ``outputs``, pending or not) and, once it ended, its terminal output, each once under its stable
     output identity, addressed to the message it answers (``_automatic_reply_target``)."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.presence_bindings import conversation_key
     from ouroboros.safety_config import coverage_kind
     from ouroboros.task_results import load_task_result
@@ -764,8 +767,8 @@ def _deliver_producer(root: pathlib.Path, task_id: str, visited: set | None = No
     if status != 200:
         return False, _remaining(wait)
     if (child := str(view.get("child_work_ref") or "")) and child not in visited:  # its deferred exit, named by itself
-        peer_links.record_owed(root, link_id, child, place_id=place.place_id)  # before its end can miss it
-        child_seen = peer_links.owed_version(root, link_id, child)
+        peer_link_store.record_owed(root, link_id, child, place_id=place.place_id)  # before its end can miss it
+        child_seen = peer_link_store.owed_version(root, link_id, child)
         if str((load_task_result(root, child, strict=True) or {}).get("status") or "") in {"completed", "failed",
                                                                                          "cancelled"}:
             wait = _sooner(wait, _deadline_at(_deliver_producer(root, child, visited, link_id=link_id,
@@ -781,9 +784,9 @@ def _remaining(deadline: float | None) -> float | None:
 
 def _settle(root: pathlib.Path, link_id: str, ref: str, seen: tuple | None) -> None:
     """``ref``'s owed record leaves only as this pass read it and while no attempt of it runs here."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
 
-    peer_links.settle_owed(root, link_id, ref, seen=seen, unowed=lambda: _no_live_turn(root, ref))
+    peer_link_store.settle_owed(root, link_id, ref, seen=seen, unowed=lambda: _no_live_turn(root, ref))
 
 
 def _producer_view(root: pathlib.Path, stored: dict, task_id: str) -> tuple[int, dict]:
@@ -863,7 +866,7 @@ def _deliver_output(root: pathlib.Path, place: Any, key: str, *, producer: str, 
     reconciles its receipt before any current switch/pause/rules check and sends nothing. Unreadable stores, Panic,
     unreadable switch, and lawful Pause or Silence keep an unsent reply owed without forgetting it; genuine rule
     changes, unrecorded approvals, or unusable/revoked links hold it honestly once."""
-    from ouroboros import peer_channel_queue, peer_links
+    from ouroboros import peer_channel_queue, peer_link_store
     from ouroboros.place_reply import record_notice
 
     letter_id = message_letter_id(place.conversation_id, output_ref)
@@ -917,8 +920,8 @@ def _deliver_output(root: pathlib.Path, place: Any, key: str, *, producer: str, 
         return _hold_output(root, place, key, letter_id, states, text=text, reply_to=reply_to, origin=origin,
                             why=pre_hold[1])
     try:
-        owed_row = peer_links.owed_record(root, place.conversation_id, producer)
-    except peer_links.PeerLinkError:
+        owed_row = peer_link_store.owed_record(root, place.conversation_id, producer)
+    except peer_link_store.PeerLinkError:
         return False, None
     approved = (owed_row or {}).get("approved")
     basis = approved.get(hashlib.sha256(text.encode("utf-8")).hexdigest()) if isinstance(approved, dict) else None

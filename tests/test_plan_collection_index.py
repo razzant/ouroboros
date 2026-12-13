@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from ouroboros import evidence_packs, late_review_marks, plan_record, store, store_import, task_store
+from ouroboros import late_review_marks, plan_record, store, store_import, task_store
 from tests._store_journal_shared import store_state
 from tests import test_late_review_marks as late
 from tests.test_late_review_marks import council as council
@@ -188,11 +188,6 @@ def test_known_plan_work_uses_its_own_index_before_unknown_history(tmp_path, mon
                for statement, params in selected)
     assert _flags(tmp_path, "old-0") == (0, None, 1)
     assert "plan_collection_pending" not in store.FLAG_COLUMNS.values()
-    publish(tmp_path / "packer", document("quiet"))
-    with store.open_store(tmp_path / "packer", write=True) as txn:
-        txn.conn.execute("UPDATE tasks SET plan_collection_pending=1 WHERE task_id='quiet'")
-    with store.open_store(tmp_path / "packer", write=False) as txn:
-        assert not evidence_packs.task_packable(txn, "quiet"), "pending council readers still need loose source paths"
 
 
 def test_stopped_plan_classification_keeps_unknown_rows_for_next_pass(tmp_path, monkeypatch):

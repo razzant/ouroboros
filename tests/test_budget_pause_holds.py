@@ -29,6 +29,7 @@ from tests._budget_pause_exact_helpers import (  # noqa: F401 -- shared fixtures
     _pause,
     _supervisor_ctx,
 )
+from tests._source_store_helpers import delete_source
 
 
 def test_explicit_resume_relaxes_the_last_fit_two_reservation_rail(monkeypatch):
@@ -93,7 +94,7 @@ def test_unrestorable_source_holds_the_row_with_its_marker_and_a_later_grant_rel
     rel = str(row["source_ref"]["path"])
     original = tss.get_source_bytes(tmp_path, "corrupt-1", rel)
     assert isinstance(original, bytes)
-    tss.delete_source(tmp_path, "corrupt-1", rel)
+    delete_source(tmp_path, "corrupt-1", rel)
     assert budget_pause.budget_pause_restore_refusal(tmp_path, task) == budget_pause.RESTORE_REFUSAL_SOURCE_UNREADABLE
     queue.persist_queue_snapshot(reason="test")
     workers.PENDING[:] = []

@@ -1264,7 +1264,9 @@ def test_directory_capture_keeps_complete_files_while_money_is_pending(tmp_path,
     captured = result["workspace_capture"]
     assert captured["status"] == "ready" and captured["capture_kind"] == "engine_directory"
     assert captured["complete"] is True
-    assert Path(captured["file_outputs"][1]["path"]).read_bytes() == engine.body
+    from ouroboros.task_source_views import read_virtual_handle_bytes  # the reader of a container-kept capture file
+
+    assert read_virtual_handle_bytes(Path(captured["file_outputs"][1]["path"])) == engine.body
     assert fresh.terminal_state == "succeeded" and fresh.patch_captured and fresh.output_complete
     assert not fresh.settled and not fresh.ledger_recorded and not fresh.output_consumed
     assert not fresh.patch_disposed and not engine.applies and not engine.decisions

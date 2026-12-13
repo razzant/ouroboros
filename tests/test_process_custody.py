@@ -196,7 +196,8 @@ _PROCESS_KINDS = {
     "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
     "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",
-    "ouroboros/storage_free.py::FreeSpace._size": "free space sizing",
+    "ouroboros/storage_free.py::FreeSpace._sizes": "free space sizing",
+    "ouroboros/storage_free.py::FreeSpace._pins_size": "free space sizing",  # one Git read of a result's pins
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
     "ouroboros/server_control.py::restart_current_process": "restart successor",
     "supervisor/worker_process.py::spawn_worker_process": "pool worker",
@@ -207,11 +208,14 @@ _PROCESS_KINDS = {
     "ouroboros/workspace_executor.py::_handed_off_popen": "executor process",
     "ouroboros/tools/shell_process.py::execute_local_gated.spawn": "executor process",  # the memory-gated start
     "ouroboros/query_data_sql.py::run_sql": "data query",
+    "ouroboros/memory_view_job.py::_from_job": "view job",
     "ouroboros/skill_publish_scanner.py::_run_capture": "publish scanner",
     "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
     "ouroboros/mermaid_check.py::run": "tracked command",  # one waited Node check, in the turn that sends the text
+    # The gate's one `git worktree add`: published through tracked_start, killed at its bound, retire_tracked measures it.
+    "ouroboros/preflight_runner.py::_add_hermetic_worktree": "tracked command",
     "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
     "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",
@@ -224,7 +228,6 @@ _PROCESS_KINDS = {
     "supervisor/git_ops_reset.py::sync_runtime_dependencies": "tracked command",
     "supervisor/update_merge.py::_run_update_smoke": "tracked command",
     "ouroboros/delegate_named_evidence.py::scan_git_objects_batch": "waited helper",
-    "ouroboros/artifact_storage.py::_FirstClones._ask": "capture clone helper",
     "ouroboros/tools/github.py::_capture_stdout": "waited helper",
     "ouroboros/tools/vcs_read.py::_capture_read_git": "waited helper",
     "ouroboros/workspace_patch_capture.py::_append_git_output": "waited helper",
@@ -291,7 +294,8 @@ _STOPPERS = {
     },
     "free space sizing": {
         "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
-                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row"),
+                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row",
+                 "exits: the Git read of a result's pins has no lifeline and ends by itself"),
         "restart": ("cleanup: stop_background_children",),
         "panic": ("panic: storage_free.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),
@@ -346,6 +350,16 @@ _STOPPERS = {
                   "next start: a query still running is a task row the next start reaps"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
+    "view job": {  # a worker's capture of one memory view, in its own group; it lives for that one read
+        "quit": ("teardown: stop_owned_work", "teardown: kill_workers"),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
+        "panic": ("panic: kill_worker_tree", "worker exit: ouroboros.memory_view_job.stop_jobs",
+                  "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
+                  "exits: a direct Windows server gives it no lifeline; it ends with its one read, its pipe closed",
+                  "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
+                  "next start: a job still running is a task row the next start reaps"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
     "publish scanner": {  # a task scan in its own session (POSIX) or group, or the owner's preflight on a server thread
         "quit": ("waited: each scan waits for its child to a deadline and kills it there",
                  "teardown: stop_owned_work", "teardown: kill_workers",
@@ -372,8 +386,6 @@ _STOPPERS = {
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),
-    "capture clone helper": ("waited: its capture's context kills and reaps it at the end, on a failure or past its "
-                             "answer bound; a dead caller's pipe ends it",),
     "contained run": ("lifeline: a gate or test run's container; its guardian ends members whose owner is gone",),
     "server generation": {
         "quit": ("launcher close: stop_agent",),

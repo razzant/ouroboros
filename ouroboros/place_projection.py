@@ -170,15 +170,16 @@ def queue_peer_channel_change(root, link_id: str) -> None:
         _PEER_CHANGES.add(key)
 
     def publish() -> None:
-        from ouroboros import peer_channel, peer_links
+        from ouroboros import peer_channel, peer_link_store
         from ouroboros.gateway.ws import broadcast_ws_sync
 
         with _PEER_CHANGE_LOCK:
             _PEER_CHANGES.discard(key)
-        if not peer_channel.door_status(root)["listening"]:
-            return  # the owning server has already released the door
+        door = peer_channel.door_status(root)
+        if not (door.get("listening") or (door.get("tls") or {}).get("listening")):
+            return  # the owning server has already released the doors
         try:
-            link = peer_links.read_registry(root)["links"].get(link_id)
+            link = peer_link_store.read_registry(root)["links"].get(link_id)
             if link and (place_id := link.get("place_id")):
                 broadcast_ws_sync({"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
                                    "data": {"place_id": place_id}})
@@ -200,7 +201,7 @@ def peer_channel_view(
     owner_retry: Any = None, holder=None, pairing_expires_at: float = 0.0, last_check_detail: str = "",
 ) -> dict[str, Any] | None:
     """Project a place's channel status without constructing a holder or probing the network."""
-    from ouroboros import peer_channel, peer_links
+    from ouroboros import peer_channel, peer_channel_tls, peer_link_store
 
     def state(name: str, reason: str = "", *, since: str = "", detail: str = "") -> dict[str, Any]:
         return {"state": name, "since": since, "reason": reason, "subreason": "", "detail": detail,
@@ -208,8 +209,8 @@ def peer_channel_view(
 
     if row is None:
         try:
-            row = peer_links.read_registry(root)["links"].get(link_id)
-        except peer_links.PeerLinkError:
+            row = peer_link_store.read_registry(root)["links"].get(link_id)
+        except peer_link_store.PeerLinkError:
             return None
     if not isinstance(row, Mapping) or not peer_channel.is_channel_link(row):
         return None
@@ -217,9 +218,10 @@ def peer_channel_view(
     if role not in (peer_channel.ROLE_RECEIVER, peer_channel.ROLE_OPENER):
         return None
     door = peer_channel.door_status(root)
-    if not door["listening"]:
+    used = door["tls"] if peer_channel_tls.wants_tls(row) else door  # a v3 link's letters use the TLS door only
+    if not used["listening"]:
         if door.get("registered"):
-            return {**state("stopped", "door_not_running", detail=door["error"]), "error_code": door["error_code"]}
+            return {**state("stopped", "door_not_running", detail=used["error"]), "error_code": used["error_code"]}
         return state("unknown", "not_owner_process")
     if role == peer_channel.ROLE_RECEIVER:
         return state("listening")

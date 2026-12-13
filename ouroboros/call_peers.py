@@ -672,10 +672,10 @@ class LiveCallHub(cp.CallHub):
         with self._condition:
             return tuple(peer.info for peer in self._peers.values())
 
-    def close(self, reason: str, *, detail: str = "", action: str = "") -> None:
+    def close(self, reason: str, *, detail: str = "", action: str = "") -> bool:
         with self._condition:
             if self._closed:
-                return
+                return False
             self._closed = True
             self._grants.clear()
             for peer in self._audio_peers():
@@ -685,6 +685,7 @@ class LiveCallHub(cp.CallHub):
             if self._state.get("state") != cp.STATE_CLOSED:  # the driver's own closed state (and words) stands
                 self.send_state(cp.STATE_CLOSED, reason, detail=detail, action=action)
             self._condition.notify_all()
+            return True
 
 
 _HUBS: dict[str, LiveCallHub] = {}
@@ -726,9 +727,8 @@ def open_owner_hub(spec: cp.CallSpec) -> tuple[LiveCallHub, bool]:
         return hub, True
 
 
-def close_hub(call_id: str, reason: str = "finished", **words: str) -> None:
-    """Close and forget a hub; ``words`` are ``detail``/``action`` for its closed state."""
+def close_hub(call_id: str, reason: str = "finished", **words: str) -> bool:
+    """Close and forget a hub; return whether this call supplied the first close."""
     with _REGISTRY_LOCK:
         hub = _HUBS.pop(call_id, None)
-    if hub is not None:
-        hub.close(reason, **words)
+    return hub is not None and hub.close(reason, **words)

@@ -114,10 +114,17 @@ def owner_conversation_gate_open() -> bool:
     return not reason or conversation_admitted_during_update(reason)
 
 
-def owner_conversation_admitted(chat_id: int, client_message_id: str = "") -> bool:
-    """Admit one owner chat turn (``owner_conversation_gate_open``); a refused turn gets the pool's
-    existing lock notice (``_repo_writer_turn_allowed``), naming the submission it answers."""
-    return owner_conversation_gate_open() or bool(_pool()._repo_writer_turn_allowed(chat_id, client_message_id))
+def owner_conversation_admitted(chat_id: int, client_message_id: str = "", local_only: bool = False) -> bool:
+    """Admit one owner chat turn (``owner_conversation_gate_open``); a refused turn gets the pool's existing
+    lock notice (``_repo_writer_turn_allowed``), naming the submission it answers; ``local_only`` as ``_in_app``."""
+    return owner_conversation_gate_open() or bool(
+        _pool()._repo_writer_turn_allowed(chat_id, client_message_id, local_only))
+
+
+def _in_app(admission_author: Optional[dict]) -> dict:
+    """The send of a notice about a turn an agent's note asked for: the app alone, as all that turn says
+    (``chat_references.program_turn``), but by value, for a refused or deferred turn has no live row to read."""
+    return {"local_only": True} if admission_author else {}
 
 
 # The update whose readiness proof closed the window (#2988), by its process-local gate reason.
@@ -298,7 +305,8 @@ def handle_chat_direct(
     registry = get_direct_activity_registry()
     execution = registry.begin_execution(chat_id, client_message_id=client_msg_id)
     try:
-        if not (admission_author or {}).get("late_report_ref") and not owner_conversation_admitted(chat_id, client_msg_id):
+        if not (admission_author or {}).get("late_report_ref") and not owner_conversation_admitted(
+                chat_id, client_msg_id, bool(admission_author)):
             return
         if realtime_turn is not None:
             from supervisor.inline_carrier import run_inline_turn
@@ -453,11 +461,12 @@ def admit_owner_turn(
                     raise LateResultWaiting("source admission proof is temporarily unavailable") from exc
                 deferred = False
             else:
-                if not owner_conversation_admitted(chat_id, client_msg_id):
+                if not owner_conversation_admitted(chat_id, client_msg_id, bool(admission_author)):
                     return None
                 if agent_restart_pending() and queue.RETURNS_NAMED:
                     _pool().send_with_budget(chat_id, "Restart intake is closed. This turn was not accepted; send it after Restart.",
-                        **_host_operation_failure(task_metadata), role="system", system_type="task_not_started")
+                        **_host_operation_failure(task_metadata), **_in_app(admission_author),
+                        role="system", system_type="task_not_started")
                     return None
                 deferred = agent_restart_draining()
             meta = None if deferred else admit_turn(
@@ -805,15 +814,18 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     # admission authority: a resumed or retried first step never recaptures it from the room's current
     # row (#2547: a sibling's later folder must not move folderless work). Placement replaces the basis.
     if pid and admitted_folder(task.get("_project_admission"), pid) is None:
+        # Only my human's words make or reopen a room: a program's turn binds the open Project it was sent to,
+        # or ends here.
+        program = bool(task.get("admission_author"))
         try:
             from ouroboros.project_admission import direct_turn_basis, project_admission_view
             from ouroboros.projects_registry import bind_task_to_project
 
-            basis = project_admission_view(root, pid, frozen=True) if report_ref else direct_turn_basis(root, pid)
+            basis = project_admission_view(root, pid, frozen=True) if program else direct_turn_basis(root, pid)
             bind_task_to_project(
                 root, task["id"], pid, int(task.get("chat_id") or 0),
                 origin=_pool()._origin_from_mapping(task_metadata, absent="mid_task_no_origin"),
-                admission_basis=basis, reopen_closed=not report_ref,
+                admission_basis=basis, reopen_closed=not program,
             )
             task["_project_admission"] = basis
             task.pop("_project_scope_none", None)
@@ -823,6 +835,10 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
         except Exception as exc:
             if report_ref:
                 raise ConversationRefusal("late_result_room_unavailable", "The letter was kept without starting a turn.") from exc
+            if program:
+                raise ConversationRefusal(
+                    "agent_note_room_unavailable",
+                    "This Project could not take the agent's note. It was kept without starting a turn.") from exc
             _pool()._report_binding_failure(task["id"], pid, exc, path="direct_project_turn")
     if not task.get("text") and not (uploads and failures):
         from ouroboros.chat_uploads import attachment_placeholder
@@ -861,6 +877,18 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     return task
 
 
+def attempt_lost(task: Dict[str, Any], error: BaseException) -> bool:
+    """Whether ERROR loses this attempt as its worker's death would, so that no terminal is written here: its memory
+    view's job died mid-read while the queue still owes the task a retry (the retry from saved state stands; on the
+    last attempt the same error is the task's own end, with its named reason), or Emergency Stop ended that job
+    (never an end of the task's own, on any attempt)."""
+    from supervisor import workers  # the retry bound recovery itself reads (``worker_health``)
+
+    if getattr(error, "stopped", False):
+        return True
+    return bool(getattr(error, "attempt_lost", False)) and int(task.get("_attempt") or 1) <= workers.QUEUE_MAX_RETRIES
+
+
 def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseException, event_queue: Any,
                                     pool_drive_root: Any, *, quiet: bool = False) -> Optional[list]:
     """A conversation turn's exception is that turn's own terminal, recorded in its carrier before the
@@ -881,6 +909,8 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             return
     except Exception:
         log.warning("Pause evidence of turn %s is unreadable; recovery decides its exception", task_id, exc_info=True)
+        return
+    if attempt_lost(task, exc):  # its view's job died mid-read: an unrecorded death, the lane readmits it
         return
     before_start = bool(getattr(exc, "before_task_start", False))
     control = str(getattr(exc, "control_reason", "") or "")
@@ -1201,10 +1231,11 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
     admitted = queue.enqueue_with_admission_receipt(task, durable=True)
     blocked = (admitted or {}).get("_admission_blocked") or ""
     unknown = str((admitted or {}).get("_admission_uncertain") or "")
+    in_app = _in_app(task.get("admission_author"))
     if blocked and not unknown:
         _pool().send_with_budget(chat_id, "This turn was not accepted.", role="system", system_type="task_not_started",
-                                 **with_notice(_host_operation_failure(metadata), "turn_not_accepted",
-                                               step="send_after_restart", details=blocked))
+                                 **in_app, **with_notice(_host_operation_failure(metadata), "turn_not_accepted",
+                                                         step="send_after_restart", details=blocked))
         return
     from ouroboros.task_finalization import host_operation_reply_kwargs
 
@@ -1217,10 +1248,10 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
         values = {"task_id": task["id"]}
         notice = with_notice(ack, "restart_turn_save_unconfirmed", details=unknown, template=said, values=values)
         _pool().send_with_budget(chat_id, said.format(**values), task_id=str(task["id"]), role="system",
-                                 system_type="task_start_unconfirmed", **notice)
+                                 system_type="task_start_unconfirmed", **in_app, **notice)
         return
     _pool().send_with_budget(chat_id, "Saved for execution after Restart.",
-                            **ack, role="system", system_type="restart_notice")
+                            **in_app, **ack, role="system", system_type="restart_notice")
 
 
 def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inline_start_withdrawn: bool = False) -> None:
@@ -1268,7 +1299,8 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inl
         # it first: the receipt's census read settles the linked `Sending...`
         # and the keyed final right after concludes the turn's census row.
         failed_task_id = str(task.get("id") or "") if isinstance(task, dict) else ""
-        if failed_task_id and client_msg_id:
+        in_app = _in_app(task.get("admission_author")) if failed_task_id else {}
+        if failed_task_id and client_msg_id and not in_app:  # an agent's note left no `Sending...` to settle
             _announce_turn_start({**admitted, "kind": admitted.get("kind") or "direct_chat"},
                                  phase="preparing" if before_start_reply else "thinking")
         # The keyed final concludes its own turn and linked Sending; it keeps only the host-operation source.
@@ -1289,7 +1321,7 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inl
             task_id=failed_task_id,
             progress_meta=progress_meta,
             role="system",
-            system_type="task_not_started" if stopped or exhausted or before_start_reply else "task_error")
+            system_type="task_not_started" if stopped or exhausted or before_start_reply else "task_error", **in_app)
     except Exception:
         log.debug("Suppressed exception", exc_info=True)
 

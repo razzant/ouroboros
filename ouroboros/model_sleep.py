@@ -160,8 +160,8 @@ def sleep_text(wake: List[Dict[str, Any]], mark: Any = str) -> str:
 
 
 def letter_waits(recipient: Any, writer: str) -> str:
-    """A writer's receipt (``tools.core._forward_to_worker``): the sentence saying that this letter waits for its
-    recipient's wake, ``""`` when the recipient is not asleep in its own model sleep or the letter wakes it.
+    """A writer's receipt (``tools.core_task_mail._forward_to_worker``): the sentence saying that this letter waits
+    for its recipient's wake, ``""`` when the recipient is not asleep in its own model sleep or the letter wakes it.
 
     Read from the recipient's effective record the writer already loaded, no further read: a warm sleep's selection
     rides its waiting ``owner_wait``, a cold one's its paused ``budget_pause``. A letter wakes a sleep that takes any
@@ -858,6 +858,25 @@ def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
             "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 
 
+#: What an arming answer adds to its reason when there is any; each waiting tool's answer carries them.
+ARMED_FACTS = ("kept_process", "membership_gaps", "gives_up", "process_memory")
+
+
+def process_memory() -> Dict[str, str]:
+    """What this process holds as its warm sleep is armed: one measured fact under the name of its measure
+    (``update_generation_facts._rss``), no advice and no limit; {} where none is observed or the reading fails. The
+    answer reaches the mind after that sleep, and the process alone is measured, not what it started."""
+    try:
+        from ouroboros.update_generation_facts import _rss
+
+        size, measure = _rss()
+        what = {"footprint": "physical footprint at arming", "current": "resident size at arming",
+                "peak": "its lifetime peak: the size at arming is not observed here"}.get(measure)
+        return {"process_memory": f"{size / 2 ** 20:.0f} MiB ({what})"} if what and size else {}
+    except Exception:
+        return {}
+
+
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
     """Check, then arm the sleep: warm parks after this tool batch
     (``wait_after_tools``), cold at the next round boundary (``enter_cold_sleep``).
@@ -905,7 +924,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
             return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE, **told}
     chosen = armed
     from ouroboros.sleep_custody import custody_project, transferable_pairs
-    from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
+    from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner, inline_execution
     retains_lane = mode == MODE_WARM and execution_owner(ctx).get("lane") != LANE_CONVERSATION  # a turn holds none
     if mode == MODE_COLD:  # accepted custody of work with a Project keeps the lane until it wakes (``sleep_custody``);
         try:  # writing members keep it only while they live
@@ -958,7 +977,8 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
                        "wait for them." if ended else "")
                     + gap_words(unwatched, "This cold sleep does not watch"),
             **({"gives_up": given_up} if given_up else {}), **({"membership_gaps": unwatched} if unwatched else {}),
-            **told}
+            # A turn on a thread of the server holds no process of its own: that size is not its sleep's.
+            **(process_memory() if mode == MODE_WARM and not inline_execution(ctx) else {}), **told}
 
 
 def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:

@@ -4,7 +4,10 @@
 // notifications do: the newest card in front, up to two older cards peeking BELOW it as ledges inside the card's own
 // box, ordinary air above and below; a blue mark names the tucked cards with the owner's words. The capsule `N notes`
 // fans the stack downward into a column and `Show less` on the column's first card folds it, while one more / less
-// control opens a card's note as written and all its quotations together inside a stable-viewport write.
+// control opens a card's note as written and all its quotations together inside a stable-viewport write. In Main the
+// open column is one group: a quiet head with the count, range and shared caret folds it, as
+// do Escape and any plain press outside it, and the whole gesture moves every row the reader sees from where it is
+// drawn to its new place.
 import { fmt, tr } from './i18n.js';
 import { formatMsgTime } from './utils.js';
 import { fitText, fullText } from './text_fit.js';
@@ -12,6 +15,8 @@ import { motionMs, reducedMotion } from './motion.js';
 import { projectReference } from './project_reference.js';
 import { fetchJson } from './api_client.js';
 import { RELAY_CARD_LINES } from './chat_reply_quote.js';
+import { BLOCKING_SELECTOR, FIELD_SELECTOR } from './drawer_drag.js';
+import { shellLayers } from './layers.js';
 
 let nextNoteId = 0;
 const EDGES = 2;        // at most two ledges behind the front card
@@ -76,6 +81,14 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     const isBgCard = (el) => Boolean(inMain && el?.classList?.contains?.('chat-live-card') && el?.dataset?.bgFoldable === '1');
     const isMember = (el) => isNote(el) || isBgCard(el);
     const actOf = (el) => (isNote(el) ? el.__relayNote.head.act : el.__bgDeckCard?.act || null);
+    // Main's open column is one group with a head; a work's room keeps `Show less`.
+    const grouped = inMain;
+    const heads = new Set();      // the heads of Main's open groups, one per group, each inside its group's first card
+    const motions = new Set();    // the rows' running glides: a new gesture starts from where they are drawn
+    const pictureLayers = new Set();
+    const doc = feed.ownerDocument || globalThis.document;
+    const frameStarts = new Set();
+    let openSeq = 0;
 
     function selectionTouches(sel, el) {
         if (!sel || sel.isCollapsed) return false;
@@ -130,9 +143,10 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 setOpen(run, !open);
                 return;
             }
-            // Doors vs. Containers (DESIGN): a closed stack opens on face press; an open card's body stays plain text.
+            // The drawn map owns its canvas, including non-button picks; its repaint may detach the click target.
             if (run.length > 1 && !open
                 && !event.target?.closest?.('button, a, .chat-quote, .chat-live-doors, .chat-message-actions')
+                && !event.composedPath().some((el) => el.classList?.contains('task-map-canvas'))
                 && !String(globalThis.document?.getSelection?.() || '')) {
                 setOpen(run, true);
             }
@@ -142,12 +156,16 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
 
     function undressCard(card) {
         if (!card?.__bgDeckCard) return false;
-        const had = Boolean(card.dataset.deck || card.dataset.deckTucked || card.dataset.deckEdges || card.dataset.deckFirst);
+        const had = Boolean(card.dataset.deck || card.dataset.deckTucked || card.dataset.deckEdges || card.dataset.deckFirst || card.dataset.deckJoin);
         setData(card, 'deck', null);
         setData(card, 'deckTucked', null);
         setData(card, 'deckEdges', null);
         setData(card, 'deckFirst', null);
         setData(card, 'deckSpan', null);
+        // Out of Main's group too: no joined spacing before a card that now asks for attention, and the group's head
+        // stays with the members still in it (or leaves with the group).
+        setData(card, 'deckJoin', null);
+        card.__deckHead = null;
         card.__bgDeckCard.act.hidden = true;
         if (card.__bgDeckCard.spanEl) card.__bgDeckCard.spanEl.hidden = true;
         card.querySelector?.(':scope > .chat-relay-words-inside')?.remove();
@@ -166,16 +184,16 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     };
     // Position and opacity only. Reduced motion keeps a short fade of what fades and lets nothing travel; no engine
     // plays nothing.
-    const play = (el, frames, duration, { delay = 0, easing = '' } = {}) => {
+    const play = (el, frames, duration, { delay = 0, easing = '', fill = 'backwards' } = {}) => {
         if (!el || typeof el.animate !== 'function' || !duration) return null;
         let keyframes = frames;
         if (reducedMotion()) {
-            keyframes = frames.filter((frame) => 'opacity' in frame).map(({ opacity }) => ({ opacity }));
+            keyframes = frames.filter((frame) => 'opacity' in frame).map(({ opacity, offset }) => (offset == null ? { opacity } : { opacity, offset }));
             duration = motionMs('--motion-fade');
             delay = 0;
             if (keyframes.length < 2 || !duration) return null;
         }
-        try { return el.animate(keyframes, { duration, delay, easing: easing || timing().ease, fill: 'backwards' }); } catch { return null; }
+        try { return el.animate(keyframes, { duration, delay, easing: easing || timing().ease, fill }); } catch { return null; }
     };
 
     /* ---- a note: the relay bubble dressed as a card ------------------------------------------------------------- */
@@ -302,12 +320,13 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     // Everything that follows from a run and its state: who is in front, what is tucked, the ledges, the address, the
     // controls. It is idempotent: a member whose place and state did not change keeps every node, so ordinary reconciles
     // write nothing here.
-    function paint(run, open, topVisible = firstVisible()) {
+    function paint(run, open, topVisible = firstVisible(), claimed = null) {
         const n = run.length;
         const deck = n > 1;
         const closed = deck && !open;
         const relayOnly = run.every(isNote);
-        const atTopEdge = closed && !relayOnly && Boolean(hasOlderHistory?.()) && topVisible === run[0];
+        // `N+`: a stack with work cards that touches the loaded history's older edge may have more above it.
+        const atTopEdge = deck && (closed || grouped) && !relayOnly && Boolean(hasOlderHistory?.()) && topVisible === run[0];
         const quoted = closed ? run.slice(0, -1).filter((el) => isNote(el) && el.__relayNote.note.quoted).length : 0;
         const span = closed ? range(run) : '';
         const noteRun = run.filter(isNote);
@@ -315,7 +334,10 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         const extraRooms = closed && frontNote && noteRun.length > 1
             ? new Set(noteRun.map((el) => el.__relayNote.note.room)).size - 1 : 0;
         const works = closed && inMain && frontNote && noteRun.length > 1 ? worksOf(noteRun) : null;
-        const held = run.find((el) => actOf(el) && actOf(el) === globalThis.document?.activeElement);
+        // The keyboard's place inside the deck: its control, a group's head or anything in a card that is about to tuck.
+        const active = globalThis.document?.activeElement;
+        const held = Boolean(active && active !== globalThis.document?.body
+            && run.some((el) => el.contains?.(active) || el.__deckHead === active));
         let changed = false;
         run.forEach((el, i) => {
             const front = i === n - 1;
@@ -323,7 +345,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             if (!noteMember) dressCard(el);
             el.__relayRun = run;
             if (deck) el.__relayOpen = open;  // a member split off on its own keeps its deck's intent for a later join
-            const key = [n, i, deck && open ? 1 : 0, noteMember ? el.dataset.raw : 'c', relayOnly ? 1 : 0,
+            const key = [n, i, deck && open ? 1 : 0, grouped ? 1 : 0, noteMember ? el.dataset.raw : 'c', relayOnly ? 1 : 0,
                 atTopEdge ? 1 : 0, quoted, span, extraRooms, works ? `${works.works}/${works.shared}` : ''].join('|');
             if (el.__relayPainted === key) return;
             el.__relayPainted = key;
@@ -333,6 +355,8 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             setData(el, 'deckTucked', tucked ? '1' : null);
             setData(el, 'deckEdges', closed && front ? Math.min(n - 1, EDGES) : null);
             setData(el, 'deckFirst', deck && open && i === 0 ? '1' : null);
+            // Main's group joins its cards: a step closer, the inner corners eased (style.css).
+            setData(el, 'deckJoin', grouped && deck && open ? (i === 0 ? 'first' : front ? 'last' : 'mid') : null);
             const stack = closed && front;
             const act = actOf(el);
             if (act) {
@@ -343,7 +367,7 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                     act.setAttribute('aria-label', relayOnly ? fmt('Show {n} notes', { n })
                         : atTopEdge ? fmt('Show at least {n} updates', { n }) : fmt('Show {n} updates', { n }));
                     act.setAttribute('aria-expanded', 'false');
-                } else if (deck && open && i === 0) {
+                } else if (deck && open && i === 0 && !grouped) {
                     act.hidden = false;
                     act.textContent = tr('chat.relay.show_less', 'Show less');
                     act.removeAttribute('aria-label');
@@ -393,9 +417,83 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 }
             } else oldMark?.remove();
         });
-        // A focused control that left its card (an older member became the column's first card) follows the deck's one
-        // control, so the keyboard reader is not dropped on the page.
-        if (held && actOf(held)?.hidden) actOf(open ? run[0] : run[n - 1])?.focus({ preventScroll: true });
+        changed = syncHead(run, open, { relayOnly, atTopEdge }, claimed) || changed;
+        // A focus whose control or card left the view (an older member became the column's first card, a card tucked,
+        // the head went) follows the deck's one control, so the keyboard reader is not dropped on the page.
+        const now = doc?.activeElement;
+        if (held && (now === active || !now || now === doc.body)
+            && (now !== active || !active.isConnected || active.hidden || !active.getClientRects?.().length)) {
+            takeFocus(deckControl(run, open), deck && !open ? run[n - 1] : run[0]);
+        }
+        return changed;
+    }
+
+    // The deck's one control: an open group's head (`Show less` in a Project), a closed stack's capsule; a card on its
+    // own has none.
+    const deckControl = (run, open) => (run.length < 2 ? null
+        : open ? (grouped ? run[0].__deckHead : actOf(run[0])) : actOf(run[run.length - 1]));
+    // Where the keyboard goes when what held it leaves the view: that control, else the card's own reading control (a
+    // note's `more`), else the card itself, as a jump lands on it; never the page.
+    function takeFocus(control, card) {
+        const shown = (el) => Boolean(el?.isConnected && !el.hidden && el.getClientRects?.().length);
+        const to = [control, isNote(card) ? card.__relayNote.more : null, card].find(shown);
+        if (to && to === card && !(card.tabIndex >= 0)) card.tabIndex = -1;
+        to?.focus({ preventScroll: true });
+    }
+
+    /* ---- Main's group: its head ---------------------------------------------------------------------------------- */
+    // The head says the group as its closed capsule did, with the time range, and the shared caret turned open. It lies
+    // inside the group's first card, above its face (style.css), so the feed gains no row: its anchors, timeline order
+    // and history paging see the rows they always saw.
+    function makeHead() {
+        const head = control('chat-deck-head btn btn-ghost btn-sm', null);
+        head.setAttribute('aria-expanded', 'true');
+        const separator = layer('chat-deck-head-separator');
+        separator.textContent = '·';
+        head.append(node('span', 'chat-deck-head-count'), separator, node('span', 'chat-deck-head-span'), layer('ui-caret'));
+        head.addEventListener('click', () => {
+            const run = head.__deckRun;
+            if (run && head.isConnected) setOpen(run, false, { keep: keepFor(run, true) });
+        });
+        // A press on the head is the head's: it never starts the card's own row press or selection.
+        head.addEventListener('pointerdown', (event) => event.stopPropagation());
+        head.__openedAt = ++openSeq;
+        return head;
+    }
+
+    // `claimed`: the heads a reconcile already gave a group, so a run that split keeps one head and the other half gets
+    // its own; heads no group claimed go at the reconcile's end. A lone paint (a press) removes its own group's head.
+    // Groups that join keep the head the keyboard is on.
+    function syncHead(run, open, { relayOnly, atTopEdge }, claimed) {
+        const n = run.length, owned = run.map((el) => el.__deckHead).filter((h) => h && !claimed?.has(h));
+        let head = owned.find((h) => h === doc?.activeElement) || owned[0] || null;
+        if (!(grouped && n > 1 && open)) {
+            for (const el of run) el.__deckHead = null;
+            if (!head || claimed) return false;
+            head.remove();
+            heads.delete(head);
+            return true;
+        }
+        let changed = false;
+        if (!head) { head = makeHead(); heads.add(head); }
+        claimed?.add(head);
+        head.__deckRun = run;
+        for (const el of run) el.__deckHead = head;
+        if (head.parentElement !== run[0]) { run[0].prepend(head); changed = true; }
+        const count = relayOnly ? fmt('{n} notes', { n }) : atTopEdge ? fmt('{n}+ updates', { n }) : fmt('{n} updates', { n });
+        const span = range(run);
+        const key = `${count}|${span}`;
+        if (head.__key !== key) {
+            head.__key = key;
+            const [countLabel, separator, rangeLabel] = head.children;
+            countLabel.textContent = count;
+            separator.hidden = rangeLabel.hidden = !span;
+            rangeLabel.textContent = span;
+            const first = memberWhen(run[0]), last = memberWhen(run[n - 1]);
+            head.title = first && last && first !== last ? `${first} – ${last}` : (last || first || '');
+            head.setAttribute('aria-label', fmt('Collapse {group}', { group: span ? `${count}, ${span}` : count }));
+            changed = true;
+        }
         return changed;
     }
 
@@ -444,19 +542,25 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
     }
 
     /* ---- the stack fans out and folds back ----------------------------------------------------------------------- */
-    // The new heights land at once inside one viewport write; then the cards move by position and opacity. Fanning
-    // out, the front card glides from where the stack lay to its place at the column's end (only when that is above:
-    // a card never starts below its place, since moving content would reach past the feed's end and a write in the
-    // meantime would read the reader as having left the newest message) and the older cards emerge from the stack's
-    // place behind it. Folding, no card travels: only the ledges settle under the front card.
-    function setOpen(run, open, { instant = false } = {}) {
+    // In a Project the older cards emerge behind the front, never from below their final places (that could extend
+    // the scrollable end and falsely leave follow mode); only the ledges move on folding. Main moves the visible feed.
+    // `keep`: the row whose place on the screen the write holds (an outside press holds the row pressed). `auto`: a fold
+    // the reader did not ask of this group (a press elsewhere), which never moves the room to the stack.
+    function setOpen(run, open, { instant = false, auto = false, keep = null, also = null } = {}) {
         if (run.length < 2) return;
         if (!open) for (const el of run) if (isNote(el) && el.dataset.raw === '1') el.__relayFoldedRaw = true;
+        if (grouped && !instant) {
+            // The press that asked for this also folds the groups open elsewhere: one gesture, one write, one clock.
+            const folds = also || (auto ? [] : takePressFolds(run));
+            for (const other of folds) for (const el of other) if (isNote(el) && el.dataset.raw === '1') el.__relayFoldedRaw = true;
+            glide(run, open, { auto, keep, also: folds });
+            return;
+        }
         const front = run[run.length - 1];
         const before = front.getBoundingClientRect();
         const scrolled = feed.scrollTop || 0;
         const following = Boolean(reading?.()?.stick);
-        onDomWrite(() => { paint(run, open); return true; });
+        onDomWrite(() => { if (grouped) settle(); paint(run, open); return true; });
         if (instant) return;
         // The reader is placed first, on the column's resting geometry: a card already on its way (its start transform
         // applied) would measure where it set out from, not where it lands.
@@ -483,18 +587,301 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         });
     }
 
+    /* ---- Main's group: one gesture for every row in sight -------------------------------------------------------- */
+    // Opening and folding a group moves the feed in sight as one gesture (FLIP) on one clock: each row is read where it
+    // is drawn now (a gesture under way included, so a reversal sets out from there), the new heights land in one
+    // viewport write, and each row glides from there to its new place on the sheet curve. Cards that appear come out
+    // from behind the stack's front card; cards that tuck away leave as pictures that slide under it and fade as they
+    // arrive; the closed card's picture rides under the opening front card and fades as the column closes up below
+    // it, so no strip of the room opens between rows. A picture still on its way when the next gesture starts goes on
+    // from where it is drawn, on that gesture's clock. Nothing moves past the content's end (see `end`).
+    const track = (animation) => {
+        const done = () => motions.delete(animation);
+        if (animation) { motions.add(animation); animation.finished?.then(done, done); }
+    };
+    const flying = new Set();  // the pictures on their way: { el, clone, front, opening, holder }
+    // WebKit can spend the sheet curve between the gesture and its first frame. Hold at the inverted pose and start
+    // all parts at that frame's time, not at the click or a guessed delay. Native animation runs from there.
+    function startInFrame(animations) {
+        const win = doc.defaultView;
+        if (!animations.length || !win?.requestAnimationFrame) return;
+        for (const a of animations) { a.pause(); a.currentTime = 0; }
+        const frame = win.requestAnimationFrame((time) => {
+            frameStarts.delete(frame);
+            for (const a of animations.filter((x) => x.playState === 'paused')) {
+                if (a.effect?.target?.isConnected) a.startTime = time; else a.cancel();
+            }
+        });
+        frameStarts.add(frame);
+    }
+    // The gesture under way ends where it is: its glides stop and its pictures go; a ledge goes on settling under its
+    // card, which no write moves inside it. A write runs it after the room has read what it carries on (the row it
+    // holds, the rows and pictures in sight), so what the reader sees stays where it is drawn.
+    function settle() {
+        letGo();
+        for (const animation of [...motions]) {
+            if (animation.effect?.target?.parentElement !== feed) continue;
+            try { animation.cancel(); } catch { /* gone */ }
+            motions.delete(animation);
+        }
+        for (const holder of pictureLayers) for (const animation of holder.getAnimations?.({ subtree: true }) || []) animation.cancel();
+        for (const holder of pictureLayers) holder.remove();
+        pictureLayers.clear();
+    }
+    const opacityOf = (el) => { try { return Number(globalThis.getComputedStyle(el).opacity) || 0; } catch { return 1; } };
+    const boxOf = (r, opacity = 1) => ({ top: r.top, bottom: r.bottom, left: r.left, width: r.width, height: r.height, opacity });
+    // A picture on its way as drawn: its place in the layer, its ride with the feed included, and the transform and
+    // opacity its animation has reached; `origin` is the layer's corner in the viewport.
+    function pictureAt(clone, origin) {
+        const px = (name) => parseFloat(clone.style.getPropertyValue(`--deck-picture-${name}`)) || 0;
+        let style = null;
+        try { style = globalThis.getComputedStyle(clone); } catch { style = null; }
+        const top = origin.top + px('top') + px('ride'), height = px('height');
+        return { top, bottom: top + height, left: origin.left + px('left'), width: px('width'), height,
+            opacity: Number(style?.opacity ?? 1), transform: style?.transform || 'none' };
+    }
+    // Where the rows a gesture can move are drawn: its groups', those still gliding, the fronts its pictures on their
+    // way slide under (`extra`), and the rows outward from each group near the view until one lies a view's height
+    // beyond it; nothing farther is read. Read again after the write (`was` given), every row read before is read again,
+    // and a row read only then sets out shifted as the nearest row read before it on its side was.
+    function measure(runs, view, was = null, extra = []) {
+        const at = new Map(), moving = new Set([...motions].map((animation) => animation.effect?.target));
+        const read = (el, shift = null) => {
+            const r = at.has(el) || el.hidden ? null : el.getBoundingClientRect();
+            if (r?.height) at.set(el, boxOf(r, moving.has(el) ? opacityOf(el) : 1));
+            const b = at.get(el);
+            if (b && was && shift != null && !was.has(el)) was.set(el, { ...b, top: b.top - shift, bottom: b.bottom - shift, opacity: 1 });
+            return b;
+        };
+        const near = (b) => Boolean(b) && b.bottom >= view.top - view.height && b.top <= view.bottom + view.height;
+        for (const el of [...runs.flat(), ...moving, ...extra, ...(was?.keys() || [])]) if (el?.parentElement === feed) read(el);
+        for (const run of runs) for (const [edge, step] of [[run[0], 'previousElementSibling'], [run[run.length - 1], 'nextElementSibling']]) {
+            if (!run.some((el) => near(at.get(el)) || near(was?.get(el)))) break;
+            let shift = null;
+            for (let el = edge[step]; el; el = el[step]) {
+                const b = read(el, shift);
+                if (!b) continue;
+                if (was?.has(el)) shift = b.top - was.get(el).top;
+                if (b.bottom < view.top - view.height || b.top > view.bottom + view.height) break;
+            }
+        }
+        return at;
+    }
+    const readBand = (box = feed.getBoundingClientRect()) => ({ top: box.top + clearance(), bottom: band ? band().bottom : box.bottom });
+    const shows = (r, { top, bottom }) => Boolean(r) && r.height > 0 && r.bottom > top && r.top < bottom;
+    const inSight = (run) => run.some((el) => shows(el.getBoundingClientRect(), readBand()));
+
+    // The row a fold explicitly asked for (its head, Escape) holds the reader: the nearest row in sight above the group
+    // (the head's place then shows the stack), else the stack's front card in sight, else the first row in sight below.
+    // A press elsewhere prefers the front card. With none in sight the front card is kept and then placed.
+    function keepFor(run, explicit = false) {
+        const view = readBand(), front = run[run.length - 1];
+        const sibling = (from, step) => {
+            let el = from?.[step];
+            while (el && transparent(el)) el = el[step];
+            return el && shows(el.getBoundingClientRect(), view) ? el : null;
+        };
+        const above = () => sibling(run[0], 'previousElementSibling'), below = () => sibling(front, 'nextElementSibling');
+        const own = () => (shows(front.getBoundingClientRect(), view) ? front : null);
+        for (const pick of explicit ? [above, own, below] : [own, above, below]) { const el = pick(); if (el) return el; }
+        return explicit ? front : null;
+    }
+
+    // The first row in sight that stays drawn through a write folding `closing`: what the reader sees holds still. Rows
+    // drawn where they are laid lie in the feed's order, so halving them finds where the view begins. A row a gesture
+    // moves is drawn between where it set out and where it lands, and those rows lie near the view: the ones just above
+    // that point and every row from there are read as drawn. Nothing farther above is read.
+    function steadyRow(closing) {
+        const tucking = new Set(closing.flatMap((group) => group.slice(0, -1))), view = readBand(), rows = feed.children;
+        const moving = new Set([...motions].map((animation) => animation.effect?.target));
+        const laid = (el) => !transparent(el) && el.dataset?.deckTucked !== '1', fixed = (el) => laid(el) && !moving.has(el);
+        let lo = 0, hi = rows.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            let at = mid, r = null;
+            while (at < hi && !(fixed(rows[at]) && (r = rows[at].getBoundingClientRect()).height)) at += 1;
+            if (at < hi && r.bottom <= view.top) lo = at + 1; else hi = mid;
+        }
+        let el = rows[lo] || null;
+        for (let prev = el ? el.previousElementSibling : rows[rows.length - 1];
+            prev && !(fixed(prev) && prev.getBoundingClientRect().height); prev = prev.previousElementSibling) el = prev;
+        for (; el; el = el.nextElementSibling) {
+            const r = laid(el) ? el.getBoundingClientRect() : null;
+            if (r?.height && !moving.has(el) && r.top >= view.bottom) return null;
+            if (!tucking.has(el) && shows(r, view)) return el;
+        }
+        return null;
+    }
+
+    // `also`: the groups the same press folds, moved in this gesture's write and on its clock.
+    function glide(run, open, { auto = false, keep = null, also = [] } = {}) {
+        const front = run[run.length - 1];
+        const changes = [{ run, open }, ...also.map((other) => ({ run: other, open: false }))];
+        const fronts = new Map();  // each member to its group's front card
+        for (const change of changes) for (const el of change.run) fronts.set(el, change.run[change.run.length - 1]);
+        const following = Boolean(reading?.()?.stick);
+        const view = feed.getBoundingClientRect();
+        // A hidden feed has no reading line to find; its stored place already belongs to the viewport owner.
+        if (view.height && !keep && also.length) keep = steadyRow(open ? also : [run, ...also]);
+        // Pictures still on their way (another group's fold, a reversal's) go on; a card coming back replaces its own.
+        const back = new Set(open ? run : []);
+        const carried = [...flying].filter((item) => item.clone.isConnected && !back.has(item.el));
+        const was = view.height ? measure(changes.map((change) => change.run), view, null, carried.map((item) => item.front)) : new Map();
+        // A reopening card sets out from its picture, where the fold left it drawn: its place and its size.
+        for (const el of open && view.height ? run : []) {
+            if (el.__deckGhost?.isConnected) was.set(el, boxOf(el.__deckGhost.getBoundingClientRect(), opacityOf(el.__deckGhost)));
+        }
+        // A group out of sight changes at once, and leaves a gesture in sight running: the write holds what the reader
+        // sees. Pictures are taken as drawn before the write: the cards that tuck away, or the closed card the opening
+        // one replaces (reduced motion lets nothing ride under it), and those already on their way.
+        const engine = changes.some((change) => change.run.some((el) => shows(was.get(el), view))) && typeof front.animate === 'function';
+        const origin = { top: view.top + (feed.clientTop || 0), left: view.left + (feed.clientLeft || 0) };
+        const leaving = !engine ? [] : [...changes.flatMap(({ run: group, open: opening }) => {
+            const ahead = group[group.length - 1];
+            return (opening ? (was.get(ahead) && !reducedMotion() ? [ahead] : [])
+                : group.slice(0, -1).filter((el) => shows(was.get(el), view)))
+                .map((el) => ({ el, at: was.get(el), clone: el.cloneNode(true), front: ahead, opening }));
+        }), ...carried.map((item) => Object.assign(item, { at: pictureAt(item.clone, origin) }))];
+        // The row held stays where it is drawn (a glide's transform included), not where it is laid out.
+        const keepViewportTop = engine && keep ? was.get(keep)?.top : undefined;
+        onDomWrite(() => {
+            if (engine || !view.height) settle();
+            const top = firstVisible();
+            for (const change of changes) paint(change.run, change.open, top);
+            return true;
+        }, keep ? { keep, keepViewportTop } : undefined);
+        const settling = new Set(motions);  // ledges still settling under their cards, each on its own clock
+        for (const other of also) for (const el of other) delete el.__relayPlaced;
+        if (auto) for (const el of run) delete el.__relayPlaced;
+        else placeColumn(run, open, following);
+        if (!open && !auto && !following && keep === front && place) {
+            const sight = readBand(), r = front.getBoundingClientRect();
+            if (r.top < sight.top || r.bottom > sight.bottom) place(front);
+        }
+        if (!engine) return;
+        const { open: opening, close: closing, ease } = timing();
+        const duration = open ? opening : closing;
+        const box = feed.getBoundingClientRect();
+        // A transform past the content's end would grow the room the newest message is followed to: only a room still
+        // following it (after any placement above) keeps its rows' travel inside the content.
+        const end = reading?.()?.stick ? box.top + (feed.clientTop || 0) + feed.scrollHeight - feed.scrollTop : Infinity;
+        // Read all resting boxes before a transform can invalidate the following read's layout.
+        const rest = measure(changes.map((change) => change.run), box, was, carried.map((item) => item.front)), landing = rest.get(front);
+        if (!landing) return;
+        const ways = [...rest].map(([el, r]) => {
+            const from = was.get(el), ahead = fronts.get(el) || front;
+            const dy = Math.min((from || was.get(ahead) || rest.get(ahead) || landing).top - r.top, end - r.bottom);
+            return { el, r, from, dy, top: r.top + Math.min(0, dy), bottom: r.bottom + Math.max(0, dy) };
+        });
+        // A row moves when its way crosses the view widened by the farthest way in sight, so a reversal finds the rows
+        // around it where they are drawn, not where a gesture left them unmoved.
+        const far = Math.max(0, ...ways.filter((w) => w.bottom > box.top && w.top < box.bottom).map((w) => Math.abs(w.dy)));
+        const within = (r) => Boolean(r) && r.bottom > box.top - far && r.top < box.bottom + far;
+        for (const { el, r, from, dy, top, bottom } of ways) {
+            if (bottom <= box.top - far || top >= box.bottom + far) continue;
+            if (from) {
+                // A card leaving its picture takes its width back about the middle of its top edge.
+                const scale = from.width > 0 && r.width > 0 ? from.width / r.width : 1;
+                const dx = from.left + from.width / 2 - r.left - r.width / 2;
+                // A front card always rides a transform, so the cards coming out from behind it stay behind it.
+                if (Math.abs(dy) < 0.5 && Math.abs(dx) < 0.5 && Math.abs(scale - 1) < 0.002 && from.opacity >= 1 && fronts.get(el) !== el) continue;
+                track(play(el, [{ transform: `translate(${dx}px, ${dy}px) scale(${scale})`, transformOrigin: '50% 0', opacity: from.opacity },
+                    { transform: 'none', transformOrigin: '50% 0', opacity: 1 }], duration, { easing: ease }));
+            } else if (fronts.has(el)) {
+                // Opaque early, on the front card's own clock: a card coming out from behind it covers the one before
+                // it instead of showing its words through, and none waits behind as a hole.
+                track(play(el, [{ transform: `translateY(${dy}px) scale(0.96)`, transformOrigin: '50% 0', opacity: 0 },
+                    { opacity: 1, offset: 0.3 }, { transform: 'none', transformOrigin: '50% 0', opacity: 1 }], duration, { easing: ease }));
+            }
+        }
+        for (const item of leaving) item.target = (rest.get(item.front) || item.at).top;
+        const copies = leaving.length ? pictures(leaving, { duration, ease }) : [];
+        for (const { run: group, open: opening } of changes) {
+            const ahead = group[group.length - 1], at = rest.get(ahead);
+            if (!opening && within(at)) for (const a of settleLedges(ahead, duration, at.width, ease)) track(a);
+        }
+        startInFrame([...[...motions].filter((animation) => !settling.has(animation)), ...copies]);
+    }
+
+    // The pictures are room chrome beside the feed, never inside its transcript: history, media and the translation
+    // overlay see only the originals (the layer is authored before it is inserted). The view-sized layer clips them
+    // without growing the scrollable content; their places are measured values in custom properties (style.css). They
+    // ride with the content as drawn: a scroll, or a write that moves the rows, carries them as far as their card's
+    // front (its layout box, never its transform), so a reader who scrolls mid-fold sees one feed.
+    function pictures(leaving, { duration, ease }) {
+        const holder = node('div', 'chat-deck-pictures');
+        holder.setAttribute('aria-hidden', 'true');
+        holder.dataset.i18nAuthored = '';
+        holder.inert = true;
+        const set = (el, { top, left, width, height }) => {
+            el.style.setProperty('--deck-picture-top', `${top}px`); el.style.setProperty('--deck-picture-left', `${left}px`);
+            el.style.setProperty('--deck-picture-width', `${width}px`); el.style.setProperty('--deck-picture-height', `${height}px`);
+        };
+        set(holder, { top: feed.offsetTop + feed.clientTop, left: feed.offsetLeft + feed.clientLeft,
+            width: feed.clientWidth, height: feed.clientHeight });
+        const view = feed.getBoundingClientRect();
+        const top = view.top + (feed.clientTop || 0), left = view.left + (feed.clientLeft || 0);
+        for (const item of leaving) {
+            const { el, at, clone, opening } = item;
+            clone.removeAttribute('id');
+            for (const part of clone.querySelectorAll('[id]')) part.removeAttribute('id');
+            set(clone, { top: at.top - top, left: at.left - left, width: at.width, height: at.height });
+            holder.append(clone);
+            item.holder = holder;
+            flying.add(item);
+            if (!opening) el.__deckGhost = clone;
+        }
+        feed.before(holder);
+        pictureLayers.add(holder);
+        const win = doc.defaultView;
+        const rides = leaving.map((item) => ({ ...item, from: item.front.offsetTop - feed.scrollTop }));
+        let frame = 0;
+        const ride = () => {
+            frame = 0;
+            if (!holder.isConnected) return;
+            for (const { clone, front, from } of rides) {
+                const shift = front.isConnected ? front.offsetTop - feed.scrollTop - from : 0;
+                clone.style.setProperty('--deck-picture-ride', `${Math.abs(shift) >= 0.5 ? shift : 0}px`);
+            }
+            frame = win?.requestAnimationFrame?.(ride) || 0;
+        };
+        ride();
+        // Folding, a picture stays opaque (no words show through another's) while the front card covers it, and fades in
+        // the last 5 % of its way; opening, the closed card's picture rides with the front card and fades as it goes. A
+        // picture already on its way sets out from the transform it has reached.
+        const anims = leaving.map(({ at, clone, opening, target }) => {
+            const from = { transform: at.transform || 'none', transformOrigin: '50% 0', opacity: at.opacity };
+            return play(clone, opening ? [from, { transform: `translateY(${target - at.top}px)`, transformOrigin: '50% 0', opacity: 0 }]
+                : [from, { opacity: at.opacity, offset: 0.95 },
+                    { transform: `translateY(${target - at.top}px) scale(0.96)`, transformOrigin: '50% 0', opacity: 0 }],
+            duration, { easing: ease, fill: 'forwards' });
+        }).filter(Boolean);
+        // A picture carried into a later gesture is that gesture's to clear.
+        const clear = () => { holder.remove(); pictureLayers.delete(holder);
+            if (frame) win?.cancelAnimationFrame?.(frame);
+            for (const item of leaving) {
+                if (item.holder !== holder) continue;
+                flying.delete(item);
+                if (item.el.__deckGhost === item.clone) item.el.__deckGhost = null;
+            } };
+        if (anims.length) Promise.allSettled(anims.map((animation) => animation.finished)).then(clear);
+        else clear();
+        return anims;
+    }
+
     // The ledges slide in under the front card as cards tucking back behind it: each from the width and place of the
     // level above it (the front card itself for the first), on the sheet curve.
-    function settleLedges(front, duration) {
-        const width = front.getBoundingClientRect().width || 1;
+    function settleLedges(front, duration, width = front.getBoundingClientRect().width || 1, ease = timing().ease) {
         const shown = Number(front.dataset.deckEdges || 0);
+        const played = [];
         for (const ledge of front.querySelectorAll(':scope > .chat-relay-ledge')) {
             const level = Number(ledge.dataset.level || 1);
             if (level > shown) continue;
             const wider = (width - (level - 1) * 2 * LEDGE_INSET) / Math.max(1, width - level * 2 * LEDGE_INSET);
-            play(ledge, [{ transform: `translateY(-${LEDGE_DROP}px) scaleX(${wider})`, opacity: 0 }, { transform: 'none', opacity: 1 }],
-                duration, { easing: timing().ease });
+            played.push(play(ledge, [{ transform: `translateY(-${LEDGE_DROP}px) scaleX(${wider})`, opacity: 0 },
+                { transform: 'none', opacity: 1 }], duration, { easing: ease }));
         }
+        return played;
     }
 
     // Where the reader is once a stack fans out at the bottom of a room (owner question 6, A): a column that does not
@@ -557,13 +944,15 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         fresh.clear();
         const stale = [...feed.children].filter((el) => el.__bgDeckCard && !isBgCard(el));
         const active = runs();
-        if (!active.length && !stale.length) { settled = true; return; }
+        // A group whose members all left the feed still leaves its head to release.
+        if (!active.length && !stale.length && !heads.size) { settled = true; return; }
         // One note landing at the newest end of a room already drawn is an arrival; a history page is not.
         const live = settled && arrived.length === 1 && atNewest(arrived[0]) ? arrived[0] : null;
         settled = true;
         onDomWrite(() => {
             let changed = false;
             const topVisible = firstVisible();
+            const claimed = new Set();
             for (const el of stale) changed = undressCard(el) || changed;
             for (const run of active) {
                 // A deck stays open while any member was open, or while a visible member (singleton or exposed
@@ -571,7 +960,19 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 const open = run.length > 1 && run.some((el, i) => el.__relayOpen
                     || ((!el.dataset.deck || (el.dataset.deck === 'closed' && el.dataset.deckTucked !== '1' && i < run.length - 1))
                         && memberBusy(el)));
-                changed = paint(run, open, topVisible) || changed;
+                changed = paint(run, open, topVisible, claimed) || changed;
+            }
+            for (const head of [...heads]) {
+                if (claimed.has(head)) continue;
+                heads.delete(head);
+                const card = head.parentElement, had = head === doc?.activeElement;
+                head.remove();
+                // A group a row split into cards on their own: the keyboard stays with the card its head lay in.
+                if (had && card?.parentElement === feed) {
+                    const run = card.__relayRun || [card];
+                    takeFocus(deckControl(run, card.dataset.deck === 'open'), card.dataset.deckTucked === '1' ? run[run.length - 1] : card);
+                }
+                changed = true;
             }
             return changed;
         });
@@ -588,6 +989,163 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         if (scheduled || destroyed) return;
         scheduled = true;
         queueMicrotask(reconcile);
+    }
+
+    /* ---- Main's group folds on a press outside it and on Escape --------------------------------------------------- */
+    // Any plain press outside an open group folds it, as a popover does, and still reaches what it pressed: nothing here
+    // stops or prevents it, and the row pressed holds its place on the screen. A press that ends a selection, closes a
+    // menu or a dialog, drags, or comes from the keyboard folds nothing, nor does a quote's or a row link's jump: its
+    // own navigation lands its row in sight, in a group or past one, until the next plain press. Read ownership before
+    // the press moves focus, then fold only the groups that were already open, after the click has reached its target.
+    // A press on the feed while it glides holds the gesture where it is drawn until the press ends, as a finger stops a
+    // moving list: what it pressed stays under it and acts there, and the fold it asks for sets out from there.
+    let press = null, foldTimer = 0, caught = null, letGoTimer = 0, upFrame = 0;
+    const ownedKeys = new WeakSet();
+    const playing = () => [...motions, ...[...pictureLayers].flatMap((holder) => holder.getAnimations?.({ subtree: true }) || [])]
+        .filter((animation) => animation.playState === 'running' || animation.playState === 'paused');
+    function hold() {
+        const all = playing();
+        if (!all.length) return;
+        for (const frame of frameStarts) doc.defaultView?.cancelAnimationFrame?.(frame);
+        frameStarts.clear();
+        // A pause lands on the next frame; pinned to the time last drawn, the row stays exactly under the press.
+        for (const animation of all) { animation.pause(); if (animation.currentTime != null) animation.currentTime = animation.currentTime; }
+        caught = all;
+    }
+    function letGo() {
+        const all = caught;
+        caught = null;
+        clearTimeout(letGoTimer);
+        if (upFrame) doc.defaultView?.cancelAnimationFrame?.(upFrame);
+        upFrame = 0;
+        for (const animation of all || []) if (animation.playState === 'paused' && animation.effect?.target?.isConnected) animation.play();
+    }
+    const JUMPS = '.chat-quote-main, .chat-quote-excerpt-body > .chat-quote-text, .chat-quote-excerpt-body > .chat-quote-thumb, [data-row-link]';
+    // Only what is drawn owns a press (a hidden menu, capsule strip or disclosure owns nothing).
+    const drawnNow = (el) => Boolean(el.getClientRects?.().length) && !el.closest?.('[inert]');
+    const popupShown = () => [...(doc?.querySelectorAll?.(BLOCKING_SELECTOR) || [])].some(drawnNow);
+    const capsuleShown = () => [...(doc?.querySelectorAll?.('.chat-capsule[data-open="true"]') || [])].some(drawnNow);
+    const selected = () => String(doc?.getSelection?.() || '');
+    const roomShown = () => Boolean(feed.isConnected && feed.getClientRects?.().length && !feed.closest?.('[inert]'));
+    const openGroups = () => [...heads].filter((head) => head.isConnected && head.__deckRun?.[0]?.dataset.deck === 'open');
+    const holds = (head, target) => Boolean(target && (head.contains(target) || head.__deckRun.some((el) => el.contains(target))));
+    function protects(el) {
+        if (el.dataset?.rowPress || el.dataset?.rowMenuOpen === '1') return true;
+        if (selectionTouches(doc?.getSelection?.(), el)) return true;
+        const active = doc?.activeElement;
+        if (active && el.contains(active) && active.matches?.(FIELD_SELECTOR)) return true;
+        if (isNote(el) && el.dataset.raw === '1' && !el.__relayFoldedRaw) return true;
+        if (el.dataset?.expanded === '1') return true;
+        return [...(el.querySelectorAll?.('details[open], [aria-expanded="true"]:not(.chat-relay-act):not(.chat-deck-head)') || [])].some(drawnNow);
+    }
+    function onPressStart(event) {
+        letGo();
+        press = null;
+        if (event.button !== 0 || event.isPrimary === false || !roomShown() || popupShown() || capsuleShown() || selected()) return;
+        const layers = shellLayers(), layer = layers?.get(layers.top());
+        if (layer?.el?.contains(event.target)) return;
+        if (feed.contains(event.target)) hold();
+        const members = !heads.size
+            || event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, ${JUMPS}`) ? []
+            : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
+                .flatMap((head) => head.__deckRun);
+        if (members.length || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, row: feedRow(event.target) };
+    }
+    const moved = (event, start) => Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8;
+    // A press that becomes a scroll or a drag lets go, as does one whose button went up where the page did not hear it
+    // (the pointer is back with no button held, or the window lost the focus).
+    const onPressMove = (event) => {
+        if (press?.id === event.pointerId && (moved(event, press) || event.buttons === 0)) { press = null; letGo(); }
+    };
+    // A press no click ends (its target went, a drag began elsewhere) lets go once a frame has passed.
+    const onPressUp = (event) => {
+        if (!caught || press?.id !== event.pointerId || upFrame) return;
+        upFrame = doc.defaultView?.requestAnimationFrame?.(() => { upFrame = 0; letGoTimer = setTimeout(letGo, 0); }) || 0;
+        if (!upFrame) letGoTimer = setTimeout(letGo, 0);
+    };
+    // The press owns one gesture. A group the click itself opens or folds takes the press's folds into its own write
+    // (takePressFolds), so nothing ends the motion it starts; otherwise they fold together once the click is done.
+    let pressFolds = null;
+    function takePressFolds(run) {
+        const pending = pressFolds;
+        pressFolds = null;
+        clearTimeout(foldTimer);
+        // The click may insert a dated row and split a group before the fold. Follow its members, not the reused head.
+        const current = new Set(pending?.members.map((el) => el.parentElement === feed ? el.__deckHead : null));
+        return [...current].filter((head) => head?.isConnected && head.__deckRun[0].dataset.deck === 'open'
+            && !run.includes(head.__deckRun[0]) && !holds(head, pending.target) && !head.__deckRun.some(protects))
+            .map((head) => head.__deckRun);
+    }
+    const feedRow = (el) => {
+        let row = el;
+        while (row && row.parentElement !== feed) row = row.parentElement;
+        return row && !transparent(row) ? row : null;
+    };
+    function onPressOutside(event) {
+        const started = press;
+        press = null;
+        clearTimeout(letGoTimer);
+        if (upFrame) doc.defaultView?.cancelAnimationFrame?.(upFrame);
+        upFrame = 0;
+        if (started?.members.length && event.button === 0 && event.detail !== 0 && !moved(event, started)) {
+            // The row pressed (held under the press while it glided), else the one the click reached.
+            const row = started.row?.isConnected ? started.row : feedRow(event.composedPath().find((el) => el.parentElement === feed));
+            // Read as the click is dispatched: a navigation its target makes (the waiting pill's landing) claims a new one.
+            const generation = reading?.()?.generation;
+            pressFolds = { members: started.members, target: event.target };
+            // Capture observes clicks that stop propagation at their target, but a new task (not a microtask) lets the
+            // full native dispatch and its default focus/action finish before the viewport write moves the target.
+            clearTimeout(foldTimer);
+            foldTimer = setTimeout(() => {
+                const runs = takePressFolds([]);
+                // A room the press took off the screen (another page, a room over it) folds at once where it lies: the
+                // place it keeps for the reader's return and the focus of what is shown now stay as they are. A room a
+                // menu, a dialog or a layer covers keeps the group for what the press opened.
+                const left = !feed.getClientRects?.().length;
+                if (!runs.length || (!left && (!roomShown() || popupShown() || selected()))) return;
+                // The view belongs to what the click placed: the row its navigation landed (the focus), else the rows in
+                // sight; a plain press holds the row pressed.
+                const navigated = !left && generation !== reading?.()?.generation;
+                const focused = navigated ? feedRow(doc?.activeElement) : null;
+                const tucking = new Set(runs.flatMap((group) => group.slice(0, -1)));
+                const keep = left ? null : focused && !tucking.has(focused) && shows(focused.getBoundingClientRect(), readBand()) ? focused
+                    : navigated ? steadyRow(runs) : row && !tucking.has(row) ? row : keepFor(runs[0]);
+                setOpen(runs[0], false, { auto: true, keep, also: runs.slice(1) });
+            }, 0);
+        }
+        if (caught) letGoTimer = setTimeout(letGo, 0);  // after the click and the fold it owes
+    }
+    const dropPress = () => { press = null; letGo(); };
+    // Escape folds the group that holds the focus, else the one opened last; a field keeps its own Escape, and a menu, a
+    // dialog or a layer above the room takes the key first (read as the key went down, before they close). What keeps a
+    // group open against a press keeps it against Escape (a full note or another drawn disclosure in it, a field in
+    // use, a selection). A group the reader left (out of sight, the keyboard elsewhere) folds where it lies, and the
+    // view stays.
+    function onKeyStart(event) {
+        if (event.key === 'Escape' && heads.size
+            && (popupShown() || capsuleShown() || shellLayers()?.size() || selected())) ownedKeys.add(event);
+    }
+    function onKey(event) {
+        if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || ownedKeys.has(event) || !heads.size || !roomShown()) return;
+        const at = doc?.activeElement;
+        if (at?.matches?.(FIELD_SELECTOR)) return;
+        const groups = openGroups();
+        if (!groups.length) return;
+        const head = groups.find((group) => holds(group, at)) || groups.reduce((a, b) => (b.__openedAt > a.__openedAt ? b : a));
+        const run = head.__deckRun;
+        if (run.some(protects)) return;
+        event.preventDefault();
+        setOpen(run, false, holds(head, at) || inSight(run) ? { keep: keepFor(run, true) } : { auto: true });
+    }
+    if (grouped && doc?.addEventListener) {
+        doc.addEventListener('pointerdown', onPressStart, true);
+        doc.addEventListener('pointermove', onPressMove, true);
+        doc.addEventListener('pointerup', onPressUp, true);
+        doc.addEventListener('pointercancel', dropPress, true);
+        doc.defaultView?.addEventListener?.('blur', dropPress);
+        doc.addEventListener('click', onPressOutside, true);
+        doc.addEventListener('keydown', onKeyStart, true);
+        doc.addEventListener('keydown', onKey);
     }
 
     // A row inserted, removed, or changing its background-foldable or history-edge state changes the runs.
@@ -610,8 +1168,10 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
             schedule();
         },
         schedule,
-        /** A jump to a tucked member (or any line inside it) opens its deck first, so the landing node shows; else null. */
+        /** A jump to a tucked member (or any line inside it) opens its deck first, so the landing node shows; else null.
+         * A gesture under way ends first, where it is drawn, so every jump lands on rows at rest. */
         surface(target) {
+            if (motions.size || pictureLayers.size) onDomWrite(() => { settle(); return true; });
             const member = target?.closest?.('[data-deck-tucked="1"]')
                 || (target?.dataset?.deckTucked === '1' ? target : null);
             if (!member || !member.__relayRun) return null;
@@ -621,6 +1181,24 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         destroy() {
             destroyed = true;
             watcher?.disconnect();
+            if (grouped && doc?.removeEventListener) {
+                doc.removeEventListener('pointerdown', onPressStart, true);
+                doc.removeEventListener('pointermove', onPressMove, true);
+                doc.removeEventListener('pointerup', onPressUp, true);
+                doc.removeEventListener('pointercancel', dropPress, true);
+                doc.defaultView?.removeEventListener?.('blur', dropPress);
+                doc.removeEventListener('click', onPressOutside, true);
+                doc.removeEventListener('keydown', onKeyStart, true);
+                doc.removeEventListener('keydown', onKey);
+            }
+            clearTimeout(foldTimer);
+            for (const frame of frameStarts) doc.defaultView.cancelAnimationFrame(frame);
+            frameStarts.clear();
+            settle();
+            for (const animation of motions) animation.cancel();
+            motions.clear();
+            for (const head of heads) head.remove();
+            heads.clear();
             lookup.abort();
             rooms.clear();
             fresh.clear();

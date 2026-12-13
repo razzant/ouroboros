@@ -48,7 +48,8 @@ from ouroboros.gateway.owner_settings import (
 from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
-    canonical_builtin_consent, connection_references, connections_meta, normalize_connections, seed_new_api_surfaces,
+    canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids, normalize_connections,
+    seed_new_api_surfaces,
 )
 from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
@@ -848,9 +849,33 @@ async def api_review_pool(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _main_memory_budget_response(drive_root) -> JSONResponse:
+    from ouroboros.memory_budget import measure_main_memory_budget
+    from ouroboros.safety_config import SUPERVISOR_AXES
+
+    before = {}
+    settings, document = settings_read_view(snapshot_out=before)
+    if before.get("unreadable"):
+        return JSONResponse({"status": "unavailable", "reason": "settings_unavailable"}, headers=_NO_STORE)
+    settings, _, _ = apply_runtime_provider_defaults(settings)
+    # The page matches these with ``_meta.tokens`` of the settings it shows: a figure never names another revision.
+    tokens = setting_tokens(document, tuple(key for key in settings if key not in SUPERVISOR_AXES), raw=before.get("raw"))
+    result = measure_main_memory_budget(settings, drive_root)
+    after = {}
+    settings_read_view(snapshot_out=after)
+    if before != after:
+        result = {"status": "unavailable", "reason": "settings_changed"}
+    return JSONResponse({**result, "settings_tokens": tokens}, headers=_NO_STORE)
+
+
 async def api_settings_get(request: Request) -> JSONResponse:
     from ouroboros.safety_config import SUPERVISOR_AXES, supervisor_process_inputs
 
+    if request.query_params.get("main_memory_budget") == "1":
+        return await asyncio.to_thread(_main_memory_budget_response, request_drive_root(request))
     preview = any(request.query_params.get(name) == "1" for name in ("websearch_preview", "response_limit_preview"))
     snapshot = {}
     coverage_inputs, coverage_stable = {}, False
@@ -956,7 +981,7 @@ async def api_settings_get(request: Request) -> JSONResponse:
     from ouroboros.route_health import attach_connection_refusals
 
     meta["connections"] = attach_connection_refusals(
-        connection_revisions(connections_meta(settings, document), document),
+        connection_revisions(connections_meta(settings, document, launch_connection_ids()), document),
         os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR,
     )  # each with its revision and active refusal episode if any
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick
@@ -964,7 +989,7 @@ async def api_settings_get(request: Request) -> JSONResponse:
         from ouroboros.pricing import spend_coverage
         # No valid catalog is no helper: the runtime refuses an invalid one whole.
         meta["known_spend_gaps"], meta["partly_counted_spend"] = spend_coverage(
-            settings, meta["available_subagents"]["candidate"] or {})
+            settings, meta["available_subagents"]["candidate"] or {}, live=True)  # this installation's own read
     except Exception:
         log.warning("Could not build the known-spend gaps; Costs says nothing of them", exc_info=True)
     safe["_meta"] = meta

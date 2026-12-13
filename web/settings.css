@@ -321,6 +321,11 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
     overflow-wrap: anywhere;
 }
 
+/* A link inside a key's note takes the ink and weight of an inline link in a sentence (consciousness.css .consciousness-inline-link),
+   never the browser's blue: unreadable on the dark room and purple once visited. Setup's row note and a key page's note alike. */
+:is(.connection-note, .settings-card-note) a:not(.btn) { color: var(--text-primary); font-weight: 600; text-underline-offset: 3px; }
+:is(.connection-note, .settings-card-note) a:not(.btn):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+
 .settings-extension-sections {
     display: flex;
     flex-direction: column;
@@ -550,6 +555,11 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
     min-width: 0;
 }
 
+/* A Kimi Code key the launch holds gains Keep saved key once edited: at any width its field keeps the narrow layout, the
+   input on its own line, so the button narrows nothing and the row keeps its height when it comes. */
+.secret-input-row[data-launch-held] { display: flex; flex-wrap: wrap; }
+.secret-input-row[data-launch-held] > input { flex: 1 1 100%; }
+
 .settings-secret-source,
 .settings-secret-status {
     grid-column: 1 / -1;
@@ -701,6 +711,10 @@ html[data-layout="stack"] .settings-needs:not([data-all]) > .settings-needs-more
     .settings-provider-hint:where(:not(#page-settings *)) {
         text-align: left;
     }
+
+    /* A narrow card head: its title on a line of its own, the card's Add buttons under it from the left. */
+    .settings-provider-head:where(:not(#page-settings *)) { flex-wrap: wrap; }
+    .settings-provider-head > .settings-provider-toggle:where(:not(#page-settings *)) { flex-basis: 100%; }
 
     /* A narrow field row: the input on its own line, the buttons under it from the left. */
     .secret-input-row:where(:not(#page-settings *, #page-skills *)) {

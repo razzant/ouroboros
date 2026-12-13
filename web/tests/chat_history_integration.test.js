@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { installDom, nextFrame, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
 import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { roomSocket } from '../modules/room_retire.js';
 
@@ -150,6 +150,22 @@ test('R3 a terminal census before first history preserves source narration and i
     await f.refresh();
     assert.equal(walkCard(f.messages, progress.task_id), card);
     assert.equal(card.querySelector('[data-live-phase]').textContent, 'Stopped', 'replay without a terminal row keeps the known census outcome');
+});
+
+test('history moves an already mounted card when it finds earlier work across an intervening message', async t => {
+    const task = { task_id: 'replayed-progress', is_progress: true, narration: true };
+    const meanwhile = row('chat:12', 'Meanwhile', { ts: '2026-09-12T12:01:00Z' });
+    const later = row('progress:13', 'Still checking', { ...task, ts: '2026-09-12T12:02:00Z' });
+    const f = fixture(t, page([meanwhile, later]));
+    await f.refresh();
+    const card = walkCard(f.messages, task.task_id);
+    assert.ok(card);
+    const order = () => f.messages.children.map(node => node.dataset.taskId || node.dataset.historyId).filter(Boolean);
+    assert.deepEqual(order(), ['chat:12', task.task_id]);
+
+    await f.refresh(page([row('progress:11', 'Started checking', task), meanwhile, later]));
+    assert.ok(walkCard(f.messages, task.task_id) === card, 'replay keeps the original card');
+    assert.deepEqual(order(), [task.task_id, 'chat:12'], 'the same card belongs before the intervening message');
 });
 
 // One saved message and nothing else: every page below it is empty down to the
@@ -2675,6 +2691,7 @@ test('a repeated physical down returns again after passive focus scrolling witho
     assert.equal(atBottom(f), true);
     f.messages.scrollTop = 0; // focus/selection autoscroll: no wheel, swipe or navigation key
     for (const handler of f.messages.listeners.get('scroll')) handler({ target: f.messages });
+    nextFrame();  // that scroll is read on its frame: a move away from the newest message, never pulled back to it
     assert.equal(atBottom(f), false);
     pressLatest(); await drain();
     const returned = atBottom(f);
@@ -2691,18 +2708,22 @@ const REGISTRY_REFUSAL = { httpStatus: 503, body: { reason_code: 'history_source
 
 function archiveRoom(t, initial, { asPanel = false, older = null, archive = null, onReadingLatest } = {}) {
     let response = initial;
-    const calls = [], handlers = new Map();
+    const calls = [], sharedReads = [], handlers = new Map();
     const { prior, mount } = installDom(async (url, init = {}) => {
         const address = new URL(String(url), 'http://local');
         calls.push(address);
         let body = {};
         if (address.pathname === '/api/chat/history') body = await (address.searchParams.has('cursor') && older ? older() : response);
         if (address.pathname === '/api/chat/archive') body = await archive?.(init);
+        if (address.pathname === '/api/ui/preferences' && init.method === 'POST') sharedReads.push(...JSON.parse(init.body).shared_read);
         if (body?.httpStatus) return { ok: false, status: body.httpStatus, json: async () => body.body };
         return { ok: true, json: async () => address.pathname === '/api/chat/history'
             ? { profile_scope: PREVIEW_SCOPE, ...body } : body };
     });
     const doc = globalThis.document;
+    doc.querySelectorAll = selector => selector === '[aria-modal="true"]'
+        ? doc.body.querySelectorAll('*').filter(node => node.getAttribute('aria-modal') === 'true')
+        : doc.body.querySelectorAll(selector);
     const styleOf = globalThis.getComputedStyle;
     doc.defaultView = Object.assign(globalThis.window, { getComputedStyle: node => ({ ...styleOf(node), visibility: 'visible' }) });
     const priorSocket = globalThis.WebSocket;
@@ -2717,7 +2738,7 @@ function archiveRoom(t, initial, { asPanel = false, older = null, archive = null
     t.after(() => { instance.destroy(); restoreDom(prior); globalThis.WebSocket = priorSocket; });
     const edge = () => doc.byId.get('chat-messages').querySelector('.chat-load-older');
     const dispatch = async (node) => { for (const handler of node.listeners.get('click')) await handler({ target: node }); };
-    return { instance, calls, edge, dispatch,
+    return { instance, calls, sharedReads, messages: doc.byId.get('chat-messages'), edge, dispatch,
         respond: next => { response = next; },
         door: () => edge()?.querySelector('.chat-archive-door'),
         reader: () => doc.body.children.find(node => node.classList.contains('room-archive')),
@@ -2802,17 +2823,43 @@ for (const action of ['closeTransient', 'destroy']) {
 }
 
 test('a successful Main history response under the archive carries no read receipt until Main is shown again', async (t) => {
-    const f = archiveRoom(t, REGISTRY_REFUSAL, { archive: () => ({ state: 'available', room: 'main', rooms: [], messages: [] }) });
-    await f.instance.refreshHistory({ revision: 1 });
+    let arrivals = 0;
+    const f = archiveRoom(t, REGISTRY_REFUSAL, { archive: () => ({ state: 'available', room: 'main', rooms: [], messages: [] }),
+        onReadingLatest: () => { arrivals += 1; } });
+    const box = (top, bottom) => ({ top, bottom, height: bottom - top, left: 0, right: 100, width: 100 });
+    f.messages.getBoundingClientRect = () => box(0, 200);
+    document.byId.get('chat-input-area').getBoundingClientRect = () => box(160, 200);
+    const oldRect = ElementStub.prototype.getBoundingClientRect;
+    ElementStub.prototype.getBoundingClientRect = function () {
+        return this.dataset.historyId === 'chat:1' ? box(60, 80) : oldRect.call(this);
+    };
+    t.after(() => { ElementStub.prototype.getBoundingClientRect = oldRect; });
+    // The ordinary open read exposes the door when it handles the registry refusal.
+    const hydrationDeadline = Date.now() + 1000;
+    while (f.door()?.hidden !== false && Date.now() < hydrationDeadline) await drain(1);
+    assert.equal(f.door()?.hidden, false, 'initial hydration offers the archive');
+    const historyReads = () => f.calls.filter(url => url.pathname === '/api/chat/history').length;
+    const before = historyReads();
+    assert.equal(before, 1, 'only the initial Main read has fetched history');
     await f.dispatch(f.door());
     assert.equal(f.instance.archiveOpen(), true);
-    f.respond(page([row('chat:1', 'new standalone message')]));
+    await drain();
+    assert.equal(historyReads(), before, 'the archive alone does not request live history');
+    const address = `row:1@${TS}#0123456789ab`;
+    f.respond(page([row('chat:1', 'new standalone message', { row_address: address, room_revisions: { 1: 2, 2: 7 } })]));
     const covered = await f.instance.refreshHistory({ revision: 2 });
+    assert.equal(historyReads(), before + 1, 'an explicit refresh fetches live history');
     assert.equal(f.instance.hasPaintedHistory(), true, 'the live history did update underneath');
-    assert.equal(covered.painted, false, 'that hidden paint is not a reading receipt');
-    f.instance.closeTransient();
+    assert.equal(f.messages.querySelector('[data-history-id="chat:1"]')?.dataset.rowAddress, address);
+    assert.deepEqual([covered.painted, Boolean(covered.read), arrivals, f.sharedReads], [false, false, 0, []],
+        'neither the room nor the other copy gets read credit');
+    await f.dispatch(f.reader());  // clicking the backdrop takes the archive's own dismiss path
     assert.equal(f.instance.archiveOpen(), false);
-    assert.equal((await f.instance.refreshHistory({ revision: 2 })).painted, true);
+    await drain();
+    assert.deepEqual([arrivals, f.sharedReads], [1, [address]], 'dismissal reports the live row where it is now shown');
+    const shown = await f.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual([shown.painted, shown.read], [true, true]);
+    assert.equal(historyReads(), before + 1, 'dismissal uses the history already fetched');
 });
 
 
@@ -3195,4 +3242,193 @@ test('a row of the older view the room still mounts keeps the gap named after it
     assert.equal(shown(f, 'chat:872'), false, 'the present\'s read lets the older view\'s row go');
     assert.equal(gapNamed(f), false, 'and its gap with it');
     assert.equal(edgeNote(f).textContent, 'Beginning of saved history');
+});
+
+// Continued work across history pages (task_episodes.js): the newest episode's card carries the earlier ones' original
+// nodes. When its page is released under a reader who still holds an earlier episode's page, that episode stands alone
+// again with its own content, and the one before it stays folded in it; nothing hidden is left behind.
+function offScreenCards(t) {
+    const oldRect = ElementStub.prototype.getBoundingClientRect;
+    ElementStub.prototype.getBoundingClientRect = function () {
+        for (let node = this; node; node = node.parentElement) {
+            if (node.dataset?.historyId || node.classList?.contains('chat-live-card')) {
+                return { top: 1000, bottom: 1020, left: 0, right: 100, width: 100, height: 20 };
+            }
+        }
+        return oldRect.call(this);
+    };
+    t.after(() => { ElementStub.prototype.getBoundingClientRect = oldRect; });
+}
+
+// Episode `ids[i]` is on older page i + 1 at hour 10 + (ids.length - 1 - i); each earlier one names the next as its
+// admitted successor; filler pages follow, so loading more releases the newest pages first.
+function episodePages(ids) {
+    const failed = { is_progress: true, narration: true, chat_id: 2, task_terminal_status: 'failed', outcome_final: true,
+        reason_code: 'model_provider_failed', outcome_axes: { lifecycle: { status: 'failed' } } };
+    const pages = [page([row('chat:900', 'Newest')], 'page:recent', 'before:1')];
+    ids.forEach((id, i) => {
+        const successor = ids[i - 1];
+        const offer = successor ? { continuation_offer: { eligible: false, state: 'admitted', refusal: 'already_continued',
+            successor_task_id: successor } } : {};
+        pages.push(page([row(`chat:${800 - i * 100}`, `Episode ${id} trace`, { ...failed, task_id: id,
+            ts: `2026-09-12T${10 + ids.length - 1 - i}:00:00Z`, ...(i === ids.length - 1 ? { suggested_name: 'Audit' } : {}),
+            ...offer })], `page:${i + 1}`, `before:${i + 2}`));
+    });
+    for (let i = ids.length + 1; i <= ids.length + 3; i += 1) {
+        pages.push(page([row(`chat:${100 - i}`, `Earlier ${i}`)], `page:${i}`, i < ids.length + 3 ? `before:${i + 1}` : null));
+    }
+    return pages;
+}
+
+const liveCards = (f) => f.messages.children.filter((node) => node.classList.contains('chat-live-card'));
+const shownCards = (f) => liveCards(f).filter((node) => !node.hidden)
+    .map((node) => [node.dataset.taskId, [...node.querySelector('[data-live-episode-history]').children]
+        .map((part) => part.dataset.episodeTask)]);
+
+test('an earlier episode stands alone with its own content when the newest episode\'s page is released', async (t) => {
+    offScreenCards(t);
+    const pages = episodePages(['B', 'A']);
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]], 'one card for the work, the first episode folded in it');
+    const first = walkCard(f.messages, 'A');
+    const own = walkCard(f.messages, 'B').querySelector('[data-episode-task="A"]').querySelector('[data-live-timeline]');
+    assert.ok(own, 'the first episode\'s own timeline is in the Details');
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.ok(!walkCard(f.messages, 'B'), 'the newest episode\'s card left with its page');
+    assert.deepEqual(shownCards(f), [['A', []]], 'the earlier episode stands alone again, visible');
+    assert.equal(walkCard(f.messages, 'A'), first, 'the same card, not a copy');
+    assert.equal(first.dataset.episodeOf, undefined);
+    assert.equal(first.querySelector('[data-live-timeline]'), own, 'with its original timeline');
+    assert.match(first.querySelector('[data-live-phase]').textContent, /Failed/, 'its own outcome redrawn');
+});
+
+test('three episodes released newest first unfold one at a time, then nothing hidden is left', async (t) => {
+    offScreenCards(t);
+    const pages = episodePages(['C', 'B', 'A']);
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    for (let n = 0; n < 3; n += 1) await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['C', ['A', 'B']]]);
+    await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]], 'the middle episode carries the first again');
+    assert.equal(walkCard(f.messages, 'A').hidden, true);
+    assert.equal(walkCard(f.messages, 'A').dataset.episodeOf, 'B');
+    await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['A', []]]);
+    assert.equal(liveCards(f).length, 1, 'no hidden card of a released episode stays behind');
+    pressLatest();
+    await drain();
+    assert.deepEqual(liveCards(f).map((node) => node.dataset.taskId), [], 'returning to the present releases them all');
+});
+
+// A page that leaves takes its own episode's card, lines and Details, and only them (#5096 second review). `rows` are each
+// page's episodes (id, hour, successor named); the room's recent page holds `recent`; four filler pages follow.
+function workPages(recent, rows) {
+    const failed = { is_progress: true, narration: true, chat_id: 2, task_terminal_status: 'failed', outcome_final: true,
+        reason_code: 'model_provider_failed', outcome_axes: { lifecycle: { status: 'failed' } } };
+    const trace = ([id, hour, successor], index) => row(`chat:${hour * 10 + index}`, `Episode ${id} trace`, { ...failed, task_id: id,
+        ts: `2026-09-12T${hour}:00:00Z`, ...(id === 'A' ? { suggested_name: 'Audit' } : {}),
+        ...(successor ? { continuation_offer: { eligible: false, state: 'admitted', refusal: 'already_continued', successor_task_id: successor } } : {}) });
+    const pages = [page([row('chat:900', 'Newest'), ...recent.map(trace)], 'page:recent', 'before:1')];
+    rows.forEach((episodes, i) => pages.push(page(episodes.map(trace), `page:${i + 1}`, `before:${i + 2}`)));
+    for (let i = rows.length + 1; i <= rows.length + 4; i += 1) {
+        pages.push(page([row(`chat:${100 - i}`, `Earlier ${i}`)], `page:${i}`, i < rows.length + 4 ? `before:${i + 1}` : null));
+    }
+    return pages;
+}
+
+test('the middle episode\'s page leaving takes only its Details; the loaded one stays folded, returned ones fold back', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([['C', 12]], [[['B', 11, 'C']], [['A', 10, 'B']]]);
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    const lines = () => (walkCard(f.messages, 'C').querySelector('[data-live-episodes]').innerHTML.match(/data-episode="/g) || []).length;
+    await f.refresh();
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['C', ['A', 'B']]], 'one card for the work, both earlier episodes folded in it');
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['C', ['A']]], 'the middle episode left with its page, its Details too');
+    assert.deepEqual(liveCards(f).map((node) => node.dataset.taskId).sort(), ['A', 'C'], 'no hidden card of it stays');
+    assert.equal(lines(), 2, 'the work\'s lines name the episodes still loaded');
+    await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['C', []]], 'the first episode left too');
+    const card = walkCard(f.messages, 'C');
+    assert.equal(card.querySelector('[data-live-episode-history]').hidden, true, 'no empty Details');
+    assert.equal(lines(), 0, 'nor lines of episodes no longer here');
+    assert.equal(card.querySelector('[data-live-title]').textContent, 'Audit', 'the work keeps its name');
+    assert.deepEqual(liveCards(f).map((node) => node.dataset.taskId), ['C']);
+    pressLatest();
+    await drain();
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['C', ['A', 'B']]], 'the returned pages fold back into the work\'s card');
+});
+
+test('episodes whose rows leave in one release go together: the earlier one is never shown alone on the way', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([], [[['A', 10, 'B'], ['B', 11]]]);
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]]);
+    const first = walkCard(f.messages, 'A'), unfolded = [];
+    let hidden = first.hidden;
+    Object.defineProperty(first, 'hidden', { configurable: true, get: () => hidden,
+        set: (value) => { if (!value) unfolded.push('A'); hidden = value; } });
+    for (let n = 0; n < 3; n += 1) await f.clickOlder();
+    assert.deepEqual(liveCards(f), [], 'both cards left with their page');
+    assert.deepEqual(unfolded, [], 'the earlier episode was not unfolded and shown on the way out');
+});
+
+// #5096 third review (2): a continued work's card stays drawn while its own row is loaded, whatever leaves above it: one
+// with only its summary does not vanish when the earlier episode's page leaves.
+test('a continued card with only its summary stays the work\'s card when the earlier episode\'s page leaves', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([], [[['A', 10, 'B']]]);
+    pages[0].messages.push(row('chat:950', 'Audit finished.', { chat_id: 2, task_id: 'B', role: 'system', system_type: 'task_summary',
+        task_terminal_status: 'completed', status: 'completed', outcome_final: true, ts: '2026-09-12T12:00:00Z',
+        outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' } } }));
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]], 'one card for the work');
+    for (let n = 0; n < 3; n += 1) await f.clickOlder();
+    assert.deepEqual(liveCards(f).map((node) => node.dataset.taskId), ['B'], 'the earlier episode left with its page');
+    assert.deepEqual(shownCards(f), [['B', []]], 'the work\'s card stays drawn');
+    assert.equal(walkCard(f.messages, 'B').querySelector('[data-live-title]').textContent, 'Audit');
+});
+
+// #5096 third review (4): a folded earlier episode its child card still held stays only as long as that child does.
+test('a folded episode held by its child leaves with that child\'s page, never an empty shell behind', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([['B', 12]], [[['A', 10, 'B']]]);
+    const lineage = { subagent_task_id: 'kid-a', parent_task_id: 'A', root_task_id: 'A', delegation_role: 'subagent' };
+    pages.splice(2, 0, page([row('chat:5', 'KID_REPORT', { ...lineage, task_id: 'kid-a', chat_id: 2, ts: '2026-09-12T09:00:00Z',
+        task_terminal_status: 'completed', outcome_final: true })], 'page:2', 'before:3'));
+    pages.forEach((item, index) => { if (index > 2) item.page_cursor = `page:${index}`; if (item.next_cursor) item.next_cursor = `before:${index + 1}`; });
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    for (let n = 0; n < 2; n += 1) await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]]);
+    assert.ok(walkCard(f.messages, 'A').querySelector('[data-task-id="kid-a"]') || walkCard(f.messages, 'kid-a'), 'its child is drawn');
+    for (let n = 0; n < 4; n += 1) await f.clickOlder();
+    assert.deepEqual(liveCards(f).map((node) => node.dataset.taskId), ['B'], 'the earlier episode left with its last child');
+    assert.deepEqual(shownCards(f), [['B', []]]);
+});
+
+// #5096 third review (4): an earlier episode's Details live in the work's card, not its own hidden shell; focus on its
+// heading still keeps its page, and the episode, where the reader left them.
+test('focus on a folded episode\'s heading keeps its page and the episode', async (t) => {
+    offScreenCards(t);
+    const pages = workPages([['B', 12]], [[['A', 10, 'B']]]);
+    const f = fixture(t, pages[0], (cursor) => pages[Number(cursor.split(':')[1])]);
+    await f.refresh();
+    await f.clickOlder();
+    assert.deepEqual(shownCards(f), [['B', ['A']]]);
+    const heading = walkCard(f.messages, 'B').querySelector('[data-episode-task="A"]').firstElementChild;
+    heading.focus();
+    for (let n = 0; n < 4; n += 1) await f.clickOlder();
+    assert.equal(heading.isConnected, true, 'the focused heading stays');
+    assert.deepEqual(shownCards(f), [['B', ['A']]], 'with its episode');
+    assert.equal(heading.parentNode.querySelector('[data-history-id]')?.dataset.historyId, 'chat:100', 'and the rows of its page');
 });

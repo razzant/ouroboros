@@ -984,8 +984,7 @@ def _boot_managed_update_tasks() -> None:
             handoff.resume_inline()  # completed restore, no restart follows
         if not colab:
             git_ops.advance_recovery_point(ready and bootstrap_ok and result.get("rolled_back") is not True)
-        server_boot.publish_boot_update_status(git_ops.compute_managed_update_status(
-            fetch=not (colab and checkout.colab_update_pending(REPO_DIR))), broadcast_ws_sync)
+        server_boot.run_boot_update_check(not (colab and checkout.colab_update_pending(REPO_DIR)), broadcast_ws_sync)
     except Exception:
         log.debug("boot managed-update tasks failed", exc_info=True)
 
@@ -1231,7 +1230,8 @@ async def lifespan(app):
         ("projects", lambda: live and server_boot.reconcile_projects(lifespan_drive_root)),
         ("log_listings", lambda: live and server_boot.remember_log_listings(lifespan_drive_root)),
         ("services", lambda: server_boot.start_background_services(
-            settings, local_model=has_local, boot_managed_update=_boot_managed_update_tasks, warm_daemon=live)),
+            settings, local_model=has_local, boot_managed_update=_boot_managed_update_tasks, warm_daemon=live,
+            update_check=(body_stop, _restart_requested, _owner_restart_requested, _exit_signalled) if live else None)),  # the 6 h check
         ("host_service", lambda: server_boot.on_loop(_event_loop, server_boot.serve_host_service(lifespan_drive_root, boot))),
         ("peer_door", lambda: live and server_boot.on_loop(_event_loop, server_boot.serve_peer_door(lifespan_drive_root, boot, supervisor_ready_event=_supervisor_ready, repo_dir=REPO_DIR))),
         ("review_jobs", lambda: live and server_boot.reconcile_review_jobs(lifespan_drive_root)),

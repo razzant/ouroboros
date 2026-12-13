@@ -190,7 +190,7 @@ def test_failed_publication_replays_the_frozen_source_and_room_before_reading_ne
         fail.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
         assert late.publish_late_review(world.root, frozen).status == "failed"
     patch_document(world.root, "merge-task", lambda row: {**row, "chat_id": 777, "merge_receipts": []})
-    monkeypatch.setattr(review_pause, "_left_seats", lambda *_: pytest.fail("a settled publication was recomposed"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda *_, **__: pytest.fail("a settled publication was recomposed"))
     assert review_pause.ended_left_review(left) == "saved"
     mark, = receptive._late_marks(world.root)
     assert mark["room_id"] == "1" and mark["target_ref"] == {**frozen["source_ref"], "task_id": "merge-task"}
@@ -244,7 +244,7 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
     with monkeypatch.context() as fail:
         fail.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
         assert late.publish_late_review(world.root, frozen).status == "failed"
-    monkeypatch.setattr(review_pause, "_left_seats", lambda *_: pytest.fail("unreadable custody must not be recomposed"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda *_, **__: pytest.fail("unreadable custody must not be recomposed"))
     with monkeypatch.context() as fail:
         def unreadable(*args, **kwargs):
             raise OSError("unreadable mark")
@@ -254,8 +254,10 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
 
 
 @pytest.mark.parametrize(("room_state", "merged"), [("unreadable", False), ("unproven", True)])
-def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(world, monkeypatch, merged, room_state):
+def test_an_unreadable_room_stays_owed_but_proven_absence_publishes_roomless(world, monkeypatch, merged, room_state):
+    """Retry an unreadable binding; list proven absence once without putting a mark or prose in Main."""
     from ouroboros import late_review_marks as late, review_operation, store
+    from tests.test_late_review_marks import _ctx, _memory_read, room_text
 
     record = _record(world.root, "merge-task")
     if merged:
@@ -280,14 +282,24 @@ def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(
     with monkeypatch.context() as fault:
         fault.setattr(late, "owning_room", room)
         outcome = late.replay_owed_late_reviews(world.root)
-    assert receptive._late_marks(world.root) == []
     if room_state == "unproven":
         assert outcome == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
-        assert owed() is None
-        assert late.replay_owed_late_reviews(world.root)["settled"] == 0
-        assert receptive._late_marks(world.root) == []
+        mark, = receptive._late_marks(world.root)
+        assert (mark["id"], mark["room_id"]) == (mark_id, "")
+        assert "PR #7" not in mark["text"] and owed() is None
+        ctx = _ctx(world.root, "main1", direct=True)
+        listed = _memory_read(ctx, room_id="late_reviews")
+        assert "Without a room: 1" in listed and mark_id in listed and "PR #7" not in listed
+        assert mark_id not in room_text(world.root, {"id": "main-turn", "chat_id": 1})
+        retained = json.loads(read_actor_source_bytes(world.root, "merge-task", mark["target_ref"]))
+        assert [receipt["number"] for receipt in retained["merged_under_record"]] == [7]
+        with monkeypatch.context() as fault:
+            fault.setattr(late, "owning_room", room)
+            assert late.replay_owed_late_reviews(world.root)["settled"] == 0
+        assert owed() is None and receptive._late_marks(world.root) == [mark]
         return
 
+    assert receptive._late_marks(world.root) == []
     assert outcome == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
     frozen = owed()["record"]
     assert "room_id" not in frozen, "a failed lookup is not an observed absence"

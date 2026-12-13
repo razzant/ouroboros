@@ -129,11 +129,103 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
+    if draft or not by_hash:  # a draft is its offer's words, also with the kept answer's bytes; a literal its staging
+        from ouroboros.loop_completion_schema import written_by  # attempt's (none if bound); a held response, none
+
+        offered = getattr(tools._ctx, "_completion_offered", None) or {}
+        note_author(tools._ctx, candidate.content_sha256, offered.get("attempt") if draft
+                    else written_by(tools._ctx, request, "answer") if "answer" in request else None)
     note_checked(tools._ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:
         show_replaced_answer(prior, was_noted, candidate, emit_progress, trace)
     return candidate
+
+
+def note_author(tool_ctx: Any, answer_sha256: str, attempt: Any) -> None:
+    """Record the attempt that wrote the answer whose bytes are ``answer_sha256``, or that none is known. The record
+    names its bytes and rides the continuation (``owner_wait.continuation_state``): a later attempt that publishes
+    them unchanged names their writer (``author_of``), never itself."""
+    tool_ctx._delivery_author = ({"answer_sha256": answer_sha256, "attempt": attempt}
+                                 if type(attempt) is int and attempt >= 0 else None)
+
+
+def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
+    """A forced request that selected ``candidate``'s bytes: its silence travels with them, as
+    ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
+    name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
+    literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
+    kept answer has the same bytes; an offered draft it chose names its offer's writer. Only the kept answer the host
+    returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
+    left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
+    no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
+    earlier attempt wrote: equal bytes do not record which send wrote them."""
+    from ouroboros.loop_completion_schema import written_by
+
+    if not isinstance(request, dict):
+        if tool_ctx is not None and not retained:
+            note_author(tool_ctx, candidate.content_sha256, None)
+        return
+    candidate.quiet = bool(request.get("wake_silent"))
+    if tool_ctx is None:
+        return
+    if type(attempt := getattr(tool_ctx, "authoring_attempt", None)) is int:
+        request["_staged_by"] = attempt
+    offered = getattr(tool_ctx, "_completion_offered", None) or {}
+    if request.get("_requires_offered_source") and offered.get("answer") == candidate.full_text:
+        note_author(tool_ctx, candidate.content_sha256, offered.get("attempt"))
+    elif "answer" in request:
+        note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer"))
+    elif not retained:  # the latest whole held response, chosen by its digest: nothing recorded which send wrote it
+        note_author(tool_ctx, candidate.content_sha256, None)
+
+
+def retained_author(tool_ctx: Any, answer_sha256: str, *, fresh: bool) -> None:
+    """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own; other bytes keep a record that
+    already names exactly them (a forced or stale preserve of the same answer), else none."""
+    if fresh:
+        note_author(tool_ctx, answer_sha256, getattr(tool_ctx, "authoring_attempt", None))
+    elif author_of(tool_ctx, None, answer_sha256=answer_sha256) is None:
+        tool_ctx._delivery_author = None
+
+
+def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | None:
+    """The attempt recorded as the writer of exactly ``text`` (or of the bytes ``answer_sha256`` names): other bytes
+    (a host suffix, a repair) have none."""
+    record = getattr(tool_ctx, "_delivery_author", None)
+    if not isinstance(record, dict) or record.get("answer_sha256") != (answer_sha256 or _digest(str(text))):
+        return None
+    return record["attempt"] if type(record.get("attempt")) is int and record["attempt"] >= 0 else None
+
+
+def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
+    """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
+    staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
+    ``task_finalization``; none for a bound one), the work it answers, its fold and the sends that already spoke."""
+    from ouroboros.loop_completion_schema import written_by
+
+    selected = getattr(tool_ctx, "_completion_selected", None) or {}
+    for key, value in selected.items():
+        if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
+            usage[key] = value
+    if selected.get("wake_summary"):
+        usage.pop("wake_summary_own", None)
+        if (by := written_by(tool_ctx, selected, "summary")) is not None:
+            usage["wake_summary_own"] = by
+    for flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):
+        if getattr(tool_ctx, f"_{flag}", False):
+            usage[flag] = True
+
+
+def own_summary(staged_by: Any, prior: Dict[str, Any]) -> Dict[str, Any]:
+    """A terminal's proof that its accepted gist's sentence was staged by the attempt it ends: ``True`` beside the
+    run's own host-stamped owner (``prior``, its RUNNING row). A sentence carried from another attempt, or one
+    whose stager is unknown, proves nothing (never ``False``) and clears an earlier finish's proof."""
+    from ouroboros.terminal_time import execution_owner_attempt
+
+    if type(staged_by) is int and staged_by == execution_owner_attempt(prior.get("task_id"), prior.get("execution_owner")):
+        return {"wake_summary_own": True}
+    return {"wake_summary_own": None} if prior.get("wake_summary_own") else {}
 
 
 def _digest(text: str) -> str:
@@ -274,3 +366,95 @@ def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], sho
     """A result review's outcome shown once is a one-shot fact; a hold that showed nothing is noted as nothing."""
     if shown:
         note_delivery_facts(tools, limit_ctx, llm_trace)
+
+
+def _flat_text(value: Any) -> str:
+    if isinstance(value, list):
+        return "\n".join(str(b.get("text") or "") for b in value if isinstance(b, dict)).strip()
+    return str(value or "").strip()
+
+
+def _bounded_ask_block(label: str, text: str, page: int, task_id: str, *, source_note: str = "") -> str:
+    avail = max(1, page - len(label) - 1)
+    if len(text) <= avail:
+        return f"{label}\n{text}"
+    if source_note:
+        trailer = f"\n... ({len(text):,} chars total; remainder in {source_note})."
+        keep = max(1, avail - len(trailer))
+        return f"{label}\n{text[:keep]}{trailer}"
+    reader = ("the opening of this conversation"
+              + (f" (and task description via get_task_result(task_id={task_id!r}, include_authority=True))" if task_id else ""))
+    return f"{label} ({len(text):,} chars; exceeds one page — read {reader})."
+
+
+def ask_as_given_with_digest(ctx: Any, *, prev_ask_sha256: str = "") -> tuple[list[str], str]:
+    """Re-read the ask beside the finish-door facts (owner 10.12, 3A) for every focus kind, returning
+    ``(lines, digest)``. Deduplicates within one turn only when the ask digest is unchanged, so later
+    same-turn steering always reaches the finish door."""
+    import hashlib
+    from ouroboros.owner_words import render_schedule_text, schedule_items, work_words_text
+    from ouroboros.task_results import resolve_ctx_lineage
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT, result_window
+
+    page = DEFAULT_TOOL_RESULT_LIMIT
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    lines = ["The ask this answer must meet, as given:"]
+    is_child = False
+    try:
+        lineage = resolve_ctx_lineage(ctx)
+        is_child = bool(lineage.get("parent_task_id")) and not lineage.get("is_root_task")
+        rows = [row for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)]
+        contract = getattr(ctx, "task_contract", None)
+        objective = _flat_text(contract.get("objective")) if isinstance(contract, dict) else ""
+        expected = _flat_text(contract.get("expected_output")) if isinstance(contract, dict) else ""
+        init_row = next((row for row in rows if row.get("source") == "initial_text"), None)
+        has_own_owner_open = any(row.get("source") == "initial_user" and not row.get("carried") for row in rows)
+        init_txt = _flat_text(init_row.get("content")) if init_row else ""
+        place_txt = "\n\n".join(t for row in rows if row.get("source") == "place_confirmed" and (t := _flat_text(row.get("content"))))
+        if place_txt:
+            lines.append(_bounded_ask_block(
+                "Words from my human's confirmed account in a place (said where others can hear; whom they are for is my reading):",
+                place_txt, page, task_id, source_note="the confirmed place event (carried in task metadata)"))
+        if is_child:
+            body = objective + (f"\nExpected output: {expected}" if expected else "")
+            body = body or init_txt
+            if body:
+                lines.append(_bounded_ask_block("This child task's assignment (not my human's words):", body, page, task_id))
+        elif init_txt:
+            lines.append(_bounded_ask_block(
+                "The work's opening text (verbatim; not recorded as my human's words):",
+                init_txt, page, task_id))
+            if expected:
+                lines.append(_bounded_ask_block("Expected output:", expected, page, task_id, source_note="task contract"))
+        elif not has_own_owner_open and objective:
+            body = objective + (f"\nExpected output: {expected}" if expected else "")
+            lines.append(_bounded_ask_block("This work's stated assignment (not recorded as my human's words):", body, page, task_id))
+    except Exception as exc:
+        lines.append(f"The assignment could not be re-read here ({type(exc).__name__}); it opens this conversation.")
+    audience = "child" if is_child else "root"
+    try:
+        sched = render_schedule_text(schedule_items(ctx), audience=audience).strip()
+        if sched:
+            lines.append(_bounded_ask_block("Scheduled assignment text (not my human's words):", sched, page, task_id,
+                                            source_note="schedule metadata"))
+    except Exception as exc:
+        lines.append(f"Schedule text could not be re-read here ({type(exc).__name__}).")
+    try:
+        # Use the default ("reviewer") rendering so page 1 and memory_read(owner_words=true, start=N) index one exact string.
+        words = work_words_text(ctx)
+        if words:
+            lines.append(words if len(words) <= page else result_window(
+                "My human's words for this work", words, 0, page, lambda n: f"memory_read(owner_words=true, start={n})"))
+    except Exception as exc:
+        lines.append(f"My human's words could not be re-read here ({type(exc).__name__}); they remain in the conversation.")
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    if prev_ask_sha256 and prev_ask_sha256 == digest:
+        return ["The ask as given stands in the earlier pre-delivery notice above."], digest
+    return lines, digest
+
+
+def ask_as_given_lines(ctx: Any, *, already_shown: bool = False, prev_ask_sha256: str = "") -> list[str]:
+    """Return finish-door ask lines (compatibility wrapper around ``ask_as_given_with_digest``)."""
+    if already_shown and not prev_ask_sha256:
+        return ["The ask as given stands in the earlier pre-delivery notice above."]
+    return ask_as_given_with_digest(ctx, prev_ask_sha256=prev_ask_sha256)[0]

@@ -20,6 +20,7 @@ import {
 import {
     captureLiveCardPhaseState,
     desiredLiveCardPhase,
+    markCancelPending,
     replayTerminalPhase,
     restoreLiveCardPhaseState,
     setInertCardPresentation,
@@ -392,6 +393,30 @@ test('failed optimistic stop restores the finalizing fact, not only its DOM text
     assert.deepEqual(restoreLiveCardPhaseState(staleCancel, staleSnapshot), {
         phase: 'working', text: 'Working', className: 'chat-live-phase working', ...LIVE,
     });
+});
+
+test('an owner Stop awaiting its settling paints its words at once and outranks the finalizing hold', () => {
+    const pending = (soft, text, hold = true) => {
+        const record = { finished: false, finalizingHold: hold, isSubagent: false, phaseEl: chipElement(),
+            phaseSecondaryEl: { textContent: '', hidden: true, isConnected: true } };
+        return [record, markCancelPending(record, soft, text)];
+    };
+    const [soft, softChanged] = pending(true, 'Finalizing…');
+    assert.deepEqual([softChanged, soft.cancelPendingPolicy, soft.finalizingHold, soft.phaseEl.textContent, soft.phaseEl.className],
+        [true, 'finalize', false, 'Finalizing…', 'chat-live-phase working cancelling']);
+    const [hard, hardChanged] = pending(false, 'Cancelling…');
+    assert.deepEqual([hardChanged, hard.cancelPendingPolicy, hard.finalizingHold, hard.phaseEl.textContent],
+        [true, 'immediate', false, 'Cancelling…']);
+    // A card that is settled, or has no chip to say it on, takes no intent.
+    const settled = { finished: true, finalizingHold: true, phaseEl: chipElement() };
+    assert.equal(markCancelPending(settled, false, 'Cancelling…'), false);
+    assert.deepEqual([settled.cancelPendingPolicy, settled.finalizingHold], [undefined, true]);
+    assert.equal(markCancelPending({ finished: false }, false, 'Cancelling…'), false);
+    assert.equal(markCancelPending(undefined, false, 'Cancelling…'), false);
+    // Said twice it changes nothing, and what the stop-time words say is what the chip's own view says.
+    assert.equal(markCancelPending(hard, false, 'Cancelling…'), false);
+    assert.equal(desiredLiveCardPhase(hard).text, hard.phaseEl.textContent);
+    assert.equal(desiredLiveCardPhase(soft).text, soft.phaseEl.textContent);
 });
 
 test('task-detail healing keeps the terminal predicate and missing-task summary projection', () => {

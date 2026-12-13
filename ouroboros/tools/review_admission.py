@@ -210,8 +210,10 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
                      diff_text: str, changed: str, target_repo, ctx=None,
                      subject=None, slots: Optional[list] = None, compact_diff=None, calibrated=None,
                      limits=None, seat_history=True, votes=None, layer=None) -> tuple:
-    """The api pack's guaranteed-fit ladder (P3 one-pass): drop only evidence
-    beyond the changed lines, which the staged diff keeps whole: full snapshots
+    """The api pack's guaranteed-fit ladder (P3 one-pass): a tests exhibit the
+    packet cannot hold whole is counted before anything is cut
+    (``assemble.compact_tests_exhibit``, ``None`` unless the count is shorter);
+    then drop only evidence beyond the changed lines, which the staged diff keeps whole: full snapshots
     first, then unchanged diff context. Each api slot's limit uses its REAL window from Capability
     Evidence (a hardcoded 1M treated a 200K reviewer as 1M-capable and lost its
     whole review to a deterministic prompt-too-long 400), with sub-1M windows
@@ -269,11 +271,18 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
     input_limit = calibrated if calibrated is not None else packet_quorum_limit(keys, slot_limits, votes)
     caps = slot_limits or limits or {}
     rung = (current_files_section, diff_text)  # the rendering the ladder is on: what a settled selection is measured in
-    prompt, stable_prefix_len = assemble(*rung)
-    # Other checkouts' rounds go short first, before any subject evidence (the owner's words, task evidence, files,
-    # diff): kept when the quorum needs it or a voting seat then holds what the whole reading did not, else undone. An
-    # adviser never shortens the voters' reading (Carbon RA7F-F1a, Astra RA7F R7), and a seat "holds" the request it
-    # is handed, the disclosure's own ruler (Fable RA7F N1, Astra RA7F R2).
+
+    def assembled() -> tuple:  # the first step: a tests exhibit the packet cannot hold whole is counted, when shorter
+        text, prefix = assemble(*rung)
+        if input_limit and estimate_tokens(text) > input_limit and getattr(assemble, "compact_tests_exhibit", None):
+            assemble.compact_tests_exhibit()  # every recorded run stays stated as a count: nothing is cut yet
+            text, prefix = assemble(*rung)
+        return text, prefix
+    prompt, stable_prefix_len = assembled()
+    # Other checkouts' rounds go short next, before any subject evidence is cut (the owner's words, task evidence,
+    # files, diff): kept when the quorum needs it or a voting seat then holds what the whole reading did not, else
+    # undone. An adviser never shortens the voters' reading (Carbon RA7F-F1a, Astra RA7F R7), and a seat "holds" the
+    # request it is handed, the disclosure's own ruler (Fable RA7F N1, Astra RA7F R2).
     def request(text: str, stable: int) -> int:
         return packet_request_tokens(text, stable, layer) if layer else estimate_tokens(text)
     seats = [caps[key] for key in keys if key in caps and (not votes or key in votes[0])] if seat_history else []
@@ -289,7 +298,7 @@ def fit_triad_prompt(api_models: list, assemble, current_files_section: str,
             prompt, stable_prefix_len = short_prompt, short_prefix
         else:  # no seat gains: the whole reading stays
             assemble.reset()
-            prompt, stable_prefix_len = assemble(*rung)
+            prompt, stable_prefix_len = assembled()
     if input_limit and estimate_tokens(prompt) > input_limit and getattr(assemble, "compact_optional_evidence", None):
         assemble.compact_optional_evidence()
         prompt, stable_prefix_len = assemble(*rung)
@@ -964,7 +973,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
     from ouroboros.tools import review as _rv
     from ouroboros.tools.review_brief_coupling import BriefIntent
     from ouroboros.tools.review_helpers import (
-        build_goal_section, build_rebuttal_section, build_scope_section, goal_with_author_questions, review_subject_pulse)
+        build_rebuttal_section, build_scope_section, goal_forms, goal_with_author_questions, review_subject_pulse)
     from ouroboros.tools.review_multi_model import TRIAD_USER_TURN, triad_api_messages
     from ouroboros.review_records import ReviewSlot
     from ouroboros.review_history import wave_preparation
@@ -986,7 +995,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
 
     goal_text, execution = goal_with_author_questions(goal, author_questions), execution_section(preflight_execution)
     pulse = review_subject_pulse(review_root, layer, frozen_subject.managed, frozen_subject)
-    goal_section = build_goal_section(goal_text, scope, commit_message, owner_words, execution, pulse)
+    goals = goal_forms(goal_text, scope, commit_message, owner_words, preflight_execution, pulse)
     scope_section = build_scope_section(scope)
     rebuttal_section = build_rebuttal_section(review_rebuttal)
     # The task's one dispute, found as the gate prepares a new wave (cold: the ledger index and the task's own folder
@@ -1050,7 +1059,7 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
 
     def _assemble(files: str, diff: str) -> Tuple[str, int]:
         return assemble_packet_prompt(
-            layer=layer, checklist_section=checklist_section, governance=governance, goal_section=goal_section,
+            layer=layer, checklist_section=checklist_section, governance=governance, goal_section=goals.text,
             scope_section=scope_section, files_section=files or "(no touched files could be read)", diff_text=diff,
             changed_files=changed, rebuttal_section=rebuttal_section, review_history_section=history_section,
             task_evidence_section=task_evidence_section, words_section=words_section)
@@ -1060,15 +1069,16 @@ def build_two_part_brief(frozen_subject: Any, seat: Any, *, layer: Optional[str]
         words_section = words.omission()
     if words_section:
         _assemble.compact_optional_evidence = _compact_words
+    _assemble.compact_tests_exhibit = goals.shorten  # the ladder's first step, before anything is cut
 
     def _shorten(reason: str) -> None:
         nonlocal history_section
         history_section, _assemble.shorten_history = shortened(choice, reason), None
     _assemble.shorten_history = _shorten if choice["choice"] else None
 
-    def _fallback():  # the older selection, with the words compaction undone: they may fit beside it whole
+    def _fallback():  # the older selection, with the compactions undone: the words and the exhibit may fit beside it
         nonlocal governance, words_section
-        governance, words_section = governance.fallback, full_words
+        governance, words_section, goals.text = governance.fallback, full_words, goals.whole
     full_words = words_section
     _assemble.fallback = _fallback if getattr(governance, "fallback", None) else None
 

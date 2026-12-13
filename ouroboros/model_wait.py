@@ -112,6 +112,8 @@ def model_wait_reason(error: Exception, *, caller_reason: bool = True) -> str:
     code = getattr(error, "code", "")
     if code in {"auth_required", "subscription_window_exhausted"}:
         return "auth" if code == "auth_required" else "quota"
+    if (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted":
+        return "quota"
     if code == "connection_unavailable":  # the route's connection is gone or disabled: typed, $0, owner's call
         return "connection_unavailable"
     problem = getattr(error, "problem", None)
@@ -164,11 +166,22 @@ class RoundQuotaAttempt:
             self.record["attempt_ids"] = self.previous_ids
 
 
-def _confirmed_resource_refusal(error: Exception) -> bool:
+def _confirmed_resource_refusal(error: Exception, *, model: str = "", use_local: bool = False) -> bool:
     from ouroboros.llm_claudexor import ClaudexorModelError
 
     capture = getattr(error, "physical_attempt_capture", None)
-    return isinstance(error, ClaudexorModelError) and getattr(capture, "state", None) in {"released", "settled"}
+    state = getattr(capture, "state", None)
+    if isinstance(error, ClaudexorModelError):
+        return state in {"released", "settled"}
+    # HTTP can conclusively refuse generation without telling the ledger its price.
+    # An unresolved bill is allowed only with that same received HTTP refusal,
+    # never a timeout, interrupted stream, or unsent/late dispatch.
+    return bool(model and not use_local and state in {"settled", "unresolved"} and capture.attempt_id
+                and capture.provider == "openai-compatible" and capture.model == model
+                and capture.provider_status_code == 429
+                and getattr(getattr(error, "response", None), "status_code", None) == 429
+                and not (getattr(error, "stream_incomplete", False) or getattr(error, "receiver_abandoned", False))
+                and (getattr(error, "kimi_code_refusal", None) or (None,))[0] == "subscription_window_exhausted")
 
 
 @dataclass
@@ -1026,8 +1039,9 @@ class TaskModelWait:
         """Hold this call's live stack; metadata checks never generate an answer."""
         from ouroboros import config
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        from ouroboros.kimi_code import PROFILE
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
-        from ouroboros.provider_connections import api_connection_for_model
+        from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
         from ouroboros.route_choice import (
             CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, apply_wait_rebind, wait_watch_change, wait_watch_entry,
@@ -1041,6 +1055,7 @@ class TaskModelWait:
             round_wake=owner_model_wake, after_fallback_walk=after_fallback_walk,
         )
         conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
+        member = model_connection_profile(kwargs["model"], use_local=bool(kwargs.get("use_local"))) == PROFILE
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
@@ -1064,7 +1079,9 @@ class TaskModelWait:
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
-               **({"connection": conn_id} if conn_id else {}),
+               **({"connection": conn_id} if conn_id else {}), **({"connection_profile": PROFILE} if member else {}),
+               **({"refusal_code": "subscription_window_exhausted"} if member and _confirmed_resource_refusal(
+                   error, model=kwargs["model"], use_local=bool(kwargs.get("use_local"))) else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
@@ -1442,7 +1459,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             error.task_resource_wait_reason = classified
         reason = model_wait_reason(error)
         if not (context and not context.closed and values.get("model_role") and reason
-                and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(error))):
+                and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(
+                    error, model=values.get("model", ""), use_local=values.get("use_local", False)))):
             return False
         if getattr(current_usage_scope(), "review_skill", "") and reason in {"auth", "connection_unavailable"}:
             return False  # the skill seat keeps a sign-in or connection refusal; its lifecycle job never parks

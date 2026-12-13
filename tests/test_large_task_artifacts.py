@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from ouroboros import artifacts
+from ouroboros import artifact_storage, artifacts
 from tests._store_shared import read_result, result_signature
 from tests._workspace_git import git_repository
 
@@ -99,8 +99,8 @@ def test_source_replacement_keeps_previous_destination(tmp_path, monkeypatch, re
         except OSError:
             pytest.skip("symlinks unavailable")
         source = link
-    monkeypatch.setattr(artifacts, "clone_file", lambda *a: False)  # the streamed path is what this proves
-    original_stream = artifacts.stream_artifact_file
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *a: False)  # the streamed path is what this proves
+    original_stream = artifact_storage.stream_artifact_file
     replacement_refusals = []
 
     def replaced_during_copy(path, sink=None, **kwargs):
@@ -118,7 +118,7 @@ def test_source_replacement_keeps_previous_destination(tmp_path, monkeypatch, re
                 return sink.write(chunk)
         return original_stream(path, ReplacingSink(), **kwargs)
 
-    monkeypatch.setattr(artifacts, "stream_artifact_file", replaced_during_copy)
+    monkeypatch.setattr(artifact_storage, "stream_artifact_file", replaced_during_copy)
     with pytest.raises(OSError) as caught:
         artifacts.copy_artifact_file(source, target)
     if replacement_refusals:

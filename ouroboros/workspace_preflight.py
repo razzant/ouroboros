@@ -219,8 +219,12 @@ def package_downloads_root(data_root: Any) -> pathlib.Path:
 # The starting task's drive holds ownership records, never the physical scratch: nesting
 # safe_test beneath that long path breaks AF_UNIX consumers on macOS (PERSISTENCE).
 SESSION_SCRATCH_DIRNAME = "session_scratch_owners"
-# The typed limitation of a full-access start whose scratch could not be made: no grant was ever due.
-SCRATCH_UNAVAILABLE = "scratch_unavailable"
+# The typed limitations of a preparation that FAILED, with what each left its run without: at full access the scratch
+# alone (no grant was ever due), at workspace_write every folder its engine would have been granted.
+SCRATCH_UNAVAILABLE, SERVICE_DIRECTORIES_UNAVAILABLE = "scratch_unavailable", "service_directories_unavailable"
+PREPARATION_FAILURES = {SCRATCH_UNAVAILABLE: "a dedicated scratch directory",
+                        SERVICE_DIRECTORIES_UNAVAILABLE: ("the dedicated scratch directory and download-cache folders "
+                                                          "its engine would have been granted")}
 # Under the canonical root, ``<task_id>/<key>.json`` names each record's folder while its task may still
 # reuse the scratch; the custody pass releases it once that task is over (``release_finished_scratch``).
 OPEN_SCRATCH_DIR = pathlib.Path("state") / "session_scratch"
@@ -242,6 +246,13 @@ class ServiceDirectories(NamedTuple):
     roots: Tuple[str, ...] = ()
     scratch: str = ""
     limitation: str = ""
+
+
+def preparation_failure(limitation: Any) -> str:
+    """The bare code of a preparation that FAILED, from a typed limitation (its detail may name paths) or from a
+    recorded code; "" for a limitation that left nothing due, and for anything else."""
+    code = limitation.partition(":")[0] if isinstance(limitation, str) else ""
+    return code if code in PREPARATION_FAILURES else ""
 
 
 def _route_row(gateway: Any, route_id: str) -> Dict[str, Any]:
@@ -570,7 +581,7 @@ def session_service_directories(gateway: Any, route_id: str, *, access: str, mod
                    for name, _variable in (_CACHE_VARIABLES if granted else ())])
         scratch = _session_scratch(owner, execution, private)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        return ServiceDirectories(limitation=f"{'service_directories_unavailable' if granted else SCRATCH_UNAVAILABLE}: "
+        return ServiceDirectories(limitation=f"{SERVICE_DIRECTORIES_UNAVAILABLE if granted else SCRATCH_UNAVAILABLE}: "
                                              f"{type(exc).__name__}: {exc}")
     if holder is None:
         _note_open_scratch(data_root, task_id, key, owner)
@@ -645,17 +656,13 @@ def session_environment_facts(copy_root: Any, *, data_root: Any, body: bool = Fa
                               service: ServiceDirectories = ServiceDirectories(), remote: bool = False) -> str:
     """The PROJECT ENVIRONMENT facts of one writable session's private copy (#1775).
 
-    Facts, never commands or an install (owner 3B): the copy's own dependency files
-    by digest, whether an environment already exists there, the body's documented
-    bootstrap and own verification launcher by reference (a project without one is a
-    named gap), the shared download cache and what this host process's PATH resolves.
-    The session decides whether a check needs an environment; its native access and
-    PATH may differ. Executable environments stay private per copy; only downloads are
-    shared. A session whose ``write_root`` is a folder below the copy's root still reads
-    the root's dependency files, but its environment is disposable state outside every
-    Git working tree. ``service`` is what the host made for it outside the copy: its
-    disposable scratch, granted by its engine or owned at full access, is then the one such
-    place named, and a typed limitation is said as one. A fact that cannot be gathered is a
+    Facts, never commands or an install (owner 3B): the copy's own dependency files by
+    digest, whether an environment already exists there, the body's documented bootstrap
+    and verification launcher by reference (a project without one is a named gap), the
+    download cache and the host process's PATH tools. A session whose ``write_root`` is a
+    folder below the copy's root still reads the root's dependency files, but keeps its
+    environment outside every Git working tree. ``service`` is what the host made for it
+    outside the copy (``session_service_facts``). A fact that cannot be gathered is a
     named gap, never a reason the session does not start.
     """
     try:
@@ -663,10 +670,10 @@ def session_environment_facts(copy_root: Any, *, data_root: Any, body: bool = Fa
                                   pathlib.Path(write_root if write_root is not None else copy_root), service, remote=remote)
     except Exception as exc:  # e.g. an unreadable folder in the copy
         logging.getLogger(__name__).warning("Session environment facts unavailable", exc_info=True)
-        granted = ("\n" + session_service_facts(service, data_root, remote=remote).rstrip("\n")) if service.scratch else ""
         return (f"\n\nPROJECT ENVIRONMENT facts unavailable ({type(exc).__name__}: {exc}); nothing was "
                 "installed for this session: read the copy's own files and report that gap rather than guess."
-                + granted)
+                + ("\n" + session_service_facts(service, data_root, remote=remote).rstrip("\n")
+                   if service.scratch or service.limitation else ""))
 
 
 def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environment_note: str,
@@ -674,8 +681,8 @@ def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environme
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME, scratch_fact
 
     if start.resolve() != root.resolve():  # started in a folder of its copy, it may write only there
-        environment_note = (f"outside every Git working tree, as disposable process state "
-                            f"({scratch_fact(granted=service.scratch, remote=remote)}), "
+        environment_note = ("outside every Git working tree, as disposable process state "
+                            "(follow this run's execution binding for temporary files), "
                             f"since this session writes only in {start}, a folder of the copy")
     files = _dependency_files(root)
     shown = "; ".join(f"{path} {digest}" for path, digest in files[:_LISTED_DEPENDENCY_FILES])
@@ -704,48 +711,55 @@ def _environment_facts(root: pathlib.Path, data_root: Any, body: bool, environme
 
 
 def session_service_facts(service: ServiceDirectories, data_root: Any, *, remote: bool = False) -> str:
-    """The lines naming what a writable session may write outside its copy: its engine's grant, the
-    scratch the host owns at full access, or the typed limitation, each scratch declared disposable
-    before use, then the shared download cache, by the very folders a grant permits. On a ``remote`` engine each
-    named folder is this run's own on the engine's host (``remote_workspace``: made empty, removed with the run's host
-    folder), so nothing there is called shared or durable."""
-    from ouroboros.delegate_start_instructions import DISPOSABLE_SCRATCH, scratch_fact
+    """What a writable session may write outside its copy: its engine's grant, the scratch the host owns at
+    full access, or the typed limitation, then the download cache this run reaches. A failed preparation is said
+    of the host, never of the engine, and names no second place: the run's instructions hold that rule. On a
+    ``remote`` engine each named folder is this run's own on that host, so none is called shared or durable."""
+    from ouroboros.delegate_start_instructions import DISPOSABLE_SCRATCH
+    from ouroboros.deployment_policy import DeploymentPolicyError
 
-    cache = package_downloads_root(data_root)
+    cache, failed = package_downloads_root(data_root), preparation_failure(service.limitation)
     caches = service.roots[1:] if service.roots else [str(cache / name) for name, _variable in _CACHE_VARIABLES]
-    links = "" if sys.platform == "darwin" else "; with it set UV_LINK_MODE=copy so no installed file is shared"
+    assigned = ", ".join(f"{variable}={path}" for (_name, variable), path in zip(_CACHE_VARIABLES, caches)) + (
+        "" if sys.platform == "darwin" else "; with it set UV_LINK_MODE=copy so no installed file is shared")
     held = (f"the scratch {service.scratch} for disposable process state (test temporaries, package-manager "
             f"temporaries through TMPDIR, build output and tool caches, a folder session's environment), "
             + ("this run's own folder on the engine's host, removed with its host folder and never captured."
                if remote else f"{DISPOSABLE_SCRATCH}."))
-    grant = (f"- Writes your engine grants this run outside this copy (execution.auxiliaryWritableRoots): {held} "
-             "The three download-cache folders are listed below.\n" if service.roots else
+    grant = (f"- Writes your engine grants this run outside this copy (execution.auxiliaryWritableRoots): {held}\n"
+             if service.roots else
              "- Outside this copy the host made this run's own scratch; no engine grant is sent, since full "
              f"access already reaches it: {held}\n" if service.scratch else
-             f"- Outside this copy: no disposable scratch could be made for this run ({service.limitation}); keep "
-             f"disposable process state outside every Git working tree ({scratch_fact(remote=remote)}), where nothing owns "
-             "or removes it, and report that gap.\n" if service.limitation.startswith(SCRATCH_UNAVAILABLE) else
-             f"- Writes outside this copy: your engine grants this run none ({service.limitation}), so your "
-             "harness may refuse the scratch and download cache named here; when a check needs one and it is "
-             "refused, report that limitation rather than widen access or work around it.\n"
+             f"- Outside this copy: no disposable scratch could be made for this run ({service.limitation}): follow "
+             "your instructions for temporary files, and report that gap.\n" if failed == SCRATCH_UNAVAILABLE else
+             "- Writes outside this copy: " + ("the host could not prepare the folders to grant this run" if failed else
+                                               "your engine grants this run none") + f" ({service.limitation}); if your "
+             "harness refuses one a check needs, report that limitation rather than widen access or work around it.\n"
              if service.limitation else "")
+    absent = "keep any tool caches in disposable scratch outside every Git working tree.\n"
     if remote:  # what a remote host holds for this run lives and goes with the run (HOST PATH MAP places it)
-        return (grant + ("- Download caches on the engine's host: this run's own folders, empty at start, removed with "
-                         "its host folder and never shared across sessions: "
-                         + ", ".join(f"{variable}={path}" for (_name, variable), path in zip(_CACHE_VARIABLES, caches))
-                         + f"{links}.\n" if service.roots else
-                         "- Download cache: the Ouroboros host's package-download cache is local to that computer and "
-                         "is not mounted on this remote engine; keep any tool caches in disposable scratch outside "
-                         "every Git working tree.\n"))
-    return (grant +
-            "- Shared download cache (Ouroboros-owned, shared across sessions; the one durable place outside "
+        return grant + ("- Download caches on the engine's host: this run's own folders, empty at start, removed with "
+                        f"its host folder and never shared across sessions: {assigned}.\n" if service.roots else
+                        "- Download cache: the Ouroboros host's package-download cache is local to that computer and "
+                        f"is not mounted on this remote engine; {absent}")
+    state = "present" if service.roots else "none was granted to this run"
+    try:  # a managed or unusable domain reaches only what it was granted, never this computer's cache
+        with contextlib.suppress(DeploymentPolicyError):
+            if not service.roots and not work_domain.managed():
+                state = "created on first use"
+                with contextlib.suppress(FileNotFoundError):
+                    state = "present" if stat.S_ISDIR(cache.stat().st_mode) else "not a directory"
+    except OSError as exc:
+        state = "not a directory" if isinstance(exc, NotADirectoryError) else f"not readable here: {type(exc).__name__}"
+    if state not in {"present", "created on first use"}:
+        return f"{grant}- Download cache: {state}; {absent}"
+    return (f"{grant}- Shared download cache (Ouroboros-owned, shared across sessions; the one durable place outside "
             "this copy your package manager may write, through it only; that manager locks it, and it is pruned "
             "only explicitly, with the package manager; never an environment or toolchain location; "
-            + ("granted to this run; " if service.roots else "your full access reaches it; " if service.scratch
+            + ("granted to this run; " if service.roots else
+               "your full access reaches it; " if service.scratch or failed == SCRATCH_UNAVAILABLE
                else "your harness may not permit writing it; ") +
-            f"{'present' if cache.is_dir() else 'created on first use'}): "
-            + ", ".join(f"{variable}={path}" for (_name, variable), path in zip(_CACHE_VARIABLES, caches))
-            + f"{links}.\n")
+            f"{state}): {assigned}.\n")
 
 
 def git_head_basis(root: pathlib.Path) -> Tuple[str, str]:

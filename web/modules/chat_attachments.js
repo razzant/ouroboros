@@ -425,7 +425,11 @@ function keptFrame(frame) {
     if (frame?.type !== 'chat' || typeof frame.content !== 'string' || !frame.client_message_id) return null;
     return { ...Object.fromEntries(KEPT_FRAME_KEYS.filter((key) => key in frame).map((key) => [key, frame[key]])),
         attachments: Array.from(Array.isArray(frame.attachments) ? frame.attachments : [], (item) => ({
-            filename: String(item?.filename || ''), display_name: String(item?.display_name || ''), mime: String(item?.mime || '') })) };
+            filename: String(item?.filename || ''), display_name: String(item?.display_name || ''), mime: String(item?.mime || '') })),
+        // The model shown at the first Send stays this message's: Send again never names a later one.
+        ...(typeof frame.attachment_recipient?.model === 'string' ? { attachment_recipient: {
+            model: frame.attachment_recipient.model, use_local: frame.attachment_recipient.use_local === true,
+            witness: String(frame.attachment_recipient.witness || '') } } : {}) };
 }
 
 /**

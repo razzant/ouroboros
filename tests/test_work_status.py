@@ -1515,11 +1515,11 @@ def test_a_sentence_its_facts_do_not_rebuild_is_said_whole_and_offers_nothing(ch
 
 
 def test_a_technical_pause_is_said_in_the_hosts_words_only():
-    """Each of the seven sentences a pause for an unreadable record says is offered whole, under the window's own text
+    """Each known technical pause sentence is offered whole, under the window's own text
     key; any other words recorded there may be someone's, so the short sentence stands for them."""
     from ouroboros import pause_notices as notices
 
-    assert len(notices.AUTHORITY_WAIT_TEXTS) == 7
+    assert len(notices.AUTHORITY_WAIT_TEXTS) == 8
     for text in notices.AUTHORITY_WAIT_TEXTS:
         assert ws._reason_parts({"code": "technical_pause", "text": text}) == {"text": text}
     said, = ws.said_works({"works_complete": True, "works": [

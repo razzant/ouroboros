@@ -164,8 +164,15 @@ def test_readme_documents_packaged_cli_installer_and_locked_source_env():
     assert "./Ouroboros/bin/install-ouroboros-cli" in readme
     assert r"Ouroboros\bin\install-ouroboros-cli.cmd" in readme
     assert "uv sync --locked --extra browser --group dev" in readme
-    assert "https://astral.sh/uv/0.12.1/install.sh" in readme
-    assert "https://astral.sh/uv/0.12.1/install.ps1" in readme
+    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    uv_pin = re.search(r'^required-version = "==([^"]+)"$', pyproject, re.MULTILINE)
+    assert uv_pin is not None, "pyproject.toml must pin uv to an exact version"
+    installer_url = f"https://astral.sh/uv/{uv_pin.group(1)}"
+    for path in ("README.md", "docs/install/index.html", "site/install/index.html"):
+        guide = (REPO / path).read_text(encoding="utf-8")
+        assert "git clone --branch ouroboros https://github.com/razzant/ouroboros.git" in guide
+        assert f"{installer_url}/install.sh" in guide
+        assert f"{installer_url}/install.ps1" in guide
     assert "ouroboros run --start \"2+2?\"" in readme
 
 
@@ -302,14 +309,19 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     LLM supervisor is the only gate for MCP/extension tools, so it needs the
     exact names). It must equal ``PROTECTED_RUNTIME_PATHS`` plus the
     ``ouroboros/contracts/`` prefix — a drifted list silently stops protecting
-    whatever was added to the policy module."""
+    whatever was added to the policy module. The marker is the rule's scope:
+    the names are protected only under the folders the host states as
+    Ouroboros's own repository (``safety_evidence.OWN_REPOSITORY``). Without
+    that scope the Supervisor read a project's ``.github/workflows/ci.yml`` as
+    protected."""
     from ouroboros.runtime_mode_policy import (
         PROTECTED_RUNTIME_PATH_PREFIXES,
         PROTECTED_RUNTIME_PATHS,
     )
+    from ouroboros.safety_evidence import OWN_REPOSITORY
 
     safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
-    marker = "(`PROTECTED_RUNTIME_PATHS` and prefix in `ouroboros/runtime_mode_policy.py`):"
+    marker = f"modifying a protected path under `work.{OWN_REPOSITORY}`:"
     start = safety_md.find(marker)
     assert start != -1, "SAFETY.md lost its protected-path mirror sentence"
     sentence = safety_md[start + len(marker):].split("\n", 1)[0].split("`. ", 1)[0]  # the list ends its sentence

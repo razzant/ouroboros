@@ -20,6 +20,7 @@ from tests._silence_reaper_support import historical_successor
 from tests.test_context_reclaim_materializer import _request
 from tests.test_context_source_view import _prefix, _tool
 from tests.test_root_effort_ingress import _pool_ready
+from tests._source_store_helpers import delete_source
 
 
 @pytest.mark.parametrize(("place", "saved"), [("main", "unreadable"), ("main", "missing"), ("room", "unreadable"),
@@ -104,7 +105,7 @@ def test_a_restarted_helper_s_first_request_carries_its_held_owner_row_once(tmp_
     if saved == "unreadable":  # the selected frozen source is damaged after selection; its locator stays as selected
         from ouroboros import task_source_store as tss
         rel = str(retry["_working_recovery"]["source_ref"]["path"])
-        tss.delete_source(root, task_id, rel)
+        delete_source(root, task_id, rel)
         tss.put_source(root, task_id, rel, b"{}", category="context_checkpoints", source_id="torn")
     agent, ctx, composed = boot(retry)
     assert visible(composed).count(words) == int(place == "room")  # the composer reads a room's row, never a Main row
@@ -192,7 +193,7 @@ def test_real_new_id_startup_reads_advertised_and_materialized_old_sources_and_o
         child = f.root / "task_drives" / f.old
         child.mkdir(parents=True)
         tss.put_source(child, f.old, ref["path"], expected, category="context_checkpoints", source_id="retained")
-        tss.delete_source(f.root, f.old, ref["path"])
+        delete_source(f.root, f.old, ref["path"])
     assert read_actor_source_bytes(f.ctx.drive_root, f.ctx.task_id, ref) == expected
     advertised = f.tools.execute("read_file", ref["read"]["arguments"])
     assert "Exact previous result" in advertised and "NOT_FOUND" not in advertised
@@ -217,16 +218,16 @@ def test_own_source_wins_and_wrong_or_corrupt_predecessor_is_not_replaced(restor
     assert isinstance(expected, bytes)
     with pytest.raises(ValueError, match="sha256"):
         read_actor_source_bytes(f.root, f.ctx.task_id, {**ref, "sha256": "0" * 64})
-    tss.delete_source(f.root, f.old, ref["path"])
+    delete_source(f.root, f.old, ref["path"])
     tss.put_source(f.root, f.old, ref["path"], b"Corrupt previous source", category="context_checkpoints", source_id="bad")
     with pytest.raises(ValueError):
         read_actor_source_bytes(f.root, f.ctx.task_id, ref)
     assert "READ_FILE_ERROR" in f.tools.execute("read_file", ref["read"]["arguments"])
-    tss.delete_source(f.root, f.old, ref["path"])
+    delete_source(f.root, f.old, ref["path"])
     tss.put_source(f.root, f.old, ref["path"], expected, category="context_checkpoints", source_id="restored")
     assert tss.get_source_bytes(f.root, f.ctx.task_id, ref["path"]) is None  # the source this test introduces is not already there
     tss.put_source(f.root, f.ctx.task_id, ref["path"], expected, category="context_checkpoints", source_id="own")
-    tss.delete_source(f.root, f.old, ref["path"])
+    delete_source(f.root, f.old, ref["path"])
     tss.put_source(f.root, f.old, ref["path"], b"The current source must win over this corrupt predecessor", category="context_checkpoints", source_id="bad2")
     assert read_actor_source_bytes(f.root, f.ctx.task_id, ref) == expected
     assert "Exact previous result" in f.tools.execute("read_file", ref["read"]["arguments"])

@@ -237,6 +237,7 @@ class _FakeOpenAI:
 
     def __init__(self, **kwargs: Any) -> None:
         http_client = kwargs.get("http_client")
+        self._client = http_client
         # Direct OpenAI construction reconciles the SDK's header map with the resolved account.
         self._custom_headers = dict(kwargs.get("default_headers") or {})
         self.observed = {
@@ -269,6 +270,7 @@ class _FakeHttpxClient:
 
     def __init__(self, **kwargs: Any) -> None:
         timeout = kwargs.get("timeout")
+        self.follow_redirects = kwargs.get("follow_redirects", False)  # httpx's own default
         self.observed = {
             "trust_env": kwargs.get("trust_env"),
             "mounts": kwargs.get("mounts"),

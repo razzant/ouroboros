@@ -2,7 +2,7 @@
 
 A model name is not evidence. Whether a route accepts image input is a fact about
 the exact resolved route (provider, endpoint, API surface, routing options and the
-key or account that read it; OpenRouter's catalog is public), recorded only from a
+key or account that read it; only OpenRouter's public API catalog is shared by every key), recorded only from a
 catalog Ouroboros already reads (OpenRouter and compatible task-start ``/models``;
 saved picker discovery for compatible, Anthropic and DeepSeek) and valid for 24
 hours from that response. No record means unknown: send pixels. Claudexor reads its
@@ -37,6 +37,8 @@ through this projection but do not recover a first refusal themselves.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -76,6 +78,23 @@ _IMAGE_TYPES = frozenset({"image_url", "image"})
 _OFF_MARKER = "[image omitted: the image-input mode is Off]"
 # A documented field present in a shape this parser does not read.
 _MALFORMED = object()
+_start_captions = ContextVar("local_start_captions", default=None)
+
+
+@contextmanager
+def retain_start_captions(memo):
+    """Keep image preparation, including a failed caption, across unsent Nano form choices only."""
+    token = _start_captions.set(memo)
+    try:
+        yield
+    finally:
+        _start_captions.reset(token)
+
+
+def clear_start_captions():
+    """A different attempt can buy a caption again; the task's ordinary success memo is untouched."""
+    if (memo := _start_captions.get()) is not None:
+        memo.clear()
 
 
 def _vision_finalization_reserve() -> float:
@@ -152,19 +171,42 @@ def image_input_from_row(row: Any) -> Optional[bool]:
     return verdicts.pop() if len(verdicts) == 1 else None
 
 
+# The input kinds of an attached original (``tools/vision_media``) as a catalog's modality list names them.
+_MEDIA_INPUTS = ("video", "audio", "file")
+
+
+def media_input_from_row(row: Any) -> Optional[List[str]]:
+    """The video, audio and file inputs one catalog row's complete modality list states, else None (unknown).
+
+    The same strictness as ``image_input_from_row``: only a complete list counts, and two lists that disagree
+    leave the row unknown."""
+    if not isinstance(row, dict) or not isinstance(row.get("architecture") or {}, dict):
+        return None
+    stated = {tuple(sorted(kind for kind in _MEDIA_INPUTS if kind in {str(item).strip().lower() for item in value}))
+              for value in (row.get("input_modalities"), (row.get("architecture") or {}).get("input_modalities"))
+              if image_input_from_modalities(value) is not None}
+    return list(stated.pop()) if len(stated) == 1 else None
+
+
 def image_route_scope(target: Mapping[str, Any], *, catalog: bool = True) -> str:
     """Key of the image facts of one resolved route, or "" when its scope is unknown.
 
     Provider, endpoint (its path's case kept), API surface, routing options and identity: a carried
-    subscription account, else a digest of the route's API key, never the key. OpenRouter's catalog
-    is public, so its ``catalog`` facts serve every key and connection; a refusal (``catalog=False``)
-    keeps both. The model is a record member: one response observes every model of its endpoint.
+    subscription account, else a digest of the route's API key, never the key. OpenRouter's public API
+    catalog is one statement for every key and connection that reads it (``is_public_openrouter_api``);
+    another endpoint of that kind may answer each key differently, so there the key counts, as for any
+    compatible endpoint. A refusal (``catalog=False``) keeps both. The model is a record member: one
+    response observes every model of its endpoint.
     """
     provider = str(target.get("provider") or "").strip().lower()
-    endpoint = urlsplit(str(target.get("base_url") or "").strip().rstrip("/"))
+    base = str(target.get("base_url") or "").strip()
+    endpoint = urlsplit(base.rstrip("/"))
     if not provider or not endpoint.geturl():
         return ""
-    key = "" if catalog and provider == "openrouter" else str(target.get("api_key") or "")
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
+
+    shared = catalog and provider == "openrouter" and is_public_openrouter_api(base)
+    key = "" if shared else str(target.get("api_key") or "")
     routing: Dict[str, Any] = {}
     if provider == "openrouter":
         from ouroboros.llm_routing import _resolve_or_provider
@@ -191,15 +233,19 @@ def record_catalog_image_input(provider: str, base_url: str, rows: Any, *, sourc
         if not key:
             return
         statements: Dict[str, bool] = {}
+        inputs: Dict[str, List[str]] = {}
         for row in rows if isinstance(rows, list) else []:
             model = str(row.get("id") or row.get("name") or "") if isinstance(row, dict) else ""
             verdict = image_input_from_row(row)
             if model and verdict is not None:
                 statements[model] = verdict
+            kinds = media_input_from_row(row)
+            if model and kinds is not None:
+                inputs[model] = kinds
         from ouroboros import capability_evidence as evidence
 
         evidence._store_evidence(evidence.canonical_evidence_root(), EVIDENCE_NAMESPACE, key, {
-            "source": source, "observed_at": utc_now_iso(), "models": statements,
+            "source": source, "observed_at": utc_now_iso(), "models": statements, "media": inputs,
         })
     except Exception:
         log.debug("image-input evidence write failed", exc_info=True)
@@ -214,6 +260,54 @@ class ImageInputEvidence:
     observed_at: str = ""
 
 
+def catalog_states_media(provider: str, base_url: str) -> bool:
+    """Whether a live read of this version stated the video, audio and file inputs of this catalog route, and its
+    statement is fresh (``_EVIDENCE_FRESH_SEC``). False for no record, an expired one or one written before
+    the ``media`` statements existed: such a record answers a media question "unknown" until a read replaces it."""
+    try:
+        from ouroboros import capability_evidence as evidence
+
+        key = image_route_scope({"provider": provider, "base_url": base_url})
+        record = ((evidence._read(evidence.canonical_evidence_root()).get(EVIDENCE_NAMESPACE) or {}).get(key)
+                  if key else None)
+        return bool(isinstance(record, dict) and "media" in record
+                    and evidence._age_seconds(str(record.get("observed_at") or "")) <= _EVIDENCE_FRESH_SEC)
+    except Exception:
+        log.debug("media-input evidence unreadable; the catalog is observed again", exc_info=True)
+        return False
+
+
+def _fresh_route_record(model: str) -> Tuple[Dict[str, Any], str]:
+    """The fresh catalog record of the exact API route ``model`` resolves to and its resolved model, else ``({}, "")``."""
+    name = str(model or "").strip()
+    if not name or provider_for_model(name, use_local=False) == "claudexor":
+        return {}, ""
+    from ouroboros import capability_evidence as evidence
+    from ouroboros.llm import LLMClient
+
+    target = LLMClient()._resolve_remote_target(name)
+    key = image_route_scope(target)
+    record = ((evidence._read(evidence.canonical_evidence_root()).get(EVIDENCE_NAMESPACE) or {}).get(key)
+              if key else None)
+    if not isinstance(record, dict) or evidence._age_seconds(str(record.get("observed_at") or "")) > _EVIDENCE_FRESH_SEC:
+        return {}, ""
+    return record, str(target.get("resolved_model") or "")
+
+
+def route_media_input(model: str, kind: str) -> ImageInputEvidence:
+    """Whether the fresh catalog of ``model``'s exact API route lists ``kind`` (video, audio or file) input; unknown
+    without one. Unlike an image, an unknown never sends the original into the conversation (``tools/vision_media``)."""
+    try:
+        record, resolved = _fresh_route_record(model)
+        kinds = (record.get("media") or {}).get(resolved) if record else None
+        if not isinstance(kinds, list):
+            return ImageInputEvidence()
+        return ImageInputEvidence(kind in kinds, str(record.get("source") or ""), str(record.get("observed_at") or ""))
+    except Exception:
+        log.debug("media-input evidence read failed; the route stays unknown", exc_info=True)
+        return ImageInputEvidence()
+
+
 def route_image_input(model: str) -> ImageInputEvidence:
     """The fresh catalog statement for the exact API route ``model`` resolves to, else unknown.
 
@@ -222,24 +316,12 @@ def route_image_input(model: str) -> ImageInputEvidence:
     process recorded under the canonical root. Claudexor routes answer from their account
     catalog instead; a local lane has no catalog and is not asked.
     """
-    name = str(model or "").strip()
-    if not name or provider_for_model(name, use_local=False) == "claudexor":
-        return ImageInputEvidence()
     try:
-        from ouroboros import capability_evidence as evidence
-        from ouroboros.llm import LLMClient
-
-        target = LLMClient()._resolve_remote_target(name)
-        key = image_route_scope(target)
-        records = evidence._read(evidence.canonical_evidence_root()).get(EVIDENCE_NAMESPACE) or {}
-        record = records.get(key) if key else None
-        if not isinstance(record, dict):
+        record, resolved = _fresh_route_record(model)
+        verdict = (record.get("models") or {}).get(resolved) if record else None
+        if not isinstance(verdict, bool):
             return ImageInputEvidence()
-        verdict = (record.get("models") or {}).get(str(target.get("resolved_model") or ""))
-        observed_at = str(record.get("observed_at") or "")
-        if not isinstance(verdict, bool) or evidence._age_seconds(observed_at) > _EVIDENCE_FRESH_SEC:
-            return ImageInputEvidence()
-        return ImageInputEvidence(verdict, str(record.get("source") or ""), observed_at)
+        return ImageInputEvidence(verdict, str(record.get("source") or ""), str(record.get("observed_at") or ""))
     except Exception:
         log.debug("image-input evidence read failed; the route stays unknown", exc_info=True)
         return ImageInputEvidence()
@@ -792,6 +874,10 @@ def _usable_existing_caption(value: str) -> str:
 def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, reason: str,
                        refusal: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
     """A caption (or a truthful marker) in place of the image; ``refusal`` also names the route's refusal."""
+    memo = _start_captions.get() if routing.use_local and refusal is None else None
+    key = (id(block), routing.model, routing.model_role, routing.cached_captions_only)
+    if memo is not None and key in memo:
+        return memo[key][1]
     existing = _usable_existing_caption(str(block.get("_caption") or ""))
     caption, failure = (existing, "") if existing else _caption_for_block(
         block,
@@ -809,11 +895,15 @@ def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, rea
         if failure:
             return f"[image omitted: {reason}; its caption failed: {failure}]", 'caption_failed'
     if caption:
-        return f"[image caption: {caption}]", 'caption'
-    if failure:
+        result = f"[image caption: {caption}]", 'caption'
+    elif failure:
         # A failure is reported as one, never presented as a caption.
-        return f"[image caption unavailable: {failure}]", 'caption_failed'
-    return f"[image omitted: {reason}; no caption route is available]", 'caption_unavailable'
+        result = f"[image caption unavailable: {failure}]", 'caption_failed'
+    else:
+        result = f"[image omitted: {reason}; no caption route is available]", 'caption_unavailable'
+    if memo is not None:
+        memo[key] = (block, result)  # hold the source block's identity, not just its recyclable id
+    return result
 
 
 def _lane_marker(lane: str, block: Dict[str, Any]) -> str:
@@ -883,6 +973,20 @@ def withhold_images(messages: List[Dict[str, Any]], error: BaseException, *,
     return _rewrite(messages, lambda _block: (marker, 'preparation_failed'))
 
 
+def priced_as_sent(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` as a send of them would carry their images where that projection asks no model and no route:
+    the Off mode's marker, ``_project``'s one such branch. ``messages`` itself under every other mode, whose
+    projection may caption (a model call) or prepare pixels, so a size check prices the canonical image there.
+
+    For a host check sizing a request it has not built (``context_renewal``): the estimator prices an image block
+    at the proxy of its pixels (``context_budget.IMAGE_BLOCK_CHAR_EQUIVALENT``), which no send under this mode
+    carries, and a request is admitted on what it carries.
+    """
+    if not _has_image(messages) or get_image_input_mode() != "off":
+        return messages
+    return _rewrite(messages, lambda _block: _OFF_MARKER)  # the same words, with no projection note to keep
+
+
 def prepare_messages_for_send(
     messages: List[Dict[str, Any]],
     *,
@@ -893,8 +997,15 @@ def prepare_messages_for_send(
 
     Returns ``messages`` itself when every image goes as pixels. ``purpose`` is
     "main" (the owner's image mode applies), "vlm" or "caption" (an explicitly
-    named model: pixels, never a caption, so a caption cannot recurse).
+    named model: pixels, never a caption, so a caption cannot recurse). A Main send
+    first reads back each attached video, audio or PDF original when it is the route that
+    original was attached for and takes it, as the conversation decided it before
+    (``tools/vision_media.project_media_originals``).
     """
+    if purpose == "main":
+        from ouroboros.tools.vision_media import project_media_originals
+
+        messages = project_media_originals(messages, routing.model, routing.use_local, routing.accumulated_usage)
     if not _has_image(messages):
         return messages
     try:
@@ -905,6 +1016,14 @@ def prepare_messages_for_send(
         propagate_model_error(error)
         log.warning("image projection failed; images withheld per the image mode", exc_info=True)
         return withhold_images(messages, error, purpose=purpose)
+
+
+def withhold_media_for_fit(usage: Dict[str, Any], refused: Any) -> str:
+    """The size recovery's first step when the refused Main copy's inline originals explain its excess
+    (``tools/vision_media.withhold_for_fit``): its name, else ""."""
+    from ouroboros.tools.vision_media import MEDIA_FIT_STEP, withhold_for_fit
+
+    return MEDIA_FIT_STEP if withhold_for_fit(usage, refused) else ""
 
 
 # --- The one same-round retry after a Main image refusal ------------------------

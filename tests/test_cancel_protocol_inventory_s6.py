@@ -77,6 +77,10 @@ TERMINAL_WRITERS = {
     # worker's exception boundary and the conversation lane's) is that task's typed failed terminal, nothing spent;
     # its projector never replaces a row that is already truly terminal.
     ('ouroboros/deployment_extensions.py::record_held_task', 'STATUS_FAILED'): 'terminal',
+    # A call that failed before its voice started keeps that one attempt's typed failed
+    # terminal, written under the same intent -> result order as Stop: a Stop that won
+    # stays cancelled, and a row already truly terminal is never replaced.
+    ('ouroboros/presence_recovery.py::record_call_start_failure', 'STATUS_FAILED'): 'terminal',
     ('ouroboros/agent_task_pipeline.py::_store_task_result', 'status'): 'dynamic',
     ('ouroboros/delegate_terminal.py::record_terminal_reconciliation', 'str(existing.get("status") or STATUS_RUNNING)'): 'dynamic',
     # Foreign-root disclosure preserves CURRENT status and pointers under the

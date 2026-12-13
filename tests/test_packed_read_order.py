@@ -7,12 +7,12 @@ from collections import deque
 
 import pytest
 
-from ouroboros import evidence_packer as packer
 from ouroboros import evidence_packs as packs
 from ouroboros import headless, observability as obs
 from ouroboros.evidence_part_cache import PartCache
 from ouroboros import source_retention
 from ouroboros.task_results import write_task_result
+from tests import _legacy_packs as legacy
 from tests._packed_read_probe import count_decoding, count_packed_reads, release_pack_readers
 from tests.test_evidence_packs import _blob
 
@@ -38,8 +38,9 @@ def _packed_task(root, task="packed-walk"):
         body = hashlib.sha256(str(index).encode()).hexdigest() * (900 - 30 * index)
         calls.append(obs.persist_call(child, task_id=task, call_id=f"call_{index:02d}", call_type="tool_call",
                                       payload={"result": body}))
+    legacy.as_an_earlier_body_wrote_it(child)  # the bodies an earlier body packed
     write_task_result(child, task, "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(child)["packed"] == 1
+    assert legacy.pack_settled(child)["packed"] == 1
     assert not any((child / "observability" / "blobs").glob("*.gz"))
     return task, child, calls
 
@@ -150,8 +151,9 @@ def test_views_reassembled_after_the_sweep_decode_each_shared_part_once(root, tm
     settled = [{"role": "user", "content": f"Shared turn {index} " + "x" * 2000} for index in range(MEMBERS)]
     view = {"messages": settled}
     obs.persist_call(root, task_id="settled", call_id="llm_1_request", call_type="llm_request", payload=view)
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     write_task_result(root, "settled", "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(root)["packed"] == 1
+    assert legacy.pack_settled(root)["packed"] == 1
     task = "promoted"
     child = headless.prepare_task_drive(root, task, "empty")
     views = [{"messages": [*settled, {"role": "user", "content": f"Question {index}"}]} for index in range(8)]
@@ -201,8 +203,9 @@ def test_a_carrier_claiming_another_size_is_checked_by_its_own_read(root, tmp_pa
                              payload={"source_ref": wrong})
     namer_ref = obs.read_call_manifest_ref(child, namer["manifest_ref"], task_id=task)["full_payload_ref"]
     assert obs.read_blob_ref(child, namer_ref) == {"source_ref": wrong}
+    legacy.as_an_earlier_body_wrote_it(child)  # the bodies an earlier body packed
     write_task_result(child, task, "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(child)["packed"] == 1
+    assert legacy.pack_settled(child)["packed"] == 1
     state = _walk(root, child, task)
     assert [fact.get("size") for fact in state["unavailable_refs"]] == [wrong["size"]], state
     assert json.loads(packs.blob_bytes(root, {**ref, "path": ""})) == {"result": "y" * 4000}
@@ -220,8 +223,9 @@ def test_members_sharing_an_offset_are_each_read_as_themselves(root, tmp_path):
                             payload={"source_ref": empty}, manifest={"empty_ref": empty})
     payload = obs.read_call_manifest_ref(child, call["manifest_ref"], task_id=task)["full_payload_ref"]
     assert obs.read_blob_ref(child, payload) == {"source_ref": empty}
+    legacy.as_an_earlier_body_wrote_it(child)  # the bodies an earlier body packed
     write_task_result(child, task, "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(child)["packed"] == 1
+    assert legacy.pack_settled(child)["packed"] == 1
     _path, sidecar = next(iter(packs.list_sidecars(child)))
     offsets = {(member["sha256"], member["kind"]): member["offset"] for member in sidecar["members"]}
     assert offsets[(empty["sha256"], "txt")] == offsets[(payload["sha256"], "json")], sidecar["members"]
@@ -244,8 +248,9 @@ def test_a_response_two_carriers_read_apart_is_counted_once_by_the_part_cache(ro
     the walk's part cache. The second offer replaces the first: the cache's bound keeps counting its real bytes."""
     settled = obs.persist_call(root, task_id="settled", call_id="call_00", call_type="tool_call",
                                payload={"answer": "z" * 3000})
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     write_task_result(root, "settled", "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(root)["packed"] == 1
+    assert legacy.pack_settled(root)["packed"] == 1
     ref = obs.read_call_manifest_ref(root, settled["manifest_ref"], task_id="settled")["full_payload_ref"]
     task = "two-carriers"
     child = headless.prepare_task_drive(root, task, "empty")
@@ -267,7 +272,7 @@ def test_a_response_two_carriers_read_apart_is_counted_once_by_the_part_cache(ro
 
 
 def test_a_held_catalog_neither_stalls_nor_disorders_a_walk_over_its_own_packed_members(root, tmp_path, monkeypatch):
-    """The packer may hold the packs catalog's lock while a walk runs. The ordering hint never waits for it, and it
+    """Another process may hold the packs catalog's lock while a walk runs. The ordering hint never waits for it, and it
     and the reads of a task's own packed members name that task, so its own sidecars answer them: the walk keeps its
     one forward pass over the pack, verifies and retains every member, and no request for the lock asks to wait."""
     import threading
@@ -313,8 +318,9 @@ def test_bytes_beside_their_producer_are_read_there_before_the_canonical_catalog
     asked by the ordering hint and the destination's proof (``_blob``: only the parent's own bytes prove it holds
     them), neither of which waits for it, never by the read."""
     obs.persist_call(root, task_id="settled", call_id="call_00", call_type="tool_call", payload={"answer": "packed"})
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     write_task_result(root, "settled", "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(root)["packed"] == 1  # the canonical root has packs and a catalog
+    assert legacy.pack_settled(root)["packed"] == 1  # the canonical root has packs and a catalog
     task = "beside"
     child = headless.prepare_task_drive(root, task, "empty")
     loose = _blob(child, json.dumps({"result": "only beside the producer " + "z" * 600}).encode())
@@ -359,8 +365,9 @@ def test_a_root_that_cannot_answer_now_leaves_the_order_hint_to_the_next_root(ro
     from ouroboros import store
 
     obs.persist_call(root, task_id="settled", call_id="call_00", call_type="tool_call", payload={"answer": "packed"})
+    legacy.as_an_earlier_body_wrote_it(root)  # the bodies an earlier body packed
     write_task_result(root, "settled", "completed", result="saved answer", artifact_status="ready")
-    assert packer.run_pass(root)["packed"] == 1  # the parent has packs and a catalog
+    assert legacy.pack_settled(root)["packed"] == 1  # the parent has packs and a catalog
     task, child, _calls = _packed_task(root)
     _path, sidecar = next(iter(packs.list_sidecars(child)))
     member = next(item for item in sidecar["members"] if item["kind"] == "json")
@@ -384,9 +391,7 @@ def test_a_root_that_cannot_answer_now_leaves_the_order_hint_to_the_next_root(ro
     finally:
         release.set()
         holder.join(10)
-    copy = obs.write_blob_bytes(root, packs.blob_bytes(child, {**ref, "encoding": "gzip"}, task_id=task))
-    pack, copied = packs.write_pack(root, "parent-copy", 1, [{**ref, "source": pathlib.Path(copy["path"])}])
-    packs.ensure_index(root)  # the pass's one rebuild, before its writer (``index_upsert``)
-    packs.index_upsert(root, pack, copied)
-    pathlib.Path(copy["path"]).unlink()
+    raw = packs.blob_bytes(child, {**ref, "encoding": "gzip"}, task_id=task)
+    pack, copied = legacy.write_pack(root, "parent-copy", 1, [legacy.member(raw)])
+    legacy.index(root, pack, copied)  # the parent's packed copy, indexed beside its other packs; no loose copy left
     assert walk._position(node) == (str(pack), int(copied["members"][0]["offset"]))

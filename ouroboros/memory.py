@@ -136,6 +136,18 @@ def chat_history_period(filters: Mapping[str, str]) -> Optional[Callable[[Any], 
     return in_period
 
 
+def _chat_history_text(entry: Mapping[str, Any], root: pathlib.Path | None) -> str:
+    from ouroboros.dialogue_provenance import dialogue_text, row_author
+    from ouroboros.host_notice import project_notice_skill
+
+    text = dialogue_text(entry) if root is None else dialogue_text(entry, root=root)
+    if not project_notice_skill(entry):
+        return text
+    from ouroboros.chat_chain import format_address, row_address
+
+    return f"[{row_author(entry)['label']}; {format_address(row_address(entry))}] {text}"
+
+
 def chat_history_filter(
     filters: Mapping[str, str], search: str, *, root: pathlib.Path | None = None,
     matched_card_text: dict[int, str] | None = None,
@@ -151,9 +163,7 @@ def chat_history_filter(
     def text_matches(entry: Mapping[str, Any]) -> bool:
         if not search_lower:
             return True
-        from ouroboros.dialogue_provenance import dialogue_text
-
-        text = dialogue_text(entry) if root is None else dialogue_text(entry, root=root)
+        text = _chat_history_text(entry, root)
         if search_lower not in text.lower():
             return False
         if matched_card_text is not None and entry.get("card_press"):
@@ -481,11 +491,14 @@ class Memory:
                     pass
 
     @staticmethod
-    def _read_scratchpad_blocks_unlocked(bp: pathlib.Path) -> List[Dict[str, Any]]:
-        if not bp.exists():
+    def _read_scratchpad_blocks_unlocked(bp: pathlib.Path, *, strict: bool = False) -> List[Dict[str, Any]]:
+        try:
+            data = bp.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        data = bp.read_text(encoding="utf-8")
         blocks = json.loads(data) if data.strip() else []
+        if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
+            raise ValueError("Scratchpad block source is not a list of blocks")
         return blocks if isinstance(blocks, list) else []
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:
@@ -853,9 +866,7 @@ class Memory:
         ts_full = str(e.get("ts", ""))
         ts = (ts_full[11:16] if len(ts_full) >= 16 else "") if compact else ts_full[:16]
         if raw_text is None:
-            from ouroboros.dialogue_provenance import dialogue_text
-
-            raw_text = dialogue_text(e, root=root)
+            raw_text = _chat_history_text(e, root)
         if dir_raw in ("out", "outgoing"):
             from ouroboros.dialogue_provenance import dialogue_provenance
 

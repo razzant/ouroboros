@@ -40,6 +40,27 @@ def _rs():
     return review_state
 
 
+def attempt_sent_nothing(item: Any) -> bool:
+    """Whether this attempt provably sent no reviewer: unpaid, keyed (only a body whose fail-closed paid stamp
+    precedes every send writes a retry key), its stored roster whole (never a compacted row) and empty or holding
+    exactly the one seat the freeze invents for an empty roster (``review_custody.empty_roster_placeholder``).
+    Damage, any other seat, or anything added to that seat or beside an empty scope roster is not emptiness."""
+    from ouroboros.review_custody import empty_roster_placeholder
+
+    triad, scope = getattr(item, "triad_raw_results", None), getattr(item, "scope_raw_result", None)
+    if getattr(item, "paid", True) or getattr(item, "raw_stripped", False) or not str(
+            getattr(item, "review_retry_key", "") or ""):
+        return False
+    return scope in ({}, {"raw_results": []}) and triad in ([], [empty_roster_placeholder()])
+
+
+def attempt_expiry_epoch(item: CommitAttemptRecord, *, ttl_sec: int = _REVIEW_ATTEMPT_TTL_SEC,
+                         grace_sec: int = _REVIEW_ATTEMPT_GRACE_SEC) -> Optional[float]:
+    """The existing expiry clock; this says when, not whether the row can expire."""
+    started = _rs()._parse_iso_ts(item.started_ts or item.ts)
+    return None if started is None else started + ttl_sec + grace_sec
+
+
 def _row_key(row: Dict[str, Any]) -> str:
     """A stored row's checkout key; an empty or missing one is the legacy key, as the retired layer read it."""
     return str(row.get("repo_key") or "") or _rs()._LEGACY_CURRENT_REPO_KEY
@@ -355,17 +376,13 @@ class AdvisoryReviewState:
 
         expired: List[CommitAttemptRecord] = []
         for item in self.attempts:
-            if item.status != "reviewing" and not item.late_result_pending:
+            # TTL cleans up unpaid rows no reviewer was sent for. It must never become permission
+            # to buy over paid work, or over a late row that may still receive a result.
+            if item.status != "reviewing" or item.paid or (
+                    item.late_result_pending and not attempt_sent_nothing(item)):
                 continue
-            # TTL cleans up unpaid legacy UI rows. It must never become
-            # permission to buy over paid work whose outcome remains unknown.
-            if item.late_result_pending or (item.status == "reviewing" and item.paid):
-                continue
-            started_epoch = _rs()._parse_iso_ts(item.started_ts or item.ts)
-            if started_epoch is None:
-                continue
-            age_sec = max(0.0, now_epoch - started_epoch)
-            if age_sec < float(ttl_sec + grace_sec):
+            expiry = attempt_expiry_epoch(item, ttl_sec=ttl_sec, grace_sec=grace_sec)
+            if expiry is None or now_epoch < expiry:
                 continue
 
             item.status = "failed"
@@ -375,7 +392,7 @@ class AdvisoryReviewState:
             item.block_details = (
                 f"Auto-expired stale reviewed attempt after {ttl_sec + grace_sec}s TTL+grace."
             )
-            item.duration_sec = max(item.duration_sec, round(age_sec, 1))
+            item.duration_sec = max(item.duration_sec, round(now_epoch - expiry + ttl_sec + grace_sec, 1))
             item.finished_ts = now_ts
             item.updated_ts = now_ts
             item.late_result_pending = False
