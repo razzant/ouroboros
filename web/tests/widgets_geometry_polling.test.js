@@ -7,10 +7,14 @@ import {
     WIDGET_FRAME_BORDER_RESERVE,
     WIDGET_FRAME_DEFAULT_HEIGHT,
     WIDGET_FRAME_MAX_HEIGHT,
+    frameFitAfter,
 } from '../modules/widgets.js';
 import {
     moduleResizeScript,
 } from '../modules/widget_frame.js';
+import { boardFrameGeometry, mountModuleWidget } from '../modules/widget_module.js';
+import { installCardDom } from './helpers/card_dom.js';
+import { joinFrame } from './helpers/fake_channel.js';
 import {
     classifyWidgetJobStatus,
     isRetryableWidgetError,
@@ -29,8 +33,11 @@ function resizeHarness({
     marginBottom = 0,
     childMargins = 0,
     wholeDocument = false,
-    // The stop a card's previous document reached (widget_module.js bakes it from the card's memory).
+    // The stop a card keeps and the height the host gives its frame (widget_module.js bakes both from the card's memory
+    // and geometry); unset, the frame's first window. `script`: the reporter as a host baked it into a frame's document.
     heldExcess = 0,
+    hostFrame = null,
+    script = null,
     // A body whose own height or min-height (100vh, 100%) makes it this tall; content taller than it still stretches it.
     imposedBodyHeight = 0,
     // The same, as 100vh: as tall as the frame's viewport, whatever that is.
@@ -42,6 +49,8 @@ function resizeHarness({
     followsViewport = false,
     rootOf = followsViewport ? (height) => height : null,
     innerHeight = 768,
+    // The window's width (unset: a case where it never changes).
+    innerWidth = undefined,
     // Declarations an author set on the body's own style attribute before the reporter ran.
     bodyInline = {},
     // The host's mark after the module's entry (widget_module.js), given at once unless a case withholds it.
@@ -203,6 +212,7 @@ function resizeHarness({
     );
     const window = {
         innerHeight,
+        innerWidth,
         requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
         cancelAnimationFrame(id) { frames.delete(id); },
         setTimeout(callback, delay) { timers.set(++timerId, callback); timerDelays.push(delay); return timerId; },
@@ -244,7 +254,7 @@ function resizeHarness({
         'window',
         'ResizeObserver',
         'getComputedStyle',
-        moduleResizeScript(floor, maxHeight, borderReserve, { wholeDocument, heldExcess }),
+        script ?? moduleResizeScript(floor, maxHeight, borderReserve, { wholeDocument, frame: hostFrame ?? innerHeight, heldExcess }),
     )(document, window, FakeResizeObserver, getComputedStyle);
     if (entryRan) window.__ouroWidgetEntryRan?.();
     return {
@@ -301,10 +311,12 @@ function resizeHarness({
             documentListeners.get('visibilitychange')?.();
         },
         // The parent applies a frame height: the window follows it (and fires resize), and a root that follows it
-        // resizes. Then an animation frame runs, or below the fold only timers (`timers`).
-        frame(height, { timers = false } = {}) {
-            if (height === window.innerHeight) return;
+        // resizes. Then an animation frame runs, or below the fold only timers (`timers`). `width`: the frame's width
+        // changes with it (a zoom change, the board's columns).
+        frame(height, { timers = false, width = window.innerWidth } = {}) {
+            if (height === window.innerHeight && width === window.innerWidth) return;
             window.innerHeight = height;
+            window.innerWidth = width;
             listeners.get('resize')?.();
             if (follow.rootOf) observerCallback();
             if (timers) flushTimers();
@@ -483,7 +495,7 @@ test('module overflow ownership covers floor equality, fixed-height no-op, and c
         .map((name) => readFileSync(new URL(`../modules/${name}`, import.meta.url), 'utf8'))
         .join('\n');
     // A Widgets card bakes its board floor and ceiling; a frame in a message keeps the author's ceiling.
-    assert.match(framedSource, /const resizeBridge = !autoHeight \? '' : placed\s*\? moduleResizeScript\(placed\.floor, placed\.ceiling, WIDGET_BOARD_FRAME_BORDER_RESERVE, \{ wholeDocument: true\b/);
+    assert.match(framedSource, /const resizeBridge = !autoHeight \? '' : placed\s*\? moduleResizeScript\(placed\.floor, placed\.ceiling, WIDGET_BOARD_FRAME_BORDER_RESERVE,\s*\{ wholeDocument: true, frame: placed\.height, heldExcess: board\.held\(\) \}/);
     assert.match(
         framedSource,
         /moduleResizeScript\(WIDGET_FRAME_DEFAULT_HEIGHT,\s*maxHeight,\s*WIDGET_FRAME_BORDER_RESERVE\)/,
@@ -676,9 +688,53 @@ test('a document whose extra grows with its frame stops at the second echo too, 
     assert.ok(settled.length >= 7 && Math.abs(settled.at(-1) - 600) <= 2, `${settled}`);
 });
 
-test('an echo at which the document fits ends its episode: a later growth is not held on an old echo', () => {
-    const harness = resizeHarness({ floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: 100, initialHeight: 100,
-        paddingBottom: 0, borderBottom: 0 });
+// The sidebar dragged while a follower settles: its frame's width changes between every report, its echo, the look at
+// the echo, and as often as it likes while the report is on its way. An echo is the height asked in any width, and a
+// look before the frame has that height, the document asking it still, answers nothing (the window a pixel's request is
+// asked from, within a pixel of it, neither), so it stops where a still board stops it (an echo only in the width the
+// height was asked in, or such a look ending the episode, made every step a new request: 110vh grew to its ceiling,
+// 100vh + 1 px a pixel a step).
+test('a follower whose frame keeps changing width stops where it stops on a still board', () => {
+    for (const [label, extra, stop] of [['110vh', { rootOf: (inner) => Math.ceil(inner * 1.1) }, [352, 388, 388]],
+        ['100vh between 8 px margins', { followsViewport: true, bodyTop: 8, marginBottom: 8 }, [336, 352, 352]],
+        ['100vh + 1 px', { rootOf: (inner) => inner + 1 }, [321, 322, 322]]]) {
+        const page = { floor: 0, maxHeight: 8192, wholeDocument: true, innerHeight: 320, innerWidth: 620, paddingBottom: 0,
+            borderBottom: 0, ...extra };
+        const still = resizeHarness(page);
+        assert.deepEqual(settleBoard(still, 0, 12), stop, label);
+        for (const looks of [1, 2, 3, 5]) {
+            const dragged = resizeHarness(page);
+            let width = 620;
+            for (let round = 0; round < 12; round += 1) {
+                const height = dragged.messages.at(-1).height;
+                for (let look = 0; look < looks; look += 1) dragged.frame(height, { width: width -= 3 });
+            }
+            assert.deepEqual(dragged.messages, still.messages, `${label}, ${looks} looks a height`);
+            assert.ok(dragged.messages.at(-1).held > 0, `${label}, ${looks} looks: it says it stopped`);
+            assert.equal(dragged.overflowState().html.value, '', `${label}, ${looks} looks: released, it scrolls`);
+        }
+    }
+});
+
+test('an echo, or its confirmation, at which the document fits ends its episode: later growth is not held on it', () => {
+    const page = { floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: 100, initialHeight: 100, paddingBottom: 0,
+        borderBottom: 0 };
+    // 20 px arrive as the frame answers (an echo asking 20 px more) and are gone at its confirmation, in that window (a
+    // placeholder removed): the document fits, so the confirmation is not given. 20 px that arrive there again are a new
+    // request, not that confirmation, which taken late stopped a list that goes on loading at its next echo, a step short.
+    const list = resizeHarness(page);
+    list.resize(120);
+    list.notify(140);
+    list.frame(120);
+    list.resize(120);
+    list.notify(140);
+    list.flushFrame();
+    list.notify(160);
+    list.frame(140);
+    list.flushFrame();
+    assert.deepEqual(list.messages.map((item) => [item.height, item.held]),
+        [[100, undefined], [120, undefined], [140, undefined], [160, undefined]]);
+    const harness = resizeHarness(page);
     // 20 px arrive while the frame answers the report: one confirmed echo asking for 20 px, then the frame fits it.
     harness.resize(120);
     harness.notify(140);
@@ -696,6 +752,162 @@ test('an echo at which the document fits ends its episode: a later growth is not
     assert.deepEqual(harness.messages.map((item) => item.height), [100, 120, 140, 100, 160]);
     assert.equal(harness.messages.every((item) => item.held === undefined), true);
     assert.equal(harness.overflowState().html.value, 'hidden');
+});
+
+// Recorded in a native WKWebView at 110 % on the return to Widgets: the card's new document shows 131 px of a list
+// still loading, the frame shrinks from its old 631 px to that, the list reaches 211 px, the frame follows while the
+// board's columns widen it 620 -> 626, and the list ends at 632 px. The shrink to the height asked counted as an echo,
+// so the growth after it made the stop: the card stopped at 211 px (held 422). Only a frame grown to it echoes.
+test('a shrink is not an echo: a list that loads while its frame follows, widened or not, is followed whole', () => {
+    for (const widens of [true, false]) {
+        const harness = resizeHarness({ floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: 631, innerWidth: 620,
+            initialHeight: 131, paddingBottom: 0, borderBottom: 0, borderReserve: WIDGET_BOARD_FRAME_BORDER_RESERVE });
+        harness.notify(211);
+        harness.frame(130);
+        harness.flushFrame();
+        harness.notify(632);
+        harness.frame(210, { width: widens ? 626 : 620 });
+        harness.flushFrame();
+        harness.frame(631);
+        harness.flushFrame();
+        assert.deepEqual(harness.messages.map((item) => item.height), [131, 211, 632], `widens: ${widens}`);
+        assert.equal(harness.messages.every((item) => item.held === undefined), true, `widens: ${widens}`);
+    }
+});
+
+// What the host takes of a kept frame's reports from the moment Widgets shows it again with fit number `fit`
+// (widget_module.js): only those that carry that number. Nothing it reported while its page was hidden is taken.
+const takenSince = (messages, from, fit) => messages.slice(from).filter((message) => (message.fit || 0) >= fit);
+
+// Recorded on a stand board in a native WKWebView: 110 % -> 125 % while Widgets is hidden. The kept frame measures
+// 638 px in the window its hidden page leaves it (436 x 444); back on the board, at the 632 px the host last gave it,
+// it is 495 px wide and its document 763 px. Its window comes back before or after it hears it is shown: either way
+// the host takes the height measured there, and a list that goes on loading is followed, not stopped. Paired: a frame
+// the host had already given the 638 px its list measured: its return there answers nothing it asked.
+test('a frame shown again is measured there, whether its window or the word comes first', () => {
+    for (const before of [632, 638]) {
+        for (const wordFirst of [true, false]) {
+            const label = `${before} px, word first: ${wordFirst}`;
+            const harness = resizeHarness({ floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: before,
+                innerWidth: 620, initialHeight: before, paddingBottom: 0, borderBottom: 0,
+                borderReserve: WIDGET_BOARD_FRAME_BORDER_RESERVE });
+            harness.notify(638);
+            harness.frame(444, { width: 436 });
+            harness.notify(763);
+            const shown = harness.messages.length;
+            const word = () => harness.viewport({ floor: 0, ceiling: 8192, shown: true, frame: before, fit: 1 });
+            if (wordFirst) word();
+            harness.frame(before, { width: 495 });
+            if (!wordFirst) word();
+            harness.flushFrame();
+            assert.deepEqual(takenSince(harness.messages, shown, 1), [{ type: 'ouro-widget-resize', height: 763, fit: 1 }],
+                label);
+            harness.notify(888);
+            harness.frame(763);
+            harness.flushFrame();
+            harness.frame(888);
+            harness.flushFrame();
+            assert.deepEqual(takenSince(harness.messages, shown, 1).map((item) => [item.height, item.held]),
+                [[763, undefined], [888, undefined]], label);
+        }
+    }
+});
+
+test('a frame drawn a pixel short of the height it asked for (110 %) is not a new request: nothing is armed', () => {
+    const harness = resizeHarness({ floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: 320, initialHeight: 400,
+        paddingBottom: 0, borderBottom: 0, borderReserve: WIDGET_BOARD_FRAME_BORDER_RESERVE });
+    harness.frame(399);
+    assert.equal(harness.pendingFrames(), 0, 'no confirmation scheduled');
+    assert.deepEqual(harness.messages.map((item) => item.height), [400]);
+    // Its followers still stop: 1 or 2 px outside a frame drawn whole ask again at every echo.
+    for (const extra of [1, 2]) {
+        const follower = resizeHarness({ floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: 320,
+            paddingBottom: 0, borderBottom: 0, rootOf: (inner) => inner + extra });
+        const climbed = settleBoard(follower, 0, 8);
+        assert.deepEqual(climbed, [320 + extra, 320 + 2 * extra, 320 + 2 * extra], `+${extra}`);
+        assert.equal(follower.messages.at(-1).held, extra);
+    }
+});
+
+test('a frame Widgets shows again reports its height once more, unchanged too: the host took none while it was hidden', () => {
+    const harness = resizeHarness({ floor: 0, wholeDocument: true, maxHeight: 8192, innerHeight: 400, initialHeight: 400,
+        paddingBottom: 0, borderBottom: 0, borderReserve: WIDGET_BOARD_FRAME_BORDER_RESERVE });
+    // Its content grows while its page hides it (a WebKit frame keeps a box to measure in): the report is not applied.
+    harness.resize(500);
+    // The same bounds without the word (an owner's refit) measure anew and say nothing new.
+    harness.viewport({ floor: 0, ceiling: 8192 });
+    harness.flushFrame();
+    assert.deepEqual(harness.messages.map((item) => item.height), [400, 500]);
+    harness.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 400, fit: 1 });
+    harness.flushFrame();
+    assert.deepEqual(harness.messages.map((item) => [item.height, item.fit]), [[400, undefined], [500, undefined], [500, 1]]);
+    harness.frame(500);
+    harness.flushFrame();
+    assert.equal(harness.messages.length, 3);
+});
+
+// Kept running at 110 % while Widgets is hidden, a WebKit frame measures in its box divided by the page zoom (a stand
+// board in a native WKWebView): a follower stopped at 352 px finds 320 px there and asks 336 px, which the host does
+// not take. The stop is its window's: back at 352 px it stands again, whether its window or the word comes first, or
+// the word and a look while the window is still hidden (asking nothing again from there), and it is said again when
+// the card does not remember it (the host did not take its first report of it). Taken off in another window, it grew
+// the card two steps at such returns; asked again from the hidden window after the word, the card shrank and grew back.
+test('a stop stands again on each return from its hidden window, said again unless the card remembers it', () => {
+    for (const remembers of [true, false]) {
+        for (const order of ['word first', 'window first', 'a look between']) {
+            const label = `${remembers ? 'remembered' : 'not taken'}, ${order}`;
+            const follower = resizeHarness({ floor: 0, wholeDocument: true, followsViewport: true, paddingBottom: 0,
+                borderBottom: 0, bodyTop: 8, marginBottom: 8, maxHeight: 8192, innerHeight: 320, innerWidth: 620 });
+            assert.deepEqual(settleBoard(follower, 0, 8), [336, 352, 352]);
+            const { held } = follower.messages.at(-1);
+            let remembered = remembers;
+            // Widgets shows the frame again, fit number `fit`: what the host takes from then on.
+            const comeBack = (fit) => {
+                const shown = follower.messages.length;
+                const word = () => follower.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 352, fit,
+                    ...(remembered ? { held } : {}) });
+                if (order !== 'window first') word();
+                if (order === 'a look between') follower.flushTimers();
+                follower.frame(352, { width: 620 });
+                if (order === 'window first') word();
+                follower.flushFrame();
+                follower.flushTimers();
+                return takenSince(follower.messages, shown, fit);
+            };
+            for (const round of [1, 2, 3]) {
+                follower.frame(320, { timers: true, width: 564 });
+                const said = remembered ? [] : [{ type: 'ouro-widget-resize', height: 352, held: 16, fit: round }];
+                assert.deepEqual(comeBack(round), said, `${label}, return ${round}: it stands`);
+                assert.equal(follower.overflowState().html.value, '', `${label}, return ${round}: it scrolls where it stands`);
+                remembered = true;
+            }
+            // The stop is of that extra only: a document that holds more now (it grew while hidden) is followed.
+            follower.frame(320, { timers: true, width: 564 });
+            follower.setRootOf(() => 500);
+            assert.deepEqual(comeBack(4).map((item) => [item.height, item.held]), [[516, undefined]], label);
+        }
+    }
+});
+
+// Standing again, the stop makes its own height the one last asked again, not the 336 px its hidden window asked. A
+// real change in its window, here to exactly those 336 px, is then reported after the stop is said again; a last-asked
+// height left at 336 px hid it, and the frame stayed 16 px taller than its content.
+test('a stop that stands again after its hidden window leaves no real change unsaid', () => {
+    for (const wordFirst of [true, false]) {
+        const follower = resizeHarness({ floor: 0, wholeDocument: true, followsViewport: true, paddingBottom: 0,
+            borderBottom: 0, bodyTop: 8, marginBottom: 8, maxHeight: 8192, innerHeight: 320, innerWidth: 620 });
+        assert.deepEqual(settleBoard(follower, 0, 8), [336, 352, 352]);
+        follower.frame(320, { timers: true, width: 564 });
+        const shown = follower.messages.length;
+        const word = () => follower.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 352, fit: 1 });
+        if (wordFirst) word();
+        follower.frame(352, { width: 620 });
+        if (!wordFirst) word();
+        follower.flushFrame();
+        follower.setRootOf(() => 320);
+        assert.deepEqual(takenSince(follower.messages, shown, 1).map((item) => [item.height, item.held]),
+            [[352, 16], [336, undefined]], `word first: ${wordFirst}`);
+    }
 });
 
 test('after a fresh fit every report carries its number; before it none does', () => {
@@ -737,6 +949,10 @@ test('real content that changes under a held frame takes the hold off, and a hol
     const grown = resizeHarness({ ...follower, innerHeight: 352, heldExcess: 16, rootOf: () => 500 });
     assert.deepEqual(grown.messages.map((item) => item.height), [516]);
     assert.equal(grown.messages.at(-1).held, undefined);
+    // Under a ceiling it no longer fits below (the owner's 360 px), the kept stop is not taken up: it asks, and scrolls.
+    const capped = resizeHarness({ ...follower, maxHeight: 360, innerHeight: 352, heldExcess: 16 });
+    assert.deepEqual(capped.messages.map((item) => [item.height, item.held]), [[368, undefined]]);
+    assert.equal(capped.overflowState().html.value, '');
 });
 
 test('a stop made while an animation runs stands until nothing moves, then looks once more and stays', () => {
@@ -774,37 +990,47 @@ test('a stop made while an animation runs stands until nothing moves, then looks
 
 test('a stop made while an animation runs, which ends while its page hides it, is looked at once more when shown', () => {
     const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
-    let running = [fade];
-    const harness = resizeHarness({ floor: 0, wholeDocument: true, followsViewport: true, paddingBottom: 0,
-        borderBottom: 0, bodyTop: 8, marginBottom: 8, maxHeight: 8192, innerHeight: 320, animations: () => running });
-    const heights = () => harness.messages.map((item) => item.height);
-    settleBoard(harness, 0, 8);
-    assert.deepEqual(heights(), [336, 352, 352]);
-    assert.equal(harness.messages.at(-1).held, 16);
-    // Widgets is left with the frame kept running; the animation ends there, and its cue finds no box to measure in.
-    harness.hide();
-    running = [];
-    harness.documentListeners.get('animationend')();
-    harness.flushTimers();
-    assert.deepEqual(heights(), [336, 352, 352]);
-    // Shown again below the fold (timers only), the board sends the same bounds: the stop is looked at once more, the
-    // document gets the height it asks for once, asks again there and stops for good.
-    harness.show(352);
-    harness.viewport({ floor: 0, ceiling: 8192 });
-    harness.flushTimers();
-    for (let round = 0; round < 6; round += 1) {
-        harness.frame(harness.messages.at(-1).height, { timers: true });
+    // Widgets is left with the frame kept running: its page leaves it no box (its cue finds nothing to measure in), or
+    // a window smaller by the page zoom (WebKit), measured there without the stop, which is looked at in its own window.
+    for (const [label, hide, show] of [
+        ['no box', (harness) => harness.hide(), (harness) => harness.show(352)],
+        ['a zoomed window', (harness) => harness.frame(320, { timers: true, width: 564 }),
+            (harness) => harness.frame(352, { timers: true, width: 620 })],
+    ]) {
+        let running = [fade];
+        const harness = resizeHarness({ floor: 0, wholeDocument: true, followsViewport: true, paddingBottom: 0,
+            borderBottom: 0, bodyTop: 8, marginBottom: 8, maxHeight: 8192, innerHeight: 320, innerWidth: 620,
+            animations: () => running });
+        const heights = () => harness.messages.map((item) => item.height);
+        settleBoard(harness, 0, 8);
+        assert.deepEqual(heights(), [336, 352, 352], label);
+        assert.equal(harness.messages.at(-1).held, 16, label);
+        // The animation ends while hidden: nothing is looked at there (a report the hidden page made, it does not take).
+        hide(harness);
+        const left = harness.messages.length;
+        running = [];
+        harness.documentListeners.get('animationend')();
         harness.flushTimers();
+        assert.equal(harness.messages.length, left, label);
+        // Shown again below the fold (timers only), the board sends the same bounds: the stop is looked at once more, the
+        // document gets the height it asks for once, asks again there and stops for good.
+        show(harness);
+        harness.viewport({ floor: 0, ceiling: 8192 });
+        harness.flushTimers();
+        for (let round = 0; round < 6; round += 1) {
+            harness.frame(harness.messages.at(-1).height, { timers: true });
+            harness.flushTimers();
+        }
+        assert.deepEqual(heights().slice(left), [368, 368], label);
+        assert.equal(harness.messages.at(-1).held, 16, label);
+        running = [fade];
+        harness.documentListeners.get('transitionend')();
+        harness.flushTimers();
+        running = [];
+        harness.documentListeners.get('animationend')();
+        harness.flushTimers();
+        assert.deepEqual(heights().slice(left), [368, 368], `${label}: for good`);
     }
-    assert.deepEqual(heights().slice(3), [368, 368]);
-    assert.equal(harness.messages.at(-1).held, 16);
-    running = [fade];
-    harness.documentListeners.get('transitionend')();
-    harness.flushTimers();
-    running = [];
-    harness.documentListeners.get('animationend')();
-    harness.flushTimers();
-    assert.deepEqual(heights().slice(3), [368, 368], 'for good');
 });
 
 test('a board frame measures nothing for its timers while the browser tab is hidden, and once when it is shown', () => {
@@ -857,8 +1083,9 @@ test('a follower whose confirmation is given up while hidden (its page, or the t
     const reference = settle(resizeHarness(follower), 8);
     assert.deepEqual(reference, [[336, null], [352, null], [352, 16]]);
     const finished = {};
+    // Widgets shows the frame again as the host does: the same bounds, the word and its fit number.
     for (const [label, hide, show] of [
-        ['its page', (h) => h.hide(), (h) => { h.show(336); h.viewport({ floor: 0, ceiling: 8192 }); }],
+        ['its page', (h) => h.hide(), (h) => { h.show(336); h.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 336, fit: 1 }); }],
         ['the tab', (h) => h.pageHidden(true), (h) => h.pageHidden(false)],
     ]) {
         const harness = resizeHarness(follower);
@@ -873,6 +1100,176 @@ test('a follower whose confirmation is given up while hidden (its page, or the t
         finished[label] = settle(harness, 8);
     }
     assert.deepEqual(finished, { 'its page': reference, 'the tab': reference }, 'the same stop as without the hiding');
+});
+
+// Widgets left and shown again after a follower's first echo, its next height asked and not yet given: the page that
+// hid it answered nothing, so shown it goes on, the frame given that height before the word (the host took the report)
+// or after it (said again with the word's fit). It stops where a still board stops it, no step further.
+test('a follower shown again while its report is on its way stops where a still board stops it', () => {
+    const page = { floor: 0, maxHeight: 8192, wholeDocument: true, innerHeight: 320, paddingBottom: 0, borderBottom: 0,
+        rootOf: (inner) => Math.ceil(inner * 1.1) };
+    const word = (harness, frame) => harness.viewport({ floor: 0, ceiling: 8192, shown: true, frame, fit: 1 });
+    for (const [label, comeBack] of [
+        ['the frame first', (harness) => { harness.show(388); harness.flushFrame(); word(harness, 388); harness.flushFrame(); }],
+        ['the word first', (harness) => { harness.show(352); word(harness, 352); harness.flushFrame(); harness.frame(388); }],
+    ]) {
+        const harness = resizeHarness(page);
+        harness.frame(352);
+        harness.flushFrame();
+        assert.deepEqual(harness.messages.map((item) => item.height), [352, 388], label);
+        harness.hide();
+        comeBack(harness);
+        harness.flushFrame();
+        assert.deepEqual(harness.messages.at(-1), { type: 'ouro-widget-resize', height: 388, held: 39, fit: 1 }, label);
+        assert.equal(Math.max(...harness.messages.map((item) => item.height)), 388, `${label}: no step further`);
+        assert.equal(harness.overflowState().html.value, '', `${label}: it scrolls where it stands`);
+    }
+});
+
+// A stop the host did not take (its report on its way when Widgets was left, or sent before the fit it is shown with)
+// is said again with the word, so the card learns it: the frame stands. One found again from the card's memory is the
+// host's already: nothing is said.
+test('a stop the host did not take is said again when Widgets shows the frame; one from the card\'s memory is not', () => {
+    const follower = { floor: 0, wholeDocument: true, followsViewport: true, paddingBottom: 0, borderBottom: 0,
+        bodyTop: 8, marginBottom: 8, maxHeight: 8192 };
+    const comeBack = (harness, held) => {
+        const shown = harness.messages.length;
+        harness.hide();
+        harness.flushTimers();
+        harness.show(352);
+        harness.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 352, fit: 1, ...(held ? { held } : {}) });
+        harness.flushFrame();
+        harness.flushTimers();
+        return takenSince(harness.messages, shown, 1);
+    };
+    const stopped = resizeHarness({ ...follower, innerHeight: 320 });
+    assert.deepEqual(settleBoard(stopped, 0, 8), [336, 352, 352]);
+    assert.deepEqual(comeBack(stopped), [{ type: 'ouro-widget-resize', height: 352, held: 16, fit: 1 }]);
+    assert.equal(stopped.overflowState().html.value, '', 'it stands and scrolls');
+    const remembered = resizeHarness({ ...follower, innerHeight: 352, heldExcess: 16 });
+    assert.deepEqual(comeBack(remembered, 16), []);
+    assert.deepEqual(remembered.messages, [], 'nothing said: the card already stands there');
+});
+
+// Stop and Start of a card kept running while Widgets is hidden: its new document first measures in the window its
+// hidden page leaves it (320 px at 110 %), and a 320 px list between 8 px margins asks there, by chance, the 16 px extra
+// the card keeps at the 352 px the host gives the frame. The stop is the host's at that height: back at 352 px a
+// follower stands, and a list that grows before Widgets shows it (its window back already, or not yet), or never asked
+// any extra, is taken when shown, whether the window or the word comes first. Bound to the first window it measured in,
+// the stop silenced the list grown after its window came back: 164 px of it lay below a frame that hid its scrollbar.
+const newDocumentShownAgain = { floor: 0, wholeDocument: true, maxHeight: 8192, paddingBottom: 0, borderBottom: 0,
+    bodyTop: 8, marginBottom: 8, innerHeight: 320 };
+const newDocuments = [['a list that grew', { initialHeight: 320 }, (h) => h.notify(500), [516]],
+    ['the same list', { initialHeight: 320 }, () => {}, [336]], ['a follower', { followsViewport: true }, () => {}, []]];
+test('a new document first measured in its hidden page is measured at the height the host gives it when shown', () => {
+    for (const [label, shape, meanwhile, taken] of newDocuments) {
+        for (const wordFirst of [true, false]) {
+            const harness = resizeHarness({ ...newDocumentShownAgain, ...shape, hostFrame: 352, heldExcess: 16 });
+            if (!wordFirst) harness.frame(352);
+            meanwhile(harness);
+            harness.flushFrame();
+            const shown = harness.messages.length;
+            harness.viewport({ floor: 0, ceiling: 8192, shown: true, frame: 352, held: 16, fit: 1 });
+            harness.flushTimers();
+            if (wordFirst) harness.frame(352);
+            harness.flushFrame();
+            const heights = takenSince(harness.messages, shown, 1).map((item) => item.height);
+            assert.deepEqual(heights, taken, `${label}, word first: ${wordFirst}`);
+            if (taken.length) harness.frame(taken[0]);
+            assert.equal(takenSince(harness.messages, shown, 1).length, taken.length, `${label}: nothing more`);
+            assert.equal(harness.overflowState().html.value, taken.length ? 'hidden' : '', `${label}: whole, or scrolls`);
+        }
+    }
+});
+
+// The same return through the real host: mountModuleWidget bakes the card's stop with the frame's height, the frame's
+// hello opens the channel, its page hides it (nothing taken), Widgets shows it again (refit) and the board's memory
+// (frameFitAfter, boardFrameGeometry) keeps what the reporter baked into the document says. Only the layout and the
+// channel are doubles. An owner's height at the author's ceiling (560 px), cleared in another window meanwhile, is read
+// after the word and before the first measure: the host gives the frame its memory's height within the same bounds,
+// which unnamed left the frame waiting for 560 px for good (164 px of the grown list below it, its scrollbar hidden).
+test('the host takes a new document\'s height at the frame it gives it when Widgets shows it again', async () => {
+    const dom = installCardDom();
+    const prior = globalThis.fetch;
+    const lease = { token: 'L'.repeat(43), base_url: `/api/widget-resources/${'L'.repeat(43)}/`, expires_in: 120, renew_after: 40 };
+    globalThis.fetch = async (url) => (String(url).startsWith('/api/widgets/asset-leases')
+        ? { ok: true, status: 200, json: async () => (url === '/api/widgets/asset-leases' ? lease : { ok: true }) }
+        : { ok: true, status: 200, statusText: 'OK', headers: new Headers(), body: null, text: async () => '// module' });
+    const tab = { key: 'clock:face', skill: 'clock', tab_id: 'face', revision: '1', generation: 'g1', ws_prefix: 'ext:clock:' };
+    try {
+        for (const [label, shape, meanwhile, taken] of newDocuments) {
+            for (const [wordFirst, owner] of [[true, 0], [false, 0], [true, 560], [false, 560]]) {
+                const render = { kind: 'module', entry: 'widget.js', ...(owner ? { max_height: owner } : {}) };
+                let h = owner;
+                let memory = { natural: 352, held: 16, at: 352, revision: '1' };
+                const accepted = [];
+                let shown = false;
+                let refit = null;
+                const board = { starting() {}, shown: () => shown, held: () => memory.held,
+                    geometry: () => boardFrameGeometry(render, { h, natural: memory.natural }),
+                    measured(natural, held = 0, at = 0) {
+                        accepted.push(natural);
+                        memory = frameFitAfter(memory, { natural, held, at, revision: '1' });
+                    },
+                    attach(next) { refit = next; return () => {}; } };
+                const card = document.createElement('div');
+                card.setAttribute('data-widget-key', tab.key);
+                card.innerHTML = '<div data-widget-status hidden></div><div data-widget-mount></div>';
+                const mount = card.querySelector('[data-widget-mount]');
+                const dispose = await mountModuleWidget(mount, tab, render, null, new Set(), null, board);
+                const frame = mount.querySelector('iframe');
+                frame.contentWindow = { postMessage() {} };
+                const own = joinFrame(frame, (event) => window.emit('message', event));
+                // Disposed whatever the outcome: a mount left running keeps its lease renewal alive.
+                try {
+                    const script = [...frame.srcdoc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(([, body]) => body)
+                        .find((body) => body.includes('const wholeDocument'));
+                    const harness = resizeHarness({ ...newDocumentShownAgain, ...shape, script });
+                    let sent = 0;
+                    let heard = 0;
+                    const exchange = () => {
+                        while (sent < harness.messages.length) own.send(harness.messages[sent++]);
+                        for (; heard < own.replies.length; heard += 1) {
+                            if (own.replies[heard].type === 'ouro-widget-viewport') harness.viewport(own.replies[heard]);
+                        }
+                    };
+                    const applied = () => Number.parseInt(frame.style.getPropertyValue('--widget-frame-height'), 10);
+                    const backAt = () => { harness.frame(applied()); exchange(); };
+                    exchange();
+                    if (!wordFirst) backAt();
+                    meanwhile(harness);
+                    harness.flushFrame();
+                    exchange();
+                    shown = true;
+                    refit({ shown: true });
+                    exchange();
+                    if (h) {
+                        h = 0;
+                        refit();
+                        backAt();
+                    }
+                    harness.flushTimers();
+                    exchange();
+                    if (wordFirst) backAt();
+                    harness.flushFrame();
+                    exchange();
+                    backAt();
+                    const at = `${label}, word first: ${wordFirst}, owner's height ${owner}`;
+                    assert.deepEqual(accepted, taken, at);
+                    assert.deepEqual([applied(), memory.natural, memory.held],
+                        taken.length ? [taken[0], taken[0], 0] : [352, 352, 16], at);
+                    assert.equal(harness.overflowState().html.value, taken.length ? 'hidden' : '', at);
+                } finally {
+                    const stopped = dispose();
+                    own.send({ type: 'ouro-widget-disposed' });
+                    await stopped;
+                }
+            }
+        }
+    } finally {
+        globalThis.fetch = prior;
+        dom.restore();
+    }
 });
 
 test('a module that draws before its entry returns, which returns while its page hides it, is reported when shown', () => {
@@ -938,6 +1335,17 @@ test('new bounds end a hold, and a fresh start measures only once the frame has 
     harness.frame(400);
     harness.flushFrame();
     assert.equal(heights(harness).at(-1), 416, 'measured at the frame it was given');
+    // New bounds forget the windows the frame was given before them, which would pass its first echo by: stopped at
+    // 352 px, the owner's 336 px, then Show all, the frame back at 352 px. It stops two echoes on from 336 px, as a
+    // still board stops it.
+    const owned = resizeHarness(follower);
+    settleBoard(owned, 0, 8);
+    owned.viewport({ floor: 0, ceiling: 336 });
+    owned.frame(336);
+    owned.viewport({ floor: 0, ceiling: 8192 });
+    settleBoard(owned, 0, 6);
+    assert.deepEqual(owned.messages.slice(3).map((item) => [item.height, item.held]),
+        [[368, undefined], [352, undefined], [368, undefined], [368, 16]]);
 });
 
 test('an ordinary root that grows in the same step as Show all is reported whole', () => {
@@ -971,6 +1379,19 @@ test('growth that keeps changing is never held: rows arriving between looks, an 
     stream.frame(rows);
     stream.flushFrame();
     assert.equal(stream.messages.at(-1).height, rows);
+    // Rows that also arrive before the frame answers (a look at the old height asking another): new content, so the
+    // next echo starts the count over, though each echo finds as many more rows as the one before.
+    const early = resizeHarness({ ...ordinary, innerHeight: 100, initialHeight: 100 });
+    let more = 100;
+    for (let round = 0; round < 12; round += 1) {
+        early.resize(more += 20);
+        const asked = early.messages.at(-1).height;
+        early.notify(more += 20);
+        early.frame(asked);
+        early.flushFrame();
+    }
+    assert.equal(early.messages.every((item) => item.held === undefined), true, 'rows before the answer: not stopped');
+    assert.equal(early.messages.at(-1).height, more);
     // A skeleton that becomes 500 px exactly when the frame answers its first report: grown once, whole, not stopped.
     const skeleton = resizeHarness({ ...ordinary, innerHeight: 320, initialHeight: 116 });
     assert.deepEqual(skeleton.messages.map((item) => item.height), [116]);
@@ -1154,4 +1575,16 @@ test('a board frame reports nothing before the module\'s entry has run; a frame 
     // A frame in a message (320 px floor) reports from the start, mark or not.
     const message = resizeHarness({ ...page, floor: 320, initialHeight: 40, entryRan: false });
     assert.deepEqual(message.messages.map((item) => item.height), [40]);
+});
+
+// A card's memory of its frame's report (widgets.js `frameNatural`): `at`, the frame's height when that content height
+// came, stays the height at which it first came. A frame that reports it again (a remount, or a return, when the host
+// took nothing while hidden) has outlived a change of its frame, so the bottom edge keeps its catch at the content.
+test('a content height reported again keeps the frame height it first came at; new content or a stop takes its own', () => {
+    const fit = (natural, at, held = 0) => ({ natural, held, at, revision: '1' });
+    assert.deepEqual(frameFitAfter(fit(600, 600), fit(600, 944)), fit(600, 600), 'the same content at another frame height');
+    assert.deepEqual(frameFitAfter(fit(600, 600), fit(610, 944)), fit(610, 944), 'new content');
+    assert.deepEqual(frameFitAfter(fit(600, 600), fit(600, 944, 16)), fit(600, 944, 16), 'a stop');
+    assert.deepEqual(frameFitAfter(fit(600, 600, 16), fit(600, 944)), fit(600, 944), 'after a stop');
+    assert.deepEqual(frameFitAfter(null, fit(600, 944)), fit(600, 944), 'nothing known yet');
 });

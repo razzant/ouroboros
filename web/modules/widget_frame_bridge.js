@@ -137,8 +137,11 @@ function ouroWidgetFrameBridge(config) {
             if (disposing || !Number.isFinite(floor) || !Number.isFinite(ceiling) || floor < 0 || ceiling <= 0) return;
             const frame = Number(msg.frame) > 0 ? Number(msg.frame) : 0;
             const fit = Number.isInteger(msg.fit) && msg.fit > 0 ? msg.fit : 0;
+            // A height of the page's own choosing (`shown`, as on showing it), with its card's stop there (`held`).
+            const shown = msg.shown === true;
+            const held = Number(msg.held) > 0 ? Number(msg.held) : 0;
             viewportListeners.forEach((callback) => {
-                try { callback({ floor, ceiling, frame, fit }); } catch (err) { console.error('widget viewport listener failed', err); }
+                try { callback({ floor, ceiling, frame, fit, shown, held }); } catch (err) { console.error('widget viewport listener failed', err); }
             });
             return;
         }

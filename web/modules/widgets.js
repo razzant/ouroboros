@@ -148,11 +148,14 @@ let widgetsWsBridgeBound = false;
 // reported (`natural`, at the card's revision; forgotten when the card leaves the list), so a remount — returning to
 // Widgets, Start again — stands at it at once, with `held` (the extra its reporter found it keeps asking for there:
 // widget_frame.js) so its next document stops at the same place instead of growing again, and `at`, the frame's height
-// when that report came (see `heightInfo`); and the refit of the frame mounted now, which re-applies the card's
-// geometry when the owner changes its height or Show all. The frame's own memory is not kept: a remount is a new
-// document.
+// when that content height was first reported (a frame reporting it again, after a remount or a return, has outlived a
+// change of its frame: see `heightInfo`); and the refit of the frame mounted now, which re-applies the card's geometry
+// when the owner changes its height or Show all. The frame's own memory is not kept: a remount is a new document.
 const frameNatural = new Map();
 const frameRefits = new Map();
+export function frameFitAfter(known, next) {
+    return known && !known.held && !next.held && known.natural === next.natural ? { ...next, at: known.at } : next;
+}
 // The frame policy of one framed card for its mount (`board` of widget_module.js), set by initWidgets; `starting`
 // is the ledger write the mount calls as its frame gets its document.
 let boardFrameOf = () => null;
@@ -1040,10 +1043,11 @@ export function initWidgets(ctx = {}) {
         const key = widgetKey(tab);
         return {
             starting,
+            shown: () => widgetsVisible,
             geometry: () => geometryOf(tab),
             held: () => fitOf(tab)?.held || 0,
             measured(natural, held = 0, at = 0) {
-                frameNatural.set(key, { natural, held, at, revision: String(tab.revision ?? '') });
+                frameNatural.set(key, frameFitAfter(fitOf(tab), { natural, held, at, revision: String(tab.revision ?? '') }));
                 const card = liveCardFor(list, key);
                 if (card) syncWidgetCardMore(card, { ...geometryOf(tab), expanded: widths.isExpanded(key) && widths.heightOf(key) > 0, h: widths.heightOf(key) });
             },
@@ -1074,11 +1078,14 @@ export function initWidgets(ctx = {}) {
         } else if (!hasCards()) {
             paintShell(lastTabs);
         } else {
-            relayout();
+            // At once: the board's width may have changed while it was hidden (a zoom change), and its first frame
+            // would paint the cards at the old widths, wider than the board.
+            relayout(true);
         }
-        // A frame kept running while Widgets was hidden may have changed with no box to measure in, and below the fold
-        // nothing in it says the page is back: its bounds go to it again, so that it measures anew.
-        keptRunning().forEach((key) => frameRefits.get(key)?.({ shown: true }));
+        // Every frame still mounted was kept running while Widgets was hidden (by the policy it had when the owner left,
+        // whatever was read since), may have changed meanwhile, and below the fold nothing in it says the page is
+        // back. It hears so (widget_module.js `refit`).
+        widgetDisposers.forEach((_, key) => frameRefits.get(key)?.({ shown: true }));
         await syncWidgets(generation);
     }
 

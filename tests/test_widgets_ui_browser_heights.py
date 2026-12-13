@@ -1654,7 +1654,7 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
     """A board frame out of view gets no animation frame. A change in it is measured all the same, so the card stands
     at the height its content now has, grown or shrunk, before the owner scrolls to it, and scrolling to it moves
     nothing. Kept running while Widgets is hidden, it changes there and is shown again below the fold: it has the
-    height of what it holds then, still before any scroll, from one report."""
+    height of what it holds then, still before any scroll, from what it reports once shown."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import sync_playwright
 
@@ -1743,9 +1743,9 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
             report["since_hidden"] = since = inner.evaluate("() => window.__reports.slice(window.__kept)")
             assert abs(back["cards"]["status"]["frame"] - natural) <= 1, ("not measured when shown again", report)
             assert back["cards"]["status"]["frameTop"] >= back["viewBottom"], report
-            # Its one report since leaving is what it holds (while hidden or once shown, as the engine lays it out):
-            # never a height measured with no box.
-            assert since == [natural], ("one report of what it holds", report)
+            # What it reported since leaving is what it holds, once shown and, if the engine laid it out while hidden,
+            # once there too (the page takes none while hidden): never a height measured with no box.
+            assert 1 <= len(since) <= 2 and set(since) == {natural}, ("reports of what it holds", report)
             assert back["scrollTop"] == start["scrollTop"] and back["scrollY"] == start["scrollY"], report
             # Scrolled to, it is already whole: nothing moves.
             page.locator(status).scroll_into_view_if_needed()

@@ -1275,6 +1275,18 @@ html[data-layout="stack"] .resize-handle { display: none; }
     position: relative;
 }
 .page.active { display: flex; }
+/* Widgets hidden with a frame in it (one the owner keeps running, `retain`) keeps its box, unseen and skipped: WebKit
+   draws a frame whose zoom or theme changed, or that was made, while it had no box at the square of the zoom
+   (safari-7624). Where content-visibility is unknown it hides as any other page. */
+@supports (content-visibility: hidden) {
+    #content > #page-widgets:not(.active):not([data-leaving]):has(iframe.widgets-frame) {
+        display: flex;
+        position: absolute;
+        inset: 0;
+        visibility: hidden;
+        content-visibility: hidden;
+    }
+}
 
 /* The room is plain (DESIGN.md design bible): no wash, glow or texture behind the page. */
 .app-page-glass {
@@ -8316,6 +8328,14 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     min-height: 0;
     overflow-y: auto;
     padding: var(--space-4) var(--space-5) var(--space-5);
+}
+/* The board's width never waits on its own height: its scroll bar's room is kept whether it scrolls or not, so a new
+   width comes only from the page and is laid out before it paints (masonry.js `followWidthOf`). Where the page draws
+   that bar itself (`::-webkit-scrollbar`: 6 px on a clear track) `scroll` keeps it, as on .dashboard-body: WebKit on
+   macOS keeps no scrollbar-gutter for it, and it shows nothing where nothing scrolls. */
+.widgets-scroll { scrollbar-gutter: stable; }
+@supports selector(::-webkit-scrollbar) {
+    .widgets-scroll { overflow-y: scroll; }
 }
 
 /* Extensions keeps the sectionplace container; its skill views own only their search and scrolling content.

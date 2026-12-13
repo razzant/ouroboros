@@ -24,7 +24,7 @@ export function bridgeChunkBuffer(view) {
 //   parent → child  ouro-widget-ready {routeBase} · ouro-widget-fetch-chunk {id, phase: headers | data | end | error, …}
 //                   ouro-widget-open-external-result {id, result}
 //                   ouro-widget-event {event, data} · ouro-widget-theme {theme: light | dark}
-//                   · ouro-widget-viewport {floor, ceiling, frame?, fit?} (a Widgets card's self-sizing module)
+//                   · ouro-widget-viewport {floor, ceiling, frame?, fit?, shown?, held?} (a Widgets card's self-sizing module)
 //                   · ouro-widget-dispose
 // Every bridged fetch streams: the child rebuilds a real Response over a
 // ReadableStream fed by `data` frames (binary by default), so text/json/blob
@@ -42,9 +42,10 @@ export function moduleBridgeScript(nonce, routeBase = '', initialTheme = '', ass
 // already reported. A frame in a message keeps its baked values: nothing is sent to it. `wholeDocument` (a Widgets
 // card, whose frame has no 320 px floor under short content) measures the whole document, margins included, as it is
 // laid out with its scrollbar hidden, and again whenever its frame resizes (see `measure`), and stops a frame that
-// following its content would never end (see `followsItsFrame`); `heldExcess` is that stop remembered from this
-// card's previous document.
-export function moduleResizeScript(frameFloor, maxHeight, borderReserve, { wholeDocument = false, heldExcess = 0 } = {}) {
+// following its content would never end (see `followsItsFrame`); `frame` is the height the parent gives its frame and
+// `heldExcess` the stop its card keeps there.
+export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
+    { wholeDocument = false, frame = 0, heldExcess = 0 } = {}) {
     return `
         (() => {
             const root = document.getElementById('root');
@@ -206,75 +207,103 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve, { whole
             // The frame stops growing when growing has stopped helping: a document laid out against its own window
             // (100vh with margins outside it, 110vh, a bar at the window's bottom) asks for at least as much extra in
             // every frame it is given, up to the ceiling otherwise. The sign is measured, not a CSS cause: the frame
-            // has become exactly the height last asked for, below the ceiling (an echo), the document asks for more,
-            // no less than at the last echo (growing did not bring it nearer), and did so at its next measurement too,
+            // has grown to exactly the height last asked for (an echo, in any width: one that keeps changing, the
+            // sidebar dragged, must not grow it to its ceiling; never into the window it already had, where it asked a
+            // height within a pixel of that window or had been given it before its page hid it), the document asks for
+            // more than it asked then and below the ceiling (its own request, not that height drawn a pixel short), no
+            // less than at the last echo (growing did not bring it nearer), and did so at its next measurement too,
             // unchanged. Then the reporter stops asking, says so, and lets the document scroll where it stands: a
-            // conservative fallback, so what it places below the frame stays reachable. An echo at which the
-            // document fits ends the episode; a different extra at a held height (content that really changed), new
-            // bounds or another frame height take the hold off, and it measures on; a held height is also
-            // remembered by the card (heldExcess, the same extra found again by its next document), so returning
-            // to the board does not start the growth over. A document whose extra shrinks at each echo converges and
-            // is followed to its height, an eased box among them, whose extra shrinks as it slows. Content that changes
-            // in the same frame as an echo may look the same to this check: it is at worst held one step short, and
-            // scrolls.
+            // conservative fallback, so what it places below the frame stays reachable. A look that finds nothing new
+            // (the frame not given yet the height last asked, which the document still asks: its width changed, or it
+            // was shown again) ends nothing; one at which the document asks another height (its content changed), a
+            // confirmation it does not give, or an echo at which it fits, ends the episode. A stop is its window's:
+            // another one (a page hiding the frame shrinks it by its zoom) is measured without it, and back there it
+            // stands again; a different extra at that height (content that really changed), new bounds or a fresh
+            // fit take it off, and it measures on. The parent keeps the stop it took with the frame's height and names
+            // both to the next document and on showing the frame again (cardStop), so returning to the board does not
+            // start the growth over. A document whose extra shrinks at each echo converges and is followed to its
+            // height, an eased box among them, whose extra shrinks as it slows. Content that changes in the same frame
+            // as an echo may look the same to this check: it is at worst held one step short, and scrolls.
             const near = (first, second) => Math.abs(first - second) <= 1;
             // Whether something in the document may still be moving it: a finite transition or animation is running
             // (one that never ends, a spinner, does not count). A stop made meanwhile stands while it runs, the frame
-            // still and its document scrolling, and is looked at once more at the first layout cue after nothing moves
-            // (its end is one): the document then gets the height it asks for, once (probing), and stops there for
-            // good if it still asks for more. An eased box, whose tail asks for a pixel or two at each echo as a
-            // follower does, so ends whole; an animation that moves nothing costs a follower one step.
+            // still and its document scrolling, and is looked at once more at the first layout cue in its window after
+            // nothing moves (its end is one): the document then gets the height it asks for, once (probing), and stops
+            // there for good if it still asks for more. An eased box, whose tail asks for a pixel or two at each echo
+            // as a follower does, so ends whole; an animation that moves nothing costs a follower one step.
             const settling = () => (document.getAnimations?.() || []).some((animation) => animation.playState === 'running'
                 && animation.effect?.getTiming?.().iterations !== Infinity);
-            let held = null;
-            let rememberedHold = ${JSON.stringify(Number(heldExcess) || 0)};
+            // The stop the parent keeps for the card, at the frame height it gives (the one it took the stop at): known
+            // there while it still fits.
+            const cardStop = (inner, excess) => (inner > 0 && excess > 0 && fits(inner + excess)
+                ? { inner, excess, height: inner, known: true } : null);
+            let held = cardStop(${JSON.stringify(Number(frame) || 0)}, ${JSON.stringify(Number(heldExcess) || 0)});
             let seenInner = 0;
+            // The window the frame already had when last asked: the one it asked a height within a pixel of, or was
+            // given by an answer. Never an echo again, until new bounds or a fresh fit start over.
+            let received = 0;
             let echoed = null;
             let confirming = null;
             let awaitedFrame = 0;
             let probing = false;
-            // The number of the parent's latest fresh fit (Natural height, Reset) this document has applied, on every
-            // report from then on: the parent ignores a report from before it, measured in the old window and still on
-            // its way when the fit started over.
+            // The number of the parent's latest fit this document has heard (a fresh one, Natural height or Reset, or
+            // Widgets showing the frame again), on every report from then on: the parent ignores a report from before
+            // it, measured in the old window or the hidden page and still on its way when the fit started over. Until
+            // a report carries it (untaken), the next measure is reported even unchanged; a stop the word showing the
+            // frame does not carry (known) is said again.
             let fit = 0;
-            const post = (message) => window.__ouroWidgetReport?.(fit ? { ...message, fit } : message);
+            let untaken = false;
+            const post = (message) => {
+                untaken = false;
+                window.__ouroWidgetReport?.(fit ? { ...message, fit } : message);
+            };
             const followsItsFrame = (height) => {
                 const inner = window.innerHeight;
                 const excess = height - inner;
                 const moved = !near(inner, seenInner);
+                const grew = inner > seenInner;
                 seenInner = inner;
-                if (rememberedHold) {
-                    if (excess > 0 && fits(height) && near(excess, rememberedHold)) held = { inner, excess };
-                    rememberedHold = 0;
-                }
-                if (held) {
-                    if (near(inner, held.inner) && near(excess, held.excess)) {
+                if (held && near(inner, held.inner)) {
+                    if (near(excess, held.excess)) {
                         setVerticalOverflowSuppressed(false);
+                        lastHeight = held.height;
+                        if (!held.known) {
+                            held.known = true;
+                            post({ type: 'ouro-widget-resize', height: held.height, held: held.excess });
+                        }
                         return true;
                     }
                     held = null;
                     echoed = null;
                     confirming = null;
                 }
-                const asksAgain = near(inner, lastHeight) && excess > 0 && fits(height) && (moved || confirming !== null);
+                const asked = near(inner, lastHeight);
+                const answers = asked && inner !== received;
+                if (answers) received = inner;
+                const echo = answers && grew;
+                const asksAgain = asked && excess > 0 && height > lastHeight && fits(height)
+                    && (echo || (confirming !== null && !moved));
                 if (!asksAgain) {
-                    confirming = null;
-                    echoed = null;
+                    if (moved || answers || confirming !== null || !near(height, lastHeight)) {
+                        confirming = null;
+                        echoed = null;
+                    }
                     if (moved) probing = false;
                     return false;
                 }
-                if (confirming === null || !near(confirming, excess)) {
-                    confirming = moved ? excess : null;
-                    if (moved) {
-                        scheduleReport();
-                        return true;
-                    }
+                if (echo) {
+                    confirming = excess;
+                    scheduleReport();
+                    return true;
+                }
+                if (!near(confirming, excess)) {
+                    confirming = null;
                     echoed = null;
                     return false;
                 }
                 confirming = null;
                 if ((echoed !== null && excess >= echoed) || probing) {
-                    held = { inner, excess, moving: !probing && settling() };
+                    held = { inner, excess, height: lastHeight, known: true, moving: !probing && settling() };
                     probing = false;
                     setVerticalOverflowSuppressed(false);
                     post({ type: 'ouro-widget-resize', height: lastHeight, held: excess });
@@ -307,8 +336,10 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve, { whole
                 const hidden = suppressingVerticalOverflow;
                 setVerticalOverflowSuppressed(fits(height));
                 const settled = hidden === suppressingVerticalOverflow ? height : null;
-                if (!height || height === lastHeight) return settled;
+                // An unchanged height is reported again after a fit (untaken).
+                if (!height || (height === lastHeight && !untaken)) return settled;
                 lastHeight = height;
+                if (near(window.innerHeight, height)) received = window.innerHeight;
                 // Through the bridge's channel (installed by the bootstrap that runs first).
                 post({ type: 'ouro-widget-resize', height });
                 return settled;
@@ -370,7 +401,7 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve, { whole
                 changeFrame = nextFrame((measurable) => {
                     changeFrame = null;
                     if (!measurable || !root || !document.body) return;
-                    if (held?.moving && !settling()) {
+                    if (held?.moving && !settling() && near(window.innerHeight, held.inner)) {
                         held = null;
                         echoed = null;
                         confirming = null;
@@ -419,28 +450,41 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve, { whole
                     mutations.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
                 }
             }
-            // New bounds end a hold (the owner's height, Show all, Back); Natural height and Reset (frame: the height
-            // being applied, fit: that fresh fit's number) also make it measure anew, once its window has that height.
+            // New bounds end a hold (the owner's height, Show all, Back). A fit (Natural height, Reset, or a height of
+            // the parent's own choosing within the same bounds: shown, as when Widgets shows the frame again) carries
+            // its number (fit) and that height (frame): the parent took no report from before it, so the next one is
+            // measured once the window has that height and is sent even unchanged (untaken). Only Natural height and
+            // Reset start what the document asked over (no echo of an older height): a page that hid the frame, or
+            // chose its height, answered nothing it asked, so it goes on, with the stop its card keeps at that height
+            // (held). A stop of its own there stands, said again unless the card keeps it; one in another window is not
+            // the card's.
             window.__ouroWidgetOnViewport?.((viewport) => {
+                const fresh = viewport.frame > 0 && !viewport.shown;
+                const bounds = viewport.floor !== floor || viewport.ceiling !== ceiling;
+                if (viewport.fit || viewport.frame || viewport.shown) {
+                    fit = Number(viewport.fit) || fit;
+                    untaken = true;
+                }
+                if (viewport.frame || bounds) awaitedFrame = viewport.frame || 0;
+                if (fresh) lastHeight = 0;
+                if (fresh || bounds) {
+                    floor = viewport.floor;
+                    ceiling = viewport.ceiling;
+                    held = null;
+                    received = 0;
+                    echoed = null;
+                    confirming = null;
+                    probing = false;
+                }
+                if (viewport.shown) {
+                    const own = held && near(held.inner, viewport.frame) ? held : null;
+                    if (own) own.known = viewport.held > 0 && near(own.excess, viewport.held);
+                    held = own || cardStop(viewport.frame, viewport.held);
+                }
                 // The same bounds again (Widgets shows a frame it kept running): measured anew as after a change, which a
                 // stop made while something moved and whose end came while the frame had no box also takes off.
-                if (!viewport.frame && viewport.floor === floor && viewport.ceiling === ceiling) {
-                    refresh();
-                    return;
-                }
-                floor = viewport.floor;
-                ceiling = viewport.ceiling;
-                held = null;
-                rememberedHold = 0;
-                echoed = null;
-                confirming = null;
-                probing = false;
-                awaitedFrame = viewport.frame || 0;
-                if (viewport.frame) {
-                    lastHeight = 0;
-                    fit = Number(viewport.fit) || fit;
-                }
-                report();
+                if (fresh || bounds) report();
+                else refresh();
             });
             window.__ouroWidgetOnDispose?.(() => {
                 disposed = true;
