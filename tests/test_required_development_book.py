@@ -9,6 +9,7 @@ cannot hold it is a named task outcome. Unknown capacity proves nothing. Paired 
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import math
 import queue
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context, loop, memory_view
+from ouroboros import context, loop
 from ouroboros import context_fit as fit
 from ouroboros.context_input_selection import development_required
 from ouroboros.context_measurement import measure_main_fit, required_book_addition
@@ -422,7 +423,7 @@ def test_cold_form_replay_keeps_the_required_book_notice_and_its_wire_placement(
     notice = _blocks(capture, "max")[-1]["text"][start:end]
     assert "Start room at planning was smaller than" in notice
 
-    snap = memory_view.snapshot_from_json(core.memory_view_json)
+    snap = core.memory_view
     address = snap.room["lane1"][0]["address"]
     assert address not in dict(floor.kept_level(snap, shown.memory_facts).addressed).get("F2", ())
     owner, messages = SimpleNamespace(_view_forms=[f"F2:{address}"]), []
@@ -1544,7 +1545,7 @@ def test_cold_return_required_book_fits_unknown_reply_total_between_start_and_un
         story=syn.pages(2, 400),
     )
     core = replace(_booked(_core(tmp_path, required=True, memory=False), tmp_path, book_body=BOOK_BODY),
-                   memory_view_json=memory_view.snapshot_json(snapshot))
+                   memory_view=canonical_view(snapshot))
     roomy = _plan(tmp_path, core, "low", 1_000_000, source="metadata")
     book = math.ceil(core.required_book_tokens() * RATIO)
     gap_window = book + RESERVE - 10_000

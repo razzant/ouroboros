@@ -617,7 +617,7 @@ def test_fast_plan_ask_returns_when_dispatch_progress_fails_and_delivers_the_hel
             sent.set()
             return {"content": CLEAN}, {"provider": "openai", "cost": 0.25}
 
-    def patch_progress(root, task_id, mutator):
+    def patch_progress(root, task_id, mutator, **kwargs):
         # The ask was durably appended; refuse the caller's next plan write at the actual store seam.
         if threading.current_thread() is caller and not failed and plan_record.load_plan_record(root, task_id)["asks"]:
             assert sent.wait(10)
@@ -626,7 +626,7 @@ def test_fast_plan_ask_returns_when_dispatch_progress_fails_and_delivers_the_hel
             assert entry.released_early and not entry.event.is_set()
             failed.append(entry)
             raise StoreBusy("the pending plan participant could not be updated")
-        return real_patch(root, task_id, mutator)
+        return real_patch(root, task_id, mutator, **kwargs)
 
     def deliver(*args, **kwargs):
         result = real_notice(*args, **kwargs)

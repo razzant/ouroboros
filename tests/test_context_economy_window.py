@@ -10,6 +10,7 @@ on synthetic data; no provider, model or installation data is read, and no provi
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import dataclasses
 import json
@@ -247,7 +248,7 @@ def test_a_max_rebind_charges_tellings_then_maps_at_the_admitted_line(tmp_path, 
     owner = said(1, 'human', 'Keep my requirement verbatim; this is governing.', owner_side=True, immune=True)
     story = [{**page, **({'lead_rule': True} if i < 16 else {})} for i, page in enumerate(pages(48, 12_000))]
     memory = snapshot(story=story, room_facts=room(lane1=[owner]))
-    core = dataclasses.replace(core, memory_view_json=mv.snapshot_json(memory))
+    core = dataclasses.replace(core, memory_view=canonical_view(memory))
     books = {m: cf._governance_blocks(None, core, mode=m) for m in ('max', 'low')}
     view, _ = cf._view_projections(core, books, initial.user_content_json, preferred='max', tool_schemas=[],
         window_tokens=0, known_window=False, output_reserve=initial.output_reserve_tokens, ratio=1)
@@ -292,14 +293,14 @@ def _long_tail(plan):
 
 
 def _short_book_plan(monkeypatch, story, *, development_md="", required=False):
-    from ouroboros import capability_evidence as ce, context_fit as cf, memory_view as mv
+    from ouroboros import capability_evidence as ce, context_fit as cf
     from tests._memory_view_synthetic import room, snapshot
 
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     memory = snapshot(story=story, room_facts=room("1"))
     return cf.build_context_fit_plan(None, cf.ContextCore(
         "Core", "BIBLE", "", development_md, "Identity", "Facts", '"Assignment"',
-        memory_view_json=mv.snapshot_json(memory), development_required=required), {"id": "short-books", "chat_id": 1},
+        memory_view=canonical_view(memory), development_required=required), {"id": "short-books", "chat_id": 1},
         preferred_mode="max", tool_schemas=[], route_resolver=lambda *_a, **_kw: (
             {"model": "original", "provider": "p"}, ce.CapabilityEvidence(1_000_000, "confirmed", "metadata", "home")))
 
@@ -493,7 +494,6 @@ def test_a_route_handover_fits_the_view_in_the_effort_its_next_send_carries(tmp_
     from ouroboros import capability_evidence as ce
     from ouroboros import context, loop_routes, route_choice
     from ouroboros import context_fit as cf
-    from ouroboros import memory_view as mv
     from ouroboros.context_measurement import measure_main_fit
     from ouroboros.tools.registry import ToolRegistry
     from ouroboros.transcript_prefix import ORIGINS_ATTR
@@ -508,7 +508,7 @@ def test_a_route_handover_fits_the_view_in_the_effort_its_next_send_carries(tmp_
                         story=[{**page, "lead_rule": True} for page in syn.pages(10, 12_000)])
     core = cf.ContextCore("Core", "BIBLE", "# Architecture\n\n" + "Whole source book. " * 2_000, "", "Identity", "Facts",
                           json.dumps("Assignment. " + "Retained evidence. " * 14_000),
-                          memory_view_json=mv.snapshot_json(snap))
+                          memory_view=canonical_view(snap))
 
     def stated(window):  # the route's stated metadata total
         return ce.CapabilityEvidence(window, "confirmed", "metadata", f"f1-{window}")
@@ -725,7 +725,7 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
     env, memory, _rooms = world(tmp_path / "w")
     task = {"type": "task", "text": task_text, "id": "tmain", "chat_id": 1}
     core = context._capture_context_core(env, memory, task, None, None)
-    core = core if view is None else dataclasses.replace(core, memory_view_json=view)
+    core = core if view is None else dataclasses.replace(core, memory_view=__import__('ouroboros.memory_view', fromlist=['x']).snapshot_from_json(view))
     if books:  # the pressure whole books made before the Map was resident: a Map whose frame a window may lower
         from tests._reference_book_fixtures import booked
 
@@ -832,9 +832,8 @@ def _addressed(plan, mode):
     Compare source identities across hops, while _unfolded checks the actual words.
     """
     from ouroboros import memory_floor as mf
-    from ouroboros.memory_view import snapshot_from_json
 
-    level = mf.kept_level(snapshot_from_json(plan.core.memory_view_json), plan.projection(mode).memory_facts)
+    level = mf.kept_level(plan.core.memory_view, plan.projection(mode).memory_facts)
     return {(step, ident.removeprefix("bare:")) for step, ids in level.addressed for ident in ids}
 
 
@@ -842,10 +841,9 @@ def _unfolded(plan, addressed, message):
     """The elements of ``addressed`` whose whole text ``message`` shows again. A retold room (F3) is never
     one text in a view (its records interleave in story order): its floor fact count answers for it."""
     from ouroboros import memory_floor as mf
-    from ouroboros.memory_view import snapshot_from_json
 
     sent = json.dumps(message, ensure_ascii=False)
-    return [(step, ident) for step, ident, whole, _short in mf.floor_elements(snapshot_from_json(plan.core.memory_view_json))
+    return [(step, ident) for step, ident, whole, _short in mf.floor_elements(plan.core.memory_view)
             if (step, ident) in addressed and whole and json.dumps(whole, ensure_ascii=False)[1:-1] in sent]  # a list
     # form (F5a, F6a, F7a, F8a) has no whole text of its own: it is a form of elements already addressed
 
@@ -1300,7 +1298,6 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     from ouroboros import memory_floor as mf
     from ouroboros.context_fit import measure_main_fit
     from ouroboros.loop_round_limits import _coarsen_memory_view
-    from ouroboros.memory_view import snapshot_from_json
 
     # With review or delegation history from other tests, host sections alone can pay the second deficit.
     # Capture an empty history so this request exercises memory narrowing.
@@ -1322,7 +1319,7 @@ def test_an_actual_refusal_narrows_memory_even_when_the_estimate_fits(tmp_path, 
     assert ctx.messages[0] == first.system_message() and ctx.tools._ctx.context_fit_plan is ctx.context_fit_plan
     assert [e["checkpoint_kind"] for e in events] == ["context_memory_coarsened"]
     # A measured deficit is saved in full, from the level the refused view showed: nothing it addressed comes back.
-    snapshot = snapshot_from_json(core.memory_view_json)
+    snapshot = core.memory_view
 
     def addresses(projection):
         return {(step, ident) for step, ids in mf.kept_level(snapshot, projection.memory_facts).addressed for ident in ids}
@@ -1384,7 +1381,7 @@ def test_a_fold_that_only_shortens_the_program_data_row_still_narrows_the_view(t
     note = mv._spoken((addr, row_meta(row), 1), row_author(row), {addr["row_sha256"]: row})
     owner = {**syn.spoken(2, "human", 55), "owner_side": True}
     core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", json.dumps("How many books?"),
-                          memory_view_json=mv.snapshot_json(syn.snapshot(room_facts=syn.room(lane1=[note, owner]))))
+                          memory_view=canonical_view(syn.snapshot(room_facts=syn.room(lane1=[note, owner]))))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "cold_estimate"))
@@ -1471,7 +1468,7 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     """The production pre-send floor sends the owner tail intact and names what it actually shortened."""
     from ouroboros import context_fit, memory_floor as mf
     from ouroboros.memory_inventory import shortage_from_trace
-    from ouroboros.memory_view import snapshot_from_json, snapshot_json
+    from ouroboros.memory_view import snapshot_json
     from ouroboros.tool_policy import initial_tool_schemas
     from tests import _memory_view_synthetic as syn
     from ouroboros import loop_model_call
@@ -1533,7 +1530,7 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     def shows(sent, whole):
         return json.dumps(whole, ensure_ascii=False)[1:-1] in json.dumps(sent, ensure_ascii=False)
 
-    elements = mf.floor_elements(snapshot_from_json(built.core.memory_view_json))
+    elements = mf.floor_elements(built.core.memory_view)
     # List forms reuse the source group's text for pricing. Its disappearance
     # does not assert that this particular list form (rather than a row) was used.
     narrowed = {(step, ident) for step, ident, whole, _short in elements

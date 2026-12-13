@@ -20,6 +20,7 @@ from ouroboros import headless, storage, task_custody
 from ouroboros import store as task_store
 from ouroboros import subagent_worktrees as sw
 from ouroboros.storage_free import FreeSpace
+from ouroboros.storage_free_view import kept_view, request_sentence
 from tests._store_journal_shared import held_open, tree_state
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
@@ -33,10 +34,10 @@ def test_exact_cause_breakdown_keeps_the_generic_remainder(generic_cause):
     run = {"items": [SimpleNamespace(key="a", cause="task_live"),
                      SimpleNamespace(key="b", cause=generic_cause)],
            "kept_items": {"a": "in_use", "b": "in_use"}, "kept": {"in_use": 2}}
-    assert FreeSpace._kept_view(run) == [{"reason": "in_use", "count": 2, "causes": [
+    assert kept_view(run) == [{"reason": "in_use", "count": 2, "causes": [
         {"cause": "in_use", "count": 1}, {"cause": "task_live", "count": 1}]}]
     run["items"][0].cause = "in_use"
-    assert FreeSpace._kept_view(run) == [{"reason": "in_use", "count": 2}]
+    assert kept_view(run) == [{"reason": "in_use", "count": 2}]
 
 
 def _recent() -> str:
@@ -88,7 +89,7 @@ def _fake_sizer(monkeypatch, *, hold: threading.Event = None):
 
     class Child:
         def __init__(self):
-            self.pid, self.killed, self._paths, self._lines = 4242, False, b"", None
+            self.pid, self.killed, self._paths, self._lines, self.returncode = 4242, False, b"", None, None
             self.stdin, self.stdout = self, self
 
         def write(self, raw):
@@ -110,18 +111,21 @@ def _fake_sizer(monkeypatch, *, hold: threading.Event = None):
             return self._lines.pop(0)
 
         def wait(self):
-            return -9 if self.killed else 0
+            self.returncode = -9 if self.killed else 0
+            return self.returncode
 
-        def poll(self):
-            return None if self._lines else 0
+        def poll(self):  # reaped once waited for; killed, it is gone; still talking, it runs
+            return self.returncode if self.returncode is not None else -9 if self.killed else None if self._lines else 0
 
         def kill(self):
             self.killed = True
 
     def spawn(data_root, repo_dir, purpose, *, args=(), **popen):
         assert purpose == "storage" and tuple(args) == ("--size-paths",) and popen.get("stdin") is subprocess.PIPE
+        assert callable(popen.get("on_spawn")), "published from the spawn (as ``spawn_supervised`` does), not after it returns"
         child = Child()
         spawned.append(child)
+        popen["on_spawn"](child)
         return child
 
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn)
@@ -139,10 +143,16 @@ def _join(owner: FreeSpace):
         assert not thread.is_alive()
 
 
-def _preview(owner, root, tmp_path):
+def _preview(owner, root, tmp_path, *, measure=True):
+    """A preview, then (as the owner's Count sizes) its sizes; ``measure=False`` leaves the list as it is ready: uncounted."""
     assert owner.preview(root, tmp_path) is True
     _join(owner)
-    return owner.projection(root)
+    view = owner.projection(root)
+    if measure and view["state"] == "ready":
+        assert owner.measure(root, tmp_path, view["plan"]) == {"started": True, "reason": ""}
+        _join(owner)
+        view = owner.projection(root)
+    return view
 
 
 def _group(view, group_id):
@@ -565,14 +575,27 @@ def test_removed_bytes_follow_the_trash_and_the_row_carries_the_same_numbers(tmp
     owner = _owner(probes)
     view = _preview(owner, root, tmp_path)
     sizes = {item["id"]: item["bytes"] for item in _group(view, "work_folders")["items"]}
-    requested = []
+    requested, first = [], []
     from ouroboros import maintenance
 
-    monkeypatch.setattr(maintenance.child, "request", lambda: requested.append(True))
+    def request(**asked):
+        remaining = sum((root / "task_drives" / name).exists() for name in ("gone", "waiting"))
+        if not requested:  # the first wake: what the tray and its outcomes read while the run goes on
+            now = owner.projection(root)
+            rows = owner.items(root, now["plan"], "outcomes", 0, 500, None)["items"]
+            first.append((now["state"], now["done"], now["run"]["done"], now["run"]["deleting"], now["run"]["not_started"],
+                          {row["id"]: row["outcome"] for row in rows}))
+        requested.append((remaining, asked))
+
+    monkeypatch.setattr(maintenance.child, "request", request)
 
     view = _run(owner, root, tmp_path)
     run = view["run"]
-    assert requested == [True]
+    assert requested[0][0] == 1 and requested[-1][0] == 0, "wake on the first move, not just when both are gone"
+    assert first == [("running", 1, 1, 1, 1, {"direct:gone": "deleting", "direct:waiting": "not_started"})], \
+        "the move the lane is woken for is the run's already: the lane may delete it at once, never read as not started"
+    assert run["not_started"] == 0 and run["done"] == view["done"] == 2
+    assert all(asked == {"lane": "trash"} for _, asked in requested), requested
     assert (run["removed"], run["deleting"]) == (0, 2), "moved aside: the maintenance child has not deleted them yet"
     assert run["deleting_bytes"] == sizes["direct:gone"] + sizes["direct:waiting"] and run["removed_bytes"] == 0
     assert run["free_before"] == run["free_after"] == 100
@@ -589,7 +612,229 @@ def test_removed_bytes_follow_the_trash_and_the_row_carries_the_same_numbers(tmp
     assert view["run"]["free_before"] == 100 and view["run"]["free_after"] == 500
     row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
     assert (row["type"], row["selected"], row["deleting"], row["removed"]) == ("storage_free", 2, 2, 0)
+    assert (row["removed_bytes"], row["deleting_bytes"], row["bytes_complete"]) == (0, sizes["direct:gone"] + sizes["direct:waiting"], True)
     assert row["free_after"] == 100, "the event records completion; the UI reads current free space"
+
+
+def test_a_move_landing_while_the_trash_is_listed_reads_as_still_deleting(tmp_path, monkeypatch):
+    """A projection lists the custody trash while the run still moves folders into it. A folder the run moves after the
+    listing began was not in it, which proves nothing about its absence: it reads as still being deleted, never as
+    removed; a folder moved before the listing and gone from it is removed. Both progress counters are the ones read
+    with the moves so classified: the step that moved it is counted."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path)
+    view = _run(owner, root, tmp_path)
+    assert (view["run"]["removed"], view["run"]["deleting"]) == (0, 2)
+    run = owner._run
+    real_scan = task_custody.custody_trash_scan
+
+    def as_the_run_stood():  # when the listing began: one moved and counted, still running
+        run["moved"].remove("direct:two")
+        owner._state, owner._progress, run["done"] = "running", {"done": 1, "total": 2}, 1
+
+    def listed_then_moved(root):
+        entries, complete = real_scan(root)
+        owner._tick(run, 2, ("direct:two",))  # the run moves it, and counts its step, while the listing is read
+        return [(name, identity) for name, identity in entries if not name.startswith(("one-", "two-"))], complete
+
+    monkeypatch.setattr(task_custody, "custody_trash_scan", listed_then_moved)
+    as_the_run_stood()
+    _, (removed, deleting, stuck) = owner._settled(root, run)
+    assert (removed, deleting, stuck) == (["direct:one"], ["direct:two"], []), "only a move the listing could see is judged by it"
+    as_the_run_stood()
+    view = owner.projection(root)
+    assert (view["done"], view["run"]["done"], view["run"]["removed"], view["run"]["deleting"], view["run"]["not_started"]) \
+        == (2, 2, 1, 1, 0), "a move shown as deleting is never one its progress has not counted yet"
+
+
+def test_a_trash_lane_that_cannot_be_asked_never_changes_the_run_or_its_record(tmp_path, monkeypatch):
+    """Asking the trash lane to look is a nudge with its own cadence behind it: an ask that fails mid-run or at the end
+    leaves the run to settle, record and report exactly as it would."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    from ouroboros import maintenance
+
+    def refused(**_asked):
+        raise RuntimeError("the lane cannot be asked")
+
+    monkeypatch.setattr(maintenance.child, "request", refused)
+    view = _run(owner, root, tmp_path)
+    assert view["state"] == "done" and (view["run"]["removed"], view["run"]["deleting"]) == (0, 1)
+    row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
+    assert (row["type"], row["phase"], row["deleting"]) == ("storage_free", "done", 1)
+
+
+def test_a_drive_pass_that_fails_keeps_every_move_it_made(tmp_path, monkeypatch):
+    """The drive pass raises after moving two drives, the second told by no progress call: each move is the run's once,
+    before the trash lane is asked, and the failed run says what went; nothing it moved reads as not started."""
+    from ouroboros import maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    asked = []
+    monkeypatch.setattr(maintenance.child, "request", lambda **_kw: asked.append(list(owner._run["moved"])))
+
+    def failing(_root, *, only, progress, **_kw):
+        report = {"pruned": [{"task_id": "one"}], "skipped": [], "errors": [], "deferred": []}
+        progress(report)
+        report["pruned"].append({"task_id": "two"})
+        raise OSError("the drive listing failed")
+
+    monkeypatch.setattr(headless, "prune_task_drives", failing)
+    view = _run(owner, root, tmp_path)
+    assert (view["state"], view["run"]["error"], view["run"]["not_started"]) == ("failed", "OSError", 0)
+    assert owner._run["moved"] == ["direct:one", "direct:two"] and view["run"]["done"] == view["done"] == 2
+    assert asked[:2] == [["direct:one"], ["direct:one", "direct:two"]], "each move is the run's before the lane is asked"
+
+
+def test_a_drive_moved_whose_record_then_fails_is_one_move_and_one_step(tmp_path, monkeypatch):
+    """The pass moves a drive, then fails to write its record: that drive is in its moved rows and its error rows
+    alike (``_prune_drives``). It is one move and one step of the progress, never a second move nor more steps than
+    drives."""
+    from ouroboros import maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    seen = []
+    monkeypatch.setattr(maintenance.child, "request",
+                        lambda **_kw: seen.append((owner._progress["done"], list(owner._run["moved"]))))
+
+    def its_record_fails(_root, *, only, progress, **_kw):  # one call tells both rows of "one"
+        report = {"pruned": [{"task_id": "one"}], "skipped": [], "deferred": [],
+                  "errors": [{"task_id": "one", "error": "OSError: the record was not written"}]}
+        report["pruned"].append({"task_id": "two"})
+        progress(report)
+        return report
+
+    monkeypatch.setattr(headless, "prune_task_drives", its_record_fails)
+    view = _run(owner, root, tmp_path)
+    assert seen[0] == (2, ["direct:one", "direct:two"]) and view["done"] == view["total"] == view["run"]["done"] == 2
+    assert owner._run["moved"] == ["direct:one", "direct:two"]
+    assert (view["run"]["failed"], view["run"]["not_started"], view["run"]["removed"] + view["run"]["deleting"]) == (0, 0, 2)
+
+
+def test_every_drive_the_pass_judged_is_the_runs_once_though_the_listing_then_fails(tmp_path, monkeypatch):
+    """The real pass tells each drive's row as it writes it, a kept or a failed one like a moved one: the run has it
+    before the next drive is looked at, and before the trash lane is asked. The candidate listing then fails: what was
+    judged stands, once, each with its reason, and only the drive never reached reads as not started."""
+    from ouroboros import drive_pruning, maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [(name, "direct", "completed", OLD) for name in ("again", "broken", "moved", "never")])
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path, measure=False)
+    _add(root, [document("again", "running", ts=OLD)])  # at work again since the preview: kept before any settlement
+    asked, looked = [], []
+    monkeypatch.setattr(maintenance.child, "request", lambda **_kw: asked.append(
+        (owner._run["done"], dict(owner._run["kept_items"]), list(owner._run["failed"]), list(owner._run["moved"]))))
+    listed, settle = drive_pruning.drive_candidates, task_custody.settle_child_drive
+
+    def failing_listing(*args, **kwargs):
+        for candidate in listed(*args, **kwargs):
+            looked.append((candidate[0], owner._run["done"]))
+            if candidate[0] == "never":
+                raise OSError("the drive listing failed")
+            yield candidate
+
+    def settled(canonical_root, task_id, drive, **kwargs):
+        if task_id == "broken":
+            raise RuntimeError("its settlement broke")
+        return settle(canonical_root, task_id, drive, **kwargs)
+
+    monkeypatch.setattr(drive_pruning, "drive_candidates", failing_listing)
+    monkeypatch.setattr(task_custody, "settle_child_drive", settled)
+    view = _run(owner, root, tmp_path)
+    assert looked == [("again", 0), ("broken", 1), ("moved", 2), ("never", 3)], "each row is the run's before the next drive"
+    assert asked[0] == (3, {"direct:again": "in_use"}, ["direct:broken"], ["direct:moved"])
+    run = view["run"]
+    assert (view["state"], run["error"], run["done"], run["not_started"], run["failed"], run["deleting"]) == ("failed", "OSError", 3, 1, 1, 1)
+    assert run["kept"] == [{"reason": "in_use", "count": 1, "causes": [{"cause": "task_not_terminal", "count": 1}]}]
+
+
+@pytest.mark.parametrize("cadence_first", [False, True])
+@pytest.mark.parametrize("held", ["direct", "headless"])
+def test_two_drives_of_one_task_each_follow_their_own_trash_entry(tmp_path, monkeypatch, held, cadence_first):
+    """One task may own a helper and a direct drive. The trash lane deletes one entry and cannot delete the other: each
+    folder reads its own outcome, by the entry its move became. One the background moved before the run has no entry
+    the run was told of: it is the task's other one."""
+    from ouroboros import maintenance, maintenance_retirement
+
+    root, trash = tmp_path / "data", tmp_path / "data" / "state" / "custody_trash"
+    probes = _drives(root, [("both", "direct", "completed", OLD), ("both", "headless", "completed", OLD)])
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+    owner = _owner(probes)
+    view = _preview(owner, root, tmp_path, measure=False)
+    assert {item["id"] for item in _group(view, "work_folders")["items"]} == {"direct:both", "headless:both"}
+    first = {}
+    if cadence_first:
+        assert headless.prune_task_drives(root, live=lambda _t: False, guard=_guard)["pruned"]
+        first = {"direct:both": next(trash.iterdir()).name}
+    view = _run(owner, root, tmp_path)
+    assert (view["run"]["deleting"], view["run"]["kept"], view["run"]["failed"]) == (2, [], 0)
+    told = owner._run["trash"]
+    assert set(told) == {"direct:both", "headless:both"} - set(first)
+    entries = {**told, **first}
+    assert sorted(entries.values()) == sorted(entry.name for entry in trash.iterdir()) and len(set(entries.values())) == 2
+    remove = maintenance_retirement._remove_entry
+
+    def one_is_held_open(entry):
+        if entry.name == entries[f"{held}:both"]:
+            raise PermissionError(13, "a file in it is held open", str(entry))
+        remove(entry)
+
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", one_is_held_open)
+    assert maintenance.run_job(root, "custody_trash")["state"] == "failed"
+    view = owner.projection(root)
+    rows = owner.items(root, view["plan"], "outcomes", 0, 500, None)["items"]
+    freed = {"direct": "headless", "headless": "direct"}[held]
+    assert {row["id"]: row["outcome"] for row in rows} == {f"{held}:both": "stuck", f"{freed}:both": "removed"}
+    assert (view["run"]["removed"], view["run"]["deleting"], view["run"]["stuck"]) == (1, 0, 1)
+
+
+def test_a_drive_in_the_trash_is_its_entry_whatever_the_pass_says_of_it_later(tmp_path, monkeypatch):
+    """The folder is moved, then the interlock fails to close and a late writer makes its old path again: the pass
+    writes it kept. Its entry was named at the move, so the run says deleting, then removed, never failed."""
+    from ouroboros import maintenance
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("late", "direct", "completed", OLD)])
+    drive = root / "task_drives" / "late"
+
+    @contextlib.contextmanager
+    def fails_to_close(stop=None):
+        yield True
+        drive.mkdir()
+        raise OSError("the interlock did not close")
+
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
+    owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=fails_to_close)
+    _preview(owner, root, tmp_path, measure=False)
+    run = _run(owner, root, tmp_path)["run"]
+    [entry] = (root / "state" / "custody_trash").iterdir()
+    assert drive.is_dir() and owner._run["trash"] == {"direct:late": entry.name}
+    assert (run["deleting"], run["failed"], run["kept"]) == (1, 0, [])
+    assert task_custody.remove_custody_trash(root)["removed"] == 1
+    run = owner.projection(root)["run"]
+    assert (run["removed"], run["deleting"], run["failed"]) == (1, 0, 0)
+
+
+def test_only_the_free_run_is_told_the_entry_a_moved_drive_became(tmp_path):
+    """A settlement asked on its own and the background pass answer as they always did: no entry is named."""
+    root = tmp_path / "data"
+    _drives(root, [("alone", "direct", "completed", OLD), ("cadence", "direct", "completed", OLD)])
+    outcome = task_custody.settle_child_drive(root, "alone", root / "task_drives" / "alone", live=lambda _t: False, guard=_guard)
+    assert outcome["status"] == "removed" and set(outcome) == {"status", "reason", "published"}
+    report = headless.prune_task_drives(root, live=lambda _t: False, guard=_guard)
+    assert [row["task_id"] for row in report["pruned"]] == ["cadence"] and "trash" not in report
 
 
 _REAL_SCANDIR = os.scandir
@@ -673,7 +918,7 @@ def _stuck_trash_entry(tmp_path, monkeypatch):
     root = tmp_path / "data"
     probes = _drives(root, [("gone", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr(maintenance.child, "request", lambda: None)
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: None)
     owner = _owner(probes)
     _preview(owner, root, tmp_path)
     view = _run(owner, root, tmp_path)
@@ -796,40 +1041,47 @@ def test_a_closed_generation_stops_the_run_between_settlements(tmp_path, monkeyp
         return outcome
 
     monkeypatch.setattr(task_custody, "settle_child_drive", settle_then_close)
+    from ouroboros import maintenance
+
+    requested = []
+    monkeypatch.setattr(maintenance.child, "request", lambda **asked: requested.append(asked))
     view = _run(owner, root, tmp_path)
     assert view["state"] == "stopped" and view["run"]["stopped"] is True
-    from ouroboros.storage_free import _request_sentence
-    assert "run stopped" in _request_sentence({"actor": "owner", "outcome": view["run"]})
+    assert requested and all(asked == {"lane": "trash"} for asked in requested), "what moved before the stop is the trash lane's"
+    assert "run stopped" in request_sentence({"actor": "owner", "outcome": view["run"]})
     assert view["run"]["removed"] + view["run"]["deleting"] == 1 and view["run"]["done"] == 1
     assert sum(1 for name in ("one", "two") if (root / "task_drives" / name).is_dir()) == 1, "nothing half-moved"
     row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
     assert row["type"] == "storage_free" and row["phase"] == "stopped"
 
 
-def test_cancel_during_listing_drops_the_plan_and_kills_the_sizing_child(tmp_path, monkeypatch):
+def test_cancel_during_the_count_keeps_the_list_as_it_was_and_kills_the_sizing_child(tmp_path, monkeypatch):
     root = tmp_path / "data"
     probes = _drives(root, [("done", "direct", "completed", OLD)])
     hold = threading.Event()
     spawned = _fake_sizer(monkeypatch, hold=hold)
     owner = _owner(probes)
-    assert owner.preview(root, tmp_path) is True
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": True, "reason": ""}
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline and not spawned:
         time.sleep(0.01)
-    assert owner.projection(root)["state"] == "listing" and owner.live_children()
+    assert owner.projection(root)["state"] == "measuring" and owner.live_children()
     assert owner.cancel() is True
     hold.set()
     _join(owner)
     assert spawned[0].killed
-    view = owner.projection(root)
-    assert (view["state"], view["plan"], view["groups"]) == ("idle", None, [])
+    view = owner.projection(root)  # the Stop leaves the list as it was: the same plan, uncounted, every choice valid
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    assert view["groups"] == ready["groups"] and view["pool"] == ready["pool"]
     assert owner.cancel() is False
+    assert _run(owner, root, tmp_path)["state"] == "done", "Remove goes on from the same list"
 
 
 def test_stop_never_waits_for_a_request_holding_the_lock(tmp_path, monkeypatch):
     """Panic calls Stop on its own thread before any worker or engine request (``execute_panic_stop``). A page
     request holding the lock (a preview or run being started over a large plan) from the moment the sizing spawn
-    returns delays neither the child's publication, nor Stop, nor the kill, and the listing settles as stopped."""
+    returns delays neither the child's publication, nor Stop, nor the kill, and the count settles as stopped."""
     import ouroboros.startup_historical_audit as audit
 
     root = tmp_path / "data"
@@ -848,17 +1100,22 @@ def test_stop_never_waits_for_a_request_holding_the_lock(tmp_path, monkeypatch):
             assert release.wait(30)
 
     def spawn_then_a_request_holds_the_lock(*args, **kwargs):
-        child = fake(*args, **kwargs)  # the child exists from here on
-        held.append(pool.submit(request))
-        assert holding.wait(10)
-        return child
+        publish = kwargs["on_spawn"]
+
+        def with_reader(child):
+            held.append(pool.submit(request))
+            assert holding.wait(10)
+            publish(child)
+
+        return fake(*args, **{**kwargs, "on_spawn": with_reader})
 
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_a_request_holds_the_lock)
+    ready = _preview(owner, root, tmp_path, measure=False)  # the listing spawns nothing
     try:
-        assert owner.preview(root, tmp_path) is True
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (spawned and owner._process is spawned[0]):
-            time.sleep(0.01)  # the sizing thread publishes the child right after the spawn returns, with no lock
+            time.sleep(0.01)  # the sizing thread publishes the child inside the spawn, with no lock
         assert spawned and owner._process is spawned[0] and owner._lock.locked(), "published while the request holds the lock"
         pool.submit(owner.stop).result(timeout=5)  # blocked direction: Stop returns while the request holds the lock
         assert spawned[0].killed and owner._lock.locked(), "the child is signalled before the request lets go"
@@ -869,15 +1126,16 @@ def test_stop_never_waits_for_a_request_holding_the_lock(tmp_path, monkeypatch):
     held[0].result()
     _join(owner)
     view = owner.projection(root)  # still-working direction: the stop settles exactly as the owner's Cancel does
-    assert (view["state"], view["plan"], view["groups"]) == ("idle", None, [])
+    assert (view["state"], view["plan"], view["revision"], view["groups"]) == ("ready", ready["plan"], 0, ready["groups"])
     assert owner.preview(root, tmp_path) is False and owner.cancel() is False, "after Stop nothing starts"
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": False, "reason": "busy"}
 
 
 @pytest.mark.parametrize("press", ["stop", "cancel"])
 def test_a_stop_or_cancel_reaches_a_sizing_child_spawned_moments_before(tmp_path, monkeypatch, press):
-    """Stop or Cancel lands after the sizing child is spawned and before the sizing thread publishes it: only the
-    thread's check after publishing can signal that child (published with no lock, so a flag set before is seen
-    either way), and the listing settles idle."""
+    """Stop or Cancel lands after the sizing child is spawned and before the sizing thread publishes it: the
+    publication itself signals that child before the spawn's custody record (published with no lock, so a flag set
+    before is seen either way), and the count settles with the list as it was."""
     import ouroboros.startup_historical_audit as audit
 
     root = tmp_path / "data"
@@ -888,23 +1146,360 @@ def test_a_stop_or_cancel_reaches_a_sizing_child_spawned_moments_before(tmp_path
     fake = audit.spawn_maintenance_job
 
     def spawn_then_press(*args, **kwargs):
-        child = fake(*args, **kwargs)
-        getattr(owner, press)()  # nothing is published yet: this can only set the flag
-        return child
+        publish = kwargs["on_spawn"]
+
+        def after_stop(child):
+            getattr(owner, press)()  # nothing is published yet: this can only set the flag
+            assert not child.killed
+            publish(child)
+            assert child.killed, "signalled inside the publication, before any custody record"
+
+        return fake(*args, **{**kwargs, "on_spawn": after_stop})
 
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_press)
+    ready = _preview(owner, root, tmp_path, measure=False)
     try:
-        assert owner.preview(root, tmp_path) is True
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and not (spawned and spawned[0].killed):
             time.sleep(0.01)
-        # blocked direction: the sizing thread's check after publishing signals the child
-        assert spawned and spawned[0].killed, "the sizing thread rechecks after publishing its child"
+        # blocked direction: the publication signals the child
+        assert spawned and spawned[0].killed, "the sizing thread signals the child it publishes after a press"
     finally:
         hold.set()
     _join(owner)
-    view = owner.projection(root)  # still-working direction: the listing settles as a Cancel leaves it
-    assert (view["state"], view["plan"], view["groups"]) == ("idle", None, [])
+    view = owner.projection(root)  # still-working direction: the count settles as a Cancel leaves it
+    assert (view["state"], view["plan"], view["revision"]) == ("ready", ready["plan"], 0)
+
+
+def test_the_list_is_ready_with_every_name_and_no_size_and_removing_never_waits_for_one(tmp_path, monkeypatch):
+    """Ready is the whole list, names, ids and groups, and nothing is counted. No child
+    is spawned, every size and sum is unknown (never 0), each list's version is the plan's revision 0, and Remove
+    removes the chosen ids at once; what it moved has no counted size, said so on the wire and in the row."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    view = _preview(owner, root, tmp_path, measure=False)
+    assert (view["state"], view["revision"], view["error"]) == ("ready", 0, None) and not spawned
+    folders = _group(view, "work_folders")
+    assert (folders["count"], folders["bytes"], folders["bytes_complete"]) == (2, None, False)
+    assert [(item["id"], item["bytes"]) for item in folders["items"]] == [("direct:one", None), ("direct:two", None)], \
+        "a sample named by id, never ranked by a size"
+    assert (view["pool"]["count"], view["pool"]["bytes"], view["pool"]["bytes_complete"]) == (2, None, False)
+    page = owner.items(root, view["plan"], "pool", 0, 50, None)
+    assert page["version"] == f"{view['plan']}.0" and [row["id"] for row in page["items"]] == ["direct:one", "direct:two"]
+    assert all(row["bytes"] is None and row["bytes_complete"] is False for row in page["items"])
+    assert owner.start(root, tmp_path, view["plan"], None, items=["direct:one"]) == {"started": True, "reason": ""}
+    _join(owner)
+    run = owner.projection(root)["run"]
+    assert not spawned and (run["selected"], run["removed"] + run["deleting"]) == (1, 1)
+    assert (run["deleting_bytes"], run["bytes_complete"]) == (None, False), "moved, its size unknown, never zero"
+    assert not (root / "task_drives" / "one").exists() and (root / "task_drives" / "two").is_dir()
+    row = json.loads((root / "logs" / "supervisor.jsonl").read_text().splitlines()[-1])
+    assert (row["type"], row["deleting"], row["deleting_bytes"], row["bytes_complete"]) == ("storage_free", 1, None, False)
+
+
+def test_a_count_publishes_the_same_list_as_its_next_revision(tmp_path, monkeypatch):
+    """Count sizes keeps the plan and its ids; the sized list is published whole as its next revision, largest first,
+    so a page read at the old version answers ``view_changed`` and the reader reads it again from the start."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD), ("two", "direct", "completed", OLD)])
+    (root / "task_drives" / "two" / "more.bin").write_bytes(b"m" * 8192)
+    spawned = _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    before = owner.items(root, ready["plan"], "pool", 0, 50, None)
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": True, "reason": ""}
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 1, None)
+    assert len(spawned) == 1 and (view["done"], view["total"]) == (2, 2)
+    assert owner.items(root, ready["plan"], "pool", 0, 50, before["version"]) == {"error": "view_changed"}
+    after = owner.items(root, ready["plan"], "pool", 0, 50, None)
+    assert after["version"] == f"{ready['plan']}.1" and [row["id"] for row in after["items"]] == ["direct:two", "direct:one"]
+    assert all(row["bytes"] >= 4096 and row["bytes_complete"] for row in after["items"])
+    assert (view["pool"]["bytes"], view["pool"]["bytes_complete"]) == (sum(row["bytes"] for row in after["items"]), True)
+
+
+def test_a_failed_count_keeps_the_list_and_says_why(tmp_path, monkeypatch):
+    """A count that fails publishes nothing: the plan and its revision stay, the failure is said, and Remove still
+    removes from the same list. Its child, still running when its read failed (no wait on that path), stays in the
+    exit census and under the server's Stop until it exits, never under a later Cancel."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    fake = audit.spawn_maintenance_job
+
+    def failing(*args, **kwargs):
+        child = fake(*args, **kwargs)
+        child._lines = [b'{"status":"failed","message":"The disk did not answer."}\n']
+        child.poll = lambda: -9 if child.killed else None  # it said it failed and has not exited yet
+        return child
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", failing)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"]) == ("ready", ready["plan"], 0)
+    assert view["error"] == "The disk did not answer." and view["groups"] == ready["groups"]
+    assert owner._process is None and owner.live_children() == spawned and owner.cancel() is False
+    view = _run(owner, root, tmp_path)
+    assert view["state"] == "done" and view["error"] is None and view["run"]["removed"] + view["run"]["deleting"] == 1
+    assert not spawned[0].killed and owner.live_children() == spawned, "the run's own work never ends it"
+    owner.stop()
+    assert spawned[0].killed and owner.live_children() == []
+
+
+def test_a_count_child_whose_custody_record_failed_stays_under_stop_until_it_exits(tmp_path, monkeypatch):
+    """The spawn publishes the child, then its custody record is refused and the spawn raises with the child not seen to
+    exit (its kill unconfirmed): the count fails and keeps the list; the child stays in the exit census and under the
+    server's Stop, never under a later operation's Cancel."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    fake = audit.spawn_maintenance_job
+
+    def published_then_refused(*args, **kwargs):
+        child = fake(*args, **kwargs)
+        child.poll = lambda: -9 if child.killed else None
+        raise RuntimeError("The count could not be recorded.")
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", published_then_refused)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["revision"], view["error"]) == ("ready", 0, "The count could not be recorded.")
+    assert owner._process is None and owner.live_children() == spawned and owner.cancel() is False
+    owner.stop()
+    assert spawned[0].killed and owner.live_children() == []
+
+
+def test_a_stop_accepted_as_the_count_ends_keeps_the_list_as_it_was(tmp_path, monkeypatch):
+    """Stop takes the lock after the count returned its sizes and before they are published: the publication rechecks
+    Stop under the lock, so the accepted Stop wins and the list stays at its revision, uncounted."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    counted = owner._sizes
+
+    def count_then_stop(*args):
+        sizes = counted(*args)
+        assert sizes and owner.cancel() is True  # the sizes are in hand; nothing is published yet
+        return sizes
+
+    monkeypatch.setattr(owner, "_sizes", count_then_stop)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    assert view["pool"]["bytes"] is None and owner.cancel() is False
+
+
+def test_a_count_is_refused_for_another_list_and_while_anything_else_works(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    hold = threading.Event()
+    spawned = _fake_sizer(monkeypatch, hold=hold)
+    owner = _owner(probes)
+    assert owner.measure(root, tmp_path, "none") == {"started": False, "reason": "preview_outdated"}, "no list yet"
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, "another") == {"started": False, "reason": "preview_outdated"}
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        assert owner.measure(root, tmp_path, ready["plan"]) == {"started": False, "reason": "busy"}
+        assert owner.preview(root, tmp_path) is False, "a preview joins the count"
+        assert owner.start(root, tmp_path, ready["plan"], None, items=["direct:one"]) == {"started": False, "reason": "busy"}
+    finally:
+        hold.set()
+    _join(owner)
+    assert owner.projection(root)["revision"] == 1 and len(spawned) == 1 and (root / "task_drives" / "one").is_dir()
+
+
+def test_saved_groups_alone_keep_their_count(tmp_path, monkeypatch):
+    """With nothing in the ordinary pool, the saved groups' objects are still counted on request."""
+    root, wtroot = tmp_path / "data", tmp_path / "wtroot"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(wtroot))
+    root.mkdir()
+    _leftovers(root, wtroot)
+    spawned = _fake_sizer(monkeypatch)
+    owner = _owner({"seat-live": True, "checkout-live": True}, offered=LEFTOVER_GROUPS)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    listed = [group for group in ready["groups"] if group["count"]]
+    assert ready["pool"]["count"] == 0 and listed and all(group["bytes"] is None for group in listed) and not spawned
+    assert owner.measure(root, tmp_path, ready["plan"]) == {"started": True, "reason": ""}
+    _join(owner)
+    view = owner.projection(root)
+    counted = [group for group in view["groups"] if group["count"]]
+    assert view["revision"] == 1 and len(spawned) == 1 and len(counted) == len(listed)
+    assert all(isinstance(group["bytes"], int) and group["bytes"] > 0 and group["bytes_complete"] for group in counted)
+
+
+class _GitRead:
+    """The pins' ``git rev-list --disk-usage`` read: answers at once, or waits until it is killed."""
+
+    def __init__(self, answer=None, reading=None):
+        self.answer, self.reading, self.killed, self.returncode = answer, reading, threading.Event(), None
+
+    def poll(self):
+        return -9 if self.killed.is_set() else self.returncode
+
+    def kill(self):
+        self.killed.set()
+
+    def communicate(self, timeout=None):
+        if self.answer is not None:
+            self.returncode = 0
+            return self.answer, None
+        if self.reading is not None:
+            self.reading.set()
+        if not self.killed.wait(30 if timeout is None else min(timeout, 30)):
+            raise subprocess.TimeoutExpired("git", timeout)
+        self.returncode = -9
+        return "", None
+
+
+def test_stop_ends_a_pins_read_at_once_and_nothing_stays_published(tmp_path, monkeypatch):
+    """The pins' Git read (up to 120 s) is published like the count child: the census names it while it reads, Stop
+    kills it at once and the count stops; an answered read gives its size; a read whose custody record failed
+    (``spawn_supervised`` ends it and raises) gives no size and leaves nothing published."""
+    from ouroboros import process_custody, storage_free
+
+    row = {"snapshot_id": "s", "baseline_ref": "refs/a", "result_ref": "refs/b", "git_dir": str(tmp_path)}
+    reads = []
+
+    def spawn(cmd, *, drive_root, purpose, scope, on_spawn=None, **popen):
+        assert purpose == "storage_free_pins" and cmd[:3] == ["git", "rev-list", "--disk-usage"]
+        read = reads[0]
+        on_spawn(read)
+        if read.answer == "refused":
+            read.kill()
+            raise RuntimeError("no custody record")
+        return read
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    reading = threading.Event()
+    reads[:] = [_GitRead(reading=reading)]
+    owner = _owner({})
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        sizing = pool.submit(owner._pins_size, tmp_path, row)
+        assert reading.wait(10) and owner.live_children() == [reads[0]]
+        started = time.monotonic()
+        owner.stop()  # blocked direction: the read ends at once, not after its 120 s
+        with pytest.raises(storage_free._Stopped):
+            sizing.result(timeout=5)
+        assert time.monotonic() - started < 5 and reads[0].killed.is_set() and owner._process is None
+    finally:
+        reads[0].kill()
+        pool.shutdown(wait=True)
+    reads[:] = [_GitRead(answer="1234\n")]  # still-working direction
+    owner = _owner({})
+    assert owner._pins_size(tmp_path, row) == 1234 and owner._process is None
+    reads[:] = [_GitRead(answer="refused")]
+    assert owner._pins_size(tmp_path, row) is None and owner._process is None and owner.live_children() == []
+
+
+@pytest.mark.parametrize("press", ["stop", "cancel"])
+def test_a_press_reaches_a_pins_read_inside_its_publication_and_one_before_a_launch_starts_no_reader(tmp_path, monkeypatch, press):
+    """Panic or Cancel while a pins read's Popen returns: its publication (``on_spawn``, before the custody record)
+    signals the read before the spawn goes on, and the count stops. A press before either reader would launch
+    starts neither the Git read nor the count child."""
+    import ouroboros.startup_historical_audit as audit
+    from ouroboros import process_custody, storage_free
+
+    row = {"snapshot_id": "s", "baseline_ref": "refs/a", "git_dir": str(tmp_path)}
+    owner, seen = _owner({}), []
+
+    def spawn(cmd, *, drive_root, purpose, scope, on_spawn=None, **popen):
+        read = _GitRead(answer="1\n")
+        owner.stop() if press == "stop" else owner._cancel.set()  # the flag Cancel sets for the running count
+        on_spawn(read)
+        seen.append(read.killed.is_set())  # where spawn_supervised would write the custody record
+        return read
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    with pytest.raises(storage_free._Stopped):
+        owner._pins_size(tmp_path, row)
+    assert seen == [True] and owner._process is None
+    launched = []
+    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *args, **kwargs: launched.append(args))
+    monkeypatch.setattr(audit, "spawn_maintenance_job", lambda *args, **kwargs: launched.append(args))
+    with pytest.raises(storage_free._Stopped):
+        owner._pins_size(tmp_path, row)
+    with pytest.raises(storage_free._Stopped):
+        owner._sizes(tmp_path, tmp_path, [storage_free._Candidate("work_folders", "direct:x", tmp_path / "x", "direct")])
+    assert launched == []
+
+
+def test_a_stop_while_the_requests_list_is_named_runs_nothing_and_says_so(tmp_path, monkeypatch):
+    """#3991: the owner's Stop lands while the mind's request still reads the listed objects' names. Nothing is
+    published and nothing runs; the receipt and Main say the request stopped."""
+    from ouroboros import maintenance_jobs, storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    spawned = _fake_sizer(monkeypatch)
+    naming, release = threading.Event(), threading.Event()
+    named = storage_free._name_items
+
+    def held(*args):
+        naming.set()
+        assert release.wait(30)
+        return named(*args)
+
+    monkeypatch.setattr(storage_free, "_name_items", held)
+    owner = _owner(probes)
+    said = []
+    try:
+        assert owner.request(root, tmp_path, actor="mind:task-1", request_id="r-1", notify=said.append)["started"]
+        assert naming.wait(10) and owner.cancel() is True
+    finally:
+        release.set()
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["run"]) == ("idle", None, None) and not spawned
+    assert (root / "task_drives" / "one").is_dir()
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["state"], receipt["refusal"]) == ("r-1", "failed", "stopped")
+    assert said == ["Free space (mind:task-1): not run, stopped."]
+
+
+def test_a_stop_between_the_requests_list_and_its_run_keeps_the_list_and_runs_nothing(tmp_path, monkeypatch):
+    """#3991: the owner's Stop lands after the request's list is ready and before its run starts: the request's own
+    start does not clear that Stop, so nothing runs, and the list stays for the owner to read."""
+    from ouroboros import maintenance_jobs, storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    real_start = owner.start
+
+    def stop_then_start(*args, **kwargs):
+        assert owner.cancel() is True  # the request's listing thread is still the one working
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "start", stop_then_start)
+    said = []
+    assert owner.request(root, tmp_path, actor="mind:task-1", request_id="r-2", notify=said.append)["started"]
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["run"]) == ("ready", None) and view["plan"] and (root / "task_drives" / "one").is_dir()
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["state"], receipt["refusal"]) == ("r-2", "failed", "stopped")
+    assert said == ["Free space (mind:task-1): not run, stopped."]
 
 
 @pytest.mark.parametrize("closing", ["stop", "generation"])
@@ -1146,10 +1741,11 @@ def test_leftover_groups_offer_only_proven_leftovers_and_the_run_frees_exactly_t
         "service_folders": ([f"env:{sw._record_name(folders['env'])}", f"test_run:{sw._record_name(folders['run_done'])}"], 1, 0),
     }
     requested = []
-    monkeypatch.setattr(maintenance.child, "request", lambda: requested.append(True))
+    monkeypatch.setattr(maintenance.child, "request", lambda **asked: requested.append(asked))
 
     view = _run(owner, root, tmp_path, groups=LEFTOVER_GROUPS)
-    assert view["state"] == "done" and view["run"]["kept"] == [] and requested == [True]
+    assert view["state"] == "done" and view["run"]["kept"] == []
+    assert requested and all(asked == {"lane": "trash"} for asked in requested), "the seat home's move asks the trash lane"
     assert (view["run"]["removed"], view["run"]["deleting"]) == (4, 1), "the seat home waits in the custody trash"
     assert not seats["done"].exists() and all(seats[name].is_dir() for name in ("copy", "live", "unreadable"))
     [trashed] = list((root / "state" / "custody_trash").iterdir())
@@ -1371,3 +1967,258 @@ def test_free_routes_preview_run_and_cancel(tmp_path, monkeypatch):
         assert done["state"] == "done" and done["run"]["selected"] == 1
         cancelled = client.post("/api/storage/free/cancel")
         assert cancelled.status_code == 202 and cancelled.json()["free"]["state"] == "done"
+        asked = []
+        monkeypatch.setattr(owner, "cancel", lambda operation=None: asked.append(operation) or False)
+        client.post("/api/storage/free/cancel", json={"operation": "op-1"})
+        client.post("/api/storage/free/cancel", json={"operation": None})
+        client.post("/api/storage/free/cancel", content=b'{"operation":')
+        client.post("/api/storage/free/cancel", json={})
+        client.post("/api/storage/free/cancel")
+        assert asked == ["op-1", None, None], "only legacy {} or an empty body stops whatever runs"
+
+
+# ------------------------------------------------------------- admission, Stop and the record (review of the deferred count)
+
+
+def _refuse_threads(monkeypatch, *states):
+    """The system refuses the worker thread of each STATE, as ``Thread.start`` does under resource pressure."""
+    start, names = threading.Thread.start, {f"storage-free-{state}" for state in states}
+
+    def refused(thread):
+        if thread.name in names:
+            raise RuntimeError("can't start new thread")
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refused)
+    return start
+
+
+def _published(owner, spawned):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (spawned and owner._process is spawned[-1]):
+        time.sleep(0.01)
+    assert spawned and owner._process is spawned[-1]
+
+
+@pytest.mark.parametrize("state", ["listing", "measuring", "running"])
+def test_a_worker_the_system_refuses_claims_no_work_and_says_why(tmp_path, monkeypatch, state):
+    """No thread under resource pressure: nothing claims to list, count or run (no endless spinner, no Stop with
+    nothing behind it), the answer says ``start_failed``, nothing is touched, and the next press works."""
+    from ouroboros import storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("gone", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    before = None if state == "listing" else _preview(owner, root, tmp_path, measure=state == "running")
+    start = _refuse_threads(monkeypatch, state)
+    if state == "listing":
+        assert owner.preview(root, tmp_path) is False
+    elif state == "measuring":
+        assert owner.measure(root, tmp_path, before["plan"]) == {"started": False, "reason": "start_failed"}
+    else:
+        assert owner.start(root, tmp_path, before["plan"], ["work_folders"]) == {"started": False, "reason": "start_failed"}
+    view = owner.projection(root)
+    assert view["operation"] is None and owner.cancel() is False and owner.live_children() == []
+    if state == "listing":
+        assert (view["state"], view["plan"], view["error"]) == ("failed", None, storage_free.NOT_STARTED)
+    else:  # the list stands, every choice on it still valid
+        assert (view["state"], view["plan"], view["version"], view["run"]) == ("ready", before["plan"], before["version"], None)
+        assert view["error"] == (storage_free.NOT_STARTED if state == "measuring" else None)
+    assert (root / "task_drives" / "gone").is_dir()
+    monkeypatch.setattr(threading.Thread, "start", start)
+    _preview(owner, root, tmp_path)
+    assert _run(owner, root, tmp_path)["state"] == "done" and not (root / "task_drives" / "gone").exists()
+
+
+@pytest.mark.parametrize("state", ["listing", "running"])
+def test_a_requests_worker_the_system_refuses_fails_its_receipt(tmp_path, monkeypatch, state):
+    """The mind's request: a listing the system cannot start is refused at once (its receipt says ``start_failed``
+    and Main is not told, as for ``busy``); a run it cannot start after the request's own listing fails the receipt,
+    Main hears it, and the list stays for the owner. Nothing claims work either way."""
+    from ouroboros import maintenance_jobs, storage_free
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("gone", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _refuse_threads(monkeypatch, state)
+    said = []
+    answer = owner.request(root, tmp_path, actor="mind:task-1", request_id="r-1", notify=said.append)
+    assert answer == ({"started": False, "reason": "start_failed"} if state == "listing" else {"started": True, "reason": ""})
+    _join(owner)
+    receipt = maintenance_jobs.job(root, storage_free.REQUEST_JOB)
+    assert (receipt["request_id"], receipt["state"], receipt["refusal"]) == ("r-1", "failed", "start_failed")
+    assert ("finished_at" in receipt) is (state == "running")
+    assert said == ([] if state == "listing" else ["Free space (mind:task-1): not run, start failed."])
+    view = owner.projection(root)
+    assert (view["state"], view["operation"]) == ("failed" if state == "listing" else "ready", None)
+    assert owner.cancel() is False and (root / "task_drives" / "gone").is_dir()
+
+
+def test_a_stop_names_its_operation_and_a_late_one_never_reaches_the_next(tmp_path, monkeypatch):
+    """``free.operation`` names what lists, counts or runs now, and a Stop that names it stops only that one: a Stop
+    sent for a count that has ended lands on the next count as nothing, which goes on and publishes."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("one", "direct", "completed", OLD)])
+    owner = _owner(probes)
+    _fake_sizer(monkeypatch)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert (ready["operation"], ready["version"]) == (None, f"{ready['plan']}.0")
+    first_hold = threading.Event()
+    first = _fake_sizer(monkeypatch, hold=first_hold)
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        _published(owner, first)
+        counting = owner.projection(root)
+        operation = counting["operation"]
+        assert counting["state"] == "measuring" and isinstance(operation, str) and operation
+        assert owner.cancel(operation + "-other") is False and owner.cancel(7) is False and not first[0].killed
+        assert owner.cancel(operation) is True and first[0].killed
+    finally:
+        first_hold.set()
+    _join(owner)
+    assert owner.projection(root)["revision"] == 0
+    second_hold = threading.Event()
+    second = _fake_sizer(monkeypatch, hold=second_hold)
+    try:
+        assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+        _published(owner, second)
+        assert owner.projection(root)["operation"] not in (None, operation)
+        assert owner.cancel(operation) is False and not second[0].killed, "a late Stop for the count that ended"
+    finally:
+        second_hold.set()
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["revision"], view["operation"], view["version"]) == ("ready", 1, None, f"{ready['plan']}.1")
+    assert owner.cancel(operation) is False
+
+
+def test_a_stop_whose_kill_is_refused_still_settles_as_a_stop(tmp_path, monkeypatch):
+    """Stop lands as the sizing child starts and the system refuses to kill it (``PermissionError``): the count ends
+    as a Stop when the child does, never as a failed count, and the next Count on the same list runs."""
+    import ouroboros.startup_historical_audit as audit
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("done", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    fake = audit.spawn_maintenance_job
+
+    def spawn_then_stop(*args, **kwargs):
+        child = fake(*args, **kwargs)
+
+        def refused():
+            raise PermissionError(1, "Operation not permitted")
+
+        child.kill = refused
+        assert owner.cancel() is True  # already published: set the flag even when the kill is refused
+        return child
+
+    monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_stop)
+    ready = _preview(owner, root, tmp_path, measure=False)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    view = owner.projection(root)
+    assert (view["state"], view["plan"], view["revision"], view["error"]) == ("ready", ready["plan"], 0, None)
+    monkeypatch.setattr(audit, "spawn_maintenance_job", fake)
+    assert owner.measure(root, tmp_path, ready["plan"])["started"] is True
+    _join(owner)
+    assert owner.projection(root)["revision"] == 1
+
+
+def test_a_pins_read_that_will_not_end_nor_die_never_holds_the_count(tmp_path, monkeypatch):
+    """A Git read past its 120 s whose kill the system refuses: the count goes on without that size after a few
+    seconds more at most. The read is no longer the count's, yet not seen to exit: it stays in the exit census and
+    under the server's Stop until it exits, and a later count's Cancel ends only that count's own read."""
+    from ouroboros import process_custody, storage_free
+
+    class Stubborn:
+        returncode = None
+
+        def __init__(self):
+            self.waits, self.kills, self.alive = [], 0, True
+
+        def poll(self):
+            return None if self.alive else -9
+
+        def kill(self):
+            self.kills += 1
+            raise PermissionError(1, "Operation not permitted")
+
+        def communicate(self, timeout=None):
+            self.waits.append(timeout)
+            raise subprocess.TimeoutExpired("git", timeout)
+
+    read = Stubborn()
+    reads = [read]
+
+    def spawn(cmd, *, drive_root, purpose, scope, on_spawn=None, **popen):
+        on_spawn(reads[-1])
+        return reads[-1]
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawn)
+    owner = _owner({})
+    row = {"snapshot_id": "s", "baseline_ref": "refs/a", "git_dir": str(tmp_path)}
+    assert owner._pins_size(tmp_path, row) is None
+    assert read.waits == [120, 5] and read.kills == 1 and owner._process is None and owner.live_children() == [read]
+    reading, outcome = threading.Event(), []
+    reads.append(_GitRead(reading=reading))  # a later count's own read
+
+    def later():
+        try:
+            outcome.append(owner._pins_size(tmp_path, row))
+        except storage_free._Stopped:
+            outcome.append("stopped")
+
+    owner._thread, owner._operation = threading.Thread(target=later), "later"
+    owner._thread.start()
+    try:
+        assert reading.wait(10) and owner.live_children() == [reads[-1], read]
+        assert owner.cancel("later") is True
+    finally:
+        reads[-1].kill()
+        owner._thread.join(10)
+    assert outcome == ["stopped"] and read.kills == 1, "the later Cancel ended its own read only"
+    assert owner._process is None and owner.live_children() == [read]
+    owner.stop()
+    assert read.kills == 2, "the server's Stop still reaches it"
+    read.alive = False  # it exits at last
+    assert owner.live_children() == []
+
+
+def test_a_run_whose_moves_are_all_stuck_is_recorded_and_told(tmp_path, monkeypatch):
+    """Every moved entry is already stuck when the run ends (the trash lane failed it at once): the run is still
+    evidence, its event names the stuck ids, and the sentence for Main says so, never "nothing removed"."""
+    from ouroboros.task_custody import custody_trash_scan
+
+    root = tmp_path / "data"
+    probes = _drives(root, [("gone", "direct", "completed", OLD)])
+    monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+    monkeypatch.setattr(FreeSpace, "_survived_trash", staticmethod(lambda trash_root: dict(custody_trash_scan(trash_root)[0])))
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    _preview(owner, root, tmp_path)
+    run = _run(owner, root, tmp_path)["run"]
+    assert (run["removed"], run["deleting"], run["stuck"]) == (0, 0, 1)
+    rows = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text().splitlines()]
+    report, = [row["report"] for row in rows if row["type"] == "storage_free"]
+    assert (report["stuck_ids"], report["removed_ids"], report["deleting_ids"]) == (["direct:gone"], [], [])
+    sentence = request_sentence({"actor": "mind:task-1", "outcome": report})
+    assert "moved 1 aside but deletion stalled" in sentence and "nothing removed" not in sentence
+
+
+def test_an_uncounted_run_that_removed_nothing_names_no_size_never_zero(tmp_path, monkeypatch):
+    """Remove never waits for Count: a run of an uncounted list that removed nothing leaves its sums unknown, never a
+    measured 0 GB; once the list is counted, the same empty sum is a real zero."""
+    root = tmp_path / "data"
+    probes = _drives(root, [("busy", "direct", "completed", OLD)])
+    _fake_sizer(monkeypatch)
+    owner = _owner(probes)
+    for measure, expected in ((False, (None, None, False)), (True, (0, 0, True))):
+        probes["busy"] = False
+        _preview(owner, root, tmp_path, measure=measure)
+        probes["busy"] = True  # in use again between the list and the run: kept, nothing removed
+        run = _run(owner, root, tmp_path)["run"]
+        assert (run["removed"], run["deleting"], run["kept"][0]["reason"]) == (0, 0, "in_use")
+        assert (run["removed_bytes"], run["deleting_bytes"], run["bytes_complete"]) == expected

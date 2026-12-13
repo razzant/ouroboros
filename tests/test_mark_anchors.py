@@ -7,6 +7,7 @@ another room's mark and a second call in the same task get nothing.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import pathlib
 
@@ -300,7 +301,7 @@ def _running(root: pathlib.Path, task_id: str, chat_id: int = 1, metadata=None) 
     ctx, task = ctx_for(root, task_id, chat_id), {"id": task_id, "chat_id": chat_id, **(metadata or {})}
     ctx.task_metadata = dict(metadata or {})
     view = mv.capture_memory_view(root, task, mv.view_spec_for_task(task, root, ctx=ctx))
-    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view_json=mv.snapshot_json(view),
+    ctx.context_fit_plan = SimpleNamespace(core=SimpleNamespace(memory_view=canonical_view(view),
                                                                 memory_view_sequence=view.chronicle_sequence))
     return ctx
 

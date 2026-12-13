@@ -10,6 +10,7 @@ import { desiredLiveCardPhase, setLiveCardPhase } from './task_phase_chip.js';
 import { taskDoneIsTerminal } from './log_events.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
 import { keyPath } from './settings_connections.js';
+import { KIMI_CODE } from './kimi_code_preset.js';
 
 /** Settings deep-link path for an API ``connection_id`` (``openrouter`` or ``openrouter@name``); empty for non-API rows. */
 export function connectionSettingsPath(connectionId = '') {
@@ -266,8 +267,12 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         // A wait whose refusal proved both causes carries its quota window too; the row's own evidence.
         const quotaClock = quota || mixed;
         const timed = (row.reason === 'quota' || mixedWait || poolWait) && observesAccess;
+        const membership = row.connection_profile === KIMI_CODE.profile;
+        // The host's typed fact: the membership's usage window is spent. Its direct route watches no reset.
+        const windowSpent = membership && row.refusal_code === 'subscription_window_exhausted';
         node.querySelector('[data-wait-role]').textContent = modelWaitRoleLabel(row.role);
-        node.querySelector('[data-wait-reason]').textContent = modelWaitReasonLabel(reason, observesAccess);
+        node.querySelector('[data-wait-reason]').textContent = windowSpent ? 'Membership usage limit reached'
+            : modelWaitReasonLabel(reason, observesAccess);
         // Amber only while the wait needs the owner (the host's revision-bound fact); a wait that goes on by itself is a
         // quiet tray with a neutral sentence (docs/DESIGN.md "Status marks").
         const owner = row.requires_owner_action === true;
@@ -277,15 +282,18 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         const key = routeConnectionId(row.model);
         node.querySelector('[data-wait-model]').textContent = `${model || 'Model'} · ${keyOff
             ? (key ? connectionLabel(key) : apiProviderLabel(parseModelSource(row.model).source))
-            : !observesAccess ? 'Configured API access' : row.credential_profile_id ? `Account: ${row.credential_profile_id}` : 'Auto rotation'}`;
+            : windowSpent ? 'Kimi Code membership key' : !observesAccess ? 'Configured API access'
+                : row.credential_profile_id ? `Account: ${row.credential_profile_id}` : 'Auto rotation'}`;
         const reset = row.reset_at ? new Date(row.reset_at) : null;
         const known = reset && Number.isFinite(reset.getTime());
         // The organization's Supervisor (deployment_policy, projected on every served row) is never switched here:
         // no branch offers another model or a key its Accounts row cannot turn back on.
         const managed = row.managed === true;
         node.querySelector('[data-wait-reset]').textContent = ((keyOff
-            ? (managed ? 'This API key is turned off or removed in Accounts. Retry once it is back, or stop.'
-                : 'This API key is turned off or removed in Accounts. Turn it back on, choose another model, or stop.') : !observesAccess
+            ? `This ${membership ? 'membership' : 'API'} key is turned off or removed in Accounts. ${managed ? 'Retry once it is back, or stop.'
+                : 'Turn it back on, choose another model, or stop.'}` : windowSpent
+            ? `${known ? `The limit resets ${reset.toLocaleString()}.` : 'Reset time not reported; check it in Kimi Code Console.'} Try again after the reset, ${managed ? '' : 'choose another model, '}or stop.`
+            : !observesAccess
             ? `Automatic access checks are unavailable. Retry after access is restored, ${managed ? '' : 'choose another model, '}or stop.` : (mixed
             ? 'Some accounts need sign-in; others are waiting for quota. ' : '') + (pool
             ? `No account can serve this model now. ${known ? `The engine reported a reset at ${reset.toLocaleString()}; availability is unconfirmed.` : 'The reset time is not known.'}`

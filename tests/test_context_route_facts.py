@@ -1,4 +1,5 @@
 """Route units and working room enter the ordinary fitter before memory selection."""
+from ouroboros.memory_view_job import canonical_view
 from dataclasses import asdict, replace
 import json
 import math
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context_fit as fit, context_measurement, memory_view
+from ouroboros import context_fit as fit, context_measurement
 from ouroboros.context_anchor import InputAnchor
 from ouroboros.contracts.realtime import RouteFacts
 from ouroboros.section_floor import HostSection
@@ -28,7 +29,7 @@ def core(root, *, memory=False):
         development_md="# Development", semi_stable_text="IDENTITY",
         dynamic_text=section.full_text, user_content_json=json.dumps("Exact owner words."),
         dynamic_sections=(section,), section_root=str(root), section_task_id="route-facts-test",
-        memory_view_json=memory_view.snapshot_json(syn.snapshot(story=syn.pages(3, 4000))) if memory else "")
+        memory_view=canonical_view(syn.snapshot(story=syn.pages(3, 4000))) if memory else None)
 
 
 def plan(captured, window, *, facts=None, mode="nano"):
@@ -63,7 +64,7 @@ def test_working_reserve_is_independent_of_reply_allowance_at_initial_fit(tmp_pa
 def test_working_reserve_reaches_the_memory_floor_without_host_sections(tmp_path):
     snapshot = syn.snapshot(story=syn.pages(3, 55_000))
     captured = replace(core(tmp_path), dynamic_text="", dynamic_sections=(),
-                       memory_view_json=memory_view.snapshot_json(snapshot))
+                       memory_view=canonical_view(snapshot))
     ordinary = plan(captured, 70_000)
     route = plan(captured, 70_000, facts=RouteFacts(
         conversation_window_tokens=70_000, working_reserve_tokens=24_000))

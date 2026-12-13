@@ -1,4 +1,5 @@
 """Owner acceptance: incident shape, both density classes, chosen reads and authored boundaries."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 from types import SimpleNamespace
@@ -72,7 +73,7 @@ def _core(mature, root):
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=1))
     core = cf.ContextCore("Required core", "Constitution", "b" * 600_000, "",
         "Identity", "f" * 1_000, '"Assignment"', body_map_parts="## Body map (parts and addresses)\n- Overview: `x.md`",
-        memory_view_json=mv.snapshot_json(snap), section_root=str(root), section_task_id="accept01")
+        memory_view=canonical_view(snap), section_root=str(root), section_task_id="accept01")
     return core, snap
 
 
@@ -98,7 +99,7 @@ def test_fresh_and_mature_envelopes_leave_one_work_room(window, density, mature,
     shown = plan.projection(plan.initial_mode)
     reply = plan.output_reserve_tokens if kind == "total" else 0
     assert shown.calibrated_tokens + reply + -(-window // 8) <= window
-    assert plan.core.memory_view_json == core.memory_view_json
+    assert plan.core.memory_view is core.memory_view
     facts = shown.memory_facts["floor"]
     assert facts["target_tokens"] is None
     if plan.initial_mode == "max":
@@ -264,11 +265,11 @@ def test_a_tight_start_takes_the_body_map_to_its_parts_before_my_humans_returned
 def _replies(core, count):
     """``core`` with the start's only synthetic part: one room of ``count`` short replies without a gist, in the real
     start's own work room (a root task keeps two eighths: ``memory_view.start_room``)."""
-    levels = mv.snapshot_from_json(core.memory_view_json).spec.work_room_levels
+    levels = core.memory_view.spec.work_room_levels
     snap = syn.snapshot(role="integrator", story=syn.pages(2, 200),
         room_facts=syn.room(lane1=[syn.spoken(i, "ouroboros", 400) for i in range(count)], lane2=2))
     snap = dataclasses.replace(snap, spec=dataclasses.replace(snap.spec, work_room_levels=levels))
-    return dataclasses.replace(core, memory_view_json=mv.snapshot_json(snap))
+    return dataclasses.replace(core, memory_view=canonical_view(snap))
 
 
 def _owner_start(env, core, window, schemas):
@@ -400,7 +401,7 @@ def test_owner_max_or_its_recorded_reason_reaches_what_the_person_sees(main_loop
         assert "body_map" in {row["section_id"] for row in shown.get("host_sections_addressed", ())}  # Map at its parts
         if band:  # and none of my memory below a telling
             from ouroboros.memory_forms import stage_of
-            snapshot = mv.snapshot_from_json(core.memory_view_json)
+            snapshot = core.memory_view
             level = mf.kept_level(snapshot, shown)
             assert all(stage_of(snapshot, step, ident) in mf.TELLING_STAGES for step, ids in level.addressed for ident in ids)
     if start[0] == "max":  # the Max measure prices what is sent: an over-count would move every derived window unseen

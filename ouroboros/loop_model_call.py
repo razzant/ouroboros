@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from ouroboros import task_pacing, routing_wait
 from ouroboros import loop_output_exhaustion as output_recovery
 from ouroboros.capability_breakage import carried_once_dispatched, hold_round_change
-from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target, _refusal_window,
+from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target, _refusal_window, lapse_round_refusal,
                                       _restore_context_fit_usage, _snapshot_context_fit_usage, cited_limit_refusal,
                                       main_input_anchor, measured_units, record_input_anchor, reservation_refusal,
                                       reserve_retry_smaller, retry_smaller, sent_reply_tokens)
@@ -1370,7 +1370,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     captions = {}
     msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap, start_captions=captions)
     if msg is None and TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:
-        return msg, cost, ctx.active_context_mode  # its timeout repeat is spent: no image or size retry either
+        return lapse_round_refusal(ctx, cost)  # its timeout repeat is spent: no image or size retry either
     from ouroboros.vision_routing import retry_refused_image_round  # the capture is read right after the send
     retried = None if msg is not None else retry_refused_image_round(ctx, _loop().last_physical_attempt_capture())
     if retried is not None:
@@ -1384,7 +1384,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
         # The stated total's own refusal in a size's words, or a cited declared limit: the passes below recover it in place.
         ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
     if msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
-        return msg, cost, ctx.active_context_mode
+        return (msg, cost, ctx.active_context_mode) if msg is not None else lapse_round_refusal(ctx, cost)
     ctx.accumulated_usage[CONTEXT_REFUSAL_ROUND_KEY] = ctx.round_idx  # this round's size refusal, passes or not
 
     # Snapshot immediately: a reclaim summarizer is itself physically receipted
@@ -1485,7 +1485,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
                 ctx.accumulated_usage, _loop().last_physical_attempt_capture(), fit.measurement, ctx.context_fit_plan)):
             ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow"
         if retry_msg is not None or str(ctx.accumulated_usage.get("_last_llm_error_kind") or "") != "context_overflow":
-            return retry_msg, cost, ctx.active_context_mode
+            return (retry_msg, cost, ctx.active_context_mode) if retry_msg is not None else lapse_round_refusal(ctx, cost)
         refused = ctx.accumulated_usage.get(REFUSED_CANDIDATE_KEY)
         failed_capture, start_captions = ((_refused_candidate(refused), start_captions) if refused
                                           else (_loop().last_physical_attempt_capture(), None))

@@ -124,6 +124,17 @@ test('the live region carries one sentence per phase, never the progress figures
     assert.match(announceSentence(response({ count: count(), error: { at: 'x', message: 'Stopped before it finished.', stopped: true } }), { now: NOW }), /^Stopped before it finished\. Showing the count from today at 15:40\.$/);
     assert.equal(announceSentence(response({ count: count(), free: { ...free, state: 'listing', total: 3 } }), { now: NOW, tray }), 'Ouroboros uses 400 GB. Checking for files to remove. Nothing is removed.');
     assert.equal(announceSentence(response({ count: count(), free: { ...free, state: 'running', total: 3, run: {} } }), { now: NOW, tray }), 'Ouroboros uses 400 GB. Removing. You can leave this tab.');
+    const sizing = { ...free, state: 'measuring', plan: 'p', revision: 0, total: 9, pool: { count: 9, bytes: null, bytes_complete: false, kinds: {}, excluded: [] } };
+    assert.equal(announceSentence(response({ count: count(), free: sizing }), { now: NOW, tray }), 'Ouroboros uses 400 GB. Counting sizes. Nothing is removed.');
+    assert.equal(announceSentence(response({ count: count(), free: { ...sizing, done: 4 } }), { now: NOW, tray: { ...tray, dismissed: true } }),
+        'Ouroboros uses 400 GB. Counting sizes. Nothing is removed.', 'a count is heard even on a dismissed list, without its figures');
+    assert.equal(announceSentence(response({ free: sizing }), { now: NOW, tray: { ...tray, postUnknown: 'Remove' } }),
+        'Not counted yet. The answer to Remove was lost. It may still start, so nothing is sent again from this list. When the count ends or is stopped, a new list can be checked. Counting sizes. Nothing is removed.',
+        'nothing heard asks for a check the count holds back');
+    const stopped = (run) => announceSentence(response({ free: { ...free, state: 'stopped', plan: 'p', run: { stopped: true, not_started: 4, kept: [], ...run } } }), { now: NOW, tray });
+    assert.equal(stopped({ removed: 1, deleting: 2 }), 'Not counted yet. Removal stopped; some items are still being deleted. 4 were not started and stay as they were.');
+    assert.equal(stopped({ removed: 2, deleting: 1 }), stopped({ removed: 1, deleting: 2 }), 'a deletion that ends changes nothing heard until the last');
+    assert.equal(stopped({ removed: 3, deleting: 0 }), 'Not counted yet. Removed 3 items, then stopped. 4 were not started and stay as they were.');
     const ready = { ...free, state: 'ready', plan: 'p', pool: { count: 9, bytes: 1, bytes_complete: true, kinds: {}, excluded: [] } };
     assert.equal(announceSentence(response({ free: ready }), { now: NOW, tray }), 'Not counted yet. 9 items ready to remove.');
     const failedRun = { ...free, state: 'failed', plan: 'p', run: { removed: 2, failed: 1, error: 'OSError', kept: [] } };

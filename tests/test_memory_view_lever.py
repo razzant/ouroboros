@@ -1,4 +1,5 @@
 """Mind-selected memory forms share the authored boundary and preserve concurrent arrivals."""
+from ouroboros.memory_view_job import canonical_view
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ def plan():
     words[2]["immune"] = True
     snap = snapshot(room_facts=room(lane1=words), story=pages(2, 8000))
     core = ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
-                       memory_view_json=mv.snapshot_json(snap))
+                       memory_view=canonical_view(snap))
     facts = floor.view_facts(snap, mv.FULL_VIEW, window_tokens=200000, mode="max", allowances={})
     content = _system_blocks(core, _governance_blocks(None, core, mode="max"), mv.render_story(snap), mv.render_room(snap),
                              mode="max")
@@ -30,7 +31,7 @@ def note_plan():
     from tests.test_memory_view_floor import note_snapshot
     p, snap = plan()
     snap = replace(snap, room={**snap.room, 'notes': note_snapshot().room['notes']})
-    p = replace(p, core=replace(p.core, memory_view_json=mv.snapshot_json(snap)))
+    p = replace(p, core=replace(p.core, memory_view=canonical_view(snap)))
     return floor.select_view(p, 'max', []), snap
 
 
@@ -162,7 +163,7 @@ def _host_section_fixture(tmp_path, monkeypatch):
                    semi_stable_text='\n\n'.join(stable), semi_stable_sections=capture_sections(stable, prefix='stable'),
                    dynamic_head_text='\n\n'.join(heads), dynamic_head_sections=capture_sections(heads, prefix='head'),
                    dynamic_text='\n\n'.join(dynamic), dynamic_sections=capture_sections(dynamic, prefix='dynamic'),
-                   memory_view_json=mv.snapshot_json(snap),
+                   memory_view=canonical_view(snap),
                    connections=('## Connections\n\nFull fixture index.', '## Connections\n\nFixture outline.'))
 
 
@@ -367,7 +368,7 @@ def test_addresses_refuse_core_and_governing_words_and_keep_prior_choices():
     for address in ("core:BIBLE", "F7:" + snap.room["lane1"][-1]["address"]):
         with pytest.raises(ValueError, match="protected"):
             floor.select_view(p, "max", [address])
-    assert p.core.memory_view_json == second.core.memory_view_json
+    assert p.core.memory_view is second.core.memory_view
 
 
 def test_a_selection_over_a_fact_of_other_forms_starts_from_the_whole_view_never_from_its_runs_or_counts():
@@ -601,7 +602,7 @@ def test_a_newly_observed_snapshot_is_disclosed_and_keeps_the_old_reader(tmp_pat
     issuer = ctx._last_context_observation
     snap = replace(snap, owner_words="New governing words.")
     ctx.context_fit_plan = replace(ctx.context_fit_plan, core_sha256="new-core",
-        core=replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(snap)))
+        core=replace(ctx.context_fit_plan.core, memory_view=canonical_view(snap)))
     record_context_view(ctx, messages + [{"role": "user", "content": "Another observation"}], [], fit_measurement={})
     second = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     assert second["status"] == "different_source" and second["previous_source_sha256"] == first["source"]["sha256"]
@@ -653,7 +654,7 @@ def test_queued_b_with_only_a_map_cannot_report_it_as_bs_source_after_c(tmp_path
     a = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
     for name in ("B", "C"):
         ctx.context_fit_plan = replace(ctx.context_fit_plan, core_sha256=name,
-            core=replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words=name))))
+            core=replace(ctx.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words=name))))
         record_context_view(ctx, messages, [], fit_measurement={})
         if name == "B":
             issuer = ctx._last_context_observation
@@ -696,7 +697,7 @@ def test_live_exposures_merge_inspects_that_finish_after_the_worker_calculates(t
         await asyncio.wait_for(finished.get(), 5)
         a = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
         ctx.context_fit_plan = replace(ctx.context_fit_plan, core_sha256="C",
-            core=replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words="C"))))
+            core=replace(ctx.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words="C"))))
         host.messages.append({"role": "user", "content": "C"})
         record_live_exposure(view, "C")  # queued before B publishes
         await release.put(True)
@@ -731,7 +732,7 @@ def test_ordinary_source_survives_cold_continuation_after_uninspected_round(tmp_
     restore_continuation_state(SimpleNamespace(_ctx=resumed), state, [], {}, {}, set())
     if changed:
         resumed.context_fit_plan = replace(resumed.context_fit_plan, core_sha256="new-capture",
-            core=replace(resumed.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words="New words"))))
+            core=replace(resumed.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words="New words"))))
     else:
         monkeypatch.setattr(memory_form_facts, "ordinary_composition", lambda *_: pytest.fail("same source regenerated"))
     record_context_view(resumed, messages, [], fit_measurement={})
@@ -750,11 +751,9 @@ def test_ordinary_rounds_never_encode_snapshot_and_repeated_inspect_reuses_its_d
 
     ctx, messages, _snap = _ordinary_context(tmp_path)
     first = json.loads(_compact_context(ctx, inspect=True))["ordinary_memory"]
-    class Captured(str):
-        def encode(self, *_args, **_kwargs):
-            pytest.fail("unchanged snapshot encoded again")
-    ctx.context_fit_plan = replace(ctx.context_fit_plan, core=replace(ctx.context_fit_plan.core,
-        memory_view_json=Captured(ctx.context_fit_plan.core.memory_view_json)))
+    from ouroboros import memory_view_job
+
+    monkeypatch.setattr(memory_view_job, "frames", lambda *_: pytest.fail("unchanged snapshot serialized again"))
     monkeypatch.setattr(memory_form_facts, "ordinary_composition", lambda *_: pytest.fail("ordinary composition rerun"))
     uninspected = SimpleNamespace(context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
     for n in range(3):
@@ -799,7 +798,7 @@ def test_detached_live_issuer_publishes_reader_to_saved_observation_without_rebi
     assert shown["view_revision"] == issuer["revision"] != current["revision"]
     assert ctx._last_context_observation is current and current["ordinary_memory"]["source"] == first["source"]
     if changed:
-        core = replace(ctx.context_fit_plan.core, memory_view_json=mv.snapshot_json(replace(snap, owner_words="New frame")))
+        core = replace(ctx.context_fit_plan.core, memory_view=canonical_view(replace(snap, owner_words="New frame")))
         ctx.context_fit_plan = rebuild(core)
         assert ctx.context_fit_plan.core_sha256 != issuer["memory_core_sha256"]
     record_context_view(ctx, messages + [{"role": "user", "content": "No inspect in C"}], [], fit_measurement={})

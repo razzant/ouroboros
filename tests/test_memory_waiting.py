@@ -1,4 +1,5 @@
 """Integrating starts expose measurable waiting classes and the existing acts close each one."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import re
@@ -25,7 +26,7 @@ def view(root, role="integrator"):
 
 def line(snapshot):
     p, _ = plan()
-    return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view_json=mv.snapshot_json(snapshot))), "max")
+    return memory_facts(dataclasses.replace(p, core=dataclasses.replace(p.core, memory_view=canonical_view(snapshot))), "max")
 
 
 def test_counts_include_foreign_reviews_and_notes_never_open_projects_and_fall_after_their_acts(tmp_path):

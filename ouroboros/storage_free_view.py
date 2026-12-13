@@ -1,11 +1,12 @@
-"""Temporary space: the wire shapes of the ordinary pool and its pages, computed from the plan and run
-``storage_free`` holds in memory. No disk walk per page. The sizes are observed, never a promise of space
-freed; ``eligible_after`` is the earliest the background may consider an object, never a promised deletion."""
+"""Temporary space: the wire shapes of the tray, its pool and its pages, and Main's sentence for a request the
+mind made, computed from the plan and run ``storage_free`` holds in memory. No disk walk per page. The sizes are
+observed, never a promise of space freed (one not counted is null, never zero); ``eligible_after`` is the earliest
+the background may consider an object, never a promised deletion."""
 
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 try:  # Python 3.11+
     from typing import NotRequired, TypedDict  # type: ignore[attr-defined]
@@ -15,7 +16,9 @@ except ImportError:  # pragma: no cover - CI supports Python 3.10.
 VIEWS = ("pool", "excluded", "outcomes", "manual")
 UNSAVED_LISTED = 50  # the largest paths a manual entry names; ``unsaved_count`` says how many there are
 OUTCOME_ORDER = ("failed", "stuck", "kept", "not_started", "deleting", "removed")
+RUN_EVIDENCE = ("removed", "deleting", "stuck", "failed", "kept")  # a run whose result has one is a storage_free event
 ADVANCED = "advanced_group"  # offered only as a whole saved-work group, with that group's own words
+LARGEST_ITEMS = 20  # a group's largest items the tray names
 
 
 # The whole folder goes, never selected paths.
@@ -26,8 +29,14 @@ class StorageFreeManual(TypedDict):
     # For a working copy: all such paths, including omissions; zero for a commits-only discard on a kept branch.
     # Scratch and payload offers also report zero, not a commit claim: see ``loss``/``paths`` or ``files``/``retained``.
     not_proven_saved_count: int
-    not_proven_saved_bytes: int  # lstat sizes, always whole: a path that cannot be read withholds the offer
-    not_proven_saved: List[Dict[str, Any]]  # ``{path, bytes}`` relative to the copy, largest first, at most UNSAVED_LISTED
+    # lstat sizes, a folder inside the copy by what it holds: whole once known, never a floor (a path that cannot be
+    # read withholds the offer); null while such a folder waits for Count sizes (``needs_count``)
+    not_proven_saved_bytes: Optional[int]
+    not_proven_saved: List[Dict[str, Any]]  # ``{path, bytes}`` relative to the copy, a folder not yet counted (bytes null) first, then largest first, at most UNSAVED_LISTED
+    # a folder of whatever kind is one row, ``folder: true``, for all it holds: nothing inside it has a row or is
+    # counted again; a file says nothing
+    folder_count: NotRequired[int]  # how many of ``not_proven_saved_count`` are such folders, omitted ones included; absent: none
+    needs_count: NotRequired[bool]  # true: a folder inside it is not counted whole yet; not sent until Count sizes it
     omitted_count: int  # paths the list leaves out; ``not_proven_saved_count`` includes them; say so when above zero
     keeps_commits: bool  # for a working copy: its branch or pin stays, with any commits it holds
     producer_retained: NotRequired[bool]  # a marked session-scratch handoff, removed by the custody trash remover
@@ -75,9 +84,9 @@ class StorageFreeKept(TypedDict):
     causes: NotRequired[List[Dict[str, Any]]]  # run summary: exact codes and their counts
 
 
-# The ordinary pool of one plan: `null` at idle, may be present during `listing` with `bytes` still null
-# or partial, final at `ready`. `environment` is a whole temporary working environment, never installed
-# packages alone.
+# The ordinary pool of one plan: `null` until a plan is ready, its counts final then; `bytes` stays null until
+# the owner counts sizes (each count publishes them whole as the plan's next revision). `environment` is a
+# whole temporary working environment, never installed packages alone.
 class StorageFreePool(TypedDict):
     count: int
     bytes: Optional[int]  # null = unknown, never zero
@@ -85,14 +94,15 @@ class StorageFreePool(TypedDict):
     kinds: Dict[str, int]  # count per entry kind: work_folder, working_copy or environment; a kind with none is absent
     excluded: List[StorageFreeKept]  # same reason vocabulary as a run's kept items.
     # The manual door shows when its `count` > 0; its `bytes` null = unknown, never zero.
-    manual: Dict[str, Any]  # ``{count, bytes, bytes_complete, retained[, payloads]}`` of ``view=manual``: the owner's
-    # explicit discard, never in ``count``; ``retained`` are marked session scratch, ``payloads`` proposed heavy files, the rest copies
+    manual: Dict[str, Any]  # ``{count, bytes, bytes_complete, retained[, payloads][, needs_count]}`` of ``view=manual``: the
+    # owner's explicit discard, never in ``count``; ``retained`` are marked session scratch, ``payloads`` proposed heavy files,
+    # the rest copies; ``needs_count`` of them wait for Count sizes (each ``needs_count``), which may run again for them
 
 
-# `GET /api/storage/free/items?plan=&view=&cursor=&limit=&version=`: one page. The pool and the excluded
-# list are immutable once ready (their version is the plan id); outcomes settle and can reorder, so a
-# moved version answers 409 `view_changed` and the client restarts from `cursor=0`. Other 409s:
-# `preview_outdated`, `listing`; 400: `bad_view`.
+# `GET /api/storage/free/items?plan=&view=&cursor=&limit=&version=`: one page. The pool, excluded and manual
+# lists change only when a count publishes sizes (their version is the plan id and its revision); outcomes
+# settle and can reorder. A moved version answers 409 `view_changed` and the client restarts from `cursor=0`.
+# Other 409: `preview_outdated`; 400: `bad_view`.
 class StorageFreeItemsResponse(TypedDict):
     """``GET /api/storage/free/items``: one page; send ``version`` back with the next ``cursor``."""
 
@@ -103,6 +113,93 @@ class StorageFreeItemsResponse(TypedDict):
     counts: Dict[str, int]  # by reason or outcome.
     next_cursor: Optional[int]
     items: List[StorageFreeEntry]
+
+
+class StorageFreeItem(TypedDict):
+    id: str
+    name: str  # the task's title when it has one, else the folder name
+    bytes: Optional[int]
+
+
+class StorageFreeGroup(TypedDict):
+    id: str  # one of ``storage_free.GROUPS``
+    count: int
+    inside_wait: int  # finished less than retention_days ago (the background would still wait)
+    in_use: int  # live, pending, unknown or non-terminal: offered nowhere, named here
+    unreadable: int  # no readable task record (or unreadable custody): shown, never freed
+    bytes: Optional[int]
+    bytes_complete: bool
+    # The largest counted, at most LARGEST_ITEMS; while none of the group is counted, its first LARGEST_ITEMS by id
+    # with ``bytes`` null: names to read, never a size ranking.
+    items: List[StorageFreeItem]
+
+
+class StorageFreeRun(TypedDict):
+    groups: List[str]
+    selected: int
+    done: int
+    removed: int
+    removed_bytes: Optional[int]  # their counted size; null: none of them was counted (never zero)
+    deleting: int  # moved aside, the maintenance child has not deleted them yet
+    deleting_bytes: Optional[int]
+    bytes_complete: bool  # every removed and deleting item was counted whole; false: the sums are at least this much
+    stuck: int  # moved aside and survived the child's removal; retried at the child's next run
+    kept: List[StorageFreeKept]
+    failed: int  # the removal itself failed; not in ``kept``
+    not_started: int  # stopped before it: untouched
+    outcomes_ready: bool  # ``view=outcomes`` answers for this run
+    free_before: Optional[int]
+    free_after: Optional[int]
+    stopped: bool
+    error: Optional[str]
+
+
+class StorageFree(TypedDict):
+    state: Literal["idle", "listing", "ready", "measuring", "running", "done", "failed", "stopped"]
+    plan: Optional[str]
+    revision: int  # 0 until sized; a completed count advances the pool, excluded and manual pages together
+    version: Optional[str]  # the version those pages answer with now (``plan.revision``); null: no plan
+    # the listing, count or run under way, a new id each; null when none. Stop sends it. The mind's ``free_storage``
+    # that removes keeps one id: its state reads ``listing`` until its run starts, then ``running``
+    operation: Optional[str]
+    started_at: Optional[str]
+    finished_at: Optional[str]
+    done: int  # objects counted so far (measuring) or attempted (running)
+    total: int
+    groups: List[StorageFreeGroup]
+    pool: Optional[StorageFreePool]  # the ordinary action's pool: null until a plan exists
+    run: Optional[StorageFreeRun]
+    error: Optional[str]  # why the listing failed (``failed``), or why the last count stopped (``ready``: the plan stands)
+
+
+# There is no "select all" on the wire: the client sends each id; two forms answer `selection_conflict`.
+class StorageFreeRequest(TypedDict):
+    """``POST /api/storage/free``: the plan id the preview answered with and what to free of it:
+    exact ``items`` of the ordinary pool, whole ``groups``, or the exact ``manual`` discards with
+    ``accept_loss``; one form per request."""
+
+    plan: str
+    groups: NotRequired[List[str]]  # ids of ``storage_free.GROUPS``
+    items: NotRequired[List[str]]  # ids of ``view=pool``; any bad id refuses the whole request
+    manual: NotRequired[List[str]]  # ids of ``view=manual``, each one the owner chose; one not offered, unknown or outdated refuses the whole request
+    # Send true only after the owner accepts losing the whole selected copy or scratch entry, including
+    # contents not listed, or the exact files of a payload offer. Otherwise: ``loss_not_accepted``.
+    accept_loss: NotRequired[bool]
+    # ``manual`` only: the ``free.version`` the chosen rows were read under. Another one, or none for a copy whose
+    # loss names a counted folder inside it, refuses ``view_changed``: read ``view=manual`` again and ask again.
+    version: NotRequired[str]
+
+
+class StorageFreeMeasureRequest(TypedDict):
+    """``POST /api/storage/free/measure``: count the sizes of the ready plan with this id; it changes nothing else."""
+
+    plan: str
+
+
+class StorageFreeCancelRequest(TypedDict):
+    """``POST /api/storage/free/cancel``: Stop the ``free.operation`` it names; none named stops whatever runs."""
+
+    operation: NotRequired[str]  # an operation that has ended (or another one) is never signalled
 
 
 def entry(item: Any, *, reason: Optional[str] = None, outcome: Optional[str] = None) -> StorageFreeEntry:
@@ -145,6 +242,30 @@ def manual_ids(plan: Dict[str, Any]) -> set:
     return {item.key for item in _manual(plan)}
 
 
+def version_of(plan: Dict[str, Any]) -> str:
+    """The version of the plan's pool, excluded and manual pages, and of the loss a manual discard accepts."""
+    return f"{plan['id']}.{plan.get('revision', 0)}"
+
+
+def held_offer(offer: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy's discard offer as the plan holds it: its largest UNSAVED_LISTED files with their whole count and bytes,
+    and every folder inside it (``nested``: the bytes it holds, None until Count sizes it whole)."""
+    files = [(rel, size) for rel, size in offer["unsaved"] if rel not in offer["nested"]]
+    return {**offer, "unsaved": files[:UNSAVED_LISTED], "unsaved_count": len(offer["unsaved"]),
+            "unsaved_bytes": sum(size for _rel, size in files)}
+
+
+def needs_count(manual: Dict[str, Any]) -> bool:
+    return None in (manual.get("nested") or {}).values()
+
+
+def loss(manual: Dict[str, Any]) -> Tuple[Optional[int], List[Tuple[str, Optional[int]]]]:
+    """What a discard loses: its bytes (None while a folder inside waits for Count sizes) and its largest paths."""
+    nested = manual.get("nested") or {}
+    listed = sorted([*manual["unsaved"], *nested.items()], key=lambda pair: (pair[1] is not None, -(pair[1] or 0), pair[0]))
+    return (None if needs_count(manual) else manual["unsaved_bytes"] + sum(nested.values())), listed[:UNSAVED_LISTED]
+
+
 def _manual_summary(plan: Dict[str, Any]) -> Dict[str, Any]:
     """The by-hand pool fact. ``payloads`` names proposed heavy files and appears only when one exists, so a plan
     with no payload offer keeps the previous summary shape."""
@@ -154,16 +275,21 @@ def _manual_summary(plan: Dict[str, Any]) -> Dict[str, Any]:
     payloads = sum(1 for item in found if item.manual.get("payload_release"))
     if payloads:
         summary["payloads"] = payloads
+    waiting = sum(1 for item in found if needs_count(item.manual))
+    if waiting:
+        summary["needs_count"] = waiting
     return summary
 
 
 def _manual_entry(item: Any) -> StorageFreeEntry:
-    offer = item.manual  # the plan holds the largest UNSAVED_LISTED paths with the whole count and bytes
+    offer = item.manual  # the plan holds the largest UNSAVED_LISTED files and every folder inside, with the whole count
+    (total, listed), nested = loss(offer), offer.get("nested") or {}
     manual = {
-        "not_proven_saved_count": offer["unsaved_count"], "not_proven_saved_bytes": offer["unsaved_bytes"],
-        "not_proven_saved": [{"path": rel, "bytes": size} for rel, size in offer["unsaved"][:UNSAVED_LISTED]],
+        "not_proven_saved_count": offer["unsaved_count"], "not_proven_saved_bytes": total,
+        "not_proven_saved": [{"path": rel, "bytes": size, **({"folder": True} if rel in nested else {})} for rel, size in listed],
         "omitted_count": max(0, offer["unsaved_count"] - UNSAVED_LISTED),
-        "keeps_commits": bool(offer["keep_branch"])}
+        "keeps_commits": bool(offer["keep_branch"]), **({"needs_count": True} if total is None else {}),
+        **({"folder_count": len(nested)} if nested else {})}
     if offer.get("producer_retained"):
         manual.update(producer_retained=True, loss=str(offer.get("loss") or "producer-retained session scratch"),
                       paths=[str(path) for path in offer.get("paths") or ()])
@@ -194,15 +320,103 @@ def _sized(items: List[Any]) -> Dict[str, Any]:
             "bytes_complete": len(sized) == len(items) and not any(item.unreadable for item in sized)}
 
 
+def group_view(group: Dict[str, Any]) -> StorageFreeGroup:
+    candidates = group["candidates"]
+    ranked = sorted((item for item in candidates if item.bytes is not None), key=lambda item: -item.bytes) or sorted(
+        candidates, key=lambda item: item.key)  # none counted yet: names by id, never a size ranking
+    ranked = ranked[:LARGEST_ITEMS]
+    return {"id": group["id"], "count": len(candidates), "inside_wait": sum(1 for item in candidates if item.inside_wait),
+            "in_use": group["in_use"], "unreadable": group["unreadable"], **_sized(candidates),  # type: ignore[typeddict-item]
+            "items": [{"id": item.key, "name": item.name, "bytes": item.bytes} for item in ranked]}
+
+
+def kept_view(run: Dict[str, Any]) -> List[StorageFreeKept]:
+    causes: Dict[str, Dict[str, int]] = {}
+    for item in run["items"]:
+        category = run["kept_items"].get(item.key)
+        if category:
+            counts = causes.setdefault(category, {})
+            code = item.cause or category
+            counts[code] = counts.get(code, 0) + 1
+    return [{"reason": reason, "count": count, **({"causes": [
+        {"cause": code, "count": n} for code, n in sorted(causes[reason].items())]}
+        if any(code != reason for code in causes.get(reason, {})) else {})}
+        for reason, count in sorted(run["kept"].items()) if count]
+
+
+def run_view(run: Dict[str, Any], settled: Any, free_after: Optional[int]) -> StorageFreeRun:
+    """The result as it stands now (``FreeSpace._settled``). A size the run never counted stays unknown, never zero."""
+    removed, deleting, stuck = settled
+    sizes, partial = run["sizes"], {item.key for item in run["items"] if item.unreadable}
+    sized = any(size is not None for size in sizes.values())  # an uncounted run says no sum, an empty one's too
+    reached = set(run["failed"]).union(removed, deleting, stuck)  # one set per reading: a poll may meet thousands
+
+    def counted(keys: List[str]) -> Optional[int]:
+        known = [sizes[key] for key in keys if sizes.get(key) is not None]
+        return sum(known) if known or (sized and not keys) else None
+
+    return {
+        "groups": run["groups"], "selected": run["selected"], "done": run["done"],
+        "removed": len(removed), "removed_bytes": counted(removed),
+        "deleting": len(deleting), "deleting_bytes": counted(deleting),
+        "bytes_complete": sized and all(sizes.get(key) is not None and key not in partial for key in [*removed, *deleting]),
+        "stuck": len(stuck), "kept": kept_view(run), "failed": len(run["failed"]),
+        "not_started": sum(1 for item in run["items"] if item.key not in run["kept_items"] and item.key not in reached),
+        "outcomes_ready": True, "free_before": run["free_before"], "free_after": free_after,
+        "stopped": run["stopped"], "error": run["error"],
+    }
+
+
+def _counted(size: Any, whole: Any) -> str:
+    """A counted size in Main's words: one not counted is said so, never zero; a partial count is a floor."""
+    if not isinstance(size, int) or isinstance(size, bool):
+        return "size not counted"
+    return ("" if whole is not False else "at least ") + f"{size / 1e9:.1f} GB"
+
+
+def request_sentence(receipt: Dict[str, Any]) -> str:
+    """One plain English sentence for Main about a request the mind made; the client renders it as a system row."""
+    who = str(receipt.get("actor") or "the mind")
+    if receipt.get("refusal"):
+        return f"Free space ({who}): not run, {str(receipt['refusal']).replace('_', ' ')}."
+    outcome = receipt.get("outcome")
+    if not isinstance(outcome, dict):
+        preview = (receipt.get("preview") or {}).get("pool") or {}
+        count = preview.get('count', 0)
+        return (f"Free space ({who}): looked only; {count} {'item' if count == 1 else 'items'} could go"
+                + (f", {_counted(preview.get('bytes'), preview.get('bytes_complete'))}" if count else "") + ".")
+    kept = sum(int(row.get("count") or 0) for row in outcome.get("kept") or ())  # why: the Free tray's words
+    whole = outcome.get("bytes_complete")
+    parts = [f"removed {outcome['removed']} ({_counted(outcome.get('removed_bytes'), whole)})"] if outcome.get("removed") else []
+    if outcome.get("deleting"):
+        parts.append(f"moved {outcome['deleting']} aside ({_counted(outcome.get('deleting_bytes'), whole)}), queued for deletion")
+    if outcome.get("stuck"):
+        parts.append(f"moved {outcome['stuck']} aside but deletion stalled; maintenance will retry")
+    if not parts:
+        parts.append("nothing removed")
+    if outcome.get("stopped"):
+        parts.append("run stopped before all selected items were processed")
+    if outcome.get("error"):
+        parts.append("run failed")
+    if kept:
+        parts.append(f"kept {kept}, Storage → Free says why")
+    if outcome.get("failed"):
+        parts.append(f"{outcome['failed']} failed")
+    after = outcome.get("free_after")
+    if isinstance(after, int):
+        parts.append(f"free now {after / 1e9:.1f} GB")
+    return f"Free space ({who}): " + "; ".join(parts) + "."
+
+
 def outcomes(run: Optional[Dict[str, Any]], settled: Any) -> List[StorageFreeEntry]:
     """Every selected object's own result as it stands now, failures first."""
     if not run:
         return []
     removed, deleting, stuck = (set(part) for part in settled)
-    rows = []
+    failed, rows = set(run["failed"]), []
     for item in run["items"]:
         kept = run["kept_items"].get(item.key)
-        outcome = ("failed" if item.key in run["failed"] else "stuck" if item.key in stuck else "kept" if kept
+        outcome = ("failed" if item.key in failed else "stuck" if item.key in stuck else "kept" if kept
                    else "deleting" if item.key in deleting else "removed" if item.key in removed else "not_started")
         rows.append(entry(item, reason=kept, outcome=outcome))
     return sorted(rows, key=lambda row: (OUTCOME_ORDER.index(row["outcome"]), row["id"]))
@@ -223,7 +437,7 @@ def page(plan: Dict[str, Any], view: str, rows: Optional[List[StorageFreeEntry]]
         listed = rows or []
         for row in listed:
             counts[row["outcome"]] = counts.get(row["outcome"], 0) + 1
-    version = plan["id"]
+    version = version_of(plan)
     if view == "outcomes":
         version = hashlib.sha256("\n".join(f"{row['id']}\0{row['outcome']}" for row in listed).encode()).hexdigest()[:16]
     end = cursor + limit

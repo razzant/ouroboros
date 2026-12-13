@@ -903,9 +903,7 @@ def hold_selection(owner, addresses, *, owner_note: bool) -> None:
     plan, mode = own_view(held[1]), held[1].initial_mode  # the capture select_view draws from, a kept start aside
     try:
         if any(form.startswith("F7a:") for form in addresses):
-            from ouroboros.memory_view import snapshot_from_json
-
-            snapshot = snapshot_from_json(plan.core.memory_view_json)
+            snapshot = plan.core.memory_view
             if waiting_ranges(snapshot, kept_level(snapshot, plan.projection(mode).memory_facts), owner._view_forms):
                 owner._primary_view = None
                 return
@@ -996,12 +994,11 @@ def restored_selection(owner, plan, messages: list):
     cannot read it now (``journal_unreadable``, an import still filling it: that proves no form gone, so my list stays
     whole) or a replay fails (logged)."""
     from ouroboros.memory_floor import MODES, kept_level, select_view
-    from ouroboros.memory_view import snapshot_from_json
 
-    forms, memory = list(getattr(owner, "_view_forms", None) or ()), getattr(getattr(plan, "core", None), "memory_view_json", "")
+    forms, memory = list(getattr(owner, "_view_forms", None) or ()), getattr(getattr(plan, "core", None), "memory_view", None)
     absent, waiting, chosen = [], [], plan
     try:
-        snapshot = snapshot_from_json(memory) if form_replay(owner, plan) is not None and memory else None
+        snapshot = memory if form_replay(owner, plan) is not None else None
         for mode in MODES if snapshot is not None and snapshot.active else ():
             if getattr(plan, f"{mode}_projection", None) is not None:
                 waits = replay_forms(snapshot, kept_level(snapshot, chosen.projection(mode).memory_facts), forms, absent)[1]

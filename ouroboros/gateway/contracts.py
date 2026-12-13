@@ -24,7 +24,7 @@ from ouroboros.storage_deleted import (  # noqa: F401 -- public re-exports
 )
 from ouroboros.storage_free import (  # noqa: F401 -- public re-exports
     StorageFree, StorageFreeEntry, StorageFreeGroup, StorageFreeItem, StorageFreeItemsResponse, StorageFreeKept, StorageFreePool,
-    StorageFreeRequest, StorageFreeRun,
+    StorageFreeCancelRequest, StorageFreeMeasureRequest, StorageFreeRequest, StorageFreeRun,
 )
 from ouroboros.gateway.claudexor_contracts import (  # noqa: F401 -- public re-exports
     ClaudexorReadState, ClaudexorStatusReads, ClaudexorPassiveReadError, ClaudexorQuotaResponse,
@@ -995,7 +995,6 @@ class SkillDeleteResponse(TypedDict, total=False):  # `POST /api/skills/{skill}/
     error: str
 
 
-
 class DesktopAutostartResponse(TypedDict):  # GET/POST /api/desktop/autostart (OS registration) and /api/desktop/background (unavailable|off|on)
     state: Literal["unavailable", "off", "on", "other_copy", "disabled_by_os"]
     reason: NotRequired[str]  # present only when unavailable
@@ -1080,6 +1079,7 @@ class ProviderTestResponse(TypedDict):
     error: NotRequired[str]
     caution: NotRequired[str]  # the request went to a server that named no program, whatever the outcome
     code: NotRequired[Literal["ollama_guard_consent", "ollama_guard_held", "ollama_guard_unavailable"]]  # a failed Test's withheld send: consent needed, an address hold, an Ollama to upgrade
+    model: NotRequired[str]  # Kimi Code: the model ID the Test's request named, whatever the outcome; absent if none was sent or it is unsafe to show (llm_probe._model_label)
 
 
 class ExecutorRef(TypedDict, total=False):
@@ -1593,7 +1593,7 @@ __all__ = [
     "StoragePlace", "StorageResponse", "StorageRest", "StorageVolume", "StorageRemover",
     "StorageActiveProject", "StorageDeletedFolder", "StorageDeletedProject", "StorageDeletedProjects", "StorageFolderPart",
     "StorageFree", "StorageFreeEntry", "StorageFreeGroup", "StorageFreeItem", "StorageFreeItemsResponse", "StorageFreeKept",
-    "StorageFreePool", "StorageFreeRequest", "StorageFreeRun", "OwnerKeepRequest", "OwnerKeepResponse",
+    "StorageFreePool", "StorageFreeCancelRequest", "StorageFreeMeasureRequest", "StorageFreeRequest", "StorageFreeRun", "OwnerKeepRequest", "OwnerKeepResponse",
     "KeptService", "KeptServicesResponse", "KeptServiceStopRequest", "KeptServiceStopResponse",
     "HTTP_ENDPOINTS",
     "WS_MESSAGE_TYPES",

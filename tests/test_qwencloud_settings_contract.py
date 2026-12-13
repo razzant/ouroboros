@@ -15,7 +15,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from ouroboros.provider_connections import connection_rows as _rows
-from ouroboros.qwencloud import qwencloud_key_moves
+from ouroboros.compatible_profiles import key_move_profile
 from ouroboros.secret_masking import mask_settings_secret
 from ouroboros.server_runtime import provider_slot_proposals
 from ouroboros.settings_setup_contract import validate_setup_payload
@@ -43,7 +43,7 @@ def test_one_endpoint_identity_reads_the_shared_fixture():
     """The server's twin of the page's ``qwenCloudDraftProblem`` move check (web/tests/settings_accounts.test.js)."""
     cases = json.loads((Path(__file__).resolve().parent.parent / "web/tests/fixtures/qwencloud_urls.json").read_text())
     rows = [({**ROW, "base_url": a}, {**ROW, "base_url": b}, moves) for a, b, moves in cases["key_moves"]]
-    assert [(a["base_url"], b["base_url"]) for a, b, moves in rows if qwencloud_key_moves(a, b) is not moves] == []
+    assert [(a["base_url"], b["base_url"]) for a, b, moves in rows if bool(key_move_profile(a, b)) is not moves] == []
 
 
 def _app(install, monkeypatch):
@@ -144,7 +144,8 @@ def test_a_qwencloud_key_moves_no_proposal_for_a_role_it_was_not_chosen_for(stat
     whether the key is unused, chosen for Main or named only by an agent; an authored value is never proposed over."""
     before = {**STATES[state], **USES[use]}
     rows = [*before.get("OUROBOROS_CONNECTIONS", []), ROW]
-    alone = provider_slot_proposals(dict(before), by_key_only=by_key_only)
+    # Before the key no Main chose it: a Main naming an absent row is a removed row's, which recruits no other key.
+    alone = provider_slot_proposals(dict(STATES[state] if use == "main" else before), by_key_only=by_key_only)
     beside = provider_slot_proposals({**before, "OUROBOROS_CONNECTIONS": rows}, by_key_only=by_key_only)
     assert {role: beside[role] for role in ROLES} == {role: alone[role] for role in ROLES}
 

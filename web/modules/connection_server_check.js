@@ -126,13 +126,19 @@ export function consentEdit(box, url, against = 'applied') {
     return stood ? '' : null;
 }
 
-/** A test's line: its outcome, then the `caution` of a request that reached `/v1` on a server which named no program, whatever the outcome. */
-export function providerTestStatusText(result = {}) {
+/** A test's outcome, then the `caution` of a request that reached `/v1` on a server which named no program, whatever the outcome. */
+function testOutcomeText(result = {}) {
     const caution = String(result?.caution || '').trim();
     if (result?.ok === true) return caution ? `Works. ${caution}` : 'Works';
     const reason = String(result?.error || '').trim();
     const failed = reason ? `Not ready — ${reason}` : 'Not ready';
     return caution ? `${failed}${/[.!?]$/.test(failed) ? '' : '.'} ${caution}` : failed;
+}
+
+/** A test's line: its outcome, then the model the server says its request named (`ProviderTestResponse.model`: Kimi Code's Test only). */
+export function providerTestStatusText(result = {}) {
+    const model = typeof result?.model === 'string' ? result.model.trim() : '';
+    return model ? `${testOutcomeText(result)} · model tested: ${model}` : testOutcomeText(result);
 }
 
 /** Its tone: a passed test that reached a server which named no program is a warning, not a plain success; a request the
@@ -146,7 +152,7 @@ export function providerTestNetworkErrorStatus(error) {
 }
 
 /** A Test's result line as a host keeps it: words, tone and the typed code the check withheld for (''). */
-export const testVerdict = (data) => ({ text: providerTestStatusText(data), tone: providerTestTone(data), code: guardCode(data) });
+export const testVerdict = (data) => ({ text: testOutcomeText(data), tone: providerTestTone(data), code: guardCode(data) });
 
 /** What a draft's Test says of its box next: the code it was withheld for, none when it passed on a server that named its
  *  program, and what stood before when it failed otherwise or passed on a caution (the consent still matters). */

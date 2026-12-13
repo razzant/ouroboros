@@ -27,7 +27,7 @@ def _scale_core(root):
        for extra, fits in ((0, True), (400000, False))], 0, 3, 8))
 def test_retained_scale_candidate_matches_live_admission(tmp_path, monkeypatch, window, extra_chars, fits, producers):
     import socket
-    from ouroboros import context_fit as cf, memory_view as mv
+    from ouroboros import context_fit as cf
     from ouroboros.call_protocol import CallSpec
     from ouroboros.call_peers import LiveCallHub
     from ouroboros.contracts.live_conversation import LiveConfig
@@ -102,7 +102,7 @@ def test_retained_scale_candidate_matches_live_admission(tmp_path, monkeypatch, 
         assert arithmetic['room_above_start_tokens'] == diagnostic['margin_tokens'] - diagnostic['start_work_room_tokens']
         story = next(b for b in diagnostic['blocks'] if b['block'] == 'story')
         assert story['forms']['accounts whole'] == 1
-    assert result['work_room_levels'] == mv.snapshot_from_json(core.memory_view_json).spec.work_room_levels
+    assert result['work_room_levels'] == core.memory_view.spec.work_room_levels
     if fits:
         from ouroboros.context_window import resolve_window
         assert result['window_record'] == asdict(resolve_window(server.plan, measured['response_reserve_tokens'],

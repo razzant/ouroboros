@@ -34,12 +34,18 @@ _STATM = "/proc/self/statm"  # Linux: this process's sizes in pages; the second 
 def _rss() -> tuple[int | None, str]:
     """This process's memory, measured in-process and named for what it is.
 
-    No subprocess or census on a direct/duty producer. psutil (shipped on Windows) gives the current
-    resident size; macOS the current physical footprint (``_footprint``: what the kernel charges the
-    process, compressed pages included, so pressure never hides it), labelled ``footprint``; Linux the
+    No subprocess or census on a direct/duty producer. macOS gives the current physical footprint
+    (``_footprint``: what the kernel charges the process, compressed pages included, so pressure never
+    hides it), labelled ``footprint``, whether or not psutil is installed there (its resident size leaves
+    the compressed pages out); psutil (shipped on Windows) the current resident size; Linux the
     current resident size (``_STATM``). Elsewhere, or when that read fails, the stdlib's lifetime
     high-water mark is labelled ``peak``, never presented as current.
     """
+    try:
+        if sys.platform == "darwin":
+            return _footprint(), "footprint"
+    except (OSError, AttributeError):
+        pass
     try:
         import psutil
         return psutil.Process().memory_info().rss, "current"
@@ -48,8 +54,6 @@ def _rss() -> tuple[int | None, str]:
     except Exception:
         return None, "unobserved"
     try:
-        if sys.platform == "darwin":
-            return _footprint(), "footprint"
         if sys.platform.startswith("linux"):
             return int(pathlib.Path(_STATM).read_bytes().split()[1]) * os.sysconf("SC_PAGE_SIZE"), "current"
     except (OSError, ValueError, IndexError, AttributeError):
@@ -62,19 +66,30 @@ def _rss() -> tuple[int | None, str]:
         return None, "unobserved"
 
 
-def _footprint() -> int:
-    """macOS: this process's ``ri_phys_footprint`` (``proc_pid_rusage``, ``RUSAGE_INFO_V0``), from libSystem."""
+_RUSAGE_V0 = ("user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size",
+              "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime")
+_RUSAGE_V4 = _RUSAGE_V0 + (  # the fields ``RUSAGE_INFO_V1`` to ``V4`` add, in the kernel's order
+    "child_user_time", "child_system_time", "child_pkg_idle_wkups", "child_interrupt_wkups", "child_pageins",
+    "child_elapsed_abstime", "diskio_bytesread", "diskio_byteswritten", "cpu_time_qos_default",
+    "cpu_time_qos_maintenance", "cpu_time_qos_background", "cpu_time_qos_utility", "cpu_time_qos_legacy",
+    "cpu_time_qos_user_initiated", "cpu_time_qos_user_interactive", "billed_system_time", "serviced_system_time",
+    "logical_writes", "lifetime_max_phys_footprint", "instructions", "cycles", "billed_energy", "serviced_energy",
+    "interval_max_phys_footprint", "runnable_time")
+
+
+def _footprint(peak: bool = False) -> int:
+    """macOS: this process's ``ri_phys_footprint`` (``proc_pid_rusage``, ``RUSAGE_INFO_V0``), from libSystem;
+    ``peak``: its lifetime high-water mark instead (``ri_lifetime_max_phys_footprint``, ``RUSAGE_INFO_V4``)."""
     import ctypes
 
-    class Info(ctypes.Structure):  # struct rusage_info_v0
-        _fields_ = [("uuid", ctypes.c_uint8 * 16), *((name, ctypes.c_uint64) for name in (
-            "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size",
-            "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime"))]
+    class Info(ctypes.Structure):  # struct rusage_info_v0, or _v4
+        _fields_ = [("uuid", ctypes.c_uint8 * 16),
+                    *((name, ctypes.c_uint64) for name in (_RUSAGE_V4 if peak else _RUSAGE_V0))]
 
     info = Info()
-    if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 0, ctypes.byref(info)) != 0:
+    if ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 4 if peak else 0, ctypes.byref(info)) != 0:
         raise OSError("proc_pid_rusage refused")
-    return int(info.phys_footprint)
+    return int(info.lifetime_max_phys_footprint if peak else info.phys_footprint)
 
 
 def sample() -> dict:

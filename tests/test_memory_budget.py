@@ -375,11 +375,9 @@ def _native_standing_room(ci, sent, tools):
 
     from ouroboros import memory_floor as floor
     from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
-    from ouroboros.memory_view import snapshot_from_json
-
     # Select the reference form on the actual Main capture, with no chat/work material in that form.
     # This oracle has no dependency on the meter's rendered blocks or its receipt.
-    snapshot = replace(snapshot_from_json(sent["observed"]["core"].memory_view_json),
+    snapshot = replace(sent["observed"]["core"].memory_view,
                        room=None, conversations=(), owner_words="")
     level = floor.telling_level(snapshot)
     assert dict(level.steps) == {"F5l": 1}
@@ -998,20 +996,30 @@ def test_flat_windows_scratchpad_uses_the_same_wire_text(memory_profile):
 
 @pytest.mark.parametrize("filler", ["Short", "an intact source paragraph " * 80])
 def test_pressure_registry_matches_native_retention_without_a_meter_write(memory_profile, filler):
+    from ouroboros.context_sections import _build_registry_section
+    from ouroboros.llm_messages import BLOCK_ROLE_KEY
     from ouroboros.section_floor import address_section
 
     root = memory_profile.drive_root
     ChronicleStore(root).ensure_activated(wait=True)
-    (root / "memory/registry.md").write_text(f"## Registry heading\n\n{filler}")
+    # Exercise Windows line endings regardless of the test runner's platform.
+    source = f"## Registry heading\r\n\r\n{filler}"
+    (root / "memory/registry.md").write_bytes(source.encode("utf-8"))
     captured = memory_budget._capture(root, {})
-    part = next(p for p in captured[0].dynamic_sections if p.section_id == "registry")
     before = _files(root)
     rows, _ = list(memory_budget._variants(*captured, None, window_tokens=80_000))[2]
     assert _files(root) == before
+
+    # The ordinary reader may now retain a source; the meter must have only predicted its address.
+    native = _build_registry_section(SimpleNamespace(drive_path=lambda rel: root / rel))
+    assert native.full_text.endswith(source)
     selected = {}
-    saved = address_section(part, [], selected, root=str(root), task_id="registry-reader")
+    saved = address_section(native, [], selected, root=str(root), task_id="registry-reader")
     assert bool(saved) == (filler != "Short")
-    assert selected.get("registry", part.full_text) in json.dumps(rows, ensure_ascii=False).replace("\\n", "\n")
+    block, = (item["text"] for item in rows[0]["content"] if item.get(BLOCK_ROLE_KEY) == "C")
+    assert selected.get("registry", native.full_text) in block
+    if saved:
+        assert filler not in block
 
 
 def test_helper_only_settings_charge_installation_not_frame(memory_profile, monkeypatch):

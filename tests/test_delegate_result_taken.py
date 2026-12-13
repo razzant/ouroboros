@@ -483,7 +483,7 @@ def test_the_first_pass_walks_what_settled_before_it_and_the_walk_is_written_onc
         old_2 = txn.custody_row("run-old-2")
         old_state = txn.conn.execute("SELECT state FROM custody_runs WHERE run_id='run-old-2'").fetchone()[0]
 
-    batches, progress, id_captures = [], [], []
+    batches, progress, id_captures, journals, deleted = [], [], [], [], []
     initial_ids = fillers | {"run-old-1", "run-old-2", "run-live-1"}
     raw, decode = store.Txn.custody_raw_rows, delegate_custody_current._decode
     path = store.store_path(backlog.root)
@@ -507,9 +507,13 @@ def test_the_first_pass_walks_what_settled_before_it_and_the_walk_is_written_onc
     def after_capture(row):
         if row["run_id"] in fillers and not progress:
             progress.append(len(batches))
-            with closing(exclusive_hold(path, wait_sec=0)) as writer:
+            # Use the store's PERSIST writer here: on Windows a DELETE-mode commit cannot unlink the
+            # journal while the cached connection has it open (docs/USAGE_STORE.md §1).
+            with closing(store.connect(path, store.TIER_ENFORCED, wait_sec=0)) as writer:
+                journals.append(writer.execute("PRAGMA journal_mode").fetchone()[0])
+                writer.execute("BEGIN EXCLUSIVE")  # the walk holds no read of the file between its pages
                 if missing:
-                    writer.execute("DELETE FROM custody_runs WHERE run_id='run-old-2'")
+                    deleted.append(writer.execute("DELETE FROM custody_runs WHERE run_id='run-old-2'").rowcount)
                 writer.commit()  # independent PERSIST progress before the last page is read
             if not missing:
                 backlog.settle("z-late")  # the first ID census must exclude this new eligible owner
@@ -521,6 +525,8 @@ def test_the_first_pass_walks_what_settled_before_it_and_the_walk_is_written_onc
     report = backlog.first()  # the step's activation walks the moment custody holds a run
     assert id_captures == [0]
     assert progress == [1]
+    assert journals == ["persist"]
+    assert deleted == ([1] if missing else [])
     if missing:
         assert backlog.sent() == [] and backlog.waiting() == [] and taken.walk_open(backlog.row())
         assert len(report["errors"]) == 1 and report["errors"][0].startswith("taken walk: StoreLost:")

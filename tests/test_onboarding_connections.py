@@ -26,6 +26,7 @@ from starlette.testclient import TestClient
 
 from ouroboros import onboarding_connections as cards
 from ouroboros import skill_starter
+from tests._kimi_code_fixtures import PLAIN, ROUTE, ROW, save_document
 from tests.test_onboarding_complete_endpoint import WIZARD_PAYLOAD, onboarding  # noqa: F401 — isolated writer fixture
 
 CODE = "A" * 10 + "b_-" + "9" * 19  # 32 characters, the shape a skill mints
@@ -1543,3 +1544,36 @@ def test_a_start_takes_a_cut_short_uninstall_to_a_card_that_lost_its_code(tmp_pa
         cards.retire_marked_uninstalls(tmp_path)
         assert (cards.awaited_code_digest(tmp_path, "demo") is None) is ends, at
     assert skill_starter.read_marker(tmp_path)["connections"][0]["post"] == "failed: the owner uninstalled the skill"
+
+
+@pytest.mark.parametrize("case", ["remove", "unnamed", "kept", "off"])
+def test_setup_finishes_a_kimi_code_launch_key_as_any_launch_key(onboarding, monkeypatch, tmp_path, case):  # noqa: F811 - pytest fixture imported above
+    """Setup shows a key of the launch environment without its secret, and Finish takes a Kimi Code membership key as
+    any other launch key, with no refusal of its own: unnamed or kept it serves, turned off it does not, and a list
+    saved empty ends the same way for both keys."""
+    from ouroboros import config
+    from ouroboros.gateway import onboarding_host
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+
+    outcomes = []
+    for row, route in ((ROW, ROUTE), (PLAIN, "openai-compatible@plain::fixture")):
+        save_document(OUROBOROS_CONNECTIONS=[])  # each Finish starts from the same document
+        for key in ("OUROBOROS_MODEL", "OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([row]))
+        bootstrap = Route("/api/onboarding/bootstrap", endpoint=onboarding_host.api_onboarding_bootstrap)
+        with _client(bootstrap, drive_root=tmp_path) as client:
+            shown = client.get("/api/onboarding/bootstrap").json()["bootstrap"]["initialState"]["connections"]
+        assert [item["name"] for item in shown] == [row["name"]] and row["api_key"] not in json.dumps(shown)
+        named = {} if case == "unnamed" else {"OUROBOROS_CONNECTIONS": {
+            "kept": shown, "off": [{**shown[0], "enabled": False}]}.get(case, [])}
+        answer = onboarding.client.post("/api/onboarding/complete",
+                                        json={**WIZARD_PAYLOAD, "subscriptionsConnected": False, **named})
+        try:
+            serves = resolve_target(route, config.load_settings())["api_key"] == row["api_key"]
+        except ConnectionUnavailable:
+            serves = False
+        outcomes.append((answer.status_code, answer.json().get("status"), serves))
+    assert outcomes[0] == outcomes[1]
+    assert case == "remove" or outcomes[0] == (200, "saved", case != "off")

@@ -249,3 +249,40 @@ test('late reads paint the live warning and its rows without re-opening a manual
     step.refresh(root);
     assert.equal(details.open, true, 'a fresh read never closes a manually opened disclosure');
 });
+
+test('a Main on a Kimi Code key is named by its key and how it is paid, with no OpenRouter in the setup', () => {
+    const route = 'openai-compatible@kimi-code::k3.1-pro';
+    const html = summaryOf({ agentsConnected: [], mainModel: route, lightModel: '', fallbackModel: '',
+        connections: [{ kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
+            base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' }] },
+    { api: true, subscription: false, profile: 'openai-compatible', connected: [] }).step.html();
+    const choices = Object.fromEntries(rows(html, 'choices'));
+    assert.equal(choices['Main model'], 'OpenAI-compatible endpoint · Kimi Code · membership key · k3.1-pro');
+    assert.equal(Object.keys(choices).some((label) => label === 'OpenRouter'), false, 'no OpenRouter key row');
+    assert.match(rows(html, 'assignments')[0][1], /^OpenAI-compatible endpoint · Kimi Code · membership key · k3\.1-pro · Processing/);
+});
+
+// R4: a membership key is quota, not a bill by use. Where it is the only access the API budget rows are not asked; the
+// wait is said as it is (the owner tries again after the reset), never as an automatic continuation.
+test('Kimi Code alone hides the API budget and says the owner tries again; a Fallback goes first; a subscription keeps its own wording', () => {
+    const route = 'openai-compatible@kimi-code::k3.1-pro';
+    const kimi = { kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key' };
+    const only = { api: true, subscription: false, profile: 'openai-compatible', connected: [], quota: true };
+    const kimiDraft = { agentsConnected: [], mainModel: route, lightModel: '', fallbackModel: '', connections: [kimi] };
+    const limits = (draft, read) => rows(summaryOf(draft, read).step.html(), 'limits');
+    assert.deepEqual(limits(kimiDraft, only), [['When quota runs out', 'Waits for you to try again after the reset']]);
+    assert.deepEqual(limits({ ...kimiDraft, fallbackModel: 'openrouter::fixture/owner-fallback' }, only),
+        [['When quota runs out', 'Tries the Fallback, then waits for you to try again after the reset']]);
+    for (const [, text] of limits(kimiDraft, only)) assert.doesNotMatch(text, /continues/, 'no automatic continuation is claimed for a membership key');
+    // Kimi beside a real API key: metered, so the budget rows stay and no quota line is claimed for the paid roles.
+    const mixed = { ...only, quota: false };
+    assert.deepEqual(labels(limits(kimiDraft, mixed)), ['Total API budget', 'Per-task API cap', 'When quota runs out']);
+    // A subscription alone: unchanged, and it continues by itself.
+    assert.deepEqual(limits({}, {}), [['When quota runs out', 'Waits for the reset, then continues']]);
+    // A subscription Main and a Kimi key on the Light role: each is said as it is.
+    const both = limits({ ...kimiDraft, mainModel: CODEX, lightModel: route },
+        { ...only, subscription: true, connected: SOURCES, catalog: SUBSCRIPTION.preview.available_subagents });
+    assert.deepEqual(both, [['When quota runs out',
+        'Subscriptions: waits for the reset, then continues. Kimi Code key: waits for you to try again after the reset']]);
+});

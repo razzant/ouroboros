@@ -36,7 +36,6 @@ from __future__ import annotations
 from ouroboros.text_sentences import first_sentence
 
 import dataclasses
-import functools
 import json
 import logging
 import pathlib
@@ -252,7 +251,8 @@ def view_spec_for_task(task: Mapping[str, Any], drive_root: Any, *, ctx: Any = N
 
 @dataclasses.dataclass(frozen=True)
 class MemoryViewSnapshot:
-    """Everything a render needs, read once per request; ``snapshot_json`` is its canonical form."""
+    """Everything a render needs, read once per request; ``snapshot_json`` is its canonical form, and the instance a
+    plan holds is the one that form gives back (``memory_view_job.canonical_view``), so no reader changes it."""
     spec: ViewSpec
     store_status: Dict[str, Any]  # {"state": "active" | an import kind, "reason"?, "tail_facts": "filling"?,
     #   "project_registry": its error type when my other conversations were read without the Project registry?}
@@ -308,34 +308,32 @@ def json_chars(text: str) -> int:
     return len(json.encoder.encode_basestring(text)) - 2
 
 
-def snapshot_json(snapshot: MemoryViewSnapshot) -> str:
-    """Canonical JSON of captured plain data, excluding render caches and the capture's journal boundary."""
-    def fields(value: Any) -> Dict[str, Any]:
-        if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            # Empty governing coordinates or an empty story floor add no fact: such a view keeps its earlier canonical
-            # bytes and hash.
-            return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)
-                    if not (isinstance(value, MemoryViewSnapshot) and (field.name == "chronicle_sequence" or
-                            field.name in ("owner_words_sources", "story_floor") and not getattr(value, field.name)))}
-        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+def canonical_fields(value: Any) -> Dict[str, Any]:
+    """A captured dataclass as plain data, excluding render caches and the capture's journal boundary."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        # Empty governing coordinates or an empty story floor add no fact: such a view keeps its earlier canonical
+        # bytes and hash.
+        return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)
+                if not (isinstance(value, MemoryViewSnapshot) and (field.name == "chronicle_sequence" or
+                        field.name in ("owner_words_sources", "story_floor") and not getattr(value, field.name)))}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
-    return json.dumps(snapshot, default=fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, default=canonical_fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def snapshot_json(snapshot: MemoryViewSnapshot) -> str:
+    """Canonical JSON of the captured plain data. A plan holds the view itself, made from these bytes piece by
+    piece (``memory_view_job.canonical_view``); this whole text is for tools and tests."""
+    return canonical_json(snapshot)
 
 
 def snapshot_from_json(text: str) -> MemoryViewSnapshot:
-    """A captured view's snapshot, parsed once per text: the fit plan, the floor and the wake
-    facts of one build share it, so no consumer mutates it."""
-    return _parsed_view(text)
+    """The view a canonical JSON text holds: ``snapshot_json``'s inverse for tools and tests."""
+    from ouroboros.memory_view_job import view_from_plain  # the one maker of a view from plain data
 
-
-@functools.lru_cache(maxsize=4)  # a memory bound, not a policy: a miss parses again
-def _parsed_view(text: str) -> MemoryViewSnapshot:
-    data = json.loads(text)
-    data.pop("candidates", None)  # a saved view from before candidates stopped being produced
-    data["spec"] = ViewSpec(**data["spec"])
-    for name in _TUPLES:
-        data[name] = tuple(data.get(name) or ())
-    return MemoryViewSnapshot(**data)
+    return view_from_plain(json.loads(text))
 
 
 def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: Any = None, sources: Any = None,
@@ -355,6 +353,8 @@ def _activation(store: ChronicleStore, *, activate: bool = True) -> Dict[str, An
     """``{"state": "active"}`` after the one legacy import, else the import's kind and reason."""
     try:
         receipt = store.ensure_activated() if activate else store.activation()
+    except MemoryError:  # never the journal's refusal: no view is drawn without my story for want of memory
+        raise
     except Exception as exc:  # the store's own refusal to open its journal; the view must still render
         log.warning("memory view: the chronicle cannot be activated", exc_info=True)
         return {"state": "journal_unreadable", "reason": f"{type(exc).__name__}: {exc}"}
@@ -987,6 +987,8 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
             mark_reply_protection(room["lane1"], task)  # what stays whole, by identity
+    except MemoryError:
+        raise
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
         log.warning("memory view: the chronicle could not be read", exc_info=True)
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",

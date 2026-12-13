@@ -126,7 +126,7 @@ def test_authored_fold_waits_for_quiet_prices_wire_preserves_new_words_and_resto
 def test_call_note_form_selection_and_exact_restore_survive_reopens(host_world):
     from dataclasses import replace
     from ouroboros.contracts.live_conversation import LiveOptions
-    from ouroboros.memory_view import _note_pointer, _note_lines, snapshot_from_json
+    from ouroboros.memory_view import _note_pointer, _note_lines
     from tests.test_memory_view_lever import note_plan
 
     host = host_world.host
@@ -160,7 +160,7 @@ def test_call_note_form_selection_and_exact_restore_survive_reopens(host_world):
     async def whole(session):
         wire = json.loads(session.selected.messages_json)
         assert _note_lines([note])[0] in wire[0]['content'][-1]['text']
-        assert next(n for n in snapshot_from_json(host.plan.core.memory_view_json).room['notes'] if n['id'] == note['id']) == note
+        assert next(n for n in host.plan.core.memory_view.room['notes'] if n['id'] == note['id']) == note
         assert {'note-line', 'note-whole'} <= host.executed.keys()
 
     async def run():

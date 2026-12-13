@@ -33,6 +33,7 @@ from ouroboros.openai_responses import (
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
 from ouroboros.qwencloud import qwencloud_completion_tokens, qwencloud_effort
+from ouroboros.kimi_code import is_kimi_code, project_reasoning_echo, stamp_reasoning_echo, tool_schemas
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
@@ -317,7 +318,7 @@ class _OpenAICompatibleLaneMixin:
         # Image blocks are encoded as received: whether this route gets pixels,
         # a caption or a marker was decided by the send policy (vision_routing),
         # never by this builder from a model name.
-        messages = paged_route_system(target, messages, tools, max_tokens)
+        messages = paged_route_system(target, project_reasoning_echo(messages, target), tools, max_tokens)
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)
@@ -328,13 +329,14 @@ class _OpenAICompatibleLaneMixin:
         modern = direct_openai or qwencloud_completion_tokens(target, resolved_model)
         token_limit_key = "max_completion_tokens" if modern else "max_tokens"
         if not target.get("supports_openrouter_extensions"):
+            kimi = is_kimi_code(target)
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
                 for tool in self._sanitize_chat_completion_tools(tools)
             ]
-            # A generic compatible server gets the canonical cache hints (unknown is not
-            # no); one that refuses a hint is repaired and remembered by request-wire
-            # recovery on that exact route. The other direct lanes keep their strip.
+            # Generic compatible cache_control and TTL use exact-route recovery. The
+            # Kimi Hermes guide (2026-12-09) does not establish membership API support;
+            # send the hints and verify on the first live exchange.
             # The person's own server reads no hints: its tool results stay strings,
             # which a template printing ``content|string`` prints as text (#4691); the
             # marks those rows' text carried keep their slots and hours where the send-time
@@ -365,9 +367,8 @@ class _OpenAICompatibleLaneMixin:
                         _msg.get("role") != "assistant" or not isinstance(_msg.get("reasoning_content"), str)
                     ):
                         _msg.pop("reasoning_content", None)
-            if target.get("requires_reasoning_echo"):
-                # A reasoning-echo route (DeepSeek) REQUIRES every assistant
-                # turn's ``reasoning_content`` on tool-bearing requests (v4-pro
+            if target.get("requires_reasoning_echo") and not kimi:
+                # DeepSeek requires each assistant's ``reasoning_content`` on tool requests (v4-pro
                 # 400s otherwise; probed 2026-09-01). Foreign or non-string
                 # values become the explicit empty string the gate accepts —
                 # the honest value for reasoning that does not exist. Harmless
@@ -406,12 +407,11 @@ class _OpenAICompatibleLaneMixin:
                     str(target.get("usage_model") or resolved_model), cache_affinity,
                 )
                 if cache_identity:
-                    # OpenAI's named affinity key keeps requests sharing the
-                    # stable governance prefix on the same cache bucket; a
-                    # request without a leading system (a Light prompt) uses
-                    # its caller-declared affinity instead.
+                    # Prefix affinity, including Light's caller-supplied key. Kimi's Hermes guide
+                    # (2026-12-09) does not establish prompt_cache_key support: keep it on
+                    # the wire and use existing exact-route recovery on a refusal.
                     kwargs["prompt_cache_key"] = cache_identity
-            if provider not in {"deepseek", "minimax", "zai"}:
+            if not kimi and provider not in {"deepseek", "minimax", "zai"}:
                 # Every Chat Completions route carries the owner's effort in the
                 # standard field: direct OpenAI, Cloud.ru and any
                 # OpenAI-compatible server alike. No provider or model list
@@ -452,26 +452,23 @@ class _OpenAICompatibleLaneMixin:
                     requested_effort, applied, resolved_model,
                     reason="provider_forced_tool_choice" if forced_tool else "provider_wire_mapping",
                 )
-            elif provider == "zai":
-                # Use Z.ai's map, not DeepSeek's; see the scoped evidence at
-                # ZAI_REASONING_EFFORT_ALIASES in provider_models.py. Send the
-                # applied tier (unmapped -> low), disclosing changes on usage.
+            else:  # Z.ai and the Kimi Code membership API use the same low/high/max tiers.
                 applied = normalize_zai_reasoning_effort(requested_effort)
                 kwargs["reasoning_effort"] = applied
                 _stage_effort_clamp_disclosure(requested_effort, applied, resolved_model)
-            if temperature is not None:
+            # Kimi Code k3.1-pro: live "only 1 is allowed" reported in razzant/ouroboros#2588 (2026-11-04); recheck live.
+            if temperature is not None and not (kimi and resolved_model == "k3.1-pro"):
                 kwargs["temperature"] = temperature
             if response_format:
                 kwargs["response_format"] = dict(response_format)
             if prepared_tools:
-                kwargs["tools"] = prepared_tools
+                kwargs["tools"] = tool_schemas(prepared_tools) if kimi else prepared_tools
                 kwargs["tool_choice"] = tool_choice
             if headers := go_chat_headers(target):
                 kwargs["extra_headers"] = headers
-            if bypass_response_cache and provider == "openai-compatible":
-                # Must ride in extra_body: the OpenAI SDK rejects unknown top-level
-                # kwargs with TypeError, so a raw `cache=` argument never reaches
-                # the wire.
+            if bypass_response_cache and compatible:
+                # The SDK needs extra_body. Kimi's support for this hint is unconfirmed
+                # (Hermes guide, 2026-12-09); follow the compatible lane's named-field retry.
                 _eb = kwargs.setdefault("extra_body", {})
                 if isinstance(_eb, dict):
                     _eb["cache"] = {"no-cache": True}
@@ -866,7 +863,7 @@ class _OpenAICompatibleLaneMixin:
         msg, usage = normalize_direct_openai_completion(msg, usage, wire_completion)
         _custom_receipts = usage.get("_request_wire_custom_receipts", ())
         finalize_wire_response(msg, usage, custom_receipts=_custom_receipts)
-        return msg, usage
+        return stamp_reasoning_echo(msg, target), usage
 
     @staticmethod
     def extract_display_reasoning(msg: Dict[str, Any]) -> str:

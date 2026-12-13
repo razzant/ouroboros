@@ -3166,8 +3166,11 @@ Storage leads with **Space used by Ouroboros**, its count's age and growth
 (duration and unreadable items in Details), **Refresh sizes**, the coloured bar and
 five-group legend. **Cleanup** starts as a sentence; after checking, **Can be removed**
 and the quieter **Selected** remain separate. One
-**Remove N selected items** waits for the whole list and sends exactly those ids;
-hidden rows keep their choice. Copies not verified saved, saved groups and the
+**Remove N selected items** waits for the whole list, not for its sizes, and sends exactly
+those ids; hidden rows keep their choice. Sizes not counted are said so, never as zero.
+**Count sizes** counts this list alone and is optional; it holds Remove until it ends or
+is stopped, and either way the list and every choice stay. A copy whose loss lies in a
+folder not counted yet waits for that count. Copies not verified saved, saved groups and the
 mind's stored-file proposals each have one compact, deliberately opened row,
 unchecked, with loss confirmation; a proposal shows every file, its
 role and loss, and what stays. **Kept** names concrete causes, each item accessible on request.
