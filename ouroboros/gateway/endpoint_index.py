@@ -696,7 +696,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                                       "ScheduleActionRequest"),
     "DELETE /api/schedules/{schedule_id}": Shape("200:ScheduleActionResponse 400:ErrorResponse"),
     "POST /api/command": Shape(
-        "200:CommandResponse|AgentNoteResponse 400,409:CommandRefusal 503:ErrorResponse|CommandRefusal",
+        "200:CommandResponse|AgentNoteResponse 400,404,409:CommandRefusal 503:ErrorResponse|CommandRefusal",
         "CommandRequest|AgentNoteRequest",
         note="queued, not done, except /panic: never queued, 200 persisted: true once latched and saved for the next start (a bare 200 from an older core confirms no save), 503 panic_unconfirmed while it stops with its save unconfirmed: durability unknown, it may still be saved (never resend); /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
     "GET /api/reset": Shape("200:ResetResponse"),

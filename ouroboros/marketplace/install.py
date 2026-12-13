@@ -98,6 +98,7 @@ class UninstallResult:
     ok: bool
     sanitized_name: str
     error: str = ""
+    code: str = ""  # ``still_connected`` while another program's settings may still run the skill
 
 
 @dataclass
@@ -1058,8 +1059,12 @@ def uninstall_skill(
         )
 
     from ouroboros.skill_starter import withdraw_before_uninstall
-    from ouroboros.skill_uninstall_state import removed_identity, write_uninstall_tombstone
+    from ouroboros.skill_uninstall_state import (
+        connected_refusal, connections_held, removed_identity, still_connected, write_uninstall_tombstone,
+    )
 
+    if places := still_connected(drive_root, cleaned):  # before anything changes, as every person's removal asks
+        return UninstallResult(False, sanitized_name, connected_refusal(places, "uninstall"), "still_connected")
     # A Reset's choice of this folder is withdrawn durably before any file goes; the uninstall mark below, the sweep's
     # authority, waits for the removal.
     removed = removed_identity(drive_root, cleaned, target, "clawhub")
@@ -1074,9 +1079,16 @@ def uninstall_skill(
     except Exception:  # pragma: no cover — defensive
         log.debug("extension unload pre-uninstall failed for %s", cleaned, exc_info=True)
     try:
-        shutil.rmtree(target)
+        with connections_held(drive_root, cleaned) as places:  # the last look, after the unload and never across it
+            if not places:
+                shutil.rmtree(target)
     except OSError as exc:
         return UninstallResult(False, sanitized_name, f"Failed to remove {target}: {exc}")
+    if places:  # a setup still running at the first look ended since: the skill stays, and is loaded again
+        from ouroboros.skill_source_install import _load_again
+
+        _load_again(drive_root, cleaned)  # only now: loading may take the lock that just went
+        return UninstallResult(False, sanitized_name, connected_refusal(places, "uninstall"), "still_connected")
     try:
         from ouroboros.skill_loader import skill_state_dir
         (skill_state_dir(drive_root, cleaned) / DEPS_STATE_FILENAME).unlink(missing_ok=True)

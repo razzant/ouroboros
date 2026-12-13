@@ -530,6 +530,7 @@ def write_task_message(
     place_arrival: Optional[Dict[str, Any]] = None,
     admit: Optional[Any] = None,
     agent_note: Optional[Dict[str, Any]] = None,
+    raise_on_unconfirmed: bool = False,
 ) -> bool:
     """Write an addressed task-tree message without forging owner provenance.
 
@@ -538,7 +539,9 @@ def write_task_message(
     ``sender_origin`` is the sending run's host-recorded origin (a Presence
     room/event), never the author of the words it quotes. ``place_arrival``
     keeps a place event's typed facts (source event, message, wake) unrendered;
-    ``agent_note`` an agent's note's recorded author and row address.
+    ``agent_note`` an agent's note's recorded author and row address. ``raise_on_unconfirmed``: an append that began
+    without a receipt raises ``MailboxWriteUnconfirmed`` (its row may still be read whole) instead of returning False,
+    which then means only that nothing was written (``admit`` refused, no lock).
     """
 
     from ouroboros.delegate_reply import normalize_reply_to
@@ -576,8 +579,8 @@ def write_task_message(
     if provenance == "system" and isinstance(work_attention, dict):
         entry["work_attention"] = dict(work_attention)
     try:
-        return _append_mail(drive_root, task_id, path, entry, admit=admit)
-    except StoreForeign:
+        return _append_mail(drive_root, task_id, path, entry, admit=admit, raise_on_unconfirmed=raise_on_unconfirmed)
+    except (StoreForeign, MailboxWriteUnconfirmed):
         raise
     except Exception:
         log.warning("Failed to write task message for task %s", task_id, exc_info=True)
@@ -698,7 +701,8 @@ def deliver_task_message(
         from ouroboros.dialogue_provenance import agent_note_heading, declared_author
         note = entry.get("agent_note") if isinstance(entry.get("agent_note"), dict) else {}
         prefix = agent_note_heading(declared_author(note, "author") or {"label": "not recorded"},
-                                    ts=str(entry.get("ts") or ""), address=str(note.get("row_address") or ""))
+                                    ts=str(entry.get("ts") or ""), address=str(note.get("row_address") or ""),
+                                    origin=note.get("origin"))
     elif provenance == "peer_via_ancestor" and relayed:
         prefix = f"[Message from task {relayed}, relayed by ancestor {source}]"
     elif provenance == "system":

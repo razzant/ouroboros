@@ -419,7 +419,7 @@ async def api_skill_uninstall(request: Request) -> JSONResponse:
     try:
         result = await run_lifecycle_job(
             kind="uninstall", target=name, source="skills", message=f"Uninstalling {name}",
-            runner=lambda: run_blocking_preserving_cancellation(uninstall_installed, drive_root, name))
+            runner=lambda: run_blocking_preserving_cancellation(uninstall_installed, drive_root, name, explicit=True))
     except SkillInstallError as exc:
         return _refusal(exc)
     return JSONResponse(result)

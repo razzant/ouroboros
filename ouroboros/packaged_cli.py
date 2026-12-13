@@ -7,6 +7,7 @@ then delegates to the normal gateway-backed ``ouroboros.cli`` entrypoint.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
@@ -45,6 +46,7 @@ from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV,
     IS_MACOS,
     IS_WINDOWS,
+    bundled_resource_bases,
     common_tool_directories,
     embedded_python_candidates,
     git_install_hint,
@@ -55,6 +57,7 @@ from ouroboros.unindexed import bytecode_prefix
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 START_TIMEOUT_SEC = 90.0
+CALLER_DIR_ENV = "OUROBOROS_CLI_CALLER_DIR"  # the folder this command was called from, for the inner CLI's note paths
 
 
 class PackagedCLIError(RuntimeError):
@@ -281,7 +284,12 @@ def _run_inner_cli(runtime: PackagedRuntime, args: Sequence[str]) -> int:
 
 
 def _inner_cli_env(runtime: PackagedRuntime) -> dict[str, str]:
-    keep = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", *TUPLE_KEYS, BUNDLE_DIR_ENV}}
+    dropped = {"PYTHONPATH", *TUPLE_KEYS, BUNDLE_DIR_ENV, CALLER_DIR_ENV}
+    keep = {key: value for key, value in os.environ.items() if key not in dropped}
+    # The inner CLI runs inside the managed repository (a package in the caller's folder must never be the code that
+    # runs), so it is told the caller's folder; one that cannot be read is left out, never an inherited value.
+    with contextlib.suppress(OSError):
+        keep[CALLER_DIR_ENV] = os.getcwd()
     keep.update(_roots_env(runtime))
     keep.update(
         {
@@ -520,6 +528,27 @@ def _desktop_app_path(bundle_root: pathlib.Path) -> pathlib.Path | None:
             if candidate.is_file():
                 return candidate
     return None
+
+
+def installed_command() -> list[str]:
+    """The argv that starts this installation's own CLI from any folder, for words another program's shell will run:
+    a mounted AppImage's file with ``--cli``, else the app's wrapper, else the ``ouroboros`` script beside this Python
+    (a source install). ``[]`` when none is there: an ``ouroboros`` on PATH is optional, and that shell's PATH is not
+    this process's."""
+    from ouroboros.desktop_autostart import own_appimage
+
+    for root in filter(_looks_like_bundle_root, bundled_resource_bases()):
+        appimage = own_appimage(root)
+        if appimage and not appimage_extracts_and_runs():  # its wrapper is in a mount that ends with the app
+            return [appimage, "--cli"]
+        # An extracted AppImage's wrapper is an ordinary file while the app runs; running the AppImage once more would
+        # share that extraction and remove it on exit (``_linux_appimage_relaunch_env``).
+        for home in (root, root.parent, root.parent / "Resources"):  # the places Install CLI links to
+            wrapper = home / "bin" / ("ouroboros.cmd" if IS_WINDOWS else "ouroboros")
+            if wrapper.is_file():
+                return [str(wrapper)]
+    script = pathlib.Path(sys.executable).with_name("ouroboros.exe" if IS_WINDOWS else "ouroboros")
+    return [str(script)] if script.is_file() else []
 
 
 if __name__ == "__main__":

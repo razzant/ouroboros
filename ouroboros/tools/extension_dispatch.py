@@ -622,7 +622,7 @@ def _dispatch_extension_tool_untagged(
 
         if _wants and eligible(name, ext_tool, call_args):
             admit_tool_dispatch(ctx)
-            bind_call_ref(ctx, name, ext_tool, call_args)
+            bind_call_ref(ctx, name, ext_tool, call_args, proven=True)
         result = run_tool_handler(ctx, handler, *((ctx,) if _wants else ()), **call_args)
     except controls:
         raise

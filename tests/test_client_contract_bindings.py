@@ -13,43 +13,19 @@ from datetime import datetime, timedelta, timezone
 import json
 import pathlib
 import threading
-import typing
 
 import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from ouroboros.gateway.router import collect_routes
-from ouroboros.gateway.schema import contract_document, contract_typed_dict, validate_ingress
+from ouroboros.gateway.schema import contract_typed_dict, validate_ingress
+from tests._client_contract import BY_TOKEN, DOCUMENT, assert_bound
+from tests._client_contract import declared as _declared
 
 pytest_plugins = ("tests._remote_engine_stand",)  # ``host``: a stand-in OpenSSH and engine, no real host
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-DOCUMENT = contract_document()
-BY_TOKEN = {f"{entry['method']} {entry['path']}": entry for entry in DOCUMENT["http"]}
-
-
-def _declared(name: str) -> set:
-    return set(typing.get_type_hints(contract_typed_dict(name), include_extras=True))
-
-
-def assert_bound(token: str, response, *, closed: bool = True) -> str:
-    """The shape name the answer matched; fails when the status or the body is not the contract's."""
-    entry = BY_TOKEN[token]
-    status = str(response.status_code)
-    assert status in entry["responses"], f"{token} answered {status}; its contract lists {sorted(entry['responses'])}"
-    names = entry["responses"][status]["schemas"]
-    if not names:
-        return entry["responses"][status]["content_type"]
-    payload = response.json()
-    failures = []
-    for name in names:
-        errors = validate_ingress(payload, contract_typed_dict(name))
-        extra = (set(payload) - _declared(name)) if closed and status.startswith("2") else set()
-        if not errors and not extra:
-            return name
-        failures.append((name, errors[:4], sorted(extra)))
-    raise AssertionError(f"{token} {status} matches none of its shapes: {failures}\n{payload}")
 
 
 @pytest.fixture

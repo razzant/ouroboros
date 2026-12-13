@@ -356,14 +356,19 @@ def _publish_routing_ack(ctx: Any, evt: Dict[str, Any], fields: Dict[str, Any]) 
     An ACK carrying the act's owner notice also names the carrier its receipt selects:
     itself and the owner message it answers, or the System row when it answers no chat
     row (``_routing_notice_ack_fields``, #966). The return is that carrier once the bus
-    took the ACK without raising ("" for a quiet ACK or none sent).
+    took the ACK without raising ("" for a quiet ACK or none sent). The ACK of work a ``program_turn``
+    starts annotates the program's message, so it reaches the app alone, as the rest of that turn.
     """
     try:
+        from ouroboros.chat_references import program_turn
+
         chat_id = _receipt_room(evt)
         ack = getattr(getattr(ctx, "bridge", None), "send_routing_ack", None)
         if callable(ack):
             notice = _routing_notice_ack_fields(ctx, evt, fields, notice_transport=_promotion_notice_transport(ctx, evt))
-            ack(chat_id, client_message_id=str(evt.get("client_message_id") or "").strip(), **fields, **notice)
+            starter = str((evt.get("objective_author") or {}).get("task_id") or "")
+            ack(chat_id, client_message_id=str(evt.get("client_message_id") or "").strip(), **fields, **notice,
+                **({"local_only": True} if starter and program_turn(ctx.DRIVE_ROOT, starter) else {}))
             return str(notice.get("routing_notice_carrier") or "")
     except Exception:
         log.debug("Routing typed ack failed", exc_info=True)
