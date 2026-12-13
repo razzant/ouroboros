@@ -103,7 +103,8 @@
   /* opts: {model, w, h, theme:'dark'|'light', pad:{l,r,t,b}, scale:'log'|'lin', xDomain, yDomain, xTicks, yTicks,
             labels:'auto'|'few'|ids[], frontier:'line'|'steps'|null, shade:bool, ui:1 (font scale), bigOuro:bool,
             dotR, brandR, ouroSize, valueLabels:bool, axisTitles:bool, xTitle, yTitle, betterHint:bool,
-            labelSlack: px a label may reach left of the plot (default 40 * ui)} */
+            labelSlack: px a label may reach left of the plot (default 40 * ui),
+            headroom: percentage points of empty axis kept above the top point (default 0)} */
   X.scatter = function (o) {
     const m = o.model || 'all', W = o.w, H = o.h, ui = o.ui || 1, dark = o.theme !== 'light';
     const pad = Object.assign({ l: 64 * ui, r: 28 * ui, t: 24 * ui, b: 58 * ui }, o.pad || {});
@@ -111,7 +112,7 @@
     const costs = pts.map((p) => p.s.cost), ps = pts.map((p) => p.s.p);
     const useLog = o.scale ? o.scale === 'log' : Math.max(...costs) / Math.min(...costs) > 2.5; // log only when prices spread wide
     let [x0, x1] = o.xDomain || [Math.min(...costs) * 0.88, Math.max(...costs) * 1.05];
-    let [y0, y1] = o.yDomain || [Math.floor(Math.min(...ps) - 1.5), Math.ceil(Math.max(...ps) + 1.8)];
+    let [y0, y1] = o.yDomain || [Math.floor(Math.min(...ps) - 1.5), Math.ceil(Math.max(...ps) + 1.8) + (o.headroom || 0)];
     const fx = useLog ? (v) => pad.l + ((Math.log(v) - Math.log(x0)) / (Math.log(x1) - Math.log(x0))) * (W - pad.l - pad.r)
                       : (v) => pad.l + ((v - x0) / (x1 - x0)) * (W - pad.l - pad.r);
     const fy = (v) => pad.t + (1 - (v - y0) / (y1 - y0)) * (H - pad.t - pad.b);
@@ -274,7 +275,7 @@
   };
 })();
 
-/* Leaderboard renderer shared by the pages: header with sortable numbers, rows, a scale under the bars. */
+/* Leaderboard renderer: header with sortable numbers, rows, a scale under the bars. */
 (function () {
   const X = window.FHX;
   X.DOMAIN = [40, 70];
@@ -326,11 +327,12 @@ window.FHX.fontsReady = function () {
   return Promise.all(['500', '600', '700', '800', '900'].map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready).catch(() => {});
 };
 
-/* A scatter sized to its host: a phone gets a taller frame, larger type and fewer labels. */
+/* A scatter sized to its host: a phone gets a taller frame, larger type and fewer labels. There a label has no room beside
+   the tick column, so none may reach it, and the axis keeps room above the top point for the label that goes over it. */
 window.FHX.fitScatter = function (host, o) {
   const cw = host.clientWidth || 1200, narrow = cw < 720;
   const opts = Object.assign({}, o, narrow
-    ? { w: 720, h: 900, ui: 2.1, labels: 'few', ouroSize: 54, brandR: 15, dotR: 5, pad: { l: 150, r: 34, t: 36, b: 124 }, labelSlack: 0 }
+    ? { w: 720, h: 900, ui: 2.1, labels: 'few', ouroSize: 54, brandR: 15, dotR: 5, pad: { l: 150, r: 34, t: 36, b: 124 }, labelSlack: 0, headroom: 3 }
     : {});
   return window.FHX.scatter(opts);
 };
