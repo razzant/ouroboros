@@ -569,6 +569,46 @@ def test_a_telling_drawn_whole_is_read_at_the_revision_drawn_and_a_shorter_form_
     assert tell(whole, text="Over the telling as I read it.", over=[told])["ok"]  # at the revision it was drawn
 
 
+def test_a_read_of_a_corrected_record_is_not_undone_by_the_starts_older_capture(tmp_path):
+    """A start drew page P whole; a peer then corrected it and this focus read the correction whole. Every later
+    round of the same start carries the same captured view: it credits P's revision once, never again over the
+    newer read, whether or not the plan names its capture. A later capture that draws a later revision moves it on."""
+    from ouroboros import memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx, read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "The page as the start drew it.")
+    snapshot, text, _room = story_of(tmp_path)
+    fixed = None
+    for task, identity in (("named001", "core-1"), ("bare0001", None)):
+        ctx = ctx_for(tmp_path, task)
+        plan = _ctx(snapshot).context_fit_plan
+        if identity:
+            plan.core_sha256 = identity  # a real plan names its capture; a plan that names none is covered too
+        ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+        reading.note_view(ctx, None, [{"role": "system", "content": text}])
+        assert reading.record_of(ctx)["revisions"][page] == page
+        if fixed is None:
+            fixed = store.correct(page, "The page, corrected by a peer.", shared.MIND).record["id"]
+        read(ctx, call_id="n1", node_id=page)  # delivered in the next accepted round of the same start
+        assert reading.record_of(ctx)["revisions"][page] == fixed, task
+        reading.note_view(ctx, None, [])  # and a further round
+        assert reading.record_of(ctx)["revisions"][page] == fixed, task
+        told = tell(ctx, text=f"Over the page as {task} read it.", over=[{"id": page, "revision": fixed}])
+        assert told["ok"] and store.get(told["node_id"])["over"]["tellings"][0]["revision"] == fixed, told
+        assert store.decide(told["node_id"], False, shared.MIND, "for the next focus").ok
+    # The other direction: a later capture that draws a later revision moves the record on, and so does its first round.
+    later = store.correct(page, "The page, corrected again.", shared.MIND, expected_revision=fixed).record["id"]
+    newer, newer_text, _room = story_of(tmp_path)
+    plan = _ctx(newer).context_fit_plan
+    plan.core_sha256 = "core-2"
+    ctx.context_fit_plan = plan
+    reading.note_view(ctx, None, [{"role": "system", "content": newer_text}])
+    assert reading.record_of(ctx)["revisions"][page] == later
+
+
 def test_a_tellings_words_are_never_a_works_gist(tmp_path):
     """``record["gists"]`` is filled from a finished work's own summary on its own row. A telling that retells that
     work, the summary's very words included, credits no gist: its reader has read the telling, not the work."""

@@ -368,12 +368,22 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                         _add(record, source["room_id"], shas=[source["row_sha256"]])
                 drawn = set(_drawn_records(snapshot, gone))
                 _add(record, nodes=drawn)
-                record["revisions"].update({r["id"]: r["revision"] for r in snapshot.story
-                                            if r.get("id") in drawn and r.get("revision")})
                 # Once a captured view, not once a round. The capture is named by the plan's own identity (the hash
-                # of its whole core, the view included); a plan that carries none is credited this round. Any other
-                # change of the core credits again, which only merges: a later position, a union of replies.
+                # of its whole core, the view included).
                 noted = getattr(plan, "core_sha256", None)
+                # The revisions the capture drew: a start's view is sent again every round, and a record this focus
+                # read since at a later revision keeps that read. A capture met for the first time (its identity is
+                # kept with the record, so a resumed work holds it) sets what it drew; the same capture again, or a
+                # plan that names none, only fills in a record that holds no revision yet.
+                shown = {r["id"]: r["revision"] for r in snapshot.story if r.get("id") in drawn and r.get("revision")}
+                if noted and record.get("story_view") != noted:
+                    record["revisions"].update(shown)
+                    record["story_view"] = noted
+                else:
+                    for ident, revision in shown.items():
+                        record["revisions"].setdefault(ident, revision)
+                # The gists likewise; a plan that carries no identity is credited this round. Any other
+                # change of the core credits again, which only merges: a later position, a union of replies.
                 if not noted or getattr(ctx, "_gists_noted", None) != noted:
                     for work, gist in _sent_gists(snapshot, messages or ()).items():
                         kept = record["gists"].setdefault(work, {"pos": gist["pos"], "replies": {}})
