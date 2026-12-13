@@ -1277,16 +1277,38 @@ def test_the_published_facts_reach_the_mind_dated_and_the_worker_never_reads_the
     line = engine_pool_line(tmp_path)
     memory = fact["memory_admission"]
     assert memory == document["memory_admission"] and memory["read_at"]
-    # A view job's measured size is the operator's figure in the snapshot: the mind's text does not change with it.
-    document["memory_admission"]["view_job_bytes"] = 2 * GIB
-    (tmp_path / "state" / "queue_snapshot.json").write_text(json.dumps(document), encoding="utf-8")
-    assert _queue_context_fact({"budget_drive_root": str(tmp_path)})["memory_admission"] == memory
     assert (memory["starts_admitted"], memory["starting_processes"], memory["reason"]) == (3, 0, "memory_room")
     assert fact["recorded_max_workers"] is None and fact["acting_worker_count"] == 1
     # The shipped per-root subagent number is none: the fact says so as null, and the note says what null means.
     assert fact["max_active_subagents_per_root"] is None and "max_active_subagents_per_root" in fact["note"]
     assert "owner cap none (the machine's memory is the limit)" in line
     assert "available 4.0 GiB of 10.0 GiB, reserve 1.0 GiB" in line and "new processes admitted 3 (memory_room)" in line
+
+
+def test_a_view_jobs_measured_size_is_published_to_operators_and_never_reaches_the_minds_text(assigning, monkeypatch,
+                                                                                         tmp_path):
+    """The size rides the published admission facts (the queue snapshot and its certificate, what the mind's reader
+    loads) and is taken out where the mind's fact is made; the other admission fields reach the mind as before."""
+    from ouroboros import context_runtime_facts, task_status
+
+    assigning.original.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    assigning.original.view_job = {"bytes": GIB // 2, "pid": None, "at": None}
+    machine(monkeypatch, 4)
+    workers.PENDING.append(task("work"))
+    workers.assign_tasks()
+    queue.persist_queue_snapshot("facts")
+    loaded, real = [], task_status._load_queue_snapshot
+
+    def load(*args, **kwargs):
+        loaded.append(real(*args, **kwargs))
+        return loaded[-1]
+
+    monkeypatch.setattr(task_status, "_load_queue_snapshot", load)
+    memory = context_runtime_facts._queue_context_fact({"budget_drive_root": str(tmp_path)})["memory_admission"]
+    published = next(doc["memory_admission"] for doc in loaded if isinstance(doc, dict) and doc.get("memory_admission"))
+    assert published["view_job_bytes"] == GIB // 2, "what the mind's reader loaded carries the measure"
+    assert "view_job_bytes" not in memory
+    assert memory == {name: value for name, value in published.items() if name not in ("view_job_bytes", "vm_measurement")}
 
 
 # ---- D8: one count; the owner's cap counts acting tasks; the root's limit counts acting children -----------------

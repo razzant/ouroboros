@@ -100,6 +100,67 @@ def test_no_job_starts_under_the_owners_pause_and_one_does_beside_it(tmp_path, m
     assert vars(held)["_job"] == {"captured_here": "the owner's Pause stands over its tree"}
 
 
+def test_a_pause_pressed_after_the_look_meets_the_jobs_command_and_the_capture_stays_here(tmp_path, monkeypatch):
+    """The look before the start (``_paused``) and the command to read are apart: a Pause pressed between them finds
+    the command sent under its own exclusion, so the job is told nothing, reads nothing and the worker captures."""
+    from ouroboros import owner_pause
+    from ouroboros.task_results import write_task_result
+
+    env, _memory, _rooms = world(tmp_path)
+    root = env.drive_root
+    local = job.held_view(root, dict(_TASK), _spec(root))
+    write_task_result(root, _TASK["id"], "running", root_task_id=_TASK["id"])
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})
+    monkeypatch.setattr(job, "_paused", lambda *_a: False)  # the look saw an open tree
+    owner_pause.install_fence(root, _TASK["id"], request_id="pause")  # pressed before the command
+    held = job.held_view(root, dict(_TASK), _spec(root))
+    assert mv.snapshot_json(held) == mv.snapshot_json(local) and not job._jobs and not job.LAST_JOB
+    assert "was not told to read (OwnerPauseRefused" in vars(held)["_job"]["captured_here"]
+
+
+@pytest.mark.parametrize("writes", [False, True])
+def test_a_job_caches_its_bytecode_only_where_its_worker_does(tmp_path, monkeypatch, writes):
+    """A worker writes bytecode only into its data dir's prefix (``worker_process.write_bytecode_to_prefix_only``); its
+    job follows that worker, so a start does not compile the capture's modules again, and writes nowhere otherwise."""
+    from ouroboros import process_custody
+
+    env, _memory, _rooms = world(tmp_path)
+    root, seen = env.drive_root, {}
+    job.held_view(root, dict(_TASK), _spec(root))
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(sys, "dont_write_bytecode", not writes)
+
+    def started(_cmd, **kwargs):
+        seen.update(kwargs["env"])
+        raise OSError("fixture: no process")
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", started)
+    job.held_view(root, dict(_TASK), _spec(root))
+    assert ("PYTHONDONTWRITEBYTECODE" in seen) == (not writes)
+
+
+def test_a_diagnostic_relay_that_cannot_be_made_leaves_the_capture_to_this_process(tmp_path, monkeypatch, caplog):
+    import contextlib
+
+    from ouroboros import process_logging
+
+    env, _memory, _rooms = world(tmp_path)
+    root = env.drive_root
+    local = job.held_view(root, dict(_TASK), _spec(root))
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+
+    @contextlib.contextmanager
+    def refused():
+        raise RuntimeError("Cannot prepare diagnostic child output relay; child not started")
+        yield
+
+    monkeypatch.setattr(process_logging, "relayed_child_output", refused)
+    with caplog.at_level(logging.WARNING, logger=job.__name__):
+        held = job.held_view(root, dict(_TASK), _spec(root))
+    assert mv.snapshot_json(held) == mv.snapshot_json(local) and "could not start (RuntimeError" in caplog.text
+
+
 def test_a_launch_that_is_refused_leaves_the_capture_to_this_process(tmp_path, monkeypatch, caplog):
     from ouroboros import process_custody
     from ouroboros.owner_pause import OwnerPauseRefused
@@ -145,8 +206,9 @@ def test_after_emergency_stop_a_job_that_was_not_born_is_not_replaced_by_a_captu
     monkeypatch.setattr(job, "_ENTRY", ("-c", "pass"))  # ends at birth, as a job the stop reached does
     monkeypatch.setattr(job, "_stopped", True)
     monkeypatch.setattr(job, "_captured", lambda *_a, **_k: pytest.fail("a stopped worker captured in its own process"))
-    with pytest.raises(job.ViewJobFailed, match="was stopped"):
+    with pytest.raises(job.ViewJobFailed, match="was stopped") as lost:
         job.held_view(env.drive_root, dict(_TASK), _spec(env.drive_root))
+    assert lost.value.stopped
 
 
 _BORN = "import sys; o = sys.stdout.buffer; o.write(b'R\\n'); o.flush(); sys.stdin.buffer.readline(); "
@@ -156,6 +218,9 @@ _BORN = "import sys; o = sys.stdout.buffer; o.write(b'R\\n'); o.flush(); sys.std
     (_BORN, "exit"),  # it took the request and ended
     (_BORN + "o.write(b'\\tH\\t{\"sequence\": 1, \"rendered\": [], \"window\": {}}\\nspec\\t{}\\n')", "exit"),  # inside its view
     (_BORN + "o.write(b'\\tX\\t{\"error\": \"MemoryError: no room\"}\\n')", "MemoryError: no room"),  # its own named failure
+    (_BORN + "o.write(b'\\tH\\t{\"sequence\": 1, \"rendered\": [], \"window\": {}}\\nstory\\n\\n"
+             "\\tX\\t{\"error\": \"MemoryError: a frame\"}\\n')", "MemoryError: a frame"),  # named while it sent its view
+    (_BORN + "o.write(b'\\n\\tX\\t[]\\n')", "no view"),  # a failure line that is no object
     # A stray line where its head belongs, then more than a pipe holds from a job that never ends by itself: the
     # worker does not wait for it, and what is no frame is no raw decoding error either.
     (_BORN + "o.write(b'a stray line\\n' + b'x' * 300000); o.flush(); sys.stdin.read()", "exit None"),
@@ -170,7 +235,7 @@ def test_a_job_that_began_its_read_and_did_not_deliver_loses_the_attempt(tmp_pat
     monkeypatch.setattr(job, "_captured", lambda *_a, **_k: pytest.fail("a second capture followed a failed job"))
     with pytest.raises(job.ViewJobFailed, match=said) as lost:
         job.held_view(env.drive_root, dict(_TASK), _spec(env.drive_root))
-    assert lost.value.attempt_lost and not job._jobs
+    assert lost.value.attempt_lost and not lost.value.stopped and not job._jobs
 
 
 def test_a_nested_capture_and_a_changed_source_stay_in_this_process(tmp_path, monkeypatch, caplog):

@@ -768,15 +768,6 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         _release_drive_stores(task_drive_root)
 
 
-def attempt_lost(task: dict, error: BaseException) -> bool:
-    """Whether ERROR loses this attempt as its worker's death would (its memory view's job died mid-read) while the
-    queue still owes the task a retry: no terminal is written, and the retry from saved state stands. On the last
-    attempt the same error is the task's own end, with its named reason."""
-    from supervisor.workers import QUEUE_MAX_RETRIES
-
-    return bool(getattr(error, "attempt_lost", False)) and int(task.get("_attempt") or 1) <= QUEUE_MAX_RETRIES
-
-
 def _owner_input_refused(task: dict, error: BaseException) -> bool:
     """Whether ERROR is the start gate's spent-budget refusal before the body (``agent.handle_task``'s typed
     ``budget_exhausted``) of the owner's own fresh direct input (``usage_admission.start_gate_owns``, never a wake's):
@@ -892,6 +883,8 @@ def _record_task_exception(runner: Any, task: dict, exc: Exception, pool_drive_r
         log.warning("Pause evidence of task %s is unreadable; recovery decides its exception",
                     task.get("id"), exc_info=True)
         return
+    from supervisor.worker_chat_lane import attempt_lost
+
     if attempt_lost(task, exc):
         return
     try:

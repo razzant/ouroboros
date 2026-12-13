@@ -1952,9 +1952,10 @@ def _memory_views_are_captured_in_the_test_process(monkeypatch):
     good: every test starts as no worker, unstopped and bound to no turn, and one that wants a job sets its own."""
     job = sys.modules.get("ouroboros.memory_view_job")
     if job is not None:
-        for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", "")):
+        for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("LAST_JOB", {})):
             monkeypatch.setattr(job, name, value)
     yield
     job = job or sys.modules.get("ouroboros.memory_view_job")
     if job is not None:  # imported, and perhaps made a worker, by this very test
         job.JOBS_SINCE, job._stopped, job._turn_owner = None, False, ""
+        job.LAST_JOB.clear()

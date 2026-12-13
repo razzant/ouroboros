@@ -331,15 +331,9 @@ def snapshot_json(snapshot: MemoryViewSnapshot) -> str:
 
 def snapshot_from_json(text: str) -> MemoryViewSnapshot:
     """The view a canonical JSON text holds: ``snapshot_json``'s inverse for tools and tests."""
+    from ouroboros.memory_view_job import view_from_plain  # the one maker of a view from plain data
+
     return view_from_plain(json.loads(text))
-
-
-def view_from_plain(data: Dict[str, Any], sequence: Optional[int] = None) -> MemoryViewSnapshot:
-    data.pop("candidates", None)  # a saved view from before candidates stopped being produced
-    data["spec"] = ViewSpec(**data["spec"])
-    for name in _TUPLES:
-        data[name] = tuple(data.get(name) or ())
-    return MemoryViewSnapshot(**data, chronicle_sequence=sequence)
 
 
 def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: Any = None, sources: Any = None,

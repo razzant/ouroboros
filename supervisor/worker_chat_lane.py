@@ -861,6 +861,18 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
     return task
 
 
+def attempt_lost(task: Dict[str, Any], error: BaseException) -> bool:
+    """Whether ERROR loses this attempt as its worker's death would, so that no terminal is written here: its memory
+    view's job died mid-read while the queue still owes the task a retry (the retry from saved state stands; on the
+    last attempt the same error is the task's own end, with its named reason), or Emergency Stop ended that job
+    (never an end of the task's own, on any attempt)."""
+    from supervisor import workers  # the retry bound recovery itself reads (``worker_health``)
+
+    if getattr(error, "stopped", False):
+        return True
+    return bool(getattr(error, "attempt_lost", False)) and int(task.get("_attempt") or 1) <= workers.QUEUE_MAX_RETRIES
+
+
 def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseException, event_queue: Any,
                                     pool_drive_root: Any, *, quiet: bool = False) -> Optional[list]:
     """A conversation turn's exception is that turn's own terminal, recorded in its carrier before the
@@ -882,8 +894,6 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     except Exception:
         log.warning("Pause evidence of turn %s is unreadable; recovery decides its exception", task_id, exc_info=True)
         return
-    from supervisor.worker_process import attempt_lost
-
     if attempt_lost(task, exc):  # its view's job died mid-read: an unrecorded death, the lane readmits it
         return
     before_start = bool(getattr(exc, "before_task_start", False))

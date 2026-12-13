@@ -572,6 +572,14 @@ def test_a_conversation_turn_whose_view_job_died_is_left_to_the_lanes_readmissio
     assert conversation_exception_terminal(agent, {"id": "lost-turn", "chat_id": 1}, ViewJobFailed("its job ended"),
                                            frames, org.data) is None
     assert load_task_result(org.data, "lost-turn") is None and frames.empty()
+    stopped = ViewJobFailed("its job was stopped")
+    stopped.stopped = True  # Emergency Stop: no terminal and no final on any attempt
+    assert conversation_exception_terminal(agent, {"id": "panic-turn", "chat_id": 1, "_attempt": 2}, stopped,
+                                           frames, org.data) is None
+    assert load_task_result(org.data, "panic-turn") is None and frames.empty()
+    conversation_exception_terminal(agent, {"id": "last-turn", "chat_id": 1, "_attempt": 2},
+                                    ViewJobFailed("its job ended (MemoryError: no room)"), frames, org.data)
+    assert load_task_result(org.data, "last-turn")["status"] == "failed" and frames.get_nowait()["text"]
     conversation_exception_terminal(agent, {"id": "ended-turn", "chat_id": 1}, RuntimeError("boom"), frames, org.data)
     assert load_task_result(org.data, "ended-turn")["status"] == "failed" and not frames.empty()
 

@@ -85,9 +85,18 @@ def view_of(framed: Iterable[Frame], sequence: Optional[int] = None) -> mv.Memor
     digest = hashlib.sha256()
     for piece in joined(taken()):
         digest.update(piece.encode("utf-8"))
-    view = mv.view_from_plain(data, sequence)
+    view = view_from_plain(data, sequence)
     object.__setattr__(view, "_sha256", digest.hexdigest())  # a non-field attribute, as the view's prices are
     return view
+
+
+def view_from_plain(data: dict, sequence: Optional[int] = None) -> mv.MemoryViewSnapshot:
+    """The view plain data holds (a parsed ``snapshot_json``, or the frames of one)."""
+    data.pop("candidates", None)  # a saved view from before candidates stopped being produced
+    data["spec"] = mv.ViewSpec(**data["spec"])
+    for name in mv._TUPLES:
+        data[name] = tuple(data.get(name) or ())
+    return mv.MemoryViewSnapshot(**data, chronicle_sequence=sequence)
 
 
 def canonical_view(snapshot: mv.MemoryViewSnapshot) -> mv.MemoryViewSnapshot:
@@ -133,10 +142,12 @@ _turn_owner = ""  # the id of the row this worker was handed: its jobs' custody 
 
 class ViewJobFailed(RuntimeError):
     """A view job began its read and did not deliver the whole view. The attempt is lost as a dead worker's is
-    (``attempt_lost``: while the queue still owes it a retry no terminal is written, ``worker_process.attempt_lost``,
-    as when the same read died inside the worker)."""
+    (``attempt_lost``: while the queue still owes it a retry no terminal is written, ``worker_chat_lane.attempt_lost``,
+    as when the same read died inside the worker). ``stopped``: Emergency Stop ended it, which is no end of the
+    task's own on any attempt."""
 
     attempt_lost = True
+    stopped = False
 
 
 class _NotBorn(Exception):
@@ -198,8 +209,13 @@ def held_view(root: Any, task: dict, spec: mv.ViewSpec, *, rendered: Optional[li
             return _from_job(root, task, spec, rendered)
         except _NotBorn as exc:
             why = str(exc)
+        except ViewJobFailed as lost:
+            lost.stopped = _stopped
+            raise
     if _stopped:  # Emergency Stop: this worker goes next and reads nothing in a job's place
-        raise ViewJobFailed(f"the memory view of task {task.get('id')} was stopped")
+        lost = ViewJobFailed(f"the memory view of task {task.get('id')} was stopped")
+        lost.stopped = True
+        raise lost
     if why:
         log.warning("memory view of task %s captured in this process: %s", task.get("id"), why)
     view = canonical_view(_captured(root, task, spec, rendered))
@@ -225,25 +241,30 @@ def _here(root: Any, task: dict) -> Optional[str]:
     return "the owner's Pause stands over its tree" if _paused(root, task) else None
 
 
-def _paused(root: Any, task: dict) -> bool:
-    """Whether the owner's Pause stands over this task's tree, or cannot be read: a start built under it (a Resume's,
-    before its loop takes the grant) starts no process; its capture stays in the worker, as it always ran."""
+def _member(root: Any, task: dict) -> Any:
+    """The task as the owner's Pause reads a member of a tree (``owner_pause._member_coordinates``)."""
     from types import SimpleNamespace
 
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    return SimpleNamespace(task_id=str(task.get("id") or ""), task_metadata=meta, drive_root=root,
+                           root_task_id=str(task.get("root_task_id") or ""),
+                           budget_drive_root=task.get("budget_drive_root"))
+
+
+def _paused(root: Any, task: dict) -> bool:
+    """Whether the owner's Pause stands over this task's tree, or cannot be read: a start built under it (a Resume's,
+    before its loop takes the grant) starts no process; its capture stays in the worker, as it always ran. A Pause
+    pressed after this look meets the job's command (``_from_job``: told to read under the Pause's own exclusion)."""
     from ouroboros import owner_pause
 
-    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    source = SimpleNamespace(task_id=str(task.get("id") or ""), task_metadata=meta, drive_root=root,
-                             root_task_id=str(task.get("root_task_id") or ""),
-                             budget_drive_root=task.get("budget_drive_root"))
     try:
-        return bool(owner_pause.member_fence(source))
+        return bool(owner_pause.member_fence(_member(root, task)))
     except Exception:
         return True
 
 
 def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]) -> mv.MemoryViewSnapshot:
-    from ouroboros import context_timing, store_bindings
+    from ouroboros import context_timing, owner_pause, store_bindings
     from ouroboros.platform_layer import kill_process_tree
     from ouroboros.process_custody import current_custody_session_id, lifeline_parent_env, spawn_supervised
     from ouroboros.process_logging import relayed_child_output
@@ -267,8 +288,8 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
         _published(proc)
 
     try:
-        with relayed_child_output() as diagnostics:  # its stderr joins this process's relay; stdout is the protocol
-            try:
+        try:  # its stderr joins this process's relay (where one runs); its stdout is the protocol
+            with relayed_child_output() as diagnostics:
                 proc = spawn_supervised(
                     [child_interpreter(env), *_ENTRY, current_custody_session_id(), str(root),
                      "held" if store_bindings.last_known(root) else "none"],
@@ -276,22 +297,23 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
                     owner_task_id=_turn_owner or str(task.get("id") or ""), cwd=str(repo), env=env,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, on_spawn=published,
                     **({} if diagnostics is None else {"stderr": diagnostics}))
-            except Exception as exc:  # no process, a refused root or launch, no custody row: nothing was read
-                raise _NotBorn(f"its job could not start ({type(exc).__name__}: {exc})") from exc
+        except Exception as exc:  # no relay, no process, a refused root or launch, no custody row: nothing was read
+            raise _NotBorn(f"its job could not start ({type(exc).__name__}: {exc})") from exc
         born = proc.stdout.readline()  # no allowance: a start takes what the machine's load makes it take
         if born != b"R\n" or _stopped:
             said = born[2:].decode("utf-8", "replace").strip() if born.startswith(b"N ") else ""
             raise _NotBorn(said or f"its job did not come to its read (exit {proc.poll()})")
-        try:
-            proc.stdin.write(request)
-            proc.stdin.flush()  # held open: its closing is how the job learns this process is gone
-        except OSError as exc:
-            raise _NotBorn(f"its job ended at birth ({type(exc).__name__})") from exc
+        try:  # the read starts at this command: sent under the owner's Pause's own exclusion, or not at all
+            with owner_pause.operation_start(_member(root, task)):
+                proc.stdin.write(request)
+                proc.stdin.flush()  # held open: its closing is how the job learns this process is gone
+        except Exception as exc:
+            raise _NotBorn(f"its job was not told to read ({type(exc).__name__}: {exc})") from exc
         ended: dict = {}
         try:
             head = _line(proc, b"H")
             view = view_of(_received(proc, ended), head["sequence"])
-        except (ValueError, UnicodeError, KeyError, TypeError) as exc:
+        except (ValueError, UnicodeError, KeyError, TypeError, AttributeError) as exc:
             raise ViewJobFailed(f"the memory view job of task {task.get('id')} sent what is no view "
                                 f"({type(exc).__name__}: {exc})") from exc
         if ended.get("sha256") != view_sha256(view):
@@ -323,6 +345,8 @@ def _line(proc: subprocess.Popen, kind: bytes) -> dict:
     """The job's next control line of ``kind`` (``\\t<kind>\\t<json>``); its own failure line (``X``) or anything else
     is its failure, named as far as it named it. Never waits for the job: ``_from_job`` ends what is left of it."""
     line = proc.stdout.readline()
+    while line == b"\n":  # the bare line a failing job puts before its ``X``
+        line = proc.stdout.readline()
     if line.startswith(b"\t" + kind + b"\t") and line.endswith(b"\n"):
         return json.loads(line[3:])
     said = json.loads(line[3:]).get("error", "") if line.startswith(b"\tX\t") and line.endswith(b"\n") else ""
@@ -333,9 +357,14 @@ def _received(proc: subprocess.Popen, ended: dict) -> Iterator[Frame]:
     for line in proc.stdout:
         if not line.endswith(b"\n"):
             break
+        if line == b"\n":
+            continue
         if line.startswith(b"\tZ\t"):
             ended.update(json.loads(line[3:]))
             return
+        if line.startswith(b"\tX\t"):  # its own failure while it sent its view
+            raise ViewJobFailed("the memory view job ended before its view was whole "
+                                f"({json.loads(line[3:]).get('error', '')})")
         name, tab, text = line[:-1].partition(b"\t")
         yield name.decode("ascii"), text.decode("utf-8") if tab else None
     raise ViewJobFailed(f"the memory view job ended before its view was whole (exit {proc.poll()})")
@@ -375,25 +404,25 @@ def main() -> None:
         return  # the worker went before it asked: nothing was read
     threading.Thread(target=_end_with_worker, daemon=True).start()
     request, rendered = json.loads(request), []
-    try:
-        with context_timing.collector_rests(), context_timing.measured_sections():
-            snapshot = _captured(root, request["task"], mv.ViewSpec(**request["spec"]), rendered)
-            window = context_timing.section_spans()
-    except BaseException as exc:  # its own failure, named to its worker (an out-of-memory one included)
-        line(b"X", {"error": f"{type(exc).__name__}: {exc}"[:500]})
-        out.flush()
-        raise
-    line(b"H", {"sequence": snapshot.chronicle_sequence, "rendered": rendered, "window": window})
-
-    def sent() -> Iterator[Frame]:
+    def sent(snapshot: mv.MemoryViewSnapshot) -> Iterator[Frame]:
         for name, text in frames(snapshot):
             out.write(name.encode("ascii") + (b"" if text is None else b"\t" + text.encode("utf-8")) + b"\n")
             yield name, text
 
-    digest = hashlib.sha256()
-    for piece in joined(sent()):
-        digest.update(piece.encode("utf-8"))
-    line(b"Z", {"sha256": digest.hexdigest(), "peak_bytes": _own_peak()})
+    try:
+        with context_timing.collector_rests(), context_timing.measured_sections():
+            snapshot = _captured(root, request["task"], mv.ViewSpec(**request["spec"]), rendered)
+            window = context_timing.section_spans()
+        line(b"H", {"sequence": snapshot.chronicle_sequence, "rendered": rendered, "window": window})
+        digest = hashlib.sha256()
+        for piece in joined(sent(snapshot)):
+            digest.update(piece.encode("utf-8"))
+        line(b"Z", {"sha256": digest.hexdigest(), "peak_bytes": _own_peak()})
+    except BaseException as exc:  # its own failure, in the read or the sending, named to its worker
+        out.write(b"\n")  # ends a frame it may have been cut in
+        line(b"X", {"error": f"{type(exc).__name__}: {exc}"[:500]})
+        out.flush()
+        raise
     out.flush()
     os._exit(0)  # its view is sent and nothing is owed: a large heap is not torn down object by object
 

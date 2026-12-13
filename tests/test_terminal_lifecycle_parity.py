@@ -203,6 +203,10 @@ def test_a_view_job_that_died_mid_read_is_an_unrecorded_death_and_any_other_exce
     worker_process._record_task_exception(runner, {"id": "last", "type": "task", "_attempt": 2},
                                           ViewJobFailed("its job ended (MemoryError: no room)"), tmp_path)
     assert "MemoryError: no room" in json.dumps(load_task_result(tmp_path, "last"))  # no retry is owed: named, its end
+    stopped = ViewJobFailed("its job was stopped")
+    stopped.stopped = True  # Emergency Stop ended it: never the task's own end, on any attempt
+    worker_process._record_task_exception(runner, {"id": "panic", "type": "task", "_attempt": 2}, stopped, tmp_path)
+    assert load_task_result(tmp_path, "panic") is None
     worker_process._record_task_exception(runner, {"id": "ended", "type": "task"}, RuntimeError("boom"), tmp_path)
     assert load_task_result(tmp_path, "ended")["reason_code"] == "task_exception"
 
