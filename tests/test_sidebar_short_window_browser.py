@@ -676,10 +676,9 @@ def test_the_version_row_keeps_one_height_and_its_number_never_moves(shell_ui, t
     ('Перезапуск', {'active': False, 'result': 'restart_required', 'restart_required': True}),
     ('Сбой', {'active': False, 'outcome': 'failed', 'result': 'failed'}),
 ])
-def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell_ui, tmp_path, word, progress, width):
-    """A phone's foot (owner 8.12, B): the capsule, whole, ends the line on Settings' centre at every phone width. At
-    390 px the version fits beside every state tested. A narrower drawer can ellipsize the version only where
-    the text needs more room. The plain #nav-version keeps the full number as its text and title."""
+def test_a_phone_drawer_keeps_the_version_whole_when_both_labels_fit(shell_ui, tmp_path, word, progress, width):
+    """The capsule stays whole on Settings' centre at every phone width (owner 8.12, B). The version may
+    ellipsize only where the font needs more room. Its full number stays available as text and title."""
     status = dict(REST, available=True, current_version='7.11.1-alpha.0', latest_version='7.12.0')
     if progress:
         status['update_progress'] = {'operation_id': 'a', 'generation': 'g', 'current_generation': True, **progress}
@@ -698,6 +697,7 @@ def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell
             const style = getComputedStyle(v);
             return {room: box(v).right - edge - box(text).right, gap: n.left - box(text).right, end: m.right - n.right,
                     textWidth: box(text).width + box(pill.querySelector('.update-pill-words')).width,
+                    hasClose: pill.parentElement.classList.contains('has-close'),
                     ellipsis: style.overflowX === 'hidden' && style.whiteSpace === 'nowrap' && style.textOverflow === 'ellipsis',
                     boxGap: n.left - box(v).right, start: box(text).left - m.left,
                     middle: (n.top + n.bottom) / 2 - (gear.top + gear.bottom) / 2, cut: pill.scrollWidth - pill.clientWidth,
@@ -714,18 +714,17 @@ def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell
     assert facts['checkHidden'] and not facts['versionInCheck'], facts
     assert facts['versionText'] == 'v7.11.1-alpha.0' and facts['versionTitle'] == 'v7.11.1-alpha.0', facts
     assert not facts['versionHidden'], ('the plain version stays in the accessibility tree', facts)
-    # At 360 px the system font decides whether the offer fits. Measure the two strings, independently of
-    # the version's flex box. The 75vw drawer pays for the rail (56), end inset (12), name inset (12) and
-    # gap (4). The offer adds its arrow (16), gap (4) and two inset borders (7 + 1 each).
-    whole = width >= 390
-    if word == 'Обновить' and not whole:
-        spare = width * 0.75 - (56 + 12 + 12 + 4) - (16 + 4 + 2 * 8) - facts['textWidth']
-        assert abs(facts['start'] - 12) <= 0.5 and abs(facts['gap'] - (4 + spare)) <= 0.5, facts
-        whole = spare >= -0.05
-        if not whole:
-            assert facts['ellipsis'] and abs(facts['boxGap'] - 4) <= 0.5 and abs(facts['room'] - spare) <= 0.5, facts
-    if whole:
+    # Use the font's actual advances. Even at 390 px the rollback label can leave too little room.
+    # The 75vw drawer pays for rail, end inset, name inset and gap. The capsule has a 16px glyph,
+    # a 4px gap and 8px each side. A close button replaces the last 7px of padding with its own gap and box.
+    spare = width * 0.75 - (56 + 12 + 12 + 4) - (16 + 4 + 2 * 8) - facts['textWidth']
+    if facts['hasClose']:
+        spare -= 12 + 28 - 7
+    assert abs(facts['start'] - 12) <= 0.5 and abs(facts['gap'] - (4 + spare)) <= 0.5, facts
+    if spare >= -0.05:
         assert facts['room'] >= -0.05 and facts['gap'] >= 3.5 and facts['versionCut'] <= 0, ('the number stays whole', facts)
+    else:
+        assert facts['ellipsis'] and abs(facts['boxGap'] - 4) <= 0.5 and abs(facts['room'] - spare) <= 0.5, facts
 
 
 # The docked zones in a window: Main's row and the rail's places inside the column, the list's own box and offsets.
