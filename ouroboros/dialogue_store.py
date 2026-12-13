@@ -954,30 +954,30 @@ def row_at(root: Any, stream: str, seq: int) -> Optional[Row]:
     return rows_at(root, stream, [seq]).get(int(seq))
 
 
-_PAGE = ("SELECT json_group_array(json_object('stream',stream,'seq',seq,'body',body,'dispatch',dispatch,"
-         "'dispatch_input',dispatch_input,'length',length)) FROM (SELECT stream, seq, body, dispatch, dispatch_input, "
-         "length FROM dialogue ")
+_PAGE = ("SELECT CAST(json_group_array(json_object('stream',stream,'seq',seq,'body',body,'dispatch',dispatch,"
+         "'dispatch_input',dispatch_input,'length',length)) AS BLOB) FROM (SELECT stream, seq, body, dispatch, "
+         "dispatch_input, length FROM dialogue ")
 
 
-def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> str:
-    """The rows ``where`` selects in ONE step, as one text (``_decoded`` after the transaction closed): every
+def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> bytes:
+    """The rows ``where`` selects in ONE step, as its bytes (a text is as wide as its widest character): every
     ``sqlite3_step`` releases the GIL, so beside busy threads a page re-queues once, not once per row."""
-    return conn.execute(_PAGE + where + ")", params).fetchone()[0] or "[]"
+    return conn.execute(_PAGE + where + ")", params).fetchone()[0] or b"[]"
 
 
-def _decoded(*pages: str) -> List[Dict[str, Any]]:
+def _decoded(*pages: bytes) -> List[Dict[str, Any]]:
     """The records of captured pages by coordinate (``_row`` takes them as it takes ``sqlite3.Row``)."""
     return sorted((record for page in pages for record in json.loads(page)), key=lambda record: record["seq"])
 
 
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:
-    """The rows at many coordinates in one read (a statement per 500): each row found, by coordinate."""
+    """The rows found at many coordinates, in one read (a statement per 500; each page parsed, then let go)."""
     wanted, pages = sorted({int(seq) for seq in seqs}), []
     with transaction(root, write=False) as conn:
         for start in range(0, len(wanted), 500):
             chunk = wanted[start:start + 500]
             pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk)))
-    return {record["seq"]: _row(record) for record in _decoded(*pages)}
+    return {record["seq"]: _row(record) for _held in range(len(pages)) for record in _decoded(pages.pop(0))}
 
 
 def rows_between(root: Any, stream: str, lower: int, upper: int) -> List[Row]:
@@ -1152,14 +1152,14 @@ def within_bytes(conn: sqlite3.Connection, stream: str, seqs: List[int], max_byt
     return seqs
 
 
-def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
+def _probed(chosen: List[int], pages: List[bytes]) -> List[Row]:
     """``_probe``'s winning rows, decoded after the transaction closed, in its order."""
     records = {record["seq"]: record for record in _decoded(*pages)}
     return [_row(records[seq]) for seq in chosen]
 
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None) -> Tuple[List[int], List[str]]:
+           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None) -> Tuple[List[int], List[bytes]]:
     """Capture the winning stored records; the transaction owner decodes after release.
 
     One statement per column selects, through that column's index, the first ``limit`` coordinates
@@ -1394,7 +1394,7 @@ def legacy_candidates_of(root: Any, pairs: Iterable[Tuple[str, int]]) -> Dict[Tu
         for start in range(0, len(found), 500):
             chunk = found[start:start + 500]
             pages.append(_page(conn, f"WHERE stream='chat' AND seq IN ({','.join('?' * len(chunk))})", tuple(chunk)))
-    rows = {record["seq"]: _row(record) for record in _decoded(*pages)}
+    rows = {record["seq"]: _row(record) for _held in range(len(pages)) for record in _decoded(pages.pop(0))}
     return {pair: [rows[seq] for seq in sorted(seqs.get(pair, ())) if seq in rows] for pair in wanted}
 
 
