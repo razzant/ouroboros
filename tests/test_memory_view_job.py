@@ -119,6 +119,35 @@ def test_a_pause_pressed_after_the_look_meets_the_jobs_command_and_the_capture_s
     assert "was not told to read (OwnerPauseRefused" in vars(held)["_job"]["captured_here"]
 
 
+def test_the_owners_pause_is_never_kept_waiting_for_a_job_to_read_its_record(tmp_path, monkeypatch):
+    """A large record waits for its reader in the pipe, under no lock: a Pause pressed while a held-back job has not
+    read it yet is installed at once (it waits at most ``store.STORE_WAIT_SEC`` for the tree's launch lock, less than
+    this job's delay), and the command then finds the Pause: the job is told nothing and the worker captures."""
+    import threading
+
+    from ouroboros import owner_pause, store
+    from ouroboros.task_results import write_task_result
+
+    env, _memory, _rooms = world(tmp_path)
+    root = env.drive_root
+    job.held_view(root, dict(_TASK), _spec(root))
+    write_task_result(root, _TASK["id"], "running", root_task_id=_TASK["id"])
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "LAST_JOB", {})
+    monkeypatch.setattr(job, "_ENTRY", ("-c", (
+        f"import sys, time; time.sleep({store.STORE_WAIT_SEC + 2}); o = sys.stdout.buffer; "
+        "sys.stdin.buffer.readline(); o.write(b'R\\n'); o.flush(); sys.stdin.buffer.readline()")))
+    task, seen = {**_TASK, "text": "x" * 262_144}, {}
+    thread = threading.Thread(target=lambda: seen.update(view=job.held_view(root, task, _spec(root))), daemon=True)
+    thread.start()
+    while not job._jobs and thread.is_alive():
+        time.sleep(0.01)
+    _fence, created = owner_pause.install_fence(root, _TASK["id"], request_id="pause")  # LaunchBusy were it locked out
+    thread.join(timeout=120)
+    assert created and not thread.is_alive() and not job._jobs
+    assert "was not told to read (OwnerPauseRefused" in vars(seen["view"])["_job"]["captured_here"]
+
+
 @pytest.mark.parametrize("writes", [False, True])
 def test_a_job_caches_its_bytecode_only_where_its_worker_does(tmp_path, monkeypatch, writes):
     """A worker writes bytecode only into its data dir's prefix (``worker_process.write_bytecode_to_prefix_only``); its
@@ -211,7 +240,8 @@ def test_after_emergency_stop_a_job_that_was_not_born_is_not_replaced_by_a_captu
     assert lost.value.stopped
 
 
-_BORN = "import sys; o = sys.stdout.buffer; o.write(b'R\\n'); o.flush(); sys.stdin.buffer.readline(); "
+_BORN = ("import sys; o = sys.stdout.buffer; sys.stdin.buffer.readline(); o.write(b'R\\n'); o.flush(); "
+         "sys.stdin.buffer.readline(); ")  # its record, its word of birth, its command
 
 
 @pytest.mark.parametrize("entry,said", [

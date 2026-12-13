@@ -198,6 +198,48 @@ def test_a_pool_workers_return_captures_through_its_job_and_sends_its_next_reque
     assert [row["class"] for row in work.rows()].count("first_request") == 1
 
 
+@pytest.mark.parametrize("by_hand", [False, True], ids=["its time came", "resumed by hand"])
+def test_a_sleepers_own_row_reads_through_its_job_once_granted_and_its_grant_opens_no_owner_pause(main_call, monkeypatch,
+                                                                                               tmp_path, by_hand):
+    """On the row the queue itself holds, at the moment a worker builds the return's start (the grant issued, the loop
+    not yet at it): the view comes from a job, told to read with that row's grant. Asleep without a grant the job is
+    told nothing; and the grant of a sleep opens no Pause of the owner's, pressed after the look."""
+    import time
+
+    from ouroboros import budget_pause, memory_view as mv, memory_view_job as job, owner_pause
+
+    class Done(Exception):
+        pass
+
+    def held(task, *, look_saw_open=False):
+        with monkeypatch.context() as patch:
+            patch.setattr(job, "JOBS_SINCE", time.time())
+            patch.setattr(job, "LAST_JOB", {})
+            if look_saw_open:
+                patch.setattr(job, "_paused", lambda *_a: False)
+            return vars(job.held_view(work.root, task, mv.view_spec_for_task(task, work.root))).get("_job") or {}
+
+    work, seen = Sleeper(main_call, monkeypatch, tmp_path), {}
+    work.sleeps()
+    asleep = {"id": "task-one", "type": "task", "chat_id": 0, "root_task_id": "task-one"}
+    assert "captured_here" in held(asleep), "asleep, no grant: no job reads"
+
+    def meanwhile():
+        row = dict(work.workers.PENDING[0])
+        seen["granted"] = held(row)
+        owner_pause.install_fence(work.root, "task-one", request_id="pause-after-the-look")
+        seen["paused"] = held(row, look_saw_open=True)
+        raise Done
+
+    try:
+        with pytest.raises(Done):
+            work.wakes(by_hand=by_hand, meanwhile=meanwhile)
+    finally:
+        budget_pause.end_dispatch_fence("task-one")
+    assert seen["granted"].get("peak_bytes", 0) > 0, seen
+    assert "was not told to read (OwnerPauseRefused" in seen["paused"].get("captured_here", ""), seen
+
+
 def _narrowed(work, plan):
     """``plan`` as a refused size before the sleep left it: its memory and host sections at shorter forms."""
     from ouroboros.tool_policy import initial_tool_schemas

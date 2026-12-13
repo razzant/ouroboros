@@ -10,7 +10,9 @@ A capture reads the chronicle index and the open rows of every room: work whose 
 history (``maintenance``'s rule), and what a long-lived interpreter allocates for it never returns to the system.
 So a pool worker (``JOBS_SINCE``) has ``held_view`` capture in a child that lives for that one read: the same
 ``capture_memory_view``, its frames down a pipe of its own (nothing the child prints can enter it), nothing on disk.
-The child is born once it says so; one that cannot be born (it could not start, this process's modules changed on
+The child takes its task's record, says it is born, and reads once it is told to: one byte, sent under the owner's
+Pause's own exclusion with the grant the task's own row carries (a sleeper's return reads through its job; a Pause
+pressed meanwhile leaves the job told nothing). One that cannot be born (it could not start, this process's modules changed on
 disk since it started, a nested capture, the owner's Pause standing over the task's tree: no process starts under
 it) leaves the capture to this process, named in the log and on the build's receipt. A child that was told to read
 and did not deliver the whole view loses the attempt (``ViewJobFailed``, with the child's own reason): nothing it
@@ -299,13 +301,19 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
                     **({} if diagnostics is None else {"stderr": diagnostics}))
         except Exception as exc:  # no relay, no process, a refused root or launch, no custody row: nothing was read
             raise _NotBorn(f"its job could not start ({type(exc).__name__}: {exc})") from exc
+        try:  # its record first, under no lock (a large one waits for its reader); a job that ended at birth
+            proc.stdin.write(request)  # says why on its own line, read next
+            proc.stdin.flush()
+        except OSError:
+            pass
         born = proc.stdout.readline()  # no allowance: a start takes what the machine's load makes it take
         if born != b"R\n" or _stopped:
             said = born[2:].decode("utf-8", "replace").strip() if born.startswith(b"N ") else ""
             raise _NotBorn(said or f"its job did not come to its read (exit {proc.poll()})")
-        try:  # the read starts at this command: sent under the owner's Pause's own exclusion, or not at all
-            with owner_pause.operation_start(_member(root, task)):
-                proc.stdin.write(request)
+        try:  # the read starts at this command: one byte into an emptied pipe, sent under the owner's Pause's own
+            with owner_pause.launch_admission(  # exclusion with the grant this task's own row carries, or not at all
+                    _member(root, task), root_resume=task.get("_budget_pause_resume")):
+                proc.stdin.write(b"\n")
                 proc.stdin.flush()  # held open: its closing is how the job learns this process is gone
         except Exception as exc:
             raise _NotBorn(f"its job was not told to read ({type(exc).__name__}: {exc})") from exc
@@ -397,11 +405,13 @@ def main() -> None:
             out.write(f"N the task bindings did not answer a new process ({type(exc).__name__})\n".encode("utf-8"))
             out.flush()
             return
-    out.write(b"R\n")
-    out.flush()
     request = sys.stdin.buffer.readline()
     if not request:
         return  # the worker went before it asked: nothing was read
+    out.write(b"R\n")  # its record is here: its worker's command will find an emptied pipe
+    out.flush()
+    if not sys.stdin.buffer.readline():
+        return  # no command: the worker went, or the owner's Pause met it; nothing was read
     threading.Thread(target=_end_with_worker, daemon=True).start()
     request, rendered = json.loads(request), []
     def sent(snapshot: mv.MemoryViewSnapshot) -> Iterator[Frame]:
