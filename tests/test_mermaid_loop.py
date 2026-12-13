@@ -1029,21 +1029,19 @@ def test_a_validated_silent_finish_buys_no_repair(wake, monkeypatch):  # noqa: F
     assert (text, usage.get("wake_silent"), world.checks, world.calls, len(wake.calls)) == (_REJECTED, True, [], [], 1)
 
 
-@pytest.mark.parametrize("by_digest", [True, False], ids=["digest", "literal"])
-def test_a_silent_selection_chosen_to_speak_is_checked_as_first_shown(wake, monkeypatch, by_digest):  # noqa: F811
-    """Both forms first show the same words. A digest alone has no recorded author route to pay for a repair.
-    A new literal belongs to the speaking call and gets its one correction."""
+def test_a_silent_selection_chosen_to_speak_by_its_digest_is_checked_as_first_shown(wake, monkeypatch):  # noqa: F811
+    """One-shot facts return a wake's silent finish once; a finish of the same digest without silence then speaks those
+    words for the first time: their diagram is checked and corrected once, as any first showing."""
     from tests.test_finish_silent_wake import TASK_ID, call
     from tests.test_finish_silent_wake import finish as wake_finish
 
     write_task_result(wake.root, TASK_ID, "running", root_task_id=TASK_ID)
     world, before = _World(monkeypatch), []
-    spoken = wake_finish(answer_sha256=sha(_REJECTED)) if by_digest else wake_finish(_REJECTED)
     text, usage, _trace, _bus = wake.run([
         call("write_file", {"path": "report.md", "content": "Report"}), wake_finish(_REJECTED, silent=True),
-        lambda: before.append(list(world.checks)) or spoken])
-    assert (bool(usage.get("wake_silent")), before, world.checks, len(wake.calls)) == (False, [[]], [_REJECTED], 3)
-    assert (text, world.calls) == ((_REJECTED, []) if by_digest else (_FIXED, [[0]]))
+        lambda: before.append(list(world.checks)) or wake_finish(answer_sha256=sha(_REJECTED))])
+    assert (text, bool(usage.get("wake_silent")), before, world.checks, world.calls, len(wake.calls)) == (
+        _FIXED, False, [[]], [_REJECTED], [[0]], 3)
 
 
 @pytest.mark.parametrize("kind", ["focus", "promoted"])
