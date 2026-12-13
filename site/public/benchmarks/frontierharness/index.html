@@ -26,7 +26,7 @@
 <body>
 <header class="bar-nav">
   <a class="brand" href="/" aria-label="Ouroboros home"><span id="brandmark"></span><span>Ouroboros</span></a>
-  <nav class="bar-links" aria-label="Site"><a href="/install/">Install</a><a href="/benchmarks/" aria-current="page">Benchmarks</a><a href="/paper/">Paper</a><a href="/llm-rating/">LLM rating</a><a href="/about/">About</a></nav>
+  <nav class="bar-links" aria-label="Site"><a href="/install/">Install</a><a href="/benchmarks/" aria-current="true">Benchmarks</a><a href="/paper/">Paper</a><a href="/llm-rating/">LLM rating</a><a href="/about/">About</a></nav>
   <div class="bar-actions"><a class="pill ghost gh" href="https://github.com/razzant/ouroboros">GitHub</a><a class="pill white" href="/install/">Download</a></div>
 </header>
 
@@ -85,7 +85,7 @@
       <li>Ouroboros ran at commit a89967f1 on default settings, with no per-task tuning. Its results are self-reported on the same suite, verifier and price list. The other 22 harnesses are the official v1.1 results from the public feed at frontierharness.org.</li>
       <li>A pass counts when the verifier passes and the attempt carries no online-lookup flag: 788 of Ouroboros' 1,240 attempts. Three more passes count because their flag matched only text already on the task's disk and no web tool was called, which gives 791 (63.79%). Before the lookup screen 802 passed (64.68%). After every flagged trace was read, 801 stand (64.60%): one attempt that opened a task's published solution counts as a fail.</li>
       <li>Cost is the mean over the 62 tasks of each task's mean attempt cost at Baseten list prices, the same formula for every harness: $0.77 for Ouroboros and $0.92 for Claude Code. What Ouroboros' providers billed was $0.62 per attempt.</li>
-      <li>1,238 of the 1,240 attempts reached a verdict. The two that did not, both on Muse Spark Open, count as fails. On one task this stand's own spend cap stopped 15 attempts, which were retried; the dataset card names them.</li>
+      <li>1,238 of the 1,240 attempts reached a verdict. The two that did not, both on Muse Spark Open, count as fails. On one task the evaluation runner's own spend cap stopped 15 attempts, which were retried; the dataset card names them.</li>
     </ul></details>
   </section>
 </main>
