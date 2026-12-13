@@ -744,7 +744,8 @@ def test_withdrawing_a_telling_reports_the_rows_notes_and_records_it_let_go(tmp_
     assert gone["ok"], gone
     lines = gone["effect"].split("\n")
     assert [line.partition(" is ")[2] for line in lines[:3]] == [
-        "withdrawn; the 2 rows and 1 note it sealed are released, and the 1 record it stood over stands in its own place again",
+        "withdrawn; the 2 rows and 1 note it sealed are released, and the 1 record it stood over is released from it "
+        "(another holder, or that record's own withdrawal, may still keep it from the top)",
         "rejected; as an offer it took none of the 0 rows, 0 notes and 1 record it named",
         "withdrawn; the 1 row and 0 notes it sealed are released"]
     assert lines[0].startswith(f"withdrawn: the telling {told['node_id']} by ") and store.holder_of(page) is None
@@ -859,6 +860,65 @@ def test_the_exact_read_of_a_telling_counts_notes_apart_and_shows_what_changed_u
     account = store.publish_account(room_id="1", text="An account.", sources=[cited], author=shared.MIND).record["id"]
     assert f"later corrections not in this account: {late}" not in _memory_read(ctx, node_id=account)  # frozen at the corrected revision
     assert f"source page {cited} (room 1): revision {late} used; " in _memory_read(ctx, node_id=account)
+
+
+def test_the_texts_about_an_offer_a_withdrawal_and_a_pages_coverage_say_only_what_is_so(tmp_path):
+    """Four texts beside the behaviour each describes. An offer's receipt: it takes nothing until accepted, while
+    its room's head does move. The exact reader of a pending offer: an offer, and what it WOULD stand over, never
+    "stands over"; accepted, the same reader says "stands over"; withdrawn, what it named. A withdrawal's receipt
+    and the ``accepted`` argument: what a telling held is released, which is not "stands again" (here the page it
+    held was itself withdrawn meanwhile). A page's ``covers`` and its refusal: the same credits as ``over``."""
+    from ouroboros.memory_fold_receipt import OFFERED
+    from ouroboros.tools.chronicle import chronicle_tools
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(3)]
+    page = mind_page(tmp_path, 1, rows[0], rows[0], "Page 0.")
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read(kid, call_id="p0", node_id=page)
+    read_rows(kid, 1, rows[1], rows[1])
+    head = store.room_head("1")
+    offered = tell(kid, text="Page 0, said better.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[1])}])
+    offer = offered["node_id"]
+    # The offer's receipt, and the two facts it now states.
+    assert offered["offer"] is True and OFFERED in offered["effect"].split("\n")
+    assert "takes nothing until the integrating mind accepts it" in OFFERED and "changes no view" not in OFFERED
+    assert store.room_head("1") > head and store.holder_of(page) is None and sha(rows[1]) not in store.sealed_row_refs("1")
+    # Its exact reader, pending: an offer and what it would take.
+    parent = ctx_for(tmp_path, "root0001")
+    pending = read(parent, call_id="o0", node_id=offer)
+    takes = f"rows by room: 1 (1); notes: 0; records: page {page} (revision {page})"
+    assert "; candidate; offers to stand over 1 rows of 1 rooms and 1 records, " in pending.split("\n")[0]
+    assert f"an offer that takes nothing until accepted; it would stand over {takes}" in pending.split("\n")
+    assert "stands over" not in pending and "Later terminal rows" not in pending
+    # Accepted, the same reader says it stands over them.
+    assert json.loads(_chronicle_write(parent, kind="decision", target_id=offer, accepted=True, reason="read"))["ok"]
+    acting = _memory_read(parent, node_id=offer)
+    assert "; accepted; stands over 1 rows of 1 rooms and 1 records, " in acting.split("\n")[0]
+    assert f"stands over {takes}" in acting.split("\n") and store.holder_of(page) == offer
+    # The page it holds is withdrawn under it; then the telling. Its hold is released; the page does not stand again.
+    assert store.decide(page, False, shared.MIND, "the page was wrong").ok
+    gone = json.loads(_chronicle_write(parent, kind="decision", target_id=offer, accepted=False, reason="told wrongly"))
+    assert gone["effect"].split("\n")[0].partition(" is ")[2] == (
+        "withdrawn; the 1 row and 0 notes it sealed are released, and the 1 record it stood over is released from it "
+        "(another holder, or that record's own withdrawal, may still keep it from the top)")
+    assert store.holder_of(page) is None and store.interpret([store.get(page)])[0]["status"] == "rejected"
+    assert page not in [r["id"] for r in store.room_records("1", kinds=("page",))]
+    withdrawn = _memory_read(parent, node_id=offer)
+    assert "; rejected; named 1 rows of 1 rooms and 1 records, " in withdrawn.split("\n")[0]
+    assert f"withdrawn, it takes nothing now; it named {takes}" in withdrawn.split("\n") and "stands over" not in withdrawn
+    # The schema: release, not "stands again"; a page's coverage by the credits ``over`` names. No description grew.
+    schema = next(entry.schema for entry in chronicle_tools() if entry.name == "chronicle_write")
+    texts = {name: field["description"] for name, field in schema["parameters"]["properties"].items()}
+    assert "stands again" not in texts["accepted"] and "what it held is released" in texts["accepted"]
+    assert "only rows and notes" not in texts["covers"] and "the same read and work credits as over" in texts["covers"]
+    assert "my own work's rows; a finished work's rows through its gist" in texts["over"]
+    assert len(json.dumps(schema, ensure_ascii=False)) <= 9061
+    # And the refusal of a page over rows its author has no credit for names those credits.
+    refused = json.loads(_chronicle_write(ctx_for(tmp_path, "root0002"), kind="page", text="x", covers={"to": _addr(rows[2])}))
+    assert refused["reason"] == "not_read" and "seals only" not in refused["detail"]
+    assert "its own work's rows" in refused["detail"] and "through its gist" in refused["detail"]
 
 
 def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):

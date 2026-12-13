@@ -151,8 +151,9 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
                 if leads else "size not read")]
 
 
-OFFERED = ("This offer changes no view and takes nothing: my story, every room and every record stand as they stood "
-           "until the integrating mind takes it; memory_read(node_id=…) reads it.")
+OFFERED = ("This offer takes nothing until the integrating mind accepts it: it seals no row and holds no record, and my "
+           "story and every record read as they did. Its room's head moved with it and a wake is told of it; "
+           "memory_read(node_id=…) reads it.")
 
 
 def telling_sizes(store: Any, rows: Iterable[Any], refs: Iterable[Tuple[str, Optional[str]]], *, root: Any) -> Dict[str, int]:
@@ -297,7 +298,9 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
                 if prior == "candidate" and kind == "telling" else
                 f"as a candidate it sealed none of its {_n(rows, 'row')}" if prior == "candidate" else
                 f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released"
-                + (f", and the {_n(records, 'record')} it stood over {'stands' if records == 1 else 'stand'} in "
-                   f"{'its' if records == 1 else 'their'} own place again" if records else ""))
+                # Released, never "stands again": a record freed here may stand under another holder, be withdrawn
+                # itself, or be an account no selection shows.
+                + (f", and the {_n(records, 'record')} it stood over {'is' if records == 1 else 'are'} released from it "
+                   f"(another holder, or that record's own withdrawal, may still keep it from the top)" if records else ""))
     status = "rejected" if prior in ("draft", "candidate") else "withdrawn"
     return [f"{status}: {head} is {status}; {released}"]

@@ -167,9 +167,10 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                                                             expected_sequence=a["expected_sequence"],
                                                             reader=ctx, **chronicle_lead_metadata())
     except NotShown as exc:
-        return _refused(ctx, "not_read", "No page was written: a page seals only the rows and notes its author "
-                        "was shown whole or read; read rows with memory_read(rows=true) and notes with "
-                        "memory_read(node_id=…) first", left_open=exc.left)
+        return _refused(ctx, "not_read", "No page was written: a page seals what its author was shown whole or read, "
+                        "its own work's rows, and a finished work's rows through its gist when that gist was shown "
+                        "whole; nothing named here is among them. Read rows with memory_read(rows=true) and notes "
+                        "with memory_read(node_id=…) first", left_open=exc.left)
     except chat_chain.RowAddressError as exc:
         return _refused(ctx, "target_missing", f"a covers bound does not resolve: {exc.resolution.get('status')}. "
                         + _page_covers_hint(room))
@@ -448,7 +449,9 @@ def _covers_summary(record: Dict[str, Any], period: Optional[memory_inventory.Pe
         over = record.get("over") if isinstance(record.get("over"), dict) else {}
         refs = [str(ref) for held in (over.get("rooms") or {}).values() for ref in held]
         dated = _span(period.span) + period.note() if period is not None else "period unknown"
-        return (f"stands over {sum(not ref.startswith('note:') for ref in refs)} rows of {len(over.get('rooms') or {})} rooms "
+        # An offer and a withdrawn telling take nothing: the exact reader hands their status here (``_node_document``).
+        verb = {"candidate": "offers to stand over", "rejected": "named"}.get(record.get("status"), "stands over")
+        return (f"{verb} {sum(not ref.startswith('note:') for ref in refs)} rows of {len(over.get('rooms') or {})} rooms "
                 f"and {len(over.get('tellings') or [])} records, {dated}")
     if kind == "selection":
         return (f"replaces {len(record.get('replaces') or [])}; " + ("shown in the common view" if record.get("shown")
@@ -719,6 +722,9 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
     room, kind = record["room_id"], record["kind"]
     read = store.interpret([record], revision=revision or None)[0]  # the store's one composition at every revision
     shown = read if revision or kind in _ROOM_KINDS and read.get("status") not in ("rejected", "candidate") else record
+    idle = read.get("status") if kind == "telling" and read.get("status") in ("rejected", "candidate") else None
+    if idle and shown is record:  # its body as written, and the fact that it takes nothing: a pending offer, a withdrawn one
+        shown = {**record, "status": idle}
     later: List[str] = read.get("later_corrections") or []
     if kind == "mark":
         shown = next((m for m in store.active_marks(room) if m["id"] == record["id"]), None) or record
@@ -740,7 +746,9 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
         told = record.get("over") or {}
         by_room = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in (told.get("rooms") or {}).items()}
         notes = sum(str(ref).startswith("note:") for refs in (told.get("rooms") or {}).values() for ref in refs)
-        sections.append("stands over rows by room: " + receipts.by_room({room: n for room, n in by_room.items() if n})
+        claim = {"candidate": "an offer that takes nothing until accepted; it would stand over",
+                 "rejected": "withdrawn, it takes nothing now; it named"}.get(idle, "stands over")
+        sections.append(f"{claim} rows by room: " + receipts.by_room({room: n for room, n in by_room.items() if n})
                         + f"; notes: {notes}; records: " + (", ".join(
                 f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in told.get("tellings") or ()) or "none"))
         sections += ["cites, each keeping its place: " + ", ".join(
@@ -832,7 +840,8 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
         document += "\n\nRooms this page covers:\n" + "\n".join(
             f"- {name}: memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"
             for room, name, first, last in rooms)
-    links = terminal_links(root, shown) + closure_link(root, shown)
+    acts = not (shown.get("kind") == "telling" and shown.get("status") in ("rejected", "candidate"))
+    links = (terminal_links(root, shown) if acts else []) + closure_link(root, shown)  # a telling that takes nothing links none
     if links:
         document += "\n\nHost-linked terminal facts (outside page coverage):\n" + "\n".join(links)
     told = told_by(store, [shown["id"]]).get(shown["id"]) if shown.get("kind") in _ROOM_KINDS else None
@@ -1173,7 +1182,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "room_id": room,
         "text": {"type": "string", "description": "The record in my own words. No length limit; it is read back through memory_read pages."},
         "covers": {"type": "object", "additionalProperties": False,
-                   "description": "page: {from, to} row addresses (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (only rows and notes its author was shown whole or read) and stamps each covered task with its recorded outcome; a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
+                   "description": "page: {from, to} row addresses (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (by the same read and work credits as over) and stamps each covered task with its recorded outcome; a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
                    "properties": {"from": address, "to": address, "conversation": {"type": "boolean"},
                                   "task_ids": {"type": "array", "items": string},
                                   "note_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True}}},
@@ -1194,7 +1203,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "shown": {"type": "boolean", "description": "selection: true (default) shows the account in the common view, false withdraws it; the latest selection of an account acts."},
         "expected_revision": {"type": "string", "description": "correction: the target's current revision when it already has a correction (memory_read node_id shows it)."},
         "expected_sequence": {"type": "integer", "minimum": 0, "description": "The room head your text is based on (memory_read room's first line). Required for a part; optional for a page or correction. A newer head is refused with the current head and the newer record ids."},
-        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft or offer (true), or withdraw a draft, my own telling, page or part, or a draft I accepted (false), with my reason. I withdraw its acting part first; the original stays readable, and its rows reopen or what it held stands again."},
+        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft or offer (true), or withdraw a draft, my own telling, page or part, or a draft I accepted (false), with my reason. I withdraw its acting part first; the original stays readable, and its rows reopen and what it held is released."},
         "reason": {"type": "string", "description": "decision, selection, or a telling's accept: why."},
     }
     read = {
