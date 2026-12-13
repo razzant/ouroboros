@@ -630,10 +630,27 @@ def _finish_now(ctx: Any) -> str:
     return "pending_review=finish and a rationale" if pending_review_choice_offered(ctx) else "a rationale"
 
 
+def _seat_gap_lines(rows: Any) -> List[str]:
+    """One line per seat row naming a failed host preparation (its ``service_gap``), in the receipts' words."""
+    from ouroboros.helper_receipt import service_gap_fact, service_gaps
+
+    return [f"Reviewer seat {row.get('seat_id') or '?'}: {said}" for row in rows
+            for said in service_gaps(service_gap_fact(row).get("service_gap"))]
+
+
+def _open_seat_gap_suffix(rows: Any) -> str:
+    """Pending handbacks show preparation gaps without saying an open seat is live."""
+    from ouroboros.review_ledger import seat_open
+
+    return "".join(f"\n{line}" for line in _seat_gap_lines(
+        row for row in rows if isinstance(row, dict) and seat_open(row)))
+
+
 def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None) -> List[str]:
     """A review's outcome, whole: every finding in the record's order (critical, advisory, then an added
-    reviewer's, heard and never counted) and why no verdict formed when none did. Nothing is cut; with ``fresh``
-    (``_fresh_seats``), the findings of seats already received are not repeated (one naming no seat still is)."""
+    reviewer's, heard and never counted), each seat's failed host preparation (its ``service_gap``, as receipts say
+    it) and why no verdict formed when none did. Nothing is cut; with ``fresh`` (``_fresh_seats``), the findings and
+    gaps of seats already received are not repeated (a finding naming no seat still is)."""
     verdict = dict(record.get("verdict") or {})
     aggregate = str(verdict.get("aggregate") or "")
     lines = [f"- {finding.get('severity') or 'advisory'} ({finding.get('seat_id') or 'reviewer'}{note}): "
@@ -644,6 +661,8 @@ def _outcome_lines(ctx: Any, record: Dict[str, Any], fresh: Optional[set] = None
              and (fresh is None or not finding.get("seat_id") or str(finding["seat_id"]) in fresh)]
     from ouroboros.tools.review_change import _result_with_stopped_offers
 
+    lines += _seat_gap_lines(row for row in record.get("rows") or ()
+                             if isinstance(row, dict) and (fresh is None or str(row.get("seat_id") or "") in fresh))
     if offers := _result_with_stopped_offers(ctx, record, reused=True)["continuable_seats"]:
         lines.append("Stopped reviewers you may continue: review_change(review_reference="
                      + json.dumps({"record_id": record.get("record_id"), "task_id": record.get("task_id"), "surface": "result"})
@@ -806,7 +825,8 @@ def _ready_first(ctx: Any, llm_trace: Dict[str, Any], record_id: str, hold: Any,
     detail = ("\nRecorded outcomes not yet shown to you:\n" + json.dumps(ready, ensure_ascii=False, indent=2, default=str)
               if ready else "")
     return _show(ctx, hold, lead + detail + f"\nFinish with {_finish_now(ctx)} to deliver now, "
-                 "or try collecting this same review again at $0. Any late outcome remains owed.",
+                 "or try collecting this same review again at $0. Any late outcome remains owed."
+                 + _open_seat_gap_suffix(rows),
                  record, "pending_ready" if ready else "pending", outcome=bool(ready), llm_trace=llm_trace,
                  names_verdict=False)  # this text lists seat answers, not a panel verdict
 
@@ -1284,7 +1304,8 @@ def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, sub
               "Your next delivery sends that same recorded choice; nothing is decided again."
               if unsent else "[Result review] The review of your result is still running (an addressed message or a "
               "seat still answering). Read what reached you; your next delivery collects the same review at $0.")
-             + f" You may instead finish with {_finish_now(ctx)}; the reviewers then settle later.")
+             + f" You may instead finish with {_finish_now(ctx)}; the reviewers then settle later."
+             + _open_seat_gap_suffix(outcome.get("rows") or ()))
         return True, None
     ctx._result_review_pending = ""
     if _reserve_refused(ctx, llm_trace, outcome):  # the reserve began while the host's wave was prepared: it delivers

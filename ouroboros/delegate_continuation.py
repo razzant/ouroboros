@@ -597,8 +597,10 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
     A plan-thread turn (no ``workspace`` fact) keeps its own contract, plus my human's rows (``words``),
     those heads and that note, even when the caller's text is empty. A turn owing any of them, or a
     promotion (whose access the thread's first instructions do not hold), restates this turn's typed
-    access, without inventing a new binding or cwd; one owing none is returned untouched, as a fresh
-    start (``NO_CONTINUATION``, no facts) always is.
+    access, without inventing a new binding or cwd: only a promotion of the plan's own private copy
+    (``start.snapshot``) adds the binding its instructions got, naming the scratch a full-access turn owns,
+    else none (a thread's turn carries no grant); one owing none is returned untouched, as a fresh start
+    (``NO_CONTINUATION``, no facts) always is.
     """
     from ouroboros.delegate_start_instructions import access_instruction, no_copy_binding_instruction
 
@@ -621,7 +623,9 @@ def with_run_binding(start: ContinuationStart, authority: Any, binding: str, wor
                 return start
             return start._replace(prompt="\n\n".join(filter(None, (start.prompt, status, linked_rows))))
         current = access_instruction(authority.access, investigation=authority.investigation).strip() if authority else ""
-        prompt = "\n\n".join(part for part in (start.prompt, status, linked_rows, start.words, current, inputs) if part)
+        adopted = binding.strip() if start.facts.get("promotion") and start.snapshot is not None else ""
+        prompt = "\n\n".join(part for part in (start.prompt, status, linked_rows, start.words, current, adopted, inputs)
+                             if part)
     else:
         current = (access_instruction(authority.access, investigation=authority.investigation)
                    + (binding or no_copy_binding_instruction(workdir)) + inputs)

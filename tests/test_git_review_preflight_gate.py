@@ -1512,6 +1512,34 @@ def test_a_performed_preflight_of_the_same_tree_never_answers_the_commit_panel(c
     assert handback["tests_exhibit"]["status"] == "not_run" and handback["tests_exhibit"]["observed_runs"] == 0
 
 
+def test_the_named_looks_failed_preparation_is_said_beside_an_api_panels_outcome(candidate, monkeypatch):
+    """#5353: the named row's start could not prepare its scratch (DELEGATED_ADMISSION §2) and the panel's API seats
+    prepare none. The look's seat keeps the bare code, this call's preflight fact carries it to the commit record and the
+    handback says it once, in the receipts' words; the advisory notes, committed as findings, never."""
+    from ouroboros.helper_receipt import service_gaps
+    from ouroboros.tools import review_change as rc
+
+    look, _panel, run = _cycle_with_a_look(candidate, monkeypatch, None)
+
+    def unprepared(ctx, *args, **kwargs):  # the stub's seat as such a start's receipts repeat it
+        outcome = look(ctx, *args, **kwargs)
+        for raw in ctx._last_triad_raw_results:
+            raw["usage"] = {"review_source_delivery": {"service_gap": "scratch_unavailable"}}
+        return outcome
+
+    monkeypatch.setattr(rc, "run_parallel_review", unprepared)
+    result = run()
+    fact, [said] = candidate._commit_preflight, service_gaps("scratch_unavailable")
+    assert (fact["status"], fact["service_gap"]) == ("performed", "scratch_unavailable")
+    [seat] = review_ledger.load_record(review_ledger.ledger_root(candidate), fact["record_id"])["rows"]
+    gate = review_ledger.load_record(review_ledger.ledger_root(candidate), result["review_reference"]["review_record_id"])
+    assert seat["service_gap"] == "scratch_unavailable" and gate["preflight"] == fact
+    assert not any("service_gap" in row for row in gate["rows"]), "the panel's seats prepared nothing"
+    head = result["message"].split("\n", 1)[0]
+    assert result["status"] == "reviewed" and head.count(f"Preflight look: {said}") == 1, head
+    assert not any(said in str(note) for note in candidate._review_advisory)
+
+
 def test_the_panel_is_shown_the_recorded_runs_and_the_early_look_of_the_worktree_none(candidate, monkeypatch):
     """Host-recorded runs belong to the commit gate's panel, related to its staged candidate: the panel's frozen
     exhibit lists a run recorded on these bytes in full and the others counted, the named early look (another

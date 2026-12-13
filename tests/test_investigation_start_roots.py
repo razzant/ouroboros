@@ -17,9 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from ouroboros import delegate_custody as custody
+from ouroboros import delegate_custody as custody, workspace_preflight
 from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
-from ouroboros.delegate_start_instructions import FOLDER_RESULTS, INVESTIGATION_INSTRUCTION, scratch_fact
+from ouroboros.delegate_start_instructions import FOLDER_RESULTS, INVESTIGATION_INSTRUCTION, UNOWNED_SCRATCH, scratch_fact
 from ouroboros.unindexed import COPIES
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, SNAPSHOT_ENVIRONMENT_NOTE
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- this run's own scratch
@@ -52,8 +52,10 @@ def _live_state(root):
              if p.is_file() and ".git" not in p.relative_to(root).parts})
 
 
-@pytest.mark.parametrize("access", ["full", "workspace_write"])
-def test_git_subdirectory_investigation_copies_the_worktree_and_starts_in_the_folder(tmp_path, monkeypatch, access):
+@pytest.mark.parametrize("access, fail_scratch", [("full", False), ("workspace_write", False), ("full", True)])
+def test_git_subdirectory_investigation_copies_the_worktree_and_starts_in_the_folder(
+    tmp_path, monkeypatch, access, fail_scratch,
+):
     from ouroboros.subagent_worktrees import find_execution_snapshot
     from ouroboros.tools.delegate_integration import capture_terminal_patch_for_drive
     from ouroboros.tools.subagent_integration import _integrate_delegated_patch
@@ -61,9 +63,15 @@ def test_git_subdirectory_investigation_copies_the_worktree_and_starts_in_the_fo
     project, folder = _project(tmp_path)
     before = _live_state(project)
     ctx, engine, start = _consumer(tmp_path, monkeypatch, access, workspace=folder)
+    if fail_scratch:
+        def unavailable(*_args, **_kwargs):
+            raise OSError("synthetic scratch allocation failure")
+
+        monkeypatch.setattr(workspace_preflight, "_session_scratch", unavailable)
     assert ctx.active_repo_dir() == folder
     result = start()
     assert result["status"] == "started", result
+    assert result.get("service_gap", "") == (workspace_preflight.SCRATCH_UNAVAILABLE if fail_scratch else ""), result
     [request] = engine.starts
     held = custody.replay(ctx.drive_root)[result["run_id"]]
     snapshot = find_execution_snapshot(held.snapshot_id)
@@ -79,14 +87,23 @@ def test_git_subdirectory_investigation_copies_the_worktree_and_starts_in_the_fo
     assert f"evidence worth returning under {start_folder / '.review-evidence'}:" in request["instructions"]
     # Dependency files are read at the clone's root, but the environment does not go there (outside the
     # folder this session may write): it is disposable state outside every Git tree, in the scratch the
-    # host owns for a full-access run, else the unowned default. A foreign project hears no safe_test.
+    # host owns for a full-access run, else a fresh directory as allowed by its binding. A foreign project hears no safe_test.
     assert f"Dependency files in {clone.resolve()} (sha256): none at its top level" in request["instructions"]
     record = Path(ctx.drive_root) / "task_drives" / "child" / SESSION_SCRATCH_DIRNAME / held.snapshot_id / "scratch.json"
-    place = (scratch_fact(granted=str(Path(json.loads(record.read_text(encoding="utf-8"))["path"]) / "w")) if access == "full"
-             else scratch_fact())
-    assert record.exists() is (access == "full")
-    assert f"disposable process state ({place}), since this session writes only in " \
-           f"{start_folder.resolve()}, a folder of the copy" in request["instructions"]
+    owns_scratch = access == "full" and not fail_scratch
+    assert record.exists() is owns_scratch
+    if owns_scratch:
+        scratch = Path(json.loads(record.read_text(encoding="utf-8"))["path"]) / "w"
+        assert f"in {scratch}, this run's disposable scratch" in request["instructions"]
+    words = request["instructions"]
+    binding = words.split("\n\nDELEGATED EXECUTION BINDING", 1)[1].split("\n\n", 1)[0]
+    assert words.count(UNOWNED_SCRATCH) == (0 if owns_scratch else 1)
+    assert (UNOWNED_SCRATCH in binding) is not owns_scratch
+    if fail_scratch:
+        assert "synthetic scratch allocation failure" in binding
+    assert ("outside every Git working tree, as disposable process state "
+            "(follow this run's execution binding for temporary files), since this session writes only in "
+            f"{start_folder.resolve()}, a folder of the copy") in request["instructions"]
     assert SNAPSHOT_ENVIRONMENT_NOTE not in request["instructions"] and "safe_test" not in request["instructions"]
     assert f"authority/project root {folder} is a read-only" in request["instructions"]
     assert result["execution_root"] == str(start_folder) and result["authority_target_root"] == str(folder)

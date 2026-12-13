@@ -21,6 +21,7 @@ import pytest
 from ouroboros import delegate_custody as custody
 from ouroboros.delegate_start_instructions import (
     ACCESS_INSTRUCTIONS,
+    UNOWNED_SCRATCH,
     UNPROVEN_BOUNDARY_INSTRUCTION,
     execution_binding_text,
     scratch_fact,
@@ -106,7 +107,8 @@ def test_the_named_scratch_parent_is_the_one_safe_test_accepts_and_an_in_git_par
     monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: chosen)
     # The fact names the parent the launcher's unselected root starts from, not the former one.
     assert scratch_fact(launcher=True) == f"safe_test's default temp parent on this host is {chosen}"
-    assert scratch_fact() == f"for example under {chosen}"
+    assert scratch_fact().startswith(f"{chosen} is only a possible shared parent")
+    assert scratch_fact().endswith(UNOWNED_SCRATCH) and "for example" not in scratch_fact()
     probe = [sys.executable, "-c", "print('ran')"]
     accepted = subprocess.run(_LAUNCHER + ["--temp-parent", str(plain), "--evidence-dir", str(tmp_path / "evidence-ok"),
                                            "--"] + probe, cwd=REPO, text=True, capture_output=True, timeout=120)
@@ -122,6 +124,7 @@ def test_the_named_scratch_parent_is_the_one_safe_test_accepts_and_an_in_git_par
     assert f"inside the Git working tree {checkout.resolve()}" in fact and "--temp-parent" in fact
     assert (f"{nested} is inside the Git working tree {checkout.resolve()}: choose a place outside every "
             "Git working tree") in generic and "safe_test" not in generic
+    assert generic.endswith(UNOWNED_SCRATCH) and UNOWNED_SCRATCH not in fact
     refused = subprocess.run(_LAUNCHER + ["--temp-parent", str(nested), "--evidence-dir", str(tmp_path / "evidence-no"),
                                           "--"] + probe, cwd=REPO, text=True, capture_output=True, timeout=120)
     assert refused.returncode == 2 and "must not be inside a Git working tree" in refused.stderr
@@ -141,7 +144,27 @@ def test_scratch_fact_names_the_fallback_parent_when_the_bulky_one_is_inside_git
     monkeypatch.setattr(test_environment, "default_temp_parent", lambda: plain)
     monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: nested)
     assert scratch_fact(launcher=True) == f"safe_test's default temp parent on this host is {plain}"
-    assert scratch_fact() == f"for example under {plain}"
+    assert scratch_fact().startswith(f"{plain} is only a possible shared parent")
+    assert scratch_fact().endswith(UNOWNED_SCRATCH) and "for example" not in scratch_fact()
+
+
+@pytest.mark.parametrize("place", ["remote", "unknown"])
+def test_a_place_the_host_only_names_is_never_offered_as_the_runs_own(monkeypatch, place):
+    """Another task's files may already sit in a temp parent the host names, on a remote engine's host or where it
+    cannot tell which (this computer's own parent is judged above): the session hears how to make a folder of its own
+    there. A scratch the host made is the run's own and the body's launcher makes its own folder, so neither is told
+    that."""
+    from ouroboros import test_environment
+
+    def unknown(**_kwargs):
+        raise OSError("no temp parent here")
+
+    if place == "unknown":
+        monkeypatch.setattr(test_environment, "bulky_temp_parent", unknown)
+    remote = place == "remote"
+    assert scratch_fact(remote=remote).endswith(UNOWNED_SCRATCH)
+    assert UNOWNED_SCRATCH not in scratch_fact(launcher=True, remote=remote)
+    assert UNOWNED_SCRATCH not in scratch_fact(granted="/made/for/it/w", remote=remote)
 
 
 def test_safe_test_writes_named_evidence_into_a_checkout_while_scratch_stays_outside(tmp_path):

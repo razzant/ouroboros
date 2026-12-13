@@ -670,7 +670,6 @@ def seat_engine_handle(seat: Dict[str, Any]) -> str:
     })
 
 
-COMPOSITIONS = ("full_pool", "composed")
 COVERAGE_FULL, COVERAGE_PARTIAL, COVERAGE_MISSING, COVERAGE_NOT_ASKED = "full", "partial", "missing", "not_asked"
 ANSWER_NOT_ASKED, ANSWER_UNANSWERED, ANSWER_RESPONDED = "not_asked", "unanswered", "responded"
 COUPLING_QUORUM = 1  # one usable coupling answer performs the coupling question
@@ -974,6 +973,7 @@ def _legacy_change_answer(raw: Dict[str, Any], answered: bool, status: str) -> D
 
 def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
     """One answer onto its seat; ``_apply_execution`` always follows with what ran, its model and cost kind."""
+    from ouroboros.helper_receipt import service_gap_fact  # a start's failed preparation: kept past an outcome-less end
     from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS, review_failure_facts
 
     outcome = raw.get("outcome") or {}
@@ -1001,21 +1001,21 @@ def _apply_raw(seat: Dict[str, Any], raw: Dict[str, Any]) -> None:
         else:
             seat["answers"][part] = _blank_answer(part, status if not answered else ANSWER_UNANSWERED)
     seat.update({key: raw[key] for key in ("operation_id", "outcome_id", "usage_ref") if raw.get(key)})
-    seat.pop("owner_pause_preparing", None)  # the producer's word that no reviewer was sent (a Pause before launch)
-    seat.update({"owner_pause_preparing": True} if (raw.get("usage") or {}).get("owner_pause_preparing") else {})
+    gap = service_gap_fact(raw) or service_gap_fact(outcome) or service_gap_fact(usage.get("review_source_delivery")) or service_gap_fact(seat)
     seat.update(status=status,
                 parts_answered=[p for p in seat["parts"] if seat["answers"][p]["status"] == ANSWER_RESPONDED],
                 usd=raw.get("cost_usd"),  # reported money and operation completion are separate facts
                 raw_text=str(raw.get("raw_text") or (raw.get("error") if not answered else "") or ""),
                 critical_count=sum(int(seat["answers"][p].get("critical") or 0) for p in seat["parts"]),
                 operation_state=str(raw.get("operation_state") or ("settled" if answered else status)))
-    if outcome:
-        seat["outcome"] = dict(outcome)
-    else:
-        seat.pop("outcome", None)  # A legacy terminal cannot retain an earlier pending interpretation.
-    for key in TYPED_FAILURE_FACT_KEYS:
-        seat.pop(key, None)  # A settling answer must not inherit a pending timeout's failure facts.
-    seat.update({key: raw[key] for key in TYPED_FAILURE_FACT_KEYS if key in raw})
+    # Only this answer says these: a legacy terminal keeps no earlier pending interpretation, a settling answer no pending timeout's
+    # failure facts, only the producer's word says no reviewer was sent (a Pause before launch), and a seat nothing was sent for keeps no gap.
+    for key in ("outcome", "owner_pause_preparing", "service_gap", *TYPED_FAILURE_FACT_KEYS):
+        seat.pop(key, None)
+    seat.update({**({"outcome": dict(outcome)} if outcome else {}),
+                 **({"owner_pause_preparing": True} if usage.get("owner_pause_preparing") else {}),
+                 **({} if row_verdict(seat) == VERDICT_NOT_DISPATCHED else gap),
+                 **{key: raw[key] for key in TYPED_FAILURE_FACT_KEYS if key in raw}})
     if not answered and not seat_open(seat) and not seat.get("reported_cause"):
         # Keep only the producer's words in the row that outlives the side files.
         cause = review_failure_facts({**raw, "status": status, "failure_code": "x"})["reported_cause"]
@@ -1384,10 +1384,10 @@ def settle_pending_payload(prior: Dict[str, Any], fresh: Dict[str, Any]) -> Dict
             rows.append(kept)
             continue
         from ouroboros.review_records import TYPED_FAILURE_FACT_KEYS
-        merged = {**{k: v for k, v in kept.items() if k not in TYPED_FAILURE_FACT_KEYS}, **row,
+        # Only the settling row says its outcome and failure facts; a seat nothing was sent for keeps no gap, any other keeps its start's.
+        alone = ("outcome", *TYPED_FAILURE_FACT_KEYS, *(("service_gap",) if row_verdict(row) == VERDICT_NOT_DISPATCHED else ()))
+        merged = {**{k: v for k, v in kept.items() if k not in alone}, **row,
                   **{field: kept[field] for field in ROW_PROVENANCE_FIELDS if field in kept}, **_settled_sources(kept, row)}
-        if not row.get("outcome"):
-            merged.pop("outcome", None)
         rows.append(merged)
     settled["rows"], surface, gate_reason = rows, settled.get("surface"), str((fresh.get("verdict") or {}).get("reason") or "")
     counted_open = any(seat_open(r) for r in counted_roster(rows, surface) if not r.get("additional"))

@@ -57,6 +57,7 @@ class ReviewActorRecord:
     additional: bool = False
     cost_kind: str = "unknown"
     outcome: Dict[str, Any] = field(default_factory=dict)
+    service_gap: str = ""  # the bare code of the seat's failed host preparation, as its envelope said it; "" = none
 
     def to_dict(self) -> Dict[str, Any]:
         # The durable id is the one the review substrate actually ran this row
@@ -96,6 +97,7 @@ class ReviewActorRecord:
             "late_result_pending": self.late_result_pending,
             "pending_invocation_id": self.pending_invocation_id,
             "delegated_run_id": self.delegated_run_id,
+            **({"service_gap": self.service_gap} if self.service_gap else {}),
             "recovery_binding": dict(self.recovery_binding),
             **({"parts": list(self.parts), "answers": dict(self.answers)} if self.parts else {}),
             **({"coverage": self.coverage} if self.coverage else {}),
@@ -139,6 +141,8 @@ def _actor_record(
     raw_text: str,
     parsed_items: Optional[List[Dict[str, Any]]] = None,
 ) -> ReviewActorRecord:
+    from ouroboros.helper_receipt import service_gap_fact
+
     cost = actor.get("cost_estimate") if actor.get("cost_estimate") is not None else actor.get("cost_usd")
     return ReviewActorRecord(
         model_id=model_label,
@@ -165,6 +169,7 @@ def _actor_record(
         late_result_pending=bool(actor.get("late_result_pending")),
         pending_invocation_id=str(actor.get("pending_invocation_id") or ""),
         delegated_run_id=str(actor.get("delegated_run_id") or ""),
+        service_gap=service_gap_fact(actor).get("service_gap", ""),
         recovery_binding=dict(actor.get("recovery_binding") or {}),
         error_event_logged=actor.get("error_event_logged") is True,
         review_wave_id=str(actor.get("review_wave_id") or ""),

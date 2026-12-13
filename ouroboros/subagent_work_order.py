@@ -775,7 +775,7 @@ def session_constitution_pointer(ctx: Any, *, target_root: str, source_root: str
 
 
 def session_service_directories(ctx: Any, gateway: Any, route: Any, authority: Any, *, snapshot: Any,
-                                payload: bool, execution_root: str, in_place: str = "") -> Any:
+                                payload: bool, execution_root: str, in_place: str = "", thread: bool = False) -> Any:
     """What ONE first start's private copy may write outside it, prepared before the binding, the host
     references and the request name it (``workspace_preflight.session_service_directories``).
 
@@ -783,7 +783,9 @@ def session_service_directories(ctx: Any, gateway: Any, route: Any, authority: A
     continuation from another task can receive a different scratch. ``in_place`` is the invocation
     of an in-place run, which has no copy: at full access it gets its own scratch, named and never
     granted, in a private child of the home where it qualifies (``private``); a ``workspace_write``
-    one gets none, since that would be a new grant. A skill payload,
+    one gets none, since that would be a new grant. A ``thread`` start (a plan thread's, a promoted turn included)
+    sends its engine the execution geometry only: a ``workspace_write`` one gets none made or named, since no grant
+    could reach the engine; a full one still owns and names its own. A skill payload,
     an engine directory copy and any other session without a copy get none, as does a start in an engine's
     declared remote workspace, which works there and is sent no folder beside it (``remote_workspace``); a retry
     replays recorded old paths and never comes here, even if the original task's drive or the OS already
@@ -794,6 +796,8 @@ def session_service_directories(ctx: Any, gateway: Any, route: Any, authority: A
     declared = getattr(gateway, "stages_workspace", False) and (getattr(gateway, "engine_ref", None) or {}).get("workspace")
     if payload or declared or (snapshot is None and not (in_place and authority.access == "full")):
         return ServiceDirectories()
+    if thread and authority.mode == "agent" and authority.access == "workspace_write":  # its turn's grant never reaches the engine
+        return ServiceDirectories(limitation="thread_turns_carry_no_grant: a plan thread's turns carry no execution grant")
     return prepare(gateway, route.route_id, access=authority.access, mode=authority.mode,
                    data_root=canonical_data_root(ctx), drive_root=getattr(ctx, "drive_root", ""),
                    task_id=str(getattr(ctx, "task_id", "") or ""),

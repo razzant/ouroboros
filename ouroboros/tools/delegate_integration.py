@@ -25,6 +25,8 @@ from ouroboros.delegate_registration_policy import (
     INVESTIGATION_AUTHORITY, INVESTIGATION_NOTE, NO_CHANGES_NOTE, evidence_only, no_write_authority,
     record_persistent as _record_persistent)
 from ouroboros.delegate_shared import _fail  # ONE refusal author for the delegate surface, never a local twin
+from ouroboros.helper_receipt import (
+    NO_RECORD, PREPARED, build as build_receipt, recorded_beside, render as render_receipt, service_gap_fact, start_facts)
 from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
@@ -204,12 +206,12 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
                            "may only be retried by the task that requested it.",
                            retry_of=retry_token)
     if record["state"] == "started":  # what is saved of it, its binding told apart where not shown to be this start's
-        named, saved = record.get("named_notes"), saved_start(drive, retry_token, run := record["run_id"])
+        saved = saved_start(drive, retry_token, run := record["run_id"])
         said = apart_note({**saved, "run_id": run}) or " ".join(filter(None, (known_end(None, saved), wait_words(run))))
         return None, _fail("delegate_start", "invocation_already_started", "That invocation is already bound in "
                            "custody under run_id (a run, or a command the engine accepted), so nothing is posted "
-                           f"again. {said}", retry_of=retry_token, run_id=record["run_id"], **saved,
-                           **({"named_notes": named} if isinstance(named, dict) and named else {}))
+                           f"again. {said}", retry_of=retry_token, run_id=record["run_id"],
+                           **{**saved, **recorded_beside(record)})  # each may repeat its service_gap: one key
     if record["state"] == "failed_definite":
         return None, _fail("delegate_start", "invocation_definitely_refused",
                            "That invocation is recorded as definitively refused (failed_definite); "
@@ -262,18 +264,18 @@ def _accepted_retry(drive: Any, retry_token: str, record: Dict[str, Any], lineag
         return None
     finally:
         gateway.close()
+    beside = recorded_beside(record)
     if held is None:
         return None if read["reason"] not in NO_REPLAY else _fail(
             "delegate_start", read["reason"],
             "The engine answered for this start, but no run could be bound to it now, so nothing was re-sent: "
             "its outcome stays unknown and the invocation pending. This is no evidence that it started nothing.",
-            retry_of=retry_token, pending_invocation_id=retry_token, lookup=read)
-    return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage,
-                            record.get("named_notes"))
+            retry_of=retry_token, pending_invocation_id=retry_token, lookup=read, **service_gap_fact(beside))
+    return _accepted_result(held, read, retry_token, record.get("request"), record.get("input_files"), lineage, beside)
 
 
 def accepted_refused_start(drive: Any, gateway: Any, invocation_id: str, error: BaseException,
-                           request: Any, selected: Any = None, lineage: Any = None, named: Any = None,
+                           request: Any, selected: Any = None, lineage: Any = None, beside: Any = None,
                            *, read_out: Optional[Dict[str, Any]] = None) -> Optional[ToolResult]:
     """The run accepted behind an error POST, read and bound, or the one a reader bound first (also behind a lost reply)."""
     from ouroboros.delegate_accepted import accepted_after_refusal
@@ -281,24 +283,23 @@ def accepted_refused_start(drive: Any, gateway: Any, invocation_id: str, error: 
     held, read = accepted_after_refusal(drive, gateway, invocation_id, error, bound=True)
     if read_out is not None and isinstance(read, dict):
         read_out.update(read)
-    return None if held is None else _accepted_result(held, read, invocation_id, request, selected, lineage, named)
+    return None if held is None else _accepted_result(held, read, invocation_id, request, selected, lineage, beside)
 
 
 def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, request: Any,
-                     selected: Any = None, lineage: Any = None, named: Any = None) -> ToolResult:
+                     selected: Any = None, lineage: Any = None, beside: Any = None) -> ToolResult:
     """The started result of the work custody bound for ``invocation_id`` from the engine's own read: ``selected``
     is the invocation's recorded copies (a binding made by this read carries no request row), ``lineage`` what
-    the caller may state of automatic lineage copies (``_start_lineage``; None says nothing), and ``named``
-    what the invocation recorded for its knowledge notes; none is looked up again. Its note says what the read,
-    custody or the error ``start_refusal`` names established (an accepted start; its known end), never a run."""
+    the caller may state of automatic lineage copies (``_start_lineage``; None says nothing), and ``beside``
+    what the invocation recorded beside its request (``recorded_beside``); none is looked up again. Its note says what
+    the read, custody or the error ``start_refusal`` names established (an accepted start; its known end), never a run."""
     from ouroboros.delegate_shared import delegate_result
-
-    from ouroboros.helper_receipt import NO_RECORD, PREPARED, build, render, start_facts
 
     scope = (request.get("scope") if isinstance(request, dict) else None) or {}
     recorded = held.request_event or {}
     rows = selected if isinstance(selected, list) else recorded.get("input_files")
-    facts = {**start_facts(request if isinstance(request, dict) else {}, lineage, named or recorded.get("named_notes")),
+    beside = beside or recorded_beside(recorded)
+    facts = {**start_facts(request if isinstance(request, dict) else {}, lineage, beside),
              "access": [("access", held.access, None)] + ([(  # its key found an investigation: say so, briefly
                  "investigation", "evidence-only investigation: nothing from it is applied", False)]
                  if evidence_only(held) and held.mode == "agent" else [])}
@@ -320,9 +321,8 @@ def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, reques
         "status": "started", "run_id": held.run_id, "invocation_id": invocation_id, "idempotent_recovery": True,
         "recovered_without_start": True, "custody_durable": True, "route": held.route_id, "model": held.model,
         "effort": held.effort or "", "access": held.access, "mode": held.mode, "isolation": held.isolation or "envelope",
-        "root": held.execution_root or str(scope.get("root") or ""), "note": f"{note}\n{render(build(facts))}", **ended,
-        "lookup": {key: value for key, value in read.items() if key not in APART},
-        **({"named_notes": facts["knowledge_notes"]} if "knowledge_notes" in facts else {}),
+        "root": held.execution_root or str(scope.get("root") or ""), "note": f"{note}\n{render_receipt(build_receipt(facts))}", **ended,
+        "lookup": {key: value for key, value in read.items() if key not in APART}, **beside,
     })
 
 
@@ -350,7 +350,7 @@ class _RetryBinding(NamedTuple):
     prompt_cache_ttl: Dict[str, Any]
     input_files: Optional[List[Dict[str, Any]]]  # the original selection receipt, never reread or recopied
     row_processing: Optional[str]  # the configured row's own tier as recorded; None on a row that recorded none
-    named_notes: Optional[Dict[str, Any]]  # the knowledge notes the original start sent, by address and revision
+    beside: Dict[str, Any]  # what the original start recorded beside its request (``helper_receipt.recorded_beside``)
     registration_workspace: Optional[str] = None  # the start's recorded workspace fact; None on an older row
     source_evidence: Optional[Dict[str, Any]] = None
 
@@ -401,7 +401,7 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
     if record.get("resume_decisions"):
         from ouroboros.delegate_resume import LOOKUP_ONLY
         return None, _fail("delegate_start", LOOKUP_ONLY, "Resume accepted the unknown outcome. Only lookup is allowed.",
-                           pending_invocation_id=retry_token)
+                           pending_invocation_id=retry_token, **service_gap_fact(record))
     execution = (request_body.get("execution")
                  if isinstance(request_body.get("execution"), dict) else {})
     scope = request_body.get("scope") if isinstance(request_body.get("scope"), dict) else {}
@@ -503,7 +503,7 @@ def _resolve_retry_invocation(ctx: ToolContext, drive: pathlib.Path, retry_token
         prompt_cache_ttl=deepcopy(record.get("prompt_cache_ttl") if isinstance(record.get("prompt_cache_ttl"), dict) else {}),
         input_files=deepcopy(record["input_files"]) if isinstance(record.get("input_files"), list) else None,
         row_processing=record["row_processing"] if isinstance(record.get("row_processing"), str) else None,
-        named_notes=deepcopy(record["named_notes"]) if isinstance(record.get("named_notes"), dict) else None,
+        beside=deepcopy(recorded_beside(record)),
         registration_workspace=record.get("registration_workspace"),
         source_evidence=replay_input_evidence(record),
     ), None

@@ -142,6 +142,60 @@ def session_failure_identity(usage: Dict[str, Any]) -> Dict[str, Any]:
                                         "observed_attempt", "claudexor", "review_source_delivery", "attempt_execution") if key in usage}
 
 
+def pending_custody_facts(state: Any) -> Dict[str, Any]:
+    """What a seat's row repeats of its shared custody cell (``retry_state``) when no run reported for it (the waiter's
+    timeout, a Pause or wait-only detach, a start whose answer was lost): the exact pending invocation and run ids and,
+    beside a pending start, the bare ``service_gap`` that start recorded, as its ``review_source_delivery``
+    (``finalize_seat_outcome`` says it). Nothing is read."""
+    state = state.copy() if isinstance(state, dict) else {}  # the producer may clear its ids while the waiter reads
+    ids = {key: str(state[key]) for key in ("pending_invocation_id", "delegated_run_id") if state.get(key)}
+    return {**ids, **(service_gap_delivery(state) if ids.get("pending_invocation_id") else {})}
+
+
+def service_gap_delivery(recorded: Any) -> Dict[str, Any]:
+    """``{"review_source_delivery": {"service_gap": code}}`` for the bare failed-preparation code RECORDED names (a
+    custody cell, a start's recorded facts or a receipt kept from them), never its detail; ``{}`` if it names none."""
+    from ouroboros.helper_receipt import service_gap_fact
+
+    gap = service_gap_fact(recorded)
+    return {"review_source_delivery": gap} if gap else {}
+
+
+def join_service_gap(actor: Any, recorded: Any) -> Any:
+    """ACTOR with the bare ``service_gap`` RECORDED names (its seat's own verified start, ``recorded_source_delivery``)
+    joined beside what its ``review_source_delivery`` already says, so a cold read that leaves the seat open, bound or
+    not, still says it; its state, operation and ids stay as they are. Returns ACTOR."""
+    from ouroboros.helper_receipt import service_gap_fact
+
+    if gap := service_gap_fact(recorded):
+        kept = actor.usage.get("review_source_delivery")
+        actor.usage["review_source_delivery"] = {**(kept if isinstance(kept, dict) else {}), **gap}
+    return actor
+
+
+def with_open_gaps(rows: Any, sources: Any) -> list:
+    """ROWS, a read's rendered ledger rows, where each still-open row that says no ``service_gap`` takes the bare code a
+    SOURCE says for its same nonempty seat and operation: a seat this read collected (read as the ledger's
+    ``_apply_raw`` reads one) or a row an earlier render of this read joined. For that answer only, never a settlement
+    or watch input: a later or superseded row, and every verdict, stay as recorded, and nothing is written."""
+    from ouroboros.helper_receipt import service_gap_fact
+    from ouroboros.review_ledger import seat_open
+
+    def seat_key(row):
+        key = (str(row.get("slot_id") or row.get("seat_id") or ""), str(row.get("operation_id") or ""))
+        return key if all(key) else None
+
+    gaps = {}
+    for source in sources:
+        key = seat_key(source) if isinstance(source, dict) else None
+        usage = source.get("usage") if key and isinstance(source.get("usage"), dict) else {}
+        if key and (gap := service_gap_fact(source) or service_gap_fact(source.get("outcome"))
+                    or service_gap_fact(usage.get("review_source_delivery"))):
+            gaps[key] = gap
+    return [{**row, **gaps[seat_key(row)]} if isinstance(row, dict) and seat_open(row) and not row.get("service_gap")
+            and seat_key(row) in gaps else row for row in rows]
+
+
 def review_event_identity(request: Any) -> Dict[str, str]:
     """Known task/root/parent/wave identity of a review event (#1578 B1).
 

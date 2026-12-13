@@ -637,6 +637,34 @@ def test_a_budget_continuation_never_pre_starts_the_leaf_again_and_hydrates_cust
     assert len(starts) == 1 and "Build" in starts[0]
 
 
+@pytest.mark.parametrize("gap", ["scratch_unavailable", ""])
+def test_a_restored_settled_run_repeats_the_gap_its_start_request_recorded(monkeypatch, tmp_path, gap):
+    """A budget continuation's first receipt lists a settled run beside the bare ``service_gap`` code its START_REQUESTED
+    row kept (its ``request_event``); an unrelated value on the replayed body or none recorded adds nothing."""
+    import ouroboros.delegate_custody_current as current
+    import ouroboros.delegate_evidence as evidence_mod
+    import ouroboros.subagent_runtime as runtime
+    from ouroboros.subagent_bootstrap import bootstrap_before_context
+
+    monkeypatch.setattr(runtime, "exact_start", lambda *_a: pytest.fail("a continuation never starts again"))
+    monkeypatch.setattr(evidence_mod, "task_execution_evidence", lambda _root, _tid: {"delegated_runs_started": 1})
+    run = SimpleNamespace(run_id="run-1", settled=True, terminal_state="succeeded", review_owned=False,
+                          invocation_id="inv-1",
+                          request_event={"request": {"service_gap": "service_directories_unavailable"},
+                                         **({"service_gap": gap} if gap else {})})
+    monkeypatch.setattr(current, "task_snapshot", lambda _root, _tid: {"runs": {"run-1": run}, "pending": []})
+    dispatch = SimpleNamespace(executor="harness", blocked=False,
+                               executor_resolution=SimpleNamespace(route=SimpleNamespace(route_id="codex")))
+    task = {"id": "child-resumed", "configured_subagent": _snapshot(_settings(_session_row()), "session-builder"),
+            "task_contract": {"objective": "Build"},
+            "_budget_pause_resume": {"pause_id": "p1", "grant_id": "g1", "grant_generation": 1}}
+    ctx = SimpleNamespace(task_id="child-resumed", drive_root=tmp_path, budget_drive_root=str(tmp_path), task_metadata={})
+    receipt = json.loads(bootstrap_before_context(ctx, task, dispatch))
+    listed, = receipt["continuation"]["runs"]
+    assert (listed["run_id"], listed["settled"]) == ("run-1", True)
+    assert listed.get("service_gap", "") == gap, listed
+
+
 @pytest.mark.parametrize("receipt_kind", ["budget_resume", "bootstrap_already_claimed"])
 @pytest.mark.parametrize("recorded", ["bound_saw_failed", "observed_failed", "bound_saw_running"])
 def test_a_continuing_nannys_first_receipt_names_the_end_already_recorded_for_its_work(monkeypatch, tmp_path,

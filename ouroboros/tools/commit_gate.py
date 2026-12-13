@@ -946,8 +946,9 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
     raised before any reviewer is paid, with its own code and no record). A call without evidence of
     sending records ``dispatch_unknown``. The look and the panel spend one allowance: while this call's panel is
     about to buy a wave (``ctx._commit_panel_buys_wave``) a NEW look leaves that wave to it, refused as
-    ``review_cycles_exhausted``."""
+    ``review_cycles_exhausted``. Each fact carries its look's failed host preparation as a bare ``service_gap``."""
     from ouroboros.budget_pause import BudgetPauseRequested
+    from ouroboros.helper_receipt import service_gap_fact
     from ouroboros.tools import review_change as rc
     from ouroboros.usage_accounting import BudgetExceeded
 
@@ -989,9 +990,10 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
     refusal = result.get("dispatch_refusal") if isinstance(result.get("dispatch_refusal"), dict) else {}
     record_id = str(result.get("record_id") or "")
     participation = review_participation(result)
+    gap = next((said for row in result.get("rows") or () if isinstance(row, dict) and (said := service_gap_fact(row))), {})
     if participation == "unknown":
         ctx.emit_progress_fn(f"Preflight dispatch unconfirmed (record {record_id or 'unwritten'}).")
-        return {"status": "dispatch_unknown", "record_id": record_id, "reviewer": reviewer}
+        return {"status": "dispatch_unknown", "record_id": record_id, "reviewer": reviewer, **gap}
     if participation in {"refused", "paused", "prepared"}:
         reasons = {"paused": "paused_before_send", "prepared": "prepared_but_unsent", "refused": "not_dispatched"}
         reason = str(refusal.get("kind") or reasons[participation])
@@ -999,10 +1001,10 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
         ctx.emit_progress_fn(note)
         if isinstance(getattr(ctx, "_review_advisory", None), list):
             ctx._review_advisory.append(note)
-        return {"status": "not_performed", "record_id": record_id, "reviewer": reviewer, "reason": reason}
+        return {"status": "not_performed", "record_id": record_id, "reviewer": reviewer, "reason": reason, **gap}
     findings = dict(result.get("findings") or {})
     fact = {"status": "performed", "record_id": record_id, "reviewer": reviewer, "aggregate": str(result.get("aggregate") or ""),
-            "answered": participation == "answered", **({"reused": True} if result.get("reused") is True else {})}
+            "answered": participation == "answered", **({"reused": True} if result.get("reused") is True else {}), **gap}
     critical = list(findings.get("critical_findings") or [])
     origin = "earlier look reused, nothing sent, " if fact.get("reused") else ""
     ctx.emit_progress_fn(f"Preflight {fact['aggregate'] or 'recorded'} ({origin}record {record_id or 'unwritten'}); " + (
@@ -1036,11 +1038,13 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     import time
     from ouroboros.tools import git as git_mod
     from ouroboros.review_state import load_state, make_repo_key
+    from ouroboros.helper_receipt import service_gaps
     from ouroboros.mutation_attribution import selection_disclosure
     from ouroboros.tools.git_plumbing import StagingHandbackUnavailable, unstaged_edits_sentence
 
     gap = selection_disclosure(getattr(ctx, "_commit_attribution", None))  # the reviewed composition's attribution gap
-    note = (gap + " " if gap else "") + note
+    note = (gap + " " if gap else "") + "".join(  # this call's named look: its start's failed host preparation
+        f"Preflight look: {said} " for said in service_gaps(_review_preflight_facts(ctx).get("service_gap"))) + note
     if not pending:  # a settled wave: no custody stays open behind its handback, in Cyber Pro too
         git_mod._record_commit_attempt(ctx, message, "reviewed", phase="review_only", block_reason=reason,
             late_result_pending=False, duration_sec=time.time() - started, pre_review_fingerprint=before["fingerprint"],

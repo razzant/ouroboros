@@ -316,6 +316,26 @@ class TestRunSystemReview:
                                      "processing_preference": "", "subagent_id": row}
         assert seat["effective"]["route"] == "agent_session" and seat["parts_answered"] == ["report"]
 
+    @pytest.mark.parametrize("failed", [False, True], ids=["answered", "failed"])
+    def test_the_starts_failed_preparation_is_the_seats_bare_code(self, system_ctx, monkeypatch, failed):
+        """#5353: the session start could not prepare its scratch (DELEGATED_ADMISSION §2). Answered or failed, the
+        system seat keeps its bare ``service_gap`` in the record and the returned rows; the start's other delivery
+        facts (``strict_model``) stay in its receipts alone."""
+        from ouroboros.review_ledger import load_record
+        from ouroboros.tools.review_change import run_review_change
+
+        row = self._session_row(monkeypatch)
+        usage = {"resolved_model": "codex=gpt-5.6-sol", "review_source_delivery": {
+            "strict_model": {"requested": True, "submitted": True, "reason": ""}, "service_gap": "scratch_unavailable"}}
+        if failed:
+            usage.update(execution_status="infra_failed", reason_code="deep_self_review_error")
+        self._stub(monkeypatch, ("Deep self-review failed: RuntimeError: lost" if failed else "REPORT", usage))
+        result = run_review_change(system_ctx, subject="system", surface="system", reviewers=[row])
+        record = load_record(system_ctx.drive_root, result["record_id"])
+        [seat], [shown] = record["rows"], result["rows"]
+        assert seat["service_gap"] == shown["service_gap"] == "scratch_unavailable"
+        assert seat["parts_answered"] == ([] if failed else ["report"]) and "strict_model" not in repr(record)
+
     def test_a_refused_review_still_records_the_seat_it_chose(self, system_ctx, monkeypatch):
         from ouroboros.review_ledger import load_record
         from ouroboros.tools.review_change import run_review_change
