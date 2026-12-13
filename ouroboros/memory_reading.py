@@ -234,6 +234,25 @@ def _tool_texts(messages: Sequence[Mapping[str, Any]], calls: Iterable[str]) -> 
             and str(m.get("tool_call_id") or "") in wanted}
 
 
+def _proved(record: Dict[str, Any], ident: str, revision: str, lead: bool = True) -> None:
+    """``ident`` was shown whole or read at ``revision``. ``lead``: a bare id stands at it from now on
+    (``revisions``); else only when the record holds none. Whichever of the two does not lead stays beside it
+    (``proved``, a list an id, written only when they differ), so no proof is lost to the order they came in."""
+    held = record["revisions"].get(ident)
+    if lead or held is None:
+        record["revisions"][ident], revision = revision, held
+    if revision and revision != record["revisions"][ident]:
+        others = record.setdefault("proved", {}).setdefault(ident, [])
+        if revision not in others:
+            others.append(revision)
+
+
+def read_revision(record: Mapping[str, Any], ident: Any, versions: Sequence[str]) -> Optional[str]:
+    """The latest of a record's ``versions`` (oldest first) this work was shown whole or read; None when none of them."""
+    known = {(record.get("revisions") or {}).get(ident), *((record.get("proved") or {}).get(ident) or ())}
+    return next((version for version in reversed(versions) if version in known), None)
+
+
 def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> None:
     """Credit each staged read this request carried: only the rows and records its delivered text held whole."""
     if not record["pending"]:
@@ -256,7 +275,8 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
             end = got["end"]
             if end is not None and (end == 0 or got["got"] and got["got"][0][0] == 0 and got["got"][0][1] >= end - 1):
                 _add(record, nodes=[staged["node"]])
-                record["revisions"].update({staged["node"]: revision} if revision else {})
+                if revision:
+                    _proved(record, staged["node"], revision)
                 if revision and staged["node"] not in record.get("story_shown", (staged["node"],)):
                     record["story_shown"].append(staged["node"])  # read since the capture: its older form is not newer
                 record["windows"].pop(window, None)
@@ -408,21 +428,22 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 # kept with the record, so a resumed work holds it) sets what it drew. The same capture again sets
                 # only a record it draws whole for the first time (another route's wider form of it) and this focus
                 # has not read exactly since (``story_shown``: what this capture has settled). A plan that names
-                # no capture only fills in a record that holds no revision yet.
+                # no capture only fills in a record that holds no revision yet. That is the revision a bare id
+                # stands at; whatever was drawn whole is proved either way (``_proved``).
                 shown = {r["id"]: r["revision"] for r in snapshot.story if r.get("id") in drawn and r.get("revision")}
                 if noted and record.get("story_view") != noted:
-                    record["revisions"].update(shown)
-                    record["story_view"], record["story_shown"] = noted, sorted(shown)
+                    record["story_view"], record["story_shown"], settled = noted, sorted(shown), ()
                 elif noted:
                     settled = record.get("story_shown")
                     if settled is None:  # a record saved before this list: what it holds stays as it was read
                         settled = record["story_shown"] = sorted(record["revisions"])
-                    for ident in shown.keys() - set(settled):
-                        record["revisions"][ident] = shown[ident]
-                        settled.append(ident)
                 else:
-                    for ident, revision in shown.items():
-                        record["revisions"].setdefault(ident, revision)
+                    settled = shown
+                for ident, revision in shown.items():
+                    lead = ident not in settled
+                    _proved(record, ident, revision, lead=lead)
+                    if lead and noted and ident not in record["story_shown"]:
+                        record["story_shown"].append(ident)
                 # The gists likewise, once a capture in one set of forms (a wider form of the same capture can
                 # carry whole a gist a narrower one cut); a plan that carries no identity is credited this round.
                 # Crediting again only merges: a later position, a union of replies.

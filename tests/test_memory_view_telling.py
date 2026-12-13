@@ -7,8 +7,11 @@ bytes of a journal without a telling are pinned whole in ``tests/test_memory_vie
 """
 from __future__ import annotations
 
+import json
+
 from ouroboros import memory_view as mv, memory_view_telling as tellings
 from ouroboros.chronicle_store import ChronicleStore
+from ouroboros.tools.chronicle import _chronicle_write
 from tests import _memory_inventory_shared as shared
 from tests.test_chronicle_telling import ctx_for, mind_page, read_rows, say, tell
 from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _section, _view
@@ -759,13 +762,58 @@ def test_an_exact_read_made_under_a_kept_start_outlives_every_form_of_the_captur
     other_fixed = store.correct(other, "Page Q, corrected during the sleep.", shared.MIND).record["id"]
     woke, new_text, _room = story_of(tmp_path)  # B: P as it was, Q corrected
     assert accept(woke, old_text, "core-b", kept=True) == {page: page, other: other}  # B is not shown: nothing moves
+    # Under the kept start the work reads Q's original by name, to compare: Q's correction is still unread.
+    read(ctx, call_id="q0", node_id=other, revision=other)
+    early = tell(ctx, text="Over Q as corrected.", over=[{"id": other, "revision": other_fixed}])
+    assert (early["ok"], early["reason"]) == (False, "not_read"), early
     fixed = store.correct(page, "Page P, corrected after the wake.", shared.MIND).record["id"]
     read(ctx, call_id="p1", node_id=page)
     assert reading.record_of(ctx, usage)["revisions"][page] == fixed
-    assert accept(woke, new_text, "core-b", ("F5", (page,))) == {page: fixed, other: other_fixed}  # B, P by address
-    assert accept(woke, new_text, "core-b") == {page: fixed, other: other_fixed}  # B wide: P whole as B took it
+    # B, P by its address and Q whole: Q's correction is now shown whole. The original the work read by name stays
+    # the revision a bare id stands at; the correction can be named.
+    assert accept(woke, new_text, "core-b", ("F5", (page,))) == {page: fixed, other: other}
+    assert accept(woke, new_text, "core-b") == {page: fixed, other: other}  # B wide: P whole as B took it
     told = tell(ctx, text="Over the page as I read it.", over=[{"id": page, "revision": fixed}])
     assert told["ok"] and store.get(told["node_id"])["over"]["tellings"][0]["revision"] == fixed, told
+    shown = tell(ctx, text="Over Q as corrected.", over=[{"id": other, "revision": other_fixed}])
+    assert shown["ok"] and store.get(shown["node_id"])["over"]["tellings"][0]["revision"] == other_fixed, shown
+
+
+def test_every_revision_shown_whole_or_read_can_be_named_and_a_later_one_cannot(tmp_path):
+    """The view drew page P whole with its correction; the work then read P's original by name, to compare. Both are
+    proved: a telling may name either. A bare id stands at the one read last. A correction signed after both, which
+    the work was neither shown nor read, is still refused with its reader."""
+    from ouroboros import memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx, read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "The page.")
+    fixed = store.correct(page, "The page, corrected.", shared.MIND).record["id"]
+    snapshot, text, _room = story_of(tmp_path)
+    ctx = ctx_for(tmp_path, "compare1")
+    ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+    ctx.context_fit_plan.core_sha256 = "core-1"
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert reading.record_of(ctx)["revisions"][page] == fixed
+    read(ctx, call_id="old", node_id=page, revision=page)  # the original, by name
+    assert reading.record_of(ctx)["revisions"][page] == page
+    for wanted in (fixed, page):
+        told = tell(ctx, text=f"Over the page at {wanted[:6]}.", over=[{"id": page, "revision": wanted}])
+        assert told["ok"] and store.get(told["node_id"])["over"]["tellings"][0]["revision"] == wanted, told
+        assert store.decide(told["node_id"], False, shared.MIND, "for the next").ok
+    bare = tell(ctx, text="Over the page as I last read it.", over=[page])
+    assert bare["ok"] and store.get(bare["node_id"])["over"]["tellings"][0]["revision"] == page
+    assert store.decide(bare["node_id"], False, shared.MIND, "for the next").ok
+    later = store.correct(page, "The page, corrected again.", shared.MIND, expected_revision=fixed).record["id"]
+    unseen = tell(ctx, text="Over the page as nobody showed it to me.", over=[{"id": page, "revision": later}])
+    assert (unseen["ok"], unseen["reason"]) == (False, "not_read") and later in unseen["left"]["unread"][0]["reader"]
+    # The same floor for an account's sources.
+    account = json.loads(_chronicle_write(ctx, kind="account", text="What the page says.", sources=[{"id": page, "revision": fixed}]))
+    assert account["ok"], account
+    refused = json.loads(_chronicle_write(ctx, kind="account", text="What it says now.", sources=[{"id": page, "revision": later}]))
+    assert (refused["ok"], refused["reason"]) == (False, "not_read")
 
 
 def test_a_tellings_words_are_never_a_works_gist(tmp_path):

@@ -163,11 +163,12 @@ def record_left(store: ChronicleStore, reading: Any, author: Any, found: Any, wa
     """None when the writer knows this record at the revision asked (``memory_coverage.knows``; a revision later
     than the one it read is not known), else what a refusal names: its id, its kind and its exact reader."""
     from ouroboros.memory_coverage import knows
+    from ouroboros.memory_reading import read_revision
 
     shown = store.interpret([found], sources=False)[0]
     versions = [found["id"], *(fix["id"] for fix in shown.get("corrections") or ())]
-    read_at = (reading.get("revisions") or {}).get(found["id"])
-    later = wanted in versions and read_at in versions and versions.index(wanted) > versions.index(read_at)
+    top = read_revision(reading, found["id"], versions)  # the latest it was shown whole or read
+    later = wanted in versions and top is not None and versions.index(wanted) > versions.index(top)
     if knows(reading, author, found) and not later:
         return None
     at = f", revision='{wanted}'" if wanted else ""

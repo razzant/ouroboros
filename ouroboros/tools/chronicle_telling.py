@@ -38,7 +38,7 @@ from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
-from ouroboros.memory_reading import record_of
+from ouroboros.memory_reading import read_revision, record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
                                                 host_stamp, opening_refs, page_room_label)
@@ -294,8 +294,9 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         elif not cited_only and (status == "rejected" or status == "candidate" and found["id"] not in accept):
             left.setdefault("not_acting", []).append({**item, "why": "withdrawn" if status == "rejected" else
                                                       "a pending offer: name it in accept, with reason, to take it"})
-        elif not coverage.knows(reading, author, found) or (
-                wanted in versions and read_at in versions and versions.index(wanted) > versions.index(read_at)):
+        elif not coverage.knows(reading, author, found) or (  # named: later than every revision shown whole or read
+                wanted in versions and (top := read_revision(reading, found["id"], versions)) is not None
+                and versions.index(wanted) > versions.index(top)):
             at = f", revision='{wanted}'" if wanted else ""
             left.setdefault("unread", []).append({**item, "reader": f"memory_read(node_id='{found['id']}'{at})"})
         else:  # the revision named, else the one the reading record holds, else the current one (the store's default)
