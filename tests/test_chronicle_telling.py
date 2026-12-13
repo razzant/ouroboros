@@ -761,6 +761,41 @@ def test_the_receipt_counts_as_my_humans_only_my_humans_rows_in_a_place_with_oth
     assert mine is None
 
 
+def test_a_telling_that_can_step_down_to_its_first_sentence_says_when_it_was_written_unmarked(tmp_path):
+    """A telling within one conversation, and a helper's draft whatever its scope, can stand as its first sentence
+    on a tight window. Written by a request the host could not verify carried the lead instruction, its receipt
+    says so, as a page's does; written with the mark, or mine across conversations (which never steps down), it
+    says nothing."""
+    from ouroboros import tool_call_log as calls
+    from ouroboros.memory_fold_receipt import UNMARKED
+
+    rooms, _rows = _install(tmp_path)
+    alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=alpha) for n in range(3)]
+    ctx = ctx_for(tmp_path, "close001")
+    read_rows(ctx, 1, rows[0], rows[3])
+    read_rows(ctx, alpha, a[0], a[2], "ra")
+
+    def one(room, row):
+        return {"room_id": str(room), "from": _addr(row), "to": _addr(row)}
+
+    unmarked = tell(ctx, text="Within Main, unmarked.", over=[one(1, rows[0])])
+    assert UNMARKED in unmarked["effect"].split("\n") and "lead_rule" not in store.get(unmarked["node_id"])["metadata"]
+    with calls.invocation_scope({"chronicle_lead_rule": 1}):
+        marked = tell(ctx, text="Within Main, marked.", over=[one(1, rows[1])])
+    assert store.get(marked["node_id"])["metadata"]["lead_rule"] == 1 and UNMARKED not in marked["effect"]
+    wide = tell(ctx, text="Across Main and alpha, unmarked.", over=[one(1, rows[2]), one(alpha, a[0])])
+    assert wide["ok"] and UNMARKED not in wide["effect"]  # mine across conversations has no shorter form
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read_rows(kid, 1, rows[3], rows[3])
+    read_rows(kid, alpha, a[1], a[2], "ra")
+    draft = tell(kid, text="A helper across Main and alpha, unmarked.", over=[one(1, rows[3]), one(alpha, a[1])])
+    assert draft["ok"] and UNMARKED in draft["effect"].split("\n")  # a draft steps down as a page does until I accept it
+    page = json.loads(_chronicle_write(kid, kind="page", room_id=str(alpha), text="A page, unmarked.", covers={"to": _addr(a[2])}))
+    assert UNMARKED in page["effect"].split("\n")  # the page's own fact, as before
+
+
 def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):
     """The journal changes a Background Consciousness wake observes (``memory_inventory.memory_changes``) name a
     telling with what it stands over, a helper's telling as its draft and an offer as an offer that takes nothing
