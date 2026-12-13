@@ -727,6 +727,47 @@ def test_a_record_first_drawn_whole_on_a_wider_form_of_a_capture_is_read_at_that
         assert accept(newer, newer_text, "core-2", *forms) == later, forms
 
 
+def test_an_exact_read_made_under_a_kept_start_outlives_every_form_of_the_capture_behind_it(tmp_path, monkeypatch):
+    """After a sleep the old start goes out again and the new capture B stands behind it, not shown. The work then
+    corrects page P and reads the correction whole. B, taken before that, is later drawn short (P by its address) and
+    then wide (P whole, as B captured it): the read stays, and a telling stands over what was read. A page B draws
+    whole that the work has not read since is read at B's revision; the kept request itself credits nothing of B."""
+    from ouroboros import memory_reading as reading, section_floor
+    from tests.test_memory_reading_follows_delivery import _ctx, read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    page, other = mind_page(tmp_path, 1, rows[0], rows[1], "Page P."), mind_page(tmp_path, 1, rows[2], rows[3], "Page Q.")
+    ctx, usage, plans, behind = ctx_for(tmp_path, "sleeper1"), {}, [], set()
+    ctx._accumulated_usage = usage
+    real = section_floor.own_view
+    monkeypatch.setattr(section_floor, "own_view", lambda plan: object() if id(plan) in behind else real(plan))
+
+    def accept(snapshot, text, identity, *forms, kept=False):
+        plan = _ctx(snapshot, forms).context_fit_plan
+        plan.core_sha256 = identity
+        plans.append(plan)  # held, so that no later plan takes its place in ``behind``
+        if kept:
+            behind.add(id(plan))  # a start sent again after a sleep: the view is drawn from another plan than this
+        ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+        reading.note_view(ctx, usage, [{"role": "system", "content": text}])
+        return {ident: reading.record_of(ctx, usage)["revisions"].get(ident) for ident in (page, other)}
+
+    before, old_text, _room = story_of(tmp_path)
+    assert accept(before, old_text, "core-a") == {page: page, other: other}
+    other_fixed = store.correct(other, "Page Q, corrected during the sleep.", shared.MIND).record["id"]
+    woke, new_text, _room = story_of(tmp_path)  # B: P as it was, Q corrected
+    assert accept(woke, old_text, "core-b", kept=True) == {page: page, other: other}  # B is not shown: nothing moves
+    fixed = store.correct(page, "Page P, corrected after the wake.", shared.MIND).record["id"]
+    read(ctx, call_id="p1", node_id=page)
+    assert reading.record_of(ctx, usage)["revisions"][page] == fixed
+    assert accept(woke, new_text, "core-b", ("F5", (page,))) == {page: fixed, other: other_fixed}  # B, P by address
+    assert accept(woke, new_text, "core-b") == {page: fixed, other: other_fixed}  # B wide: P whole as B took it
+    told = tell(ctx, text="Over the page as I read it.", over=[{"id": page, "revision": fixed}])
+    assert told["ok"] and store.get(told["node_id"])["over"]["tellings"][0]["revision"] == fixed, told
+
+
 def test_a_tellings_words_are_never_a_works_gist(tmp_path):
     """``record["gists"]`` is filled from a finished work's own summary on its own row. A telling that retells that
     work, the summary's very words included, credits no gist: its reader has read the telling, not the work."""

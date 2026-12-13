@@ -384,8 +384,15 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
             if snapshot is not None and snapshot.active:  # the waking thread and covered arrivals are the request's
                 events, keys = _arrivals(ctx)  # own rows, whichever start it went with and whether or not lanes are
                 _add(record, events=events, messages=keys)
-            # A start sent again after a sleep was credited when its own capture was in this plan; the new one is not shown.
-            if snapshot is not None and snapshot.active and own_view(plan) is plan:
+            # A start sent again after a sleep was credited when its own capture was in this plan; the new one is not
+            # shown, so nothing of it is credited. It is the capture this work holds from here on, though, taken
+            # before any read the work now makes: the record names it with nothing settled, so such a read is kept
+            # against its older form when it is first drawn (``story_shown`` below).
+            noted = getattr(plan, "core_sha256", None)
+            if snapshot is not None and snapshot.active and own_view(plan) is not plan:
+                if noted and record.get("story_view") != noted:
+                    record["story_view"], record["story_shown"] = noted, []
+            elif snapshot is not None and snapshot.active:
                 gone = dict(kept_level(snapshot, plan.projection(getattr(ctx, "active_context_mode", "") or "max")
                                        .memory_facts).addressed)
                 room = snapshot.room if isinstance(snapshot.room, dict) else {}
@@ -394,9 +401,8 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                         _add(record, source["room_id"], shas=[source["row_sha256"]])
                 drawn = set(_drawn_records(snapshot, gone))
                 _add(record, nodes=drawn)
-                # Once a captured view, not once a round. The capture is named by the plan's own identity (the hash
-                # of its whole core, the view included).
-                noted = getattr(plan, "core_sha256", None)
+                # Once a captured view, not once a round. The capture is named by the plan's own identity (``noted``:
+                # the hash of its whole core, the view included).
                 # The revisions the capture drew: a start's view is sent again every round, and a record this focus
                 # read since at a later revision keeps that read. A capture met for the first time (its identity is
                 # kept with the record, so a resumed work holds it) sets what it drew. The same capture again sets
@@ -408,7 +414,9 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                     record["revisions"].update(shown)
                     record["story_view"], record["story_shown"] = noted, sorted(shown)
                 elif noted:
-                    settled = record.setdefault("story_shown", sorted(record["revisions"]))
+                    settled = record.get("story_shown")
+                    if settled is None:  # a record saved before this list: what it holds stays as it was read
+                        settled = record["story_shown"] = sorted(record["revisions"])
                     for ident in shown.keys() - set(settled):
                         record["revisions"][ident] = shown[ident]
                         settled.append(ident)
