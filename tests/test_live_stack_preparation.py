@@ -388,17 +388,53 @@ def test_an_answer_written_after_the_seal_reaches_the_successor_as_the_models_wo
     person's words and answered the question again. On an engine whose updates cannot carry the model's role the
     candidate is stale and a fresh fit holds the answer in its archive as the model's words; owner and host-fact rows
     still take the one catch-up as theirs, and engines with native assistant items catch the answer up as before.
-    Rows are written as the driver writes them (a spoken answer and the owner's own words with heard=False)."""
+    Rows are written as the driver writes them (a spoken answer and the owner's own words with heard=False).
+
+    #4835: the candidate is the renewal's first preparation, finished, ready and sealed before the row is written; the
+    switch adopts that very lease (or, for the answer on Gemini, refuses it); and the catch-up counts once the successor
+    itself read it, checked again after the stack drained so that no late second copy hides."""
     import threading
     marker = 'E3-ANSWER-AFTER-THE-SEAL'
+    refits = engine == 'gemini' and row == 'answer'
+
+    def delivered(run):
+        """What the successors read of the row: while the call serves, and again once every wire is closed."""
+        wanted = {'answer': 'assistant', 'owner': 'user', 'host-fact': 'user'}[row]
+        updates = [r for wire in run.provider.connections[1:] for r in _update_records(wire) if marker in str(r)]
+        if refits:
+            archive = [r for r in _archive_records(run.provider.connections[-1]) if marker in str(r.get('content'))]
+            assert [(r['role'], r['content']) for r in archive] == [('assistant', marker)], archive
+            assert not updates, 'no candidate got the answer as a user-role update'
+        elif engine == 'gemini':  # one silent catch-up: the complete record, its label and its outer user turn
+            from ouroboros.contracts.realtime import canonical_json
+            openings = [w.number for w in run.provider.connections[1:]
+                        for e in w.sent if 'setup' in e and marker in json.dumps(e)]
+            assert not openings, f'the setup of connection {openings} holds the row: fitted after it, not caught up'
+            content = marker if row == 'owner' else '[Host fact; not owner words]\n' + marker
+            text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(
+                [{'content': content, 'role': 'user'}])
+            frames = [e for w in run.provider.connections[1:] for e in w.sent if marker in json.dumps(e) and 'setup' not in e]
+            assert frames == [{'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}],
+                                                 'turnComplete': False}}], frames
+        else:
+            native = [r for r in updates if r.get('role') == wanted]
+            assert len(native) == 1 and len(updates) == 1, updates  # caught up natively once, in its own role
 
     async def exercise():
         async with stack(host_world, monkeypatch, engine) as run:
             quiet, allow = run.call.quiet, threading.Event()
             monkeypatch.setattr(run.call, 'quiet', lambda: allow.is_set() and quiet())
             try:
-                await request(run)
-                await run.wait(lambda: run.call.preparing is not None and run.call.preparing.done(), 45)
+                def renew():  # the request's own preparation, read in the very step that asked for it
+                    assert run.call.preparing is None, 'a preparation was already running before the request'
+                    run.call.request_renewal()
+                    return run.call.preparing
+                first = await _on_call_loop(run, renew)
+                assert first is not None, 'the renewal started no preparation'
+                await run.wait(first.done, 45)
+                lease = await _on_call_loop(run, lambda: _ready_lease(first))
+                assert lease.connection['number'] == 2, lease.connection
+                assert marker not in json.dumps(lease.source, default=str), 'the row was written before the seal'
 
                 async def written():
                     if row == 'host-fact':
@@ -410,28 +446,37 @@ def test_an_answer_written_after_the_seal_reaches_the_successor_as_the_models_wo
                 await run.wait(lambda: any(marker in str(r.get('content')) for r in run.host.messages), 45)
             finally:
                 allow.set()
-            refits = engine == 'gemini' and row == 'answer'
             await run.wait(lambda: run.host.connection_number == (3 if refits else 2) and run.call.connected.is_set(), 85)
             await run.quiet()
             assert len(run.provider.connections) == (3 if refits else 2), len(run.provider.connections)
-            wanted = {'answer': 'assistant', 'owner': 'user', 'host-fact': 'user'}[row]
-            updates = [r for wire in run.provider.connections[1:] for r in _update_records(wire) if marker in str(r)]
-            if engine == 'gemini' and row == 'answer':
-                archive = [r for r in _archive_records(run.provider.connections[-1]) if marker in str(r.get('content'))]
-                assert [(r['role'], r['content']) for r in archive] == [('assistant', marker)], archive
-                assert not updates, 'no candidate got the answer as a user-role update'
-            elif engine == 'gemini':  # one silent catch-up: the complete record, its label and its outer user turn
-                from ouroboros.contracts.realtime import canonical_json
-                content = marker if row == 'owner' else '[Host fact; not owner words]\n' + marker
-                text = 'Host context update; preserve each original role and trust boundary:\n' + canonical_json(
-                    [{'content': content, 'role': 'user'}])
-                frames = [e for w in run.provider.connections[1:] for e in w.sent if marker in json.dumps(e) and 'setup' not in e]
-                assert frames == [{'clientContent': {'turns': [{'role': 'user', 'parts': [{'text': text}]}],
-                                                     'turnComplete': False}}], frames
-            else:
-                native = [r for r in updates if r.get('role') == wanted]
-                assert len(native) == 1 and len(updates) == 1, updates  # caught up natively once, in its own role
+            adopted = await _on_call_loop(run, lambda: (run.host._connection_view is lease.view, lease.caught_up))
+            assert adopted == (not refits, not refits), f'(adopted, caught up) for the sealed candidate: {adopted}'
+            if not refits:  # the catch-up counts once the successor read it, however long its own loop took
+                successor = run.provider.connections[1]
+                try:
+                    await run.wait(lambda: any(marker in json.dumps(e) for e in successor.sent if 'setup' not in e), 45)
+                except AssertionError as exc:
+                    raise AssertionError(f'lost: the adopted successor never read the catch-up: {exc}') from None
+            delivered(run)
+        assert all(wire.closed for wire in run.provider.connections), 'a provider connection outlived the stack'
+        delivered(run)  # drained: every frame the successors read is in, and the one catch-up is still the only copy
     asyncio.run(exercise())
+
+
+async def _on_call_loop(run, read):
+    """``read()`` on the call's own loop, where its preparation task, leases and connection view live."""
+    async def call():
+        return read()
+    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(call(), run.call.writer.get_loop()))
+
+
+def _ready_lease(task):
+    """The first preparation's own outcome: it finished without failing and opened a silent successor."""
+    assert not task.cancelled(), 'the first preparation was cancelled'
+    assert task.exception() is None, f'the first preparation failed: {task.exception()!r}'
+    lease = task.result()
+    assert lease is not None and lease.ahead, f'the first preparation opened no silent successor: {lease!r}'
+    return lease
 
 
 def _archive_records(wire):

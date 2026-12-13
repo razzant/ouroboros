@@ -1102,7 +1102,7 @@ def test_server_boot_never_writes_the_settings_file():
     assert applied_at < env_at < baseline_at
 
 
-def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch):
+def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch, request):
     """The behavioural half of the pin above. A REAL lifespan boot over a document
     whose provider normalization reports a change (a product-authored Heavy default
     the normalization clears — the kind of change the retired boot write persisted)
@@ -1150,6 +1150,9 @@ def test_server_boot_leaves_the_settings_bytes_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(srv.uvicorn, "Server", _NoServer)
     monkeypatch.setattr("ouroboros.launcher_bootstrap.ensure_data_skills_seeded", lambda: None)
     monkeypatch.setattr("ouroboros.server_auth.get_configured_network_password", lambda: "")
+    from tests._room_history_lifespan import own_room_history_generations
+
+    own_room_history_generations(monkeypatch, request)  # the reader its live lifespan publishes (#4877)
     before = settings_path.read_bytes()
     before_mtime = settings_path.stat().st_mtime_ns
     running = set(threading.enumerate())
