@@ -1,4 +1,5 @@
-"""Shared synthetic-HOME fixtures for the private in-place scratch tests (#4093); no real HOME, socket or temp family."""
+"""Shared synthetic-HOME fixtures for the private in-place scratch tests (#4093), and a watch on the one allocator of a
+run's scratch (``scratch_allocations``); no real HOME, socket or temp family."""
 from __future__ import annotations
 
 import os
@@ -6,9 +7,24 @@ import pathlib
 
 import pytest
 
-from ouroboros import test_environment
+from ouroboros import test_environment, workspace_preflight
 
 REAL_PRIVATE_HOME = test_environment.private_scratch_home  # captured before any test's fixture replaces it
+
+
+def scratch_allocations(monkeypatch, made) -> list[str]:
+    """Watch the one allocator of a run's scratch: every attempt is listed, and unless ``made`` each fails as a full
+    disk would, with an error that names the host's own folder."""
+    attempts, allocate = [], workspace_preflight._session_scratch
+
+    def watched(owner, execution, private=False):
+        attempts.append(owner.name)
+        if not made:
+            raise OSError(28, "No space left on device", str(owner))
+        return allocate(owner, execution, private)
+
+    monkeypatch.setattr(workspace_preflight, "_session_scratch", watched)
+    return attempts
 
 
 def qualifying_home(tmp_path, monkeypatch, *, limit: int = 4096) -> pathlib.Path:

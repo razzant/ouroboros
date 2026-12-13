@@ -215,24 +215,25 @@ def _send(data, request, *, operation, invocation, custody_facts, **start):
         client.close()
 
 
-def _remote_seat(host, tmp_path):
-    """A writable seat prepared for the remote engine (``session_checking``), its real wire request
-    (``prepare_review_session_request``) recorded and staged on the host."""
+def _remote_seat(host, tmp_path, access="workspace_write", delivery=None):
+    """A seat prepared for the remote engine (``session_checking``; ``delivery`` receives its bare ``service_gap``),
+    its real wire request (``prepare_review_session_request``) recorded and staged on the host."""
     from ouroboros.review_execution import SessionInvocation
     from ouroboros.review_session_preparation import prepare_review_session_request
     from ouroboros.subagents import delegated_run_shape, parse_subagent_harness
 
     author, data, source = _subject(tmp_path)
-    shape = delegated_run_shape(False, "workspace_write")
-    route = dataclasses.replace(parse_subagent_harness("codex=gpt-6"), engine="vps")
+    shape = delegated_run_shape(False, access)
     client = remote_engines.gateway("vps")
     try:
         checking = rc.session_checking(client, custody_drive=data, task_id="t-seat", operation_id="op-remote",
-                                       root=str(author), source=source, shape=shape, route_id="codex")
+                                       root=str(author), source=source, shape=shape, route_id="codex",
+                                       delivery_facts=delivery)
     finally:
         client.close()
+    route = dataclasses.replace(parse_subagent_harness("codex=gpt-6"), engine="vps")
     invocation = SessionInvocation(task_id="t-seat", surface="multi_model_review", slot_id="remote-reviewer",
-                                   timeout_sec=600, session_route=route, access="workspace_write")
+                                   timeout_sec=600, session_route=route, access=access)
     request = prepare_review_session_request(invocation, route, prompt="review the staged change", root=str(author),
                                              thread_id="", schema_asked=False, ephemeral=True, shape=shape,
                                              execution=checking["execution"], instructions=checking["instructions"])
@@ -240,6 +241,11 @@ def _remote_seat(host, tmp_path):
     return SimpleNamespace(author=author, data=data, source=source, checking=checking, request=request, ref=ref,
                            run_id=handle["runId"], work=host.remote_root / "inv-seat" / "work",
                            area=pathlib.Path(checking["execution"]["workspaceRoot"]))
+
+
+def _sent(host):
+    """The body the engine received for the seat's start."""
+    return next(call["body"] for call in host.state["calls"] if call["path"] == "/v2/runs" and call["key"] == "inv-seat")
 
 
 def _review_on_host(work, name="report.md", text="what I checked on the host"):
@@ -261,14 +267,19 @@ def _started(seat, run_id, *, invocation="inv-seat", continuation_of=""):
     assert custody.emit(seat.data, custody.SETTLED, {"run_id": run_id, "task_id": "t-seat"})
 
 
-def test_a_remote_seat_is_told_what_its_host_copy_holds_and_where_the_subject_change_is(host, tmp_path):
+def test_a_remote_seat_is_told_what_its_host_copy_holds_and_names_no_path_of_this_computer(host, tmp_path):
     """The engine's actual staged start body: a remote seat is never told that ``git diff --cached``, the frozen
     parent or the original root shows the subject (on that host its copy is one fresh commit, with no parent object
     and no original root); it is pointed at the brief's ``.review-drive/`` view, which travelled byte-exact with its
-    copy. A local seat's words are unchanged."""
+    copy. A local seat's words are unchanged. The stand's route negotiates no writable root, so the seat owns no
+    scratch: it is sent to its own host for one, in the checking text and in the environment facts, and no local
+    cache is named."""
+    from ouroboros.delegate_start_instructions import scratch_fact
+    from ouroboros.workspace_preflight import package_downloads_root
+
     seat = _remote_seat(host, tmp_path)
-    sent = next(call["body"] for call in host.state["calls"] if call["path"] == "/v2/runs" and call["key"] == "inv-seat")
-    words = sent["instructions"]
+    assert "auxiliaryWritableRoots" not in seat.checking["execution"]
+    words = _sent(host)["instructions"]
     for local_only in ("`git diff --cached` is the subject", "always is", "linked worktree", "is read-only reference"):
         assert local_only not in words
     assert "fresh Git repository whose one commit is this copy as the run started" in words
@@ -281,6 +292,81 @@ def test_a_remote_seat_is_told_what_its_host_copy_holds_and_where_the_subject_ch
     local = rc.checking_instructions(str(seat.area), seat.source, str(seat.author), "⟨scratch⟩")
     assert local == rc.checking_instructions(str(seat.area), seat.source, str(seat.author), "⟨scratch⟩", remote=False)
     assert "so `git diff --cached` is the subject until you change it" in local and "linked worktree" in local
+    assert scratch_fact(remote=True) in words and scratch_fact() not in words
+    assert str(package_downloads_root(seat.data)) not in words and "is not mounted on this remote engine" in words
+
+
+def test_a_remote_full_access_seat_is_not_told_that_a_scratch_of_this_computer_is_its_own(host, tmp_path, monkeypatch):
+    """Full access makes (and here really holds) a scratch on THIS computer and sends the engine no root: the staged
+    start maps none of it, so the POST body names no path of this computer, claims no grant and no failure, and
+    sends the seat to choose its own place on the host; its receipt records no gap. Local allocation is unchanged."""
+    from ouroboros import review_session_preparation as preparation
+    from ouroboros.delegate_start_instructions import UNOWNED_SCRATCH, scratch_fact
+    from ouroboros.workspace_preflight import ServiceDirectories, package_downloads_root
+
+    scratch = tmp_path / "local-scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(preparation, "seat_service_directories",
+                        lambda *_a, **_k: ServiceDirectories(scratch=str(scratch)))
+    delivery: dict = {}
+    seat = _remote_seat(host, tmp_path, "full", delivery)
+    sent = _sent(host)
+    words = sent["instructions"]
+    assert delivery == {} and scratch.is_dir() and "auxiliaryWritableRoots" not in sent["execution"]
+    assert str(scratch) not in words and scratch_fact(remote=True) in words and UNOWNED_SCRATCH in words
+    assert "could not be made" not in words and str(package_downloads_root(seat.data)) not in words
+    assert "is not mounted on this remote engine" in words
+
+
+@pytest.mark.parametrize("access", ["full", "workspace_write"])
+def test_a_remote_seat_hears_and_records_only_a_failed_preparation_it_could_have_used(host, tmp_path, monkeypatch,
+                                                                                       access):
+    """The host's real allocation fails on THIS computer (a full disk). A full seat's scratch there would never have
+    been a folder of its engine's host, so its failure costs the seat nothing: the start body names neither the failure
+    nor that path, keeps the rule for choosing its own place, and the receipt records no gap. A ``workspace_write``
+    seat whose granted host folders could not be prepared is still told so, and its receipt keeps the bare code."""
+    from ouroboros import workspace_preflight
+    from ouroboros.delegate_start_instructions import UNOWNED_SCRATCH, scratch_fact
+
+    full = tmp_path / "full-disk"
+
+    def _no_space(*_args, **_kwargs):
+        raise OSError(28, "No space left", str(full))
+
+    monkeypatch.setattr(workspace_preflight, "_route_row",  # a route whose engine negotiates host folders
+                        lambda *_a: {"id": "codex", "accessControl": {"auxiliaryWritableRoots": True}})
+    monkeypatch.setattr(workspace_preflight, "_session_scratch", _no_space)
+    delivery: dict = {}
+    _remote_seat(host, tmp_path, access, delivery)
+    sent = _sent(host)
+    words = sent["instructions"]
+    assert "auxiliaryWritableRoots" not in sent["execution"] and "service_gap" not in json.dumps(sent)
+    if access == "full":
+        assert delivery == {} and "scratch_unavailable" not in words and "No space left" not in words
+        assert str(full) not in words and UNOWNED_SCRATCH in words and scratch_fact(remote=True) in words
+    else:
+        assert delivery == {"service_gap": "service_directories_unavailable"}
+        assert ("the host could not prepare the folders to grant this run (service_directories_unavailable: "
+                "OSError: ") in words
+
+
+def test_a_remote_seat_granted_roots_is_told_they_are_its_own_folders_on_the_host(host, tmp_path, monkeypatch):
+    """A granted scratch IS mapped by the staged start (``auxiliaryWritableRoots``): the seat keeps it, and its
+    download caches are described as this run's own folders on the host, never as a cache shared by sessions."""
+    from ouroboros import review_session_preparation as preparation
+    from ouroboros.delegate_start_instructions import scratch_fact
+    from ouroboros.workspace_preflight import ServiceDirectories
+
+    roots = tuple(str(tmp_path / "grant" / name) for name in ("scratch", "uv", "pip", "npm"))
+    monkeypatch.setattr(preparation, "seat_service_directories",
+                        lambda *_a, **_k: ServiceDirectories(roots=roots, scratch=roots[0]))
+    seat = _remote_seat(host, tmp_path)
+    sent = _sent(host)
+    words = sent["instructions"]
+    assert sent["execution"]["auxiliaryWritableRoots"] != list(roots)  # the host's own folders, not this computer's
+    assert scratch_fact(granted=roots[0], remote=True) in words and "removed with its host folder" in words
+    assert "never shared across sessions" in words and "Shared download cache" not in words
+    assert f"{roots[0]} -> {seat.work.parent / 'aux' / '0'}" in words
 
 
 def test_a_remote_seats_work_comes_home_through_its_capture_before_either_copy_goes(host, tmp_path, monkeypatch):

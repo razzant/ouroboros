@@ -1213,11 +1213,13 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     Only a terminal run read, or the daemon's definite refusal, settles the row.
     A missing start request is not proof of no send (the custody history can be
     incomplete); with an unknown controller nothing short of a terminal read
-    settles it, because that controller may still be binding its run.
+    settles it, because that controller may still be binding its run. A seat it
+    leaves open says the bare ``service_gap`` its own verified start recorded.
     """
     from ouroboros.review_custody import _frozen_actor
     from ouroboros.review_dispatch import (
         invocation_mismatch, recorded_binding_conflicts, recorded_invocation_tokens, review_operation_binding)
+    from ouroboros.review_session_usage import join_service_gap
 
     if recorded_binding_conflicts(row.get("recovery_binding"), review_operation_binding(request, slot, operation_id)):
         return _row_actor(slot, operation_id, row, state="custody_lost",
@@ -1239,11 +1241,13 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
         if invocation_mismatch(record, expected, recorded_invocation_tokens(row)):
             return _row_actor(slot, operation_id, row, state="custody_lost",
                               reason="The recorded delegated invocation belongs to another operation."), UNAVAILABLE
+    # What this seat's own verified start recorded of its failed preparation; a start the daemon refused says nothing.
+    gap = recorded_source_delivery(record) if record is not None and record.get("state") != "failed_definite" else {}
     if record is not None and record.get("state") == "started" and record.get("run_id"):
         observed = _attach_only_run(root, request, slot, operation_id, str(record["run_id"]), record, usage_ctx)
-        return (observed, COLLECTED) if observed is not None else (_frozen_actor(row, slot), DEFERRED)
+        return (observed, COLLECTED) if observed is not None else (join_service_gap(_frozen_actor(row, slot), gap), DEFERRED)
     if not controller_known:
-        return _frozen_actor(row, slot), DEFERRED
+        return join_service_gap(_frozen_actor(row, slot), gap), DEFERRED
     if record is None:
         return _row_actor(slot, operation_id, row, state="custody_lost", reason=(
             "No durable start request was found for this reviewer; the custody history cannot prove "
@@ -1257,20 +1261,20 @@ def _observe_delegated_review(root: Any, request: Any, slot: Any, row: dict, ope
     # Only the seat's own token and the retained exact body let its review's collection replay it.
     if recorded_invocation_tokens(row) and isinstance(record.get("request"), dict) and record["request"]:
         actor.usage["custody_state"] = START_UNBOUND
-    return actor, UNAVAILABLE
+    return join_service_gap(actor, gap), UNAVAILABLE
 
 
 def recorded_source_delivery(invocation: dict) -> Dict[str, Any]:
-    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where
-    its work-order source request kept one, its ``strict_model`` decision; never back-filled from a live catalog."""
-    delivery: Dict[str, Any] = {}
-    if invocation.get("prompt_cache_ttl"):
-        delivery["prompt_cache_ttl"] = copy.deepcopy(invocation["prompt_cache_ttl"])
+    """A cold receipt's ``review_source_delivery``: only what THIS paid start recorded, its TTL intent and, where its
+    work-order source request kept them, its ``strict_model`` decision and ``service_gap`` code; never a live catalog's."""
+    from ouroboros.workspace_preflight import preparation_failure
+
     recorded = invocation.get("work_order_source_request")
-    strict_model = recorded.get("strict_model") if isinstance(recorded, dict) else None
-    if isinstance(strict_model, dict) and strict_model:
-        delivery["strict_model"] = copy.deepcopy(strict_model)
-    return delivery
+    recorded = recorded if isinstance(recorded, dict) else {}
+    strict_model, gap = recorded.get("strict_model"), preparation_failure(recorded.get("service_gap"))
+    delivery = {"prompt_cache_ttl": invocation.get("prompt_cache_ttl"), "service_gap": gap,
+                "strict_model": strict_model if isinstance(strict_model, dict) else None}
+    return {key: copy.deepcopy(value) for key, value in delivery.items() if value}
 
 
 def _attach_only_run(root: Any, request: Any, slot: Any, operation_id: str, run_id: str, invocation: dict,

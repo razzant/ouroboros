@@ -363,6 +363,48 @@ def test_session_row_runs_through_the_session_executor_with_the_report_contract(
         assert (executor._logical_deadline_monotonic is None) == (expected is None)
 
 
+def test_a_session_starts_failed_preparation_is_said_by_its_report_and_its_failure(review_repo, review_drive, monkeypatch):
+    """#5353: the session start could not prepare its scratch (DELEGATED_ADMISSION §2), as its receipts'
+    ``review_source_delivery`` says. The report's provenance keeps the bare code in its comment and says the gap on
+    its human line after completeness; a session that then fails says it in its record and behind Details, never in
+    the phrase, and the record its notice row repeats stays the returned text, the ledger record named too."""
+    import ouroboros.review_execution as review_execution
+    from ouroboros.helper_receipt import service_gaps
+
+    delivery = {"strict_model": {"requested": True, "submitted": True, "reason": ""}, "service_gap": "scratch_unavailable"}
+
+    class _Unprepared(_FakeSessionExecutor):
+        def failure_custody(self):
+            return {**super().failure_custody(), "review_source_delivery": dict(delivery)}
+
+        def execute(self):
+            result = super().execute()
+            return ReviewAttemptResult(message=result.message, raw_text=result.raw_text,
+                                       usage={**result.usage, "review_source_delivery": dict(delivery)})
+
+    class _Lost(_Unprepared):
+        def execute(self):
+            raise RuntimeError("socket reset")
+
+    [said] = service_gaps("scratch_unavailable")
+    monkeypatch.setattr(deep_self_review, "_session_route_reason", lambda row: "")
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Unprepared)
+    text, _usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
+    comment, human = text.split("\n")[:2]
+    assert "service_gap=scratch_unavailable" in comment.removesuffix(" -->").split(", "), comment
+    assert said in human, human
+    assert text.endswith(_REPORT) and "strict_model" not in text
+
+    monkeypatch.setattr(review_execution, "_review_route_executor", _Lost)
+    text, usage = run_deep_self_review(review_repo, review_drive, object(), lambda _m: None, slot=_session_row())
+    row = usage["host_notice_row"]
+    assert text == row["record"]
+    assert row["text"].strip() and said not in row["text"]
+    for detail in (row["record"], row["notice"]["details"]):
+        assert "RuntimeError" in detail and "socket reset" in detail and said in detail
+    assert deep_self_review.with_review_record(text, usage, "rl-1") == row["record"] and "rl-1" in row["notice"]["details"]
+
+
 @pytest.mark.parametrize("opened,elapsed,window,expected", [
     (124.00000000000013, 5.25, 900.0, 895),
     (1024.0, 0.0, math.nextafter(900, math.inf), 901),

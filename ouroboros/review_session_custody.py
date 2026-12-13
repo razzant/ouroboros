@@ -199,6 +199,7 @@ def checkpoint_pending_invocation(
         except Exception as cleanup_error:
             cause += f"; cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}"
         state.pop("pending_invocation_id", None)
+        state.pop("service_gap", None)  # the gap its start recorded leaves the shared cell with its token
         if isinstance(exc, ReservedReviewSlotRefused):
             refusal = ReviewRouteUnavailable(
                 f"the delegated review invocation was refused by its reserved commit-review slot ({exc}); "
@@ -384,15 +385,17 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     Returns ``(True, None)`` once ``delegate_accepted.recover`` binds an accepted run (``STARTED``) so the caller
     joins and observes it without POSTing. On any miss, refusal or transport gap returns ``(False, actor)`` without
     persisting producer ``_error`` CAS or marking ``_NO_RESEND``, keeping ``START_UNBOUND`` so a later lookup on the
-    same key/service can still bind the accepted run (while ``final=True`` still settles lost).
+    same key/service can still bind the accepted run (while ``final=True`` still settles lost). That actor says the bare
+    ``service_gap`` of a start proven this seat's own (``review_recovery_facts``), never of one it could not verify.
     """
     from ouroboros import delegate_custody as custody
     from ouroboros.delegate_accepted import NO_REPLAY, recover
     from ouroboros.execution_domain import seat_gateway
-    from ouroboros.review_operation import START_UNBOUND, _row_actor
+    from ouroboros.review_operation import START_UNBOUND, _row_actor, recorded_source_delivery
+    from ouroboros.review_session_usage import join_service_gap
 
     operation_id = str(row.get("operation_id") or "")
-    gateway = None
+    gateway, owned = None, {}
     code = "review_continuation_handoff_unknown"
     reason = ("this continuation's recorded start is not proven unsent and no accepted run could be "
               "bound to it now; nothing was re-posted and its outcome stays unknown")
@@ -408,6 +411,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
                 prompt=str((run_request or {}).get("prompt") or ""),
                 claimant_task_id=str(request.task_id or ""), claimant_surface=str(request.surface or ""),
                 claimant_slot_id=str(slot.slot_id or ""), claimant_operation_id=operation_id)
+            owned = recorded_source_delivery(record)  # only now proven this seat's: what it recorded is said below
             _seat_engine, gateway = seat_gateway(record, str(request.session_root or ""))
             held, read = recover(root, gateway, {**record, "invocation_id": token})
             if held is not None:
@@ -427,7 +431,7 @@ def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: 
     actor = _row_actor(slot, operation_id, row, state="custody_lost", reason=reason)
     actor.failure_code = code  # every miss stays retryable, a found run its bind could not take included
     actor.usage.update(pending_invocation_id=token, custody_state=START_UNBOUND)
-    return False, actor
+    return False, join_service_gap(actor, owned)
 
 
 def rejoin_recorded_review(invocation: Any, data_root: Any, gateway: Any, record: Dict[str, Any],
@@ -1003,6 +1007,7 @@ def settle_unbound_review_start(custody: Any, custody_drive: Any, state: Dict[st
         log.warning("Review start cleanup failed for %s", invocation_id, exc_info=True)
     if definite:
         state.pop("pending_invocation_id", None)
+        state.pop("service_gap", None)  # with its token; an unknown start keeps both
     elif invocation_id:
         state["pending_invocation_id"] = invocation_id
     return definite

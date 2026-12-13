@@ -890,6 +890,14 @@ def custody_closed_seats(root, attempt, record, covered=()):
             key: value for key, value in (row.get("usage") or {}).items() if key != "pending_invocation_id"}}
         outcome = outcomes.get(slot) or {}
         if state == "not_dispatched":
+            # _merge_seat overlays the old row: empty values retire its provisional outcome and warning.
+            if (seat.get("outcome") or {}).get("status") == "pending":
+                seat["outcome"] = {}
+            if "service_gap" in seat:
+                seat["service_gap"] = ""
+            delivery = seat["usage"].get("review_source_delivery")
+            if isinstance(delivery, dict) and "service_gap" in delivery:
+                seat["usage"]["review_source_delivery"] = {key: value for key, value in delivery.items() if key != "service_gap"}
             closed.append({**seat, "status": "not_dispatched", "operation_state": "not_dispatched", "failure_code": "",
                            "error": "The daemon definitively refused this reviewer's start."})
         elif outcome and not seat_open(outcome) and "not_dispatched" not in (outcome.get("status"), outcome.get("operation_state")):

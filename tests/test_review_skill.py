@@ -1367,11 +1367,27 @@ def test_a_bare_read_never_joins_a_seat_its_liveness_probe_missed(leaving):
     h = leaving.h
     linked = _leave(leaving)
     h.monkeypatch.setattr(review_state_custody, "wave_has_live_review_operation", lambda *_a, **_k: False)
+    from ouroboros import review_pause
+
+    real_seats = review_pause._left_seats
+
+    def unprepared(*args, **kwargs):  # the open seat this read collects also says its start's failed preparation
+        attempt, seats, gap = real_seats(*args, **kwargs)
+        return attempt, [{**seat, "usage": {**(seat.get("usage") or {}),
+                                            "review_source_delivery": {"service_gap": "scratch_unavailable"}}}
+                         for seat in seats], gap
+
     resumed = ToolContext(repo_dir=h.system, system_repo_dir=h.system, drive_root=h.drive, task_id=h.ctx.task_id)
-    read = _at_once(lambda: _handle_review_skill(resumed, skill="weather", review_reference=linked))
+    with h.monkeypatch.context() as cold:  # this read alone
+        cold.setattr(review_pause, "_left_seats", unprepared)
+        read = _at_once(lambda: _handle_review_skill(resumed, skill="weather", review_reference=linked))
     assert read.startswith("Recorded skill review read at $0"), read
     payload, _ = json.JSONDecoder().raw_decode(read.split("\n", 1)[1])
     assert payload["state"] == "pending" and all(map(review_ledger.seat_open, payload["rows"]))
+    assert [row.get("service_gap") for row in payload["rows"]] == ["scratch_unavailable"], \
+        "the caller sees the open seat's failed preparation, not only the reloaded record's silence"
+    durable = review_ledger.load_record(h.drive, linked["record_id"])
+    assert not any(row.get("service_gap") for row in durable["rows"]), "a read's projection, never a stored fact"
     assert len(_physical_sends(h)) == 1
     leaving.gate.set()
     assert _until(lambda: _settled_record(h, linked["record_id"])) and len(_physical_sends(h)) == 1

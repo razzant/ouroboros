@@ -1054,7 +1054,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     and ``usage``; ``BudgetExceeded`` propagates."""
     from dataclasses import replace
 
-    from ouroboros.deep_self_review import SystemReviewAsk, run_deep_self_review
+    from ouroboros.deep_self_review import SystemReviewAsk, _start_gap, run_deep_self_review
     from ouroboros.review_records import RECORDED_REVIEW_AUTHORITY, new_review_wave_id, reported_review_cost, review_failure_facts
     from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
@@ -1098,6 +1098,7 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
             "slot_id": row.slot_id, "status": "error" if failed else "responded", "raw_text": "" if failed else report,
             "model_id": str(usage.get("resolved_model") or ""), "cost_usd": cost,
             "capability_delta": list(usage.get("capability_delta") or []),
+            "usage": {"review_source_delivery": _start_gap(usage)[0]},  # the start's gap code alone, as its report reads it
             # A failed /review keeps its reason on the row, before the report text can be pruned.
             **(review_failure_facts({"status": "error", "error": report,
                                      "failure_code": str(usage.get("reason_code") or "")}) if failed else {})}],

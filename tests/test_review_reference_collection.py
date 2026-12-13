@@ -835,7 +835,9 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     """Trigger 1 (#2901): a mixed commit wave whose counted seats closed while an additional adviser is still open —
     whether initially ``state=pending`` or ``state=settled`` — must keep read-only collection live through a synthetic
     read-only gateway (no-op before terminal, zero dispatch), surface the adviser's late terminal answer on the same
-    reference, and preserve earlier counted answers, verdict/both questions, author decision and settled status."""
+    reference, and preserve earlier counted answers, verdict/both questions, author decision and settled status. The
+    scratch its start recorded as unavailable is said on its open row by both collectors (unbound, then bound and
+    running) without a write, and kept on the row its answer settles."""
     from dataclasses import asdict
 
     from ouroboros import claudexor_daemon, delegate_custody, observability, review_ledger as rl, review_substrate
@@ -918,7 +920,13 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
         slot_id="a1", operation_id="op-a1", route="codex",
         request={"primaryHarness": "codex", "harnesses": ["codex"], "mode": "ask", "access": "readonly",
                  "authPreference": "subscription", "scope": {"kind": "project", "root": str(world.repo)}},
+        work_order_source_request={"service_gap": "scratch_unavailable"},  # its preparation failed before the start
     )
+
+    def a1_said(payload):  # the adviser's row, and whether any other row says a gap
+        a1 = next(r for r in payload["rows"] if r["seat_id"] == "a1")
+        return a1["status"], a1["operation_id"], a1.get("service_gap"), any(
+            r.get("service_gap") for r in payload["rows"] if r["seat_id"] != "a1")
 
     gateway_state = {"detail": {"summary": {"runId": "run-a1", "state": "running"}}, "calls": []}
 
@@ -969,7 +977,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     assert "no new reviewer was sent" in unbound and "still running" in unbound, unbound
     unbound_payload = _handback(unbound)
     assert unbound_payload["state"] == initial_state
-    assert next(r for r in unbound_payload["rows"] if r["seat_id"] == "a1")["status"] == "pending"
+    assert a1_said(unbound_payload) == ("pending", "op-a1", "scratch_unavailable", False)  # rendered, never written
     assert rl.load_record(world.data, world.record_id) == before_rec
     assert rl.index_path(world.data).read_bytes() == before_index
     assert load_state(world.data).attempts[-1] == saved
@@ -987,7 +995,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     assert "no new reviewer was sent" in still_open and "still running" in still_open, still_open
     open_payload = _handback(still_open)
     assert open_payload["state"] == initial_state
-    assert next(r for r in open_payload["rows"] if r["seat_id"] == "a1")["status"] == "pending"
+    assert a1_said(open_payload) == ("pending", "op-a1", "scratch_unavailable", False)
     assert rl.load_record(world.data, world.record_id) == before_rec
     assert rl.index_path(world.data).read_bytes() == before_index
     assert load_state(world.data).attempts[-1] == saved
@@ -1006,7 +1014,9 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     assert payload["state"] == "settled", payload
     a1_row = next(r for r in payload["rows"] if r["seat_id"] == "a1")
     assert a1_row["status"] == "responded" and a1_row["operation_id"] == "op-a1", a1_row
+    assert a1_said(payload)[2:] == ("scratch_unavailable", False)  # now the settled row's own, as its answer wrote it
     after_rec = rl.load_record(world.data, world.record_id)
+    assert next(r for r in after_rec["rows"] if r["seat_id"] == "a1")["service_gap"] == "scratch_unavailable"
     assert after_rec["state"] == "settled" and after_rec["revision"] == before_rec["revision"] + 1
     assert after_rec["rows"][:2] == before_rec["rows"][:2], "earlier counted answers must remain untouched"
     assert after_rec["verdict"]["aggregate"] == before_rec["verdict"]["aggregate"] == "PASS"

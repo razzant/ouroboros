@@ -424,12 +424,19 @@ def test_a_reissue_while_the_start_reply_is_outstanding_waits_on_the_live_seat(s
 @pytest.mark.parametrize("final", [False, True])
 @pytest.mark.parametrize("unbound", [False, True])
 def test_a_lost_seat_names_the_author_ended_cause_only_after_its_author_ended(tmp_path, final, unbound):
+    """Its own cause and its start's failed preparation (``service_gap``, from the cold read's
+    ``review_source_delivery``) stay on the closed row and in the commit handback; no outcome is invented for it.
+    A seat the read leaves open keeps its record row as it was, and that read's answer still says the gap."""
     from ouroboros.review_operation import START_UNBOUND
+    from ouroboros.review_projection import seat_verdicts
+    from ouroboros.review_session_usage import with_open_gaps
+    from ouroboros.tools.review_change import review_result
     from tests.test_review_ledger_settlement import _record
     from tests.test_review_seat_outcome import _body
 
     record = _record(tmp_path)
-    usage = {"pending_invocation_id": "inv-b", **({"custody_state": START_UNBOUND} if unbound else {})}
+    usage = {"pending_invocation_id": "inv-b", "review_source_delivery": {"service_gap": "scratch_unavailable"},
+             **({"custody_state": START_UNBOUND} if unbound else {})}
     seats = [{"slot_id": "a", "parts": ["change", "coupling"], "operation_id": "a", "operation_state": "settled",
               "status": "responded", "raw_text": _body()},
              {"slot_id": "b", "parts": ["change", "coupling"], "operation_id": "b", "operation_state": "custody_lost",
@@ -441,10 +448,17 @@ def test_a_lost_seat_names_the_author_ended_cause_only_after_its_author_ended(tm
     assert rows["a"]["status"] == "responded"
     if unbound and not final:  # its living author's collection can still bind that exact start
         assert settled["state"] == "pending" and rows["b"]["operation_state"] == "in_flight"
-        assert not rows["b"].get("reported_cause")
+        assert not rows["b"].get("reported_cause") and not rows["b"].get("outcome")
+        saved = {row["seat_id"]: row for row in load_record(tmp_path, record["record_id"])["rows"]}
+        assert "service_gap" not in rows["b"] and "service_gap" not in saved["b"]  # the record stays: no write to say it
+        shown = {row["seat_id"]: row for row in with_open_gaps(review_result(settled, reused=True)["rows"], seats)}
+        assert (shown["b"]["service_gap"], shown["b"]["operation_id"], shown["b"]["status"]) == (
+            "scratch_unavailable", "b", rows["b"]["status"]) and "service_gap" not in shown["a"]
         return
     assert settled["state"] == "settled" and rows["b"]["operation_state"] == "custody_lost"
     assert rows["b"]["reported_cause"] == (f"{UNBOUND}; {AUTHOR_ENDED}" if final else UNBOUND)  # its own cause kept
+    assert not rows["b"].get("outcome") and rows["b"]["service_gap"] == "scratch_unavailable"
+    assert [seat.get("service_gap", "") for seat in seat_verdicts(settled)] == ["", "scratch_unavailable"]
 
 
 @pytest.mark.parametrize("row_names", ["nothing", "its_start", "a_start_without_its_body"])
@@ -468,3 +482,38 @@ def test_only_a_start_its_own_row_names_with_a_retained_body_is_typed_as_unbound
     assert (actor["operation_state"], fact) == ("custody_lost", "unavailable") and "never re-posted" in actor["error"]
     assert (actor["usage"].get("custody_state") == START_UNBOUND) is (row_names == "its_start")
     assert calls == [], "an attach-only read neither observes nor re-posts an unbound start"
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_a_cold_continuation_lookup_says_only_the_gap_of_a_start_proven_its_own(tmp_path, monkeypatch, owned):
+    """A cold foreign continuation whose recorded start binds no run now stays ``START_UNBOUND`` and retryable. Its actor
+    says the bare ``service_gap`` that start recorded once ``review_recovery_facts`` proved the start this seat's own,
+    beside what its row already said, and nothing for a start it could not verify; the detail never travels."""
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_accepted, execution_domain, review_session_custody
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_operation import START_UNBOUND
+
+    start = {"state": "pending", "request": {"prompt": "review"},
+             "work_order_source_request": {"service_gap": "scratch_unavailable: OSError: [Errno 28] /private/seat"}}
+    closed = []
+
+    def verify(*_args, **_kwargs):
+        if not owned:
+            raise ReviewRouteUnavailable("another operation's start", code="review_recovery_request_mismatch")
+
+    monkeypatch.setattr(review_session_custody, "recover_review_start", lambda *_a: (start, "", None))
+    monkeypatch.setattr(review_session_custody, "review_recovery_facts", verify)
+    monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a: (None, SimpleNamespace(close=lambda: closed.append(1))))
+    monkeypatch.setattr(delegate_accepted, "recover", lambda *_a: (None, {"reason": "not_found", "lookup": "by key"}))
+    request = SimpleNamespace(task_id="task-1", surface="multi_model_review", session_root=str(tmp_path))
+    row = {"operation_id": "op-1", "operation_state": "in_flight",
+           "usage": {"review_source_delivery": {"prompt_cache_ttl": "1h"}}}
+    bound, actor = review_session_custody.lookup_recorded_continuation_start(
+        tmp_path, request, SimpleNamespace(slot_id="t1", model="m"), row, "inv-1")
+    assert not bound and (actor.operation_state, actor.operation_id) == ("custody_lost", "op-1")
+    assert (actor.usage["custody_state"], actor.usage["pending_invocation_id"]) == (START_UNBOUND, "inv-1")
+    assert actor.usage["review_source_delivery"] == (
+        {"prompt_cache_ttl": "1h", "service_gap": "scratch_unavailable"} if owned else {"prompt_cache_ttl": "1h"})
+    assert closed == ([1] if owned else []) and "/private/seat" not in json.dumps(actor.usage)

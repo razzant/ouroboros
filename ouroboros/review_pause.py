@@ -295,6 +295,7 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
     """
     from ouroboros.review_custody import _ACTIVE_LOCK
     from ouroboros.review_operation import stamp_review_controller
+    from ouroboros.review_session_usage import pending_custody_facts
 
     with _ACTIVE_LOCK:
         if entry.event.is_set() and entry.actor is not None:
@@ -340,8 +341,7 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
         usage["owner_pause_detached"] = True
     if preparing:
         usage["owner_pause_preparing"] = True
-    usage.update({key: str(entry.retry_state.get(key) or "") for key in ("pending_invocation_id", "delegated_run_id")
-                  if entry.retry_state.get(key)})
+    usage.update(pending_custody_facts(entry.retry_state))  # its exact ids and its start's recorded gap
     actor.usage = usage
     stamp_review_controller(actor, entry)
     if usage_ctx is not None:

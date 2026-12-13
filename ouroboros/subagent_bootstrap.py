@@ -198,15 +198,16 @@ def bootstrap_before_context(ctx: Any, task: Mapping[str, Any], dispatch: Any) -
         try:
             from ouroboros.delegate_accepted import saved_start
             from ouroboros.delegate_custody_current import task_snapshot
+            from ouroboros.helper_receipt import service_gap_fact
 
             known = task_snapshot(custody.custody_root(ctx), str(getattr(ctx, "task_id", "") or task.get("id") or ""))
             facts = {  # an uncollected run with what is saved of its end and of its start's own answer beside it
                 "runs": [{"run_id": run.run_id, "settled": run.settled, "terminal_state": run.terminal_state,
-                          "liveness": "unobserved", **({} if run.settled else saved_start(
+                          "liveness": "unobserved", **(service_gap_fact(run.request_event) if run.settled else saved_start(
                               custody.custody_root(ctx), run.invocation_id, run.run_id))}
                          for run in known["runs"].values() if not run.review_owned],
                 "pending_invocations": [{"pending_invocation_id": item["invocation_id"],
-                                         "retry_of": item["invocation_id"]}
+                                         "retry_of": item["invocation_id"], **service_gap_fact(item)}
                                         for item in known["pending"] if not custody.review_owned_source(item.get("source"))],
             }
         except Exception:
