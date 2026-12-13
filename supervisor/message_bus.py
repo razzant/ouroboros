@@ -541,6 +541,7 @@ class LocalChatBridge:
         cause: str = "", reasoning_effort: str = "",
         project_name: str = "", target_task_ids=None, target_titles=None,
         source_row_address: Optional[str] = None, routing_notice_carrier: str = "", reply_to: Optional[Dict[str, Any]] = None, transport: Optional[dict] = None,
+        local_only: bool = False,
     ) -> None:
         """Emit a typed routing receipt without creating an assistant bubble.
 
@@ -550,6 +551,7 @@ class LocalChatBridge:
         ``routing_notice_carrier`` names the selected carrier of the act's owner notice, this ACK or
         the System row (never delivery proof); ``reply_to`` is the owner message this ACK's notice answers, and
         ``transport`` where it answers him when not this chat's binding (``chat_references.decided_reply_address``).
+        ``local_only`` as in ``send_message``: an agent's note came from no connector, so none hears its receipt.
         """
         payload = {
             "type": "message_annotation",
@@ -618,7 +620,7 @@ class LocalChatBridge:
                 )
         if self._broadcast_fn and not is_a2a_chat_id(chat_id):
             self._broadcast_fn(payload)
-        if not is_a2a_chat_id(chat_id):
+        if not local_only and not is_a2a_chat_id(chat_id):
             from ouroboros.chat_references import projection_fields
             publish_event(CHAT_OUTBOUND, {
                 **(projection_fields(stored) if stored else {}),
@@ -626,6 +628,15 @@ class LocalChatBridge:
                 "text": "",
                 "transport": transport or self.chat_transport(chat_id),
             })
+
+    def _publish_turn(self, topic: str, event: Dict[str, Any]) -> None:
+        """Hand connectors one live row of the turn ``event["task_id"]``, with the address its answer takes
+        (``chat_references.delivery_transport``); a ``program_turn``'s row is the app's alone, as ``local_only``."""
+        from ouroboros.chat_references import delivery_transport, program_turn
+
+        if not program_turn(DATA_DIR, event["task_id"]):
+            transport = delivery_transport(DATA_DIR, self.chat_transport(event["chat_id"]), event["task_id"])
+            publish_event(topic, {**event, "transport": transport})
 
     def send_chat_action(
         self,
@@ -666,6 +677,10 @@ class LocalChatBridge:
 
         if self._broadcast_fn:
             self._broadcast_fn(payload)
+        from ouroboros.chat_references import program_turn
+
+        if program_turn(DATA_DIR, str(activity_id or ""), live_only=True):
+            return True  # the app alone: no connector's people wait for this turn
         publish_event(CHAT_TYPING, {
             "chat_id": int(chat_id or 0),
             "action": str(action or ""),
@@ -714,18 +729,17 @@ class LocalChatBridge:
             download_url_compat=download_url_compat,
             caption=str(caption or ""),
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             msg.update(projection_fields(stored))
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_PHOTO, {
+        self._publish_turn(CHAT_PHOTO, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "caption": str(caption or ""),
             "image_base64": b64_str,
             "mime": str(mime or ""),
@@ -770,18 +784,17 @@ class LocalChatBridge:
             download_url_compat=download_url_compat,
             caption=str(caption or ""),
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             msg.update(projection_fields(stored))
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_VIDEO, {
+        self._publish_turn(CHAT_VIDEO, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "caption": str(caption or ""),
             "video_base64": b64_str,
             "mime": str(mime or ""),
@@ -852,18 +865,17 @@ class LocalChatBridge:
             size_bytes=size_bytes,
             download_url_compat=download_url_compat,
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             msg.update(projection_fields(stored))
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_DOCUMENT, {
+        self._publish_turn(CHAT_DOCUMENT, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "caption": str(caption or ""),
             "file_base64": b64_str,
             "mime": str(mime or ""),
@@ -908,7 +920,7 @@ class LocalChatBridge:
             task_id=str(task_id or ""), reply_attempt=reply_attempt if title and safe_title == title else None,
             record_type="links", feed=True, actions=validated, title=safe_title,
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         from ouroboros.sign_in_offers import note as note_sign_in_offers
         # Noted at the row's own time before anyone sees it: a sign-in begun from its button always begins after it.
         note_sign_in_offers(DATA_DIR, int(chat_id or 0), validated, at=ts)
@@ -917,12 +929,11 @@ class LocalChatBridge:
         stamp_project_thread(DATA_DIR, msg)
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        publish_event(CHAT_LINKS, {
+        self._publish_turn(CHAT_LINKS, {
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "task_id": str(task_id or ""),
             **(projection_fields(stored) if stored else {}),
             "chat_id": int(chat_id or 0),
-            "transport": delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id),
             "title": safe_title,
             "actions": validated,
             "ts": ts,
@@ -1044,7 +1055,7 @@ class LocalChatBridge:
                 "computer_offer": bool(block.get("computer_offer")),  # row-only provenance; no fingerprint
             },
         )
-        from ouroboros.chat_references import delivery_transport, projection_fields
+        from ouroboros.chat_references import projection_fields
         if stored:
             from ouroboros.room_appearances import frame_rooms  # a private contact's question: its Project's too
             msg.update(projection_fields(stored), **frame_rooms(DATA_DIR, stored))
@@ -1057,14 +1068,12 @@ class LocalChatBridge:
                 msg["question_delivery"] = delivery
         if self._broadcast_fn:
             self._broadcast_fn(msg)
-        quiz_transport = delivery_transport(DATA_DIR, self.chat_transport(chat_id), task_id)
         from ouroboros.secret_requests import transport_hint
 
-        publish_event(CHAT_QUIZ, {
+        self._publish_turn(CHAT_QUIZ, {
             **(projection_fields(stored) if stored else {}),  # its parts name its row: a Reply to one quotes it
             "message_origin": message_origin(DATA_DIR, chat_id, task_id),
             "chat_id": int(chat_id or 0),
-            "transport": quiz_transport,
             "wait_for_answer": bool(wait_for_answer),
             "quiz_id": qid,
             "task_id": str(task_id or ""),
@@ -1182,8 +1191,10 @@ class LocalChatBridge:
                 log.debug("quiz_state broadcast failed", exc_info=True)
         # The WebSocket reaches only the SPA. Transport skills need the same
         # lifecycle fact to edit an already delivered card without a reload.
-        quiz_transport = self.chat_transport(chat_id)
-        publish_event(CHAT_QUIZ_STATE, {**msg, "transport": quiz_transport})
+        from ouroboros.chat_references import program_turn
+
+        if not program_turn(DATA_DIR, str(task_id or "")):  # no connector was shown that turn's card
+            publish_event(CHAT_QUIZ_STATE, {**msg, "transport": self.chat_transport(chat_id)})
 
     def push_log(self, event: dict):
         """Stream append_jsonl events to UI."""
@@ -1281,6 +1292,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
     retain this send's room even if task placement changes around the send.
     Replay records dispatch only after those writes, before transport; False
     means its outbox debt no longer permits sending. First live sends are unchanged.
+    ``local_only``: the app alone hears it, as it hears every row of a ``program_turn`` except an answer to relayed
+    words (``reply_to_relay``), which goes where they were said.
     ``reply_attempt``: the attempt that wrote these words, as their producer stamped the frame; the chat row alone.
     ``task_attempt``: the attempt whose answer this is (``source_task_attempt``): an answer's row and its owner's frame.
     """
@@ -1297,7 +1310,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         if narration is not None:
             meta["narration"] = bool(narration)
         meta.setdefault("narration", False)
-        from ouroboros.chat_references import answer_reference, live_transport, projection_fields, visible_source_reply
+        from ouroboros.chat_references import (
+            answer_reference, live_transport, program_turn, projection_fields, visible_source_reply)
         route_known = bool(task_id and DATA_DIR)
         if task_id and DATA_DIR and system_type not in ROOM_FIXED_ROW_TYPES and meta.get("_is_direct_chat") is not True:
             # The one room rule (A4) at the one send seam: a task-addressed host row
@@ -1392,6 +1406,9 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         if meta.get("project_id") and meta.get("convertible_to_project"): meta["convertible_to_project"] = False
         if _text.strip() in ("", "\u200b"):
             return {"chat_id": chat_id}
+        local_only = local_only or not meta.get("reply_to_relay") and program_turn(
+            DATA_DIR, task_id, live_only=is_progress and role == "system",
+            root_task_id=meta.get("root_task_id") if meta.get("delegation_role") == "subagent" else "")
         if not local_only and "transport" not in meta and (carried := live_transport(
                 DATA_DIR, meta, lambda: get_bridge().chat_transport(chat_id), task_id,
                 role=role, system_type=system_type, is_progress=is_progress)):

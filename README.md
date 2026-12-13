@@ -116,6 +116,12 @@ The technical report, [Ouroboros: A Self-Developing Frontier Coding Agent with R
 
 [Talk in Russian](https://www.youtube.com/watch?v=8IWLBsQU7qE&t=4881s): an introduction to Ouroboros and its agent architecture at Practical ML Conf 2026.
 
+On [FrontierHarness Eval v1.1](https://ouroboros-agent.ai/benchmarks/frontierharness/), which runs every harness on the same five open models, Ouroboros ranks first of 23 harnesses: 63.79% of tasks passed at $0.77 per task, against 58.87% at $0.92 for Claude Code (self-reported, December 2026, with [every trace public](https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1)).
+
+<p align="center">
+  <a href="https://ouroboros-agent.ai/benchmarks/frontierharness/"><img src="assets/bench-frontierharness.png" width="760" alt="FrontierHarness Eval v1.1, pass rate against cost per task for 23 harnesses on the same five open models. Ouroboros has the highest pass rate, 63.79% at $0.77 per task; ZCode 61.94% at $0.66; Codex CLI 61.13% at $0.57; Claude Code 58.87% at $0.92"></a>
+</p>
+
 The charts below are self-reported results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench, measured against Codex, Claude Code, Cursor, and Hermes — on the same model where a matched pair was run, and against the public leaderboard where it was not.
 
 <p align="center">
@@ -182,10 +188,11 @@ This list is an orientation, not a second specification. [BIBLE.md](BIBLE.md) de
 
 ## Benchmarks
 
-Ouroboros has reproducible self-reported state-of-the-art results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench. In those model-matched results, it leads Codex, Claude Code, Cursor, and Hermes. The public SWE-bench Pro matched pair is a statistical tie with Codex CLI. A separate GAIA campaign reports 129/165 for Ouroboros and 131/165 for Claude Code, with strict pass@1 at 128/165 for both; its scrubbed trace capsule is still pending. Upstream review can take time, so open submissions are marked without delaying publication. Read every row as model plus harness because the same model can score differently inside a different harness.
+Ouroboros has reproducible self-reported state-of-the-art results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench, and ranks first of 23 harnesses on FrontierHarness Eval v1.1, where every harness runs the same five open models. In those model-matched results, it leads Codex, Claude Code, Cursor, and Hermes. The public SWE-bench Pro matched pair is a statistical tie with Codex CLI. A separate GAIA campaign reports 129/165 for Ouroboros and 131/165 for Claude Code, with strict pass@1 at 128/165 for both; its scrubbed trace capsule is still pending. Upstream review can take time, so open submissions are marked without delaying publication. Read every row as model plus harness because the same model can score differently inside a different harness.
 
 | Benchmark | Model | Ouroboros | Comparison | Status | Evidence |
 |-----------|-------|----------:|------------|--------|----------|
+| FrontierHarness Eval v1.1 | Five open models: GLM-5.3, GLM-5.3-Flash, Kimi-K3, Muse Spark Open, DeepSeek-V4.1-Flash | **63.79%, rank 1 of 23 harnesses**, at $0.77 per task (before the online-lookup screen: 64.68%) | ZCode: 61.94% · Codex CLI: 61.13% · Claude Code: 58.87% at $0.92 per task | Self-reported, full traces | [comparison](https://ouroboros-agent.ai/benchmarks/frontierharness/) · [full traces](https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1) |
 | Terminal-Bench 2.1 | Claude Opus-5 high | **86.74%** after zeroing one disclosed reward-hack trial (raw: 86.97%) | Claude Code + Fable 5: 83.8% | Self-reported; community submissions closed | [submission](https://github.com/harbor-framework/terminal-bench-2-1/pull/175) · [run](https://hub.harborframework.com/jobs/2b145543-edeb-4a3b-b46f-4800310f1182) |
 | Terminal-Bench 2.1 | Claude Opus-4.8 high | **80.22%** | Claude Code: 78.9% | Self-reported, public run | [run](https://hub.harborframework.com/jobs/4b8e244f-8ab0-4d28-8218-7cf346282faa) |
 | Terminal-Bench 2.1 | GPT-5.5 | **84.3%** | Codex CLI: 83.1% | Self-reported, public run | [run](https://hub.harborframework.com/jobs/f02fd019-23e1-495f-af0a-ebd9a65f3079) |
@@ -360,13 +367,13 @@ ouroboros run --start \
 
 Use `--jsonl` for a machine-readable event stream and `--detach` when the caller will follow the task with `ouroboros tasks watch <task_id>` or inspect it with `ouroboros tasks show <task_id>`. External workspace runs keep Ouroboros's own repository and governance context separate, then export changes as reviewable patch artifacts.
 
-To leave a note in the main chat instead, say who you are:
+To leave a note instead, say who you are; `--workspace` (for a first note, by default the folder it is run from) puts it in the Project room for that folder (Main when none matches), and `--origin-program` with `--origin-session` names the chat Ouroboros may answer (`claude_code`, `codex`, `cursor` or `antigravity`, and that chat's whole session id):
 
 ```bash
-ouroboros chat send --from-agent "Build agent" -- "The example checks passed."
+ouroboros chat send --from-agent "Build agent" --origin-program codex --origin-session "$SESSION_ID" --workspace "$PWD" -- "The example checks passed."
 ```
 
-Ouroboros reads it as an agent's note under that label (declared, not verified), never as its owner's words: it can answer it, but the note authorizes nothing and is never run as a command. Without `--from-agent`, `chat send` records the text as the owner's own words.
+Ouroboros reads it as an agent's note under that label (declared, not verified), never as its owner's words: it can answer it, but the note authorizes nothing and is never run as a command. Its return address is declared too: an answer goes only to a chat Ouroboros itself finds under that exact id. Without `--from-agent`, the text is the owner's own words. A recognized note option standing as its own word before `--`, even after leading words, is read as that option, not prose (`hello --from-agent Bot` becomes Bot's note); to say one, quote the whole text as one argument: `ouroboros chat send 'What does --workspace mean?'`. The bundled Desktop agents skill works the other way round: it finds your open Claude Code, Codex, Cursor and Antigravity chats, writes a message signed by Ouroboros into the chat it was asked to, and brings the answer back to the work that asked.
 
 A program on this computer can search the dialogue the rooms show (Main, a Project, a place, including other people's messages) and reopen a row without a model turn. Hidden work that no room shows is not in this search. A tool that sends an answer to its model provider shares those words with that provider. A default install listens on `127.0.0.1:8765`; when that port was busy, the one in use is in `~/Ouroboros/data/state/server_port`. The packaged command does the same as `curl` without `ouroboros` on PATH: `/Applications/Ouroboros.app/Contents/Resources/bin/ouroboros recall` on macOS, `./Ouroboros/bin/ouroboros recall` on Linux, `Ouroboros\bin\ouroboros.cmd recall` on Windows.
 

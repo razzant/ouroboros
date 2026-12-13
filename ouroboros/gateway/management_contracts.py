@@ -1335,25 +1335,39 @@ class AgentNoteAuthor(TypedDict):
 
 
 class AgentNoteRequest(TypedDict):
-    """An agent's literal note for Main (#3873), not owner input. Other keys are a 400 before any note effect.
-    The real Panic command takes its emergency path before note handling; it is not part of this request shape."""
+    """An agent's literal note for a room (#3873), not owner input; Main without a target. Other keys are a 400 before
+    any note effect. The real Panic command takes its emergency path before note handling; it is not part of this
+    request shape. At most one target: ``project_id`` or a Project's ``chat_id`` (404 unknown, 409 closed: never Main
+    instead) or ``workspace_path`` (its folder's open Project, the closest ancestor, else Main)."""
 
     text: str
     author: AgentNoteAuthor
     reply_to: NotRequired[str]  # a citation, as a command's: never steering
     reply_excerpt: NotRequired[ReplyExcerpt]
     if_boot: NotRequired[str]
+    project_id: NotRequired[str]
+    chat_id: NotRequired[int]  # 1 is Main
+    workspace_path: NotRequired[str]  # absolute
+    idempotency_key: NotRequired[str]  # [A-Za-z0-9_.:@+-]{1,128}: the same note rejoins its row, another is a 409
+    origin: NotRequired[Dict[str, str]]  # the note's own return address, data on its row, never authority: program,
+    # session_id, session_title, workspace_path, correlation_id, hop (one or two digits)
 
 
 class AgentNoteResponse(TypedDict):
     """A note's receipt: the author the host recorded (``basis`` is the host's), the saved row and ``delivery``:
-    ``queued`` once the row is saved and handed to the queue. An answer without these fields is an older host's."""
+    ``queued`` once the saved row was handed to the queue, ``unconfirmed`` for a rejoined row whose handoff a crash
+    cut short: saved, and nothing queues it again. An answer without these fields is an older host's."""
 
     status: Literal["ok"]
     accepted: Literal[True]
     author: Dict[str, Any]  # history's ``DeclaredAuthor``
     row_address: str
-    delivery: Literal["queued"]
+    delivery: Literal["queued", "unconfirmed"]
+    chat_id: NotRequired[int]  # the room it landed in
+    project_id: NotRequired[Optional[str]]
+    routing: NotRequired[Dict[str, Any]]  # resolved: explicit_project, explicit_chat, workspace_exact, workspace_ancestor,
+    # main_default, main_no_match, main_ambiguous (with candidates: project_id, name, chat_id, working_dir) or rejoined
+    deduped: NotRequired[bool]  # an idempotency_key that rejoined its earlier row
 
 
 class CommandResponse(TypedDict, total=False):
@@ -1369,13 +1383,13 @@ class CommandResponse(TypedDict, total=False):
 
 
 class CommandRefusal(TypedDict):
-    """``POST /api/command`` 400/409: ``accepted: false`` is present only when the door refused before queueing
-    (an invalid ``reply_to`` or ``if_boot``, a changed boot, no command queue yet), so nothing was queued.
+    """``POST /api/command`` 400/404/409/503: ``accepted: false`` is present only when the door refused before queueing
+    (an invalid ``reply_to`` or ``if_boot``, a changed boot, no queue yet, a note's room or key): nothing was queued.
     Without it the outcome stays unknown: an error raised after enqueue does not undo the command."""
 
     error: str
     accepted: NotRequired[bool]  # always false when present
-    reason_code: NotRequired[str]  # boot_changed: ``if_boot`` named an earlier server
+    reason_code: NotRequired[str]  # boot_changed; a note's project_not_found, project_closed and the like (§15)
 
 
 class GitRollbackRequest(TypedDict):

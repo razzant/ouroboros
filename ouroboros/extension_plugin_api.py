@@ -94,7 +94,7 @@ from ouroboros.skill_loader import (
     requested_core_setting_keys,
 )
 from ouroboros.skill_token import SkillToken
-from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
+from ouroboros.utils import atomic_write_json, json_update_lock, read_json_dict, utc_now_iso
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +161,10 @@ def mint_skill_token(state_dir: pathlib.Path, skill_name: str, skill_dir: Option
     ``_publish_registrations``. This WRITES ``auth_token.json`` when the token
     is missing or hash-stale: a generation-fenced path calls it only post-fence.
     A transient hash failure never rotates: reuse or fail closed (fix-round-7).
+    A mint or rotation reads the file again under its writer lock, so two first
+    uses at once (a skill's notice and its reply watcher) share one token: the
+    later takes the token the earlier wrote instead of replacing it, which the
+    Host Service would then refuse to the earlier caller.
     """
     token_path = pathlib.Path(state_dir) / AUTH_TOKEN_FILENAME
     payload = read_json_dict(token_path) or {}
@@ -181,7 +185,13 @@ def mint_skill_token(state_dir: pathlib.Path, skill_name: str, skill_dir: Option
                 f"skill {skill_name!r}: content hash could not be computed and "
                 f"no previously issued token exists; refusing to mint"
             ) from exc
-    if not token or str(payload.get("content_hash") or "") != content_hash:
+    if token and str(payload.get("content_hash") or "") == content_hash:
+        return token
+    with json_update_lock(token_path):
+        payload = read_json_dict(token_path) or {}
+        token = str(payload.get("token") or "")
+        if token and str(payload.get("content_hash") or "") == content_hash:
+            return token  # another first use wrote it meanwhile
         token = secrets.token_urlsafe(32)
         atomic_write_json(
             token_path,

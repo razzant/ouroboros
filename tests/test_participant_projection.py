@@ -62,6 +62,38 @@ def test_supervisor_preserves_peer_relation_for_live_and_durable_events(tmp_path
     assert recorded[0]["source_task_id"] == "a"
 
 
+@pytest.mark.parametrize("address", ["row:1@2026-12-12T14:03:07+00:00#0123456789ab", ""])
+def test_a_running_tasks_agent_note_keeps_only_its_recorded_signature_in_both_logs(tmp_path, monkeypatch, address):
+    from ouroboros.dialogue_provenance import recorded_author
+    from ouroboros.owner_mailbox import PROVENANCE_AGENT_NOTE, deliver_task_message
+    from ouroboros.utils import append_jsonl
+    from supervisor import message_bus
+    from supervisor.telemetry_events import TELEMETRY_EVENT_HANDLERS
+
+    author, mail, frames, events = recorded_author("Codex Example"), [], [], queue.Queue()
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    bridge = message_bus.LocalChatBridge({})
+    bridge._broadcast_fn = frames.append
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, append_jsonl=append_jsonl, bridge=bridge,
+                          RUNNING={"reader": {"task": {"chat_id": 1}}})
+    deliver_task_message({"provenance": PROVENANCE_AGENT_NOTE, "text": "The example build is green.",
+                          "agent_note": {"author": author, "row_address": address,
+                                         "origin": {"program": "codex", "session_id": "private-session-id"},
+                                         "reply_reference": {"id": "private"}, "extra": "ignored"}},
+                         "reader", events, mail.append)
+    assert len(mail) == 1 and 'declared author "Codex Example"' in mail[0]
+    event = events.get_nowait()
+    TELEMETRY_EVENT_HANDLERS[event["type"]](event, ctx)
+
+    recorded, = (tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    row = json.loads(recorded)
+    pushed, = frames
+    assert pushed["type"] == "log" and pushed["chat_id"] == row["chat_id"] == 1 and pushed["data"] == row
+    assert row["provenance"] == PROVENANCE_AGENT_NOTE and row["task_id"] == "reader"
+    assert row["agent_note"] == {"author": author, **({"row_address": address} if address else {})}
+    assert "private-session-id" not in recorded and "reply_reference" not in recorded
+
+
 def test_outer_wake_spill_keeps_sender_attribution_in_the_reduced_projection(tmp_path, monkeypatch):
     """When the exact wake spills to an artifact, the fitted summaries still name WHO
     wrote each addressed message and in what place (provenance, source, relayed-from

@@ -1163,16 +1163,15 @@ def publish_relay_ack(root, target: str, relay: dict, bridge) -> None:
 
 
 def publish_relay(root, target: str, entry: dict, bridge, task=None) -> None:
-    """One target chat row, even after an append-before-receipt crash. The delivery is the quoted rows' receipt:
-    they ride on down the target's tree at once (``carry_relay_at_receipt``)."""
+    """One target chat row, even after an append-before-receipt crash. The delivery is the quoted rows' receipt: they
+    ride on down the target's tree at once (``carry_relay_at_receipt``). A program turn's note reaches the app alone."""
     if entry.get("owner_rows") and not entry.get("host_carried"):
         carry_relay_at_receipt(root, target, entry)
     from supervisor.message_ingress import _INGRESS_LOCK
     from supervisor.message_bus import log_chat
-    from ouroboros import dialogue_store
-    from ouroboros.chat_references import projection_fields
-    from ouroboros.task_results import load_task_result
-    task = task or load_task_result(root, target) or {}
+    from ouroboros import dialogue_store, task_results
+    from ouroboros.chat_references import program_turn, projection_fields
+    task = task or task_results.load_task_result(root, target) or {}
     facts = relay_target_facts(root, target, task)
     with _INGRESS_LOCK:
         # The saved row of this relay id, by its indexed client id: an append-before-receipt crash
@@ -1192,9 +1191,10 @@ def publish_relay(root, target: str, entry: dict, bridge, task=None) -> None:
                                                       "target": receiver}},
                               drive_root=root, require_write=True)
     if bridge is not None and stored["chat_id"]:
+        local = program_turn(root, str(entry.get("source_task_id") or ""))  # the teller's; never a connector
         try:
             bridge.send_message(stored["chat_id"], stored["text"], task_id=target, ts=stored["ts"],
-                                system_type=KIND_RELAY,
+                                system_type=KIND_RELAY, **({"local_only": True} if local else {}),
                                 progress_meta={"kind": KIND_RELAY, **projection_fields(stored)})
         except Exception:
             logging.getLogger(__name__).warning("Relay %s saved; live publication failed", entry["msg_id"], exc_info=True)

@@ -624,6 +624,7 @@ def _disclose_exhausted_delivery(
     if chat_id == 0 or reached:
         return
     try:
+        from ouroboros.chat_references import program_turn
         from ouroboros.host_notice import fields
         from supervisor.message_bus import send_with_budget
 
@@ -640,6 +641,7 @@ def _disclose_exhausted_delivery(
             role="system",
             system_type="terminal_incident",
             progress_meta=fields("delivery_unconfirmed", details=f"task {tid}: {cause}" + (f"; copy: {preserved}" if preserved else "")),
+            **({"local_only": True} if program_turn(pathlib.Path(drive_root), tid) else {}),  # as the rest of that turn
         )
     except Exception:
         log.debug("exhausted-delivery chat notice failed for %s", did, exc_info=True)

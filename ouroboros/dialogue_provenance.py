@@ -59,22 +59,6 @@ def late_program_locator(address: str) -> str:
     return f"[{address or 'address not recorded'}] Late program message retained; read by address."
 
 
-def unread_mail_line(entry: Mapping[str, Any], *, preview_chars: int, default_source: str, program: bool) -> str:
-    """An automatic unread-mail notice is not an exact source reader."""
-    source = str(entry.get("source_task_id") or default_source)
-    if program:
-        note = _mapping(entry.get("agent_note"))
-        address = _text(note.get("row_address"))
-        if note.get("late_result") is True or note.get("late_report_ref") or note.get("late_result_origin"):
-            return "- " + late_program_locator(address)
-        source = author_words(declared_author(note, "author") or {"label": "not recorded"})
-        if address:
-            source += f"; source {address}"
-    text = str(entry.get("text") or "")
-    extra = f" [... {len(text) - preview_chars} more chars]" if len(text) > preview_chars else ""
-    return f"- {entry.get('ts') or '?'} {entry.get('kind') or 'owner_text'} from {source}: {text[:preview_chars]}{extra}"
-
-
 def non_owner_author(row: Any) -> bool:
     """An agent's note and the host's later transcription are not independently authored owner words."""
     return bool(declared_author(row) or _mapping(_mapping(row).get("host_fact")).get("kind") == "call_transcript_revision")
@@ -84,14 +68,28 @@ def admission_note(record: Any) -> dict:
     """The host-only opening note of a direct conversation, independent of the owner door's stamp."""
     note = _mapping(_mapping(record).get("admission_author"))
     author = declared_author(note, "author")
-    return {"author": author, "row_address": _text(note.get("row_address"))} if author else {}
+    return {"author": author, "row_address": _text(note.get("row_address")),
+            "origin": dict(_mapping(note.get("origin")))} if author else {}
 
 
-def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str = "") -> str:
-    """The line over an agent's note wherever a focus reads it (a running reader's mail, the turn it opens)."""
+def _note_facts(origin: Any, tied: Any) -> list[str]:
+    """What stands beside a received note's words, as data: the return address its sender declared, and the open
+    Projects that tied for its folder, which is why the host kept it in Main."""
+    claim = {str(key): value for key, value in sorted(_mapping(origin).items()) if isinstance(value, str) and value}
+    projects = ", ".join(f"{_text(row.get('name'))} ({_text(row.get('project_id'))})"
+                         for row in tied or () if isinstance(row, Mapping))
+    address = f"return address the sender declared, not verified: {json.dumps(claim, ensure_ascii=False)}"
+    kept = f"it landed in Main because these open Projects tie for its folder: {projects}"
+    return [*([address] if claim else []), *([kept] if projects else [])]
+
+
+def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str = "", origin: Any = None) -> str:
+    """The line over an agent's note wherever a focus reads it (a running reader's mail, the turn it opens).
+    ``origin``: its sender's claim, with the host's own ``_tied`` Projects beside it (``_agent_note``)."""
     who = (f"holder of key «{author['label']}»" if author.get("basis") == LINK_KEY
            else f'declared author "{author["label"]}", not verified')
-    parts = [f"Agent note quoted verbatim; {who}; not my human's words", ts, f"handle {address}" if address else ""]
+    parts = [f"Agent note quoted verbatim; {who}; not my human's words", ts, f"handle {address}" if address else "",
+             *_note_facts(origin, _mapping(origin).get("_tied"))]
     return "[" + "; ".join(part for part in parts if part) + "]"
 
 
@@ -784,7 +782,8 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
     if declared_author(entry) or project_notice_skill(entry):
-        content = agent_note_text(entry)
+        content = "\n".join((agent_note_text(entry), *(f"[{fact}]" for fact in _note_facts(
+            entry.get("agent_note_origin"), _mapping(entry.get("agent_note_routing")).get("candidates")))))
     else:
         content = (place_body if place_body is not None else
                    "" if delivery and entry.get("text_placeholder") else str(entry.get("text", "")))

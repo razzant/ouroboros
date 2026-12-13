@@ -18,7 +18,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict
 
-from ouroboros.owner_mailbox import PEER_RELATION_LABELS
+from ouroboros.dialogue_provenance import declared_author
+from ouroboros.owner_mailbox import PEER_RELATION_LABELS, PROVENANCE_AGENT_NOTE
 from ouroboros.utils import append_jsonl, utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -55,6 +56,13 @@ def _handle_task_message_injected(evt: Dict[str, Any], ctx: Any) -> None:
         "relayed_from_task_id": evt.get("relayed_from_task_id", ""),
         "text_preview": str(evt.get("text_preview") or "")[:200],
     }
+    if payload["provenance"] == PROVENANCE_AGENT_NOTE:
+        note = evt.get("agent_note")
+        if author := declared_author(note, "author"):
+            signature = {"author": author}
+            if isinstance(address := note.get("row_address"), str) and address:
+                signature["row_address"] = address
+            payload["agent_note"] = signature  # the recorded signature, never the program's private return address
     try:
         # #1578: address BEFORE the durable append, so the row and its live copy
         # carry the same lineage and audience (read-only over RUNNING).

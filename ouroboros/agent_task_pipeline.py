@@ -979,7 +979,7 @@ def emit_task_results(
         "text": published or "\u200b", "log_text": published or "",
         "format": "markdown", "task_id": task.get("id"), "ts": utc_now_iso(),
         **attempt_field,  # the producing attempt travels with the owed answer, never inferred at send
-        **({"address": LOCAL_FINAL_ADDRESS} if _local_return else {}),
+        **({"address": LOCAL_FINAL_ADDRESS} if task.get("admission_author") else {}),
     }
     if _message_meta:
         # Final frames carry their own durable identity; replay must not depend

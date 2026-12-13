@@ -89,30 +89,24 @@ ALLOWED: Dict[Site, str] = {
         "the registry's atomic write cleaning its temporary file",
     ("ouroboros/project_placement.py in move_task_to_project", "os.rename"):
         "the registry's atomic write publishing the new registry",
-    # Known debt: Phase B of a drive's settlement (task_custody.settle_child_drive) runs under Q, the ownership
-    # interlock that keeps any occupant from being admitted before the move; one hold reached 95 s (sprint S8), and
-    # its steps' seconds now ride the settlement pass's report (``under_q_sec``) until the work leaves Q.
+    # Drive settlement keeps its final ownership decision and rename under Q. Preparing trash, reading the
+    # file-backed SQLite census and draining the pool happen before Q; timings distinguish preparation from the hold.
     ("supervisor/queue_transitions.py in task_settlement_interlock", "open"):
-        "Phase B's census and hold rechecks and its custody and mail lock files",
+        "Phase B's census witness and hold rechecks and its custody and mail lock files",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "os.mkdir"):
-        "Phase B's lock and trash folders",
+        "Phase B's custody and mail lock folders; trash is already prepared outside Q",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "os.remove"):
         "Phase B releasing its custody and mail lock files",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "os.rename"):
         "Phase B's move itself: the drive into the trash the maintenance child removes",
     ("supervisor/queue_transitions.py in task_settlement_interlock", "store.read"):
         "Phase B's occupant recheck of the stored record",
-    # The scheduler pass (#3787): ``check_scheduled_tasks`` decides claims, reconciles settled outcomes and
-    # collects aged withdrawals under Q then the table sidecar, and the occurrence admission writes its durable
-    # receipt under the same hold. ``_drive_schedule_tick`` runs that real pass on a small synthetic table; these
-    # are the I/O sites it leaves under Q. Each is fenced by the mixed decision (lock order Q->sidecar is the
-    # admission interlock; the write commits what Q just decided), so none can leave Q without breaking the
-    # one-writer atomicity or letting a worker see half an admission. Outcome scan and receipt preparation
-    # run outside the hold. The final queue publication is still a barrier under Q, distinct from table I/O.
+    # Scheduler effects (#3787), driven by _drive_schedule_tick; a quiet pass has its own zero-I/O test below.
+    # The Q->sidecar order keeps live occurrence decisions and their commit together. This is not an allowance
+    # for preparing every row under Q. The final publication barrier is distinct from table I/O.
     ("supervisor/queue_schedules.py in schedule_transaction", "open"):
         "the scheduler sweep's table-sidecar lock file, its decision re-read of scheduled_tasks.json, the "
-        "intent-first audit append and the receipt reads its claim/reconcile/retention decide on, all under the "
-        "Q->sidecar interlock that keeps admission and the table write one state",
+        "intent-first audit, live control reads and addressed receipt rechecks, not off-Q body preparation",
     ("supervisor/queue_schedules.py in schedule_transaction", "os.mkdir"):
         "the same sweep creating the table sidecar's lock directory on a fresh root before it takes the lock",
     ("supervisor/queue_schedules.py in schedule_transaction", "os.remove"):
@@ -425,6 +419,40 @@ def _drive_settlement(tmp_path) -> None:
     assert task_custody.settle_child_drive(data, TASK, drive, live=not_live,
                                            guard=task_settlement_interlock)["status"] == "removed"
     assert tss.get_source_bytes(data, TASK, "workspace_residual/q.json") == b'{"q":1}'
+
+
+def test_quiet_schedule_pass_touches_no_files_or_store_under_q(tmp_path, monkeypatch, audited, store_seams):
+    from supervisor import queue_schedules as schedules, schedule_time
+    from tests.test_schedule_responsiveness import automatic_pass
+
+    root = tmp_path / "quiet"
+    _own_queue(root, monkeypatch)
+    schedules._write_scheduled_tasks({"tasks": [
+        {"id": str(i), "source": "owner", "timezone": "UTC", "enabled": True,
+         "trigger": {"type": "once", "run_at": "2099-01-01T00:00:00Z"}} for i in range(40)]}, root)
+    table = root / "state" / "scheduled_tasks.json"
+    before = table.read_bytes()
+    assert schedule_time.pass_due(root, 0)
+    audited.clear()
+    real_stat, table_stats = os.stat, []
+
+    def stat(path, *args, **kwargs):
+        if isinstance(path, (str, pathlib.Path)) and pathlib.Path(path) == table:
+            table_stats.append(queue._queue_lock._is_owned())  # Python's audit hook does not report stat
+        return real_stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "stat", stat)
+        automatic_pass()
+    assert table_stats and not any(table_stats)
+    assert not audited, _STATE["samples"]
+    assert table.read_bytes() == before and not queue.PENDING and not schedule_time.pass_due(root, 0)
+
+    # Negative control: running the identical consumer inside the old outer Q really
+    # exposes its file work to the hook. This is not an assertion about a function name.
+    with queue._queue_lock:
+        automatic_pass()
+    assert any(event == "open" for _site, event in audited), _STATE["samples"]
 
 
 # ---- the laws --------------------------------------------------------------------------------------------------------

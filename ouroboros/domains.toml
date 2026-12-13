@@ -996,6 +996,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/task_pacing.py" = "D01"
 "ouroboros/task_activity_facts.py" = "D01"
 "ouroboros/store.py" = "D17"
+"ouroboros/store_connections.py" = "D17"
 "ouroboros/store_capture.py" = "D17"
 "ouroboros/store_checkpoint.py" = "D17"  # the WAL's kept size, its inline-checkpoint ceiling and the checkpoint job
 "ouroboros/store_empty.py" = "D17"

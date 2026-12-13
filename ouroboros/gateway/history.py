@@ -796,6 +796,7 @@ def _collect_chat_rows(
                 rec["role"] = "user"
                 rec["text"] = agent_note_text(entry)
                 rec["declared_author"] = author
+                rec.update({k: entry[k] for k in ("agent_note_origin", "agent_note_routing") if isinstance(entry.get(k), dict)})
                 if entry.get("kind") == "room_echo":
                     rec["kind"] = "room_echo"
                 if entry.get("late_report_id"):

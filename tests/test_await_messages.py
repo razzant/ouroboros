@@ -438,6 +438,16 @@ def test_the_schema_states_the_attention_lease_bound_the_enforcer_applies():
     assert f"at most {IDLE_LEASE_MAX_SEC // 3600} hours" in description and "keeps running" in description
 
 
+def test_the_schema_carries_the_cold_return_rule_from_its_owner_with_its_window():
+    """What a cold sleep's return can reuse is the rule of ``start_lease`` (owner, 3 December 2026): the description
+    carries that module's words, whose window is read from the constant the rule compares."""
+    from ouroboros.start_lease import COLD_WAKE_WORDS
+    from ouroboros.transcript_prefix import ENTRIES_KEPT_SEC
+
+    description = control_mod.await_messages_entry().schema["description"]
+    assert COLD_WAKE_WORDS in description and f"under {int(ENTRIES_KEPT_SEC // 60)} minutes" in COLD_WAKE_WORDS
+
+
 def test_unknown_or_replayed_completion_cannot_refresh_progress():
     from supervisor.cognitive_operations import _handle_cognitive_operation
     meta = {"task": {"id": "w"}, "attempt": 1, "last_progress_at": 10.0}

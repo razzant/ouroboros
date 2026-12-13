@@ -130,6 +130,40 @@ def test_timeout_sec_is_the_wake_time_of_any_sleep_and_an_explicit_time_still_ou
             assert refused.startswith("⚠️ TOOL_ARG_ERROR (await_messages)") and not ctx._model_sleep, refused
 
 
+def test_a_warm_sleeps_arming_answer_says_what_its_process_holds_and_a_cold_one_says_none(tmp_path, monkeypatch):
+    """A warm sleep keeps its process: its arming answer carries that process's measured size under the name of its
+    measure, with no advice. A cold sleep releases the process and says none; so does a turn on a thread of the server,
+    whose process is not its own. Where no size is observed none is said, a lifetime peak is never told as the size
+    then, and a reading that fails or answers no number never refuses the sleep."""
+    from ouroboros import update_generation_facts
+
+    _result(tmp_path, "sleeper")
+    ctx = _ctx(tmp_path)
+
+    def arm(mode):
+        ctx._model_sleep, ctx._owner_wait_requested, ctx._owner_wait_deadline_at = None, "", ""
+        return json.loads(_await_tool(ctx, mode=mode, timeout_sec=60))
+
+    for measure, words in (("footprint", "physical footprint at arming"), ("current", "resident size at arming"),
+                           ("peak", "its lifetime peak: the size at arming is not observed here")):
+        monkeypatch.setattr(update_generation_facts, "_rss", lambda measure=measure: (300 * 2 ** 20, measure))
+        warm, cold = arm("warm"), arm("cold")
+        assert warm["reason"] == cold["reason"] == "sleep_armed" and (warm["mode"], cold["mode"]) == ("warm", "cold")
+        assert warm["process_memory"] == f"300 MiB ({words})" and "process_memory" not in cold
+    ctx.task_metadata = {"_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "inline_degraded"}}
+    assert "process_memory" not in arm("warm"), "the server's size is not this turn's"
+    ctx.task_metadata = {"_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "worker"}}
+    assert arm("warm")["process_memory"].startswith("300 MiB"), "a turn its own worker carries says its size"
+    ctx.task_metadata = {}
+    for unobserved in ((None, "unobserved"), (1, "a measure nothing names"), ("no number", "current")):
+        monkeypatch.setattr(update_generation_facts, "_rss", lambda sample=unobserved: sample)
+        failed = arm("warm")
+        assert failed["reason"] == "sleep_armed" and "process_memory" not in failed, unobserved
+    monkeypatch.setattr(update_generation_facts, "_rss", lambda: 1 / 0)
+    failed = arm("warm")
+    assert failed["reason"] == "sleep_armed" and "process_memory" not in failed, "a sleep is never refused for it"
+
+
 def test_selectors_are_validated_and_a_ready_source_answers_at_once(tmp_path):
     from ouroboros import model_sleep
     from ouroboros.tools.control_task_results import _await_messages
@@ -1443,7 +1477,11 @@ def test_child_resume_consumes_only_known_answer_and_default_wait_keeps_the_proc
                "request_id": "ordinary-child-selection"}
     ctx._model_sleep, ctx._owner_wait_requested = None, ""
     ctx._child_resumes_before_sleep = {request["request_id"]: (request, "live")}
-    assert '"mode": "warm"' in _await_tool(ctx, senders=["peer-a"])
+    from ouroboros import update_generation_facts
+
+    monkeypatch.setattr(update_generation_facts, "_rss", lambda: (300 * 2 ** 20, "current"))
+    kept = json.loads(_await_tool(ctx, senders=["peer-a"]))  # no mode named: the process stays, and says what it holds
+    assert kept["mode"] == "warm" and kept["kept_process"] and kept["process_memory"] == "300 MiB (resident size at arming)"
     assert ctx._child_resumes_before_sleep
     ctx._model_sleep, ctx._owner_wait_requested = None, ""
 
