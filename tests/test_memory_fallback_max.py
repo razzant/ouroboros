@@ -179,6 +179,37 @@ def test_a_room_whose_pages_a_telling_holds_gives_light_nothing_and_a_withdrawn_
     assert _drafts(tmp_path)[0]["covers"]["member_ids"] == [page]
 
 
+def test_a_telling_homed_elsewhere_that_takes_a_page_during_lights_call_is_a_conflict_and_leaves_no_refusal(
+        tmp_path, monkeypatch, light):
+    """Light folds Main's pages while another focus publishes a telling homed in another room over one of them:
+    Main's head does not move, so the part passes its head check and is refused ``already_held``. Someone held the
+    page first: a conflict, as a seal or a fold in flight is, never a refusal of Light's input. So once the telling
+    is withdrawn the same unchanged pages are folded; a real refusal of the same input still stays refused."""
+    from tests.test_memory_fallback import _receipts
+
+    rooms = shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    store = ChronicleStore(tmp_path)
+    pages = _main_pages(tmp_path)
+    taken = []
+
+    def meanwhile():
+        head = store.room_head("1")
+        told = store.publish_telling(room_id=str(rooms["alpha"]), text="Told from alpha.", author=shared.MIND,
+                                     tellings=[pages[0]])
+        assert told.ok and store.room_head("1") == head  # the page's own room did not move
+        taken.append(told.record["id"])
+
+    run = _run(tmp_path, _Light(PART, during=meanwhile), direct=True, trace=_crowded())
+    assert (run.outcome, run.kind) == ("conflict", "already_held")
+    assert _drafts(tmp_path) == [] and _receipts(tmp_path) == {}
+    assert store.decide(taken[0], False, shared.MIND, "told wrongly").ok
+    again = _run(tmp_path, _Light(PART), direct=True, trace=_crowded())
+    assert again.outcome == "published" and _drafts(tmp_path)[0]["covers"]["member_ids"] == pages
+    # The other direction is the module's own: a refusal of the input leaves its receipt
+    # (tests/test_memory_fallback.py::test_a_refusal_leaves_a_receipt_that_skips_the_same_input_on_the_same_route).
+
+
 def test_a_retold_section_under_a_telling_is_folded_and_out_of_lights_reach_until_the_telling_is_withdrawn(
         tmp_path, monkeypatch, light):
     from ouroboros import memory_fallback as mf

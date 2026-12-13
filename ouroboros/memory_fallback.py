@@ -61,7 +61,9 @@ INDENT = "  "
 # A refusal of these kinds is a fact about this input on this route: paying again changes nothing.
 RECEIPT_KINDS = frozenset({"context_overflow", "output_truncated", "empty_summary", "invalid", "quote_mismatch",
                            "target_missing", "revision_required"})
-CONFLICT_REASONS = frozenset({"revision_conflict", "already_sealed", "already_folded"})  # someone sealed first
+# Someone sealed, folded or stood over it first (a telling homed in another room takes a page without moving this
+# room's head): the input was good and is offered again once it is free, so no refusal is kept for it.
+CONFLICT_REASONS = frozenset({"revision_conflict", "already_sealed", "already_folded", "already_held"})
 
 _PAGE = ("You are a helper drafting one memory page for Ouroboros from the rows below. You are not Ouroboros "
          "and did not live these events: write in the third person and attribute every statement to whoever "
