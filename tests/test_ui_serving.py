@@ -245,6 +245,34 @@ def test_only_builtin_static_files_carry_the_private_revalidation_mark(custom_ui
     assert page.content == (custom_ui / "index.html").read_bytes()
 
 
+def test_ui_modules_ignore_host_mime_associations(tmp_path, monkeypatch):
+    """A Windows .js association of text/plain makes the browser reject the entire module graph."""
+    import mimetypes
+
+    mimetypes.guess_type("app.js")  # initialize the host mappings before patching them
+    for suffix in (".js", ".mjs", ".txt"):
+        monkeypatch.setitem(mimetypes.types_map, suffix, "text/plain")
+    web = tmp_path / "web"
+    web.mkdir()
+    script = web / "app.js"
+    script.write_bytes(b"import './leaf.mjs';")
+    (web / "leaf.mjs").write_bytes(b"export default 1;")
+    (web / "notes.txt").write_bytes(b"plain")
+    with TestClient(_app(ServedUI(tmp_path), tmp_path / "data")) as client:
+        kept = client.get(f"/static/app.js?v={_version(script)}")
+        assert kept.headers["cache-control"] == KEPT
+        for response in (kept, client.get("/static/app.js"), client.head("/onboarding/static/leaf.mjs")):
+            assert response.status_code == 200
+            assert response.headers["content-type"].split(";")[0] == "text/javascript"
+        part = client.get("/static/app.js", headers={"Range": "bytes=0-1"})
+        assert part.status_code == 206 and part.headers["content-type"].startswith("text/javascript")
+        multi = client.get("/static/app.js", headers={"Range": "bytes=0-1,5-6"})
+        assert multi.status_code == 206 and multi.headers["content-type"].startswith("multipart/byteranges")
+        assert client.get("/static/notes.txt").headers["content-type"].startswith("text/plain")
+        assert client.get("/static/missing.js").status_code == 404
+    assert mimetypes.guess_type("app.js")[0] == "text/plain"
+
+
 def test_the_builtin_index_names_every_program_file_by_its_content(tmp_path):
     """One import map with the exact address of every program .js (a prefix key would map an already mapped
     address again and run that module twice) and ``?v=`` on the index's own tags; web/index.html stays as it is."""

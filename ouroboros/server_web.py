@@ -235,7 +235,7 @@ class NoCacheStaticFiles:
     def __init__(self, *, cache_control: bytes = b"no-cache, must-revalidate",
                  versions: ProgramVersions | None = None, **kwargs):
         self._app = StaticFiles(**kwargs)
-        self._cache_control = cache_control
+        self._cache_control = cache_control.decode("ascii")
         self._versions = versions
 
     async def __call__(self, scope, receive, send):
@@ -243,18 +243,21 @@ class NoCacheStaticFiles:
             await self._app(scope, receive, send)
             return
         kept = await self._versions.answer(scope, self._app) if self._versions is not None else None
-        if kept is not None:
-            await kept(scope, receive, send)
-            return
 
-        async def send_with_no_cache(message):
+        async def send_static(message):
             if message["type"] == "http.response.start":
-                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != b"cache-control"]
-                headers.append((b"cache-control", self._cache_control))
-                message = {**message, "headers": headers}
+                headers = MutableHeaders(raw=list(message["headers"]))
+                if kept is None:
+                    headers["Cache-Control"] = self._cache_control
+                # Windows can map .js to text/plain, which browsers reject for modules.
+                # Only label file bodies, leaving errors, 304s and multipart envelopes alone.
+                file_body = message["status"] == 200 or (message["status"] == 206 and "content-range" in headers)
+                if file_body and scope["path"].lower().endswith((".js", ".mjs")):
+                    headers["Content-Type"] = "text/javascript; charset=utf-8"
+                message = {**message, "headers": headers.raw}
             await send(message)
 
-        await self._app(scope, receive, send_with_no_cache)
+        await (kept if kept is not None else self._app)(scope, receive, send_static)
 
 
 def _accepts_gzip(headers: Headers) -> bool:
