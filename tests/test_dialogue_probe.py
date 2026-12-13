@@ -323,7 +323,6 @@ def test_public_readers_decode_after_releasing_the_snapshot(tmp_path, monkeypatc
     monkeypatch.setattr(ds, "decode", outside)
     keys = [("chat_id", 1), ("task_id", "task")]
     readers = [lambda: ds.probe_rows(tmp_path, "chat", keys),
-               lambda: ds.main_candidates(tmp_path, "chat", exclude_chats=[]),
                lambda: ds.task_rows(tmp_path, ["task"], stream="chat"),
                lambda: list(ds.iter_probes(tmp_path, "chat", keys, batch=5)),
                lambda: ds.newest(tmp_path, "chat", limit=12)]

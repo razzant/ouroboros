@@ -1016,6 +1016,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/dialogue_word_index.py" = "D17"  # disposable word postings inside the dialogue store and their job
 "ouroboros/dialogue_retry.py" = "D17"
 "ouroboros/dialogue_import.py" = "D17"
+"ouroboros/dialogue_unpack.py" = "D17"  # a stopped copy's packed progress rows as text again (4 to 3), offline
 "ouroboros/dialogue_positions.py" = "D17"
 "ouroboros/store_switch.py" = "D10"
 "ouroboros/task_results.py" = "D17"
