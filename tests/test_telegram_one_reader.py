@@ -16,7 +16,6 @@ import pytest
 
 from ouroboros import extension_loader
 from ouroboros import telegram_owner_bot as owner
-from ouroboros.gateway import host_service, host_sign_in  # Bind both before any fixture replaces a Host function.
 from tests.test_telegram_proxy import _PACKAGE, _TOKEN, _load
 
 BOT = _TOKEN.split(":", 1)[0]  # 123456, the stand-in bridge's bot
@@ -154,6 +153,7 @@ def test_a_bot_the_bridge_reads_stays_its_own_while_the_connector_asks_for_it(tm
 def test_identity_answers_from_settings_the_one_decider_in_every_process(tmp_path, monkeypatch):
     from starlette.testclient import TestClient
 
+    from ouroboros.gateway import host_service, host_sign_in
 
     assert host_sign_in._authenticated is host_service._authenticated
     async def authenticated(_ctx, token, permission=""):
@@ -178,6 +178,7 @@ def asking_connector(monkeypatch, tmp_path):
     """A connector offering owner_bot_status: it asks before polling; its saved, granted token names bot BOT."""
     from starlette.testclient import TestClient
 
+    from ouroboros.gateway import host_service, host_sign_in
 
     assert host_sign_in._authenticated is host_service._authenticated
     monkeypatch.setattr(owner, "_live_status_route", lambda: True)

@@ -9,7 +9,7 @@ from starlette.testclient import TestClient
 
 from ouroboros import place_guard, places
 from ouroboros import telegram_owner_bot as owner
-from ouroboros.gateway import host_service, host_sign_in  # Bind both before any fixture replaces a Host function.
+from ouroboros.gateway import host_service
 from ouroboros.place_projection import connect_declared_place
 from ouroboros.places_migration import matching_declarations
 from ouroboros.presence_admission import PresenceAdmissionError, admit_presence_turn
@@ -205,6 +205,8 @@ def test_host_ingestion_admits_your_bot_only_through_its_named_exact_place(tmp_p
 
 @pytest.fixture()
 def doors(tmp_path, monkeypatch):
+    from ouroboros.gateway import host_sign_in
+
     assert host_sign_in._authenticated is host_service._authenticated
     who = {"skill": "telegram-bot", "official": True, "checked": []}
 
