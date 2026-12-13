@@ -800,6 +800,30 @@ def test_a_retold_section_under_a_telling_counts_as_folded_and_is_open_again_whe
     assert story_again == story_before and progress(again) == (0, 1, 1)
 
 
+def test_a_storyless_page_never_says_an_account_tells_what_a_telling_holds(tmp_path):
+    """Review wave 1, carbon 4 (the label): a storyless nanny's room page was said to print, for a retold section a
+    telling holds, "told in my story by my account <the telling's id>". It prints no such line: without a story it
+    has no teller to name, keeps the section and a held page with their words, and lists the telling itself."""
+    from tests.test_memory_reading_follows_delivery import read
+    from tests.test_memory_view_day0 import _role
+
+    _install(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "A page of Main.")
+    section = "legacy-b00-r1"
+    ctx = ctx_for(tmp_path, "close001")
+    for n, ident in enumerate((section, page)):
+        read(ctx, call_id=f"r{n}", node_id=ident)
+    told = tell(ctx, text="Old Main and its page, in my words.", over=[section, page])["node_id"]
+    snapshot, _story, room = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert snapshot.room["told"] == [] and "told in my story by" not in room and "my account" not in room
+    assert "Old Main talk." in room and "A page of Main." in room and "Old Main and its page, in my words." in room
+    assert told in {item["id"] for item in snapshot.room["under_parts"]}
+    # With a story the room names the telling as the teller, by its own word.
+    _snapshot, _text, own = story_of(tmp_path)
+    assert f"told in my story by my telling {told};" in own and "by my account" not in own
+
+
 def test_the_storys_line_of_counts_counts_every_acting_telling_and_none_once_they_are_withdrawn(tmp_path):
     from tests.test_memory_reading_follows_delivery import read
 
