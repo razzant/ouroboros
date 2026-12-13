@@ -251,6 +251,7 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
 
     parent, child = socket.socketpair()
     proc = None
+    gated = IS_WINDOWS and isinstance(ctx, SpawnContext)
     try:
         # The transport policy is the spawner's explicit fact, stated to EVERY child: a forked child
         # avoids OS proxy lookup (the fork-safety rule); a spawned or forkserver child keeps the
@@ -262,7 +263,6 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         # Only a child of the start an assisted update owns is told its base; every other starts exactly as before.
-        gated = IS_WINDOWS and isinstance(ctx, SpawnContext)
         options = {"preload_base": preload_base} if preload_base else {}
         if gated:
             proc = ctx.Process(target=_windows_worker_job_entry, args=(worker_main, child, args, options))
@@ -278,7 +278,7 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         parent.setblocking(False)
     except BaseException:
         parent.close()
-        if proc is not None and proc.pid is not None:
+        if gated and proc is not None and proc.pid is not None:
             try:
                 proc.kill()
                 proc.join(timeout=0.5)

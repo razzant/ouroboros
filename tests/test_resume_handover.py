@@ -65,6 +65,7 @@ class _DeadProcess:
 def _stop_boot(monkeypatch, *, returning=False):
     """The application's own stop teardown, then the next generation's boot restore."""
     from supervisor.restart_retention import prepare_restart_returns
+    from supervisor import worker_pool_lifecycle
 
     if returning:  # an acknowledged Restart names what it returns before stopping
         prepare_restart_returns(queue.DRIVE_ROOT, workers.RUNNING, workers.PENDING, transaction_id="tx-1716")
@@ -73,7 +74,7 @@ def _stop_boot(monkeypatch, *, returning=False):
     workers.WORKERS.clear()
     workers.WORKERS[0] = SimpleNamespace(wid=0, proc=process, busy_task_id=next(iter(workers.RUNNING), None),
                                          reaping=False)
-    monkeypatch.setattr(workers, "kill_worker_tree", process.kill)
+    monkeypatch.setattr(worker_pool_lifecycle, "kill_worker_tree", process.kill)
     monkeypatch.setattr(workers, "_kill_survivors", lambda *_slots: None)
     assert workers.kill_workers(force=True, terminal_status="cancelled", result_reason="Server shutdown.",
                                 stop_source="server_shutdown", retain_saved_work=True)
