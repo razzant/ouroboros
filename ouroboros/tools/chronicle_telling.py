@@ -68,6 +68,11 @@ def _parse(over: Any, cite: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, A
         if (ref := named(item)) is not None:
             records.append(ref)
         elif isinstance(item, dict) and set(item) == {"tellings_of"} and isinstance(item["tellings_of"], dict):
+            unknown = sorted(set(item["tellings_of"]) - {"room_id"})
+            if unknown:  # a misspelt or narrowing key is never read as "this task's room, all of it"
+                raise ValueError("No telling was written: tellings_of does not know "
+                                 + ", ".join(repr(key) for key in unknown)
+                                 + "; its form is {tellings_of: {room_id}} (room_id defaults to this task's room)")
             rooms.append(item["tellings_of"].get("room_id"))
         elif isinstance(item, dict) and set(item) <= _SELECTOR and set(item) & {"to", "task_ids", "note_ids"}:
             selectors.append(item)

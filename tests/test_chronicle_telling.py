@@ -260,6 +260,31 @@ def test_a_record_named_in_both_over_and_cite_is_refused_with_its_id_whichever_w
     assert store.holder_of(page) == apart["node_id"] and store.holder_of(other) is None
 
 
+def test_a_misspelt_key_inside_tellings_of_is_an_argument_error_and_never_the_writers_own_room(tmp_path):
+    """``{tellings_of: {room_id}}`` takes a room's unheld records. A key the tool does not know inside it (``room``
+    for ``room_id``, or a field meant to narrow the sweep) was ignored, and the sweep fell on the writer's own room:
+    it is an argument error that names the key, before any room is read. The form as documented, and the empty one
+    that means this task's room, work."""
+    rooms, _rows = _install(tmp_path)
+    alpha, store = str(rooms["alpha"]), ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    a = say(tmp_path, 40, "alpha 0", room=rooms["alpha"])
+    mine, theirs = mind_page(tmp_path, 1, rows[0], rows[0], "Main's page."), mind_page(tmp_path, alpha, a, a, "Alpha's page.")
+    ctx = ctx_for(tmp_path, "close001")
+    for n, record in enumerate(r["id"] for room in ("1", alpha)
+                               for r in store.room_records(room, kinds=("page", "part", "legacy", "telling"))):
+        read(ctx, call_id=f"r{n}", node_id=record)
+    before = journal(tmp_path)
+    for inner, key in (({"room": alpha}, "room"), ({"room_id": alpha, "kinds": ["page"]}, "kinds")):
+        wrong = _chronicle_write(ctx, kind="telling", text="Alpha so far.", over=[{"tellings_of": inner}])
+        assert "TOOL_ARG_ERROR" in wrong and f"tellings_of does not know {key!r}" in wrong and "{tellings_of: {room_id}}" in wrong
+    assert journal(tmp_path) == before and store.holder_of(mine) is None
+    right = tell(ctx, text="Alpha so far.", over=[{"tellings_of": {"room_id": alpha}}])
+    assert right["ok"] and store.holder_of(theirs) == right["node_id"] and store.holder_of(mine) is None
+    here = tell(ctx, text="Main so far.", over=[{"tellings_of": {}}])  # no room named: this task's own
+    assert here["ok"] and store.holder_of(mine) == here["node_id"]
+
+
 def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_are_not(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
