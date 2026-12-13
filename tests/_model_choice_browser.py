@@ -73,7 +73,9 @@ class Provider:
         lists the other works at hand and is no work's own words (``turn_texts`` cuts it off, every row stays whole)."""
         from tests.system_e2e.harness import turn_texts
 
-        markers = re.findall(r"\bROOM_WIRE_[A-Z_]+\b", "\n".join(turn_texts(body)))
+        # A Reply can carry the quoted message as a separate user row after the new words.
+        rows = (row for row in turn_texts(body) if not row.startswith(("[Reply source from ", "[Full source from ")))
+        markers = re.findall(r"\bROOM_WIRE_[A-Z_]+\b", "\n".join(rows))
         return markers[-1] if markers else ""
 
     def models_of(self, marker: str) -> list:
