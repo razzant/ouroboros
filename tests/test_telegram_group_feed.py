@@ -19,6 +19,7 @@ import weakref
 import pytest
 
 from ouroboros import places
+from ouroboros.gateway import host_service, host_sign_in  # Bind both before any fixture replaces a Host function.
 from tests.test_telegram_proxy import _PACKAGE, _load
 
 A = "123456"
@@ -863,7 +864,6 @@ def test_the_http_doors_carry_a_query_revision_and_a_local_server_s_absolute_pat
     from starlette.testclient import TestClient
 
     from ouroboros import telegram_owner_bot
-    from ouroboros.gateway import host_service, host_sign_in
     from tests.test_telegram_api_base_loopback import _BotServer
 
     assert host_sign_in._authenticated is host_service._authenticated
