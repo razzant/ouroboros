@@ -12,7 +12,7 @@ import types
 
 import pytest
 
-from ouroboros import store, store_checkpoint, store_import, store_switch, usage_store
+from ouroboros import store, store_checkpoint, store_connections, store_import, store_switch, usage_store
 from tests.test_store import publish
 
 
@@ -81,18 +81,270 @@ def test_a_thread_that_touches_many_stores_keeps_only_its_recent_handles_open(tm
     with store.open_store(hot, write=False) as txn:
         hot_conn = txn.conn
     seen = []
-    for index in range(3 * store._THREAD_POOL_LIMIT):
+    for index in range(3 * store_connections._THREAD_POOL_LIMIT):
         root = tmp_path / f"child-{index}"
         publish(root)
         with store.open_store(root, write=False) as txn:
             seen.append(txn.conn)
         with store.open_store(hot, write=False) as txn:  # the root store is read between them
             assert txn.conn is hot_conn
-    pool = store._LOCAL_CONNECTIONS.pool
-    assert len(pool.entries) <= store._THREAD_POOL_LIMIT
+    pool = store_connections._LOCAL_CONNECTIONS.owner.pool
+    assert len(pool.entries) <= store_connections._THREAD_POOL_LIMIT
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         seen[0].execute("SELECT 1")  # the least recently used idle handle was closed
     assert seen[-1].execute("SELECT 1").fetchone()[0] == 1 and hot_conn.execute("SELECT 1").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("retire", ["eviction", "identity", "thread_exit"])
+def test_an_idle_close_does_not_stop_an_unrelated_lease_or_look_drained(tmp_path, monkeypatch, retire):
+    """While a retired handle is physically closing, its directory is not safe to move.
+    The close must not make another thread wait for an unrelated SQLite lease."""
+    old = publish(tmp_path / "old")
+    new = publish(tmp_path / "neighbor")
+    monkeypatch.setattr(store_connections, "_THREAD_POOL_LIMIT", 1)
+    closing, release, finished = (threading.Event() for _ in range(3))
+    real_close, victim, seen = store._StoreConnection.close, [], []
+
+    def close(conn):
+        if victim and conn is victim[0]:
+            closing.set()
+            assert release.wait(20)
+        real_close(conn)
+
+    def retire_victim():
+        with store.connection(old, store.TIER_ENFORCED, identity=(1, 1)) as conn:
+            victim.append(conn)
+        if retire != "thread_exit":
+            target = old if retire == "identity" else new
+            with store.connection(target, store.TIER_ENFORCED, identity=(2, 1)) as conn:
+                assert conn is not victim[0]
+                seen.append(conn.execute("SELECT 1").fetchone()[0])
+
+    def check_neighbor():
+        with store.connection(new, store.TIER_ENFORCED) as conn:
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+        with pytest.raises(store.StoreBusy, match="still in use at handoff"):
+            with store.drained_connections_under(old.parent.parent):
+                pytest.fail("the drive looked drained before physical close")
+        if retire == "eviction":
+            with pytest.raises(store.StoreBusy, match="still in use at handoff"):
+                with store.drained_connections_under(new.parent.parent):
+                    pytest.fail("the already probed target was not reserved during eviction")
+        finished.set()
+
+    monkeypatch.setattr(store._StoreConnection, "close", close)
+    retiring, neighbor = threading.Thread(target=retire_victim), threading.Thread(target=check_neighbor)
+    retiring.start()
+    try:
+        assert closing.wait(10)
+        neighbor.start()
+        assert finished.wait(10)
+    finally:
+        release.set()
+        retiring.join(20)
+        if neighbor.ident is not None:
+            neighbor.join(20)
+    assert not retiring.is_alive() and not neighbor.is_alive()
+    assert seen == ([] if retire == "thread_exit" else [1])
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        victim[0].execute("SELECT 1")
+
+
+def test_failed_eviction_releases_target_and_leaves_victim_available(tmp_path, monkeypatch):
+    old, new = publish(tmp_path / "old"), publish(tmp_path / "target")
+    monkeypatch.setattr(store_connections, "_THREAD_POOL_LIMIT", 1)
+    with store.connection(old, store.TIER_ENFORCED) as victim:
+        pass
+    with monkeypatch.context() as patch:
+        def refused_close(conn):
+            assert conn is victim
+            raise OSError("close interrupted")
+
+        patch.setattr(store._StoreConnection, "close", refused_close)
+        with pytest.raises(OSError, match="close interrupted"):
+            with store.connection(new, store.TIER_ENFORCED):
+                pytest.fail("the failed eviction did not stop the requested open")
+        with store.drained_connections_under(new.parent.parent):
+            pass  # an exceptional exit leaves no pending target lease
+        with store.connection(old, store.TIER_ENFORCED) as still_cached:
+            assert still_cached is victim
+
+
+@contextlib.contextmanager
+def _stopped_close(path, target, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    close, failures = store._StoreConnection.close, []
+
+    def paused(conn):
+        if conn is target:
+            entered.set()
+            assert release.wait(20)
+        close(conn)
+
+    def retire():
+        try:
+            store.close_connections(path)
+        except BaseException as exc:
+            failures.append(exc)
+            entered.set()
+
+    monkeypatch.setattr(store._StoreConnection, "close", paused)
+    worker = threading.Thread(target=retire)
+    worker.start()
+    try:
+        assert entered.wait(10) and not failures
+        yield
+    finally:
+        release.set()
+        worker.join(20)
+        assert not worker.is_alive() and not failures
+
+
+def test_pause_retries_when_its_idle_connection_is_closing(tmp_path, monkeypatch):
+    from ouroboros import owner_pause
+    from ouroboros.task_results import stamp_task_result_schema
+
+    root = tmp_path.resolve()
+    path = publish(root, stamp_task_result_schema({"task_id": "root", "status": "running"}))
+    with store.open_store(root, write=False) as txn:
+        target = txn.conn
+    retries = []
+    with contextlib.ExitStack() as closing:
+        closing.enter_context(_stopped_close(path, target, monkeypatch))
+
+        def release_on_retry(delay):
+            assert not retries and delay > 0
+            retries.append(delay)
+            closing.close()
+            assert not owner_pause.read_fence(root, "root")
+
+        monkeypatch.setattr(owner_pause, "time", types.SimpleNamespace(
+            monotonic=lambda: 0.0, time=time.time, sleep=release_on_retry))
+        fence, created = owner_pause.install_fence(root, "root", request_id="pause-during-close")
+    assert len(retries) == 1 and created
+    assert owner_pause.read_fence(root, "root") == fence
+    assert fence["generation"] == 1 and fence["state"] == owner_pause.FENCE_REQUESTED
+
+
+def test_nested_held_state_defers_while_a_move_blocks_its_lease(tmp_path, monkeypatch):
+    from ouroboros import owner_held_state, task_store
+
+    root = tmp_path.resolve()
+    publish(root, {"task_id": "root", "status": "running"})
+    ctx = types.SimpleNamespace(task_id="root", drive_root=root, _open_relays={"r": {"relay_id": "r"}})
+    close_under = store_connections._close_under
+
+    def close_with_nested_write(subtree):
+        # The move has fenced new leases, but hasn't found the active outer lease yet.
+        owner_held_state.persist_held_state(ctx)
+        assert ctx._held_state_dirty is True
+        assert outer.conn.in_transaction and outer.load("root").get("open_relays") is None
+        close_under(subtree)
+
+    with store.open_store(root, write=True) as outer:
+        outer.set_meta("keep_outer_write", True)
+        with monkeypatch.context() as patch:
+            patch.setattr(store_connections, "_close_under", close_with_nested_write)
+            with pytest.raises(store.StoreBusy, match="still in use at handoff") as caught:
+                with store.drained_connections_under(root):
+                    pytest.fail("an active outer write was treated as drained")
+        assert not getattr(caught.value, "rollback_confirmed", False)
+
+    owner_held_state.flush_held_state(ctx)
+    assert ctx._held_state_dirty is False
+    assert task_store.read_document(root, "root")["open_relays"] == ctx._open_relays
+    with store.open_store(root, write=False) as txn:
+        assert txn.meta("keep_outer_write") is True
+
+
+def test_history_thread_cleanup_disposes_other_handles_during_concurrent_close(tmp_path, monkeypatch):
+    old, other = publish(tmp_path / "old"), publish(tmp_path / "other")
+    with contextlib.ExitStack() as concurrent:
+        with store.thread_read_connections():
+            with store.connection(old, store.TIER_ENFORCED) as target:
+                assert target.execute("SELECT 1").fetchone()[0] == 1
+            with store.connection(other, store.TIER_ENFORCED) as neighbor:
+                assert neighbor.execute("SELECT 1").fetchone()[0] == 1
+            concurrent.enter_context(_stopped_close(old, target, monkeypatch))
+        # The history scope exited while the other thread still owns the physical close.
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            neighbor.execute("SELECT 1")
+        with pytest.raises(store.StoreBusy):  # ordinary thread exit doesn't weaken a handoff
+            with store.drained_connections_under(old.parent.parent):
+                pytest.fail("the other close is still in flight")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot rename an open rollback database")
+def test_an_absent_probe_skips_an_idle_close_in_flight_but_refuses_an_active_lease(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    path = publish(tmp_path)
+    moved = path.with_name("old.sqlite")
+    with store.open_store(tmp_path, write=False) as txn:
+        target = txn.conn
+        path.rename(moved)
+        try:
+            with pytest.raises(store.StoreBusy):
+                store.probe(tmp_path)
+        finally:
+            moved.rename(path)
+    path.rename(moved)
+    with _stopped_close(path, target, monkeypatch):
+        assert store.probe(tmp_path) == ("absent", None)
+    assert moved.exists()
+
+
+@pytest.mark.parametrize("door", ["warm-read", "warm-hold", "cold-meta"])
+def test_usage_store_typed_refusal_before_its_transaction(tmp_path, door):
+    usage_store.migrate_from_journal(tmp_path)
+    with usage_store.read(tmp_path):
+        pass
+    if door == "cold-meta":
+        usage_store.forget(tmp_path)
+    with store.drained_connections_under(tmp_path):
+        original = usage_store.hold(tmp_path) if door == "warm-hold" else usage_store.read(tmp_path)
+        with pytest.raises(usage_store.UsageLockUnavailable) as caught:
+            with original:
+                pytest.fail("the ledger must not enter a transaction on a moving drive")
+        assert isinstance(caught.value.__cause__, store.StoreBusy)
+        assert caught.value.reason == "contention" and caught.value.rollback_confirmed is True
+    with usage_store.hold(tmp_path) as txn:
+        txn.set_meta("handoff_test", True)
+
+
+def test_usage_forget_and_uncached_tier_retain_their_contention_reason(tmp_path, monkeypatch):
+    usage_store.migrate_from_journal(tmp_path)
+    path = tmp_path / usage_store.STORE_REL
+    with usage_store.read(tmp_path) as txn:
+        target = txn.conn
+        tier = txn.meta("lock_tier")
+    with _stopped_close(path, target, monkeypatch):
+        # A warm ledger lease hits the marked handle before any transaction starts.
+        with pytest.raises(usage_store.UsageLockUnavailable) as caught:
+            with usage_store.hold(tmp_path):
+                pytest.fail("used a handle that is already closing")
+        assert caught.value.reason == "contention" and caught.value.rollback_confirmed is True
+        # Only the invalidated readiness memo is synthetic; the close and the refusal are real.
+        monkeypatch.setitem(usage_store._READY, str(path), ((-1, -1), tier))
+        for operation, before_transaction in ((usage_store.forget, False), (lambda root: usage_store.store_tier(root, wait_sec=0), True)):
+            with pytest.raises(usage_store.UsageLockUnavailable) as caught:
+                operation(tmp_path)
+            assert isinstance(caught.value.__cause__, store.StoreBusy)
+            assert caught.value.reason == "contention"
+            assert getattr(caught.value, "rollback_confirmed", False) is before_transaction
+    with usage_store.read(tmp_path) as txn:
+        assert txn.meta("import")["status"] == "completed"
+
+
+def test_usage_acquisition_translation_does_not_relabel_a_started_transaction(tmp_path):
+    usage_store.migrate_from_journal(tmp_path)
+    error = store.StoreBusy("failure from a caller that already entered", reason="contention")
+    with pytest.raises(store.StoreBusy) as caught:
+        with usage_store.hold(tmp_path) as txn:
+            txn.set_meta("unfinished", True)
+            raise error
+    assert caught.value is error
+    with usage_store.read(tmp_path) as txn:
+        assert txn.meta("unfinished") is None
 
 
 def test_connection_reuse_keeps_revision_barrier_and_rollback_semantics(tmp_path):
@@ -340,6 +592,122 @@ def test_handoff_refuses_active_transaction_and_succeeds_after_release(tmp_path)
     store.prepare_handoff(path, store.TIER_ENFORCED)
     with store.open_store(tmp_path, write=False) as txn:
         assert txn.meta("kept") is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shares raw descriptors per inode")
+@pytest.mark.parametrize("kind", ["current", "usage"])
+@pytest.mark.parametrize("rollback", [False, True], ids=["committed", "rolled-back"])
+def test_handoff_refusal_reports_the_transaction_not_the_reopen(tmp_path, monkeypatch, kind, rollback):
+    if kind == "current":
+        path = publish(tmp_path)
+        lease = lambda: store.open_store(tmp_path, write=True, service=True)  # noqa: E731
+        export_key, export_value, busy = "phase", store.EXPORTING, store.StoreBusy
+    else:
+        from ouroboros import platform_layer
+
+        monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _: True)
+        usage_store.migrate_from_journal(tmp_path)
+        path = tmp_path / usage_store.STORE_REL
+        lease = lambda: usage_store.hold(tmp_path, exporting=True)  # noqa: E731
+        export_key, export_value, busy = "export", {"status": "pending"}, usage_store.UsageLockUnavailable
+    if rollback:
+        # A transaction starting from an export already in progress owes cleanup even when its own body fails.
+        with lease() as txn:
+            txn.set_meta(export_key, export_value)
+
+    closing, release = threading.Event(), threading.Event()
+    real_prepare, failed_reopen = store.prepare_handoff, []
+    closer = None
+
+    def prepare(target, tier, **kwargs):
+        assert target == path
+        store.close_connections(path)  # real cache drain, with the raw descriptor still borrowed
+        closer.start()
+        assert closing.wait(10)
+        try:
+            return real_prepare(target, tier, **kwargs)
+        except sqlite3.OperationalError as exc:
+            failed_reopen.append(exc)
+            raise
+
+    monkeypatch.setattr(store, "prepare_handoff", prepare)
+    try:
+        with pytest.raises(busy, match="original write failure" if rollback else "raw descriptor is closing") as caught:
+            with lease() as txn:
+                txn.set_meta(export_key, export_value)
+                txn.set_meta("handoff_marker", "retained")
+                reader = store.open_for_read(path)
+                key = reader._key
+                entry = store._INODES[key]
+                handle = entry.files[0]
+
+                class PausedHandle:
+                    def __getattr__(self, name):
+                        return getattr(handle, name)
+
+                    def close(self):
+                        closing.set()
+                        assert release.wait(10)
+                        handle.close()
+
+                entry.files[0] = PausedHandle()
+                closer = threading.Thread(target=reader.close)
+                if rollback:
+                    raise sqlite3.OperationalError("database is locked: original write failure")
+    finally:
+        release.set()
+        if closer is not None:
+            if closer.ident is None:
+                reader.close()
+            else:
+                closer.join(10)
+            assert not closer.is_alive()
+    assert len(failed_reopen) == 1 and failed_reopen[0].rollback_confirmed is True
+    assert caught.value.reason == "contention" and caught.value.rollback_confirmed is rollback
+    # Never infer the first write's fate from a refused second connection.
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key='handoff_marker'").fetchone()
+    if rollback:
+        assert row is None
+    else:
+        assert json.loads(row[0]) == "retained"
+
+
+@pytest.mark.parametrize("kind", ["current", "usage"])
+def test_committed_handoff_refusal_reacquiring_name_lock(tmp_path, monkeypatch, kind):
+    if kind == "current":
+        path = publish(tmp_path, tier=store.TIER_NAME)
+        owner, name, busy = store, "name_lock", store.StoreBusy
+        lease = lambda: store.open_store(tmp_path, write=True, service=True)  # noqa: E731
+        export_key, export_value = "phase", store.EXPORTING
+    else:
+        from ouroboros import platform_layer
+
+        monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _: False)
+        usage_store.migrate_from_journal(tmp_path)
+        path = tmp_path / usage_store.STORE_REL
+        owner, name, busy = usage_store, "_named_lock", usage_store.UsageLockUnavailable
+        lease = lambda: usage_store.hold(tmp_path, exporting=True)  # noqa: E731
+        export_key, export_value = "export", {"status": "pending"}
+    acquire = getattr(owner, name)
+    refused = busy("fixture: name re-acquisition refused", reason="contention")
+    refused.rollback_confirmed = True  # local fact: this acquisition entered no new transaction
+    written = False
+
+    def name_lock(*args, **kwargs):
+        if written:
+            raise refused
+        return acquire(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, name_lock)
+    with pytest.raises(busy, match="name re-acquisition refused") as caught:
+        with lease() as txn:
+            txn.set_meta(export_key, export_value)
+            txn.set_meta("handoff_marker", "retained")
+            written = True
+    assert caught.value is refused and caught.value.rollback_confirmed is False
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert json.loads(conn.execute("SELECT value FROM meta WHERE key='handoff_marker'").fetchone()[0]) == "retained"
 
 
 @pytest.mark.parametrize("spelling", ["real", "linked"])
@@ -647,6 +1015,42 @@ def test_a_retier_in_place_never_leaves_the_old_tier_kept_for_its_file(tmp_path,
             assert conn.execute("SELECT count(*) FROM dialogue").fetchone()[0] == 1
     assert leased == [after, after]
     assert len(reads) == (0 if finish == "commits" else 2)
+
+
+def test_a_move_fence_refuses_first_touch_before_it_can_create_the_store(tmp_path):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    with store.drained_connections_under(drive):
+        with pytest.raises(store.StoreBusy, match="directory is being moved"):
+            with store.open_store(drive, write=True):
+                pytest.fail("first touch entered the moving drive")
+        assert not store.store_path(drive).exists() and not (drive / "state").exists()
+    with store.open_store(drive, write=True) as txn:
+        txn.set_meta("written_after_move_failed", True)
+    with store.open_store(drive, write=False) as txn:
+        assert txn.meta("written_after_move_failed") is True
+
+
+def test_a_first_touch_already_building_keeps_the_drive_until_it_publishes(tmp_path, monkeypatch):
+    drive = tmp_path / "drive"
+    real = store_import.ensure_current_store
+    building = []
+
+    def importing(root, **kwargs):
+        if root == drive:
+            assert not store.store_path(drive).exists()
+            with pytest.raises(store.StoreBusy, match="still has a first-touch import"):
+                with store.drained_connections_under(drive):
+                    pytest.fail("absent SQLite was mistaken for absent first-touch ownership")
+            building.append(root)
+        return real(root, **kwargs)
+
+    monkeypatch.setattr(store_import, "ensure_current_store", importing)
+    with store.open_store(drive, write=True) as txn:
+        txn.set_meta("kept", True)
+    assert building == [drive]
+    with store.drained_connections_under(drive):
+        assert store.store_path(drive).exists()
 
 
 def test_a_released_drive_moves_and_the_files_that_take_its_path_bring_their_own_tier(tmp_path, monkeypatch):

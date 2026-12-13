@@ -170,9 +170,61 @@ def test_disabled_settled_restart_hold_is_retired_once_through_audited_scheduler
     assert not pending
     assert [(c['phase'], c['result']) for c in calls] == [('intent', 'intended'), ('outcome', 'eligibility_restored')]
     assert calls[0]['before']['followup_hold'] == before['followup_hold']
-    assert registered['id'] not in scan_policy(root, store.load_schedule_store(root))
+    assert scan_policy(root, store.load_schedule_store(root)) == ({}, False, set())
     queue.check_scheduled_tasks()
     assert len(calls) == 2
+
+
+def test_policy_change_is_decided_after_a_new_origin_stop(world, monkeypatch):
+    from supervisor import queue, queue_schedules as schedules, schedule_occurrence
+    from tests.test_g1_followup_policy import ORIGIN, register, stop
+
+    _, root, pending = world
+    register(world)
+    data = schedules.load_schedule_store(root)
+    [record] = data["tasks"]
+    record["trigger"]["run_at"] = "2099-01-01T00:00:00+00:00"
+    record["followup_hold"] = {"hold_id": "old", "reason": "origin_stopped", "controls": {"restart": "r1"}}
+    schedules._write_scheduled_tasks(data, root)
+    prepare = schedule_occurrence.prepare_receipts
+
+    def stop_after_scan(*args, **kwargs):
+        assert not queue._queue_lock._is_owned()
+        stop(root)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(schedule_occurrence, "prepare_receipts", stop_after_scan)
+    queue.check_scheduled_tasks()
+    [after] = schedules.load_schedule_store(root)["tasks"]
+    assert set(after["followup_hold"]["controls"]) == {f"stop:{ORIGIN}"}
+    assert not pending and "occurrence" not in after
+
+
+def test_changed_signed_origin_does_not_persist_a_stale_release(world, monkeypatch):
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue, queue_schedules as schedules, schedule_occurrence
+    from tests.test_g1_followup_policy import ORIGIN, register
+
+    _, root, pending = world
+    register(world)
+    data = schedules.load_schedule_store(root)
+    [record] = data["tasks"]
+    record["followup_hold"] = {"hold_id": "old", "reason": "origin_stopped", "controls": {"restart": "r1"}}
+    schedules._write_scheduled_tasks(data, root)
+    prepare = schedule_occurrence.prepare_receipts
+
+    with monkeypatch.context() as scoped:
+        def replace_origin(*args, **kwargs):
+            write_task_result(root, ORIGIN, "cancelled", followup_stop={"control_id": "new-stop"})
+            return prepare(*args, **kwargs)
+
+        scoped.setattr(schedule_occurrence, "prepare_receipts", replace_origin)
+        queue.check_scheduled_tasks()
+    assert not pending and schedules.load_schedule_store(root)["tasks"] == [record]
+    queue.check_scheduled_tasks()
+    [after] = schedules.load_schedule_store(root)["tasks"]
+    assert after["followup_hold"]["controls"] == {f"stop:{ORIGIN}": "new-stop"}
+    assert not pending and "occurrence" not in after
 
 
 def test_retirement_audit_failure_keeps_restart_and_owed_occurrence(world, monkeypatch):

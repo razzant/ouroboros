@@ -279,17 +279,18 @@ download, a file or folder copy) can hold an older state (newer commits stay in
 its `-wal`), be torn by a checkpoint running meanwhile, or fail to open when a
 folder copy pairs the file with a `-wal` taken at another moment; an exact copy
 comes from a stopped Ouroboros, whose last close checkpoints the log into the
-file. The connection, tier,
-file-identity and transaction core is `ouroboros/store.py`, shared with the
-current-facts store; `usage_store` keeps the money error vocabulary over it.
+file. `store.py` supplies connection, tier, identity and transaction mechanics.
+A busy usage lease entry confirms non-entry (`UsageLockUnavailable`). A handoff
+refusal after COMMIT never confirms rollback; failed writes keep their error.
 
-Ordinary transactions lease one lazy connection per process, file and thread.
-Durability pragmas run at connection open; acquisition and commit waits retain
-their existing per-operation budgets. Returning a lease leaves no transaction
-open. Thread exit, fork, file replacement, export and a folder's move
-(`close_connections_under`, each process its own) release cached handles;
-the raw descriptor follows the last connection. Fork callers must be outside
-transactions. Export/retire closes all idle handles and leaves DELETE mode
+Each thread lazily leases cached handles (`store_connections`); open sets
+durability pragmas. Acquisition and commit keep their budgets; return rolls
+back any remaining transaction. Eviction and retiering reserve the target
+before closing off-lock. Moves refuse active or closing handles; ordinary
+thread cleanup leaves an in-flight close to its owner. POSIX raw descriptors
+close off-lock while excluding same-inode SQLite opens. Fork waits outside
+transactions for both kinds of close.
+Export/retire closes all idle handles and leaves DELETE mode
 after checkpointing, before a rename; an active lease refuses handoff with the
 usual busy outcome. Any switch that retains a store while changing to an older
 SQLite runtime must also call `store.prepare_handoff` after quiescing writers.

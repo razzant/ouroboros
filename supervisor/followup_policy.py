@@ -25,6 +25,7 @@ import uuid
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
 
 from supervisor.cancel_publication import PEER_CANCEL_SOURCE
 
@@ -137,38 +138,54 @@ def resolve_relation(root, origin, kind, *, declared_by):
     return relation
 
 
-def policy_view(root, data, record):
+def policy_view(root, data, record, *, read_result=None):
     """Pure current projection; callers that authorize starts hold control locks.
 
-    A read that met confirmed store contention also says ``busy``: the same
-    unavailable wait, which ``refresh_policy`` neither persists nor audits."""
-    from ouroboros.cancel_intents import active_intent, _validated_single_cancel_target
+    A busy or changed prepared read is a deferral, not a restriction to persist.
+    Only result bodies may be supplied by the caller; Stop, Pause and Restart
+    are read here, under the same control guard as before when deciding effects."""
+    from ouroboros.cancel_intents import active_intents, _validated_single_cancel_target
     from ouroboros.owner_pause import read_fence, fence_closed
     from ouroboros.task_results import load_task_result, _TRULY_TERMINAL_STATUSES
     from ouroboros.deadline_utils import parse_deadline_ts
-    from supervisor.schedule_occurrence import contention
+    from supervisor.schedule_occurrence import ReceiptChanged, contention
     import datetime
 
     kind = relation_kind(record)
     if kind == "independent":
         return {"relation": kind, "controls": {}, "wait": ""}
     controls, wait, busy = {}, "", False
-    released = record.get("followup_released") or {}
+    released = record.get("followup_released")
+    released = released if isinstance(released, dict) else {}
+    bodies, stale = {}, False
+
+    def read(tid):
+        nonlocal stale
+        if tid not in bodies:
+            try:
+                bodies[tid] = (read_result(tid) if read_result else load_task_result(root, tid, strict=True)) or None
+            except ReceiptChanged:
+                stale = True  # the retry resolver may wrap the exception
+                raise
+        return bodies[tid]
+
     try:
         from ouroboros.delegate_recovery import owner_restart_in_progress, pending_owner_restart
         if owner_restart_in_progress(root) or pending_owner_restart(root):
             wait = "owner_restart_in_progress"
         origin = origin_of(record)
         origin_ids = set(origin.values()) - {""}
-        control_ids = origin_ids | {_validated_single_cancel_target(root, tid) for tid in origin_ids}
+        reader = SimpleNamespace(load=read)
+        control_ids = origin_ids | {_validated_single_cancel_target(root, tid, txn=reader) for tid in origin_ids}
+        intents = active_intents(root, strict=True) if control_ids else {}
         for tid in sorted(control_ids):
-            row = load_task_result(pathlib.Path(root), tid, strict=True)
+            row = read(tid)
             # A published row outlives its collected origin (no recorded Stop
             # there); an unreadable origin still raises as unknown authority.
             if not row and not (kind == "unknown" and legacy_unrecorded(record)):
                 raise ValueError("followup_origin_unavailable")
             row = row or {}
-            intent = active_intent(root, tid, strict=True) or {}
+            intent = intents.get(str(tid).strip()) or {}
             stop = intent.get("followup_stop") or row.get("followup_stop") or {}
             if not stop:
                 old = intent or row.get("cancel_origin") or {}
@@ -179,7 +196,7 @@ def policy_view(root, data, record):
         root_id = str(origin.get("root_task_id") or "")
         fence = read_fence(root, root_id) if root_id else {}
         if fence_closed(fence):
-            root_row = load_task_result(pathlib.Path(root), root_id, strict=True) or {}
+            root_row = read(root_id) or {}
             pause_key = "pause:" + root_id
             if root_row.get("status") in _TRULY_TERMINAL_STATUSES:
                 # The old tree stays closed. Restore selects this schedule's
@@ -201,11 +218,11 @@ def policy_view(root, data, record):
                 wait = "work_deadline_passed"
             fired_id = record.get("last_task_id")
             if fired_id:
-                fired = load_task_result(pathlib.Path(root), fired_id, strict=True) or {}
+                fired = read(fired_id) or {}
                 if fired.get("status") not in {"completed", "cancelled", "failed"} and not bound_task(fired, record):
                     wait = "pending_binding_unavailable"
     except Exception as exc:
-        wait, busy = "followup_authority_unavailable", contention(exc)
+        wait, busy = "followup_authority_unavailable", stale or contention(exc)
     controls = {key: value for key, value in controls.items() if released.get(key) != value}
     # An unrecorded (published) relationship is held only by an actual control;
     # its release then needs the relationship decision like any unknown one.
@@ -221,8 +238,9 @@ def policy_view(root, data, record):
 
 
 def _hold_id(record, controls):
+    relation = record.get("followup_relation")
     identity = {"schedule_id": record.get("id"), "controls": controls, "relation": relation_kind(record),
-                "revision": (record.get("followup_relation") or {}).get("revision")}
+                "revision": relation.get("revision") if isinstance(relation, dict) else None}
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -235,9 +253,10 @@ def current_hold(record):
     the old combined hold cannot release the reclassified one.
     """
     hold = record.get("followup_hold")
-    if not isinstance(hold, dict) or "restart" not in (hold.get("controls") or {}):
+    controls = hold.get("controls") if isinstance(hold, dict) else None
+    if not isinstance(controls, dict) or "restart" not in controls:
         return hold
-    controls = {k: v for k, v in hold["controls"].items() if k != "restart"}
+    controls = {k: v for k, v in controls.items() if k != "restart"}
     return {**hold, "controls": controls, "hold_id": _hold_id(record, controls)} if controls else None
 
 
@@ -268,7 +287,7 @@ def observed_store(root, data):
     return out
 
 
-def scan_policy(root, snapshot):
+def scan_policy(root, snapshot, *, read_result=None, now=None):
     """Off-Q observations of rows that can act or still bind an admitted task.
 
     Pre-occurrence one-shots can retain an unstarted last_task_id: that live
@@ -276,34 +295,94 @@ def scan_policy(root, snapshot):
     Settled historical ids need only their typed status, never their origins,
     except rows with an unretired Restart control. Those already in this finite
     schedule snapshot join the ordinary audited refresh once, including disabled
-    rows; no task-history scan or GET-side migration is needed.
+    rows; no task-history scan or GET-side migration is needed. Return pending
+    signed-read recoveries by row index, so a second duty sharing an id keeps
+    its own binding.
     """
     from ouroboros.store import StoreError, acquisition_budget
     from ouroboros.task_store import task_versions
     from ouroboros.task_status import SETTLED_STATUSES
+    from supervisor.schedule_lifecycle import needs_skill_adoption
+    from supervisor.schedule_occurrence import contention
+    from supervisor.schedule_time import firing_point, parse_schedule_time, timezone_for_schedule
 
-    rows = [row for row in snapshot.get("tasks") or [] if isinstance(row, dict)]
-    try:
-        with acquisition_budget(0):  # optional legacy inventory must not stall the active rows
-            versions = task_versions(root, [row["last_task_id"] for row in rows
-                                           if row.get("last_task_id") and not row.get("enabled", True)
-                                           and not isinstance(row.get("occurrence"), dict)])
-    except StoreError:
-        versions = {}  # unknown legacy bindings wait for the next scan
-    live = {tid for tid, (_seq, status, _owes) in versions.items() if status not in SETTLED_STATUSES}
-    return {str(row.get("id") or ""): (row, policy_view(root, snapshot, row)) for row in rows
-            if row.get("enabled", True) or isinstance(row.get("occurrence"), dict)
-            or row.get("delete_requested_at") or row.get("last_task_id") in live
-            or "restart" in ((row.get("followup_hold") or {}).get("controls") or {})}
+    rows = snapshot["tasks"]
+    legacy, previews = set(), {}
+    for i, row in enumerate(rows):
+        tid = str(row.get("last_task_id") or "")
+        if not tid or isinstance(row.get("occurrence"), dict):
+            continue
+        if not row.get("enabled", True):
+            legacy.add(tid)
+        elif (now is not None and row.get("next_run_at") and relation_kind(row) == "independent"
+              and not (row.get("delete_requested_at") or row.get("followup_wait")
+                       or row.get("followup_hold") or needs_skill_adoption(row))
+              and firing_point(row, now) is None):
+            previews[i] = tid
+    versions, deferred, recover = {}, set(), set()
+    unknown = False
+    if legacy or previews:
+        try:
+            with acquisition_budget(0):  # optional observations must not stall active rows
+                versions = task_versions(root, legacy | set(previews.values()))
+        except StoreError as exc:
+            # Contention defers these optional bindings. On other failures, a fresh
+            # signed read can still distinguish a live binding from an outcome preview.
+            future = deferred if contention(exc) else recover
+            for i in previews:
+                row = rows[i]
+                trigger = row.get("trigger")
+                kind = trigger.get("type") if isinstance(trigger, dict) else None
+                if str(kind or "cron").strip().lower() == "cron":
+                    due = parse_schedule_time(row["next_run_at"], timezone_for_schedule(row))
+                    if due is not None and due.timestamp() > now.timestamp():
+                        future.add(i)
+            unknown = bool(legacy or future)
+    settled = {tid for tid, (_seq, status, _owes) in versions.items() if status in SETTLED_STATUSES}
+    live = legacy & (versions.keys() - settled)
+    # Outcome previews are still signed and checked before publication, independent of
+    # whether binding work is unnecessary (settled) or deferred (inventory busy).
+    previews_only = deferred | {i for i, tid in previews.items() if tid in settled}
+    with acquisition_budget(0):
+        views = {i: policy_view(root, snapshot, row, read_result=read_result) for i, row in enumerate(rows)
+                 if i not in previews_only and (row.get("enabled", True) or isinstance(row.get("occurrence"), dict)
+                 or row.get("delete_requested_at") or str(row.get("last_task_id") or "") in live
+                 or current_hold(row) != row.get("followup_hold"))}
+    return views, unknown or bool(live), recover
 
 
-def refresh_policy(root, data, record, *, observed=None):
+def confirm_policy_result(reads, tid):
+    """Reuse a signed body; defer an unanswered preparation, not a strict absence check.
+
+    Absence/quarantine and a receipt just rewritten by binding repair still need
+    the usual strict read; neither is a failed preparation."""
+    from ouroboros.task_results import load_task_result
+    from supervisor.schedule_occurrence import ReceiptChanged, _read_back
+
+    if tid in reads.errors:
+        raise reads.errors[tid]
+    if tid not in reads.rows:
+        raise ReceiptChanged(tid)
+    if reads.stamps.get(tid) is not None:
+        return _read_back(tid, reads=reads)
+    return load_task_result(reads.root, tid, strict=True)
+
+
+def restriction_change(record, view):
+    """The proposed effective hold and whether it would change the durable restriction."""
+    hold = view.get("hold") or current_hold(record)
+    changed = not view.get("busy") and (record.get("followup_hold") != hold
+                                        or record.get("followup_wait", "") != view["wait"])
+    return hold, changed
+
+
+def refresh_policy(root, data, record, *, read_result=None):
     """Persist restrictions only through the table producer's audited write seam."""
     from supervisor import queue_schedules as store
 
-    view = policy_view(root, data, record) if observed is None else observed
-    hold = view.get("hold") or current_hold(record)
-    if view.get("busy") or record.get("followup_hold") == hold and record.get("followup_wait", "") == view["wait"]:
+    view = policy_view(root, data, record, read_result=read_result)
+    hold, changed = restriction_change(record, view)
+    if not changed:
         return view  # contention is not a restriction to persist: no write, no audit flap
     before = copy.deepcopy(record)
     after = {**record, "followup_wait": view["wait"]}
@@ -312,8 +391,8 @@ def refresh_policy(root, data, record, *, observed=None):
         after["followup_hold"] = hold
     audit = dict(drive_root=pathlib.Path(root), operation_id=uuid.uuid4().hex, actor="host",
                  task_id="", action="hold", schedule_id=str(record["id"]),
-                 reason=hold["reason"] if hold else view["wait"] or (
-                     "restart_history" if "restart" in ((before.get("followup_hold") or {}).get("controls") or {}) else ""))
+                 reason=hold.get("reason", "") if isinstance(hold, dict) and hold else view["wait"] or (
+                     "restart_history" if current_hold(before) != before.get("followup_hold") else ""))
     if not store._audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
         raise store.ScheduleRefused("audit_unavailable", "follow-up restriction audit unavailable; dispatch remains blocked")
     record.clear()
