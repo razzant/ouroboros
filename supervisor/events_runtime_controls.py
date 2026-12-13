@@ -128,9 +128,8 @@ def _handle_promote_to_stable(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 def _handle_free_storage(evt: Dict[str, Any], ctx: Any) -> None:
-    """The mind's Storage -> Free (``free_storage``, owner Q3 = A): the same preview and run the owner's
-    press makes, through the server's one Free owner with the supervisor's probes; its receipt is the
-    ``storage_free`` job row the tool reads, and the outcome is told to the owner in Main as a system row."""
+    """Route ``free_storage`` through the Dashboard's Free owner and probes. The tool reads its own
+    request receipt; only new previews and runs attempt a Main notice on settlement."""
     from ouroboros import storage_free
     from ouroboros.config import REPO_DIR
 
@@ -146,7 +145,7 @@ def _handle_free_storage(evt: Dict[str, Any], ctx: Any) -> None:
             ctx.send_with_budget(int(st["owner_chat_id"]), text, role="system", system_type="storage_free_notice")
 
     storage_free.free.request(ctx.DRIVE_ROOT, REPO_DIR, actor=actor, request_id=request_id,
-                              dry_run=bool(evt.get("dry_run")), notify=notify)
+                              dry_run=bool(evt.get("dry_run")), notify=notify, selection=evt.get("selection"))
 
 
 def _handle_cancel_task(evt: Dict[str, Any], ctx: Any) -> None:

@@ -205,28 +205,42 @@ def _free_bytes(root: pathlib.Path) -> Optional[int]:
 
 
 REQUEST_JOB = "storage_free"  # the mind's last Free request and its receipt (``FreeSpace.request``), a job row
+REQUEST_PAGE_SIZE = 30
 NOT_STARTED = "The system could not start it now; try again."  # no thread under resource pressure (``start_failed``)
 
 
-def maintenance_jobs_receipt(root: pathlib.Path) -> Dict[str, Any]:
-    """The receipt of the last request the mind made (``{}`` when none, or when the store cannot be read)."""
-    from ouroboros import maintenance_jobs
+_REQUEST_RECEIPTS = "storage_free:request_receipts"
+_REQUEST_RECEIPT_LIMIT = 16  # a bounded reply window, not a durable history or replay protection
+
+
+def request_receipt(root: pathlib.Path, request_id: str) -> Dict[str, Any]:
+    """Read this request's reply, not whichever request last settled."""
+    from ouroboros import maintenance_jobs, store
 
     try:
-        return maintenance_jobs.job(root, REQUEST_JOB) or {}
+        with store.open_store(root, write=False) as txn:
+            recent = txn.meta(_REQUEST_RECEIPTS) or []
+            for row in reversed(recent):
+                if row["request_id"] == request_id:
+                    return row
+            latest = txn.meta(maintenance_jobs.PREFIX + REQUEST_JOB) or {}
+        return latest if latest.get("request_id") == request_id else {}
     except Exception:
         return {}
 
 
-def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any]) -> None:
+def _write_receipt(root: pathlib.Path, receipt: Dict[str, Any], *, page_only: bool = False) -> None:
     from ouroboros import maintenance_jobs, store
 
     try:
         with store.open_store(root, write=True) as txn:
-            previous = txn.meta(maintenance_jobs.PREFIX + REQUEST_JOB)
-            if isinstance(previous, dict):  # one request, one receipt: the previous one is history (events.jsonl)
-                maintenance_jobs.forget_in(txn, REQUEST_JOB, *previous)
-            maintenance_jobs.record_in(txn, REQUEST_JOB, **receipt)
+            recent = txn.meta(_REQUEST_RECEIPTS) or []
+            txn.set_meta(_REQUEST_RECEIPTS, [*recent[-(_REQUEST_RECEIPT_LIMIT - 1):], receipt])
+            if not page_only:
+                previous = txn.meta(maintenance_jobs.PREFIX + REQUEST_JOB)
+                if isinstance(previous, dict):
+                    maintenance_jobs.forget_in(txn, REQUEST_JOB, *previous)
+                maintenance_jobs.record_in(txn, REQUEST_JOB, **receipt)
     except Exception:
         log.warning("storage_free receipt not recorded", exc_info=True)
 
@@ -502,7 +516,7 @@ class FreeSpace:
         return {"started": True, "reason": ""}
 
     def start(self, data_root: Any, repo_dir: Any, plan_id: Any, groups: Any, items: Any = None, manual: Any = None,
-              accept_loss: Any = False, version: Any = None) -> Dict[str, Any]:
+              accept_loss: Any = False, version: Any = None, *, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Free the previewed objects under PLAN_ID: exact ITEMS of the pool, whole GROUPS, or the exact
         MANUAL discards with ACCEPT_LOSS exactly true, read under VERSION (``_exact_manual``):
         ``{"started": bool, "reason": str}``. Any bad id refuses the whole request before any effect."""
@@ -529,11 +543,11 @@ class FreeSpace:
                           if any(item.key in selected for item in group["candidates"])]
             elif not chosen or any(group not in known for group in chosen):
                 return {"started": False, "reason": "unknown_group" if chosen else "nothing_selected"}
-            return self._launch(sum(sum(1 for item in group["candidates"] if selected is None or item.key in selected)
-                                    for group in self._plan["groups"] if group["id"] in chosen),
-                                pathlib.Path(data_root), self._plan, chosen, selected)
+            total = len(selected) if selected is not None else sum(
+                len(group["candidates"]) for group in self._plan["groups"] if group["id"] in chosen)
+            return self._launch(total, pathlib.Path(data_root), self._plan, chosen, selected, request=request)
 
-    def _launch(self, total: int, *run: Any) -> Dict[str, Any]:
+    def _launch(self, total: int, *run: Any, request: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Start the run under the admission lock, unless the server stopped or the generation closed while the
         selection was checked (the census named the admission meanwhile, and nothing starts after Stop), or the
         owner's Stop reached the listing whose request asks for this run (#3991): that Stop is not cleared here."""
@@ -541,7 +555,11 @@ class FreeSpace:
             return {"started": False, "reason": "busy"}
         if self._thread is threading.current_thread() and self._cancel.is_set():
             return {"started": False, "reason": "stopped"}
+        previous = self._request
+        if request is not None:
+            self._request = request  # publish the actor and exact choice before the worker can finish
         if not self._go("running", self._free, run, total):
+            self._request = previous
             return {"started": False, "reason": "start_failed"}  # the plan stands; nothing was touched
         return {"started": True, "reason": ""}
 
@@ -584,24 +602,38 @@ class FreeSpace:
     # ---- the mind's request (owner Q3 = A, 05.11.2026) --------------------------------------
 
     def request(self, data_root: Any, repo_dir: Any, *, actor: str, request_id: str,
-                dry_run: bool = False, notify: Optional[Callable[[str], Any]] = None) -> Dict[str, Any]:
-        """The same Free the owner presses, asked by the mind (``free_storage``): one preview with the same
-        probes, then a run of the ordinary pool (every work folder, working copy and declared temporary
-        environment the retirers' proofs offer), never waiting for sizes; a ``dry_run`` stops after the
-        preview. The owner's Keep and every retirer proof hold exactly as for the owner. Its receipt is the
-        ``storage_free`` job row (``request_id``, ``actor``, the preview's pool and exclusions, the run's
-        outcome) and ``notify`` is told one sentence for Main when it ends. Refused while a listing, a count or
-        a run is under way (``busy``) or when no thread can start (``start_failed``), the receipt saying so, and for
-        a request id already answered."""
+                dry_run: bool = False, notify: Optional[Callable[[str], Any]] = None, selection: Any = None) -> Dict[str, Any]:
+        """Free the ordinary pool after listing, or use the held preview for an exact run or a passive pool page.
+        Only the exact-item path takes a selection; it never refreshes the preview or falls back to the bulk run.
+        Each request records its receipt; only a new preview or a run attempts a Main notice at settlement."""
         root = pathlib.Path(data_root)
-        if maintenance_jobs_receipt(root).get("request_id") == request_id:
+        if request_receipt(root, request_id):
             return {"started": False, "reason": "duplicate"}
-        refusal = self._begin(root, pathlib.Path(repo_dir), {"request_id": request_id, "actor": actor, "dry_run": bool(dry_run),
-                                                              "notify": notify, "requested_at": utc_now_iso()})
+        request = {"request_id": request_id, "actor": actor, "dry_run": bool(dry_run), "requested_at": utc_now_iso()}
+        if selection is None or selection == {}:
+            refusal = self._begin(root, pathlib.Path(repo_dir), {**request, "notify": notify})
+        elif not isinstance(selection, dict):
+            refusal = "bad_selection"
+        elif not isinstance(selection.get("plan"), str) or not selection["plan"]:
+            refusal = "preview_required"
+        elif dry_run and "cursor" in selection and not selection.get("version"):
+            refusal = "view_changed"
+        elif dry_run and selection.keys() <= {"plan", "cursor", "version"}:
+            listed = self.items(root, selection["plan"], "pool", selection.get("cursor", 0), REQUEST_PAGE_SIZE,
+                                selection.get("version"))
+            refusal = listed.get("error", "")
+            if not refusal:
+                _write_receipt(root, {**request, "state": "done", "preview_page": listed, "finished_at": utc_now_iso()},
+                               page_only=True)
+                return {"started": False, "reason": ""}  # page only: no worker or notice
+        elif not dry_run and selection.keys() == {"plan", "items"} and selection["items"] is not None:
+            refusal = self.start(root, repo_dir, selection["plan"], None, items=selection["items"],
+                                 request={**request, **selection, "notify": notify})["reason"]
+        else:
+            refusal = "bad_selection"
         if not refusal:
             return {"started": True, "reason": ""}
-        _write_receipt(root, {"request_id": request_id, "actor": actor, "state": "failed", "refusal": refusal,
-                              "requested_at": utc_now_iso()})
+        _write_receipt(root, {**request, "state": "failed", "refusal": refusal}, page_only=bool(dry_run and selection))
         return {"started": False, "reason": refusal}
 
     def _continue_request(self, root: pathlib.Path, repo_dir: pathlib.Path, plan: Optional[Dict[str, Any]]) -> None:
@@ -616,7 +648,8 @@ class FreeSpace:
             return
         summary = {"pool": pool(plan), "groups": [group_view(group) for group in plan["groups"]]}
         if request["dry_run"]:
-            self._finish_request(root, {"state": "done", "preview": summary})
+            self._finish_request(root, {"state": "done", "preview": summary,
+                                        "preview_page": page(plan, "pool", None, 0, REQUEST_PAGE_SIZE)})
             return
         items = sorted(ordinary_ids(plan))
         with self._lock:

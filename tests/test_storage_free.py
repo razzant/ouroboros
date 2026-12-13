@@ -1743,6 +1743,14 @@ def test_leftover_groups_offer_only_proven_leftovers_and_the_run_frees_exactly_t
     requested = []
     monkeypatch.setattr(maintenance.child, "request", lambda **asked: requested.append(asked))
 
+    # The Dashboard may select these owner-only groups, but the mind's exact
+    # path must refuse even a currently offered item in one of them.
+    assert owner.request(root, repo, actor="mind:test", request_id="owner-only",
+                         selection={"plan": view["plan"], "items": ["checkout:orphan"]}) == {
+        "started": False, "reason": "not_offered",
+    }
+    assert checkouts["orphan"].is_dir() and not requested
+
     view = _run(owner, root, tmp_path, groups=LEFTOVER_GROUPS)
     assert view["state"] == "done" and view["run"]["kept"] == []
     assert requested and all(asked == {"lane": "trash"} for asked in requested), "the seat home's move asks the trash lane"

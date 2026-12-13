@@ -7,7 +7,8 @@ Storage -> Free uses: the request goes to the server as a control event, the ser
 (``storage_free.FreeSpace.request``) previews with the supervisor's liveness probe and interlock, runs the
 retirers with the retention wait at zero over exactly the previewed objects, respects the owner's Keep and
 every custody proof (what a retirer refuses stays, with its reason), records the receipt as the
-``storage_free`` job row and tells the owner in Main. The tool waits a bounded time for that receipt and
+``storage_free`` job row and tells the owner in Main. Page reads do not replace that job's receipt.
+The tool waits a bounded time for its own reply in the recent request receipts and
 returns it, its ``status`` and ``ok`` following the receipt (``done``; ``failed``, ``stopped`` or ``refused``
 are never ok), or says the request is still under way (``requested``, ``queued``: no receipt is written before
 its end). No threshold decides here: when and whether to free is the mind's judgment over the facts it already reads.
@@ -28,9 +29,8 @@ RECEIPT_POLL_SEC = 0.5  # how often the receipt row is read while the tool waits
 WAIT_SEC_MAX = 300  # the longest one tool call waits for the receipt; a longer run reports as still running
 
 
-def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -> str:
-    from ouroboros import maintenance_jobs
-    from ouroboros.storage_free import REQUEST_JOB, RUN_EVIDENCE
+def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90, **selection) -> str:
+    from ouroboros.storage_free import RUN_EVIDENCE, request_receipt
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.tools.control_events import _emit_control_event
     from ouroboros.utils import utc_now_iso
@@ -38,19 +38,14 @@ def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -
     request_id = uuid.uuid4().hex[:16]
     task_id = str(getattr(ctx, "task_id", "") or "")
     transport = _emit_control_event(ctx, {"type": "free_storage", "task_id": task_id, "request_id": request_id,
-                                          "dry_run": bool(dry_run), "ts": utc_now_iso()})
+                                          "dry_run": bool(dry_run), "ts": utc_now_iso(), "selection": selection})
     root = canonical_data_root(ctx)
     deadline = time.monotonic() + max(0, min(int(wait_sec or 0), WAIT_SEC_MAX))
     receipt: dict = {}
     while True:
-        try:
-            row = maintenance_jobs.job(root, REQUEST_JOB) or {}
-        except Exception:
-            row = {}
-        if row.get("request_id") == request_id:
-            receipt = row
-            if row.get("state") in ("done", "failed"):
-                break
+        receipt = request_receipt(root, request_id)
+        if receipt.get("state") in ("done", "failed"):
+            break
         if time.monotonic() >= deadline:
             break
         time.sleep(RECEIPT_POLL_SEC)
@@ -63,10 +58,14 @@ def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -
     return json.dumps({
         "ok": status in ("done", "requested", "queued"), "status": status, "request_id": request_id, "transport": transport,
         "receipt": {key: value for key, value in receipt.items() if key not in ("updated_at",)},
-        "note": ("No final receipt yet. Check the storage_free job row before requesting anything again."
+        "note": (("No page reply yet; the job row won't show it. You can repeat the same read-only page request."
+                  if dry_run and selection else
+                  "No final receipt yet. Check the storage_free job row before requesting anything again.")
                  if status in ("requested", "queued") else
-                 "Not run: Free was busy, stopping or could not start; only this refusal receipt was written, and Main was not told."
+                 "Not run: only this refusal receipt was written. Main was not told."
                  if receipt.get("refusal") and "finished_at" not in receipt else  # refused at request time
+                 "Read a page of the held preview. No new listing, removal or Main notice."
+                 if receipt.get("preview_page") and not receipt.get("preview") else
                  "The storage_free job row records this request. The server also tries to notify the owner in Main "
                  + ("and log a storage_free event. This receipt confirms neither."
                     if any(outcome.get(key) for key in RUN_EVIDENCE) else
@@ -127,21 +126,25 @@ def storage_tool_entries() -> list[ToolEntry]:
         ToolEntry("free_storage", {
             "name": "free_storage",
             "description": (
-                "Run the same Storage -> Free as the owner's Dashboard: the app's own retirers release the work folders of "
-                "finished tasks, finished working copies and declared temporary environments whose proofs hold (results saved "
-                "into the task record, task over and not live, not under the owner's Keep), with the retention wait at zero. "
-                "What a proof refuses stays, each with its typed reason. Read the Runtime storage fact first (free space, "
-                "what each retirer holds and why, what the last passes released): use this when, in your judgment, the disk "
-                "needs room now and the finished folders are worth less than their space; the owner's retention days are "
-                "their inspection window, so say in Main why you freed early. dry_run previews the ordinary pool and the "
-                "saved-work groups the owner can review and free from the Dashboard. Sizes are not counted (null, never "
-                "zero); the owner can count them there. The server tries to notify Main and log any item outcomes as a "
-                "storage_free event. Waits wait_sec for the storage_free job receipt naming you as actor; a longer run continues."
+                "Dashboard Storage -> Free, with zero retention wait and the same saved-result, liveness, custody and Keep "
+                "proofs. Read Runtime storage first and explain early cleanup in Main: retention is the owner's inspection "
+                "window. dry_run lists the ordinary pool (finished work folders, copies and temporary environments) and "
+                "summarizes owner-only groups. Uncounted sizes are null. For an exact run pass preview_page.plan as plan "
+                "and exact preview_page.items[].id values as items. To read more, pass dry_run=true, plan, cursor=next_cursor "
+                "and version from preview_page. Only ordinary items: no paths, group IDs or manual discards. Invalid "
+                "selections never fall back to bulk; no selectors means the whole ordinary pool. The storage_free job "
+                "records the actor, outcome and typed holds. A longer run continues beyond wait_sec. New previews and "
+                "runs attempt a Main notice; reading another page does not."
             ),
             "parameters": {"type": "object", "properties": {
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview only: what would go and what stays, with reasons."},
                 "wait_sec": {"type": "integer", "default": 90, "minimum": 0, "maximum": WAIT_SEC_MAX,
                              "description": "How long to wait for the receipt before returning 'requested' or 'queued' (the run goes on)."},
+                "plan": {"type": "string", "description": "Exact held preview ID; required with items or when reading a preview page."},
+                "items": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                          "description": "Exact ordinary-pool item IDs to free; use with plan and without dry_run."},
+                "cursor": {"type": "integer", "minimum": 0, "description": "With dry_run and plan, the next_cursor from the preceding page."},
+                "version": {"type": "string", "description": "Required with cursor: the preceding page's version (Count can change order)."},
             }, "additionalProperties": False},
         }, _free_storage, safety_policy="skip"),  # a trusted built-in: it acts only through the retirers' own proofs
         ToolEntry("propose_payload_release", {

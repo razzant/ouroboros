@@ -103,6 +103,116 @@ def test_a_dry_run_removes_nothing_and_a_second_request_waits_its_turn(tmp_path,
     assert owner.request(root, tmp_path, actor="mind:a", request_id="dry-1", notify=said.append) == {"started": False, "reason": "duplicate"}
 
 
+def test_exact_tool_run_uses_a_later_page_and_rechecks_keep(tmp_path, monkeypatch):
+    from ouroboros.tools import control_storage
+    from supervisor.events_runtime_controls import _handle_free_storage
+
+    root = tmp_path / "data"
+    tasks = [f"done-{i:02d}" for i in range(storage_free.REQUEST_PAGE_SIZE + 2)]
+    _drives(root, [(task, "direct", "completed", OLD) for task in tasks])
+    monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+    spawned = _fake_sizer(monkeypatch)
+    owner = FreeSpace(live=lambda _task_id: False, guard=_guard)
+    monkeypatch.setattr(storage_free, "free", owner)
+    monkeypatch.setattr("ouroboros.tool_access_paths.canonical_data_root", lambda _ctx: root)
+    notices = []
+    supervisor = SimpleNamespace(DRIVE_ROOT=root, load_state=lambda: {"owner_chat_id": 1},
+                                 send_with_budget=lambda _room, text, **_metadata: notices.append(text))
+    queue = SimpleNamespace(put_nowait=lambda evt: _handle_free_storage(evt, supervisor))
+    ctx = SimpleNamespace(task_id="task-9", drive_root=root, budget_drive_root=root, event_queue=queue, pending_events=[])
+
+    def tool(**kwargs):
+        result = json.loads(control_storage._free_storage(ctx, wait_sec=5, **kwargs))
+        _join(owner)
+        assert result["status"] == "done", result
+        return result["receipt"]
+
+    first = tool(dry_run=True)["preview_page"]
+    assert first["total"] == len(tasks) and first["next_cursor"] == storage_free.REQUEST_PAGE_SIZE
+    last = tool(dry_run=True, plan=first["plan"], cursor=first["next_cursor"], version=first["version"])["preview_page"]
+    assert last["next_cursor"] is None and len(notices) == 1
+    assert {item["id"] for item in first["items"] + last["items"]} == {f"direct:{task}" for task in tasks}
+    assert all(item["bytes"] is None for item in first["items"] + last["items"]) and not spawned
+    remove, keep = [item["id"] for item in last["items"]]
+    assert owner_keep.set_owner_keep(root, keep.removeprefix("direct:"), keep=True, source={"basis": "test"})["keep"]
+    receipt = tool(plan=first["plan"], items=[remove, keep])
+    assert receipt["actor"] == "mind:task-9" and receipt["plan"] == first["plan"] and receipt["items"] == [remove, keep]
+    assert receipt["outcome"]["selected"] == 2 and receipt["outcome"]["kept_items"] == {keep: "owner_keep"}
+    assert {p.name for p in (root / "task_drives").iterdir()} == set(tasks) - {remove.removeprefix("direct:")}
+    assert len(notices) == 2 and notices[1].startswith("Free space (mind:task-9): ")
+
+
+def test_pending_page_points_to_safe_read_retry(tmp_path, monkeypatch):
+    from ouroboros.tools import control_storage
+
+    monkeypatch.setattr("ouroboros.tool_access_paths.canonical_data_root", lambda _ctx: tmp_path)
+    monkeypatch.setattr("ouroboros.tools.control_events._emit_control_event", lambda *_: "live")
+    ctx = SimpleNamespace(task_id="test")
+    page = json.loads(control_storage._free_storage(ctx, dry_run=True, wait_sec=0, plan="held"))
+    run = json.loads(control_storage._free_storage(ctx, wait_sec=0, plan="held", items=["direct:done"]))
+    assert page["status"] == run["status"] == "requested"
+    assert "repeat the same read-only page request" in page["note"]
+    assert "Check the storage_free job row" in run["note"]
+
+
+def test_passive_page_reply_survives_a_removal_settling_before_the_tool_polls(tmp_path, monkeypatch):
+    from ouroboros.tools import control_storage
+
+    root = tmp_path / "data"
+    _drives(root, [("done", "direct", "completed", OLD)])
+    owner = FreeSpace(live=lambda _task_id: False, guard=_guard)
+    assert owner.preview(root, tmp_path)
+    _join(owner)
+    plan = owner.projection(root)["plan"]
+    monkeypatch.setattr("ouroboros.tool_access_paths.canonical_data_root", lambda _ctx: root)
+
+    def emit(_ctx, evt):
+        assert not owner.request(root, tmp_path, actor="mind:page", request_id=evt["request_id"],
+                                 dry_run=True, selection=evt["selection"])["reason"]
+        assert owner.request(root, tmp_path, actor="mind:run", request_id="run",
+                             selection={"plan": plan, "items": ["direct:done"]})["started"]
+        _join(owner)  # the tool does not get to observe the page until the removal settles
+        return "live"
+
+    monkeypatch.setattr("ouroboros.tools.control_events._emit_control_event", emit)
+    result = json.loads(control_storage._free_storage(SimpleNamespace(task_id="page"), dry_run=True,
+                                                       wait_sec=0, plan=plan))
+    assert result["status"] == "done" and result["receipt"]["preview_page"]["plan"] == plan
+    assert maintenance_jobs.job(root, REQUEST_JOB)["request_id"] == "run"
+    assert storage_free.request_receipt(root, "run")["actor"] == "mind:run"
+    assert not (root / "task_drives" / "done").exists()
+
+
+@pytest.mark.parametrize("selection,dry_run,reason", [
+    ({"items": ["direct:done"]}, False, "preview_required"),
+    ({"plan": "current"}, False, "bad_selection"),
+    ({"plan": "current", "items": None}, False, "bad_selection"),
+    ({"plan": "current", "items": []}, False, "nothing_selected"),
+    ({"plan": "current", "items": ["direct:done", "direct:absent"]}, False, "unknown_item"),
+    ({"plan": "current", "items": ["direct:done", "direct:waiting"]}, False, "not_offered"),
+    ({"plan": "obsolete", "items": ["direct:done"]}, False, "preview_outdated"),
+    ({"plan": "current", "items": ["direct:done"]}, True, "bad_selection"),
+    ({"plan": "current", "cursor": 1}, True, "view_changed"),
+    ({"plan": "current", "cursor": 1, "version": "obsolete.0"}, True, "view_changed"),
+])
+def test_exact_request_refusal_never_runs_the_pool(tmp_path, selection, dry_run, reason):
+    root = tmp_path / "data"
+    probes = _drives(root, [("done", "direct", "completed", OLD), ("waiting", "direct", "completed", OLD, True)])
+    owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=_guard)
+    assert owner.preview(root, tmp_path)
+    _join(owner)
+    if selection.get("plan") == "current":
+        selection = {**selection, "plan": owner.projection(root)["plan"]}
+    answer, said = _request(owner, root, tmp_path, selection=selection, dry_run=dry_run)
+    assert answer == {"started": False, "reason": reason} and not said
+    receipt = storage_free.request_receipt(root, "req-1")
+    assert receipt["request_id"] == "req-1" and receipt["refusal"] == reason
+    if dry_run:
+        assert maintenance_jobs.job(root, REQUEST_JOB) is None
+    assert owner.projection(root)["state"] == "ready"
+    assert (root / "task_drives" / "done").is_dir() and (root / "task_drives" / "waiting").is_dir()
+
+
 def test_an_empty_pool_is_a_receipt_that_says_so(tmp_path, monkeypatch):
     root = tmp_path / "data"
     probes = _drives(root, [("live", "direct", "completed", OLD, True)])
