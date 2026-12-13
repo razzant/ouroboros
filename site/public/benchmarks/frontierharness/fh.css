@@ -28,6 +28,7 @@ body { margin: 0; font-family: var(--font); font-weight: 500; -webkit-font-smoot
 a { color: inherit; }
 button { font: inherit; color: inherit; }
 .mk { display: block; flex: none; }
+[hidden] { display: none !important; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* capsules: a model or view choice. Chosen is crimson (soft), never grey; height never changes. */
@@ -54,6 +55,7 @@ button { font: inherit; color: inherit; }
 }
 .board .hd { min-height: 30px; font: 700 12px/1.2 var(--font); letter-spacing: .04em; text-transform: uppercase; }
 .board .hd button { all: unset; cursor: pointer; display: inline-flex; gap: 4px; align-items: center; justify-self: end; }
+.board .hd button:focus-visible { outline: 3px solid var(--red); outline-offset: 3px; border-radius: 4px; }
 .board .hd button[aria-sort] { text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 2px; }
 .board .hd .h-bar { display: flex; justify-content: space-between; font-weight: 600; letter-spacing: 0; text-transform: none; font-size: 12px; }
 .board .row { min-height: 50px; border-radius: 12px; }

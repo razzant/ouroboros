@@ -1095,9 +1095,10 @@ def test_readme_and_benchmark_page_keep_claim_values_in_sync():
 
 
 def test_frontierharness_page_ships_whole_and_states_its_own_data():
-    """The FrontierHarness page is published whole (each of its files byte-identical in docs/), and the pass rate
-    and the two costs per task that its text, the README and the benchmark page state are the ones its data file
-    holds, where Ouroboros stands first of 23 harnesses by pass rate."""
+    """The FrontierHarness page is published whole (each of its files byte-identical in docs/), and every place that
+    states the result reads as the page's data file does, where Ouroboros stands first of 23 harnesses by pass rate:
+    the page's three headline numbers and its lead, the README's paragraph, chart description and table row, and the
+    benchmark page's row."""
     source = SITE / "public" / "benchmarks" / "frontierharness"
     files = sorted(path.relative_to(source) for path in source.rglob("*") if path.is_file())
     assert {Path("index.html"), Path("data.js"), Path("og.png")} <= set(files)
@@ -1107,14 +1108,34 @@ def test_frontierharness_page_ships_whole_and_states_its_own_data():
     data = json.loads(text.removeprefix("window.FH = ").rstrip().removesuffix(";"))
     rows = sorted(data["harnesses"], key=lambda row: -row["all"]["p"])
     assert len(rows) == 23 and rows[0]["id"] == "ouroboros" and rows[0]["all"]["p"] > rows[1]["all"]["p"]
-    claude = next(row for row in rows if row["id"] == "claude-code")
-    stated = (f'{rows[0]["all"]["p"]:.2f}%', f'${rows[0]["all"]["cost"]:.2f}', f'${claude["all"]["cost"]:.2f}')
+    stats = {row["id"]: row["all"] for row in rows}
+
+    def rate(harness: str) -> str:
+        return f'{stats[harness]["p"]:.2f}%'
+
+    def cost(harness: str) -> str:
+        return f'${stats[harness]["cost"]:.2f}'
+
     page = (source / "index.html").read_text(encoding="utf-8")
-    for surface in (page, (REPO / "README.md").read_text(encoding="utf-8"),
-                    (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8")):
-        for value in stated:
-            assert value in surface, value
+    headline = page.split('<ul class="numbers">', 1)[1].split("</ul>", 1)[0]
+    assert re.findall(r"<li><b>([^<]+)</b>", headline) == [
+        rate("ouroboros"), cost("ouroboros"), f'{stats["ouroboros"]["cache"]:.1f}%']
+    assert f'+{rows[0]["all"]["p"] - rows[1]["all"]["p"]:.2f} pp' in headline
     assert f'content="{ORIGIN}/benchmarks/frontierharness/og.png"' in page
+    readme = (REPO / "README.md").read_text(encoding="utf-8").splitlines()
+    bench = (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8").splitlines()
+    places = {
+        "README paragraph": next(line for line in readme if line.startswith("On [FrontierHarness Eval v1.1]")),
+        "README chart": next(line for line in readme if "assets/bench-frontierharness.png" in line),
+        "README row": next(line for line in readme if line.startswith("| FrontierHarness Eval v1.1 |")),
+        "benchmark page row": next(line for line in bench if "<td>FrontierHarness Eval v1.1</td>" in line),
+    }
+    for name, place in places.items():
+        stated = [rate("ouroboros"), cost("ouroboros"), rate("claude-code"), cost("claude-code")]
+        if name != "README paragraph":
+            stated += [rate("zcode"), rate("codex")]
+        for value in stated:
+            assert value in place, (name, value)
 
 
 def test_terminal_bench_claim_applies_disclosed_reward_hack_correction():
