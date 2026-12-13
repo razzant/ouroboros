@@ -64,7 +64,11 @@ REPAINT = """async () => {
         }
         // The room given stands in the part drawn again, as a long page's own rows would: beside the part it would
         // hold the box open through the redraw and hide the drop.
-        if (room) host.append(room);
+        if (room) {
+            host.append(room);
+            // Let the synthetic resize reveal the selected tab before the reader chooses a position.
+            await frames();
+        }
         box.scrollTop = Math.round((box.scrollHeight - box.clientHeight) * 0.8);
         await frames();  // the scroll event: the owner left the box here
         const before = box.scrollTop;

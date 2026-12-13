@@ -524,6 +524,9 @@ def test_short_sidebar_bounds_projects_list_and_cost_cards_keep_their_tables_ins
             "estimated_usd": 0, "reserved_usd": 2,
             "unresolved_upper_bound_usd": 0.4, "unknown_unmetered": 1,
             "limit_usd": 200, "cost_final": False},
+            # The preferences card is only drawn for a saved route. Measure it with the other cards.
+            "route_preferences": [{"route": "openrouter::qwen/qwen3", "options": {"only": ["wafer/us"]},
+                                   "by": "owner_words", "updated_at": "2026-12-05T21:00:00Z"}],
             "by_model": {"provider/a-long-model-name-for-real-table-overflow": {"calls": 42, "cost": 27.4}}}
     page.route("**/api/cost-breakdown", lambda route: route.fulfill(content_type="application/json", body=json.dumps(data)))
     page.set_viewport_size({"width": 844, "height": 320})
