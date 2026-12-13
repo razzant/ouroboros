@@ -577,12 +577,11 @@ def live_review_owner_ids() -> list[str]:
 
 def task_has_live_review_operation(root: Any, task_id: str, *, exclude_owner_id: str = '',
                                    sent_only: bool = False, result_loader=None, probe_controller: bool = True,
-                                   live_owners=None, observer=None) -> bool:
-    """Physical review ownership; unsent preparation is excluded by ``sent_only``.
-
-    In a custody write, ``probe_controller=False`` treats an open durable pointer as possibly
-    live. The normal off-lock settle reader still checks the controller and can release it.
-    """
+                                   live_owners=None, observer=None, unsure=None) -> bool:
+    """Physical review ownership; unsent preparation is excluded by ``sent_only``. In a custody write,
+    ``probe_controller=False`` treats an open durable pointer as possibly live; the normal off-lock settle reader
+    still checks the controller and can release it. A controller its probe proves neither alive nor gone still owns
+    the task; a given ``unsure`` list collects that owner, so a display can tell this doubt from a proven owner."""
     for owner, _subject, entry in _task_operation_entries(root, task_id, result_loader=result_loader):
         if owner == exclude_owner_id:
             continue
@@ -598,8 +597,9 @@ def task_has_live_review_operation(root: Any, task_id: str, *, exclude_owner_id:
             local_live = owner in live_owners
         if local_live:
             return True
-        identity = entry.get("controller")
-        state = controller_state(identity) if observer is None else controller_state(identity, observer=observer)
+        state = controller_state(entry.get("controller"), **({} if observer is None else {"observer": observer}))
+        if state == "unknown" and unsure is not None:
+            unsure.append(owner)
         if state in {"alive", "unknown"}:
             return True
     return False

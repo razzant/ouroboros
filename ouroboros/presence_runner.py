@@ -267,12 +267,12 @@ def presence_execution_witness(task_id: str, *, drive_root: Path) -> bool | None
         return None
 
 
-def presence_turn_owned(row: Any, task_id: str, *, drive_root: Path) -> bool:
-    """Live custody of an unsettled Presence row for ``task_has_live_ownership`` (#2012). Only such
-    a row reads the census; a witnessed or unknown stack stays owned, as every unknown does there."""
+def presence_turn_ownership(row: Any, task_id: str, *, drive_root: Path) -> bool | None:
+    """Witness of ownership for an unsettled Presence row (#2012). Only such a row reads the census;
+    a witnessed or unreadable stack stays in custody, but only the former is confirmed."""
     from supervisor.cancel_publication import live_presence_row
 
-    return live_presence_row(row) and presence_execution_witness(task_id, drive_root=drive_root) is not False
+    return presence_execution_witness(task_id, drive_root=drive_root) if live_presence_row(row) else False
 
 
 def _configured_gate(drive_root: Path | None = None) -> PresenceTurnGate:
@@ -1488,7 +1488,7 @@ __all__ = [
     "current_previous_turn",
     "presence_execution_witness",
     "presence_turn_is_live",
-    "presence_turn_owned",
+    "presence_turn_ownership",
     "presence_turn_replay",
     "presence_turn_task_id",
     "run_presence_turn",

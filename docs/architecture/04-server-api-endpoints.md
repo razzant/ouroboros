@@ -292,7 +292,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | `host_telegram_feed.py`, `telegram_owner_bot.py` |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/events` | |
 
-Update-status, log-tail and schedule-list reads run off-loop. `/api/state` adds `current_questions`/`main_attention` and work projections (`works`, `rooms`) with completeness and typed gaps (§3); `active_chat_activities` stays root-only. GET neither scans chat nor writes: requests share one `gateway/state_publication.py` display publication rebuilt only on revision change (never authority), and actions reuse `/api/decisions` and task endpoints.
+Update-status, log-tail and schedule-list run off-loop. `/api/state` gives `current_questions`/`main_attention`, `works` and `rooms` with completeness and typed gaps (§3); `active_chat_activities` is root-only. GET scans no chat and changes no work. `gateway/state_publication.py` shares display by revision and park clock unless the census reports a failed or unconfirmed read. Actions use `/api/decisions` and task endpoints.
 
 ### WebSocket protocol
 
