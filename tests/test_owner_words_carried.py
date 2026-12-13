@@ -595,4 +595,5 @@ def test_the_model_and_work_tools_describe_both_allowed_owner_bases():
     entries = {entry.name: entry.schema for entry in [*control.get_tools(), *followup.get_tools()]}
     for name in ("start_task", "switch_model", "schedule_followup", "manage_schedules"):
         description = entries[name]["parameters"]["properties"]["owner_words"]["description"]
-        assert "verbatim" in description and "complete label" in description and "press" in description
+        assert "verbatim" in description and "press" in description
+        assert "complete label" in description or "complete pressed label" in description
