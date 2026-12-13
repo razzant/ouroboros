@@ -254,6 +254,15 @@ def test_first_request_ratchet_handles_unicode_windows_paths_and_broken_bases(tm
     (broken_repo / "ouroboros").mkdir(parents=True)
     (broken_repo / "ouroboros" / "__init__.py").write_text("", encoding="utf-8")
     (broken_repo / "ouroboros" / "context.py").write_text(
+        # A revision can cache an open SQLite handle until interpreter exit, including on a failed import.
+        "import atexit, os, pathlib, sqlite3\n"
+        "db = pathlib.Path(os.environ['OUROBOROS_DATA_DIR']) / 'current.sqlite'\n"
+        "conn = sqlite3.connect(db)\n"
+        "@atexit.register\n"
+        "def release():\n"
+        "    conn.close()\n"
+        "    if db.exists():\n"
+        "        pathlib.Path('db-at-exit').write_text(str(db), encoding='utf-8')\n"
         "import ouroboros.missing_internal_dep\ndef _capture_context_core(): pass\n_build_context_fit_plan = None\n",
         encoding="utf-8",
     )
@@ -267,8 +276,11 @@ def test_first_request_ratchet_handles_unicode_windows_paths_and_broken_bases(tm
     (broken_repo / "ouroboros" / "send_clock.py").write_text(
         "def main_clock_policy(): pass\ndef render_clock_note(): pass\n", encoding="utf-8"
     )
-    with pytest.raises(UnmeasuredText):
+    with pytest.raises(UnmeasuredText, match="missing_internal_dep"):
         _measure_tree(broken_repo, "broken")
+    witness = broken_repo / "db-at-exit"
+    assert witness.exists(), "the child lost its database before releasing the handle"
+    assert not pathlib.Path(witness.read_text(encoding="utf-8")).parent.exists()
 
 
 def _book_tree(root, chapter="# One\n\nWhat this part gives me.\n", atlas=True):
