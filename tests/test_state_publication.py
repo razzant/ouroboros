@@ -89,10 +89,10 @@ def _counting(monkeypatch, target, name):
 def _gated_production(monkeypatch):
     calls, gate, real = [], threading.Event(), gateway_state._state_snapshot
 
-    def gated(request, direct=None, checkout=None):
+    def gated(request, direct=None, checkout=None, authors=None):
         calls.append(1)
         assert gate.wait(30), "the test never released the production"
-        return real(request, direct=direct, checkout=checkout)
+        return real(request, direct=direct, checkout=checkout, authors=authors)
 
     monkeypatch.setattr(gateway_state, "_state_snapshot", gated)
     return calls, gate
@@ -139,8 +139,8 @@ def test_panic_recovery_completeness_matches_census_and_response_readiness(servi
     serving.app.state.supervisor_ready_event = ready
     snapshot = gateway_state._state_snapshot
 
-    def changes_readiness(request, direct=None, checkout=None):
-        payload = snapshot(request, direct=direct, checkout=checkout)
+    def changes_readiness(request, direct=None, checkout=None, authors=None):
+        payload = snapshot(request, direct=direct, checkout=checkout, authors=authors)
         if starts_ready:
             ready.clear()
         else:
@@ -226,6 +226,323 @@ def test_a_whole_census_on_a_ready_host_names_no_reason(serving, monkeypatch):
     _ready_boot(serving, monkeypatch)
     payload = _payload(_get(serving.app))
     assert payload["panic_recovery_complete"] is True and payload["panic_recovery_reason"] is None
+
+
+def _fails_until_healed(monkeypatch, target, name, when=lambda *args, **kwargs: True):
+    """A real failed read: ``target.name`` raises OSError where ``when`` holds, until the returned heal is called."""
+    real, failing = getattr(target, name), threading.Event()
+    failing.set()
+
+    def flaky(*args, **kwargs):
+        if failing.is_set() and when(*args, **kwargs):
+            raise OSError("temporary read failure")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, flaky)
+    return failing.clear
+
+
+def _strict_read_fails(monkeypatch, task_id):
+    """``task_id``'s strict result read fails (``_fails_until_healed``)."""
+    from ouroboros import task_results
+
+    return _fails_until_healed(monkeypatch, task_results, "load_task_result",
+                               lambda _root, tid, *args, **kwargs: kwargs.get("strict") and str(tid) == task_id)
+
+
+def _census_world(serving, monkeypatch, failure=None, gap=None):
+    """A census with one failed read (``failure``) and/or one gap its revision covers (``gap``): the failure's heal,
+    and the activities the failed census hid. Every Presence author here is another process's (``local`` False)."""
+    from ouroboros import conversation_lease
+    from ouroboros.task_results import write_task_result
+
+    authors, hidden = [], set()
+    monkeypatch.setattr(conversation_lease, "live_presence_roots", lambda _root: {
+        "roots": [{"task_id": task_id, "local": False} for task_id in authors], "complete": True})
+    heal = None
+    if failure == "bare-flag":  # #4788's first reproducer: a sub-read says incomplete and names no cause
+        real = gateway_state._chat_activities_snapshot_safe
+        _subread_fails(monkeypatch)
+        heal = lambda: monkeypatch.setattr(gateway_state, "_chat_activities_snapshot_safe", real)  # noqa: E731
+    elif failure == "presence-row":  # its second: one strict read of a Presence author's row raises
+        write_task_result(serving.root, "presence-probe", "completed", chat_id=1)
+        authors.append("presence-probe")
+        heal = _strict_read_fails(monkeypatch, "presence-probe")
+    elif failure == "lane-waits":  # its third: who keeps a queued row's lane cannot be read, and the queue copy is lost
+        from supervisor import dispatch_choice
+
+        with store.open_store(serving.root, write=True) as txn:
+            _task(txn, "queued-task", queued_at="2026-11-02T00:00:00Z", chat_id=1)
+        serving.workers.PENDING.append({"id": "queued-task", "queued_at": "2026-11-02T00:00:00Z", "chat_id": 1})
+        heal, hidden = _fails_until_healed(monkeypatch, dispatch_choice, "lane_waits"), {"queued-task"}
+    elif failure == "legacy-chain":  # an interrupted member Resume reads its root's retry chain, outside the snapshot
+        from tests._budget_pause_exact_helpers import _parked
+
+        lineage = {"root_task_id": "legacy-root", "parent_task_id": "legacy-root", "delegation_role": "subagent"}
+        write_task_result(serving.root, "legacy-root", "running", chat_id=1, root_task_id="legacy-root",
+                          delegation_role="root", retry_task_id="legacy-root")
+        _parked(serving.root, monkeypatch, task_id="legacy-member", root_task_id="legacy-root",
+                extra={"chat_id": 1, **lineage, "_working_recovery": {"from_attempt": 1}})
+        write_task_result(serving.root, "legacy-member", "scheduled", chat_id=1, **lineage)
+        heal = _strict_read_fails(monkeypatch, "legacy-root")
+    if gap == "preparing-presence":  # a turn before its first write: no row yet, which its write will move
+        authors.append("presence-preparing")
+    elif gap == "invalid-authority":  # a queued row whose stored authority the census read and found invalid
+        with store.open_store(serving.root, write=True) as txn:
+            _task(txn, "invalid-row", status="")
+        serving.workers.PENDING.append({"id": "invalid-row", "chat_id": 1, "queued_at": "2026-11-02T00:00:00Z"})
+    return heal, hidden
+
+
+@pytest.mark.parametrize("failure,gap", [
+    ("bare-flag", None), ("presence-row", None), ("lane-waits", None), ("legacy-chain", None),
+    (None, "preparing-presence"), (None, "invalid-authority"),
+    ("legacy-chain", "preparing-presence"), ("presence-row", "invalid-authority")])
+def test_retry_after_a_failed_census_read_reads_what_is_true_now(serving, monkeypatch, failure, gap):
+    """#4788: an unchanged revision cannot prove a failed census read would fail again, so the next GET (Retry) reads
+    again, and the recovered publication is then reused. A gap the revision covers is reused as before. A failure
+    beside such a gap, whichever the census meets first, is read again too, and that gap stays visible."""
+    _ready_boot(serving, monkeypatch)
+    heal, hidden = _census_world(serving, monkeypatch, failure, gap)
+    first = _get(serving.app)
+    assert _payload(first)["panic_recovery_reason"] == "read_failed"
+    assert not hidden & {row["activity_id"] for row in _payload(first)["active_chat_activities"]}
+    tags = {part[0] for part in serving.app.state.state_publication.held.key}
+    assert {"queue", "stores", "live", "presence", "panic_recovery_ready", "supervisor_start",
+            "consciousness_stop_here"} <= tags
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    if heal:
+        heal()
+    second = _get(serving.app)
+    payload = _payload(second)
+    if failure:
+        assert len(productions) == 1, "the recovered read was served from the failed publication"
+        assert second.headers[publication.GENERATION_HEADER] != first.headers[publication.GENERATION_HEADER]
+    else:
+        assert productions == [] and second.headers[publication.GENERATION_HEADER] == \
+            first.headers[publication.GENERATION_HEADER], "a gap the revision covers needs no new production"
+    assert payload["active_chat_activities_complete"] is (gap is None)
+    assert hidden <= {row["activity_id"] for row in payload["active_chat_activities"]}, "the recovered read lists it"
+    assert (payload["panic_recovery_complete"], payload["panic_recovery_reason"]) == (
+        (True, None) if gap is None else (False, "read_failed"))
+    third = _get(serving.app)
+    assert len(productions) == (1 if failure else 0), "an unchanged readable revision reuses its publication"
+    assert third.headers[publication.GENERATION_HEADER] == second.headers[publication.GENERATION_HEADER]
+
+
+def test_a_presence_turn_between_the_key_and_the_body_never_outlives_itself(serving, monkeypatch):
+    """#4788: the key and the body read one observation of the live Presence authors. A turn that starts after it and
+    ends before Retry without a write (a bind that unwinds) moves no store, so a body that read the authors apart from
+    the key would keep that turn's preparing gap under a key that never named it."""
+    from ouroboros import conversation_lease
+
+    _ready_boot(serving, monkeypatch)
+    authors = []
+    monkeypatch.setattr(conversation_lease, "live_presence_roots", lambda _root: {
+        "roots": [{"task_id": task_id, "local": False} for task_id in authors], "complete": True})
+    real = gateway_state._state_snapshot
+
+    def a_turn_starts_and_unwinds(request, **observed):
+        authors.append("presence-transient")
+        try:
+            return real(request, **observed)
+        finally:
+            authors.remove("presence-transient")
+
+    monkeypatch.setattr(gateway_state, "_state_snapshot", a_turn_starts_and_unwinds)
+    for _retry in range(2):
+        payload = _payload(_get(serving.app))
+        assert (payload["active_chat_activities_complete"], payload["panic_recovery_reason"]) == (True, None)
+
+
+def _review_controller(monkeypatch, root, *, alive):
+    """A review the expired root launched before Panic: its pointer stays open and its controller is another process,
+    proven ``alive`` by its kernel birth. Otherwise its pid now names a process whose kernel birth this read cannot
+    see and whose ``ps`` start is spelled another way (``controller_state``: unknown) until the heal, which reads that
+    birth as another process's: the controller is gone. Every other pid reads as it really is."""
+    from ouroboros import platform_layer, process_containment, process_identity
+    from ouroboros.task_results import write_task_result
+
+    pid, recorded = 2_000_000_001, "darwin-start:1793143271.251840"  # far above any real pid_max
+    write_task_result(root, "expired-root", "scheduled", review_operations={"op-1": {
+        "state": "dispatched", "surface": "plan_review", "retry_key": "plan_review:op-1", "controller": {
+            "pid": pid, "birth": "Wed Oct 28 03:53:55 2026", "kernel_birth": recorded, "session": "earlier-server"}}})
+    seen = {"kernel": recorded if alive else None}
+    gone, zombie = platform_layer.pid_provably_gone, process_containment.pid_is_zombie
+    start, kernel = platform_layer.process_start_time, process_identity.process_kernel_birth
+    monkeypatch.setattr(platform_layer, "pid_provably_gone", lambda p: p != pid and gone(p))
+    monkeypatch.setattr(process_containment, "pid_is_zombie", lambda p: p != pid and zombie(p))
+    monkeypatch.setattr(platform_layer, "process_start_time", lambda p: "Wed Oct 28 14:38:55 2026" if p == pid
+                        else start(p))
+    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda p: seen["kernel"] if p == pid else kernel(p))
+    return lambda: seen.update(kernel="darwin-start:1793143271.251841")
+
+
+def _unconfirmed_close(monkeypatch, failure, root):
+    """One reading of the expired root's Close that cannot be confirmed until its heal: the census's observation of it
+    raises, its tree is not read, its ownership reading fails, its review's controller is neither proven alive nor
+    gone, or a member's control is unknown (#4788)."""
+    from supervisor import expired_park_close as epc
+    from supervisor import queue_transitions
+
+    if failure in {"observation-raises", "tree-unread"}:
+        return _fails_until_healed(monkeypatch, epc, "observe" if failure == "observation-raises" else "_tails_hold")
+    if failure == "review-controller-unknown":
+        return _review_controller(monkeypatch, root, alive=False)
+    unhealed = [True]
+    if failure == "owner-unconfirmed":
+        owner = queue_transitions._task_ownership_reason
+        monkeypatch.setattr(queue_transitions, "_task_ownership_reason", lambda tid, **kwargs: (
+            "store_busy" if unhealed and tid == "expired-root" else owner(tid, **kwargs)))
+    else:
+        control = epc.queue_control
+        monkeypatch.setattr(epc, "queue_control", lambda root, row, *args, **kwargs: (
+            {"phase": "unknown", "view": {}, "owner_resumed": False} if unhealed and row.get("id") == "member"
+            else control(root, row, *args, **kwargs)))
+    return unhealed.clear
+
+
+@pytest.mark.parametrize("gap", [None, "preparing-presence"])
+@pytest.mark.parametrize("failure", [
+    "observation-raises", "tree-unread", "owner-unconfirmed", "review-controller-unknown", "member-control-unknown"])
+def test_retry_reads_an_expired_panic_holds_unconfirmed_close_again_until_it_shows(serving, monkeypatch, failure, gap):
+    """#4788: an expired Panic hold whose Close the census could neither offer nor withhold for a confirmed reason is
+    no Resume choice and no proof the list is whole; Main keeps its deadline row and Stop. Alone or beside a gap the
+    revision covers (a Presence turn before its first write), Retry reads it again and shows the Close once it reads."""
+    from tests.test_panic_recovery_selection import _held
+
+    _ready_boot(serving, monkeypatch)
+    _census_world(serving, monkeypatch, gap=gap)
+    world = types.SimpleNamespace(root=serving.root, pending=serving.workers.PENDING)
+    _held(world, "expired-root")["deadline_at"] = "2026-01-01T00:00:00Z"
+    _held(world, "member", parent="expired-root")
+    heal = _unconfirmed_close(monkeypatch, failure, serving.root)
+    first = _payload(_get(serving.app))
+    assert (first["panic_recovery_complete"], first["panic_recovery_reason"]) == (False, "read_failed")
+    assert [row["task_id"] for row in first["panic_recovery"]] == ["member"]
+    [row] = [row for row in first["main_attention"] if row["task_id"] == "expired-root"]
+    assert (row["attention_reason"], row["can_resume"], row["cancelable"]) == ("deadline_expired", False, True)
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    heal()
+    second = _payload(_get(serving.app))  # Retry; nothing else changed
+    assert len(productions) == 1, "the healed reading was served from the unconfirmed publication"
+    offer = {row["task_id"]: row for row in second["panic_recovery"]}["expired-root"]["close_expired"]
+    assert (offer["target"], offer["scope"]) == ("expired-root", "cascade")
+    assert (second["panic_recovery_complete"], second["panic_recovery_reason"]) == (
+        (True, None) if gap is None else (False, "read_failed"))
+    _get(serving.app)
+    assert len(productions) == 1, "a confirmed reading is reused"
+
+
+@pytest.mark.parametrize("blocker", ["unbound-member", "live-owner", "live-review"])
+def test_an_expired_panic_holds_confirmed_blocker_is_no_doubt_and_is_reused(serving, monkeypatch, blocker):
+    """#4788's other side: work its Close would not take (an unbound member, a live owner, a review whose controller
+    is proven alive) is a confirmed reason, so the list is whole without that hold's Resume, Main keeps its deadline
+    row, and an unchanged revision is reused without probing that controller again."""
+    from ouroboros import review_operation
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue_transitions
+    from tests.test_panic_recovery_selection import _held
+
+    _ready_boot(serving, monkeypatch)
+    world = types.SimpleNamespace(root=serving.root, pending=serving.workers.PENDING)
+    _held(world, "expired-root")["deadline_at"] = "2026-01-01T00:00:00Z"
+    if blocker == "unbound-member":
+        lineage = {"root_task_id": "expired-root", "parent_task_id": "expired-root", "delegation_role": "subagent"}
+        write_task_result(serving.root, "queued-kid", "scheduled", chat_id=1, **lineage)
+        world.pending.append({"id": "queued-kid", "chat_id": 1, "type": "task", "_attempt": 1, **lineage})
+    elif blocker == "live-owner":
+        owner = queue_transitions._task_ownership_reason
+        monkeypatch.setattr(queue_transitions, "_task_ownership_reason", lambda tid, **kwargs: (
+            "task_live" if tid == "expired-root" else owner(tid, **kwargs)))
+    else:
+        _review_controller(monkeypatch, serving.root, alive=True)
+    first = _payload(_get(serving.app))
+    assert (first["panic_recovery_complete"], first["panic_recovery_reason"]) == (True, None)
+    assert "expired-root" not in {row["task_id"] for row in first["panic_recovery"]}
+    [row] = [row for row in first["main_attention"] if row["task_id"] == "expired-root"]
+    assert row["attention_reason"] == "deadline_expired" and "close_expired" not in row
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    probes = _counting(monkeypatch, review_operation, "controller_state")
+    _get(serving.app)
+    assert productions == [] and probes == [], "a confirmed blocker is reused like any whole reading"
+
+
+@pytest.mark.parametrize("heals", [True, False], ids=["recovered", "persistent"])
+@pytest.mark.parametrize("failure", ["census", "saved-queue"])
+def test_readers_who_meet_an_already_started_failed_read_share_one_later_check(serving, monkeypatch, failure, heals):
+    """Retry pressed while another reader's flight is already reading: its failed read (a census read, or the saved
+    queue's, which its key holds) may predate the press, so the readers who joined it after its reads began get one
+    later check, shared; a cancelled one starts nothing, and a failure that persists is answered, never looped on."""
+    _ready_boot(serving, monkeypatch)
+    if failure == "saved-queue":
+        from supervisor import queue_snapshot
+
+        heal = _fails_until_healed(monkeypatch, queue_snapshot, "saved_queue_unowned",
+                                   lambda *args, **kwargs: kwargs.get("require_readable"))
+    else:
+        heal, _hidden = _census_world(serving, monkeypatch, "presence-row")
+    checks = _counting(monkeypatch, publication.Publisher, "refresh")
+    real, productions, read, release = gateway_state._state_snapshot, [], threading.Event(), threading.Event()
+
+    def gated(request, direct=None, checkout=None, authors=None):
+        productions.append(request)
+        snapshot = real(request, direct=direct, checkout=checkout, authors=authors)
+        if len(productions) == 1:
+            read.set()  # the first flight has read, and a read failed
+            assert release.wait(30), "the test never released the first production"
+        return snapshot
+
+    monkeypatch.setattr(gateway_state, "_state_snapshot", gated)
+
+    async def scenario():
+        first = asyncio.ensure_future(gateway_state.api_state(_request(serving.app)))
+        assert await asyncio.to_thread(read.wait, 30)
+        if heals:
+            heal()
+        late = [asyncio.ensure_future(gateway_state.api_state(_request(serving.app))) for _ in range(3)]
+        gone = asyncio.ensure_future(gateway_state.api_state(_request(serving.app)))
+        await asyncio.sleep(0)  # one loop turn: each new reader runs to its await on the started flight
+        gone.cancel()
+        release.set()
+        answered = await first, await asyncio.gather(*late)
+        with pytest.raises(asyncio.CancelledError):
+            await gone
+        return answered
+
+    before, after = asyncio.run(scenario())
+    assert _payload(before)["panic_recovery_reason"] == "read_failed"
+    assert len(checks) == 2, "the late readers share one later check, never one each or a loop"
+    # A failed census read proves nothing of the next; the queue's is in the key, which a persistent one keeps.
+    assert len(productions) == (1 if failure == "saved-queue" and not heals else 2)
+    assert {_payload(response)["panic_recovery_reason"] for response in after} == {None if heals else "read_failed"}
+    assert {response.headers[publication.GENERATION_HEADER] for response in after} == {str(len(productions))}
+
+
+def test_a_burst_before_the_probe_begins_shares_one_production_even_when_its_read_fails(serving, monkeypatch):
+    """Readers who all arrived before the flight's reads began are answered by that one flight, a failed read too."""
+    _ready_boot(serving, monkeypatch)
+    _census_world(serving, monkeypatch, "presence-row")
+    productions = _counting(monkeypatch, gateway_state, "_state_snapshot")
+    begin, real_to_thread = threading.Event(), asyncio.to_thread
+
+    async def held_back(func, *args, **kwargs):  # the executor has not begun this flight's job yet
+        def job():
+            assert begin.wait(30), "the test never let the flight begin"
+            return func(*args, **kwargs)
+        return await real_to_thread(job)
+
+    monkeypatch.setattr(asyncio, "to_thread", held_back)
+
+    async def scenario():
+        readers = [asyncio.ensure_future(gateway_state.api_state(_request(serving.app))) for _ in range(4)]
+        await asyncio.sleep(0)  # one loop turn: every reader joins the one flight before its probe
+        begin.set()
+        return await asyncio.gather(*readers)
+
+    responses = asyncio.run(scenario())
+    assert len(productions) == 1
+    assert {_payload(response)["panic_recovery_reason"] for response in responses} == {"read_failed"}
 
 
 def test_a_reason_that_changes_alone_is_a_new_publication(serving, monkeypatch):
@@ -366,8 +683,8 @@ def test_a_settings_save_cannot_be_confirmed_by_an_older_shared_production(servi
     captured, release = threading.Event(), threading.Event()
     real, calls = gateway_state._state_snapshot, []
 
-    def gated(request, direct=None, checkout=None):
-        snapshot = real(request, direct=direct, checkout=checkout)
+    def gated(request, direct=None, checkout=None, authors=None):
+        snapshot = real(request, direct=direct, checkout=checkout, authors=authors)
         calls.append(snapshot["computers"]["new_sessions"] == "vps")
         if len(calls) == 1:
             captured.set()
@@ -485,6 +802,66 @@ def test_a_confirmed_park_crosses_the_hard_deadline_in_the_published_state(servi
     assert read()[0] == after, "an elapsed deadline is not a recurring publication trigger"
 
 
+def test_readers_joining_after_a_park_deadline_share_one_later_check(serving, monkeypatch):
+    """A successful flight read before the deadline cannot serve its old offer to readers arriving at the edge."""
+    import time
+    from datetime import datetime, timezone
+
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._budget_pause_exact_helpers import _parked
+
+    _ready_boot(serving, monkeypatch)
+    target = "park-crossing-in-flight"
+    edge = round(time.time()) + 60
+    fields = {"chat_id": 1, "delegation_role": "root",
+              "deadline_at": datetime.fromtimestamp(edge, timezone.utc).isoformat()}
+    _parked(serving.root, monkeypatch, task_id=target, extra=fields)
+    write_task_result(serving.root, target, "scheduled", root_task_id=target, **fields)
+    before_record = load_task_result(serving.root, target)
+    now = [edge - 0.001]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    checks = _counting(monkeypatch, publication.Publisher, "refresh")
+    real, read, release = gateway_state._state_snapshot, threading.Event(), threading.Event()
+
+    def gated(request, direct=None, checkout=None, authors=None):
+        snapshot = real(request, direct=direct, checkout=checkout, authors=authors)
+        if not read.is_set():
+            read.set()
+            assert release.wait(30), "the test never released the first publication"
+        return snapshot
+
+    monkeypatch.setattr(gateway_state, "_state_snapshot", gated)
+
+    async def scenario():
+        first = asyncio.create_task(gateway_state.api_state(_request(serving.app)))
+        try:
+            assert await asyncio.to_thread(read.wait, 30)
+            early = asyncio.create_task(gateway_state.api_state(_request(serving.app)))
+            await asyncio.sleep(0)  # joins while the publication's clock range still covers this arrival
+            now[0] = edge
+            late = [asyncio.create_task(gateway_state.api_state(_request(serving.app))) for _ in range(3)]
+            await asyncio.sleep(0)  # join the same flight, but its park clock range no longer covers arrival
+        finally:
+            release.set()
+        return await asyncio.gather(first, early), await asyncio.gather(*late)
+
+    def controls(response):
+        payload = _payload(response)
+        assert payload["panic_recovery_reason"] is None, "the clock alone must require rechecking a successful read"
+        [work] = payload["works"]
+        return {row["action"] for row in work["controls"] if row["target"] == target}
+
+    early, late = asyncio.run(scenario())
+    for response in early:
+        assert controls(response) == {"resume", "stop"}
+    for response in late:
+        assert controls(response) == {"close", "stop"}
+    assert len(checks) == 2, "all after-deadline readers share one later check"
+    assert {response.headers[publication.GENERATION_HEADER] for response in early} == {"1"}
+    assert {response.headers[publication.GENERATION_HEADER] for response in late} == {"2"}
+    assert load_task_result(serving.root, target) == before_record, "the GET does not exercise either door"
+
+
 def test_a_cached_member_tail_expires_without_a_queue_or_custody_write(serving, monkeypatch):
     from ouroboros import delegate_collection, delegate_custody, delegate_feed
     from tests.test_owner_pause import _live_tree
@@ -530,7 +907,7 @@ def test_publication_reprobes_an_effective_child_root_after_it_changes(serving, 
     def fake_probe(_root, roots=frozenset(), **_kwargs):
         return (tuple(sorted(roots)), revision[0])
 
-    def produce(_direct, _checkout):
+    def produce(_direct, _checkout, _authors):
         productions.append(1)
         return {"fields": {}, "task_bindings": {}, "roots": [child], "jobs": {}}
 
