@@ -70,6 +70,7 @@ INDEXABLE = {
     "/community/": SITE / "community" / "index.html",
     "/install/": SITE / "install" / "index.html",
     "/benchmarks/": SITE / "benchmarks" / "index.html",
+    "/benchmarks/frontierharness/": SITE / "public" / "benchmarks" / "frontierharness" / "index.html",
     "/history/first-48-hours/": SITE / "history" / "first-48-hours" / "index.html",
     "/llm-rating/": SITE / "public" / "llm-rating" / "index.html",
     "/llm-rating/editions.html": SITE / "public" / "llm-rating" / "editions.html",
@@ -1091,6 +1092,29 @@ def test_readme_and_benchmark_page_keep_claim_values_in_sync():
     for claim in claims:
         assert claim in readme
         assert claim in page
+
+
+def test_frontierharness_page_ships_whole_and_states_its_own_data():
+    """The FrontierHarness page is published whole (each of its files byte-identical in docs/), and the pass rate
+    and the two costs per task that its text, the README and the benchmark page state are the ones its data file
+    holds, where Ouroboros stands first of 23 harnesses by pass rate."""
+    source = SITE / "public" / "benchmarks" / "frontierharness"
+    files = sorted(path.relative_to(source) for path in source.rglob("*") if path.is_file())
+    assert {Path("index.html"), Path("data.js"), Path("og.png")} <= set(files)
+    for rel in files:
+        assert (source / rel).read_bytes() == (DOCS / "benchmarks" / "frontierharness" / rel).read_bytes(), rel
+    text = (source / "data.js").read_text(encoding="utf-8")
+    data = json.loads(text.removeprefix("window.FH = ").rstrip().removesuffix(";"))
+    rows = sorted(data["harnesses"], key=lambda row: -row["all"]["p"])
+    assert len(rows) == 23 and rows[0]["id"] == "ouroboros" and rows[0]["all"]["p"] > rows[1]["all"]["p"]
+    claude = next(row for row in rows if row["id"] == "claude-code")
+    stated = (f'{rows[0]["all"]["p"]:.2f}%', f'${rows[0]["all"]["cost"]:.2f}', f'${claude["all"]["cost"]:.2f}')
+    page = (source / "index.html").read_text(encoding="utf-8")
+    for surface in (page, (REPO / "README.md").read_text(encoding="utf-8"),
+                    (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8")):
+        for value in stated:
+            assert value in surface, value
+    assert f'content="{ORIGIN}/benchmarks/frontierharness/og.png"' in page
 
 
 def test_terminal_bench_claim_applies_disclosed_reward_hack_correction():
