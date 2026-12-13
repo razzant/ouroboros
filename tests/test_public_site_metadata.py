@@ -70,6 +70,7 @@ INDEXABLE = {
     "/community/": SITE / "community" / "index.html",
     "/install/": SITE / "install" / "index.html",
     "/benchmarks/": SITE / "benchmarks" / "index.html",
+    "/benchmarks/frontierharness/": SITE / "public" / "benchmarks" / "frontierharness" / "index.html",
     "/history/first-48-hours/": SITE / "history" / "first-48-hours" / "index.html",
     "/llm-rating/": SITE / "public" / "llm-rating" / "index.html",
     "/llm-rating/editions.html": SITE / "public" / "llm-rating" / "editions.html",
@@ -1091,6 +1092,60 @@ def test_readme_and_benchmark_page_keep_claim_values_in_sync():
     for claim in claims:
         assert claim in readme
         assert claim in page
+
+
+def test_frontierharness_page_ships_whole_and_states_its_own_data():
+    """The FrontierHarness page is published whole (each of its files byte-identical in docs/), and every place that
+    states the result reads as the page's data file does, where Ouroboros stands first of 23 harnesses by pass rate:
+    the page's headline numbers, lead and saving, its method note's counts and costs, the README's paragraph, chart
+    description and table row, and the benchmark page's row."""
+    source = SITE / "public" / "benchmarks" / "frontierharness"
+    files = sorted(path.relative_to(source) for path in source.rglob("*") if path.is_file())
+    assert {Path("index.html"), Path("data.js"), Path("og.png")} <= set(files)
+    for rel in files:
+        assert (source / rel).read_bytes() == (DOCS / "benchmarks" / "frontierharness" / rel).read_bytes(), rel
+    text = (source / "data.js").read_text(encoding="utf-8")
+    data = json.loads(text.removeprefix("window.FH = ").rstrip().removesuffix(";"))
+    rows = sorted(data["harnesses"], key=lambda row: -row["all"]["p"])
+    assert len(rows) == 23 and rows[0]["id"] == "ouroboros" and rows[0]["all"]["p"] > rows[1]["all"]["p"]
+    stats = {row["id"]: row["all"] for row in rows}
+
+    def rate(harness: str) -> str:
+        return f'{stats[harness]["p"]:.2f}%'
+
+    def cost(harness: str) -> str:
+        return f'${stats[harness]["cost"]:.2f}'
+
+    page = (source / "index.html").read_text(encoding="utf-8")
+    headline = page.split('<ul class="numbers">', 1)[1].split("</ul>", 1)[0]
+    assert re.findall(r"<li><b>([^<]+)</b>", headline) == [
+        rate("ouroboros"), cost("ouroboros"), f'{stats["ouroboros"]["cache"]:.1f}%']
+    assert f'+{rows[0]["all"]["p"] - rows[1]["all"]["p"]:.2f} pp' in headline
+    saving = round(100 * (1 - stats["ouroboros"]["cost"] / stats["claude-code"]["cost"]))
+    assert f"{saving}% less than Claude Code" in headline
+    meta = data["meta"]
+    method = page.split('<details class="method">', 1)[1].split("</details>", 1)[0]
+    for value in (cost("ouroboros"), cost("claude-code"),
+                  *(f"{meta[key + 'Passes']:,}" for key in ("clean", "raw", "audited")),
+                  *(f"{meta[key + 'Pct']:.2f}%" for key in ("clean", "raw", "audited"))):
+        assert value in method, ("method note", value)
+    assert f'content="{ORIGIN}/benchmarks/frontierharness/og.png"' in page
+    readme = (REPO / "README.md").read_text(encoding="utf-8").splitlines()
+    bench = (SITE / "benchmarks" / "index.html").read_text(encoding="utf-8").splitlines()
+    places = {
+        "README paragraph": next(line for line in readme if line.startswith("On [FrontierHarness Eval v1.1]")),
+        "README chart": next(line for line in readme if "assets/bench-frontierharness.png" in line),
+        "README row": next(line for line in readme if line.startswith("| FrontierHarness Eval v1.1 |")),
+        "benchmark page row": next(line for line in bench if "<td>FrontierHarness Eval v1.1</td>" in line),
+    }
+    for name, place in places.items():
+        stated = [rate("ouroboros"), cost("ouroboros"), rate("claude-code"), cost("claude-code")]
+        if name != "README paragraph":
+            stated += [rate("zcode"), rate("codex")]
+        if name.endswith("row"):
+            stated.append(f'{meta["rawPct"]:.2f}%')
+        for value in stated:
+            assert value in place, (name, value)
 
 
 def test_terminal_bench_claim_applies_disclosed_reward_hack_correction():
