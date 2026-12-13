@@ -307,6 +307,7 @@ def _undo_landing(drive_root: pathlib.Path, name: str, record: Dict[str, Any], r
     against the owner's current choice and live calls. Without a snapshot nothing was replaced (its
     owner removed an incomplete copy); a reconcile failure is logged and never replaces the error."""
     from ouroboros.marketplace.install import restore_payload_state
+    from ouroboros.skill_uninstall_state import reconcile_after_aborted_change
 
     if record.get("pending_update"):
         restored = restore_update_snapshot(drive_root, name, "landing_failed")
@@ -317,20 +318,7 @@ def _undo_landing(drive_root: pathlib.Path, name: str, record: Dict[str, Any], r
     if aside is not None and not occupant_dir.exists():
         aside.rename(occupant_dir)
     if restored and was_live:
-        _load_again(drive_root, name)
-
-
-def _load_again(drive_root: pathlib.Path, name: str) -> None:
-    """Reconcile an extension unloaded for a change that did not happen; a failure is logged and never replaces the
-    error."""
-    try:
-        from ouroboros.config import load_settings
-        from ouroboros.extension_loader import reconcile_extension
-
-        reconcile_extension(name, pathlib.Path(drive_root), load_settings)
-    except Exception:
-        log.warning("%s was unloaded for a change that did not happen and still needs reconciliation", name,
-                    exc_info=True)
+        reconcile_after_aborted_change(drive_root, name)
 
 
 def _land_builtin(drive_root: pathlib.Path, plan: Dict[str, Any], record: Dict[str, Any], *,
@@ -1170,8 +1158,8 @@ def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool =
     from ouroboros.marketplace.isolated_deps import DEPS_STATE_FILENAME
     from ouroboros.skill_loader import find_skill, skill_state_dir_path
     from ouroboros.skill_uninstall_state import (
-        connected_refusal, connections_held, removal_action, removed_identity, still_connected,
-        write_uninstall_tombstone,
+        connected_refusal, connections_held, reconcile_after_aborted_change, removal_action, removed_identity,
+        still_connected, write_uninstall_tombstone,
     )
 
     if managed := change_refusal(name, "uninstall"):  # before the unload and the removal
@@ -1214,7 +1202,7 @@ def uninstall_installed(drive_root: pathlib.Path, name: str, *, explicit: bool =
         if not (explicit and places):
             shutil.rmtree(skill_dir)
     if explicit and places:
-        _load_again(drive_root, name)  # only now: loading may take the lock that just went
+        reconcile_after_aborted_change(drive_root, name)  # only now: loading may take the lock that just went
         raise connected(places)
     discard_update_snapshot(pathlib.Path(drive_root), name)
     (skill_state_dir_path(pathlib.Path(drive_root), name) / DEPS_STATE_FILENAME).unlink(missing_ok=True)
