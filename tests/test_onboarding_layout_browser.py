@@ -471,7 +471,7 @@ def test_focus_stops_clear_of_the_footer_by_its_measured_height(wizard, tmp_path
 
     # A key with a long name and no address yet: the reason beside Continue wraps to more lines, and the padding follows.
     page.evaluate("window.scrollTo(0, 0)")
-    page.locator('[data-connection-add="openai-compatible"]').click()
+    page.locator('[data-connection-add="openai-compatible"]:not([data-connection-preset])').click()
     page.locator('[data-connection-row][data-draft="1"] [data-connection-label]').fill("A compatible server with a very long name that the reason repeats in full")
     page.wait_for_function("() => document.querySelector('.wizard-error').textContent.includes('enter the Base URL')")
     report["long_reason"] = {"footer": _settled_clearance(page), "reason": page.locator(".wizard-error").inner_text()}
