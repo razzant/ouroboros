@@ -92,6 +92,17 @@ class ElementStub {
     append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
     prepend(...nodes) { const before = this.children[0] || null; nodes.forEach((node) => this.insertBefore(node, before)); }
     insertAdjacentElement(_position, node) { const list = this.parentNode?.children || []; return this.parentNode?.insertBefore(node, list[list.indexOf(this) + 1] || null); }
+    // As in a browser, the nodes land before this node's first following sibling that is not among them.
+    after(...nodes) {
+        const list = this.parentNode?.children || [], next = list.slice(list.indexOf(this) + 1).find((node) => !nodes.includes(node)) || null;
+        nodes.forEach((node) => this.parentNode?.insertBefore(node, next));
+    }
+    get nextElementSibling() {
+        const list = (this.parentNode?.children || []).filter((child) => child.nodeType !== 3), index = list.indexOf(this);
+        return index < 0 ? null : list[index + 1] || null;
+    }
+    // A walk past a row asks what it is (a class, or a list of them, as chat_dom_fixture.js answers).
+    matches(selector) { return selector.split(',').some((part) => part.trim().startsWith('.') && this.classList.contains(part.trim().slice(1))); }
     insertBefore(node, before) {
         if (node?.isDocumentFragment) {
             for (const child of [...node.children]) this.insertBefore(child, before);

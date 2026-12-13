@@ -2996,6 +2996,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 
 .chat-live-card {
+    --live-card-inset-inline: 20px;
     align-self: flex-start;
     /* The left voice's one measure (#chat-messages --feed-measure): monotonic across the 620px column, so the card's
        internal narrow regime (<= 560px) starts only when the COLUMN itself is narrow. */
@@ -3112,8 +3113,8 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-summary-button {
     box-sizing: border-box;
     width: 100%;
-    /* The card's inset: 20px at the sides, 16px on top; the foot below closes it. */
-    padding: 16px 20px 12px;
+    /* The card's inset; the foot below closes it. */
+    padding: var(--space-4) var(--live-card-inset-inline) var(--space-3);
     display: flex;
     flex-direction: column;
     gap: var(--space-2);
@@ -3201,14 +3202,14 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-disabled);
 }
 
-/* The card's clock beside its chip (chat_activity.js paintHeadClock): `updated` or `started` in the meta line's ink.
-   A child's clock ends its meta line; a shell that became a child never keeps a root's clock in its identity row. */
+/* The clock yields its intrinsic width to the root's doors. It takes the line below the chip when it cannot
+   stand beside it, and only breaks its own text if even that line is too short. A child's clock is in its meta line. */
 .chat-live-when {
     color: var(--text-secondary);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
 }
 
 .chat-live-card.subagent > .chat-live-summary-button .chat-live-when {
@@ -3457,13 +3458,13 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    A root card's foot is one band (owner 30.10, B, below): the meta at its left, the commands at its right end. A
    child's row leads with its docked Reviews count and a work portal's with its Project reference, each under the
    meta line (with its clock) at every width. */
-/* The work card's foot (meta line, its one action row) shares the card's 20px insets. */
+/* The work card's foot (meta line, its one action row) shares the card's inset. */
 .chat-live-foot {
     display: flex;
     flex-direction: column;
     align-items: stretch;
     gap: var(--space-2);
-    padding: var(--space-2) 20px var(--space-3);
+    padding: var(--space-2) var(--live-card-inset-inline) var(--space-3);
 }
 
 .chat-live-foot-end {
@@ -3487,9 +3488,9 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The root card's band: facts left (the work's model first, then the telemetry line), the command cluster right on the
    controls' height; when the two do not fit the cluster wraps whole under the facts, so no fact is ever stranded under
-   a button. It sits 12px under the card's line and keeps the card's 16px inset below. With no receipt, fact or command
-   it closes the card on its summary (`> *`, never `:empty`, inside `:has()`: WebKit re-matches that when a late
-   Continue lands). */
+   a button (over a narrow card's open map the A2's two rows stand instead, below). It sits 12px under the card's line
+   and keeps the card's 16px inset below. With no receipt, fact or command it closes the card on its summary (`> *`,
+   never `:empty`, inside `:has()`: WebKit re-matches that when a late Continue lands). */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot {
     flex-direction: row;
     flex-wrap: wrap;
@@ -4142,120 +4143,295 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: none;
 }
 
-/* The subagent map (DESIGN §5 "The subagent map", task_map.js): a root's helpers stand on a map of who delegated to whom,
-   and the one member the reader picked is read under it in its own card. The map gives each member card a place: `plate`
-   the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its nesting), `off` the
-   rest. Every card stays in the DOM, so counting, hydration and completion read the whole team. */
+/* The subagent map (DESIGN §5 "The subagent map", task_map.js; A2 fork): beside a root's
+   words (under them on a narrow card) its team forks from the team's centre token in thin curves to at most four named
+   rows, and the member the reader picks is read under the card in its own card. The map gives each member card a
+   place: `plate` the picked one, `path` its ancestors (only their child containers stay, so the plate keeps its
+   nesting), `off` the rest. Every card stays in the DOM, so counting, hydration and completion read the whole team; a
+   container that shows none of them takes no room. */
 .chat-subagents[data-map] {
     display: block;
     margin: 0 var(--space-5) var(--space-3);
     padding: 0;
     border: 0;
 }
+.chat-subagents[data-map]:not(:has(> .task-map, .chat-live-card[data-map-place="plate"])) { display: none; }
 .chat-subagents[data-map] .chat-subagents,
 .chat-live-card.subagent[data-map-place="path"]:not([hidden]) { display: contents; }
 .chat-live-card.subagent[data-map-place="off"],
 .chat-subagents[data-map] .chat-live-card.subagent:not([data-map-place]),   /* a newcomer until the map places it */
 .chat-live-card.subagent[data-map-place="path"] > :not(.chat-subagents) { display: none; }
 
+/* The root's two columns while its fork stands open (`data-task-map="fork"`): its words and commands at the start, the
+   fork beside them in the A2 proportions, its rows from the card's top inset, so the root's words grow or shrink beside
+   them without moving a target; what follows (Reviews, Details, notes, the member read, earlier episodes) spans the
+   card. A card cannot query its own width, so a narrow one keeps the grid with every part across it, the map under the
+   commands. Its team's list (`team`) opens under the root in the card's own composition, compact at its width. */
+.chat-live-card[data-task-map="fork"] {
+    display: grid;
+    grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
+    grid-template-rows: auto 1fr;   /* a fork taller than the words grows the commands' row, never a gap above it */
+    align-items: start;
+}
+.chat-live-card[data-task-map="fork"] > * { grid-column: 1 / -1; }
+.chat-live-card[data-task-map] > .task-map { padding: 0 var(--live-card-inset-inline) var(--space-4); }
+.chat-subagents[data-map] > .task-map { padding-bottom: var(--space-3); }   /* an earlier episode's, over its team */
+@container livecard (min-width: 561px) {
+    .chat-live-card[data-task-map="fork"] > .chat-live-summary-button { grid-column: 1; grid-row: 1; }
+    /* The fork shares this gutter with its root's head; use the small gaps between the chip and quiet doors. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button { padding-inline-end: var(--space-1); }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button > .chat-live-summary {
+        column-gap: var(--space-1);
+    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors {
+        gap: var(--space-1);
+        margin-inline-end: calc(-1 * var(--space-1));
+    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-summary-button .chat-live-doors > button {
+        padding-inline: var(--space-1);
+    }
+    /* Its facts and commands stand as one column at the fork's rhythm: the model, its telemetry, the command row. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot {
+        grid-column: 1;
+        grid-row: 2;
+        flex-direction: column;
+        align-items: flex-start;
+        row-gap: var(--space-2);
+    }
+    /* A line of its own (a Swarm receipt, a remote session) still spans the root's column. */
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) {
+        align-self: stretch;
+    }
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end,
+    .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end > .chat-live-actions {
+        justify-content: flex-start;
+        margin-inline-start: 0;
+    }
+    /* Its own gutter parts its first control (Back, the centre) from the root's last door; its end keeps the card's inset. */
+    .chat-live-card[data-task-map="fork"] > .task-map {
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        padding-block: var(--space-4);
+        padding-inline: var(--space-2) var(--live-card-inset-inline);
+    }
+}
+/* Under a finger the command row parts from the model's reach above it by the two overshoots (see the band's rule). */
+@media (pointer: coarse) {
+    @container livecard (min-width: 561px) {
+        .chat-live-card[data-task-map="fork"]:not(.subagent) > .chat-live-foot > .chat-live-foot-end { margin-top: var(--space-2); }
+    }
+}
+/* The root's band over an open map (A2), its model shown: the facts stand as a column (the model over its telemetry
+   line) and the commands, `Team N` first while the map is the card's own (task_map.js teamDoor), at the band's end,
+   the facts keeping 12rem. Under 29rem it stands on two rows: `Team N` ends the model's row; the telemetry line and
+   the work's own commands stand on the next, those at its end. The line keeps all but those commands' room (10rem:
+   Turn into project and Stop…), so it never stands beside the model and Team; more commands wrap under it at its
+   end. The map follows at the fork's rhythm; under a finger the rows keep the band's air. */
+.chat-live-foot > :is(.chat-live-model, .chat-live-meta) { grid-column: 1; }
+.chat-live-foot > .chat-live-foot-end { grid-column: 2; grid-row: span 2; }
+.chat-live-foot > :is(.chat-live-swarm-receipt, .remote-session-line) { grid-column: 1 / -1; }
+@container livecard (min-width: 29rem) {
+    .chat-live-card[data-task-map="team"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        display: grid;
+        grid: auto-flow dense / minmax(12rem, 1fr) auto;
+        align-items: center;
+        gap: 0 var(--space-3);
+        padding-bottom: var(--space-2);
+    }
+}
+@container livecard (min-width: 29rem) and (not (min-width: 561px)) {
+    .chat-live-card[data-task-map="fork"] > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        display: grid;
+        grid: auto-flow dense / minmax(12rem, 1fr) auto;
+        align-items: center;
+        gap: 0 var(--space-3);
+        padding-bottom: var(--space-2);
+    }
+}
+@container livecard not (min-width: 29rem) {
+    .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        justify-content: flex-end;
+        column-gap: var(--space-2);
+        padding-bottom: var(--space-2);
+    }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-meta { flex: 1 0 calc(100% - 10rem); order: 1; }
+    /* No telemetry yet: its empty line still parts the rows, so the work's commands never join the model's. */
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-meta:empty { display: block; }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end,
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > .chat-live-actions { display: contents; }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > .chat-live-actions > .task-map-door { margin-inline-start: auto; }
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > :not(.chat-live-actions),
+    .chat-live-card[data-task-map] > .chat-live-foot > .chat-live-model:not([hidden]) ~ .chat-live-foot-end > .chat-live-actions > :not(.task-map-door) { order: 1; }
+}
+@media (pointer: fine) {
+    @container livecard not (min-width: 29rem) {
+        .chat-live-card[data-task-map] > .chat-live-foot:has(> .chat-live-model:not([hidden])) { row-gap: var(--space-2); }
+    }
+}
+/* Beside an open map the compact Details door counts its notes (`Details 36`, task_phase_chip.js), the number its
+   accessible name already says. */
+.chat-live-notes { display: none; }
+.chat-live-card[data-task-map] > .chat-live-summary-button .chat-live-notes:not(:empty) {
+    display: inline;
+    margin-inline-start: calc(var(--space-1) * -1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);   /* its door's size, never the title's */
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+
 .task-map {
     --task-map-under: var(--voice-ouroboros-card);
+    --task-map-tight-gap: calc(var(--space-1) / 2);
+    --task-map-hit: 44px;
     position: relative;
-    z-index: 1;   /* the thread's knot lies on the plate's edge */
-}
-.task-map-counts {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
     min-width: 0;
-    min-height: var(--control-h-sm);
 }
-.task-map-lead { display: flex; flex: none; }
-span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height: 18px; color: var(--text-primary); }
-.task-map-groups {
-    display: flex;
-    flex: 1 1 auto;
-    align-items: center;
-    gap: var(--space-3);
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-    font-size: var(--type-meta);
-    line-height: 18px;
-    color: var(--text-meta);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-}
-.task-map-groups::-webkit-scrollbar { display: none; }
-.task-map-state { display: inline-flex; flex: none; align-items: center; gap: 6px; }
-.task-map-n { display: none; }   /* a state's phrase stands whole as its language words it; a narrow card keeps its number */
-@container livecard (max-width: 440px) {
-    .task-map-word { display: none; }
-    .task-map-n { display: inline; }
-}
-/* The read team's list (the shared menu, task_map.js): every member by name, model and state, whatever the map draws;
-   its foot jumps to the team's last member and back. Its tokens are the map's on the menu's own backing. */
-.task-map-door { flex: none; }
-.task-map-list { --task-map-under: rgb(var(--shell-rgb)); width: min(340px, var(--ui-popup-max-width)); }
-.ui-popup .task-map-row { display: flex; align-items: center; gap: var(--space-3); padding-block: 6px; }
-.task-map-row .task-map-token { --tk: 26px; }
-.task-map-row-words { display: flex; flex-direction: column; min-width: 0; }
-.task-map-row-words > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-map-row-name { font-weight: 500; }
-.task-map-row-line { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); font-variant-numeric: tabular-nums; }
-.ui-popup .task-map-row[aria-checked="true"] { background: var(--accent-12); }
-.task-map-row[aria-checked="true"] .task-map-row-name { color: var(--tone-crimson-word); }
-.task-map-list-foot { flex: none; padding-top: var(--space-1); }
-.ui-popup .task-map-jump { font-weight: 600; }
+.task-map-bar { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-3); }
+.task-map-page { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+/* The team's door, first of the root's commands: `Team N`, its count the one tonal word of the row. */
+.task-map-door > b { font-weight: 600; color: var(--tone-crimson-word); font-variant-numeric: tabular-nums; }
+/* Away from the root's own fork, the way up: Back, the root, the picked member's parent (whose name gives way first);
+   a lead picked names itself over its own fork. */
+.task-map-head { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.task-map-head > .shell-back { margin-inline-end: var(--space-1); }
+.task-map-up { flex: 0 1 auto; gap: var(--task-map-tight-gap); min-width: 0; max-width: 100%; }
+.task-map-up > svg { flex: none; }
+.task-map-up > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:root[dir="rtl"] .task-map-up > svg { scale: -1 1; }
+.task-map-lead { margin: 0; overflow-wrap: anywhere; font-size: var(--type-body); font-weight: 600; line-height: var(--line-title); }
 
-/* The canvas: links under the members, the lit path from the root to the pick, and the thread that runs 10px past the
-   canvas to its knot on the plate's edge. The drawing is laid out in physical coordinates (task_map_layout.js), so it
-   reads left to right in every direction; each caption keeps its own words' direction. */
-.task-map-canvas { position: relative; direction: ltr; margin-block: var(--space-2) 10px; }
-.task-map-canvas[hidden] { display: none; }
-.task-map-wires { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-/* A rank's links lie on one stem, so the layer is muted, not each line: a stem six links share reads as one branch. */
-.task-map-links { opacity: 0.3; }
-:root[data-theme="light"] .task-map-links { opacity: 0.2; }
-.task-map-wire { fill: none; stroke: var(--text-primary); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.task-map-wire.new { animation: task-map-in var(--motion-open) var(--ease-sheet); }
-.task-map-trace, .task-map-thread {
+/* The fork: the team's centre token, its rows, and a curve from the one to each row's token under them all. */
+.task-map-fork {
+    --task-map-curve-run: 19px;
+    --task-map-hub-narrow-shift: -7px;   /* aligns the centre's token with the words above */
+    position: relative;
+    display: grid;
+    grid-template-columns: var(--task-map-hit) minmax(0, 1fr);
+    column-gap: var(--task-map-curve-run);
+    align-items: center;
+    isolation: isolate;
+}
+.task-map-wires { position: absolute; inset: 0; z-index: -1; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.task-map-wires path {
     fill: none;
-    stroke: var(--tone-crimson-word);
+    stroke: var(--text-secondary);
+    stroke-opacity: 0.35;
+    stroke-width: 1.5;
     stroke-linecap: round;
-    stroke-linejoin: round;
-    stroke-dasharray: 1 2;
+    transition: stroke 0.12s ease, stroke-opacity 0.12s ease;
 }
-.task-map-trace { stroke-width: 2.5; }
-.task-map-thread { stroke-width: 1.5; }
-.task-map-knot { fill: var(--tone-crimson-word); }
-.task-map-knot[hidden] { display: none; }
-.task-map-els { position: absolute; inset: 0; }
-
-/* A member: its executor's token (the harness mark, its state on the badge) over its name and model. A coordinator's
-   own children sit beside its token as a cluster; the token shifts by half of it (--bud) and the caption spans both. */
-.task-map-node {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 2;
+.task-map-wires path[data-lit] { stroke: var(--tone-crimson-word); stroke-opacity: 1; stroke-width: 2; }
+.task-map-hub {
+    display: grid;
+    place-items: center;
+    width: var(--task-map-hit);
+    height: var(--task-map-hit);
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--text-primary);
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+.task-map-rows { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.task-map-row,
+.task-map-member {
     display: flex;
-    flex-direction: column;
+    flex: none;
     align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+    min-height: var(--task-map-hit);
     padding: 0;
     border: 0;
     border-radius: var(--radius-inner);
     background: none;
     color: var(--text-primary);
     font: inherit;
-    text-align: center;
+    text-align: start;
     cursor: pointer;
+    transition: var(--motion-tone);
     -webkit-tap-highlight-color: transparent;
 }
-.task-map-node::after { content: ""; position: absolute; inset: -2px; }
-.task-map-node:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-/* What a gesture's flight leaves behind fades where it stood: a token, a "+N" or "…" there takes no press. */
-.task-map-els > .ghost { pointer-events: none; }
+:is(.task-map-row, .task-map-member) > .task-map-token {
+    --tk: 28px;
+}
+.task-map-words { display: flex; flex: 1 1 auto; flex-direction: column; gap: var(--task-map-tight-gap); min-width: 0; }
+/* A member's name is its card's in two lines at most (its accessible name says it whole); under it its state, executor
+   and model, each part whole on a line while it fits. */
+.task-map-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-size: var(--type-body);
+    font-weight: 500;
+    line-height: var(--line-title);
+    color: var(--text-primary);
+    transition: var(--motion-tone);
+}
+.task-map-meta,
+.task-map-from {
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.task-map-meta > span { display: inline-block; max-width: 100%; }
+/* A row's way down from the root's own team (the whole list): one line, its nearest lead last, the farther names giving
+   way first where the line is short. The step's sign stays outside its clipped name, like the steps of .shell-back-label. */
+.task-map-from { display: flex; gap: var(--space-1); min-width: 0; }
+.task-map-from > span { display: flex; flex: 0 1 auto; min-width: 2ch; }
+.task-map-from > span:not(:last-child) { flex-shrink: 100; }
+.task-map-from > span > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-map-from > span::after { content: " ›"; flex: none; white-space: pre; }
+/* The rows' lines stand on whole pixels, so a row arriving above the reader moves the feed by whole pixels, which every
+   engine's scroll keeps exactly (a WebKit scroll offset is whole). */
+@supports (line-height: round(1em, 1px)) {
+    .task-map-name { line-height: round(1em * var(--line-title), 1px); }
+    :is(.task-map-meta, .task-map-from) { line-height: round(1em * var(--line-meta), 1px); }
+}
+/* A row's buds: the first members of its own team by their marks' colours and shapes (status_mark.js paints them),
+   then how many it leads. */
+.task-map-buds {
+    --task-map-bud-size: 5px;
+    --task-map-bud-gap: 3px;
+    --task-map-bud-ring: 1px;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 500;
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+.task-map-buds > span {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--task-map-bud-gap);
+    max-width: calc(3 * var(--task-map-bud-size) + 2 * var(--task-map-bud-gap));
+}
+.task-map-bud { display: block; width: var(--task-map-bud-size); height: var(--task-map-bud-size); border-radius: 50%; background: var(--text-secondary); }
+.task-map-bud[data-shape="moving"] { background: var(--status-live-fg); }
+.task-map-bud[data-shape="still"] { opacity: 0.4; }
+.task-map-bud[data-shape="pause"] { opacity: 0.7; }
+.task-map-bud[data-hue="ok"] { background: var(--mark-ok); }
+.task-map-bud[data-hue="failed"] { background: var(--red); }
+.task-map-bud[data-hue="neutral"] { background: var(--text-meta); }
+.task-map-bud[data-hue="owner"] { background: var(--mark-owner); }
+.task-map-bud[data-hue="unread"] { background: var(--mark-unread); }
+.task-map-bud[data-shape="ring"] { background: none; box-shadow: inset 0 0 0 var(--task-map-bud-ring) var(--text-secondary); }
+.task-map-bud[data-shape="ring"][data-hue="failed"] { box-shadow: inset 0 0 0 var(--task-map-bud-ring) var(--red); }
+
+/* A member's token: its executor's mark, its state on the badge. */
 .task-map-token {
     position: relative;
     display: grid;
@@ -4263,7 +4439,6 @@ span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height:
     place-items: center;
     width: var(--tk, 30px);
     height: var(--tk, 30px);
-    margin-right: var(--bud, 0px);   /* the cluster's room, on the side the layout draws it */
     border-radius: 50%;
     background: var(--surface-capsule);
     color: var(--text-primary);
@@ -4276,13 +4451,6 @@ span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height:
 /* Only the request names this executor's model, or nothing does yet: an unlit token, its words say which. */
 .task-map-token:is([data-model="requested"], [data-model="unknown"]) { background: var(--task-map-under); color: var(--text-meta); box-shadow: none; }
 .task-map-token:is([data-model="requested"], [data-model="unknown"]) > .task-map-ring { display: block; }
-@media (hover: hover) {
-    .task-map-node:hover .task-map-token { background: var(--surface-capsule-hover); }
-}
-.task-map-node:active .task-map-token { filter: var(--press); }
-.task-map-node[aria-pressed="true"] .task-map-token { background: var(--tone-crimson); color: var(--tone-crimson-ink); box-shadow: var(--elev-rest); }
-.task-map-node[aria-pressed="true"]:active .task-map-token { filter: var(--press-solid); }
-.task-map-node[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
 /* The token's state: its card's own status mark (status_mark.js, the ui.css recipe draws it) on a socket of the map's
    ground centred on the token's corner, a disc round one fact and a pill round the dots. A member at rest has none. */
 .task-map-badge {
@@ -4299,191 +4467,121 @@ span.task-map-team { font-size: var(--type-meta); font-weight: 600; line-height:
     box-sizing: border-box;
     min-width: 11px;
     min-height: 11px;
-    padding: 2px;
-    border-radius: 999px;
+    padding: var(--task-map-tight-gap);
+    border-radius: var(--pill-radius);
     background: var(--task-map-under);
     color: var(--text-meta);   /* the still marks' ink */
     transform: translate(-50%, -50%);
 }
 .task-map-badge .status-mark { min-height: 3px; }
-.task-map-badge .status-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }   /* live work, as its bead */
+.task-map-badge .status-mark[data-shape="moving"] { --mark-ink: var(--status-live-fg); }   /* live work, as its bud */
 .task-map-badge .status-mark[data-shape="pause"] > i { height: 6px; }
-.task-map-cap {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-width: 0;
-    max-width: 100%;
-    margin-top: 2px;
-    transition: opacity var(--motion-fade) var(--ease-sheet);
-}
-.task-map-cap > * {
-    display: block;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    unicode-bidi: plaintext;
-    font-size: var(--type-meta);
-    line-height: 14px;
-}
-.task-map-name { font-weight: 600; color: var(--text-primary); transition: var(--motion-tone); }
-/* No model is recorded: the name takes both lines in whole words. */
-.task-map-cap > .task-map-name.two {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    max-height: 28px;
-    white-space: normal;
-    overflow-wrap: anywhere;
-    text-overflow: clip;
-}
-/* A name with a distinguishing tail ("Pair scout… B"): the tail stays whole, the beginning gives way. */
-.task-map-cap > .task-map-name.apart { display: flex; justify-content: center; }
-.task-map-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.task-map-tail { flex: none; white-space: pre; }
-/* Proportional digits, as the layout measures them: an amount fits whole or the shorter form stands. */
-.task-map-model { color: var(--text-meta); }
-/* In flight a caption cannot be read and hides the token's way: it returns when the member stands. */
-.task-map-node.fly .task-map-cap { opacity: 0; transition: none; }
-.task-map-node.ghost .task-map-cap { display: none; }
-
-/* A bead: a member without a caption, its state said by the colour and shape its mark would have. Its place is its
-   transform, so a bead grows by size with a negative margin (a scale would multiply the translation). */
-.task-map-bead {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 1;
-    display: block;
-    width: 8px;
-    height: 8px;
-    padding: 0;
-    border: 0;
-    border-radius: 50%;
-    background: var(--text-secondary);
-    pointer-events: none;
-    transition: width var(--motion-fade) var(--ease-sheet), height var(--motion-fade) var(--ease-sheet), margin var(--motion-fade) var(--ease-sheet);
-}
-.task-map-bead[data-shape="moving"] { background: var(--status-live-fg); }
-.task-map-bead[data-shape="still"] { opacity: 0.4; }
-.task-map-bead[data-shape="pause"] { opacity: 0.7; }
-.task-map-bead[data-hue="ok"] { background: var(--mark-ok); }
-.task-map-bead[data-hue="failed"] { background: var(--red); }
-.task-map-bead[data-hue="neutral"] { background: var(--text-meta); }
-.task-map-bead[data-hue="owner"] { background: var(--mark-owner); }
-.task-map-bead[data-hue="unread"] { background: var(--mark-unread); }
-.task-map-bead[data-shape="ring"] { background: none; box-shadow: inset 0 0 0 1.5px var(--text-secondary); }
-.task-map-bead[data-shape="ring"][data-hue="failed"] { box-shadow: inset 0 0 0 1.5px var(--red); }
-.task-map-bead[data-cur] { width: 12px; height: 12px; margin: -2px; }
-.task-map-bead.ghost { transition: none; }
-/* A member that arrived in the background: a button the size of its own cell, so it covers no neighbour. */
-button.task-map-bead.new { z-index: 4; cursor: pointer; pointer-events: auto; animation: task-map-land var(--motion-open) var(--ease-sheet) both; }
-button.task-map-bead.new::after { content: ""; position: absolute; inset: -1.5px; }
-/* A cluster is one target: a coordinator's children over its token's button, collapsed siblings under the members. */
-.task-map-hit { position: absolute; left: 0; top: 0; z-index: 0; border-radius: var(--radius-inner); cursor: pointer; transition: var(--motion-tone); }
-.task-map-hit[data-role="bud"] { z-index: 3; border-radius: 8px; }
+/* A press answers in the token's colour; the member read stands in the strong crimson, the centre where the reader
+   stands on it too, and its name in the crimson word. */
 @media (hover: hover) {
-    .task-map-hit:hover { background: var(--surface-tray); }
+    :is(.task-map-row, .task-map-member, .task-map-hub):hover > .task-map-token { background: var(--surface-capsule-hover); }
+    :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]):hover > .task-map-token {
+        background: var(--tone-crimson-hover);
+    }
+    .task-map-member:hover { background: var(--surface-tray); }
 }
-.task-map-hit:active { background: var(--surface-tray); }
-/* A team's "+N", and the "…" that holds a deep tree's earliest generations on a narrow map's trunk: one quiet count. */
-.task-map-more,
-.task-map-fold {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 4;   /* over a cluster's hit, whose row it ends */
-    display: flex;
-    align-items: center;
-    padding: 0;
-    border: 0;
-    border-radius: 999px;
-    background: none;
-    color: var(--tone-crimson-word);
-    font: inherit;
-    font-size: var(--type-meta);
-    font-weight: 600;
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    cursor: pointer;
-}
-:is(.task-map-more, .task-map-fold)::after { content: ""; position: absolute; inset: -8px -4px; }
-.task-map-fold { justify-content: center; background: var(--task-map-under); }   /* the lit trunk passes under it */
-.task-map-more.mid { justify-content: center; }
-.task-map-more.new::before {
-    content: "";
-    flex: none;
-    width: 5px;
-    height: 5px;
-    margin-inline-end: 3px;
-    border-radius: 50%;
-    background: var(--tone-crimson);
-    animation: task-map-pop var(--motion-open) var(--ease-sheet) both;
-}
-.task-map-tag {
-    position: absolute;
-    left: 0;
-    top: 0;
-    z-index: 6;
-    max-width: 100%;
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: var(--surface-capsule);
-    box-shadow: var(--elev-float);
-    color: var(--text-primary);
-    font-size: var(--type-meta);
-    font-weight: 500;
-    line-height: 18px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    pointer-events: none;
-}
-.task-map-tag[hidden] { display: none; }
-/* Arrivals with no room in their group or its "+N": a count at their nearest drawn ancestor. */
-.task-map-pip {
-    position: absolute;
-    z-index: 5;
-    display: block;
-    min-width: 18px;
-    height: 14px;
-    padding: 0 4px;
-    border: 0;
-    border-radius: 999px;
+:is(.task-map-row, .task-map-member, .task-map-hub):active > .task-map-token { filter: var(--press); }
+:is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token {
     background: var(--tone-crimson);
     color: var(--tone-crimson-ink);
-    box-shadow: 0 0 0 2px var(--task-map-under);
-    font: inherit;
-    font-size: var(--type-meta);
+    box-shadow: var(--elev-rest);
+}
+:is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]):active > .task-map-token {
+    filter: var(--press-solid);
+}
+:is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token > .task-map-ring {
+    display: none;
+}
+:is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { color: var(--tone-crimson-word); }
+:is(.task-map-row, .task-map-hub):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.task-map-member:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+
+/* The team's list (task_map_roster.js): the page the door and the centre open at the card's width in place of the
+   fork. It names the team (with All the root's whole tree, each member with the one place it hangs from), counts it by
+   state, finds in it above a handful, and scrolls itself, never the feed. */
+.task-map-roster {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+}
+.task-map-roster > * { grid-column: 1 / -1; }
+.task-map-roster > .shell-back { grid-column: 1; grid-row: 1; }
+.task-map-roster > .task-map-jump { grid-column: 3; grid-row: 1; }
+/* The root's own team, which its card above names: its count stands beside Back in the name's place. */
+.task-map-roster > :is(.task-map-owner, .task-map-owner[hidden] ~ .task-map-tally) { grid-column: 2; grid-row: 1; }
+.task-map-owner {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--type-body);
     font-weight: 600;
-    line-height: 14px;
-    text-align: center;
+    line-height: var(--line-title);
+}
+.task-map-tally {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-variant-numeric: tabular-nums;
-    cursor: pointer;
-    animation: task-map-pop var(--motion-open) var(--ease-sheet) both;
 }
-.task-map-pip::after { content: ""; position: absolute; inset: -6px -4px; }
-:is(.task-map-pip, .task-map-more, .task-map-fold, button.task-map-bead.new):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
-@keyframes task-map-pop { from { scale: 0.4; opacity: 0; } to { scale: 1; opacity: 1; } }
-@keyframes task-map-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes task-map-land { from { width: 2px; height: 2px; margin: 3px; opacity: 0; } to { width: 8px; height: 8px; margin: 0; opacity: 1; } }
-@media (pointer: coarse) {
-    .task-map-node::after { inset: -4px -3px; }
-    .task-map-pip::after { inset: -12px -8px; }
-    button.task-map-bead.new::after { inset: -6px; }
-    button.task-map-bead.new.ui-hit-area::after { inset: var(--ui-hit-inset); }   /* alone, the touch minimum (task_map.js reach) */
+.task-map-total { color: var(--text-secondary); font-weight: 600; }
+.task-map-owner[hidden] ~ .task-map-tally > .task-map-total { display: none; }   /* the root's own team: its door's `Team N` above says it */
+.task-map-states { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
+.task-map-state { display: inline-flex; align-items: center; gap: calc(var(--space-3) / 2); }
+.task-map-tally .status-mark { --mark-dot: 3px; --mark-gap: 2px; --mark-lift: 2px; }
+.task-map-all { margin-inline-start: auto; }
+.task-map-list {
+    display: flex;
+    flex-direction: column;
+    max-height: min(264px, calc(var(--vvh) * 0.35));
+    margin-inline: calc(var(--space-2) * -1);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    overflow-anchor: none;
+    scroll-padding-block: var(--space-1);
 }
-/* System colours drop fills: a bead stays drawn in the text colour, and the member read underlines its name. */
+.task-map-member { min-height: 50px; padding: var(--space-1) var(--space-2); }
+.task-map-kids {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-1);
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+.task-map-member > .ui-door-sign { color: var(--text-meta); }
+
+/* A narrow card: the centre heads its rows at their start edge, its token in line with the words above. */
+@container livecard (max-width: 560px) {
+    .task-map-hub { align-self: start; margin-inline-start: var(--task-map-hub-narrow-shift); }
+}
+/* System colours drop fills: the member read and the centre stand in the highlight, a bud in the text colour, and the
+   member read underlines its name. */
 @media (forced-colors: active) {
-    .task-map-bead[data-shape] { forced-color-adjust: none; background: CanvasText; }   /* over its hue's fill */
-    .task-map-bead[data-shape="ring"][data-hue] { background: none; box-shadow: inset 0 0 0 1.5px CanvasText; }
-    .task-map-node[aria-pressed="true"] .task-map-name, .task-map-row[aria-checked="true"] .task-map-row-name { text-decoration: underline; }
+    .task-map-bud[data-shape] { forced-color-adjust: none; background: CanvasText; }   /* over its hue's fill */
+    .task-map-bud[data-shape="ring"][data-hue] { background: none; box-shadow: inset 0 0 0 var(--task-map-bud-ring) CanvasText; }
+    :is(.task-map-row[aria-pressed="true"], .task-map-member[aria-pressed="true"], .task-map-hub[data-current]) > .task-map-token {
+        forced-color-adjust: none;
+        background: Highlight;
+        color: HighlightText;
+    }
+    :is(.task-map-row, .task-map-member)[aria-pressed="true"] .task-map-name { text-decoration: underline; }
 }
 @media (prefers-reduced-motion: reduce) {
-    button.task-map-bead.new, .task-map-pip, .task-map-more.new::before, .task-map-wire.new { animation: none; }
-    .task-map-bead, .task-map-token, .task-map-name, .task-map-cap { transition: none; }
+    .task-map-token, .task-map-name, .task-map-row, .task-map-member, .task-map-wires path { transition: none; }
 }
 
 /* The one narrow-column rule: any chat column of 620px or less (a phone, a
@@ -4564,8 +4662,8 @@ button.task-map-bead.new::after { content: ""; position: absolute; inset: -1.5px
         padding-inline: 0;
     }
 
-    /* On a phone the map takes the card's width but for one inner step: the graph and its plate need the room more
-       than the text gutter does. */
+    /* On a phone the member read takes the card's width but for one inner step: its card needs the room more than
+       the text gutter does. */
     .chat-subagents[data-map] {
         margin-inline: var(--space-3);
     }

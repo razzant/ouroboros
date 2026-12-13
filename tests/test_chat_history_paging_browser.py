@@ -1314,7 +1314,7 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     child = page.locator(f'{feed} .chat-live-card[data-task-id="linked-child"]')
                     assert child.get_attribute("data-finished") == "1"
                     # A finished helper is read under its root's map once picked there: a settled team under a finished,
-                    # collapsed root waits behind its capsule (DESIGN §5, the subagent map).
+                    # collapsed root waits behind its Team door (DESIGN §5, the subagent map).
                     pick_on_map(page, "linked-child", within=feed)
                     child.wait_for(state="visible")
                     if child.get_attribute("data-expanded") != "1":
