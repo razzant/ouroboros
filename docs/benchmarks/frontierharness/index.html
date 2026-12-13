@@ -111,7 +111,7 @@
     X.renderCaps(document.getElementById('caps2'), st.model, pick, false);
     document.getElementById('verdict1').innerHTML = verdict(st.model);
     X.renderBoard(document.getElementById('board1'), { model: st.model, limit: st.all ? 0 : 10, keep: ['ouroboros', 'claude-code', 'codex'], sort: st.sort, onSort: (k) => { st.sort = k; draw(); } });
-    more.textContent = st.all ? 'Show the top 10' : 'Show all 23';
+    more.textContent = st.all ? 'Show fewer' : 'Show all 23';
     const host = document.getElementById('plot2');
     const sc = X.fitScatter(host, { model: st.model, w: 1240, h: 640, theme: 'dark', frontier: 'steps', shade: true, ui: 1.05, ouroSize: 44 });
     host.innerHTML = sc.svg;

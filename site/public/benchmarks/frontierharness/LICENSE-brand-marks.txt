@@ -1,7 +1,8 @@
 The vendor marks in marks.js come from @lobehub/icons-static-svg 1.107.0
 (https://github.com/lobehub/lobe-icons), under the license below. Each mark is a
 trademark of its owner and is shown only to name the vendor of a harness. The
-Ouroboros mark is the project's own (assets/icon.svg).
+Ouroboros mark (assets/icon.svg) and the plain diamond shown for a harness
+without a vendor mark are the project's own.
 
 MIT License
 
