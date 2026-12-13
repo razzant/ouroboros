@@ -316,6 +316,34 @@ def test_a_finished_works_gist_counts_only_for_a_request_that_carried_it_whole(t
     assert set(credited) == {"done1"} and isinstance(credited["done1"]["pos"], int)  # a work with no gist earns none
 
 
+def test_a_wider_form_of_the_same_capture_is_searched_for_gists_again(tmp_path, monkeypatch):
+    """A narrower route answered first and drew the finished work's gist cut; the wider route then answered on the
+    same capture with other forms and carried the gist whole: it is credited. The same forms again are not searched."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    searched, real = [], reading._sent_gists
+    monkeypatch.setattr(reading, "_sent_gists", lambda *args: (searched.append(1), real(*args))[1])
+
+    def plan(*forms):
+        made = _ctx(snapshot, forms).context_fit_plan
+        made.core_sha256 = "a" * 64  # one capture, whatever form of it a route's window takes
+        return made
+
+    ctx = _ctx(snapshot)
+    ctx.context_fit_plan = plan(("F1", ("room",)))  # the narrow route's level of the same capture
+    reading.note_view(ctx, None, [{"role": "system", "content": text.replace(gist, "The count is done.")}])
+    assert reading.record_of(ctx)["gists"] == {} and len(searched) == 1
+    ctx.context_fit_plan = plan()  # the wider route returns: the same capture, its whole forms
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert set(reading.record_of(ctx)["gists"]) == {"done1"} and len(searched) == 2
+    ctx.context_fit_plan = plan()  # and its next round, the same forms: not searched again
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert len(searched) == 2
+
+
 def test_the_gist_credit_runs_once_a_captured_view_and_again_for_a_new_capture(tmp_path, monkeypatch):
     """The guard is keyed on the plan's own identity (``core_sha256``), not on the object that happens to hold the
     view: two rounds on one capture search once, whatever string or parsed view each round's plan carries; a new

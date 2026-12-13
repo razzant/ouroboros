@@ -257,6 +257,8 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
             if end is not None and (end == 0 or got["got"] and got["got"][0][0] == 0 and got["got"][0][1] >= end - 1):
                 _add(record, nodes=[staged["node"]])
                 record["revisions"].update({staged["node"]: revision} if revision else {})
+                if revision and staged["node"] not in record.get("story_shown", (staged["node"],)):
+                    record["story_shown"].append(staged["node"])  # read since the capture: its older form is not newer
                 record["windows"].pop(window, None)
         if staged.get("node"):
             continue
@@ -397,31 +399,39 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 noted = getattr(plan, "core_sha256", None)
                 # The revisions the capture drew: a start's view is sent again every round, and a record this focus
                 # read since at a later revision keeps that read. A capture met for the first time (its identity is
-                # kept with the record, so a resumed work holds it) sets what it drew; the same capture again, or a
-                # plan that names none, only fills in a record that holds no revision yet.
+                # kept with the record, so a resumed work holds it) sets what it drew. The same capture again sets
+                # only a record it draws whole for the first time (another route's wider form of it) and this focus
+                # has not read exactly since (``story_shown``: what this capture has settled). A plan that names
+                # no capture only fills in a record that holds no revision yet.
                 shown = {r["id"]: r["revision"] for r in snapshot.story if r.get("id") in drawn and r.get("revision")}
                 if noted and record.get("story_view") != noted:
                     record["revisions"].update(shown)
-                    record["story_view"] = noted
+                    record["story_view"], record["story_shown"] = noted, sorted(shown)
+                elif noted:
+                    settled = record.setdefault("story_shown", sorted(record["revisions"]))
+                    for ident in shown.keys() - set(settled):
+                        record["revisions"][ident] = shown[ident]
+                        settled.append(ident)
                 else:
                     for ident, revision in shown.items():
                         record["revisions"].setdefault(ident, revision)
-                # The gists likewise; a plan that carries no identity is credited this round. Any other
-                # change of the core credits again, which only merges: a later position, a union of replies.
-                if not noted or getattr(ctx, "_gists_noted", None) != noted:
+                # The gists likewise, once a capture in one set of forms (a wider form of the same capture can
+                # carry whole a gist a narrower one cut); a plan that carries no identity is credited this round.
+                # Crediting again only merges: a later position, a union of replies.
+                level = (noted, tuple(sorted((step, tuple(ids)) for step, ids in gone.items())))
+                if not noted or getattr(ctx, "_gists_noted", None) != level:
                     for work, gist in _sent_gists(snapshot, messages or ()).items():
                         kept = record["gists"].setdefault(work, {"pos": gist["pos"], "replies": {}})
                         kept["pos"] = max(int(kept["pos"]), gist["pos"])
                         for room_id, positions in gist["replies"].items():
                             kept["replies"][room_id] = sorted({*kept["replies"].get(room_id, ()), *positions})
                     try:
-                        ctx._gists_noted = noted
+                        ctx._gists_noted = level
                     except AttributeError:  # a context that keeps no attribute is searched again next round
                         pass
                 # The words of my other conversations this level drew whole are shown to this focus, as its own
                 # room's are: a write may stand over them (``memory_coverage._shown_row``). They are kept apart
                 # from ``spans``, which alone the finish stamp carries, so what an act considers does not change.
-                level = (noted, tuple(sorted((step, tuple(ids)) for step, ids in gone.items())))
                 if snapshot.spec.other_conversations and snapshot.conversations and (
                         not noted or getattr(ctx, "_drawn_noted", None) != level):
                     from ouroboros.memory_view_conversation_forms import drawn_whole

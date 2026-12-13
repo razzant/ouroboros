@@ -688,6 +688,45 @@ def test_a_read_of_a_corrected_record_is_not_undone_by_the_starts_older_capture(
     assert reading.record_of(ctx)["revisions"][page] == later
 
 
+def test_a_record_first_drawn_whole_on_a_wider_form_of_a_capture_is_read_at_that_captures_revision(tmp_path):
+    """A resumed work knew page P at its first revision. A new capture holds P corrected; the narrower route answers
+    first and draws P by its address only, then the wider route answers on the same capture and draws P whole: the
+    work has now read the correction, and a telling over P freezes that revision. A newer exact read made after it
+    survives every later form of the same capture."""
+    from ouroboros import memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx, read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "The page as the work first saw it.")
+    ctx, usage = ctx_for(tmp_path, "resume01"), {}
+    ctx._accumulated_usage = usage  # the work's own record, for a view and for an exact read alike
+
+    def accept(snapshot, text, identity, *forms):
+        plan = _ctx(snapshot, forms).context_fit_plan
+        plan.core_sha256 = identity
+        ctx.context_fit_plan, ctx.active_context_mode = plan, "max"
+        reading.note_view(ctx, usage, [{"role": "system", "content": text}])
+        return reading.record_of(ctx, usage)["revisions"].get(page)
+
+    snapshot, text, _room = story_of(tmp_path)
+    assert accept(snapshot, text, "core-1") == page
+    fixed = store.correct(page, "The page, corrected while the work slept.", shared.MIND).record["id"]
+    newer, newer_text, _room = story_of(tmp_path)
+    assert accept(newer, newer_text, "core-2", ("F5", (page,))) == page  # drawn by address: nothing new is read
+    assert accept(newer, newer_text, "core-2") == fixed  # first drawn whole in this capture: read as corrected
+    stale = tell(ctx, text="Over the page as I first saw it.", over=[{"id": page, "revision": fixed}])
+    assert stale["ok"] and store.get(stale["node_id"])["over"]["tellings"][0]["revision"] == fixed, stale
+    assert store.decide(stale["node_id"], False, shared.MIND, "for the next step").ok
+    # The other direction: a later exact read is not undone by the capture's older revision, in any of its forms.
+    later = store.correct(page, "The page, corrected again.", shared.MIND, expected_revision=fixed).record["id"]
+    read(ctx, call_id="n1", node_id=page)
+    assert reading.record_of(ctx, usage)["revisions"][page] == later
+    for forms in ((("F5", (page,)),), ()):
+        assert accept(newer, newer_text, "core-2", *forms) == later, forms
+
+
 def test_a_tellings_words_are_never_a_works_gist(tmp_path):
     """``record["gists"]`` is filled from a finished work's own summary on its own row. A telling that retells that
     work, the summary's very words included, credits no gist: its reader has read the telling, not the work."""
