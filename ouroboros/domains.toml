@@ -104,6 +104,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "build_windows.ps1" = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/development/14-build-and-ci.md"]
 "Dockerfile" = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/DEPLOYMENT.md"]
 ".github/" = ["docs/architecture/08-git-branching-ci-and-build.md", "docs/development/14-build-and-ci.md"]
+"ouroboros/launcher_pre_main.py" = ["docs/architecture/09-shutdown-and-process-cleanup.md"]
 
 [modules]
 "ouroboros/_usage_settlement.py" = "D16"
@@ -208,6 +209,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_tray.py" = "D18"
 "ouroboros/launcher_tray_macos.py" = "D18"
 "ouroboros/launcher_background.py" = "D18"
+"ouroboros/launcher_pre_main.py" = "D18"  # captured native close of a startup window (§9)
 "ouroboros/launcher_context_report.py" = "D18"
 "ouroboros/launcher_appearance.py" = "D18"
 "ouroboros/launcher_readiness.py" = "D18"
@@ -217,6 +219,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/standalone_page.py" = "D18"  # a page served before any asset: the builtin theme.js and ui.css inlined
 "ouroboros/desktop_notifications.py" = "D18"
 "ouroboros/desktop_media.py" = "D18"
+"ouroboros/desktop_renderer.py" = "D18"  # a Linux window whose page renderer ended
 "ouroboros/desktop_autostart.py" = "D18"
 "ouroboros/windows_autostart.py" = "D18"
 "ouroboros/win_hosting.py" = "D18"  # Windows hosting readiness, the hosting switch and the setup receipt
