@@ -112,6 +112,27 @@ def test_a_telling_over_several_rooms_and_records_names_how_much_it_stands_in_pl
 
 # --- what a telling holds leaves the common view and stays one read below -------------------------------------
 
+def test_a_tellings_line_says_how_many_of_its_rows_it_took_through_a_finished_works_gist(tmp_path):
+    """Rows taken through the gist of their finished work were not rows read: the receipt says so to the writer, and
+    the telling's line in my story says so to every later start, as a count. A telling that read its rows says
+    nothing more than before."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    scope = {"conversations": ["main"]}
+    through = store.publish_telling(room_id="1", text="What the count found.", author=shared.MIND, scope=scope,
+                                    rooms={"1": ["row-a", "row-b", "row-c"]},
+                                    through_gist={"count": 2, "task_ids": ["done0001"]}).record["id"]
+    read = store.publish_telling(room_id="1", text="What I read myself.", author=shared.MIND, scope=scope,
+                                 rooms={"1": ["row-d"]}).record["id"]
+    snapshot, text, _room = story_of(tmp_path)
+    assert (f"- stands in place of 3 rows of 1 room; 2 of the rows through the gist of their finished work; each with "
+            f"its reader, one read below: memory_read(members=true, node_id='{through}')") in block(text, through).split("\n")
+    assert entry_of(snapshot, through)["holds"] == {"rows": 3, "notes": 0, "rooms": 1, "records": 0, "through_gist": 2}
+    assert (f"- stands in place of 1 row of 1 room; each with its reader, one read below: "
+            f"memory_read(members=true, node_id='{read}')") in block(text, read).split("\n")
+    assert entry_of(snapshot, read)["holds"] == {"rows": 1, "notes": 0, "rooms": 1, "records": 0}
+
+
 def tops(snapshot):
     return [entry["id"] for entry in snapshot.story if entry["kind"] != "legacy" and not entry.get("told_by")]
 

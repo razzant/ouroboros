@@ -74,7 +74,8 @@ def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[s
           acceptances: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
     """What a telling's story entry carries beside a page's keys (and, across conversations, in place of its home
     room's ``label``: ``ACROSS_LABEL``): its scope, the counts of what it stands in
-    place of (rows and notes by the refs it recorded, the rooms they lie in, the records it holds) and those
+    place of (rows and notes by the refs it recorded, the rooms they lie in, the records it holds and, when its
+    write recorded any, how many of the rows it took through a finished work's gist) and those
     records as it froze them with what changed since (``sources``, as an account's:
     ``memory_view_account.source_entries`` over the story's ``fixes`` and ``acceptances``). {} for any other
     record, so an old record's entry keeps its keys."""
@@ -85,9 +86,11 @@ def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[s
     refs = [str(ref) for held in rooms.values() for ref in held]
     notes = sum(ref.startswith("note:") for ref in refs)
     scope = scope_of(record)
+    gist = mapping(over.get("through_gist")).get("count")  # rows taken through a finished work's gist, never read
     return {"scope": scope, **({"label": ACROSS_LABEL} if scope == "across" else {}),
             "holds": {"rows": len(refs) - notes, "notes": notes, "rooms": len(rooms),
-                      "records": len(over.get("tellings") or ())},
+                      "records": len(over.get("tellings") or ()),
+                      **({"through_gist": gist} if isinstance(gist, int) and gist > 0 else {})},
             "sources": source_entries(over.get("tellings"), label, fixes, acceptances)}
 
 
@@ -199,6 +202,8 @@ def lines(entry: Mapping[str, Any]) -> List[str]:
              _n(holds["records"], "record") if holds.get("records") else ""]
     named = [words for words in named if words]
     what = " and ".join([", ".join(named[:-1]), named[-1]] if len(named) > 1 else named) or "nothing it holds now"
+    if holds.get("through_gist"):  # a fact its write recorded: those rows were told from their work's gist, not read
+        what += f"; {holds['through_gist']} of the rows through the gist of their finished work"
     return [f"- stands in place of {what}; each with its reader, one read below: "
             f"memory_read(members=true, node_id='{entry['id']}')",
             *change_lines(entry)]
