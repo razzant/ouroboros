@@ -191,9 +191,7 @@ def delete_local_skill(
                 shutil.rmtree(state_dir)
             deleted_state = had_state and not state_dir.exists()
     if places:  # a setup still running at the first look ended since: the skill stays, and is loaded again
-        from ouroboros.skill_source_install import _load_again
-
-        _load_again(drive, loaded.name)  # only now: loading may take the lock that just went
+        reconcile_after_aborted_change(drive, loaded.name)  # only now: loading may take the lock that just went
         return refuse(f"{connected_refusal(places, 'delete')} Its sign-ins were already forgotten.", 409,
                       code="still_connected")
     from ouroboros.extension_reconcile_queue import announce_extension_state_change
@@ -206,6 +204,21 @@ def delete_local_skill(
         "deleted_state": deleted_state, "extension_action": "extension_unloaded",
         "extension_reason": "deleted", **({"sign_ins_left": left} if left else {}),
     }
+
+
+def reconcile_after_aborted_change(drive_root: pathlib.Path, name: str) -> None:
+    """Reconcile an extension unloaded for a change that did not happen (a removal the last look refused, a landing
+    undone) against the owner's current choice and live calls; a failure is logged and never replaces the error.
+    It lives here, where the registry remover, Delete and the installer all reach it, so neither this module nor the
+    registry adapter imports the install orchestration (``skill_source_install``)."""
+    try:
+        from ouroboros.config import load_settings
+        from ouroboros.extension_loader import reconcile_extension
+
+        reconcile_extension(name, pathlib.Path(drive_root), load_settings)
+    except Exception:
+        log.warning("%s was unloaded for a change that did not happen and still needs reconciliation", name,
+                    exc_info=True)
 
 
 def write_uninstall_tombstone(drive_root: pathlib.Path, name: str, *, source: str,
@@ -639,6 +652,7 @@ __all__ = [
     "connections_held",
     "delete_local_skill",
     "outside_connections_held",
+    "reconcile_after_aborted_change",
     "removal_action",
     "removed_identity",
     "removed_starter_view",

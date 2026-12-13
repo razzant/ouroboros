@@ -1060,7 +1060,8 @@ def uninstall_skill(
 
     from ouroboros.skill_starter import withdraw_before_uninstall
     from ouroboros.skill_uninstall_state import (
-        connected_refusal, connections_held, removed_identity, still_connected, write_uninstall_tombstone,
+        connected_refusal, connections_held, reconcile_after_aborted_change, removed_identity, still_connected,
+        write_uninstall_tombstone,
     )
 
     if places := still_connected(drive_root, cleaned):  # before anything changes, as every person's removal asks
@@ -1085,9 +1086,7 @@ def uninstall_skill(
     except OSError as exc:
         return UninstallResult(False, sanitized_name, f"Failed to remove {target}: {exc}")
     if places:  # a setup still running at the first look ended since: the skill stays, and is loaded again
-        from ouroboros.skill_source_install import _load_again
-
-        _load_again(drive_root, cleaned)  # only now: loading may take the lock that just went
+        reconcile_after_aborted_change(drive_root, cleaned)  # only now: loading may take the lock that just went
         return UninstallResult(False, sanitized_name, connected_refusal(places, "uninstall"), "still_connected")
     try:
         from ouroboros.skill_loader import skill_state_dir

@@ -329,12 +329,19 @@ def test_old_completion_leaves_newer_pending_snapshot_intact(release):  # noqa: 
 
 
 def test_registry_adapter_does_not_import_source_orchestration():
-    import ast
-    from ouroboros.marketplace import install as storage
+    """The registry adapter and the uninstall state sit below the source installer: neither imports it, even lazily
+    (``reconcile_after_aborted_change`` lives in the uninstall state for that reason)."""
+    from ouroboros.test_selection import direct_imports
 
-    tree = ast.parse(pathlib.Path(storage.__file__).read_text(encoding="utf-8"))
-    assert not [node for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
-                and node.module == "ouroboros.skill_source_install"]
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    upward = {}
+    for lower in ("ouroboros/marketplace/install.py", "ouroboros/skill_uninstall_state.py"):
+        imports = direct_imports((repo / lower).read_text(encoding="utf-8"), lower)
+        found = sorted(name for name in imports if name == "ouroboros.skill_source_install"
+                       or name.startswith("ouroboros.skill_source_install."))
+        if found:
+            upward[lower] = found
+    assert not upward, f"lower modules import the source installer: {upward}"
 
 
 @pytest.mark.parametrize("field", ["target_dir", "backup_dir"])
@@ -704,6 +711,53 @@ def test_failed_landing_restores_links_and_the_live_extension(request, tmp_path,
     assert (read_install_record(drive, "demo").get("update_rejected") or {}).get("reason") == (
         "landing_failed" if basis == "review" else None)
     assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=("on", "off_meanwhile"))
+def test_a_removal_refused_at_the_last_look_loads_the_extension_again(release, monkeypatch,  # noqa: F811
+                                                                    extension_runtime, enabled):
+    """A connection made during unload stops removal. Reconcile after releasing its lock, respecting a new Off."""
+    from ouroboros import extension_loader, skill_uninstall_state as removal
+
+    drive, _folder, row, item = release
+    row["trust"] = "trusted"
+    installer.install_item(drive, item["id"])
+    payload = find_skill(drive, "demo").skill_dir
+    _extension(drive, payload, enabled=True)
+    assert extension_tool_answer(drive, "demo", "ping") == "pong"
+    before, record = _tree(payload), read_install_record(drive, "demo")
+    state = skill_state_dir(drive, "demo")
+    monkeypatch.setenv("CLAUDEXOR_OPERATOR_HOME", str(drive.parent))
+    monkeypatch.setattr(removal, "SKILL_OUTSIDE_SETTINGS", {"demo": {"test": ("connection.json",)}})
+    monkeypatch.setattr(removal, "_CONNECTION_WAIT_SEC", 0.2)
+    unload, reconcile = extension_loader.unload_extension, extension_loader.reconcile_extension
+    reconciled = []
+
+    def connect_during_unload(name):
+        unload(name)
+        assert not extension_loader.is_extension_live(name, drive) and extension_tool_answer(drive, name, "ping") is None
+        if not enabled:
+            save_enabled(drive, name, False, actor="owner_ui")
+        (drive.parent / "connection.json").write_text(json.dumps([str(state / "hook.py")]), encoding="utf-8")
+
+    def reconcile_after_the_look(name, *args, **kwargs):
+        assert (state / removal.CONNECTION_LOCK).is_file()
+        with removal.connections_held(drive, name) as places:  # a busy lock would name the lock, not the settings
+            assert places == ["~/connection.json"]
+        result = reconcile(name, *args, **kwargs)
+        reconciled.append(name)  # even for Off, a swallowed exception must fail the test
+        return result
+
+    monkeypatch.setattr(extension_loader, "unload_extension", connect_during_unload)
+    monkeypatch.setattr(extension_loader, "reconcile_extension", reconcile_after_the_look)
+    with pytest.raises(installer.SkillInstallError) as refused:
+        installer.uninstall_installed(drive, "demo", explicit=True)
+    assert refused.value.code == "still_connected" and refused.value.status == 409
+    assert "~/connection.json" in str(refused.value) and reconciled == ["demo"]
+    assert _tree(payload) == before and read_install_record(drive, "demo") == record
+    assert not (state / removal.UNINSTALL_TOMBSTONE_FILENAME).exists()
+    assert load_enabled(drive, "demo") is enabled and extension_loader.is_extension_live("demo", drive) is enabled
+    assert extension_tool_answer(drive, "demo", "ping") == ("pong" if enabled else None)
 
 
 # --- A landing that succeeds returns the runtime as well: the built-in and registry landings ---
