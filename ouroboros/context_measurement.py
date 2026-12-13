@@ -343,10 +343,9 @@ def _cold_start_sample(forms, usable, sendable):
         return None
     story, room = "", ""
     budget = int(sendable) * 4 - frame
-    if budget > 0 and getattr(forms.core, "memory_view_json", ""):
-        from ouroboros.memory_view import render_room, render_story, snapshot_from_json
+    if budget > 0 and (snapshot := getattr(forms.core, "memory_view", None)) is not None:
+        from ouroboros.memory_view import render_room, render_story
 
-        snapshot = snapshot_from_json(forms.core.memory_view_json)
         room = render_room(snapshot)[:budget]  # the marks and the room first, then the story
         story = render_story(snapshot)[:max(0, budget - len(room))]
     rows = forms.rows("nano", (story, room))

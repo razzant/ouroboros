@@ -281,18 +281,11 @@ def _selection(ctx: Any, root: Any, names: Tuple[str, ...], read: Dict[str, Any]
 
 
 def _snapshot(ctx: Any, read: Dict[str, Any]) -> Any:
-    """This plan's captured memory view (``None`` without one), parsed once per plan core."""
-    from ouroboros.memory_view import snapshot_from_json
-
+    """This plan's captured memory view (``None`` without one)."""
     plan = getattr(ctx, "context_fit_plan", None)
     key = (id(plan), getattr(plan, "core_sha256", None))
     if read.get("snapshot_key") != key:
-        text = getattr(getattr(plan, "core", None), "memory_view_json", "") or ""
-        try:
-            snapshot = snapshot_from_json(text) if text else None
-        except (TypeError, ValueError):
-            snapshot = None
-        read.update(snapshot_key=key, snapshot=snapshot)
+        read.update(snapshot_key=key, snapshot=getattr(getattr(plan, "core", None), "memory_view", None))
     return read["snapshot"]
 
 

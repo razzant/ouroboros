@@ -1,6 +1,7 @@
 """Host section relocation at the ordinary context preparation and reader seams."""
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import dataclasses
 import json
@@ -169,7 +170,7 @@ def _core(root, dynamic=(), head=(), snapshot=None):
         dynamic_sections=capture_sections(dynamic, prefix="dynamic"),
         dynamic_head_sections=capture_sections(head, prefix="head"),
         section_root=str(root), section_task_id="task-1",
-        memory_view_json=memory_view.snapshot_json(snapshot) if snapshot else "")
+        memory_view=canonical_view(snapshot) if snapshot else None)
 
 
 def _plan(core, window, preferred="max"):
@@ -616,7 +617,7 @@ def test_declared_inputs_use_the_same_body_map_floor_without_loading_shared_memo
     monkeypatch.setattr(context, "build_memory_sections", lambda *_a, **_kw: pytest.fail("shared memory opened"))
     monkeypatch.setattr(context, "build_knowledge_sections", lambda *_a, **_kw: pytest.fail("knowledge opened"))
     core = context._capture_context_core(env, memory, task, None, None)
-    assert '"story":false' in core.memory_view_json and '"room_page":false' in core.memory_view_json  # the one view
+    assert not core.memory_view.spec.story and not core.memory_view.spec.room_page  # the one view
     assert core.section_root == str(env.drive_root) and core.section_task_id == task["id"]
     unknown = _plan(core, 0, "nano")
     assert not _host_facts(unknown)
@@ -676,7 +677,7 @@ def test_an_integrating_low_start_keeps_the_body_map_while_the_window_holds_it_b
         "from": "max", "to": "low"}
     assert "start_room" not in rows["body_map"] and MAP_PARTS in _text(lowered, "low")
     assert WHOLE_MAP not in _text(lowered, "low")
-    child = dataclasses.replace(core, delegated_focus=True, memory_view_json=memory_view.snapshot_json(
+    child = dataclasses.replace(core, delegated_focus=True, memory_view=canonical_view(
         syn.snapshot(role="child", story=syn.pages(40, 30_000))))  # its own whole story above Low's target
     child_plan = _plan(child, 1_000_000, "low")
     assert "body_map" not in {row["section_id"] for row in _host_facts(child_plan, "low")}
@@ -764,7 +765,7 @@ def test_every_walk_of_a_default_child_begins_at_its_parents_level_of_my_story(t
             rebound = plan.reproject_for_route(window_tokens=1_000_000, known_window=True, ratio=1.0, tool_schemas=None,
                                                output_reserve=plan.output_reserve_tokens, select_mode=plan.initial_mode)
             facts = rebound.projection(rebound.initial_mode).memory_facts
-        snapshot = memory_view.snapshot_from_json(core.memory_view_json)
+        snapshot = core.memory_view
         shown.append(memory_view._story_key(memory_floor.kept_level(snapshot, facts)))
     assert shown == [memory_view._story_key(level), ()]
 
@@ -780,7 +781,7 @@ def test_a_default_childs_start_prices_its_host_sections_beside_the_memory_it_st
     shown = []
     for window in (40_000, 60_000):  # this fixture's start holds the section whole from about 50,000 tokens
         plan = _plan(core, window, "max")
-        snapshot = memory_view.snapshot_from_json(plan.core.memory_view_json)
+        snapshot = plan.core.memory_view
         facts = plan.projection(plan.initial_mode).memory_facts
         shown.append((plan.initial_mode, [row["section_id"] for row in _host_facts(plan)],
                       memory_view._story_key(memory_floor.kept_level(snapshot, facts)) == memory_view._story_key(level)))
@@ -833,7 +834,7 @@ def _below_a_telling(plan, mode):
     """How many memory items this projection shows below a telling (an address or less)."""
     from ouroboros import memory_forms
 
-    snapshot = memory_view.snapshot_from_json(plan.core.memory_view_json)
+    snapshot = plan.core.memory_view
     level = memory_floor.kept_level(snapshot, plan.projection(mode).memory_facts)
     return len({ident.removeprefix("bare:") for step, idents in level.addressed if not step.endswith("a")
                 for ident in idents if memory_forms.stage_of(snapshot, step, ident) not in memory_forms.TELLING_STAGES})

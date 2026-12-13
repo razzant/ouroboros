@@ -375,11 +375,9 @@ def _native_standing_room(ci, sent, tools):
 
     from ouroboros import memory_floor as floor
     from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
-    from ouroboros.memory_view import snapshot_from_json
-
     # Select the reference form on the actual Main capture, with no chat/work material in that form.
     # This oracle has no dependency on the meter's rendered blocks or its receipt.
-    snapshot = replace(snapshot_from_json(sent["observed"]["core"].memory_view_json),
+    snapshot = replace(sent["observed"]["core"].memory_view,
                        room=None, conversations=(), owner_words="")
     level = floor.telling_level(snapshot)
     assert dict(level.steps) == {"F5l": 1}

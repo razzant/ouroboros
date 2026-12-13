@@ -220,7 +220,7 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
 
     observed = copy.deepcopy(messages)
     plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
-    memory = bool(getattr(getattr(plan, "core", None), "memory_view_json", ""))
+    memory = getattr(getattr(plan, "core", None), "memory_view", None) is not None
     observation = {
         "revision": context_reclaim_transcript_sha256(observed),
         "messages": observed, "tool_schemas": copy.deepcopy(tool_schemas),
@@ -526,12 +526,12 @@ def publish_context_observation(ctx, observation, connection_ctx=None):
 def _ordinary_memory(ctx, observed, *, continuation_page):
     """Retain one on-demand metadata source, independent of transcript pagination and later tool pairs."""
     from ouroboros.artifacts import read_actor_source_bytes, store_actor_source_bytes
-    from ouroboros.memory_view import snapshot_from_json
+    from ouroboros.memory_view_job import view_sha256
     from ouroboros.memory_form_facts import ordinary_composition
     from ouroboros.memory_floor import FORMS_VERSION
 
     plan = getattr(ctx, "context_fit_plan", None)
-    raw = getattr(getattr(plan, "core", None), "memory_view_json", "")
+    snapshot = getattr(getattr(plan, "core", None), "memory_view", None)
     frame = _ordinary_frame(observed)
     with _OBSERVATION_LOCK:
         current = getattr(ctx, "_last_context_observation", None) or {}
@@ -556,7 +556,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
             which = "retained" if _matches_frame(saved, frame) else "previous"
             reply.update({which + "_source": saved["source"], which + "_identity": saved["identity"]})
         return reply
-    if not raw or not observed.get("memory_core_sha256"):
+    if snapshot is None or not observed.get("memory_core_sha256"):
         return unavailable("retained_snapshot_missing")
     if observed["memory_core_sha256"] != plan.core_sha256:
         return unavailable("different_core")
@@ -567,7 +567,7 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
     max_room = (observed.get("memory_facts") or {}).get("max_room")
     snapshot_sha = (saved["identity"]["snapshot_sha256"] if saved and
                     saved["identity"]["core_sha256"] == plan.core_sha256 else
-                    hashlib.sha256(raw.encode("utf-8")).hexdigest())
+                    view_sha256(snapshot))
     identity = {**frame, "snapshot_sha256": snapshot_sha, "map_version": 2}
     if saved and all(saved["identity"].get(key) == value for key, value in identity.items()):
         if not continuation_page:
@@ -578,7 +578,6 @@ def _ordinary_memory(ctx, observed, *, continuation_page):
         publish(saved)
         return {"status": "retained_unverified" if continuation_page else "available", **saved}
     try:
-        snapshot = snapshot_from_json(raw)
         composition = ordinary_composition(snapshot)
         totals = {name: {"json_chars": block["json_chars"], "estimated_tokens": block["estimated_tokens"],
                          "parts": len(block["parts"])} for name, block in composition["blocks"].items()}
@@ -741,7 +740,7 @@ def answered_recipient(attempt, answer, plan) -> list:
 def max_return_refusal(plan, mode: str) -> str:
     """Why this view has no Max to ask back, "" where it has one: a Low the window took from my human's Max, in a view
     that captured its memory. My human's own Low or Nano stays theirs, a call's view follows its own window."""
-    if not getattr(getattr(plan, "core", None), "memory_view_json", ""):
+    if getattr(getattr(plan, "core", None), "memory_view", None) is None:
         return "this actor has no captured memory view"
     if getattr(plan, "window_basis", ""):
         return "a call's view follows its own conversation window"

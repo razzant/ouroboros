@@ -1,4 +1,5 @@
 """Count complete measurements, not just the rendered size of a small fixture."""
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import json
 import random
@@ -204,11 +205,12 @@ def test_one_start_lists_a_snapshot_s_floor_elements_once(tmp_path, monkeypatch)
     assert probes[0] == 'walk' and probes.count('walk') == 1, probes  # one Max frame, one walk
     assert probes.count('re-price') <= len(facts['host_sections_addressed']) + 1 and len(renders) == 1
     fewer = dataclasses.replace(snap, conversations=snap.conversations[:1])
-    assert len(mf.floor_elements(fewer)) < len(mf.floor_elements(listed[0])) and len(listed) == 2
+    assert len(mf.degradable_elements(fewer)) < len(mf.degradable_elements(listed[0])) and len(listed) == 2
+    assert mf.floor_elements(listed[0]) and len(listed) == 3  # the table keeps no texts: a reader of them draws again
 
 
 def test_a_snapshot_s_element_table_is_never_read_under_a_different_ladder(monkeypatch):
-    """The table lives on the snapshot object, which the parse memo shares between starts: one listed under a narrowed
+    """The table lives on the snapshot object, which every reader of a plan shares: one listed under a narrowed
     ``LADDER`` (a measurement's monkeypatch) is not read once the ladder differs; the next reader lists anew."""
     forms = {'F7a', 'F5a', 'F8', 'F8a'}
     snap = syn.live_scale()
@@ -236,7 +238,7 @@ def _near_even_plan(root, monkeypatch, window, tail=61, owner=5199, pad=2, shift
         semi_stable_text='IDENTITY' + 'i' * identity, dynamic_text='\n\n'.join((runtime, skills)),
         dynamic_head_text=index, dynamic_sections=(runtime, skills), dynamic_head_sections=(index,),
         user_content_json=json.dumps('Continue.'), section_root=str(root), section_task_id='task-1',
-        memory_view_json=mv.snapshot_json(snap))
+        memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, '_route_calibration_ratio', lambda *a, **kw: 1.0)
     monkeypatch.setattr(cf, 'main_output_reserve_tokens', lambda **kw: 2000)
     evidence = SimpleNamespace(route_fp='synthetic-route', status='confirmed', stale=False, window_tokens=window, source='synthetic')
@@ -694,8 +696,7 @@ def test_a_start_builds_a_story_or_room_text_only_as_a_counted_piece_or_render(t
         return (sum(verb == "view_pieces" and key[1][0] in ("story", "room") for verb, key in seen) + work["view_renders"]
                 + 2 * work.get("view_compositions", 0))
 
-    snapshot = scale.snapshot()
-    mv._parsed_view.cache_clear()  # a fresh process's parse: no piece priced by an earlier test of this worker
+    snapshot = scale.snapshot()  # each build holds a fresh instance of it: no piece priced by an earlier test
     with measured_sections():
         plan = scale.build(tmp_path, monkeypatch, snap=snapshot)
         assert section_spans()["work"]["view_renders"] == 2 and len(built) == counted() > 2

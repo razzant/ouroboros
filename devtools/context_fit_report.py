@@ -69,7 +69,7 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
     from ouroboros.section_floor import section_views
     from ouroboros.tool_policy import select_tool_schemas
     from devtools._context_fit_accounting import declared_evidence, physical_fit, cold_density
-    snapshot = mv.snapshot_from_json(core.memory_view_json)
+    snapshot = core.memory_view
     if not snapshot.active:
         raise ValueError('Memory capture is unavailable; a partial view cannot certify a fit')
     evidence = declared_evidence(window, reserve, route_facts, response_limit)

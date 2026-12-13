@@ -28,8 +28,8 @@ from tests._tool_result_delivery_shared import measured_fit
 
 def _plan(spec):
     """The captured start a task's loop holds: a memory view drawn by ``spec``, or none (declared input)."""
-    view = mv.snapshot_json(mv.MemoryViewSnapshot(spec=spec, store_status={"state": "active"}, frontier={})) if spec else ""
-    return SimpleNamespace(core=SimpleNamespace(memory_view_json=view))
+    view = mv.MemoryViewSnapshot(spec=spec, store_status={"state": "active"}, frontier={}) if spec else None
+    return SimpleNamespace(core=SimpleNamespace(memory_view=view))
 
 
 def ctx_for(root, role="child", task_id="kid00001"):

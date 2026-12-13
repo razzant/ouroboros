@@ -10,6 +10,7 @@ its target named, and how many requests reached the provider at all.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import json
 import math
 import queue
@@ -543,7 +544,7 @@ def test_bound_for_names_the_opaque_binding_of_the_target_its_own_request_resolv
     for policy in ("pin:p1", "auto", ""):
         assert bound_for(_request(1, target={**engine, "dispatch_account": policy}, window_observation_fp="scope-a",
                                   window_witness_bound=True)) == []
-    plan = SimpleNamespace(core=SimpleNamespace(memory_view_json="{}"), core_sha256="capture", window_basis="",
+    plan = SimpleNamespace(core=SimpleNamespace(memory_view=object()), core_sha256="capture", window_basis="",
                            preferred_mode="max")
     seen = {"memory_core_sha256": "capture", "memory_mode": "low"}
     assert max_recipient({**seen, "recipient": asked}, plan, "low") == ({"sent": asked}, "")
@@ -1067,7 +1068,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     first, high = f.ctx.unsent_max, f.ctx.context_fit_plan
     low, slot = first.low, f.tool_ctx
     high.model_route = low.model_route = native.ROUTE
-    low.core, low.preferred_mode = SimpleNamespace(memory_view_json="{}"), "max"
+    low.core, low.preferred_mode = SimpleNamespace(memory_view=object()), "max"
     second = SimpleNamespace(**{**vars(high), "name": "standard-max"})
     # A cold continuation's last request: a different system row, so the early Low's own one unbinds later signatures.
     slot._last_context_observation = {"messages": [{"role": "system", "content": "An earlier system row."}],
@@ -1296,7 +1297,7 @@ def test_a_pinned_max_goes_by_the_row_of_the_answer_i_saw_never_by_its_profiles_
 
     f = auto_max
     pinned = _auto_plan(native.ROUTE, model=native.MODEL, account_pin="account-a", core_sha256="capture", window_basis="",
-                        preferred_mode="max", core=SimpleNamespace(memory_view_json="{}"),
+                        preferred_mode="max", core=SimpleNamespace(memory_view=object()),
                         projection=lambda _mode: SimpleNamespace(memory_facts={}))
     seen = SimpleNamespace(context_fit_plan=pinned, active_context_mode="low")
     record_context_view(seen, [DONE], [], answer=(_answer(native.ROUTE), native.ROUTE), physical_capture=SimpleNamespace(
@@ -1707,7 +1708,7 @@ def test_a_list_chosen_beside_the_windows_page_stands_with_my_link_to_that_page(
     page's lead after the link, the list has no part left there and does not stand."""
     from ouroboros import memory_floor as floor, memory_view as mv
 
-    snapshot = mv.snapshot_from_json(work.start().plan.core.memory_view_json)
+    snapshot = work.start().plan.core.memory_view
     eligible = floor._elements(snapshot).eligible
     page = next(address for address in eligible if address.startswith("F5:") and f"F5l:{address[3:]}" in eligible)
     ident = page.partition(":")[2]
@@ -1771,12 +1772,11 @@ def test_a_cold_restore_replays_my_forms_on_each_view_of_its_new_capture(monkeyp
         return SimpleNamespace(**{**vars(plan), "chosen": [*plan.chosen, mode]})
 
     store = {"state": "active"} if readable else {"state": "journal_unreadable", "reason": "OSError: busy"}
-    monkeypatch.setattr(mv, "snapshot_from_json", lambda _text: SimpleNamespace(active=readable, store_status=store, room={}))
     monkeypatch.setattr(memory_floor, "kept_level", lambda _snapshot, _facts: mv.FULL_VIEW)
     monkeypatch.setattr(memory_floor, "level_with", level_with)
     monkeypatch.setattr(memory_floor, "select_view", select_view)
     shown = SimpleNamespace(memory_facts={})
-    capture = SimpleNamespace(core=SimpleNamespace(memory_view_json="{}"), chosen=[], max_projection=shown,
+    capture = SimpleNamespace(core=SimpleNamespace(memory_view=SimpleNamespace(active=readable, store_status=store, room={})), chosen=[], max_projection=shown,
                               low_projection=shown, nano_projection=None, projection=lambda _mode: shown,
                               preferred_mode="low" if case == "my_humans_low" else "max")
     owner, messages = SimpleNamespace(_view_forms=["F5:p1", "F5:gone", "F5l:p1"]), [DONE]
@@ -2441,7 +2441,7 @@ def _capture_at(snap, level):
     from ouroboros import memory_floor as floor, memory_view as mv
     from ouroboros.context_fit import ContextCore, ContextFitPlan, ContextFitProjection, _governance_blocks, _system_blocks
 
-    core = ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"', memory_view_json=mv.snapshot_json(snap))
+    core = ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"', memory_view=canonical_view(snap))
     facts = floor.view_facts(snap, level, window_tokens=200000, mode="max", allowances={})
     content = _system_blocks(core, _governance_blocks(None, core, mode="max"), mv.render_story(snap), mv.render_room(snap),
                              mode="max")

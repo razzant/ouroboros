@@ -186,7 +186,7 @@ def instrument(ctx, monkeypatch, mode="trace"):
 
     def spawn(cmd, **kwargs):
         script = f"from tests.test_query_data_sql_phases import _child_main; _child_main({mode!r}, {str(trace)!r})"
-        # The product's own interpreter (``query_data_sql._interpreter``): the process the parent reaps runs the SQL.
+        # The product's own interpreter (``query_data_sql.child_interpreter``): the process the parent reaps runs the SQL.
         proc = original_spawn([cmd[0], "-c", script, *cmd[3:]], **kwargs)
         children.append(proc)
         return proc

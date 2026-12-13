@@ -1,6 +1,7 @@
 """Held knowledge through the ordinary request, its fit, and its continuation."""
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import errno
 import json
 import re
@@ -262,10 +263,10 @@ def test_a_place_turns_helpers_hold_the_place_page_read_its_room_and_pass_its_na
     assert not _held(plans["own facts"])
     assert "Mark of the place room" in texts["carried"] and "Mark of Main" not in texts["carried"]
     assert "Mark of Main" in texts["own facts"] and "Mark of the place room" not in texts["own facts"]
-    views = {kind: json.loads(plan.core.memory_view_json) for kind, plan in plans.items()}
-    assert views["carried"]["owner_words"] == views["own facts"]["owner_words"]  # my human's words: unchanged
-    assert owner_words._HEADINGS["child"] in views["carried"]["owner_words"]
-    assert "Find the release figures" in views["carried"]["owner_words"]
+    views = {kind: plan.core.memory_view for kind, plan in plans.items()}
+    assert views["carried"].owner_words == views["own facts"].owner_words  # my human's words: unchanged
+    assert owner_words._HEADINGS["child"] in views["carried"].owner_words
+    assert "Find the release figures" in views["carried"].owner_words
 
     _result, grandchild = _scheduled(_child_scheduler(world, child))
     assert grandchild["metadata"][CARRIED_NAMES] == names
@@ -1018,7 +1019,7 @@ def test_admitted_rebind_compares_both_full_prices(world, deciding_cost):
     ctx = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"],
                       task_contract={"disabled_tools": ["knowledge_read"]})
     memory = synthetic.snapshot(mark_count=1)
-    captured = replace(_core(world, ctx=ctx), section_root="", memory_view_json=memory_view.snapshot_json(memory))
+    captured = replace(_core(world, ctx=ctx), section_root="", memory_view=canonical_view(memory))
 
     def compare(low_connections, nano_connections, reserve):
         core = replace(captured, connections=(low_connections, nano_connections))
@@ -1067,10 +1068,10 @@ def test_a_running_work_that_holds_no_head_takes_low_or_nano_by_the_two_frames_a
     tools = [{"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
              for name in ("read_fixture", "memory_read")][:schemas]
     memory = synthetic.snapshot(mark_count=1)
-    core = replace(_core(world), section_root="", memory_view_json=memory_view.snapshot_json(memory), connections=connections)
+    core = replace(_core(world), section_root="", memory_view=canonical_view(memory), connections=connections)
     if preferred == "max":  # Max lowered for the window: the heavy Map at its parts beside its retained full text,
         _heavy_map(world)   # the one section with a reader here; every other host section keeps its one form
-        core = replace(_core(world), memory_view_json=memory_view.snapshot_json(memory), connections=connections)
+        core = replace(_core(world), memory_view=canonical_view(memory), connections=connections)
         core = replace(core, **{name: tuple(replace(part, operative_view=None) if getattr(part, "operative_view", None)
                                             else part for part in getattr(core, name))
                                 for name in ("semi_stable_sections", "dynamic_head_sections", "dynamic_sections")})
@@ -1366,7 +1367,7 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
     _heavy_map(world)
     memory = synthetic.snapshot(role="integrator", story=synthetic.pages(3, 80_000))
     memory = replace(memory, spec=replace(memory.spec, work_room_levels=2))  # a root's start keeps two eighths for work
-    captured = replace(_core(world), memory_view_json=memory_view.snapshot_json(memory))
+    captured = replace(_core(world), memory_view=canonical_view(memory))
     telling = memory_floor.tokens_of(memory_view.story_chars(memory, memory_floor.telling_level(memory)))
 
     def facts(plan):  # the owner's Max in Low, temporarily, for the window: the Map at its parts
@@ -1398,7 +1399,7 @@ def test_a_start_shaped_like_the_owners_keeps_all_six_heads_whole_while_memory_g
     assert "held note heads:" not in context_view_facts.memory_facts(roomy, "low")  # the fact, not the measure's part
     with monkeypatch.context() as patch:
         patch.setattr(held_notes, "turn_sections", lambda *_a, **_kw: [])
-        unheld = replace(_core(world), memory_view_json=captured.memory_view_json)
+        unheld = replace(_core(world), memory_view=captured.memory_view)
     plain = _plan(world, 60_000, core=unheld)
     assert facts(plain)["floor"]["steps"] and not _held(plain)
     assert context_view_facts.memory_facts(plain, "low").endswith(

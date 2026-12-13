@@ -43,6 +43,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import sys
 import threading
 import time
 import uuid
@@ -124,14 +125,18 @@ def idle_carriers() -> list:
 
 def carrier_rss() -> Dict[str, Any]:
     """In a carrier: its own resident size now, measured in-process (``update_generation_facts._rss``:
-    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved."""
+    psutil's current figure where it ships, else the lifetime peak, labelled); {} when unobserved. With it, the size its
+    last memory-view job measured of itself (``memory_view_job.LAST_JOB``; none before one ran): that job is gone by
+    now, so no process's size holds what a start takes while it reads (``pool_admission.view_job_size``)."""
     try:
         from ouroboros.update_generation_facts import _rss
 
         rss, measure = _rss()
     except Exception:
         return {}
-    return {"rss_bytes": int(rss), "rss_measure": measure} if rss is not None else {}
+    job = getattr(sys.modules.get("ouroboros.memory_view_job"), "LAST_JOB", {}).get("peak_bytes")
+    return {"rss_bytes": int(rss), "rss_measure": measure,
+            **({"view_job_bytes": job} if type(job) is int else {})} if rss is not None else {}
 
 
 _READING_LOCK = threading.Lock()  # a worker's own size readings, one at a time (``_reading``)
@@ -182,6 +187,7 @@ def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, 
               "task_id": str(task_id or ""), "at": at if type(at) in (int, float) else None}
     if "pid" not in sample:
         slot.rss = report
+        _note_view_job(slot, sample)
         return
     from supervisor.pool_admission import note_beat
 
@@ -189,6 +195,17 @@ def note_carrier_rss(slot: Any, sample: Any, task_id: str = "", at: Any = None, 
     if (_holds(slot, sample, report["task_id"]) and sample.get("phase_generation") == generation
             and type(sample.get("at")) in (int, float)):
         note_beat(slot, {**report, "pid": sample["pid"], "phase_generation": generation, "at": sample["at"]})
+        _note_view_job(slot, sample)
+
+
+def _note_view_job(slot: Any, sample: Dict[str, Any]) -> None:
+    """Under the checks of the reading it rode (its process, task and handoff): keep what this process's last
+    memory-view job measured of itself, by the read's own time, so a late delivery never replaces a later job's."""
+    size, at, prior = sample.get("view_job_bytes"), sample.get("at"), getattr(slot, "view_job", None)
+    if type(size) is not int or (prior and prior["pid"] == sample.get("pid") and type(at) in (int, float)
+                                 and type(prior["at"]) in (int, float) and at <= prior["at"]):
+        return
+    slot.view_job = {"bytes": size, "pid": sample.get("pid"), "at": at}
 
 
 def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any = "") -> None:
@@ -204,6 +221,7 @@ def note_loaded_rss(slot: Any, sample: Any, task_id: str = "", generation: Any =
     slot.loaded_rss = {"rss_bytes": sample["rss_bytes"], "rss_measure": str(sample.get("rss_measure") or ""),
                        "pid": sample["pid"], "task_id": str(task_id or ""), "phase_generation": str(generation or ""),
                        "at": sample["at"]}
+    _note_view_job(slot, sample)  # the first reading after a build is the first to carry that build's job
 
 
 def carrier_vitals() -> Dict[str, Any]:

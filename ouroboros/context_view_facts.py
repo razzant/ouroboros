@@ -51,7 +51,7 @@ def focus_line(messages, fingerprint, written, view):
 
 def memory_snapshot(plan):
     core = getattr(plan, "core", None)
-    return mv.snapshot_from_json(core.memory_view_json) if core and core.memory_view_json else None
+    return getattr(core, "memory_view", None)
 
 
 def system_block_origins(message, plan, mode=""):
@@ -410,7 +410,7 @@ def low_start_line(plan, mode, task_id):
 def _work_room_levels(plan):
     """A start's work room in eighths of its window, read from its captured view where its receipt has no Max room."""
     try:
-        return int(mv.snapshot_from_json(plan.core.memory_view_json).spec.work_room_levels)
+        return int(plan.core.memory_view.spec.work_room_levels)
     except Exception:
         return 1
 
@@ -902,7 +902,7 @@ def start_facts(plan: Any, snapshot: mv.MemoryViewSnapshot, receipt: Mapping[str
             return ""
         if "chars" not in held:
             held["chars"] = None  # a draw that fails is remembered for this core, not retried at every facts row
-            held["chars"] = kind_chars(snapshot, hash(core.memory_view_json))
+            held["chars"] = kind_chars(snapshot, id(snapshot))
         return ", ".join(f"{kind} {int(tokens):,}" for kind, tokens in
                          telling_parts(snapshot, int(fact["telling"]), held["chars"])) if held["chars"] else ""
     except Exception:  # the composition is a segment of the facts row: its failure drops it alone

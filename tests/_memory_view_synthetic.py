@@ -8,6 +8,7 @@ capture-shape test in ``test_memory_view_floor`` keeps the two from drifting.
 """
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import dataclasses
 import datetime
 from typing import Any, Dict, List, Optional
@@ -80,7 +81,7 @@ def held_plan(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, sequence
     facts = memory_floor.view_receipt(snapshot, mv.render_story(snapshot, level), "", memory_floor.view_facts(
         snapshot, level, window_tokens=None, mode="max", allowances={}))
     shown = SimpleNamespace(memory_facts=facts)
-    core = SimpleNamespace(memory_view_json=mv.snapshot_json(snapshot), memory_view_sequence=sequence)
+    core = SimpleNamespace(memory_view=canonical_view(snapshot), memory_view_sequence=sequence)
     return SimpleNamespace(core=core, max_projection=shown, low_projection=shown, nano_projection=shown,
                            projection=lambda _mode: shown)
 

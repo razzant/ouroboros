@@ -543,7 +543,7 @@ def _live_openai_round(monkeypatch, before, failure=None, *, memory=None):
             old = replace(old, initial_mode="low")  # an already-folded Low, now with room for the optional Max
         assert old.route_api_surface == before
         if memory:
-            assert old.initial_mode == "low" and old.core.memory_view_json
+            assert old.initial_mode == "low" and old.core.memory_view is not None
         live.old = old
         owner.context_fit_plan, owner.active_context_mode = old, old.initial_mode
         live.messages = old.messages_for(old.initial_mode)
