@@ -166,13 +166,13 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                                                             covers_arg, quotes=a["quotes"] or (),
                                                             expected_sequence=a["expected_sequence"],
                                                             reader=ctx, **chronicle_lead_metadata())
-    except NotShown as exc:
-        unread = set(exc.left) - {RUNNING_LEFT}  # what a read would change; running work stays open even when read
+    except NotShown as exc:  # a read changes only what is unread: running work stays open even when read
         return _refused(ctx, "not_read", "No page was written: a page seals what its author was shown whole or read, "
                         "its own work's rows, and a finished work's rows through its gist when that gist was shown "
                         "whole; no row or note named here can be sealed, and left_open says why for each"
-                        + ("; read rows with memory_read(rows=true) and notes with memory_read(node_id=…) first"
-                           if unread else ": a delegated writer leaves running work open, read or not"),
+                        + ("; what was not read is read with memory_read(rows=true) (rows) or memory_read(node_id=…) "
+                           "(notes)" if set(exc.left) - {RUNNING_LEFT} else "")
+                        + "; a delegated writer leaves running work open, read or not, and its notes too",
                         left_open=exc.left)
     except chat_chain.RowAddressError as exc:
         return _refused(ctx, "target_missing", f"a covers bound does not resolve: {exc.resolution.get('status')}. "

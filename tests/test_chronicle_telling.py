@@ -497,10 +497,34 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     unread = json.loads(_chronicle_write(kid, kind="page", text="The late word.",
                                          covers={"from": _addr(late), "to": _addr(late)}))
     assert not unread["ok"] and "running work" not in unread["left_open"] and "memory_read(rows=true)" in unread["detail"]
-    # The other direction: the running root closes its own work, opening included.
+    # A telling refused for want of anything to take says of each thing only its own reason: the row the helper read
+    # is running work, the late one is unread, and the refusal does not say that nothing named was read.
+    one, other = ({"from": _addr(row), "to": _addr(row)} for row in (started, late))
+    neither = tell(kid, text="The count and the late word.", over=[one, other])
+    assert (neither["ok"], neither["reason"]) == (False, "not_read") and set(neither["left"]) == {"running", "unread"}
+    assert "nothing named here was" not in neither["detail"] and "left says why for each" in neither["detail"]
+    # A running work's note the helper read whole stays open for its page as its rows do, and the refusal does not
+    # send the helper to read it again without saying why a read changes nothing.
+    noted = store.publish([{"kind": "note", "room_id": "1", "text": "Crate 7 is cracked.", "task_id": "run00001",
+                            "author": {**shared.MIND, "task_id": "run00001"}}]).record["id"]
+    read(kid, call_id="note1", node_id=noted)
+    of_note = json.loads(_chronicle_write(kid, kind="page", text="The cracked crate.", covers={"note_ids": [noted]}))
+    assert not of_note["ok"] and of_note["reason"] == "not_read" and "running work" not in of_note["left_open"], of_note
+    assert "running work open, read or not, and its notes too" in of_note["detail"]
+    # The other direction: the running root closes its own work, opening included, and its own note with it.
     root_ctx = ctx_for(tmp_path, "run00001", meta={"origin_message_ref": chat_chain.row_address(opening)})
     closed = tell(root_ctx, text="I am counting the crates.", over=[{"task_ids": ["run00001"]}])
-    assert closed["ok"] and store.get(closed["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(started)]}
+    assert closed["ok"] and store.get(closed["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(started), "note:" + noted]}
+    # What the root now holds and a newer row of its running work, which the helper read: nothing to take, for two
+    # reasons, and the refusal does not say that everything named stands under another record.
+    more = say(tmp_path, 35, "forty so far", direction="out", task_id="run00001", root_task_id="run00001")
+    read_rows(kid, 1, more, more, "more1")
+    two = tell(kid, text="The count so far.", over=[one, {"from": _addr(more), "to": _addr(more)}])
+    assert (two["ok"], two["reason"], two["conflict_ids"]) == (False, "already_held", [closed["node_id"]]), two
+    assert set(two["left"]) == {"held", "running"} and "everything named" not in two["detail"]
+    # The other direction: when everything named is held, it says so.
+    all_held = tell(kid, text="The count.", over=[one])
+    assert all_held["reason"] == "already_held" and "everything named stands under another acting record" in all_held["detail"]
 
 
 def test_a_finished_work_is_taken_through_its_gist_only_when_the_gist_was_carried_whole(tmp_path):
