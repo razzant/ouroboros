@@ -1959,3 +1959,23 @@ def _memory_views_are_captured_in_the_test_process(monkeypatch):
     if job is not None:  # imported, and perhaps made a worker, by this very test
         job.JOBS_SINCE, job._stopped, job._turn_owner = None, False, ""
         job.LAST_JOB.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_owner_left_in_the_context():
+    """A model-wait owner a test leaves set (``model_wait._CURRENT``, a ContextVar of the session's one context)
+    reaches every later test of the process: its deadline answers for a task that names none
+    (``deadline_utils.review_deadline_reserve_exhausted``), and a finish door then withholds its notice (#5389).
+    Every test starts with none. Name the leaker, not the victim: the owner is cleared and the test that left it
+    fails."""
+    wait = sys.modules.get("ouroboros.model_wait")
+    if wait is not None:
+        wait._CURRENT.set(None)
+    yield
+    wait = wait or sys.modules.get("ouroboros.model_wait")
+    left = wait._CURRENT.get() if wait is not None else None
+    if left is not None:
+        wait._CURRENT.set(None)
+        pytest.fail("this test left a model-wait owner set in the session's context "
+                    f"(task {getattr(left, 'task', None) and left.task.get('id')!r}): every later test of this process "
+                    "would read its deadline; set it under task_model_wait_scope or operation_wait_scope, which reset it")
