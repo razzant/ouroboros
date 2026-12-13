@@ -75,6 +75,7 @@ class Provider:
         from tests.system_e2e.harness import turn_texts
 
         # A strict template can join the Reply source to the new words, in either order.
+        # These fixtures never quote the separator itself, which would look like another turn.
         rows = (row.strip() for text in turn_texts(body) for row in text.split(TURN_SEPARATOR))
         own = (row for row in rows if not row.startswith(("[Reply source from ", "[Full source from ")))
         markers = re.findall(r"\bROOM_WIRE_[A-Z_]+\b", "\n".join(own))
