@@ -10,6 +10,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -526,9 +527,13 @@ def test_windows_case_serves_the_shipped_page_and_the_launchers_bridge(monkeypat
     from starlette.testclient import TestClient
 
     client = TestClient(_desktop_app())
-    assert '<script type="module" src="/static/app.js">' in client.get('/').text
+    page = client.get('/').text
+    imports = json.loads(re.search(r'<script type="importmap">(.*?)</script>', page, re.S)[1])['imports']
+    assert f'<script type="module" src="{imports["/static/app.js"]}">' in page  # the address the window runs
     for name in ('app.js', 'modules/dashboard.js', 'modules/logs.js'):
-        assert client.get(f'/static/{name}').content == (ROOT / 'web' / name).read_bytes(), name
+        served = client.get(imports[f'/static/{name}'])
+        assert served.content == (ROOT / 'web' / name).read_bytes(), name
+        assert served.headers['content-type'].startswith('text/javascript'), name
     assert client.get('/api/onboarding').status_code == 204
     events = client.get('/api/logs/events', params={'view': 'compact', 'limit': 150}).json()['entries']
     assert [row['type'] for row in events] == ['task_started', 'llm_usage', 'llm_api_error']
