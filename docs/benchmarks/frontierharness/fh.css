@@ -127,7 +127,7 @@ button { font: inherit; color: inherit; }
 .light .mrows li .r { color: rgba(11,11,12,.42); } .light .mrows li .b { background: rgba(11,11,12,.06); } .light .mrows li .b i { background: rgba(11,11,12,.22); }
 .light .mrows .mk { color: rgba(11,11,12,.8); } .light .mrows .mk-generic { color: rgba(11,11,12,.25); }
 .light .mrows li.ou .b i { background: var(--red); }
-@media (max-width: 1365px) { .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1399px) { .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 1000px) { .grid5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) { .grid5 { grid-template-columns: 1fr; } }
 
