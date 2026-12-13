@@ -37,6 +37,12 @@ from ouroboros.task_tree_ledger import TREE_NOTES_HEADING
 log = logging.getLogger(__name__)
 LEASE_KEY = "start_lease"  # beside a chosen cold sleep's continuation (``owner_wait.continuation_state``)
 KEPT = "kept"
+#: What a cold sleep's wake sends, as the waiting tool tells it (``tools/control_task_results.py``): these words state
+#: ``broken_by``'s rule and change with it.
+COLD_WAKE_WORDS = (
+    f"a wake within {int(transcript_prefix.ENTRIES_KEPT_SEC // 60)} minutes of your last answered request's start "
+    "re-sends that request byte for byte, as a warm wake does, unless an explicit Resume, a control or your human's "
+    "word woke it or route, application run or what binds you changed; any other captures its start again")
 RETURN_CHANGES_NAME = "ouroboros_return_changes"  # ``return_changes``; a later one replaces it (``context_source_view``)
 
 BIND, TELL, CARRY = "bind", "tell", "carry"

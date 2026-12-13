@@ -100,6 +100,7 @@ def test_a_wait_on_a_quiet_run_sleeps_and_its_result_is_owed_to_the_next_request
     _run(tmp_path, "run-1")
     armed = _armed(ds.run_wait(ctx, "run-1", sleep_mode=sleep_mode))
     assert armed["reason"] == "sleep_armed" and armed["mode"] == mode, "omitted: the body takes the run, nothing keeps it"
+    assert ("process_memory" in armed) == (mode == "warm" and bool(model_sleep.process_memory())), "only a kept process"
     assert ctx._model_sleep["runs"] == ["run-1"] and ctx._model_sleep["any_mail"] and ctx._model_sleep["run_wait"]
     assert ctx._pending_task_wait["tool"] == "delegate_wait" and ctx._pending_task_wait["runs"] == ["run-1"]
     assert reads == [] and _pending(ctx, "run-1") == ("", ""), "arming reads no run and publishes no wake"

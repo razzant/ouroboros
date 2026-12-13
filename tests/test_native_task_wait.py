@@ -191,6 +191,7 @@ def test_the_native_modes_decide_the_terminal_and_a_sibling_terminal_never_wakes
     exact = _ctx(tmp_path)
     armed = json.loads(_wait_for_task(exact, "kid-a", sleep_mode="warm"))
     assert armed["reason"] == "sleep_armed" and "wake_at" not in armed
+    assert ("process_memory" in armed) == bool(model_sleep.process_memory()), "a warm task wait says what it holds"
     sleep = exact._model_sleep
     assert sleep["tasks"] == ["kid-a"] and sleep["any_mail"] is True, "status/roster readers see the dependency"
     assert sleep["task_wait"] is exact._pending_task_wait and json.loads(json.dumps(sleep)) == sleep

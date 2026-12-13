@@ -858,6 +858,24 @@ def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
             "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
 
 
+#: What an arming answer adds to its reason when there is any; each waiting tool's answer carries them.
+ARMED_FACTS = ("kept_process", "membership_gaps", "gives_up", "process_memory")
+
+
+def process_memory() -> Dict[str, str]:
+    """What this process holds now, which a warm sleep keeps: one measured fact under the name of its measure
+    (``update_generation_facts._rss``), no advice and no limit; {} where this platform observes none."""
+    try:
+        from ouroboros.update_generation_facts import _rss
+
+        size, measure = _rss()
+    except Exception:
+        return {}
+    what = {"footprint": "physical footprint now", "current": "resident size now",
+            "peak": "its lifetime peak: the size now is not observed here"}.get(measure)
+    return {"process_memory": f"{size / 2 ** 20:.0f} MiB ({what})"} if what and size is not None else {}
+
+
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
     """Check, then arm the sleep: warm parks after this tool batch
     (``wait_after_tools``), cold at the next round boundary (``enter_cold_sleep``).
@@ -958,7 +976,7 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
                        "wait for them." if ended else "")
                     + gap_words(unwatched, "This cold sleep does not watch"),
             **({"gives_up": given_up} if given_up else {}), **({"membership_gaps": unwatched} if unwatched else {}),
-            **told}
+            **(process_memory() if mode == MODE_WARM else {}), **told}
 
 
 def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:

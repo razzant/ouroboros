@@ -130,6 +130,33 @@ def test_timeout_sec_is_the_wake_time_of_any_sleep_and_an_explicit_time_still_ou
             assert refused.startswith("⚠️ TOOL_ARG_ERROR (await_messages)") and not ctx._model_sleep, refused
 
 
+def test_a_warm_sleeps_arming_answer_says_what_its_process_holds_and_a_cold_one_says_none(tmp_path, monkeypatch):
+    """A warm sleep keeps its process: its arming answer carries that process's measured size under the name of its
+    measure, with no advice. A cold sleep releases the process and says none; where no size is observed none is said,
+    a lifetime peak is never told as the size now, and a failed reading never refuses the sleep."""
+    from ouroboros import update_generation_facts
+
+    _result(tmp_path, "sleeper")
+    ctx = _ctx(tmp_path)
+
+    def arm(mode):
+        ctx._model_sleep, ctx._owner_wait_requested, ctx._owner_wait_deadline_at = None, "", ""
+        return json.loads(_await_tool(ctx, mode=mode, timeout_sec=60))
+
+    for measure, words in (("footprint", "physical footprint now"), ("current", "resident size now"),
+                           ("peak", "its lifetime peak: the size now is not observed here")):
+        monkeypatch.setattr(update_generation_facts, "_rss", lambda measure=measure: (300 * 2 ** 20, measure))
+        warm, cold = arm("warm"), arm("cold")
+        assert warm["reason"] == cold["reason"] == "sleep_armed" and (warm["mode"], cold["mode"]) == ("warm", "cold")
+        assert warm["process_memory"] == f"300 MiB ({words})" and "process_memory" not in cold
+    for unobserved in ((None, "unobserved"), (1, "a measure nothing names")):
+        monkeypatch.setattr(update_generation_facts, "_rss", lambda sample=unobserved: sample)
+        assert "process_memory" not in arm("warm")
+    monkeypatch.setattr(update_generation_facts, "_rss", lambda: 1 / 0)
+    failed = arm("warm")
+    assert failed["reason"] == "sleep_armed" and "process_memory" not in failed, "a sleep is never refused for it"
+
+
 def test_selectors_are_validated_and_a_ready_source_answers_at_once(tmp_path):
     from ouroboros import model_sleep
     from ouroboros.tools.control_task_results import _await_messages

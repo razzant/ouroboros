@@ -438,6 +438,30 @@ def test_the_schema_states_the_attention_lease_bound_the_enforcer_applies():
     assert f"at most {IDLE_LEASE_MAX_SEC // 3600} hours" in description and "keeps running" in description
 
 
+def test_the_schema_tells_a_cold_wakes_request_in_the_words_of_the_rule_that_decides_it():
+    """A cold sleep that wakes in time returns as a warm one (``start_lease.broken_by``, owner 3 December 2026): the
+    description carries that rule's own words with its window, and no longer says every cold wake re-reads all."""
+    from ouroboros.start_lease import COLD_WAKE_WORDS
+    from ouroboros.transcript_prefix import ENTRIES_KEPT_SEC
+
+    description = control_mod.await_messages_entry().schema["description"]
+    assert COLD_WAKE_WORDS in description and f"within {int(ENTRIES_KEPT_SEC // 60)} minutes" in COLD_WAKE_WORDS
+    assert "byte for byte" in COLD_WAKE_WORDS and "any other captures its start again" in COLD_WAKE_WORDS
+    assert "re-reads everything" not in description
+
+
+def test_what_a_parameter_note_no_longer_repeats_the_description_still_says():
+    """Each parameter's note names its field; what a selector wakes on, what a mode keeps and what the wait refuses are
+    said once, in the description, which is also what a route that drops parameter prose still carries."""
+    schema = control_mod.await_messages_entry().schema
+    for said in ("With no mode named it SLEEPS", "keeps your process but yields acting capacity",
+                 "the letters and end of readable `tasks`", "silence notice about one of them or its subtree",
+                 "A settled task is not a successful one", "the terminal of delegated `runs` you own",
+                 "Selecting a reviewer run refuses the whole wait", "the exit of your own `services` (warm only"):
+        assert said in schema["description"], said
+    assert all(field["description"].strip() for field in schema["parameters"]["properties"].values())
+
+
 def test_unknown_or_replayed_completion_cannot_refresh_progress():
     from supervisor.cognitive_operations import _handle_cognitive_operation
     meta = {"task": {"id": "w"}, "attempt": 1, "last_progress_at": 10.0}
