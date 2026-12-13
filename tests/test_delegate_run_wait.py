@@ -88,19 +88,21 @@ def test_unselected_question_exposure_waits_for_the_exact_wake_source(tmp_path, 
 
 
 @pytest.mark.parametrize("sleep_mode,mode", [(None, "cold"), ("warm", "warm")])
-def test_a_wait_on_a_quiet_run_sleeps_and_its_result_is_owed_to_the_next_request(tmp_path, reads, sleep_mode, mode):
+def test_a_wait_on_a_quiet_run_sleeps_and_its_result_is_owed_to_the_next_request(tmp_path, reads, monkeypatch,
+                                                                                 sleep_mode, mode):
     """Nothing there yet: the call arms the task's ordinary sleep on its runs (no slot, no tick, no read) and owes its
     result; the run's terminal wakes the sleep, and the first request after it carries one wake, published then and
     acknowledged only after the next saved state, never before."""
-    from ouroboros import delegate_supervision as ds, model_sleep
+    from ouroboros import delegate_supervision as ds, model_sleep, update_generation_facts
     from ouroboros.native_task_wait import deliver_owed
     from ouroboros.working_checkpoint import flush_content_acks
 
+    monkeypatch.setattr(update_generation_facts, "_rss", lambda: (300 * 2 ** 20, "current"))
     ctx, limit = _nanny(tmp_path)
     _run(tmp_path, "run-1")
     armed = _armed(ds.run_wait(ctx, "run-1", sleep_mode=sleep_mode))
     assert armed["reason"] == "sleep_armed" and armed["mode"] == mode, "omitted: the body takes the run, nothing keeps it"
-    assert ("process_memory" in armed) == (mode == "warm" and bool(model_sleep.process_memory())), "only a kept process"
+    assert armed.get("process_memory") == ("300 MiB (resident size at arming)" if mode == "warm" else None), mode
     assert ctx._model_sleep["runs"] == ["run-1"] and ctx._model_sleep["any_mail"] and ctx._model_sleep["run_wait"]
     assert ctx._pending_task_wait["tool"] == "delegate_wait" and ctx._pending_task_wait["runs"] == ["run-1"]
     assert reads == [] and _pending(ctx, "run-1") == ("", ""), "arming reads no run and publishes no wake"
