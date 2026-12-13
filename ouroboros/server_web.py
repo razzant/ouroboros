@@ -32,7 +32,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware import Middleware
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Mount
-from starlette.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +101,29 @@ def read_author_kit_assets(repo_dir: pathlib.Path) -> dict[str, str]:
 
 _STATIC_REF = re.compile(r'\b(src|href)="/static/([^"?#]+)"')  # the index's own tags naming a /static file
 _VERSION = re.compile(r"[0-9a-f]{12}")
+# Every interface mount answers a requested .js or .mjs, in any case, as a script, whatever the host maps it to:
+# Windows can map .js to text/plain, and a browser then refuses the page's whole module graph.
+_SCRIPT_TYPE = "text/javascript"
+_SCRIPT_MARK = _SCRIPT_TYPE.encode("ascii") + b"\0"  # hashed first into a script's version and its ETag
+
+
+def _script(path: str) -> bool:
+    return path.lower().endswith((".js", ".mjs"))
+
+
+def _content_version(rel: str, data: bytes) -> str:
+    """``rel``'s version: 12 hex of SHA-256 over its bytes, a script's over its type first, so no address a browser
+    kept while a host labelled scripts otherwise is ever named again."""
+    digest = hashlib.sha256(_SCRIPT_MARK if _script(rel) else b"")
+    digest.update(data)
+    return digest.hexdigest()[:12]
+
+
+def _held(scope, tag: str) -> bool:
+    """The browser holds ``tag``: its ``If-None-Match`` names it, weak (gzip) or strong. A date alone is no proof:
+    it went out with every earlier type of the file."""
+    asked = ",".join(Headers(scope=scope).getlist("if-none-match"))
+    return tag in (item.strip().removeprefix("W/") for item in asked.split(","))
 
 
 def _signature(found: os.stat_result) -> tuple[int, int, int, int]:
@@ -108,7 +131,7 @@ def _signature(found: os.stat_result) -> tuple[int, int, int, int]:
 
 
 class ProgramVersions:
-    """The builtin program files named by their content: the first 12 hex of SHA-256 over a file's bytes.
+    """The builtin program files named by their content (``_content_version``).
 
     The builtin index maps every ``.js`` of the tree (``tests/`` and ``node_modules`` aside) and stamps the
     files its own tags name. A ``/static`` GET whose ``v`` names the file's bytes gets exactly those bytes, read
@@ -146,7 +169,7 @@ class ProgramVersions:
             if known and known[0] == _signature(found):
                 return known[1]
             with open(path, "rb") as file:
-                digest = hashlib.sha256(file.read()).hexdigest()[:12]
+                digest = _content_version(rel, file.read())
             if _signature(os.stat(path)) != _signature(found):
                 return ""  # written while read: no version until it holds still
         except (OSError, ValueError):
@@ -203,7 +226,7 @@ class ProgramVersions:
                 data = file.read()
         except (OSError, ValueError):
             return None
-        return data if hashlib.sha256(data).hexdigest()[:12] == wanted else None
+        return data if _content_version(rel, data) == wanted else None
 
     async def answer(self, scope, static: StaticFiles) -> Response | None:
         """A GET whose ``v`` names the bytes of the file ``static`` serves for it: those bytes (a 304 when the
@@ -218,14 +241,28 @@ class ProgramVersions:
         if data is None:
             return None
         headers = {"Cache-Control": BUILTIN_VERSIONED_CACHE.decode("ascii"), "ETag": f'"{wanted}"'}
-        asked = Headers(scope=scope).get("if-none-match", "")
-        if headers["ETag"] in (tag.strip().removeprefix("W/") for tag in asked.split(",")):
+        if _held(scope, headers["ETag"]):
             return Response(status_code=304, headers=headers)
-        return Response(data, media_type=mimetypes.guess_type(rel)[0] or "text/plain", headers=headers)
+        media_type = _SCRIPT_TYPE if _script(rel) else mimetypes.guess_type(rel)[0] or "text/plain"
+        return Response(data, media_type=media_type, headers=headers)
+
+
+class _InterfaceFiles(StaticFiles):
+    """StaticFiles answering a requested script as a script from the start (HEAD, a range and each part of a
+    multipart range too), under an ETag that folds that type in. A tag or date that went out with another type for
+    the file earns no 304, which would keep the copy the browser refused; only the current typed tag does."""
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        if not _script(self.get_path(scope)):
+            return super().file_response(full_path, stat_result, scope, status_code)
+        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result, media_type=_SCRIPT_TYPE)
+        tag = f'"{hashlib.sha256(_SCRIPT_MARK + response.headers["etag"].encode("latin-1")).hexdigest()[:32]}"'
+        response.headers["etag"] = tag
+        return NotModifiedResponse(response.headers) if _held(scope, tag) else response
 
 
 class NoCacheStaticFiles:
-    """Wrap StaticFiles so every answer is revalidated (ETag, 304) before reuse.
+    """Wrap StaticFiles so every answer is revalidated (ETag, 304) before reuse, a script as a script.
 
     The builtin tree says ``private`` too: the Telegram proxy keeps exactly that answer and turns
     any other into ``no-store``, so a selected directory's files are never kept on the phone. With
@@ -234,7 +271,7 @@ class NoCacheStaticFiles:
 
     def __init__(self, *, cache_control: bytes = b"no-cache, must-revalidate",
                  versions: ProgramVersions | None = None, **kwargs):
-        self._app = StaticFiles(**kwargs)
+        self._app = _InterfaceFiles(**kwargs)
         self._cache_control = cache_control
         self._versions = versions
 
