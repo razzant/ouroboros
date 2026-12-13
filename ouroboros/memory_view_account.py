@@ -40,9 +40,10 @@ def _change_facts(change: Mapping[str, Any]) -> tuple:
     return event["kind"] if event["kind"] == "correction" else "acceptance" if event["accepted"] else "rejection", basis
 
 
-def source_change_lines(src: Mapping[str, Any]) -> List[str]:
+def source_change_lines(src: Mapping[str, Any], of: str = "account") -> List[str]:
     """Signed changes below a cited source, as the exact account reader (``tools/chronicle``) prints them: each
     change with its full chain and both readers. The story prints the same facts once each (``story_change_lines``).
+    ``of``: the record whose source it is (a telling's exact read prints its held and cited records the same way).
 
     These facts do not rewrite any narrative. A part has no recorded member revision, unlike an
     account's frozen source edge, so its member changes carry no invented incorporation claim.
@@ -52,7 +53,7 @@ def source_change_lines(src: Mapping[str, Any]) -> List[str]:
         event, ident, revision = change["event"], change["source_id"], change.get("revision")
         kind, basis = _change_facts(change)
         lines.append(f"- {kind} of nested source {change['kind']} {ident} (room {change['room_id']}) "
-                     f"via {' -> '.join(change['via'])}; {basis}; original account text unchanged")
+                     f"via {' -> '.join(change['via'])}; {basis}; original {of} text unchanged")
         lines.append(f"  {event['kind']} {event['id']} by mind ({draft_signer(event.get('author'))}) "
                      f"at {event.get('ts') or 'time not recorded'}; memory_read(node_id='{event['id']}')")
         lines.append(indented(str(event.get("text") if event["kind"] == "correction" else event.get("reason") or "")))

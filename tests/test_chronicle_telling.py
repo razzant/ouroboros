@@ -796,6 +796,37 @@ def test_a_telling_that_can_step_down_to_its_first_sentence_says_when_it_was_wri
     assert UNMARKED in page["effect"].split("\n")  # the page's own fact, as before
 
 
+def test_the_exact_read_of_a_telling_counts_notes_apart_and_shows_what_changed_under_it(tmp_path):
+    """``memory_read(node_id=<telling>)`` is where a telling drawn as its address sends its reader: it counts the
+    rows it stands over without its notes, as every other reader does, and prints each record it holds or cites
+    with the version it froze and what was signed since, as an account's read does for its sources."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    page, cited = (mind_page(tmp_path, 1, rows[n], rows[n], f"Page {n}.") for n in range(2))
+    ctx = ctx_for(tmp_path, "close001")
+    note = json.loads(_chronicle_write(ctx, kind="note", text="A note of this work."))["node_id"]
+    for n, ident in enumerate((page, cited)):
+        read(ctx, call_id=f"p{n}", node_id=ident)
+    read_rows(ctx, 1, rows[2], rows[3])
+    told = tell(ctx, text="The matter.", cite=[cited],
+                over=[page, {"from": _addr(rows[2]), "to": _addr(rows[3])}, {"note_ids": [note]}])["node_id"]
+    before = _memory_read(ctx, node_id=told)
+    assert f"stands over rows by room: 1 (2); notes: 1; records: page {page} (revision {page})" in before.split("\n")
+    assert f"source page {page} (room 1): revision {page} used; memory_read(node_id={page}, revision={page}) reads that version; without revision, as it acts now" in before.split("\n")
+    assert f"cited source page {cited} (room 1): revision {cited} used; " in before and "later corrections" not in before
+    fix = store.correct(page, "Page 0, corrected after the telling.", shared.MIND).record["id"]
+    late = store.correct(cited, "Page 1, corrected after the telling.", shared.MIND).record["id"]
+    after = _memory_read(ctx, node_id=told)
+    assert f"source page {page} (room 1): revision {page} used; later corrections not in this telling: {fix}; " in after
+    assert f"cited source page {cited} (room 1): revision {cited} used; later corrections not in this telling: {late}; " in after
+    assert "text:\nThe matter." in after  # the telling's own words are never rewritten
+    # An account's exact read keeps its own words.
+    account = store.publish_account(room_id="1", text="An account.", sources=[cited], author=shared.MIND).record["id"]
+    assert f"later corrections not in this account: {late}" not in _memory_read(ctx, node_id=account)  # frozen at the corrected revision
+    assert f"source page {cited} (room 1): revision {late} used; " in _memory_read(ctx, node_id=account)
+
+
 def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):
     """The journal changes a Background Consciousness wake observes (``memory_inventory.memory_changes``) name a
     telling with what it stands over, a helper's telling as its draft and an offer as an offer that takes nothing

@@ -690,9 +690,11 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
     return f"{head}\n{cont}\n{piece}"
 
 
-def _source_section(src: Dict[str, Any]) -> str:
-    """One source of an account: the version it read, what changed since, and how to read the original."""
-    head = f"source {src.get('kind')} {src.get('id')} (room {src.get('room_id')}): revision {src.get('revision')} used"
+def _source_section(src: Dict[str, Any], of: str = "account", cited: bool = False) -> str:
+    """One source of an account, or one record a telling stands over or cites (``of``, ``cited``): the version it
+    read, what changed since, and how to read the original."""
+    head = (f"{'cited ' if cited else ''}source {src.get('kind')} {src.get('id')} (room {src.get('room_id')}): "
+            f"revision {src.get('revision')} used")
     if src.get("status") and src.get("status") != "final":  # a draft's state then; my own record has none to tell
         head += f", {src['status']} then"
     if src.get("missing"):
@@ -701,13 +703,13 @@ def _source_section(src: Dict[str, Any]) -> str:
     if not src.get("revision_known"):
         facts.append(f"that revision is not in this chronicle; current revision {src.get('current_revision')}")
     if src.get("later_corrections"):
-        facts.append("later corrections not in this account: " + ", ".join(src["later_corrections"]))
+        facts.append(f"later corrections not in this {of}: " + ", ".join(src["later_corrections"]))
     if src.get("status_now") and src.get("status_now") != src.get("status"):
         facts.append(f"now {src['status_now']}")
     if src.get("folded_into"):
         facts.append(f"since folded into part {src['folded_into']}")
     read = f"memory_read(node_id={src.get('id')}, revision={src.get('revision')}) reads that version; without revision, as it acts now"
-    return "\n".join(["; ".join([head, *facts, read]), *source_change_lines(src)])
+    return "\n".join(["; ".join([head, *facts, read]), *source_change_lines(src, of)])
 
 
 def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str = "") -> Tuple[Dict[str, Any], str]:
@@ -736,8 +738,10 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
         sections.append("members: " + ", ".join(covers.get("member_ids") or []))
     elif kind == "telling":  # what it stands over, cites and left, with every id and reader it recorded
         told = record.get("over") or {}
-        sections.append("stands over rows by room: " + receipts.by_room({room: len(refs) for room, refs in (
-            told.get("rooms") or {}).items()}) + "; records: " + (", ".join(
+        by_room = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in (told.get("rooms") or {}).items()}
+        notes = sum(str(ref).startswith("note:") for refs in (told.get("rooms") or {}).values() for ref in refs)
+        sections.append("stands over rows by room: " + receipts.by_room({room: n for room, n in by_room.items() if n})
+                        + f"; notes: {notes}; records: " + (", ".join(
                 f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in told.get("tellings") or ()) or "none"))
         sections += ["cites, each keeping its place: " + ", ".join(
             f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in record["cite"])] if record.get("cite") else []
@@ -794,6 +798,9 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                         f"result: get_task_result(task_id={entry.get('task_id')})")
     if kind == "account":
         sections += [_source_section(src) for src in (shown.get("sources") or record.get("sources") or [])]
+    elif kind == "telling":  # each record it holds and cites, as it froze it and as it changed since (``read``: interpreted)
+        sections += [_source_section(src, "telling") for src in (read.get("over") or {}).get("tellings") or ()]
+        sections += [_source_section(src, "telling", cited=True) for src in read.get("cite") or ()]
     meta = record.get("metadata") or {}
     if meta.get("legacy_source_ref") and meta.get("transfer"):  # its source's own address, not a retelling read here
         sections.append("recorded legacy_source_ref of its source, not read here: "
