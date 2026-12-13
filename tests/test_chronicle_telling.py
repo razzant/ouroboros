@@ -260,6 +260,40 @@ def test_a_record_named_in_both_over_and_cite_is_refused_with_its_id_whichever_w
     assert store.holder_of(page) == apart["node_id"] and store.holder_of(other) is None
 
 
+def test_a_note_the_same_write_would_seal_is_not_also_cited_whether_named_or_taken_with_its_task(tmp_path):
+    """A citation promises a record keeps its place; a sealed note leaves its room. A note is taken with its
+    task's rows without being named (a close by ``task_ids``, or by a range that holds the task's rows), or by
+    ``{note_ids}``: when the same call cites it, the call is refused with the note's id, as for a record named in
+    both, and nothing is written or sealed. A close without the citation, a cited note the write does not take,
+    and an unrelated citation beside a sealed note work."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30, "please count the crates"),
+            say(tmp_path, 31, "counting", direction="out", task_id="close001", root_task_id="close001"),
+            say(tmp_path, 32, "counted: 12", direction="out", task_id="close001", root_task_id="close001")]
+    page = mind_page(tmp_path, 1, rows[0], rows[0], "A page.")
+    ctx = ctx_for(tmp_path, "close001")
+    note = json.loads(_chronicle_write(ctx, kind="note", text="Recount the blue crates."))["node_id"]
+    elsewhere = json.loads(_chronicle_write(ctx_for(tmp_path, "other001"), kind="note", text="Another work's note."))["node_id"]
+    read(ctx, call_id="p0", node_id=page)
+    read(ctx, call_id="n1", node_id=elsewhere)
+    before = journal(tmp_path)
+    for over in ([{"task_ids": ["close001"]}], [{"from": _addr(rows[1]), "to": _addr(rows[2])}], [{"note_ids": [note]}]):
+        both = tell(ctx, text="I counted the crates: 12.", over=over, cite=[note])
+        assert (both["ok"], both["reason"], both["conflict_ids"]) == (False, "invalid", [note]), over
+        assert "stood over or cited, not both" in both["detail"]
+    assert journal(tmp_path) == before and f"note:{note}" not in store.sealed_row_refs("1")
+    # The other direction: a cited note this write does not take keeps its place, beside an unrelated citation.
+    closed = tell(ctx, text="I counted the crates: 12.", over=[{"task_ids": ["close001"]}], cite=[elsewhere, page])
+    assert closed["ok"] and (closed["rows"], closed["cites"]) == (2, 2), closed
+    sealed = store.sealed_row_refs("1")
+    assert f"note:{note}" in sealed and f"note:{elsewhere}" not in sealed and store.holder_of(page) is None
+    assert store.get(closed["node_id"])["over"]["rooms"] == {"1": [sha(rows[1]), sha(rows[2]), f"note:{note}"]}
+    # And a note named for sealing beside an unrelated citation.
+    named = tell(ctx, text="And the other work's note.", over=[{"note_ids": [elsewhere]}], cite=[page])
+    assert named["ok"] and f"note:{elsewhere}" in store.sealed_row_refs("1")
+
+
 def test_a_misspelt_key_inside_tellings_of_is_an_argument_error_and_never_the_writers_own_room(tmp_path):
     """``{tellings_of: {room_id}}`` takes a room's unheld records. A key the tool does not know inside it (``room``
     for ``room_id``, or a field meant to narrow the sweep) was ignored, and the sweep fell on the writer's own room:

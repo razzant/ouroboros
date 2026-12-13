@@ -329,8 +329,10 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
             left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
                                                   "reader": f"memory_read(room_id='{room}', members=true)"})
     # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however
-    # ``over`` came to name the record (by id, or among its room's unheld records).
-    both = [ref["id"] for ref in cited if ref["id"] in {m["id"] for m in members}]
+    # ``over`` came to name the record (by id, or among its room's unheld records) or the note (by ``note_ids``,
+    # or with its task's rows): a sealed note leaves its room, which a citation promises it does not.
+    stood = {m["id"] for m in members} | {ref[5:] for refs in rooms_out.values() for ref in refs if ref.startswith("note:")}
+    both = [ref["id"] for ref in cited if ref["id"] in stood]
     if both:
         return _refused(ctx, "invalid", "No telling was written: over and cite both name " + ", ".join(both)
                         + "; a record is stood over or cited, not both", conflict_ids=both)
