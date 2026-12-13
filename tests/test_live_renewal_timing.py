@@ -55,8 +55,6 @@ def test_driver_records_requested_quiet_ready_audio_once_and_not_initial_open():
             await until(lambda: 'ready' in seen)
             assert 'requested' not in seen and 'quiet' not in seen
             first.emit('input_started')
-            # emit only enqueues. Let the driver open input before the host requests renewal.
-            await until(first.events.empty)
             host.due = True
             await until(lambda: 'requested' in seen)
             await asyncio.sleep(.03)

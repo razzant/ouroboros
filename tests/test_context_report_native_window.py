@@ -524,13 +524,9 @@ def test_windows_case_serves_the_shipped_page_and_the_launchers_bridge(monkeypat
     from types import SimpleNamespace
 
     from starlette.testclient import TestClient
-    from tests.test_ui_serving import _version
 
     client = TestClient(_desktop_app())
-    entry = ROOT / 'web' / 'app.js'
-    script = f'/static/app.js?v={_version(entry)}'
-    assert f'<script type="module" src="{script}">' in client.get('/').text
-    assert client.get(script).content == entry.read_bytes()
+    assert '<script type="module" src="/static/app.js">' in client.get('/').text
     for name in ('app.js', 'modules/dashboard.js', 'modules/logs.js'):
         assert client.get(f'/static/{name}').content == (ROOT / 'web' / name).read_bytes(), name
     assert client.get('/api/onboarding').status_code == 204
