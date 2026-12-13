@@ -58,7 +58,7 @@ DAY0 = {
     "child.fit.max.max": "46229d4e76bc535ae9cb", "child.fit.low.max": "e79e695e476e18b6f9db",
     "child.fit.low.low": "dba488f8b880ac84d8f6", "child.fit.nano.nano": "84f0cbbe0f672e820fe9",
     "inventory": "4632f45f81ec07324cde", "read.story": "d6e6cd137a5bd5ad34e3", "read.rooms": "697888990b08f1ae6920",
-    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "acbf1482d3a5d599066c", "reader": "6718cadb30fde1def1b9",
+    "read.members": "6301e440c1c012a5a6b8", "read.nodes": "2bad9ee16a9a12588f77", "reader": "15dc8a801f28264fca1f",
     "fallback": "acc607121f29c5c89ddc",
 }
 
@@ -156,6 +156,13 @@ def _rootless(text, root):
     return text
 
 
+def _sourceless(value):
+    """The readers' sections without the old memory import's receipt id: it is a digest of the imported files'
+    own bytes (``chronicle_import``: ``legacy-import-<digest of the sources' sha256>``), which a platform's file
+    writes change (the hosted Windows leg gave another id, and every other item and section the same)."""
+    return json.loads(re.sub(r"legacy-import-[0-9a-f]{16}", "legacy-import-<sources>", json.dumps(value, ensure_ascii=False, default=str)))
+
+
 def sections(root, rooms, named):
     """Every section of the pin: its name and the data whose canonical JSON is hashed."""
     store, out = ChronicleStore(root), {}
@@ -206,11 +213,11 @@ def sections(root, rooms, named):
     out["read.members"] = [_memory_read(ctx, members=True, room_id="1"), _memory_read(ctx, members=True, room_id=alpha),
                            *(_memory_read(ctx, members=True, node_id=named[key])
                              for key in ("outer", "inner", "first", "account", "sealing", "place"))]
-    out["read.nodes"] = [_rootless(_memory_read(ctx, node_id=record["id"]), root) for record in records]
-    out["reader"] = [read_memory(root, "catalog", {"area": area}) for area in ("rooms", "records", "story", "marks")] + [
+    out["read.nodes"] = _sourceless([_rootless(_memory_read(ctx, node_id=record["id"]), root) for record in records])
+    out["reader"] = _sourceless([read_memory(root, "catalog", {"area": area}) for area in ("rooms", "records", "story", "marks")] + [
         read_memory(root, "catalog", {"area": "relations", "address": {"kind": "record", "id": named[key]}, "relation": relation})
         for key, relation in (("account", "sources"), ("outer", "members"))] + [
-        read_memory(root, "document", {"address": {"kind": "record", "id": named[key]}}) for key in ("outer", "account", "alpha")]
+        read_memory(root, "document", {"address": {"kind": "record", "id": named[key]}}) for key in ("outer", "account", "alpha")])
     out["fallback"] = [repr(list(memory_fallback.max_room_units(store))),
                        repr(list(memory_fallback.candidate_units(root, store, None, allow_legacy=True)))]
     return out
