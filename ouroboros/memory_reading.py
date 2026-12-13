@@ -298,9 +298,12 @@ def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str
     shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())}, set(gone.get("F3", ()))
     # A start that draws its older pages as one count (F5a) still draws whole every entry it did not shorten: each
     # selected account, each page and part outside F5 and F5l (``memory_view``'s story renderer).
+    # A retold record is whole only where the story's renderer prints its words (``memory_view_legacy.retold_record``):
+    # a gap, and a section whose words the capture did not keep, stand as one pointer line and are not read.
     story = [r["id"] for r in snapshot.story if r.get("id") and r["id"] not in shortened
              and not r.get("told_by")  # told through an account: its words are absent
-             and not (r.get("kind") == "legacy" and str(r.get("room_id")) in counted_rooms)]
+             and not (r.get("kind") == "legacy" and (str(r.get("room_id")) in counted_rooms
+                                                     or r.get("gap") or not r.get("text")))]
     return [*notes, *retold, *story]
 
 

@@ -46,6 +46,7 @@ from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published,
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 _STANDING = ("page", "part", "legacy", "telling")  # what {tellings_of} lists of a room; an account is named by id
 _TAKEN_BY_ID = (*_STANDING, "account")
+_GAPS = ("gap", "cursor_gap")  # the import's records of something missing (``chronicle_import``): no retelling
 _SELECTOR = frozenset({"room_id", "from", "to", "conversation", "task_ids", "note_ids"})
 OVER_HINT = ("over is a list; each item is a record id or {id, revision} (an earlier page, part, legacy section, "
              "account or telling), {tellings_of: {room_id}} (that room's pages, parts, legacy sections and tellings "
@@ -316,6 +317,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
             if (standing.get("folded_into") or standing.get("held_by") or store.holder_of(standing["id"])
                     or standing["id"] in {m["id"] for m in members}):
                 continue
+            if (standing.get("metadata") or {}).get("legacy_type") in _GAPS:
+                continue  # what is missing stays said where it stands: a gap is named by its id or not at all
             if coverage.knows(reading, author, standing):
                 at = revisions.get(standing["id"])
                 members.append({"id": standing["id"], **({"revision": at} if at else {})})

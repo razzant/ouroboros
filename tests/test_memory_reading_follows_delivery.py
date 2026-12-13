@@ -389,8 +389,12 @@ def test_a_thread_snapshot_names_a_message_by_message_id_id_or_ts(tmp_path):
 
 
 def test_a_record_told_through_an_account_or_shown_as_a_room_count_is_not_drawn_whole():
-    story = [{"id": "whole"}, {"id": "told", "told_by": "acc1"}, {"id": "counted", "kind": "legacy", "room_id": "5"},
-             {"id": "other", "kind": "legacy", "room_id": "6"}]
+    story = [{"id": "whole"}, {"id": "told", "told_by": "acc1"},
+             {"id": "counted", "kind": "legacy", "room_id": "5", "text": "Counted with its room."},
+             {"id": "other", "kind": "legacy", "room_id": "6", "text": "A retold section with its words."},
+             # What the story's renderer prints as one pointer line is not drawn whole: a gap, a section without words.
+             {"id": "gap", "kind": "legacy", "room_id": "6", "gap": "the old cursor file is missing"},
+             {"id": "wordless", "kind": "legacy", "room_id": "6"}]
     snapshot = SimpleNamespace(room={}, story=story)
     assert reading._drawn_records(snapshot, {"F3": ["5"]}) == ["whole", "other"]
 

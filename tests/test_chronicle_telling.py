@@ -334,6 +334,36 @@ def test_a_record_of_unknown_provenance_lies_across_conversations_alone_with_mai
     assert written(main_only) == ({"conversations": ["main"]}, "conversation")
 
 
+def test_a_memory_gap_drawn_as_its_pointer_is_not_read_and_a_room_sweep_never_takes_a_gap(tmp_path):
+    """A gap stands in my story as one line that says something is missing; the document behind it was never
+    shown. The view's read credit follows what the renderer drew whole (a retold section with its words), never a
+    pointer, and ``tellings_of`` a room takes its retold sections and leaves its gaps where they stand, so what is
+    missing stays said. A section drawn whole is read and taken, as before."""
+    shared.world(tmp_path, cursor=False, flat="The flat old summary.")
+    store = ChronicleStore(tmp_path)
+    legacy = store.room_records("legacy", kinds=("legacy",))
+    gap = next(r["id"] for r in legacy if (r.get("metadata") or {}).get("legacy_type") == "cursor_gap")
+    flat = next(r["id"] for r in legacy if r["id"].startswith("legacy-flat-"))
+    snapshot, _room = _view(tmp_path, MAIN_TASK)
+    story = mv.render_story(snapshot)
+    assert f"memory_read(node_id='{gap}')" in story and "  The flat old summary." in story.split("\n")
+    ctx = ctx_for(tmp_path, "close001")
+    ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+    reading.note_view(ctx, None, [{"role": "system", "content": story}])
+    known = reading.record_of(ctx)["nodes"]
+    assert flat in known and gap not in known
+    sweep = {"tellings_of": {"room_id": "legacy"}}
+    told = tell(ctx, text="The old memory of unknown rooms, in my words.", over=[sweep])
+    assert told["ok"] and [ref["id"] for ref in store.get(told["node_id"])["over"]["tellings"]] == [flat], told
+    assert store.holder_of(gap) is None and "left" not in told
+    # Even read by its own address, a gap is not something a sweep of its room takes: it is named by id or not at all.
+    read(ctx, call_id="gap", node_id=gap)
+    assert gap in reading.record_of(ctx)["nodes"]
+    again = tell(ctx, text="And once more.", over=[sweep])
+    assert again["reason"] == "invalid" and store.holder_of(gap) is None, again
+    assert f"memory_read(node_id='{gap}')" in mv.render_story(_view(tmp_path, MAIN_TASK)[0])  # the gap is still said
+
+
 def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_are_not(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
