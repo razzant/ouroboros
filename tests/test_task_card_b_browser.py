@@ -1282,6 +1282,11 @@ def test_a_place_born_card_says_the_place_what_called_it_and_who_under_its_name(
         room["emit"]([("chat", _born("live", "Reading your message", suggested_name="Answer the direct message",
                                      place_origin=DIRECT))])
         page.locator('.chat-live-card[data-task-id="live"] .chat-live-origin').wait_for()
+        # Completed background cards in Main share a stack. Open it before measuring the cards behind the front.
+        assert page.locator('.chat-live-card[data-task-id="named"]').get_attribute("data-deck-tucked") == "1"
+        page.locator('.chat-live-card[data-deck="closed"] .chat-relay-act:visible').click()
+        page.locator('.chat-live-card[data-task-id="named"] .chat-live-origin').wait_for(state="visible")
+        page.locator(".chat-deck-pictures").wait_for(state="detached")  # the moving copy still has the front card's id
         seen = {task: page.evaluate(ORIGIN_CARD, task) for task in ("named", "titled", "long", "owner", "live")}
         assert seen["named"]["text"] == ORIGIN_SEP.join(["GitHub · Lanternworks", "new issue", "pike-meadow"]), seen["named"]
         assert seen["titled"]["title"] == "GitHub · Tidepool"
