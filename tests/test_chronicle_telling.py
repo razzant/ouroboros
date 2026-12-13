@@ -566,6 +566,50 @@ def test_withdrawing_a_telling_reports_the_rows_notes_and_records_it_let_go(tmp_
     assert not {sha(rows[1]), sha(rows[2])} & store.sealed_row_refs("1")
 
 
+def test_the_receipt_counts_as_my_humans_only_my_humans_rows_in_a_place_with_other_people(tmp_path):
+    """In a place several people speak. The receipt's facts about my human's words (their rows, the ones quoted, a
+    room whose last taken row is theirs with no reply of mine) count the rows the owner-speech rule names
+    (``dialogue_provenance.owner_speech``): another participant's row is a person's row, never my human's. The
+    count by speaker class still counts every person."""
+    from ouroboros import places
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.presence_runner import presence_chat_id
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    place = places.connect_place(tmp_path, connector="bridge", provider="telegram", account_id="bot-1", label="Team")
+    places.edit_place(tmp_path, place.place_id, "confirm_owner_account", author="owner", platform_actor_id="anton",
+                      account_id="bot-1")
+    room = presence_chat_id(conversation_key("telegram", "bot-1", "-100", "t1"))
+
+    def said(minute, actor, text):
+        return say(tmp_path, minute, text, room=room, source="presence:telegram", presence_provenance={"place_id": place.place_id},
+                   transport={"provider": "telegram", "account_id": "bot-1", "conversation_id": "-100", "thread_id": "t1",
+                              "actor": {"kind": "user", "platform_actor_id": actor, "display_name": actor.title()}})
+
+    ann, bo, mine = said(40, "ann", "Could you check the release notes?"), said(41, "bo", "And the changelog."), None
+    anton = said(42, "anton", "Ship it.")
+    ctx = ctx_for(tmp_path, "close001")
+    read_rows(ctx, room, ann, anton)
+    others = tell(ctx, text="Two people asked for checks.", room_id=str(room),
+                  over=[{"room_id": str(room), "from": _addr(ann), "to": _addr(bo)}],
+                  quotes=[{"address": _addr(ann), "text": "Could you check the release notes?", "speaker": "human"}])
+    assert others["ok"] and others["rows"] == 2, others
+    facts = store.get(others["node_id"])["metadata"]["coverage_facts"]
+    assert facts["by_author"] == {"human": 2}  # two people spoke
+    assert (facts["human_rows"], facts["human_rows_quoted"], facts["last_human"]) == (0, 0, [])  # neither is my human
+    assert "my human's rows among the rows taken: 0, 0 quoted here" in others["effect"]
+    assert "rooms whose last taken row is my human's" not in others["effect"]
+    # The other direction: my human's own row is counted, quoted, and its room named as waiting for my reply.
+    owner = tell(ctx, text="My human said to ship.", room_id=str(room),
+                 over=[{"room_id": str(room), "from": _addr(anton), "to": _addr(anton)}],
+                 quotes=[{"address": _addr(anton), "text": "Ship it.", "speaker": "human"}])
+    facts = store.get(owner["node_id"])["metadata"]["coverage_facts"]
+    assert (facts["human_rows"], facts["human_rows_quoted"], facts["last_human"]) == (1, 1, [str(room)])
+    assert f"rooms whose last taken row is my human's with no reply of mine after it: {room}" in owner["effect"]
+    assert mine is None
+
+
 def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):
     """The journal changes a Background Consciousness wake observes (``memory_inventory.memory_changes``) name a
     telling with what it stands over, a helper's telling as its draft and an offer as an offer that takes nothing

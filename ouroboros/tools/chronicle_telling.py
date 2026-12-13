@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
-from ouroboros.dialogue_provenance import row_class
+from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
@@ -93,8 +93,11 @@ def _by_room(pairs: Any) -> Dict[str, List[Entry]]:
 
 def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken: List[Tuple[str, Entry]],
            held: List[Mapping[str, Any]], quotes: List[Any]) -> Dict[str, Any]:
-    """Facts of what was taken, read from the rows and records the write read; no verdict."""
-    classes = [(room, entry, row_class(entry[1], pos=entry[2], **lineage)["author"].get("kind")) for room, entry in taken]
+    """Facts of what was taken, read from the rows and records the write read; no verdict. ``by_author`` counts
+    every speaker class; the facts named my human's count the rows the owner-speech rule names
+    (``dialogue_provenance.owner_speech``): in a place another participant's row is a person's, never my human's."""
+    classes = [(room, entry, (author := row_class(entry[1], pos=entry[2], **lineage)["author"]).get("kind"),
+                owner_speech(entry[1], author)) for room, entry in taken]
     mine = {(str(q.get("address")), str(q.get("text"))) for q in quotes if isinstance(q, Mapping)}
     quoted = {address for address, _text in mine}
     kept = [(str(q.get("address")), str(q.get("text"))) for found in held for q in found.get("quotes") or ()
@@ -102,16 +105,16 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
     shas, ids = {entry[0]["row_sha256"] for _room, entry in taken}, {str(found["id"]) for found in held}
     marks = [mark.get("target_ref") if isinstance(mark.get("target_ref"), Mapping) else {} for mark in store.active_marks(None)]
     last: Dict[str, Tuple[Entry, Any]] = {}
-    for room, entry, kind in classes:
+    for room, entry, _kind, owner in classes:
         if room not in last or entry[2] > last[room][0][2]:
-            last[room] = (entry, kind)
-    waiting = [room for room, (entry, kind) in sorted(last.items()) if kind == "human" and not any(
+            last[room] = (entry, owner)
+    waiting = [room for room, (entry, owner) in sorted(last.items()) if owner and not any(
         pos > entry[2] and row_class(row, pos=pos, **lineage)["author"].get("kind") == "ouroboros"
         for _address, row, pos in chat_chain.iter_room_rows(root, room, from_addr=chat_chain.format_address(entry[0])))]
-    return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind in classes).items())),
-            "human_rows": sum(kind == "human" for _room, _entry, kind in classes),
-            "human_rows_quoted": sum(kind == "human" and chat_chain.format_address(entry[0]) in quoted
-                                     for _room, entry, kind in classes),
+    return {"by_author": dict(sorted(Counter(str(kind) for _room, _entry, kind, _owner in classes).items())),
+            "human_rows": sum(owner for _room, _entry, _kind, owner in classes),
+            "human_rows_quoted": sum(owner and chat_chain.format_address(entry[0]) in quoted
+                                     for _room, entry, _kind, owner in classes),
             "record_human_quotes": len(kept), "record_human_quotes_carried": sum(quote in mine for quote in kept),
             "marks": sum(ref.get("kind") == "chronicle" and str(ref.get("id")) in ids or ref.get("row_sha256") in shas
                          for ref in marks),
