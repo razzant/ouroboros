@@ -1452,3 +1452,13 @@ def test_an_exact_gate_continuation_left_unobserved_keeps_its_checkout_until_its
     assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "ls-files", "-s") == staged
     # Nothing reads it any more: the collecting gate's own exit released the checkout.
     assert not checkout.exists() and not marker.exists()
+
+
+def test_a_reopened_seat_leaves_its_stopped_starts_preparation_gap_with_that_operation():
+    """The bare ``service_gap`` its ledger row keeps is the stopped start's fact: the successor operation does not
+    inherit it, and the superseded one keeps it in the seat's history."""
+    seat = {"seat_id": "second", "operation_id": "op-1", "status": "error", "parts": ["change"],
+            "requested": {"route": "agent_session", "model": "m"}, "service_gap": "scratch_unavailable"}
+    review_continuation._reopen(seat, {"operation_id": "op-2", "supersedes": "op-1"})
+    assert seat["operation_id"] == "op-2" and "service_gap" not in seat
+    assert seat["prior_operations"][-1]["service_gap"] == "scratch_unavailable"

@@ -356,6 +356,47 @@ def test_the_census_publishes_only_the_doors_offer_and_otherwise_keeps_stop_with
     assert epc.request_close(env.q, ROOT, offer["close_expired"])["ok"]  # the published token is the door's
 
 
+@pytest.mark.parametrize("reading", [
+    ("owner", ROOT, "store_busy"), ("owner", CHILD, "liveness_unknown"), ("control", ROOT, "unknown"),
+    ("control", CHILD, "unknown"), ("reaper", ROOT, "unanswered"), ("owner", ROOT, "task_live"),
+    ("owner", CHILD, "task_live")], ids=lambda reading: "-".join(reading))
+def test_an_unconfirmed_owner_control_or_reaper_reading_is_read_again_and_no_door_takes_it(env, monkeypatch, reading):
+    """#4788: a failed ownership reading (``store_busy``, ``liveness_unknown``), an unknown control or a reaper's
+    reading that failed, of the park or of a member its root's Close takes, is neither a blocker nor its absence: the
+    census reads it again (``close_unconfirmed``) and the door refuses it like any absent offer. A confirmed owner
+    stays a kept blocker."""
+    from supervisor import expired_park_close as epc
+    from supervisor import queue_timeouts, queue_transitions
+
+    which, task_id, answer = reading
+    _tree(env)
+    token = _census(env, ROOT)[0]["close_expired"]["close_expired"]
+    target, name = {"owner": (queue_transitions, "_task_ownership_reason"), "control": (epc, "queue_control"),
+                    "reaper": (queue_timeouts, "pending_deadline_expirable")}[which]
+    real = getattr(target, name)
+    if which == "owner":
+        monkeypatch.setattr(target, name, lambda tid, **kwargs: answer if tid == task_id else real(tid, **kwargs))
+    elif which == "control":
+        monkeypatch.setattr(target, name, lambda root, row, *args, **kwargs: (
+            {"phase": answer, "view": {}, "owner_resumed": False} if row.get("id") == task_id
+            else real(root, row, *args, **kwargs)))
+    else:
+        def unanswered(row, **kwargs):
+            if row.get("id") == task_id:
+                raise OSError("store unavailable")
+            return real(row, **kwargs)
+
+        monkeypatch.setattr(target, name, unanswered)
+    shown, facts = _census(env, ROOT)
+    assert "close_expired" not in shown and (shown["can_resume"], shown["cancelable"]) == (False, True)
+    assert facts == {ROOT: {"deadline_expired": True, **({} if answer == "task_live" else {"close_unconfirmed": True})}}
+    assert epc.request_close(env.q, ROOT, token)["error"] == epc.CHANGED
+    assert not ci.active_intent(env.root, ROOT, include_close=True)
+    monkeypatch.setattr(target, name, real)  # once confirmed, the same Close is offered and taken
+    assert _census(env, ROOT)[0]["close_expired"]["close_expired"] == token
+    assert epc.request_close(env.q, ROOT, token)["ok"]
+
+
 def test_a_restored_childs_ancestor_with_only_a_close_is_not_interrupted(env):
     from supervisor import expired_park_close as epc
     from supervisor.queue_snapshot import _interrupted_ancestors

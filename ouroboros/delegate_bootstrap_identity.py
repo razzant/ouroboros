@@ -67,6 +67,7 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
             return {}
         from ouroboros.delegate_accepted import saved_facts
         from ouroboros.delegate_invocation import snapshot
+        from ouroboros.helper_receipt import service_gap_fact
 
         identity = str(row["invocation_id"])
         fate, runs = snapshot(drive, [identity])[identity]
@@ -78,4 +79,5 @@ def initial_receipt(ctx: Any, bootstrap: dict) -> dict:
                 "invocation_state": str(fate.get("state") or "unknown"),
                 "run_id": str(fate.get("run_id") or ""), "physical_start": "not_repeated",
                 **({"retry_of": identity} if fate.get("state") == "pending" else {}),
-                **(saved_facts(identity, runs.get(held), fate) if held else {})}
+                # A bound start's saved facts repeat its service_gap; an unbound one says it from its request record.
+                **(saved_facts(identity, runs.get(held), fate) if held else service_gap_fact(fate.get("request")))}

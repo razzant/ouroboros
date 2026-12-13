@@ -197,8 +197,10 @@ class DeclaredAuthor(TypedDict, total=False):
 class AgentNoteFields(TypedDict, total=False):
     """The program's author and optional letter id, on both the live echo and its history row."""
 
-    declared_author: DeclaredAuthor  # an agent's note in Main: never the owner's words
+    declared_author: DeclaredAuthor  # an agent's note in Main or a Project room: never the owner's words
     late_report_id: str  # the letter's display id, not the host return reference
+    agent_note_origin: Dict[str, str]  # history row only: the return address the note declared, data, never authority
+    agent_note_routing: Dict[str, Any]  # history row only: why it landed in Main (``main_ambiguous`` and its candidates)
 
 
 class PeerLetterPart(TypedDict, total=False):

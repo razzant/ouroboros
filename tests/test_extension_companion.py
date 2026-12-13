@@ -3436,6 +3436,26 @@ def test_transient_hash_error_without_reusable_token_fails_closed(
     assert not (state_dir / host_service.AUTH_TOKEN_FILENAME).exists()
 
 
+def test_two_first_uses_of_a_skill_token_share_one_token(tmp_path: pathlib.Path, monkeypatch) -> None:
+    """Two first uses at once (a skill's notice and its reply watcher) get one token: the one that read no token
+    before the other wrote its own takes that token under the file's writer lock instead of replacing it, which
+    the Host Service would then refuse to the other caller."""
+    state_dir, skill_dir, started, other = tmp_path / "state", tmp_path / "skill", [], []
+    state_dir.mkdir()
+
+    def meanwhile(_skill_dir):  # the other first use runs between this one's read and its write
+        if not started:
+            started.append(True)
+            other.append(extension_plugin_api.mint_skill_token(state_dir, "demo", skill_dir))
+        return "hash-1"
+
+    monkeypatch.setattr(extension_plugin_api, "compute_content_hash", meanwhile)
+    token = extension_plugin_api.mint_skill_token(state_dir, "demo", skill_dir)
+    stored = json.loads((state_dir / host_service.AUTH_TOKEN_FILENAME).read_text(encoding="utf-8"))
+    assert token == other[0] == stored["token"] and stored["content_hash"] == "hash-1"
+    assert extension_plugin_api.mint_skill_token(state_dir, "demo", skill_dir) == token  # reused, not rotated
+
+
 def test_generation_bound_disposal_skips_a_newer_publication(
     tmp_path: pathlib.Path, monkeypatch, caplog,
 ) -> None:

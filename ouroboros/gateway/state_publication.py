@@ -9,8 +9,9 @@ that probes the revision (``probe``: cheap reads) and, only when it differs from
 publication's, produces the body (``gateway/state.py:_state_snapshot`` plus ``produced_fields``) and
 encodes it once. Requests that arrive meanwhile await that same job; a cancelled waiter leaves without
 starting anything, and the shared job finishes for the others (a thread is never abandoned midway;
-its publication serves the next reader). A committed settings receipt invalidates this app's publisher before
-the save answers. A reader arriving after that receipt waits for a publication begun after it: an older flight
+its publication serves the next reader). Readers who joined after the job's reads began may postdate a failed read
+it reports (a Retry): they share one later job, once. A committed settings receipt invalidates this app's publisher
+before the save answers. A reader arriving after that receipt waits for a publication begun after it: an older flight
 finishes once, then those readers share one replacement. This in-memory revision adds no reads or durable state;
 ordinary file probes still discover writes made outside this app. It prevents post-save confirmation from reading
 pre-save values even when the browser correctly retired its own older requests.
@@ -34,17 +35,20 @@ mid-production makes the next probe differ: one more production, never a stale b
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
              the one seam for their source), the post-task owners still running, the resolved budget limit
              (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
-``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``): who holds one,
-             and whether every held one could be read (a released unreadable one makes the census whole again),
-             and the cancel intents (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet
-             is its work's ``stop_requested``, which no queue or store revision announces.
+``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``, observed once per
+             refresh for the key and the body alike): who holds one, and whether every held one could be read (a
+             released unreadable one makes the census whole again), and the cancel intents
+             (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet is its work's
+             ``stop_requested``, which no queue or store revision announces.
 ``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
              (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
 ``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
-service file likewise) makes the key unequal to every other, so it is never reused. A store that
-cannot be read is a value (its failure kind): the production reads it as unavailable too.
+service file likewise) makes the key unequal to every other, so it is never reused. The same holds when the census
+reports a failed or unconfirmed read (``census_reusable``, #4788): an unchanged revision cannot say what the next
+read finds. A gap the data explains (a turn not written yet, an authority read as invalid) is reused. A store
+that cannot be read is a value (its failure kind): the production reads it as unavailable too.
 
 Process facts (uptime, workers, supervisor readiness, the boot document, served UI, runtime/context/
 safety modes, effort range) are assembled per request without I/O and spliced in front of the encoded
@@ -269,12 +273,13 @@ def _post_task_owners(root: str) -> Tuple[Any, ...]:
     return tuple(facts)
 
 
-def _presence_authors(root: str) -> Any:
-    """The author census the body reads beside the direct turns (``gateway.state._presence_turns_snapshot_safe``)."""
+def _presence_authors(root: str, census: Any = None) -> Any:
+    """The author census the body reads beside the direct turns (``gateway.state._presence_turns_snapshot_safe``): a
+    refresh's one observation, read here when absent."""
     from ouroboros.conversation_lease import live_presence_roots
 
     try:
-        census = live_presence_roots(root)
+        census = live_presence_roots(root) if census is None else census
         return tuple(sorted((str(row["task_id"]), bool(row["local"])) for row in census["roots"])), census["complete"]
     except Exception as exc:
         return _failure(exc)
@@ -304,9 +309,9 @@ def checkout_identities(builtin_dir: Any) -> Tuple[Any, Any]:
 
 
 def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bool]] = None,
-          builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None) -> Tuple[Any, ...]:
-    """The revision of everything the body reads (module docstring), read before the production; ``checkout`` is a
-    refresh's observation (``checkout_identities``), read here when absent."""
+          builtin_dir: Any = None, checkout: Optional[Tuple[Any, Any]] = None, authors: Any = None) -> Tuple[Any, ...]:
+    """The revision of everything the body reads (module docstring), read before the production; ``checkout`` and
+    ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from supervisor.consciousness_carriers import observed_stop_here
@@ -325,7 +330,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
          resolve_total_budget_usd()),
-        ("presence", _presence_authors(str(drive_root)), _file_stamps([_intents_path_read(drive_root)])),
+        ("presence", _presence_authors(str(drive_root), authors), _file_stamps([_intents_path_read(drive_root)])),
     )
 
 
@@ -371,7 +376,8 @@ class Publisher:
         self._lock = threading.Lock()  # held/generation, between the executor job and the loop
         self._generation = 0
         self._settings_revision = 0
-        self._flight: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Future]] = None
+        # The refresh in flight: its loop, its future and whether its reads have begun.
+        self._flight: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Future, threading.Event]] = None
         self.productions = 0  # bodies produced in this process (the reuse is observable)
 
     def invalidate_settings(self) -> None:
@@ -381,14 +387,19 @@ class Publisher:
 
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
                 supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
-        """Probe, then reuse the held publication or produce a new one (the executor job). The checkouts are observed
-        once: the key and the production (``produce(direct, checkout)``) carry the same observation."""
+        """Probe, then reuse the held publication or produce a new one (the executor job). The direct turns, the
+        checkouts and the live Presence authors are observed once: the key and the production
+        (``produce(direct, checkout, authors)``) carry the same observation, so a gap the body explains by an author
+        is one the key moves past when that author ends."""
+        from ouroboros.conversation_lease import live_presence_roots
+
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
         panic_queue = _panic_queue_state(self.drive_root, tasks_ready)
-        direct = _direct_turns_source()
-        checkout = checkout_identities(builtin_dir)
-        key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout),
+        direct, checkout = _direct_turns_source(), checkout_identities(builtin_dir)
+        authors = live_presence_roots(self.drive_root)
+        key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout,
+                      authors=authors),
                ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
         if (held is not None and held.key == key and held.settings_revision == settings_revision
                 and held.covers_clock(time.time())):
@@ -398,8 +409,10 @@ class Publisher:
 
             if held.member_run_activity == current_activities(self.drive_root, held.member_run_activity):
                 return held
-        produced = produce(direct, checkout)
+        produced = produce(direct, checkout, authors)
         bindings = produced.pop("task_bindings") or {}
+        if produced.get("census_reusable") is False:  # a census read failed or stayed unconfirmed: never reused (#4788)
+            key = (*key, ("census", _unprovable()))
         with self._lock:
             self._generation += 1
             self.productions += 1
@@ -418,22 +431,36 @@ class Publisher:
 
     async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
                       supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
-        """Share a flight with this request's startup state, current local Stop and acknowledged settings."""
+        """Share a flight with this request's startup state, current local Stop and acknowledged settings. A flight
+        already reading on arrival may report an older failure or park deadline state. A later flight shared by
+        such readers checks once more if the read failed or its park clock range excludes their arrival."""
         from supervisor.consciousness_carriers import observed_stop_here
 
+        arrived = time.time()
         loop = asyncio.get_running_loop()
         with self._lock:
             minimum = self._settings_revision
+        flight = self._flight
+        begun = flight[1] if flight is not None and flight[0] is loop and flight[2].is_set() else None
         while True:
             flight = self._flight
             if flight is None or flight[0] is not loop or flight[1].done():
-                future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce, tasks_ready=tasks_ready,
-                                                                 supervisor_failed=supervisor_failed, builtin_dir=builtin_dir))
-                self._flight = (loop, future)
+                reading = threading.Event()
+
+                def job(reading=reading):
+                    reading.set()  # its reads begin: a reader arriving from now on may postdate them
+                    return self.refresh(produce, tasks_ready=tasks_ready, supervisor_failed=supervisor_failed,
+                                        builtin_dir=builtin_dir)
+
+                future = asyncio.ensure_future(asyncio.to_thread(job))
+                self._flight = (loop, future, reading)
                 future.add_done_callback(_retrieve)
             else:
                 future = flight[1]
             value = await asyncio.shield(future)  # a cancelled waiter leaves; the shared refresh goes on
+            if future is begun and (value.panic_recovery_reason == "read_failed" or not value.covers_clock(arrived)):
+                begun = None  # once: another deadline or a persistent failure does not loop
+                continue
             stop = observed_stop_here(self.drive_root)
             same_stop = all(part[1:] == (stop,) for part in value.key
                             if isinstance(part, tuple) and part[:1] == ("consciousness_stop_here",))

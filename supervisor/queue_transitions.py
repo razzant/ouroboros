@@ -1210,7 +1210,7 @@ def task_has_live_ownership(task_id: str, *, ignore_review_operation: str = '', 
 
 
 def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', ownership=None) -> str:
-    """Ownership's existing conservative check, preserving its uncertainty for settlement."""
+    """Ownership's existing conservative check, preserving its uncertainty for settlement and display."""
     q = _queue_module()
     from supervisor import workers
 
@@ -1219,7 +1219,7 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         return ""
     from supervisor.task_ownership import BUSY, UNCHANGED, TaskOwnershipRead, prepare_retry_chain
     from ouroboros.store import StoreBusy
-    from ouroboros.presence_runner import presence_turn_owned
+    from ouroboros.presence_runner import presence_turn_ownership
     from ouroboros.review_operation import task_has_live_review_operation
     from ouroboros.owner_pause import FENCE_REQUESTED, FENCE_PAUSED, FENCE_RELEASED
 
@@ -1230,12 +1230,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         return ownership.load(tid)
 
     try:
-        current = read(task_id)
+        current, unsure = read(task_id), []
         if task_has_live_review_operation(q.DRIVE_ROOT, task_id, exclude_owner_id=ignore_review_operation,
-                                          result_loader=read):
-            return "task_live"
-        if presence_turn_owned(current, task_id, drive_root=q.DRIVE_ROOT):
-            return "task_live"  # no queue map holds it; its runner reads the intent (#2012)
+                                          result_loader=read, unsure=unsure):
+            return "review_unconfirmed" if unsure else "task_live"
+        if (presence := presence_turn_ownership(current, task_id, drive_root=q.DRIVE_ROOT)) is not False:
+            return "presence_unconfirmed" if presence is None else "task_live"
         fence = current.get("owner_pause") or {}
         if not isinstance(fence, dict) or (fence and fence.get("state") not in
                                            {FENCE_REQUESTED, FENCE_PAUSED, FENCE_RELEASED}):

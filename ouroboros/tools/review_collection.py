@@ -337,11 +337,14 @@ def _with_run_answers(ctx, attempt, record, result):
     """``(record, result)`` with each seat's separately attested run answer and its provenance (``review_history``):
     retained once the record binds the attempt, then read back whole. Nothing is sent."""
     from ouroboros.review_history import read_original_run_answers, retain_original_run_answers
+    from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.tools.review_change import review_result
 
     revised = retain_original_run_answers(ctx, attempt, record, result)
     if revised is not None:
-        record, result = revised, {**result, **{k: v for k, v in review_result(revised, reused=result.get("reused", True)).items()
+        rendered = review_result(revised, reused=result.get("reused", True))
+        rendered["rows"] = with_open_gaps(rendered["rows"], result["rows"])  # what this read joined for an open seat
+        record, result = revised, {**result, **{k: v for k, v in rendered.items()
                                                 if k != "continuable_seats"}}  # the offer read on the roster stays (#4281)
     read_original_run_answers(ctx, attempt.task_id, result["rows"])
     return record, result
@@ -360,6 +363,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     from ouroboros.review_custody import _row_is_pending, prepare_frozen_review_reconciliation
     from ouroboros.review_frames import release_recorded_frames
     from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats
+    from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.store import StoreError
     from ouroboros.tools.review_change import review_result
@@ -464,6 +468,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     except (OSError, StoreError, ValueError):
         latest = None  # this call already has a durable canonical readback
     result = review_result(latest or settled, reused=not continuation)
+    result["rows"] = with_open_gaps(result["rows"], seats)  # after settlement and watch: their inputs stay the seats
     if "settlement" in handoff and result["state"] == "pending":
         result["settlement"] = handoff["settlement"]
     result.update(offered_now(ctx, root, attempt, latest or settled) if result["continuable_seats"] else {})
@@ -615,6 +620,7 @@ def attached_collection(ctx, root, attempt, record):
     ``left_record``."""
     from ouroboros import review_pause
     from ouroboros.review_ledger import ledger_root
+    from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.store import StoreError
     from ouroboros.tools.review_change import review_result
@@ -627,6 +633,7 @@ def attached_collection(ctx, root, attempt, record):
     wave, seats, gap = review_pause._left_seats(left)
     settled, gap = left_record(ctx, attempt, record, left, seats, gap)
     result = review_result(settled or record, reused=True)
+    result["rows"] = with_open_gaps(result["rows"], seats)  # a seat left open, unbound too, still says its start's gap
     if not commit:
         result["continuable_seats"] = []
         if gap:  # a commit's readback is the gate's own

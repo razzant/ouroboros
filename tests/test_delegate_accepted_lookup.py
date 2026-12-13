@@ -23,6 +23,7 @@ from ouroboros import delegate_collection as body, delegate_custody as c, delega
 from ouroboros import delegate_custody_reconcile as reconcile
 from ouroboros.gateways import claudexor as cx
 from ouroboros.delegate_custody_usage import run_names
+from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE
 from tests._delegated_transport_shared import (  # noqa: F401  (autouse fixture applies on import)
     _owned_gateway_uses_each_test_transport,
     Engine, ENQUEUE_ERROR, LOOKUPS, _delegating, _held, _lost_start, _rows, _start, _sweep,
@@ -526,6 +527,23 @@ def test_a_deferred_run_its_wait_publishes_first_records_once_and_the_stale_read
     assert {row["run_id"] for row in _rows(tmp_path, c.STARTED, token)} == {run} and len(engine.creates) == 1
 
 
+def test_a_process_local_runs_terminal_answer_repeats_the_gap_its_start_recorded(tmp_path, monkeypatch):
+    """A start whose scratch failed and whose STARTED publication was deferred (a recovery held the decision) keeps the
+    bare ``service_gap`` code beside its handle, so the caller's terminal ``delegate_wait`` line still says it: the
+    code only, never a request body, with nothing sent again and no second cost."""
+    from ouroboros.tools import delegate
+    from ouroboros.workspace_preflight import PREPARATION_FAILURES
+
+    monkeypatch.setattr(delegate, "recorded_beside", lambda _row: {"service_gap": SCRATCH_UNAVAILABLE})
+    registry, engine, run, token, job, decision = _start_under_a_held_decision(tmp_path, monkeypatch)
+    decision.__exit__()
+    assert c._CUSTODY[run].request_event == {"service_gap": SCRATCH_UNAVAILABLE}, "this handle's start metadata only"
+    waited = json.loads(registry.execute_result("delegate_wait", {"run_id": run}).text)
+    assert f"{SCRATCH_UNAVAILABLE}: the host could not prepare {PREPARATION_FAILURES[SCRATCH_UNAVAILABLE]}" in (
+        waited.get("receipt") or ""), waited
+    assert len(engine.creates) == 1 and len(_rows(tmp_path, c.LEDGER_RECORDED)) <= 1
+
+
 @pytest.mark.parametrize("handle_first", [False, True])
 def test_a_wait_beside_a_running_process_local_handle_still_delivers_a_ready_durable_terminal(tmp_path, monkeypatch,
                                                                                               handle_first):
@@ -858,6 +876,31 @@ def test_every_answer_short_of_a_binding_keeps_the_start_pending_unknown_and_uns
     assert len(engine.creates) == 1, "a miss never licenses a POST"
     assert len(engine.lookups) == (0 if case == "catalog_without_lookup" else 2)
     assert _held(tmp_path, token) == [] and not any(row.get("definite") for row in _rows(tmp_path, c.START_FAILED, token))
+    assert c.invocation_record(tmp_path, token)["state"] == "pending"
+
+
+@pytest.mark.parametrize("gap", [SCRATCH_UNAVAILABLE, ""])
+@pytest.mark.parametrize("refusal", ["store", "route"])
+def test_a_retry_refused_before_its_replay_repeats_the_gap_its_pending_start_recorded(tmp_path, monkeypatch, refusal, gap):
+    """A refused retry leaves the original start pending and its outcome unknown, so it repeats the bare code of the
+    preparation that failed for that start, as its request record kept it (none when none failed): refused by the
+    store rule, which no read proved, or by the route check, which runs before it. Nothing is sent either way."""
+    from ouroboros import subagents
+    from ouroboros.tools import delegate
+
+    with monkeypatch.context() as first:  # the first start records what a failed scratch leaves beside its request
+        if gap:
+            first.setattr(delegate, "recorded_beside", lambda _row: {"service_gap": gap})
+        registry, engine, token = _lost_start(tmp_path, monkeypatch)
+    assert c.invocation_record(tmp_path, token).get("service_gap", "") == gap
+    engine.answer = (503, {"code": "daemon_busy", "message": "busy"})  # no read binds it or proves its store
+    if refusal == "route":
+        monkeypatch.setattr(subagents, "route_health", lambda *_a, **_k: ("route_disabled", ""))
+    refused = _start(registry, retry_of=token)
+    assert (refused["reason"] == "invocation_store_unproven") is (refusal == "store"), refused
+    assert refused["pending_invocation_id"] == token and refused["retry_hint"], refused
+    assert refused.get("service_gap", "") == gap and "definitely_unrun" not in refused, refused
+    assert len(engine.creates) == 1, "a refusal sends nothing"
     assert c.invocation_record(tmp_path, token)["state"] == "pending"
 
 

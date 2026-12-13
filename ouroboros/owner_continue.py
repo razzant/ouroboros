@@ -475,7 +475,8 @@ def _agent_note_opening(root: pathlib.Path, result: Dict[str, Any], task_id: str
         except (OSError, ValueError, TypeError, StoreError):
             row = None
         if declared_author(row) == note["author"]:
-            opening = {"source": AGENT_NOTE_OPENING, "task_id": task_id, "author": dict(note["author"]), "row_address": address}
+            opening = {"source": AGENT_NOTE_OPENING, "task_id": task_id, "author": dict(note["author"]), "row_address": address,
+                       **({"origin": note["origin"]} if note.get("origin") else {})}
             if program_source(row) == "late_result":
                 return {**opening, "words": "", "late_result": True}
             if words := agent_note_text(row):
@@ -1406,7 +1407,7 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
             lines += ["", f"That task opened for a late program message retained at {note['row_address']}. Its body is not repeated."]
         else:
             lines += ["", "That task was opened by the following program's note:",
-                      agent_note_heading(note["author"], address=note["row_address"]), note["words"]]
+                      agent_note_heading(note["author"], address=note["row_address"], origin=note.get("origin")), note["words"]]
     if later:
         # A mail row whose writer's kind was never kept may be my human's words or the host's record of their act.
         # Unavailable form submissions and unanswered closures are the host's records, not the owner's words.

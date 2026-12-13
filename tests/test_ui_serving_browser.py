@@ -28,7 +28,9 @@ PROGRAM = (".js", ".css")
 
 
 def _version(rel: str) -> str:
-    return hashlib.sha256((WEB / rel).read_bytes()).hexdigest()[:12]
+    """SHA-256 over the file's bytes, a script's over its type first."""
+    mark = b"text/javascript\0" if rel.lower().endswith((".js", ".mjs")) else b""
+    return hashlib.sha256(mark + (WEB / rel).read_bytes()).hexdigest()[:12]
 
 
 @pytest.fixture

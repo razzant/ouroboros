@@ -88,18 +88,34 @@ def seat_service_directories(gateway: Any, route_id: str, shape: Any, data_root:
         task_id=task_id, key=f"{SEAT_SCRATCH_KEY_PREFIX}{home.name}", execution_root=area, holder=home)
 
 
+def seat_usable_service(service: Any, gateway: Any) -> Any:
+    """What the seat's words and its ``service_gap`` may name of ``service``. A remote engine's staged start maps only
+    the granted roots (``remote_workspace.staged_request``: ``auxiliaryWritableRoots``, scratch first); a full seat's
+    scratch is a folder of THIS computer with no mapping there, so the seat owns none and chooses its own
+    (``UNOWNED_SCRATCH``), and that scratch's failed allocation (``scratch_unavailable``) costs it nothing. Nothing is
+    made, sent or released differently; any other typed ``limitation``, a failed grant's included, stays."""
+    from ouroboros.workspace_preflight import SCRATCH_UNAVAILABLE, preparation_failure
+
+    if getattr(gateway, "stages_workspace", False) and not service.roots:
+        unusable = preparation_failure(service.limitation) == SCRATCH_UNAVAILABLE
+        return service._replace(scratch="", limitation="" if unusable else service.limitation)
+    return service
+
+
 # A writable seat's own note inside the environment facts every delegated run is given.
 _ENVIRONMENT_NOTE = {"scratch": "in {scratch}, this run's disposable scratch, never inside this copy",
                      "outside": "outside this copy", "note": "{where}, since its changes are retained as evidence"}
 
 
-def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any = None) -> str:
+def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any = None, *,
+                           remote: bool = False) -> str:
     """A writable seat's PROJECT ENVIRONMENT facts from its own frozen copy (#1775).
 
     Its copy's changes are retained as evidence (``review_checking``), so the facts say
     where an environment may live; a folder read in place has no copy to build in, so
     its seat hears only ``service``: the scratch the host made for it outside its folder. The
-    body's documented recipe is named only for a frozen tree of the body."""
+    body's documented recipe is named only for a frozen tree of the body. ``remote``: the seat
+    runs on a remote engine's host; with no scratch, no local path of this computer is its fallback."""
     from ouroboros.workspace_preflight import (
         ENVIRONMENT_FACTS_HEADING,
         ServiceDirectories,
@@ -109,7 +125,7 @@ def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any 
 
     kind, body, service = str(source.get("kind") or ""), False, service or ServiceDirectories()
     if kind not in ("git_tree", "directory"):  # a folder read in place: only what the seat may write outside
-        return (ENVIRONMENT_FACTS_HEADING + session_service_facts(service, data_root).rstrip("\n")
+        return (ENVIRONMENT_FACTS_HEADING + session_service_facts(service, data_root, remote=remote).rstrip("\n")
                 if service.scratch or service.limitation else "")
     if kind == "git_tree":
         try:
@@ -121,7 +137,7 @@ def seat_environment_facts(area: str, source: Any, data_root: Any, service: Any 
             body = False
     where = (_ENVIRONMENT_NOTE["scratch"].format(scratch=service.scratch) if service.scratch
              else _ENVIRONMENT_NOTE["outside"])
-    return session_environment_facts(area, data_root=data_root, body=body, service=service,
+    return session_environment_facts(area, data_root=data_root, body=body, service=service, remote=remote,
                                      environment_note=_ENVIRONMENT_NOTE["note"].format(where=where))
 
 

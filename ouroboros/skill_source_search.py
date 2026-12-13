@@ -394,9 +394,9 @@ def format_available_sources_index(
     installed = {str(name or "").strip() for name in installed_names if str(name or "").strip()}
 
     full_header = (
-        "Available from connected sources (not installed; cached local snapshots only — registries and "
+        "Available from connected sources (not installed; cached snapshots only — registries and "
         "unread sources are not listed, so absence here is not absence; skill_search(id='<source>/<name>') "
-        "previews a skill, skill_search(query='...') searches all sources):"
+        "previews one, skill_search(query='...') searches all):"
     )
     op_header = (
         "Connected skill sources (skill_search(query='...') searches; skill_search(id='<source>/<name>') previews):"

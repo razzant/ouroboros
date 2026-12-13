@@ -320,5 +320,5 @@ def test_partial_or_invalid_frozen_ceiling_refuses_adapter_yet_suppresses_report
     [row] = [r for r in response["messages"] if r.get("task_id") == task_id and r.get("system_type") == "task_summary"]
     assert row["schedule_report_only"] is True and row["quiet_effective"] is True and row["text"] == "Done · no message"
 
-    preview = _scan_outcomes(tmp_path, {"tasks": [{"id": SCHEDULE, "last_task_id": task_id}]})[SCHEDULE]
+    preview, _stamp = _scan_outcomes(tmp_path, {"tasks": [{"id": SCHEDULE, "last_task_id": task_id}]})[SCHEDULE]
     assert preview["report_only"] is True and preview["line"] == "" and preview["quiet"] is True

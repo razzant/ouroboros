@@ -37,7 +37,7 @@ def test_settled_outcomes_are_strictly_read_off_lock_on_disabled_consumed_rows(q
     outcome = _rows(q)["s1"]["last_outcome"]
     assert outcome == {"task_id": "last", "state": status, "quiet": quiet, "notice": bool(notice),
                        "ended_at": outcome["ended_at"], "line": line, "chat_id": None, "report_only": False}
-    assert outcome["ended_at"] and reads == [("last", {"strict": True}, False)]
+    assert outcome["ended_at"] and reads == [("last", {"strict": True, "signed": True}, False)]
     path = q.root / "state/scheduled_tasks.json"
     before = path.read_bytes(), path.stat().st_mtime_ns
     q.queue.init(q.root)  # a process restart needs no in-memory cache to remember the result
@@ -208,6 +208,230 @@ def test_result_observed_for_an_old_task_cannot_overwrite_a_new_last_run(q, monk
     write_task_result(q.root, "new", "completed", result="New")
     q.queue.check_scheduled_tasks()
     assert _rows(q)["s1"]["last_outcome"]["line"] == "New"
+
+
+def test_disabled_history_publishes_only_the_current_terminal_revision(q, monkeypatch):  # noqa: F811
+    from tests.test_schedule_receipt_reads import _after_receipt
+
+    history(q)
+    write_task_result(q.root, "last", "completed", result="Old preview")
+    seen = _after_receipt(monkeypatch, "last", lambda: write_task_result(
+        q.root, "last", "completed", wake_summary="Updated preview"))
+    q.queue.check_scheduled_tasks()
+    assert seen and "last_outcome" not in _rows(q)["s1"]
+    q.queue.check_scheduled_tasks()
+    assert _rows(q)["s1"]["last_outcome"]["line"] == "Updated preview"
+
+
+@pytest.mark.parametrize(("enabled", "failure"), [
+    pytest.param(False, "changed", id="disabled-one-changed"),
+    pytest.param(False, "batch-busy", id="disabled-batch-busy"),
+    pytest.param(True, "changed", id="future-enabled-one-changed"),
+    pytest.param(True, "batch-busy", id="future-enabled-batch-busy"),
+    pytest.param(True, "inventory-busy", id="future-enabled-inventory-busy"),
+    pytest.param(True, "inventory-uninspectable", id="future-enabled-inventory-uninspectable"),
+    pytest.param(True, "inventory-error", id="future-enabled-inventory-error"),
+])
+def test_historical_outcomes_use_one_batch_without_retaining_bodies(q, monkeypatch, enabled, failure):  # noqa: F811
+    import weakref
+
+    from ouroboros import store as sqlite_store, task_store
+    from ouroboros.runtime_limits import BODY_MAINTENANCE_INTERVAL_SEC
+    from supervisor import schedule_time
+    from tests.test_schedule_responsiveness import automatic_pass, seed_history
+
+    seed_history(q, count=4)
+    if enabled:
+        data = store.load_schedule_store(q.root)
+        for row in data["tasks"]:
+            row.update(enabled=True, next_run_at="2099-01-01T00:00:00+00:00")
+        store._write_scheduled_tasks(data, q.root)
+    reader, verify = task_results.load_task_result, task_store.signatures
+    signature, task_versions = task_store.signature, task_store.task_versions
+    bodies, probes, singles, body_reads, inventories = {}, [], [], [], []
+    warm = False
+
+    class Body(dict):
+        pass
+
+    def observe(root, tid, **kw):
+        body_reads.append(tid)
+        assert not q.queue._queue_lock._is_owned(), "historical body decoded under Q"
+        result, stamp = reader(root, tid, **kw)
+        if tid == "old-0" and not bodies and not warm:
+            write_task_result(root, tid, "completed", wake_summary="Later result")
+        body = Body(result)
+        bodies[tid] = weakref.ref(body)
+        return body, stamp
+
+    def signatures(root, tids):
+        assert q.queue._queue_lock._is_owned() and sqlite_store.bounded_wait(1) == 0
+        probes.append(set(tids))
+        assert bodies and not any(ref() is not None for ref in bodies.values()), "historical bodies survived projection"
+        if failure == "batch-busy":
+            raise StoreBusy("fixture: batch signature read busy", reason="contention")
+        return verify(root, tids)
+
+    def one_signature(root, tid, **kwargs):
+        if q.queue._queue_lock._is_owned():
+            singles.append(tid)
+        return signature(root, tid, **kwargs)
+
+    def versions(root, tids):
+        assert not q.queue._queue_lock._is_owned(), "history classification under Q"
+        inventories.append(set(tids))
+        if failure == "inventory-busy":
+            raise StoreBusy("fixture: only the initial classification is busy", reason="contention")
+        if failure == "inventory-uninspectable":
+            raise StoreBusy("fixture: the inventory header could not be read", reason="uninspectable")
+        if failure == "inventory-error":
+            raise sqlite_store.StoreError("fixture: classification unavailable; addressed reads still work")
+        return task_versions(root, tids)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_results, "load_task_result", observe)
+        patch.setattr(task_store, "signatures", signatures)
+        patch.setattr(task_store, "signature", one_signature)
+        patch.setattr(task_store, "task_versions", versions)
+        automatic_pass()
+    historical_ids = {f"old-{i}" for i in range(4)}
+    assert not singles and probes == inventories == [historical_ids]
+    assert sorted(body_reads) == sorted(historical_ids)
+    present = {sid for sid, row in _rows(q).items() if row.get("last_outcome")}
+    assert present == (set() if failure == "batch-busy" else {"cron-1", "cron-2", "cron-3"})
+    automatic_pass()
+    assert _rows(q)["cron-0"]["last_outcome"]["line"] == "Later result"
+    cached = _rows(q)
+    warm = True
+    probes.clear()
+    bodies.clear()
+    body_reads.clear()
+    inventories.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(task_results, "load_task_result", observe)
+        patch.setattr(task_store, "signatures", signatures)
+        patch.setattr(task_store, "signature", one_signature)
+        patch.setattr(task_store, "task_versions", versions)
+        automatic_pass()
+    # A failed inventory must not infer binding status from cached display data.
+    recovered = failure in {"inventory-uninspectable", "inventory-error"}
+    assert sorted(body_reads) == (sorted(historical_ids) if recovered else [])
+    assert not singles and not probes
+    assert not any(ref() is not None for ref in bodies.values())
+    assert inventories == [historical_ids]
+    assert not q.pending and _rows(q) == cached
+    if failure.startswith("inventory-"):
+        at = schedule_time._WAKES[str(q.root)]["at"]
+        assert not schedule_time.pass_due(q.root, at)
+        assert schedule_time.pass_due(q.root, at + BODY_MAINTENANCE_INTERVAL_SEC)
+
+
+@pytest.mark.parametrize("failure", ["contention", "other-store-error", "unsigned"])
+def test_future_cron_binding_recovers_after_inventory_error(q, monkeypatch, failure):  # noqa: F811
+    from ouroboros import task_store
+    from ouroboros.store import StoreError
+    from tests.test_schedule_responsiveness import automatic_pass
+
+    _row(q, cron=True, intent={"kind": "system_repo"})
+    automatic_pass()
+    [task] = q.pending
+    tid = task["id"]
+    data = store.load_schedule_store(q.root)
+    [row] = data["tasks"]
+    assert row["last_task_id"] == tid
+    row.pop("occurrence")  # accepted legacy binding, without an occurrence on the schedule row
+    row.update(next_run_at="2099-01-01T00:00:00+00:00", last_outcome={"task_id": tid, "report_only": False})
+    store._write_scheduled_tasks(data, q.root)
+    _row(q, "healthy", intent={"kind": "system_repo"})
+    receipt = task_results.load_task_result(q.root, tid)["schedule_admission"]
+    frozen = copy.deepcopy(receipt["task"])
+    frozen["metadata"]["followup_relation"] = {"kind": "unknown"}
+    task["metadata"]["followup_relation"] = {"kind": "unknown"}
+    write_task_result(q.root, tid, "scheduled", metadata=frozen["metadata"],
+                      schedule_admission={**receipt, "task": frozen})
+
+    def unavailable(root, tids):
+        assert set(tids) == {tid}
+        if failure == "contention":
+            raise StoreBusy("fixture: the inventory is busy", reason="contention")
+        raise StoreError("fixture: non-contention inventory error")
+
+    reader = task_results.load_task_result
+
+    def without_signature(root, task_id, **kw):
+        result = reader(root, task_id, **kw)
+        if task_id == tid and kw.get("signed"):
+            return result[0], None
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "task_versions", unavailable)
+        if failure == "unsigned":
+            patch.setattr(task_results, "load_task_result", without_signature)
+        automatic_pass()
+    assert [p["metadata"]["schedule_id"] for p in q.pending] == ["s1", "healthy"]
+    assert _rows(q)["s1"] == row
+    expected = row["followup_relation"] if failure == "other-store-error" else {"kind": "unknown"}
+    assert task["metadata"]["followup_relation"] == expected
+    assert task_results.load_task_result(q.root, tid)["schedule_admission"]["task"]["metadata"] == task["metadata"]
+
+    automatic_pass()
+    saved = task_results.load_task_result(q.root, tid)["schedule_admission"]
+    assert saved["token"] == receipt["token"] and saved["task"]["id"] == tid
+    assert saved["task"]["metadata"] == task["metadata"]
+    assert task["metadata"]["followup_relation"] == row["followup_relation"]
+    assert len(q.pending) == 2 and q.pending[0]["id"] == tid
+
+
+@pytest.mark.parametrize("signed", [True, False], ids=["signed", "unsigned"])
+def test_recovered_preview_cannot_erase_a_shared_occurrence_receipt(q, monkeypatch, signed):  # noqa: F811
+    from ouroboros import task_store
+    from tests.test_schedule_responsiveness import automatic_pass
+
+    _row(q, intent={"kind": "system_repo"})
+    automatic_pass()
+    tid = q.pending.pop()["id"]
+    data = store.load_schedule_store(q.root)
+    [owner] = data["tasks"]
+    assert owner["occurrence"]["task_id"] == tid
+    write_task_result(q.root, tid, "completed", result="Finished once")
+    data["tasks"].append({"id": "future", "enabled": True, "last_task_id": tid,
+                          "next_run_at": "2099-01-01T00:00:00+00:00",
+                          "followup_relation": {"kind": "independent"},
+                          "previous_run_open": {"task_id": tid, "since": "then"},
+                          "trigger": {"type": "cron", "expr": "* * * * *"}})
+    store._write_scheduled_tasks(data, q.root)
+
+    def unavailable(root, tids):
+        assert set(tids) == {tid}
+        raise StoreBusy("fixture: only the inventory read is unavailable", reason="uninspectable")
+
+    repair, bindings = occurrence.repair_followup_binding, []
+
+    def see_binding(record, **kwargs):
+        bindings.append(record["id"])
+        return repair(record, **kwargs)
+
+    reader = task_results.load_task_result
+
+    def read(root, task_id, **kw):
+        result = reader(root, task_id, **kw)
+        return (result[0], None) if not signed and task_id == tid and kw.get("signed") else result
+
+    monkeypatch.setattr(task_store, "task_versions", unavailable)
+    monkeypatch.setattr(occurrence, "repair_followup_binding", see_binding)
+    monkeypatch.setattr(task_results, "load_task_result", read)
+    automatic_pass()
+    rows = _rows(q)
+    assert not q.pending and "previous_run_open" not in rows["future"]
+    if signed:
+        assert bindings == ["s1"]  # the alias owes only a preview; s1 still owes reconciliation
+        assert "occurrence" not in rows["s1"]
+        assert rows["future"]["last_outcome"]["line"] == "Finished once"
+    else:
+        assert bindings == ["s1", "future"]  # an unsigned terminal body cannot retire either binding
+        assert rows["s1"]["occurrence"] == owner["occurrence"]
+        assert "last_outcome" not in rows["future"]
 
 
 @pytest.mark.parametrize("summary", ["", "Проверка завершена.\n42 строки в /tmp/result.csv. Следующий шаг за владельцем."])

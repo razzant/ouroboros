@@ -93,20 +93,31 @@ DISPOSABLE_SCRATCH = (
     "tree; a later session rebuilds its environment")
 
 
+# What a session with no allocated scratch may do: nothing already on disk is its own, so only a folder it just created
+# is. The body's launcher makes its folder that way itself and needs no such rule.
+UNOWNED_SCRATCH = (
+    "; this run has no allocated scratch: only if your assignment allows temporary files, exclusively create a fresh "
+    "directory (mkdtemp, mktemp -d) in an allowed location outside every Git working tree, never clearing or reusing an "
+    "existing path; otherwise do the independent work and return the dependent check unverified")
+
+
 def scratch_fact(*, launcher: bool = False, granted: str = "", remote: bool = False) -> str:
     """Where disposable process state may go on this host: safe_test's own default parent,
     judged by the launcher's own predicate, so the instruction and its guard cannot disagree.
 
     ``launcher`` names safe_test, for a copy of the body, whose checkout carries it; any
-    other project hears the same place with no command it lacks. The session's own
-    temporary directory may still differ. ``granted`` is the exact scratch the host made
-    for the session (``workspace_preflight.session_service_directories``), granted by its
-    engine or, at full access, merely named: then it is the one place named."""
+    other project hears of the same parent only as possibly shared, with no command it lacks
+    and the rule for a run with no scratch (``UNOWNED_SCRATCH``). The session's own temporary
+    directory may still differ.
+    ``granted`` is the exact scratch the host made for the session
+    (``workspace_preflight.session_service_directories``), granted by its engine or, at full
+    access, merely named: then it is the one place named."""
     if granted:
         return f"{'pass --temp-parent ' if launcher else 'in '}{granted}, this run's disposable scratch"
+    unowned = "" if launcher else UNOWNED_SCRATCH
     if remote:  # a remote engine's host has none of this computer's folders
         return ("pass safe_test --temp-parent with a remote temp directory outside every Git working tree"
-                if launcher else "choose a temp directory on the remote host outside every Git working tree")
+                if launcher else "choose a temp directory on the remote host outside every Git working tree") + unowned
     from pathlib import Path
 
     from ouroboros.test_environment import bulky_temp_parent, default_temp_parent, disposable_parent_problem, git_ancestor
@@ -119,12 +130,27 @@ def scratch_fact(*, launcher: bool = False, granted: str = "", remote: bool = Fa
         ancestor = git_ancestor(parent.resolve())
     except (OSError, RuntimeError) as exc:  # no usable temp directory: name the gap, never block a start
         return (f"this host's default temp parent is unknown ({type(exc).__name__}): "
-                + ("pass safe_test --temp-parent" if launcher else "choose a place") + " outside every Git working tree")
+                + ("pass safe_test --temp-parent" if launcher else "choose a place") + " outside every Git working tree"
+                + unowned)
     if ancestor is None:
-        return f"safe_test's default temp parent on this host is {parent}" if launcher else f"for example under {parent}"
+        return (f"safe_test's default temp parent on this host is {parent}" if launcher else
+                f"{parent} is only a possible shared parent on this host, not this run's folder and no permission or "
+                "instruction to use it") + unowned
     return (f"this host's default temp parent {parent} is inside the Git working tree {ancestor}"
             + (", which safe_test refuses: pass --temp-parent" if launcher else ": choose a place")
-            + " outside every Git working tree")
+            + " outside every Git working tree" + unowned)
+
+
+def scratch_place(service: Any = None, *, remote: bool = False) -> str:
+    """Where a run's own binding sends disposable process state: the scratch the host made for it (``service``,
+    ``workspace_preflight.ServiceDirectories``), else the place the host only names. A preparation that FAILED is said
+    here with its typed reason, since a continuation restates the binding and no other host fact (#2513); a run that was
+    due nothing hears of no gap."""
+    from ouroboros.workspace_preflight import preparation_failure
+
+    why = getattr(service, "limitation", "")
+    return scratch_fact(granted=getattr(service, "scratch", ""), remote=remote) + (
+        f"; the host's own preparation for this run failed ({why}), so report that gap" if preparation_failure(why) else "")
 
 
 PRIVATE_SCRATCH_ANCESTRY = (" (POSIX owner/mode check: every directory down to it is owned by root or you and none has a "
@@ -168,7 +194,7 @@ def scratch_ancestry(granted: str) -> str:
     return ""
 
 
-def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, granted: str = "",
+def disposable_state_instruction(evidence_root: str, *, investigation: bool = False, service: Any = None,
                                  remote: bool = False, results: bool = False) -> str:
     """Where a session's own checks put scratch and evidence (#2070).
 
@@ -183,10 +209,10 @@ def disposable_state_instruction(evidence_root: str, *, investigation: bool = Fa
     evidence-only investigation's copy is itself retained, so it learns to keep that output out and where outside
     scratch goes; ``results``, a copy of a Project's prepared folder, also learns which of its files become the
     task's (``FOLDER_RESULTS``). Project-neutral: the body's
-    own launcher is named in its environment facts. ``granted`` is the engine-granted
-    scratch, named instead of the host's default temp parent (``scratch_fact``).
+    own launcher is named in its environment facts. ``service`` is what the host made for the
+    run, or why it could not (``scratch_place``).
     """
-    scratch = scratch_fact(granted=granted, remote=remote)
+    scratch = scratch_place(service, remote=remote)
     if not evidence_root and investigation:
         return (f"This copy is itself your retained evidence, so keep {CHECK_BYPRODUCTS} out of it; disposable "
                 f"process state you keep outside this copy goes outside every Git working tree ({scratch})."
@@ -293,7 +319,7 @@ def execution_binding_fingerprint(execution_root: str, authority_root: str,
 
 def execution_binding_text(execution_root: str, authority_root: str,
                            binding_sha256: str = "", *, evidence_root: str | None = None,
-                           granted_scratch: str = "", gateway: Any = None) -> str:
+                           service: Any = None, gateway: Any = None) -> str:
     """The binding names one work-product root, never every process write.
 
     The contract's stable authority/project root remains the integration identity.
@@ -302,8 +328,8 @@ def execution_binding_text(execution_root: str, authority_root: str,
     that order, so an owner-facing absolute path cannot silently win by omission or by appearing earlier.
     ``evidence_root`` defaults to the copy's retained evidence folder; "" (a skill
     payload copy, whose every file is payload) says no folder is retained.
-    ``granted_scratch`` is the scratch the run's request grants, the place it names; ``gateway`` the serving engine's,
-    whose own host a remote one's tools run on (``stages_workspace``).
+    ``service`` is what the host made for this run, or why it could not (``scratch_place``); ``gateway`` the serving
+    engine's, whose own host a remote one's tools run on (``stages_workspace``).
     """
     execution = str(execution_root or "").strip()
     authority = str(authority_root or "").strip()
@@ -320,7 +346,7 @@ def execution_binding_text(execution_root: str, authority_root: str,
            "are the author's, so create no branch or tag, do not stash and change no Git config. Files Git "
            "ignores here, and what Git repositories or submodules inside the copy hold, are not part of what is "
            "captured: `git add -f` an ignored file you must deliver. " if evidence_root is None else "")
-        + disposable_state_instruction(evidence, granted=granted_scratch,
+        + disposable_state_instruction(evidence, service=service,
                                        remote=bool(getattr(gateway, "stages_workspace", False)))
         + " The stable authority/project root "
         f"{authority or '(unknown)'} is a read-only identity/reference until the "
@@ -356,7 +382,7 @@ def start_copy_binding(authority: Any, execution_root: str, authority_root: str,
                        service: Any = None, gateway: Any = None) -> tuple[str, str] | None:
     """A new start's copy binding, ``(fingerprint, text)``: custody keeps the fingerprint, the text follows its work
     order. A private copy (``snapshot``) gets ``execution_binding_text``, where a skill ``payload``'s copy keeps no
-    evidence folder and ``service`` names the scratch the request grants. An engine directory copy (``envelope``
+    evidence folder and ``service`` is what the host made for the run. An engine directory copy (``envelope``
     ``directory_options``) gets ``directory_copy_binding_instruction``; its files become the run's results where its
     ``reference`` records the folder the host prepared as its source (``delegate_directory.prepare_directory_execution``).
     None where the run has no copy to bind (an in-place writer's binding is ``in_place_binding_instruction``'s).
@@ -364,7 +390,7 @@ def start_copy_binding(authority: Any, execution_root: str, authority_root: str,
     if snapshot is not None:
         digest = execution_binding_fingerprint(execution_root, authority_root)
         return digest, execution_binding_text(execution_root, authority_root, digest, evidence_root="" if payload else None,
-                                              granted_scratch=getattr(service, "scratch", ""), gateway=gateway)
+                                              service=service, gateway=gateway)
     if (directory_options or {}).get("isolation") != "envelope":
         return None
     digest = execution_binding_fingerprint("", authority_root, "directory_copy")
@@ -376,10 +402,8 @@ def in_place_binding_instruction(root: str, service: Any = None) -> str:
     """Tell an in-place Git writer that its host's own folder is its working tree. ``service`` is
     what ``subagent_work_order.session_service_directories`` made for it: its disposable scratch,
     or the typed reason there is none."""
-    scratch, why = getattr(service, "scratch", ""), getattr(service, "limitation", "")
-    place = (f"{scratch_fact(granted=scratch)}{scratch_ancestry(scratch)}, {DISPOSABLE_SCRATCH}" if scratch else scratch_fact()
-             + (f" (no disposable scratch could be made for this run: {why}; nothing owns or removes that place, "
-                "so report the gap)" if why else ""))
+    scratch = getattr(service, "scratch", "")
+    place = scratch_place(service) + (f"{scratch_ancestry(scratch)}, {DISPOSABLE_SCRATCH}" if scratch else "")
     return (
         "\n\nDELEGATED IN-PLACE BINDING (typed host fact): you work directly in "
         f"{str(root or '').strip() or '(unknown)'}, your host task's own folder, as it chose. Every change lands "

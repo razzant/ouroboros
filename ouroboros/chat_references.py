@@ -941,12 +941,15 @@ def exact_reply_ingress(root, source, chat_id, client_message_id, transport) -> 
 
 def keeps_binding(msg: dict) -> bool:
     """Whether an inbound row leaves its room's binding as it was: the host's delivery of the owner's Telegram act (a
-    late answer, a card press, an exact room reply) or an accepted ``/late_result`` report into its owning room neither
-    binds that room nor clears another connector's binding (a Telegram act's own address: ``turn_reply_transport``)."""
+    late answer, a card press, an exact room reply) or a program's accepted words (an agent's note, a ``/late_result``
+    report) neither bind that room nor clear another connector's binding (a Telegram act's own address:
+    ``turn_reply_transport``; what a program's words open answers in the app: ``program_turn``)."""
+    from ouroboros.dialogue_provenance import declared_author
+
     meta = msg.get("task_metadata") if isinstance(msg.get("task_metadata"), dict) else {}
     accepted = msg.get("accepted_source_row") if isinstance(msg.get("accepted_source_row"), dict) else {}
     reply = accepted.get("reply_to")
-    return bool(accepted.get("late_report_sha256")) or (msg.get("source") == TELEGRAM_SOURCE and bool(
+    return bool(declared_author(accepted)) or (msg.get("source") == TELEGRAM_SOURCE and bool(
         meta.get("late_answer") or meta.get("card_press") or
         (isinstance(reply, dict) and type(reply.get("telegram_room_chat_id")) is int and reply["telegram_room_chat_id"] > 0)))
 
@@ -1027,14 +1030,19 @@ def with_turn_address(metadata, row: dict) -> dict:
 
 
 def _turn_task(root, task_id: str, *, live_only: bool = False) -> dict:
-    """The live task, or for durable delivery its stored result, including its host-owned lineage."""
+    """The live task, or for durable delivery its stored result, including its host-owned lineage. ``live_only``
+    also reads a turn parked in the queue (a budget pause, a sleep): its saved task keeps who opened it."""
     from ouroboros.task_status import load_effective_task_result
     from supervisor import queue
 
     with queue._queue_lock:
         running = queue.RUNNING.get(task_id)
+        parked = next((item for item in queue.PENDING if item.get("id") == task_id), None) \
+            if running is None and live_only else None
     if running is not None:
         return running.get("task") or {}
+    if parked is not None:
+        return parked
     if live_only:
         from supervisor.workers import direct_chat_turn
 
@@ -1104,6 +1112,27 @@ def late_answer_surface(root, late) -> dict:
         return {}
     return {"kind": "telegram", "conversation_id": str(surface["conversation_id"]), "bot_id": str(surface["bot_id"]),
             ADDRESS: REPLY_ADDRESS}
+
+
+def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:
+    """Whether a program's words (an agent's note, a ``/late_result`` report) opened ``task_id``'s turn, or its root's
+    for a helper: nobody on a connector asked it, so what it says, shows or asks stays in the app. Its senders publish
+    no event at all (an empty address would not hold one back: a connector may mirror every event it hears). A record
+    that cannot be read proves none; ``live_only`` as in ``turn_reply_transport``. ``root_task_id``: a helper's root
+    as the host stamped it on the helper's row, read when the helper itself is not found (its scheduled card is
+    written while it still waits to start), so that card stays where the rest of its root's turn does."""
+    if not root or not task_id:
+        return False
+    try:
+        task = _turn_task(root, task_id, live_only=live_only)
+        root_id = str(task.get("root_task_id") or task.get("parent_task_id") or "")
+        if task.get("delegation_role") == "subagent" and root_id not in ("", task_id):
+            task = _turn_task(root, root_id, live_only=live_only)
+        elif not task and str(root_task_id or "") not in ("", task_id):
+            task = _turn_task(root, str(root_task_id), live_only=live_only)
+        return bool(task.get("admission_author"))
+    except (OSError, ValueError, TypeError, StoreError):
+        return False
 
 
 def delivery_transport(root, bound: dict, task_id) -> dict:

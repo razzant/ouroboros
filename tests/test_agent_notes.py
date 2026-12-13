@@ -284,7 +284,7 @@ def test_completed_annotated_send_keeps_a_no_answer_receipt_with_a_partial_view(
     ctx = _serving(ToolContext(repo_dir=Path(__file__).resolve().parents[1], drive_root=tmp_path,
                                task_id=origin, task_lifecycle_bound=True))
     descriptor = {"skill": "example-letters", "content_hash": "example-build"}
-    monkeypatch.setattr(extension_late_result, "eligible", lambda *_args: True)
+    monkeypatch.setattr(extension_late_result, "eligible", lambda *_args, **_kw: True)
     with extension_late_result.with_call_ref(ctx):
         extension_late_result.bind_call_ref(ctx, "example_send", descriptor, {})
         ref = extension_late_result.call_ref(ctx)
@@ -310,7 +310,7 @@ def test_a_schema_note_after_a_reported_failure_keeps_the_inline_receipt(tmp_pat
     write_task_result(tmp_path, origin, "running", chat_id=1, root_task_id=origin)
     ctx = _serving(ToolContext(repo_dir=Path(__file__).resolve().parents[1], drive_root=tmp_path,
                                task_id=origin, task_lifecycle_bound=True))
-    monkeypatch.setattr(extension_late_result, "eligible", lambda *_args: True)
+    monkeypatch.setattr(extension_late_result, "eligible", lambda *_args, **_kw: True)
     with extension_late_result.with_call_ref(ctx):
         extension_late_result.bind_call_ref(ctx, "example_send", {"skill": "example-letters",
                                                                   "content_hash": "example-build"}, {})

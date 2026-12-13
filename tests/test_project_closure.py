@@ -34,15 +34,60 @@ def test_closed_is_optional_reversible_metadata_without_a_routing_change(room):
     before = registry.get_project(room, "alpha")
     assert "closed" not in before
     saved = registry.update_project(room, "alpha", closed=CLOSED)
-    assert {k: v for k, v in saved.items() if k != "closed"} == before
+    assert {k: v for k, v in saved.items() if k not in {"closed", "closures"}} == before and saved["closures"] == 1
     assert registry.get_project(room, "alpha", strict=True)["closed"] == CLOSED
     assert registry.list_projects(room)[0]["closed"] == CLOSED
     assert registry.projects_summary(room)[0]["closed"] == CLOSED
     assert registry.project_admission_basis("alpha", saved) == registry.project_admission_basis("alpha", before)
     assert registry.update_project(room, "alpha", name="Renamed")["closed"] == CLOSED
     reopened = registry.update_project(room, "alpha", closed=None)
-    assert "closed" not in reopened and reopened["name"] == "Renamed"
+    assert "closed" not in reopened and reopened["name"] == "Renamed" and reopened["closures"] == 1
     assert "closed" not in json.loads((room / "state/projects.json").read_text())["projects"][0]
+
+
+def test_each_actual_close_is_counted_once_and_kept_on_reopen_by_every_writer(room):
+    """A local return address names the count (``return_identity``): routing identity stays, and only an actual
+    close, whoever closes, moves it; an owner's or new work's reopen keeps it."""
+    from ouroboros.project_closure import return_identity
+
+    base = registry.get_project(room, "alpha")["routing_incarnation"]
+    assert return_identity(registry.get_project(room, "alpha"), "alpha", registry.PROJECT_ACTIVE) == base
+    registry.update_project(room, "alpha", closed=CLOSED)
+    registry.update_project(room, "alpha", closed={**CLOSED, "note": "Again."})  # already closed: not counted
+    assert registry.get_project(room, "alpha")["closures"] == 1
+    closed = registry.get_project(room, "alpha")
+    assert return_identity(closed, "alpha", registry.PROJECT_ACTIVE) == ""  # proved not open
+    registry.update_project(room, "alpha", closed=None)
+    registry.update_project(room, "alpha", closed=None)  # already open: nothing
+    opened = registry.get_project(room, "alpha")
+    assert opened["closures"] == 1 and opened["routing_incarnation"] == base
+    assert return_identity(opened, "alpha", registry.PROJECT_ACTIVE) == base + "#1"
+    registry.update_project(room, "alpha", closed=CLOSED)
+    registry.bind_task_to_project(room, "new", "alpha", origin={"absent": "system"})  # new work reopens
+    opened = registry.get_project(room, "alpha")
+    assert "closed" not in opened and opened["closures"] == 2
+    assert return_identity(opened, "alpha", registry.PROJECT_ACTIVE) == base + "#2"
+    assert return_identity(opened, "other", registry.PROJECT_ACTIVE) == ""  # another room's chat
+
+
+def test_a_room_closed_before_closes_were_counted_counts_that_close_when_it_reopens():
+    """A legacy row (synthetic): closed, with no count. Its reopen counts the close it missed, so an address minted
+    before it does not revive; a malformed count proves nothing and refuses a new close."""
+    from ouroboros.project_closure import apply_closed, return_identity
+
+    legacy = {"id": "alpha", "lifecycle": "active", "routing_incarnation": "example-1", "closed": dict(CLOSED)}
+    assert apply_closed(legacy, None) is True and legacy["closures"] == 1 and "closed" not in legacy
+    assert return_identity(legacy, "alpha", "active") == "example-1#1"
+    assert apply_closed(legacy, None) is False and legacy["closures"] == 1
+    never = {"id": "alpha", "lifecycle": "active", "created_at": "2026-01-01T00:00:00Z"}
+    assert apply_closed(never, None) is False and "closures" not in never
+    assert return_identity(never, "alpha", "active") == "2026-01-01T00:00:00Z"  # never closed: as before
+    for count in (-1, "2", True, None):
+        broken = {**never, "closures": count}
+        assert return_identity(broken, "alpha", "active") is None
+        with pytest.raises(ValueError, match="closures"):
+            apply_closed(broken, CLOSED)
+        assert "closed" not in broken
 
 
 @pytest.mark.parametrize("value", [True, False, "closed", {}, [], {**CLOSED, "by": ""},

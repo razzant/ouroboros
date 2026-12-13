@@ -55,9 +55,13 @@ def assignment_revision(record: dict) -> str:
                                              "continuation_of", "assignment_writer_recorded"))
 
 
+def needs_skill_adoption(record: Dict[str, Any]) -> bool:
+    return "manual_override" in record or "skill_content_hash" in record
+
+
 def adopt_legacy_skill_row(record: Dict[str, Any]) -> bool:
     """Keep a former manifest row as an ordinary promise, without changing its work."""
-    if not {"manual_override", "skill_content_hash"}.intersection(record):
+    if not needs_skill_adoption(record):
         return False
     from supervisor.schedule_occurrence import remember_claim_basis
 
@@ -81,9 +85,10 @@ def _adoption_audit(root, before):
 
 def _adopt_stored_row(root, data, record) -> bool:
     """Adopt under the caller's transaction, before lifecycle/policy eligibility."""
-    after = copy.deepcopy(record)
-    if not adopt_legacy_skill_row(after):
+    if not needs_skill_adoption(record):
         return False
+    after = copy.deepcopy(record)
+    adopt_legacy_skill_row(after)
     before, audit = copy.deepcopy(record), _adoption_audit(root, record)
     if not _audit_schedule_mutation(phase="intent", result="intended", before=before, **audit):
         raise ScheduleRefused("audit_unavailable", "schedule adoption audit unavailable; nothing was changed")

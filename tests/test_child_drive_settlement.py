@@ -402,10 +402,12 @@ def test_a_steps_seconds_under_the_interlock_end_where_the_interlock_ends(tmp_pa
     the time it took inside the guard, never the warning logged after the guard released the queue lock."""
     import contextlib
 
-    clock, active, busy, real_replace = [0.0], [], [], os.replace
+    clock, active, busy = [0.0], [], []
+    real_replace, real_mkdir = os.replace, Path.mkdir
 
     @contextlib.contextmanager
     def guard():
+        clock[0] += 7  # the wait for the guard must not enter under_q_sec
         active.append(True)
         try:
             yield True
@@ -419,12 +421,19 @@ def test_a_steps_seconds_under_the_interlock_end_where_the_interlock_ends(tmp_pa
             raise OSError("drive in use")
         return real_replace(old, new)
 
+    def mkdir(path, *args, **kwargs):
+        if path.name == "custody_trash":
+            assert not active, "preparing trash must not hold Q"
+            clock[0] += 5
+        return real_mkdir(path, *args, **kwargs)
+
     def warning(*_args, **_kwargs):
         assert not active, "the warning comes after the guard released Q"
         clock[0] += 12
 
     monkeypatch.setattr(task_custody, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     monkeypatch.setattr(task_custody.os, "replace", replace)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
     monkeypatch.setattr(task_custody.log, "warning", warning)
     for name, fails in (("moved", False), ("in_use", True)):
         (tmp_path / name).mkdir()
@@ -434,6 +443,8 @@ def test_a_steps_seconds_under_the_interlock_end_where_the_interlock_ends(tmp_pa
         outcome = _settle(data, drive, report=report, guard=guard)
         assert outcome["status"] == ("retained" if fails else "removed"), outcome
         assert report["under_q_sec"][0]["move"] == 3, report["under_q_sec"]
+        [phases] = report["move_phases_sec"]
+        assert (phases["trash_mkdir"], phases["interlock_wait"], phases["rename"]) == (5, 7, 3)
 
 
 def test_read_only_folders_in_custody_leftovers_never_strand_them(tmp_path):

@@ -186,6 +186,11 @@ def render_skill_review_block(
             lines.append(
                 f"Advisory pre-review contract warning: {advisory_result.get('contract_warning')}"
             )
+    from ouroboros.helper_receipt import service_gap_fact, service_gaps
+
+    for actor in raw_actor_records:  # a seat's failed host preparation, by its bare code: beside its verdict, never one
+        if said := service_gaps(service_gap_fact(actor).get("service_gap")):  # a saved odd value says nothing
+            lines.append(f"Reviewer seat {actor.get('slot_id') or '?'}: {said[0]}")
     if error and not _field("pending"):
         lines.append(f"Error: {error}")
     lines.append("")

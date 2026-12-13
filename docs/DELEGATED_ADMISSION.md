@@ -79,9 +79,11 @@ this turn's host facts, at the harness's starting directory; quoted ones are his
 Ordinary Continue restates access and binding (or directory). The binding, `workspace_write` access
 line and boundary disclosure share the rule for verification output: disposable process state (test
 scratch, package-manager temporaries, build or dependency output that only serves
-checks) goes outside every Git working tree, the
-binding naming safe_test's default parent through the launcher's own predicate,
-so its ancestor guard stays intact (only a body copy's facts name safe_test itself);
+checks) goes outside every Git working tree: into the run's own scratch, else, where the assignment
+allows temporary files, a new directory the run creates exclusively in an allowed location, never
+clearing or reusing an existing path; otherwise the dependent check returns unverified
+(`UNOWNED_SCRATCH`). safe_test's default parent, named by the launcher's own predicate, is mentioned
+only as possibly shared; only a body copy's facts name safe_test itself, which makes its own;
 output a tool must keep in the project tree stays only in new files Git ignores: generated
 build/dependency output is not automatically excluded from the result-commit capture, Git
 ignore rules keep new untracked files out, and tracking overrides them;
@@ -92,38 +94,38 @@ ignore filter. Where the route's catalog row
 negotiates `accessControl.auxiliaryWritableRoots` (never a guess from a harness name or
 write mechanism) and the start is an Agent `workspace_write` one, the host makes the run's
 short scratch at `<container>/w`, under `test_environment.session_scratch_parent()` (`/var/tmp/obs-<random>`
-on macOS/Linux). The ungranted container's regular nonce marker and recorded address identify it;
-whole-folder restoration there inherits its holder and cleanup. Its record is
-`task_drives/<task>/session_scratch_owners/<snapshot>/scratch.json`, or a reviewer's
-`session_scratch_owners/seat-<seat>/scratch.json` in its seat home. Legacy path/inode records remain unchanged.
+on macOS/Linux); [session scratch in PERSISTENCE](PERSISTENCE.md) has its record, identity, in-place
+placement, restoration, removal with the drive's custody trash and what holds it or a kill leaves.
 Scratch and cache `uv`/`pip`/`npm` folders are real, outside Git, never reached through a link.
 The host adds only these workspaces, never containers, markers or records, as
 `execution.auxiliaryWritableRoots`; the binding, a seat's checking text and the facts then
-name that scratch instead of the default parent (`workspace_preflight.session_service_directories`).
+name that scratch (`workspace_preflight.session_service_directories`).
 A `full` Agent start, whose rights already reach such a folder, gets the same owned scratch with nothing
-sent: a private copy's (keyed by its snapshot), an in-place run's (`in-place-<invocation>`), or a reviewer seat's.
-For local in-place placement and binding notices, see [session scratch in PERSISTENCE](PERSISTENCE.md).
+sent: a private copy's (keyed by its snapshot), an in-place run's (`in-place-<invocation>`), or a reviewer seat's,
+never a review thread's turn (its thread owns its clone: by design none is made or fails, `UNOWNED_SCRATCH`).
 The binding declares scratch disposable before use (`DISPOSABLE_SCRATCH`). Create one-off measurement
 snapshots there. Return the report, script, results, source and hash; explicitly return needed exact
 bytes as evidence. Scratch follows its seat or task and parent decision through Continue.
 Native profile rights are unchanged; the managed allocator makes only new container/marker metadata
-service-readable, without widening the workspace grant. IPC or process inspection may still refuse;
+service-readable, widening no grant. IPC or process inspection may still refuse;
 keep its command and diagnostics. After inspecting the candidate, the integrating mind may run it through
-existing host tools under its own authority. This runs candidate code with ordinary OS-user rights;
-safe_test isolates environment and process custody, not the OS. No automatic Full, network change,
+existing host tools under its own authority, with ordinary OS-user rights (safe_test isolates
+environment and process custody, not the OS). No automatic Full, network change,
 new verifier or weakened check follows from a refusal.
-Any other route gets no such field and a typed limitation in its facts (at full access, a scratch
-that cannot be made is `scratch_unavailable`); read-only, a `workspace_write` `tool_policy` route,
-an in-place `workspace_write` run, an engine folder copy and a review thread's turns keep their
-on-demand behavior, with no owned scratch; an exact
-retry replays its recorded request, without recreating paths the OS or the original task's
-drive may already have retired. A continuation binds its own start's rights; one from another
-task need not reuse prior scratch; a new start replaces scratch removed by OS aging, never a
-directory with a different identity. The drive's custody trash removal retires short scratch
-too. Retention markers, unreadable/replaced ownership or failed removal keep the trash and
-pointer; they may need manual resolution. A hard kill before record publication can leave an
-unrecorded container with marker and workspace. No temp-root sweep or retry fallback is provided. A review
-thread, whose turns carry geometry only, claims no grant.
+Any other route gets no such field and a typed limitation in its facts; read-only, a `workspace_write` `tool_policy`
+route, an in-place `workspace_write` run, an engine folder copy and a thread's `workspace_write` turns (a review
+seat's, a promoted plan's: `thread_turns_carry_no_grant`) keep their on-demand behavior, with no owned scratch. A
+remote engine's staged copy leaves the shared cache and default parent on this computer; granted folders and a
+`full` run's scratch become the run's own on its host, but a `full` seat has none (`UNOWNED_SCRATCH`). A preparation
+that fails (`PREPARATION_FAILURES`: `scratch_unavailable` at full access, `service_directories_unavailable` for a
+grant) stops no start: the facts and the binding, in a Continue's turn too, state that start's typed cause. A
+`delegate_start` records the bare code on START_REQUESTED (`service_gap`, never sent to the engine); its start and
+lookup answers, a restarted caller's saved or still-unbound facts, terminal `delegate_wait` and a refusal returning
+its known `pending_invocation_id` repeat it; an argument, binding or fresh refusal repeats none. A review seat keeps
+it apart, in its `work_order_source_request`, repeated in `review_source_delivery`. An exact retry replays its
+recorded request, recreating no path the OS or the original task's drive may have retired. A continuation binds its own start's
+rights; one from another task need not reuse prior scratch; a new start replaces scratch removed by OS aging, never
+a directory with a different identity. No temp-root sweep or retry fallback is provided.
 Capture keeps files new there since the baseline, untracked, staged or committed, out of
 the result commit, disclosed, and retains them whole beside it before the copy is
 released. Baseline-owned entries, including symlinks, stay product and are neither

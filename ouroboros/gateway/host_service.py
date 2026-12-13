@@ -49,7 +49,7 @@ DEFAULT_HOST_SERVICE_PORT = 8767
 AUTH_TOKEN_FILENAME = "auth_token.json"
 # /identity advertises POST /notify and POST /project-notice for side-effect-free compatibility checks.
 NOTIFY_VERSION = 1
-PROJECT_NOTICE_VERSION = 1
+PROJECT_NOTICE_VERSION = 2  # 2: an explicit `project_id: null` names this installation's Main
 
 # Owner decision 2026-09-06: a burst must not silence a widget. WS relay alone
 # uses a 60-message token bucket refilling at 1/s; other lanes keep sliding windows.

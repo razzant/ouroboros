@@ -487,6 +487,15 @@ def _provenance_header(delivery: str, model: str, usage: Dict[str, Any], memory:
     )
 
 
+def _start_gap(usage: Dict[str, Any]) -> Tuple[Dict[str, str], str]:
+    """A session start's failed host preparation (DELEGATED_ADMISSION §2) as its receipts say it, for this report and
+    its system row: the bare ``service_gap`` fact and its sentence; ``({}, "")`` where none was recorded (API episodes)."""
+    from ouroboros.helper_receipt import service_gap_fact, service_gaps
+
+    gap = service_gap_fact(usage.get("review_source_delivery"))
+    return gap, "".join(service_gaps(gap.get("service_gap")))
+
+
 def _memory_line(memory: Dict[str, Any]) -> str:
     """The human half of the memory fact: `memory 3/7 inlined (omitted: …)`."""
     omitted = [f"{rel.rsplit('/', 1)[-1]} {d}" for rel, d in memory["dispositions"].items() if d != "inlined"]
@@ -507,6 +516,8 @@ def _failed(text: str, *, reason_code: str, usage: Optional[Dict[str, Any]] = No
 
     out = dict(usage or {})
     out.update({"execution_status": "infra_failed", "reason_code": reason_code})
+    if said := _start_gap(out)[1]:  # the start's failed preparation: in the record and behind Details, never the phrase
+        text, details = f"{text}\n{said}", "; ".join(part for part in (details, said) if part)
     if phrase:
         out.update(terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE,
                    host_notice_row={"text": phrase, "record": text, **fields(reason_code, step=step, details=details)})
@@ -879,6 +890,8 @@ def _run_retrieving_review(
     shown_target = _header_value(row.session_target or row.target_id)
     completeness = "complete" if incomplete == "none" else (
         "completeness not host-observed" if incomplete == "unobserved" else f"INCOMPLETE ({shown_reason})")
+    start_gap, said = _start_gap(usage)  # the human line says it after completeness; the comment keeps its bare code
+    completeness += f"; {said}" if said else ""
     if delivery == "native_tool_rounds":
         reads = []
         for rel, c in detail.items():
@@ -905,7 +918,8 @@ def _run_retrieving_review(
                 response_ref if earlier.get("text") else None,
                 gap=str(earlier.get("unavailable") or earlier.get("unknown") or ""))
     emit_progress(f"Deep self-review complete ({len(text):,} chars; {delivery}, incomplete={incomplete}).")
-    return _provenance_header(delivery, model, usage, task_facts["memory"], coverage, human, incomplete=incomplete) + text, usage
+    return _provenance_header(delivery, model, usage, task_facts["memory"], coverage, human, incomplete=incomplete,
+                              extra=start_gap) + text, usage
 
 
 def run_deep_self_review(

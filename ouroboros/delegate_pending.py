@@ -136,6 +136,7 @@ def pending_invocations(
     ``rows`` folds a chain snapshot (the importer, the forensic replays, the tests)."""
 
     from ouroboros import delegate_custody as c
+    from ouroboros.helper_receipt import service_gap_fact
 
     if rows is None:
         from ouroboros.delegate_custody_current import pending
@@ -170,6 +171,7 @@ def pending_invocations(
                    if "project_persistent" in row else {}),
                 "idempotency_key": str(row.get("idempotency_key") or ""),
                 **store_facts(row),  # the facts replay_store_unproven reads
+                **service_gap_fact(row),  # a restarted caller's first receipt may be this pending record
                 "root_task_id": str(row.get("root_task_id") or ""),
                 "parent_task_id": str(row.get("parent_task_id") or ""),
                 "category": str(row.get("category") or "subagent"),
@@ -295,6 +297,7 @@ def remote_phase_admits(txn: Any, event: Dict[str, Any]) -> bool:
 def current_rows(root, rows):
     """Typed open facts only. Legacy gaps keep their identity until the child backfills them."""
     from ouroboros.delegate_invocation import decision_facts
+    from ouroboros.helper_receipt import service_gap_fact
 
     pending = []
     for facts in rows:
@@ -304,7 +307,7 @@ def current_rows(root, rows):
         for record in projected:
             record.update(decision_facts(facts))
             # A cached projection may predate a fact its row holds. Retain both proof and storage encoding.
-            record.update(store_facts(source), **replay_input_evidence(source))
+            record.update(store_facts(source), **replay_input_evidence(source), **service_gap_fact(source))
             if source.get("held_heads_inline"):
                 record["held_heads_inline"] = True
             if isinstance(facts.get("containment_fault"), dict):  # the open row's own incident (``remote_stops``)

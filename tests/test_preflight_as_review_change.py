@@ -325,6 +325,26 @@ def test_a_look_refused_before_sending_is_not_performed_with_its_reason(monkeypa
     assert note.startswith("Preflight by api-scout was not performed: ")
 
 
+@pytest.mark.parametrize(("row", "status"), [
+    ({"operation_state": "settled", "status": "responded"}, "performed"),
+    ({"status": "skipped"}, "not_performed"),
+    ({"operation_state": "pending_dispatch"}, "dispatch_unknown"),
+])
+def test_a_looks_failed_host_preparation_rides_its_fact_as_the_bare_code(monkeypatch, row, status) -> None:
+    """#5353: the named row's start could not prepare its scratch (DELEGATED_ADMISSION §2). Whatever the look came to,
+    this call's fact keeps its seat's bare code, never the detail; the advisory notes, committed as findings, never."""
+    answered = status == "performed"
+    seat = {**row, "seat_id": "reader", "service_gap": "scratch_unavailable: /private/held-scratch"}
+    monkeypatch.setattr(rc, "run_review_change", lambda *a, **kw: {
+        "record_id": "rl-look", "state": "settled" if answered else "pending", "rows": [seat],
+        "aggregate": "PASS" if answered else "NOT_PERFORMED"})
+    ctx = SimpleNamespace(emit_progress_fn=lambda *a: None, _review_advisory=[])
+    fact = commit_gate.run_commit_preflight(ctx, "reader", commit_message="m", goal="", scope="", review_rebuttal="")
+    assert (fact["status"], fact["service_gap"]) == (status, "scratch_unavailable")
+    assert commit_gate._review_preflight_facts(SimpleNamespace(_commit_preflight=fact)) == fact
+    assert "held-scratch" not in json.dumps(fact) and not any("scratch" in note for note in ctx._review_advisory)
+
+
 # --- the ``preflight_review`` tool -----------------------------------------------------
 
 def _ctx(tmp_path):

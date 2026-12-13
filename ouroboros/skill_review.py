@@ -629,6 +629,7 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
         from ouroboros.tools.review_collection import (
             _recorded_producers, _with_run_answers, attached_collection, record_read, resolve_reference,
         )
+        from ouroboros.review_session_usage import with_open_gaps
 
         try:  # read-only and never joining a live seat (only ``rejoin`` waits): no send, continuation, setup or grant.
             # An issued reuse of another task's wave reads only that wave's verified original producers, never its row.
@@ -640,9 +641,10 @@ def read_skill_review(ctx: Any, skill_name: str, reference: Any, *, binding: Res
                 record, gap = _recorded_producers(ledger_root(ctx), record)
                 collected = attached_collection(ctx, root, attempt, record)
                 record = load_record(ledger_root(ctx), record_id) or record
+                read = _result_with_stopped_offers(ctx, record, reused=True)  # the reload alone drops a seat's start gap
+                read["rows"] = with_open_gaps(read["rows"], collected.get("rows") or [])
                 record, result = _with_run_answers(ctx, attempt, record, {
-                    **_result_with_stopped_offers(ctx, record, reused=True),
-                    **{key: collected[key] for key in ("collection_gap", "attempt_row") if key in collected}})
+                    **read, **{key: collected[key] for key in ("collection_gap", "attempt_row") if key in collected}})
                 if gap and (record.get("state") == "pending" or open_additional_seats(record)):
                     result["collection_gap"] = "; ".join(filter(None, (
                         result.get("collection_gap"), gap + "; a later read of the same reference retries at $0")))

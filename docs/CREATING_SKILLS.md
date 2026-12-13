@@ -2007,8 +2007,9 @@ print a concise success/failure marker or write structured state under
 
 ## Returning a later answer (`POST /late_result`)
 
-A connector with the existing `presence` grant may opt in on the manifest's reviewed message-tool row:
-`late_result: true` means that tool sends a request expecting an answer. Other tools get no reference. A supported
+A connector with the existing `presence` grant may opt in on its reviewed message-tool row; an unmodified
+built-in without a Place may too, without the grant: `late_result: true` means that tool sends a request expecting
+an answer. Other tools get no reference. A supported
 host advertises `late_result_version: 1` from `/identity`. After normal tool admission it can supply `ctx.call_ref`
 for that call in a proven local Main or Project. Keep it private, never in the peer request, tool output, or UI.
 A Place without a local-only route, unknown address, or older host supplies no usable reference: keep the answer
@@ -2071,11 +2072,10 @@ turn); `notify_owner` is for facts the owner should simply see.
 ## Leaving a note in a Project (`POST /project-notice`)
 
 A skill that files short facts into the owner's Projects (a mailbox's "Delivery
-moved to Friday" in the Project it routes mail to) declares `project_notice`.
-It is an ordinary permission of the accepted files, like `notify_owner`: the
-reviewed-skill auto-grant gives it, or the owner presses **Grant access**; Off
-and Repair treat it as any grant. It covers every open Project, one created
-later included. The skill names the destination, from its own settings:
+moved to Friday" in the Project it routes mail to) declares `project_notice`,
+an ordinary grant like `notify_owner` (auto-grant or **Grant access**; Off and
+Repair as any grant) covering every open Project, later ones too. The skill
+names the destination, from its own settings:
 
 ```json
 {"project_id":"mail","delivery_key":"mailbox:42","text":"A parcel is ready for pickup."}
@@ -2083,12 +2083,18 @@ later included. The skill names the destination, from its own settings:
 
 These three fields form the request. `text` is one plain line up to 400
 characters; `delivery_key` is your stable id of 1–128 ASCII letters, digits or
-`_.:-`. An ID that names no open Project (unknown, closed, or Main) returns `403`
-and writes nothing, never a row in Main. `GET /identity` advertises
-`project_notice_version: 1`.
+`_.:-`. An ID naming no open Project (unknown, closed, or Main) returns `403`
+and writes nothing. Only `"project_id": null` names Main, under `notify_owner`:
+this installation's Main, never `/notify`'s primary chat. `GET /identity`
+advertises `project_notice_version: 2`.
+
+A line owed to the room a work ran in may add `expected_incarnation`, that
+Project room's identity when the line was decided (`incarnation` of
+`extension_late_result.letter_room`). A Project closed and reopened since is
+another room: `403`. While the host cannot prove the identity: `503`.
 
 The host writes one System row (`system_type: "project_notice"`) signed
-`Notice · <skill>` in that Project alone. A Reply names the skill; memory reads
+`Notice · <skill>` in that room alone. A Reply names the skill; memory reads
 its words as program data. Older kernels see only the receipt line. No mirror,
 task or model turn starts on delivery.
 
@@ -3214,6 +3220,15 @@ on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.
+`desktop_agents`, a bundled extension on by default, lists the person's open Claude Code, Codex, Cursor
+and Antigravity chats and writes a signed message into one through that program's own interface (no screen
+control). The answer returns in the tool result or later through `/late_result` to the work that asked; else it stays
+readable in that room, which gets a pointer keyed `peer-reply:<ref>`. When a send needs it, it adds its own entry to
+Cursor's or Antigravity's global config, keeping a copy of an existing file and telling that room once
+(for work without a local room, Main gets only the settings notice); `desktop_agent_connect` takes it
+out. Off leaves it there, doing nothing; uninstalling the skill and Reset wait until it is out. The host looks for it
+only in the files its own list (`SKILL_OUTSIDE_SETTINGS`, `contracts/skill_payload_policy.py`) names; no manifest or
+skill record adds one.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and

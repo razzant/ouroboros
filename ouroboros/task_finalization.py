@@ -272,6 +272,7 @@ def send_provider_death_notice(
         chat_id, phrase or f"{said}; its partial work and workspace files are kept.",
         role="system", system_type="terminal_incident",
         progress_meta=fields(code, step="inspect_task", details=details),
+        **({"local_only": True} if final_result.get("admission_author") else {}),  # as the rest of that turn
     )
     return True
 

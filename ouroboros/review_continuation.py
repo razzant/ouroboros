@@ -536,7 +536,8 @@ def _reopen(seat: Dict[str, Any], entry: Dict[str, Any]) -> None:
     from ouroboros.reviewer_slot_config import review_cost_facts
 
     operation_facts = (*_CLEARED_SEAT_KEYS, "effective", "observed_model", "reported_model", "physical_dispatch_observed",
-                       "capability_delta", "coverage", "receipts", "raw_text", "cost_usd", "cost_kind", "owner_pause_preparing")
+                       "capability_delta", "coverage", "receipts", "raw_text", "cost_usd", "cost_kind", "owner_pause_preparing",
+                       "service_gap")
     sources = [ref for ref in seat.get("source_refs") or [] if isinstance(ref, dict)]
     seat["prior_operations"] = [*(seat.get("prior_operations") or []), {
         "operation_id": seat.get("operation_id"), "status": seat.get("status"), "usd": seat.get("usd"),

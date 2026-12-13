@@ -559,12 +559,15 @@ def saved_facts(invocation_id: str, row: Any, record: Dict[str, Any]) -> Dict[st
     binding of a remote start stands beside what that start's refused answer named, as its permission keeps it
     (``remote_stops.kept_answer``), and, shown to be the command that answer confirmed, keeps the end it proved
     (``named_command``) as the start's own answer does (``accepted_after_refusal``); a permission that cannot be read
-    leaves what the POST did unknown, so the binding is told alone, never as the command the engine accepted."""
+    leaves what the POST did unknown, so the binding is told alone, never as the command the engine accepted. Every
+    answer also repeats the bare code of a preparation that failed for the start (``service_gap``), as its request
+    record kept it."""
     from ouroboros.delegate_custody import TERMINAL_STATES
     from ouroboros.execution_domain import is_peer_ref, is_remote_ref, recorded_ref
+    from ouroboros.helper_receipt import service_gap_fact
 
-    end = recorded_end(row or {}, record)
     request = record.get("request") if isinstance(record.get("request"), dict) else {}
+    end = {**recorded_end(row or {}, record), **service_gap_fact(request)}  # request metadata, never its body
     ref = recorded_ref(request)
     if not isinstance(row, dict) or row.get("window_started_at") is None or is_peer_ref(ref):
         return end

@@ -605,6 +605,16 @@ def read(root, task_id: str) -> dict | None:
     return copy.deepcopy(row)
 
 
+def read_invalid(root, task_id: str, row: dict) -> bool:
+    """Whether this request's read-ahead read the authority of ``task_id`` or of ``row``'s root, in the store ``row``
+    names, as ``control_valid`` 0, which ``read`` and so every control reader of the row refuse: a stored fact that
+    stands until a write moves its store, unlike a store that could not answer, a row it did not read or one that
+    does not say."""
+    held, store = _SNAPSHOT.get() or {}, _root_key(row.get("budget_drive_root") or root)
+    return any(isinstance(fact := held.get((store, str(tid))), dict) and fact.get("control_valid") == 0
+               for tid in (task_id, row.get("root_task_id") or task_id))
+
+
 def controls(root, task_id: str) -> dict:
     row = read(root, task_id)
     if row is None:

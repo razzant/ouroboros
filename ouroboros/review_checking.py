@@ -585,7 +585,7 @@ def checking_instructions(area: str, source: Mapping[str, Any], root: str = "", 
         f"reproductions) under {EVIDENCE_DIRNAME}/ in your {place}: the host retains {kept} as evidence "
         f"before releasing or refreshing the {place}. Disposable process state (virtual environments, dependency "
         "installs, caches, test scratch, package-manager temporaries) goes outside every Git working tree "
-        f"({scratch_fact(granted=scratch)}). Do not "
+        f"({scratch_fact(granted=scratch, remote=remote)}). Do not "
         "write the original root or any other project; full access, where granted, is not an OS sandbox."
     )
 
@@ -1060,7 +1060,8 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     be made never fall back to running in the author's root or to read-only.
     ``thread_seat`` names a sticky thread's persistent clone instead (its turns
     carry no execution root: the thread owns it). A run seat on ``route_id`` gets the
-    scratch and download-cache folders its engine negotiates (``seat_service_directories``).
+    scratch and download-cache folders its engine negotiates (``seat_service_directories``); a failed
+    preparation it could have used (``seat_usable_service``) joins ``delivery_facts`` by its bare code (``service_gap``).
     A new copy's ``allocation`` enters the caller's ``facts`` at once and the binding returned.
     """
     from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
@@ -1107,15 +1108,23 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
         except (CheckingAreaUnavailable, OSError) as exc:
             raise ReviewRouteUnavailable(f"private checking copy unavailable: {exc}",
                                          code="review_checking_copy_unavailable") from exc
-    from ouroboros.review_session_preparation import seat_environment_facts, seat_service_directories
+    from ouroboros.review_session_preparation import (
+        seat_environment_facts,
+        seat_service_directories,
+        seat_usable_service,
+    )
+    from ouroboros.workspace_preflight import preparation_failure
 
     service = seat_service_directories(gateway, route_id, shape, custody_drive, task_id, operation_id, area, thread_seat)
+    words = seat_usable_service(service, gateway)  # its words and its gap name only what it can use on its host
+    if delivery_facts is not None and (gap := preparation_failure(words.limitation)):
+        delivery_facts["service_gap"] = gap
     execution = {"isolation": "live", "delegated": True, "workspaceRoot": area,
                  **({"workspaceKind": "directory"} if source.get("kind") != "git_tree" else {}),
                  **({"auxiliaryWritableRoots": list(service.roots)} if service.roots else {})}
-    instructions = (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), service.scratch,
+    instructions = (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), words.scratch,
                                                                         remote=remote)
-                    + seat_environment_facts(area, source, custody_drive, service))
+                    + seat_environment_facts(area, source, custody_drive, words, remote=remote))
     if sources := source.get("plan_attachment_sources"):
         from ouroboros.tools.plan_evidence import checking_attachment_delivery
 

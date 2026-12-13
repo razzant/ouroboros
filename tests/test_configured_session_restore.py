@@ -78,9 +78,11 @@ def _known_custody(root, task, fate):
               "work_order_fingerprint": work_order_fingerprint(task)}
     if fate == "none":
         return
+    if fate == "pending_gap":
+        fields["service_gap"] = "scratch_unavailable"
     assert custody.record_start_requested(root, run_id="", idempotency_key="invoke-one", max_seconds=60,
                                          request={"prompt": "canonical"}, **fields)
-    if fate != "pending":
+    if not fate.startswith("pending"):
         assert custody.emit(root, custody.STARTED, {**fields, "run_id": "run-one"})
     if fate == "terminal":
         assert custody.emit(root, custody.SETTLED, {**fields, "run_id": "run-one", "state": "succeeded",
@@ -92,6 +94,7 @@ def _known_custody(root, task, fate):
     ("live", "exact_pause"),
     ("terminal", "owner_wait"),
     ("pending", "owner_wait"),
+    ("pending_gap", "owner_wait"),
 ])
 def test_saved_dispatch_and_first_input_restore_before_leaf_admission(
         tmp_path, monkeypatch, stub_delegate_engines, carrier, fate):
@@ -114,9 +117,11 @@ def test_saved_dispatch_and_first_input_restore_before_leaf_admission(
     assert receipt["continuation"]["physical_start"] == "not_repeated"
     facts = receipt["continuation"]
     assert len(facts["runs"]) == (fate in {"live", "terminal"})
-    assert len(facts["pending_invocations"]) == (fate == "pending")
-    if fate == "pending":
-        assert facts["pending_invocations"] == [{"pending_invocation_id": "invoke-one", "retry_of": "invoke-one"}]
+    assert len(facts["pending_invocations"]) == fate.startswith("pending")
+    if fate.startswith("pending"):
+        gap = {"service_gap": "scratch_unavailable"} if fate == "pending_gap" else {}
+        assert facts["pending_invocations"] == [
+            {"pending_invocation_id": "invoke-one", "retry_of": "invoke-one", **gap}]
     assert not stub_delegate_engines
     callbacks = []
     if carrier == "owner_wait":

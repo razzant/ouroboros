@@ -917,14 +917,10 @@ def _late_or_timeout_actor(
     if entry is not None:
         if released_early:
             actor.late_result_pending = True
-        if entry.retry_state:  # a released wait may already own an exact run ID
-            usage = dict(getattr(actor, "usage", None) or {})
-            usage.update({
-                key: str(entry.retry_state.get(key) or "")
-                for key in ("pending_invocation_id", "delegated_run_id")
-                if entry.retry_state.get(key)
-            })
-            actor.usage = usage
+        if entry.retry_state:  # a released wait may already own an exact run ID, and its start's recorded gap
+            from ouroboros.review_session_usage import pending_custody_facts
+
+            actor.usage = {**(getattr(actor, "usage", None) or {}), **pending_custody_facts(entry.retry_state)}
         actor.awaiting_since = entry.started_at
         stamp_review_controller(actor, entry)
     return actor
