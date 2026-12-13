@@ -754,6 +754,62 @@ def test_a_reader_opened_before_a_transaction_keeps_its_lock_when_it_closes(tmp_
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows keeps no shared descriptors")
+def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path):
+    import threading
+
+    path, other = publish(tmp_path / "closing"), publish(tmp_path / "other")
+    alias = path.with_name("alias.sqlite")
+    alias.symlink_to(path)
+    reader = store.open_for_read(path)
+    key = reader._key
+    real = store._INODES[key].files[0]
+    closing, release, done = (threading.Event() for _ in range(3))
+    failures = []
+
+    class PausedHandle:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def close(self):
+            closing.set()
+            assert release.wait(20)
+            real.close()
+
+    store._INODES[key].files[0] = PausedHandle()
+
+    def neighbor():
+        try:
+            with store.open_store(other.parent.parent, write=True, wait_sec=0) as txn:
+                txn.set_meta("unblocked", True)
+            with pytest.raises(sqlite3.OperationalError, match="locked.*raw descriptor") as caught:
+                store.counted_connect(str(alias), alias, timeout=0)
+            assert caught.value.rollback_confirmed is True
+            with store.open_for_read(alias) as fresh:
+                assert fresh.fileno() != real.fileno()
+                assert fresh.read(16) == b"SQLite format 3\x00"
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            done.set()
+
+    closer, writer = threading.Thread(target=reader.close), threading.Thread(target=neighbor)
+    closer.start()
+    try:
+        assert closing.wait(10)
+        writer.start()
+        assert done.wait(10), "a different inode stalled behind this physical close"
+        assert not failures and not real.closed
+    finally:
+        release.set()
+        closer.join(20)
+        if writer.ident is not None:
+            writer.join(20)
+    assert not (closer.is_alive() or writer.is_alive()) and real.closed and key not in store._INODES
+    with store.open_store(path.parent.parent, write=True, wait_sec=0) as txn:
+        txn.set_meta("same_inode_retried", True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps no shared descriptors")
 def test_the_registry_survives_a_failed_close_a_finalizer_and_a_closed_reader(tmp_path):
     import threading
 
@@ -773,17 +829,19 @@ def test_the_registry_survives_a_failed_close_a_finalizer_and_a_closed_reader(tm
     assert key not in store._INODES
 
     reader = store.open_for_read(path)
+    handle = store._INODES[key].files[0]
     done = []
 
     def finalizer_inside_the_guard():  # a GC finalizer returning a borrow on the guard's own thread
-        with store._INODE_GUARD:
+        with store._inode_access():
             reader.close()
+            assert not handle.closed  # physical close must wait for the outermost exit
         done.append(True)
 
     worker = threading.Thread(target=finalizer_inside_the_guard, daemon=True)
     worker.start()
     worker.join(10)
-    assert done == [True] and key not in store._INODES
+    assert done == [True] and handle.closed and key not in store._INODES
     with pytest.raises(ValueError):
         reader.read(1)  # never through a descriptor that may now name another file
 

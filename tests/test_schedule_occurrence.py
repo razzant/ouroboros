@@ -622,6 +622,108 @@ def test_dispatch_barrier_restore_and_settlement(q, monkeypatch):
     assert occurrences.restore_allowed(task) is False  # unreadable is unknown, never revived
 
 
+@pytest.mark.parametrize(("kind", "step"), [
+    ("once", "queue-entry"), ("once", "before-claim"), ("once", "after-claim"),
+    ("cron", "queue-entry"), ("cron", "before-claim"), ("cron", "after-claim"),
+    ("uninitialized-cron", "queue-entry"),
+])
+def test_clock_rollback_delays_new_work_without_losing_its_due_point(q, monkeypatch, kind, step):
+    import datetime
+    from contextlib import contextmanager
+
+    from supervisor import queue_schedules as schedules, schedule_occurrence as occurrences, schedule_time
+
+    utc = datetime.timezone.utc
+    due = datetime.datetime(2026, 12, 13, 12, tzinfo=utc)
+    before = due - datetime.timedelta(seconds=1)
+    instant = due + datetime.timedelta(seconds=2)
+    neighbour = due + datetime.timedelta(seconds=3)
+
+    _row(q, cron=kind != "once", intent={"kind": "system_repo"}, timezone="UTC")
+    _row(q, "neighbour", intent={"kind": "system_repo"}, timezone="UTC")
+    data = schedules.load_schedule_store(q.root)
+    first, second = data["tasks"]
+    if kind == "cron":
+        first["next_run_at"] = due.isoformat()
+    elif kind == "uninitialized-cron":
+        first["trigger"]["expr"] = "0 12 * * *"
+        first.pop("next_run_at", None)
+    else:
+        first["trigger"]["run_at"] = due.isoformat()
+    second["trigger"]["run_at"] = neighbour.isoformat()
+    schedules._write_scheduled_tasks(data, q.root)
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz):
+            return instant.astimezone(tz)
+
+    fake = SimpleNamespace(datetime=Clock, timezone=datetime.timezone, timedelta=datetime.timedelta)
+    monkeypatch.setattr(schedules, "datetime", fake)
+    monkeypatch.setattr(occurrences, "datetime", fake)
+    transaction, probe, prepare = schedules.schedule_transaction, schedules.own_time_waits, occurrences.prepare
+
+    @contextmanager
+    def queue_entry(*args, **kwargs):
+        nonlocal instant
+        with transaction(*args, **kwargs):
+            instant = before
+            yield
+
+    def before_claim(record, *args, **kwargs):
+        nonlocal instant
+        if record["id"] == "s1":
+            instant = before
+        return probe(record, *args, **kwargs)
+
+    def after_claim(item):
+        nonlocal instant
+        assert item["occurrence"]["due_at"] == due.isoformat()
+        instant = before
+        return prepare(item)
+
+    owner, name, hook = {
+        "queue-entry": (schedules, "schedule_transaction", queue_entry),
+        "before-claim": (schedules, "own_time_waits", before_claim),
+        "after-claim": (occurrences, "prepare", after_claim),
+    }[step]
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, hook)
+        q.queue.check_scheduled_tasks()
+    pending_claim = _rows(q)["s1"].get("occurrence")
+    assert q.pending == []
+    if step == "after-claim":
+        assert pending_claim["phase"] == "claimed"
+        assert _rows(q)["s1"]["hold"]["reason"] == "occurrence_not_due"
+        assert not load_task_result(q.root, pending_claim["task_id"])
+        # Re-observe the changed table once; the claim then waits for its exact retry time.
+        q.queue.check_scheduled_tasks()
+    else:
+        assert pending_claim is None
+    if kind == "uninitialized-cron":
+        assert _rows(q)["s1"]["next_run_at"] == due.isoformat()
+    assert not schedule_time.pass_due(q.root, before.timestamp())
+    assert schedule_time.pass_due(q.root, due.timestamp())
+
+    instant = due
+    q.queue.check_scheduled_tasks()
+    [task] = q.pending
+    assert task["metadata"]["schedule_occurrence"]["due_at"] == due.isoformat()
+    if pending_claim:
+        assert task["id"] == pending_claim["task_id"]
+    saved = _rows(q)["s1"]
+    delta = {"cron": datetime.timedelta(minutes=1), "uninitialized-cron": datetime.timedelta(days=1)}.get(kind)
+    assert saved["next_run_at"] == ((due + delta).isoformat() if delta else "")
+    instant = before
+    q.pending.clear()  # the accepted receipt survives lost queue publication and the clock step
+    q.queue.check_scheduled_tasks()
+    assert [t["id"] for t in q.pending] == [task["id"]]
+    instant = neighbour
+    assert schedule_time.pass_due(q.root, neighbour.timestamp())
+    q.queue.check_scheduled_tasks()
+    assert [t["metadata"]["schedule_id"] for t in q.pending] == ["s1", "neighbour"]
+
+
 def test_running_cron_task_blocks_a_second_due_occurrence(q):
     """Retire the dispatched token while live, but never claim the next point
     until that scheduled root leaves the queue."""

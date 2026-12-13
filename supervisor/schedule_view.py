@@ -194,6 +194,41 @@ def visible_last_outcome(row):
     return cached
 
 
+def needs_outcome_scan(row: dict[str, Any]) -> bool:
+    task_id = str(row.get("last_task_id") or "")
+    if not task_id:
+        return False
+    previous = row.get("last_outcome")
+    if not isinstance(previous, dict) or previous.get("task_id") != task_id:
+        return True
+    if isinstance(previous.get("report_only"), bool):
+        return False
+    return (bool(str(previous.get("line") or "").strip()) or previous.get("chat_id") is not None
+            or (bool(row.get("enabled", True)) and not row.get("delete_requested_at"))
+            or isinstance(row.get("occurrence"), dict))
+
+
+def project_last_outcome(row, result):
+    """Project a settled run's readable outcome, preserving already recorded words."""
+    from ouroboros.task_finalization import quiet_finish, schedule_report_run, terminal_host_notice_text
+    from ouroboros.terminal_time import terminal_time_fact
+
+    task_id = str(row["last_task_id"])
+    previous = row.get("last_outcome") if isinstance(row.get("last_outcome"), dict) else {}
+    report_only, notice = schedule_report_run(result), terminal_host_notice_text(result)
+    words = "" if report_only else str(result.get("wake_summary") or "").strip()
+    # The host cause comes first, then the whole gist or last answer line. No quiet internal note.
+    text = str(notice or ("" if words or result.get("wake_silent") is True
+                          or report_only else result.get("result")) or "").strip()
+    outcome = previous if previous.get("task_id") == task_id and not report_only else {
+        "task_id": task_id, "state": result["status"],
+        "quiet": not (result.get("owner_message_sent") or notice) if report_only else quiet_finish(result),
+        "notice": bool(notice), "ended_at": terminal_time_fact(result)["occurred_at"],
+        "line": text.splitlines()[0 if notice else -1][:160] if text else words,
+    }
+    return {**outcome, "report_only": report_only, "chat_id": result.get("chat_id")}
+
+
 def lifecycle_receipt_row(record: dict, *, agent: bool) -> dict:
     """Capture bounded model receipt facts under the write lock, apart from the audit projection."""
     from supervisor.queue_schedules import _audit_row
