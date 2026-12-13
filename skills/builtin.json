@@ -7,6 +7,8 @@
      "title": "Computer control", "pitch": "See the screen, click and type in apps"},
     {"name": "windows_computer_use", "category": ["computer"], "recommended": true, "default_on": true,
      "title": "Computer control", "pitch": "Press buttons in Windows apps by name"},
+    {"name": "desktop_agents", "category": ["messaging"], "recommended": true, "default_on": true,
+     "title": "Desktop agents", "pitch": "Talk with your Claude Code, Codex, Cursor and Antigravity chats"},
     {"name": "ui_design", "category": ["design"], "recommended": true, "default_on": true,
      "title": "Design help", "pitch": "Layouts, mockups, charts and icons"},
     {"name": "ui_look", "category": ["design"], "recommended": true, "default_on": true,

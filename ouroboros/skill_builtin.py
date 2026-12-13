@@ -315,6 +315,26 @@ def bundled_release_match(seed: pathlib.Path, target: pathlib.Path) -> str:
     return digest if _matches_retained_release(seed, target, digest, bucket="native") else ""
 
 
+def app_release(skill: Any, payload: Any) -> bool:
+    """Whether ``payload`` (the ``location``, ``content_hash`` and ``skill_dir`` this host loaded or found a skill
+    under) is the app's own unmodified release of ``skill``: the folder sits in the built-in bucket, holds exactly
+    the bundled bytes (``bundled_release_match``) and that hash is the release's digest. An edited copy, a same-named
+    skill elsewhere, a hash of other bytes and an unreadable bundle prove nothing."""
+    from ouroboros.config import SKILL_SOURCE_NATIVE
+
+    if not isinstance(payload, dict) or payload.get("location") != SKILL_SOURCE_NATIVE:
+        return False
+    digest, folder = payload.get("content_hash"), payload.get("skill_dir")
+    if any(not (isinstance(value, str) and value) for value in (skill, digest, folder)):
+        return False
+    if skill != pathlib.PurePath(skill).name or skill in (".", ".."):  # a name, never a path into the bundle
+        return False
+    try:
+        return bundled_release_match(bundled_skills_dir() / skill, pathlib.Path(folder)) == digest
+    except Exception:  # noqa: BLE001 — an unreadable copy proves nothing
+        return False
+
+
 def reseed_changed_builtins(drive_root: pathlib.Path, *, seed_dir: Optional[pathlib.Path] = None,
                             log_obj: Any = None, failures: Optional[List[str]] = None) -> int:
     """Re-seed in place the unmodified built-ins whose bundled version changed (marker-owned only).

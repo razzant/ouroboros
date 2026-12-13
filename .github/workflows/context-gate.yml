@@ -31,6 +31,7 @@ on:
       - 'skills/*/SKILL.md'
       - 'skills/unix_computer_use/**'
       - 'skills/windows_computer_use/**'
+      - 'skills/desktop_agents/**'
       - 'skills/ui_design/**'
       - 'skills/ui_look/**'
       - 'skills/templates/**'

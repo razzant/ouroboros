@@ -657,6 +657,33 @@ def run_absent_in(store_id):
     return error
 
 
+def reset_request(root, body, *, path="/api/reset/v1", alive=True, restarts=None, with_callback=True):
+    """A ``POST`` to the Reset endpoint as the gateway hands it over: its body, path and the app state it reads."""
+    from types import SimpleNamespace
+
+    async def payload():
+        return body
+
+    app_state = {
+        "drive_root": root,
+        "restart_consumer": SimpleNamespace(is_alive=lambda: alive),
+        "reset_launch_protection": lambda _root: "local",
+    }
+    if with_callback:
+        app_state["request_restart"] = lambda *, owner: restarts.append(owner) if restarts is not None else None
+    return SimpleNamespace(method="POST", json=payload, url=SimpleNamespace(path=path),
+                           app=SimpleNamespace(state=SimpleNamespace(**app_state)))
+
+
+def call_reset(request):
+    """The Reset endpoint's answer to ``request`` (``reset_request``)."""
+    import asyncio
+
+    from ouroboros.gateway import control
+
+    return asyncio.run(control.api_reset(request))
+
+
 def _finish_reset(drive):
     from supervisor import state_initialization as reset
 

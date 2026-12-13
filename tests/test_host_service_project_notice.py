@@ -224,6 +224,46 @@ def test_no_open_project_is_never_main(mailbox):
     assert not mailbox.frames and not mailbox.published
 
 
+def test_a_line_addressed_before_a_close_is_not_taken_by_the_reopened_project(mailbox, monkeypatch):
+    """``expected_incarnation`` names the room a line was written for, as a work's placement gives it. Closed and
+    reopened since, the Project is open again and is not that room: the old address writes nothing, not even the
+    replay of a row it once wrote, while the room's identity now and a request without the field are taken as
+    before. An identity that cannot be proved is not a refusal: the line is asked again."""
+    from ouroboros.project_closure import return_identity
+    from ouroboros.projects_registry import PROJECT_ACTIVE, get_reserved_project
+
+    _grant(mailbox)
+
+    def identity():
+        return return_identity(get_reserved_project(mailbox.root, "mail", strict=True), "mail", PROJECT_ACTIVE)
+
+    def deliver(key, project_id="mail", **more):
+        return _post(mailbox.host, "/project-notice", headers={"X-Skill-Token": "mailbox-token"},
+                     json={"project_id": project_id, "delivery_key": key, "text": "A parcel is ready.", **more})
+
+    before = identity()
+    assert before and deliver("mailbox:1", expected_incarnation=before).status_code == 200
+    update_project(mailbox.root, "mail", closed={"at": "2026-01-01T00:00:00+00:00", "by": "owner", "note": "Closed."})
+    assert deliver("mailbox:2", expected_incarnation=before).status_code == 403
+    update_project(mailbox.root, "mail", closed=None)
+    after = identity()
+    assert after and after != before
+    for key in ("mailbox:1", "mailbox:2"):  # the row written before the close, and a line never written
+        stale = deliver(key, expected_incarnation=before)
+        assert stale.status_code == 403 and "addressed to" in stale.json()["error"], key
+    assert len(_history(mailbox, mailbox.project["chat_id"])) == 1
+    assert deliver("mailbox:2", expected_incarnation=after).status_code == 200
+    assert deliver("mailbox:3").status_code == 200  # the three fields alone, as every earlier caller sends them
+    assert len(_history(mailbox, mailbox.project["chat_id"])) == 3
+    for value in ("", 7, None, [after]):
+        assert deliver("mailbox:4", expected_incarnation=value).status_code == 400, value
+    assert deliver("mailbox:4", project_id=None, expected_incarnation=after).status_code == 400  # Main has none
+    monkeypatch.setattr(host_project_notice, "return_identity", lambda *_: None)
+    unproved = deliver("mailbox:4", expected_incarnation=after)
+    assert unproved.status_code == 503 and unproved.json() == {"ok": False, "status": "not_confirmed"}
+    assert len(_history(mailbox, mailbox.project["chat_id"])) == 3 and _history(mailbox, 1) == []
+
+
 def test_a_skill_without_the_permission_or_switched_off_is_refused(mailbox):
     from ouroboros.skill_loader import save_enabled
 
@@ -281,7 +321,7 @@ def test_new_bytes_need_their_own_grant_and_old_keys_replay(mailbox):
     assert token != "mailbox-token"
     assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 403  # the old token is stale
     identity = _request(mailbox.host, "GET", "/identity", headers={"X-Skill-Token": token})
-    assert identity.status_code == 200 and identity.json()["project_notice_version"] == 1
+    assert identity.status_code == 200 and identity.json()["project_notice_version"] == 2
     retry = SyntheticMailbox("mail")
     refused = retry.deliver(mailbox.host, token=token)
     assert refused.status_code == 403 and "project_notice" in refused.json()["error"]
@@ -351,9 +391,9 @@ def test_notice_waiters_use_no_worker_and_cancelled_write_keeps_custody(mailbox,
                 validated.set()
             return original_sanitize(project_id)
 
-        async def observe_dispatch(deliver, ctx, skill, token, project_id, key, text):
+        async def observe_dispatch(deliver, ctx, skill, token, project_id, key, text, expected):
             dispatched.append(project_id)
-            return await original_worker(deliver, ctx, skill, token, project_id, key, text)
+            return await original_worker(deliver, ctx, skill, token, project_id, key, text, expected)
 
         monkeypatch.setattr(host_project_notice.dialogue_store, "append", hold_first)
         monkeypatch.setattr(host_project_notice, "sanitize_project_id", observe_validation)
@@ -370,7 +410,7 @@ def test_notice_waiters_use_no_worker_and_cancelled_write_keeps_custody(mailbox,
                 assert dispatched == ["mail"], "the queued notice must not claim a worker"
                 first.cancel()
                 identity = await asyncio.wait_for(client.get("/identity", headers=headers), 5)
-                assert identity.status_code == 200 and identity.json()["project_notice_version"] == 1
+                assert identity.status_code == 200 and identity.json()["project_notice_version"] == 2
                 assert not first.done() and not second.done() and dispatched == ["mail"]
             finally:
                 release.set()
@@ -634,3 +674,37 @@ def test_word_search_rebuilds_older_postings_only_when_there_are_project_notices
         assert candidates is not None and (candidates.posted, candidates.uncovered) == (1, 0)
     found = dialogue_recall.search(Memory(mailbox.root), query, room=None, filters={})
     assert found["observed"] == 1 and found["hits"][0]["address"] == transient["hits"][0]["address"]
+
+
+def test_only_an_explicit_null_is_this_installations_main_under_notify_owner(mailbox):
+    """``project_id: null`` is Main, keyed and local like a Project notice; nothing else ever becomes Main."""
+    _seed_token(mailbox.root, skill="room-only", token="room-token",
+                manifest_permissions=["project_notice"], permissions=["project_notice"])
+    main = {"project_id": None, "delivery_key": "peer-reply:7", "text": "A desktop agent answered letter 7."}
+    refused = _post(mailbox.host, "/project-notice", headers={"X-Skill-Token": "room-token"}, json=main)
+    assert refused.status_code == 403 and "notify_owner" in refused.json()["error"]  # Main is the owner's grant
+    for missing in ("", 0, False, []):  # an empty or malformed address is refused, never read as Main
+        assert _post(mailbox.host, "/project-notice", headers={"X-Skill-Token": "mailbox-token"},
+                     json={**main, "project_id": missing}).status_code == 400, missing
+    no_field = {"delivery_key": main["delivery_key"], "text": main["text"]}
+    assert _post(mailbox.host, "/project-notice", headers={"X-Skill-Token": "mailbox-token"},
+                 json=no_field).status_code == 400
+    assert _history(mailbox, 1) == [] and not mailbox.frames
+
+    sent = _post(mailbox.host, "/project-notice", headers={"X-Skill-Token": "mailbox-token"}, json=main)
+    assert sent.status_code == 200, sent.text  # notify_owner alone: project_notice is not granted in this fixture
+    assert sent.json()["chat_id"] == 1
+    [frame] = mailbox.frames
+    assert (frame["chat_id"], frame["system_type"]) == (1, "project_notice") and not frame.get("project_thread")
+    assert not mailbox.published and not mailbox.replies  # no CHAT_OUTBOUND: no mirror to an external primary chat
+    fresh = create_host_service_app(mailbox.root)  # a fresh ASGI app reads the same durable row
+    replay = _post(fresh, "/project-notice", headers={"X-Skill-Token": "mailbox-token"}, json=main)
+    assert (replay.status_code, replay.json()) == (200, sent.json()) and len(mailbox.frames) == 1
+    conflict = _post(fresh, "/project-notice", headers={"X-Skill-Token": "mailbox-token"},
+                     json={**main, "text": "Other words."})
+    assert conflict.status_code == 409
+    [row] = _history(mailbox, 1)
+    assert (row["source"], row["system_type"], row["text"]) == (
+        "synthetic-mailbox", "project_notice", "Notice · synthetic-mailbox\nA desktop agent answered letter 7.")
+    assert _history(mailbox, mailbox.project["chat_id"]) == []
+    assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 403  # a Project still needs project_notice
