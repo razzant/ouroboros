@@ -139,8 +139,7 @@ class _Seam:
 
     def repair(self, state_dir, *, may_act):
         self.calls.append(("repair",))
-        if self.on_repair:
-            self.on_repair(may_act)
+        return self.on_repair(may_act) if self.on_repair else None
 
     def _outcome(self, key):
         outcome = self.outcome.get(key)
@@ -316,10 +315,18 @@ def _codex_chat(skill, monkeypatch, *, progress=None, send=None) -> list:
     return sent
 
 
-def _ask(service, kind, corr_id, session_id, *, epoch=EPOCH, secret=SECRET) -> dict:
-    """One grant request as a hook (``cursor``) or the sidecar (``sidecar``) proves and sends it."""
+def _ask(service, kind, corr_id, session_id, *, epoch=EPOCH, secret=SECRET, protocol=2) -> dict:
+    """One grant request as a hook (``cursor``) or the sidecar (``sidecar``, with its protocol) proves and sends it."""
     return service._grant({"op": "grant", "kind": kind, "corr_id": corr_id, "session_id": session_id,
-                           "epoch": epoch}, secret)
+                           "epoch": epoch, **({"protocol": protocol} if kind != "cursor" else {})}, secret)
+
+
+def _only_marker(monkeypatch, marker=""):
+    """This process's scope markers as only ``marker`` (none at all when empty), the test runner's own removed."""
+    for name in [key for key in os.environ if "_SCOPE_" in key.upper()]:
+        monkeypatch.delenv(name)
+    if marker:
+        monkeypatch.setenv(marker, "1")
 
 
 def _raises(error):
@@ -338,7 +345,18 @@ def test_a_wait_that_names_no_whole_number_is_refused_before_anything_is_looked_
     out = service.send(_ctx(), "codex", SID, ASK, wait)
     assert out == {"status": skill.common.FAILED,
                    "detail": "wait_sec must be a whole number of seconds from 0 to 90; nothing was changed or sent"}
+    returning = _ctx(call_ref="0123456789abcdef" * 2)  # with the host's reference, every result says no answer came
+    assert service.send(returning, "codex", SID, ASK, wait) == {**out, "late_answer": None}
     assert service.outbox.pending() == [] and seam.calls == []
+    assert service.controls.asked == {"stop": 0, "panic": 0, "admitted": 0}
+
+
+def test_a_verification_ref_verify_never_returned_is_refused_before_any_lookup(skill, seam, monkeypatch):
+    service = _service(skill)
+    _no_lookups(skill, monkeypatch)
+    out = service.send(_ctx(call_ref="0123456789abcdef" * 2), "antigravity", "agy-1", ASK, 0, verification_ref="x")
+    assert out["status"] == skill.common.FAILED and "not one that verify returned" in out["detail"]
+    assert out["late_answer"] is None and service.outbox.pending() == [] and seam.calls == []
     assert service.controls.asked == {"stop": 0, "panic": 0, "admitted": 0}
 
 
@@ -360,6 +378,8 @@ def test_a_call_that_may_not_act_is_refused_before_anything_is_looked_up_or_chan
     failed = skill.common.FAILED
     assert service.send(_ctx(), "codex", SID, ASK, 0) == {"status": failed,
                                                          "detail": f"{said}; nothing was changed or sent"}
+    assert service.send(_ctx(call_ref="0123456789abcdef" * 2), "codex", SID, ASK, 0) == {
+        "status": failed, "detail": f"{said}; nothing was changed or sent", "late_answer": None}
     for program, action in (("cursor_hooks", "enable"), ("antigravity_sidecar", "disable"),
                             ("auto_connect", "disable")):
         assert service.connect(program, action) == {"status": failed, "error": f"{said}; nothing was changed"}
@@ -478,7 +498,7 @@ def test_only_the_hook_and_the_sidecar_need_the_watchers_epoch(skill, seam, mask
     service = _service(skill)
     service._live_epoch = lambda: ""  # the watcher does not grant now
     c = skill.common
-    monkeypatch.setattr(skill.antigravity, "target", lambda conversation_id, state_dir: ({"workspace_uris": []}, ""))
+    monkeypatch.setattr(skill.antigravity, "target", lambda *_: ({"workspace_uris": []}, "", ""))
     monkeypatch.setattr(skill.antigravity, "send", _raises(AssertionError("handed to the sidecar")))
     out = service.send(_ctx(), "antigravity", "conv-1", ASK, 0)
     assert out == {"status": c.ADAPTER_NOT_CONNECTED,
@@ -881,12 +901,16 @@ def test_an_enable_clears_the_persons_disable_and_withdraws_what_that_connection
     assert seam.calls == [("lock",), ("unlock",), ("run", "antigravity_sidecar", "enable", ("asks",))]
 
 
-def test_a_sidecar_letter_is_granted_once_and_a_hook_letter_while_no_hook_took_it(skill, seam):
+def test_a_sidecar_letter_is_granted_once_and_a_hook_letter_while_no_hook_took_it(skill, seam, monkeypatch):
+    """The sidecar's grant names this installation's scope marker for the one ``agentapi`` launch it permits
+    (``NAME=1``, nothing secret); a hook's grant names none."""
+    marker = "OURO_INSTALL_SCOPE_" + "0123456789abcdef" * 2
+    _only_marker(monkeypatch, marker)
     service = _service(skill)
     sidecar = _letter(service, skill, "antigravity", "conv-1", authority_epoch=EPOCH)
     hook = _hook_letter(service, skill)
     _queue(service, SID, hook)
-    assert _ask(service, "sidecar", sidecar, "conv-1") == {"ok": True}
+    assert _ask(service, "sidecar", sidecar, "conv-1") == {"ok": True, "scope": {marker: "1"}}
     assert service.outbox.get(sidecar)["granted_at"]
     assert _ask(service, "sidecar", sidecar, "conv-1") == {"ok": False,
                                                            "detail": "no such waiting letter for this chat"}
@@ -912,6 +936,9 @@ def test_a_grant_is_refused_for_anything_but_this_epochs_own_waiting_letter(skil
     for kind, corr_id, session_id in (("claude", letter, "conv-1"), ("cursor", letter, "conv-1"),
                                       ("sidecar", letter, "conv-2"), ("sidecar", "dag-000000000000", "conv-1")):
         assert _ask(service, kind, corr_id, session_id) == no
+    for protocol in (1, None):  # a sidecar still running from before an update is granted nothing
+        assert _ask(service, "sidecar", letter, "conv-1", protocol=protocol) == {
+            "ok": False, "detail": f"{skill.antigravity.OUTDATED}; nothing was granted"}
     late = _letter(service, skill, "antigravity", "conv-3", authority_epoch=EPOCH, expires_at=PAST)
     earlier = _letter(service, skill, "antigravity", "conv-4", authority_epoch="epoch-earlier")
     assert _ask(service, "sidecar", late, "conv-3") == no and _ask(service, "sidecar", earlier, "conv-4") == no
@@ -930,6 +957,32 @@ def test_a_grant_is_refused_for_anything_but_this_epochs_own_waiting_letter(skil
     service.epoch = EPOCH
     service.outbox.transition(letter, state=store.FAILED)  # its send already recorded another end
     assert _ask(service, "sidecar", letter, "conv-1") == {"ok": False, "detail": "the letter is no longer waiting"}
+
+
+def test_a_look_at_a_chat_is_granted_only_to_the_epoch_and_secret_the_lock_still_holds(skill, seam, monkeypatch):
+    _only_marker(monkeypatch)  # none here: a grant invents none
+    controls = _Controls()
+    service = _service(skill, controls)
+    look = {"op": "grant", "kind": "verify", "session_id": "conv-1", "epoch": EPOCH, "protocol": 2}
+    assert service._grant(look, SECRET) == {"ok": True}
+    no = {"ok": False, "detail": "Ouroboros may not look now"}
+
+    def reopen():  # the watcher was reopened while the look waited for the lock: a new epoch and a new secret
+        service.epoch, service.secret = "epoch-example-0002", "secret-example-0002"
+    for drift in (reopen, lambda: setattr(service, "epoch", "epoch-example-0003")):
+        service.epoch, service.secret = EPOCH, SECRET
+        seam.on_lock = drift
+        assert service._grant(look, SECRET) == no
+    # the earlier look asked again of the newer epoch is refused before the lock
+    earlier = {"ok": False, "detail": "a letter from an earlier authority epoch; withdrawn"}
+    assert service._grant(look, SECRET) == earlier
+    service.epoch, service.secret = EPOCH, SECRET
+    for held, calm in (("panic", False), ("admitted", True)):  # Panic, or Off saved, while the look waited
+        seam.on_lock = lambda held=held, calm=calm: setattr(controls, held, not calm)
+        assert service._grant(look, SECRET) == no
+        setattr(controls, held, calm)
+    assert service._grant(look, SECRET) == {"ok": True}
+    assert seam.calls == [("lock",), ("unlock",)] * 6
 
 
 @pytest.mark.parametrize("kind", ["sidecar", "cursor"])
@@ -1817,6 +1870,11 @@ def test_other_programs_settings_are_repaired_only_inside_a_live_run_of_the_watc
     service._live.set()
     assert kept["may_act"]() is False
 
+    seam.on_repair = lambda _may_act: {"copies": {"status": "failed", "changed": False, "error": "disk full"}}
+    service._repair()  # a repair that reports a failed step is not done: the next epoch tries it again
+    assert service._repaired is False and logged == [
+        ("warning", "desktop agents: connection repair did not finish: copies: disk full")]
+    logged.clear()
     seam.calls.clear()
     seam.on_repair = _raises(OSError("the hooks file is read-only"))
     service._repair()
