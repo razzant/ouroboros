@@ -688,7 +688,9 @@ def test_main_owns_one_windows_icon_before_bootstrap_and_early_quit_is_callable(
                         ("release_pid_lock", lambda: events.append("release")),
                         ("automatic_launch_allowed", lambda *args: events.append("allowed") or True),
                         ("stop_agent", lambda: events.append("stop agent")),
-                        ("_kill_orphaned_children", lambda: events.append("reap")), ("check_git", check_git)):
+                        ("_kill_orphaned_children", lambda: events.append("reap")), ("check_git", check_git),
+                        # a Quit during boot: no window, no published server and no start inside Popen yet
+                        ("_webview_window", None), ("_agent_proc", None), ("_agent_start", None)):
         monkeypatch.setattr(launcher, name, value)
     if quit_during_boot:
         launcher.main([])

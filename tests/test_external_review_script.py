@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 import subprocess
+import threading
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
@@ -41,8 +42,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(autouse=True)
 def _own_tracked_registry(monkeypatch):
-    """The wrapper's real Git commands are tracked children (#2841) that only an idle probe retires; a private
-    registry keeps them out of later tests in the same worker (tests/test_extension_ws_stream_diagnostics.py)."""
+    """Each test publishes its tracked children into its own registry, as tests/test_detached_head_branch_repair.py
+    does. The contributor lane's Git children do not rely on it: their starters retire them, and
+    _run_golden_contributor_review checks that in whichever registry is bound (#3846)."""
     from ouroboros.tools import shell_process
     monkeypatch.setattr(shell_process, "_active_subprocesses", set())
 
@@ -237,8 +239,9 @@ def _run_golden_contributor_review(tmp_path: Path, monkeypatch, *extra: str) -> 
     seats did."""
     import ouroboros.review_substrate as substrate
     import scripts.run_external_review as module
+    from ouroboros import process_containment
     from ouroboros.tools import review_change as operation_module
-    from ouroboros.tools import review_helpers
+    from ouroboros.tools import review_helpers, shell_process
 
     fixture = shared.init_installed_body(tmp_path)
     drive, output = (tmp_path / "drive").resolve(), (tmp_path / "out").resolve()
@@ -265,21 +268,36 @@ def _run_golden_contributor_review(tmp_path: Path, monkeypatch, *extra: str) -> 
         return result
 
     monkeypatch.setattr(module, "run_review_change", review_change)
+    # Observed at Popen.__init__ (the conftest's child isolation stands there), so subprocess.Popen stays the genuine
+    # class: a tracked Git child keeps its containment witness and its own starter retires it, measured (#3846).
     spawned: list[dict] = []
-    popen = subprocess.Popen
+    created: list = []
+    init, measuring = subprocess.Popen.__init__, threading.local()
+    measure = process_containment.process_group_has_live_members
 
-    class RecordingPopen(popen):
-        def __init__(self, args, *rest, **kwargs):
-            if wrapper_running[0]:
-                command = [str(part) for part in args] if isinstance(args, (list, tuple)) else [str(args)]
-                env = kwargs.get("env")
-                # Rewritten: an inherited variable changed, or a non-git variable added.
-                spawned.append({"command": command, "env": env, "env_rewritten": env is not None and any(
-                    os.environ[key] != value if key in os.environ else not key.startswith("GIT_")
-                    for key, value in env.items())})
-            super().__init__(args, *rest, **kwargs)
+    def observed(popen, *args, **kwargs):
+        created.append(popen)
+        if wrapper_running[0] and not getattr(measuring, "active", False):
+            argv = args[0] if args else kwargs.get("args")
+            command = [str(part) for part in argv] if isinstance(argv, (list, tuple)) else [str(argv)]
+            env = kwargs.get("env")
+            # Rewritten: an inherited variable changed, or a non-git variable added.
+            spawned.append({"command": command, "env": env, "env_rewritten": env is not None and any(
+                os.environ[key] != value if key in os.environ else not key.startswith("GIT_")
+                for key, value in env.items())})
+        init(popen, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "Popen", RecordingPopen)
+    def measured(pgid):
+        # That retirement reads the child's group; without /proc (macOS) the read starts the runtime's own `ps`,
+        # this measurement's on this thread, never a command of the wrapper.
+        measuring.active = True
+        try:
+            return measure(pgid)
+        finally:
+            measuring.active = False
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", observed)
+    monkeypatch.setattr(process_containment, "process_group_has_live_members", measured)
     monkeypatch.setattr(module.sys, "argv", [
         "run_external_review.py", "--contributor", "--base-ref=base", f"--head-ref={fixture['head_sha']}",
         f"--output={output}", f"--drive-root={drive}", "--run-cap-usd=5", "--attach-host-engine", *extra,
@@ -295,6 +313,8 @@ def _run_golden_contributor_review(tmp_path: Path, monkeypatch, *extra: str) -> 
         for key in set(os.environ) - set(environ_before):
             del os.environ[key]
         os.environ.update(environ_before)
+    # Whatever this call started has left the registry it was published in, whichever registry that is.
+    assert not [popen for popen in created if popen in shell_process._active_subprocesses]
     return SimpleNamespace(fixture=fixture, output=output, calls=calls, spawned=spawned, exit_code=exit_code,
                            host=host, host_before=host_before, briefs=briefs, drive=drive)
 

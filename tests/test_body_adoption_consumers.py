@@ -129,6 +129,7 @@ def test_the_restart_carrying_an_authorized_adoption_is_serialized_while_an_upda
 
     monkeypatch.setattr(update_merge._g, "DRIVE_ROOT", scene.data)
     monkeypatch.setattr(update_merge._g, "REPO_DIR", scene.serving)
+    monkeypatch.setattr(server_restart, "DATA_DIR", scene.data)  # its real preflight exports into this installation
     body_adoption.authorize(scene.ctx, scene.cand, reason="adopt it")
     restart_receipt(scene.data, scene.cand, "adopt it")
     assert server_restart._safe_restart_serialized(

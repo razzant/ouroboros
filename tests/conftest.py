@@ -172,6 +172,39 @@ def _late_imports_keep_the_real_clock():
     yield
 
 
+# Product modules that bind, at their first import, a name some tests replace at its source: ``remote_engines``
+# names ``gateways.claudexor.ClaudexorGateway`` as a base in a class statement, and four Host Service door modules
+# import ``host_service._authenticated``; ``park_confirmation`` imports ``task_results.write_task_result``. A first
+# import under such a replacement failed (a function or an instance as a base) or kept the stand-in after the test's
+# own patch was undone, in every later test of that process (#5071, #5115, #5086; a stand-in writer left a later
+# park's card ``running``, #5199). A name rebound after the fact would not reach an already built class.
+_FIRST_IMPORT_BINDERS = ("ouroboros.remote_engines", "ouroboros.gateway.host_call", "ouroboros.gateway.host_notify",
+                         "ouroboros.gateway.host_project_notice", "ouroboros.gateway.host_sign_in",
+                         "supervisor.park_confirmation")
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _first_import_binders_bind_the_real_names():
+    """Import those modules, and build the work engine's cached gateway class (its first build fixes its base),
+    once per test process after its roots are isolated and before any test's own fixtures replace a name. Only a
+    process that runs a test pays for it: never collection, never the xdist controller. Its value is the list it
+    imported, for tests/test_conftest_binding_guard.py."""
+    import importlib.util
+
+    from ouroboros.execution_domain import _work_gateway_class
+
+    # /api/state can first reach server_process through server_liveness under a test's data root;
+    # server_restart then copies that root even after the environment has been restored (#5069).
+    # Minimal nested pytest sessions deliberately have no uvicorn (tests/_shared.py: SUITE).
+    binders = _FIRST_IMPORT_BINDERS
+    if importlib.util.find_spec("uvicorn") is not None:
+        binders += ("ouroboros.server_process",)
+    for name in binders:
+        importlib.import_module(name)
+    _work_gateway_class()
+    yield binders
+
+
 @pytest.fixture
 def provider_catalog_offline(monkeypatch):
     """Keep the window probe local: no live catalog fetch for this test.
@@ -929,11 +962,17 @@ def _launcher_no_real_network(request):
     assert not attempts, f"Launcher test tried real network I/O, even if caught: {attempts}"
 
 
+# The server generation a launcher start publishes (launcher.py's import-time values are all None).
+_LAUNCHER_GENERATION = ("_agent_proc", "_agent_job", "_agent_start", "_agent_stopping", "_start_output")
+_LAUNCHER_FIRST_IMPORTED = pytest.StashKey()  # this test imported launcher first: no patch of ours restores it
+
+
 @pytest.fixture(autouse=True)
-def _isolate_restart_generation(monkeypatch):
+def _isolate_restart_generation(monkeypatch, request):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
-    looks' memory, a launcher's Quit and the boot's one reading of its serving checkout (unread: not in place)."""
+    looks' memory, a launcher's Quit, the server generation a launcher start published (#5189)
+    and the boot's one reading of its serving checkout (unread: not in place)."""
     from ouroboros import (
         delegate_recovery,
         installation_stop,
@@ -959,6 +998,10 @@ def _isolate_restart_generation(monkeypatch):
         # A real _panic_exit latches its one-owner mark; with os._exit stubbed it would park a later test (#5015).
         monkeypatch.setattr(launcher, "_panic_exiting", launcher_server_reaper.PanicExit())
         monkeypatch.setattr(launcher, "_background", None)  # so is the Background a main() run published
+        for name in _LAUNCHER_GENERATION:  # and the server a start published: a later main() would stop it
+            monkeypatch.setattr(launcher, name, None)
+    else:  # its import-time generation comes back after every patch is undone (_restore_a_first_imported_launcher)
+        request.node.stash[_LAUNCHER_FIRST_IMPORTED] = True
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
     monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
@@ -1101,6 +1144,17 @@ def _restore_the_live_log_sink_between_tests(monkeypatch):
     from ouroboros import utils
 
     monkeypatch.setattr(utils, "_log_sink", None)
+
+
+@pytest.fixture(autouse=True)
+def _restore_the_message_bus_between_tests(monkeypatch):
+    """And at the bus itself: ``message_bus.init`` (a server boot, or a test opening its own bus) binds the bus's data
+    root and bridge as one pair for the process, and nothing unbinds them; a later test's task-addressed send then
+    resolved its room in that earlier test's root (#4520). Each test gets back the pair that stood before it."""
+    from supervisor import message_bus
+
+    for name in ("DATA_DIR", "_BRIDGE"):
+        monkeypatch.setattr(message_bus, name, getattr(message_bus, name))
 
 
 _HOST_LAUNCHING_MARKERS = ("ui_browser", "browser", "ui_browser_docker")
@@ -1689,11 +1743,20 @@ def pytest_runtest_teardown(item, nextitem):  # noqa: ARG001
         from tests._store_journal_shared import give_back_converted_journals
 
         give_back_converted_journals()  # every monkeypatch undone: what a forced journal converted reverts
+        _restore_a_first_imported_launcher(item)
         _fail_if_the_password_resolver_leaked(item)
         _fail_if_a_thread_leaked(item)
         _fail_if_retention_was_left(item, tmp)
         if outcome is not None and outcome.excinfo is None:
             _test_folders.release_passed(tmp, run_root=_SAFE_TEMP_ROOT, child_seam=_PYTEST_POPEN_PATCHED)
+
+
+def _restore_a_first_imported_launcher(item):
+    """A launcher this test imported first gets its import-time server generation back (#5189), only now: an undone
+    patch of a field a start had already published would bring that server back for every later test."""
+    if item.stash.get(_LAUNCHER_FIRST_IMPORTED, False) and (launcher := sys.modules.get("launcher")) is not None:
+        for name in _LAUNCHER_GENERATION:
+            setattr(launcher, name, None)
 
 
 _PRISTINE_PASSWORD_RESOLVER = None
