@@ -669,6 +669,10 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         vendor, vendor_code = qwencloud_refusal(status_code, values)
         if vendor:  # its token-rate quota waits like any rate limit; its billing refusals are final
             return LlmErrorClassification("provider_transient" if vendor == "rate" else "quota_exhausted", vendor == "rate", status_code, vendor_code, retry_after_sec=retry_after if vendor == "rate" else None)
+    if kimi := getattr(exc, "kimi_code_refusal", None):  # only its transient membership check keeps a Retry-After
+        transient = kimi[0] == "provider_transient"
+        return LlmErrorClassification(kimi[0], transient, status_code, provider_code, reset_at=reset_at, said=kimi[1:],
+                                      retry_after_sec=retry_after if transient else None)
     provider_kind = _provider_code_kind(provider_code)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body

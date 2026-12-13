@@ -194,7 +194,7 @@ class ConnectionUnavailable(ProviderPolicyRefusal):
     or one without its endpoint; one without its key: ``credential_refusal.CredentialMissing``),
     ``disabled``, ``kind_mismatch`` (the name belongs to another kind), ``invalid`` (a malformed
     spelling), ``invalid_api_surface`` (an OpenAI API choice outside its closed set) or
-    ``not_a_qwencloud_endpoint`` (a QwenCloud key saved at another address, ``ouroboros.qwencloud``). Raised
+    ``not_a_<profile>_endpoint`` (a profiled key saved at another address, ``compatible_profiles``). Raised
     while the target is resolved, so nothing is dispatched ($0); never re-sent on another
     connection's key (``provider_connections.connection_values``)."""
 

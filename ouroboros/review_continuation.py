@@ -170,8 +170,15 @@ def _last_decision(seat: Dict[str, Any]) -> Dict[str, Any]:
     return decisions[-1] if decisions and decisions[-1].get("operation_id") == seat.get("operation_id") else {}
 
 
-def _offer(seat: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """One seat's offer from recorded facts only; ``None`` when nothing explicit can continue it."""
+def stopped_plan_operation(participant: Dict[str, Any]) -> str:
+    """The participant's independently persisted stop; the ledger checks the other half."""
+    if participant.get("route") == "agent_session" and participant.get("status") in {"failed", "not_dispatched"}:
+        return str(participant.get("operation_id") or "")
+    return ""
+
+
+def _offer(seat: Dict[str, Any], roster_row: Optional[Tuple[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    """Shape a ledger stop; a matching Plan roster row must also be stopped."""
     from ouroboros.review_ledger import ANSWERED_STATUSES, seat_open
 
     operation, decision = str(seat.get("operation_id") or ""), _last_decision(seat)
@@ -180,6 +187,10 @@ def _offer(seat: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             or state == "custody_lost" or (state == "not_dispatched" or status == "not_dispatched") and not decision
             or seat.get("failure_code") == WINDOW_SPENT):
         return None
+    if roster_row and roster_row[0] == "plan_review":
+        participant = roster_row[1]
+        if str(participant.get("operation_id") or "") == operation and not stopped_plan_operation(participant):
+            return None  # same operation not yet stopped in Plan; a different operation is a roster gap
     usage_ref = (seat.get("outcome") or {}).get("usage_ref") or seat.get("usage_ref") or {}
     own_run = str(usage_ref.get("delegated_run_id") or "")
     resumable = (seat.get("failure_details") or {}).get("resumable")
@@ -206,12 +217,15 @@ def checked_offers(ctx: Any, custody: Any, record: Dict[str, Any], roster: Any) 
     from ouroboros.review_operation import stopped_review_start
 
     found = {"continuable_seats": []}
-    for row in record.get("rows") or []:
-        if not isinstance(row, dict) or (offer := _offer(row)) is None:
+    for seat_row in record.get("rows") or []:
+        if not isinstance(seat_row, dict):
             continue
-        decision = _last_decision(row)
-        seat, named = offer["seat_id"], offer["operation_id"]
-        surface, row = roster.rows.get(seat) or ("", {})
+        seat = str(seat_row.get("seat_id") or "")
+        roster_row = roster.rows.get(seat)
+        if (offer := _offer(seat_row, roster_row)) is None:
+            continue
+        decision, named = _last_decision(seat_row), offer["operation_id"]
+        surface, row = roster_row or ("", {})
         try:
             if str(row.get("operation_id") or "") != named:
                 raise ContinuationRefused("roster_unavailable", f"the recorded roster row of seat {seat} is not operation {named}")
@@ -415,12 +429,13 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
         return _Choice(seat_id, named, rejoin=dict(rejoin), entry={"holder_task_id": actor} if actor else {})
     if str(seat.get("operation_id") or "") != named:
         raise ContinuationRefused("not_current", f"seat {seat_id}'s current operation is {seat.get('operation_id')}, not {named}")
-    offer = _offer(seat)
+    roster_row = roster.rows.get(seat_id)
+    offer = _offer(seat, roster_row)
     if offer is None:
         raise ContinuationRefused("not_continuable", f"seat {seat_id} is running, unknown, answered or reported no continuable work")
     if _fenced(ctx, roster.task_id):
         raise ContinuationRefused("stopped_or_paused", "the owning task is stopped or entering a pause; nothing was decided")
-    surface, row = roster.rows.get(seat_id) or ("", {})
+    surface, row = roster_row or ("", {})
     if str(row.get("operation_id") or "") != named:  # also a compacted attempt whose roster is gone
         raise ContinuationRefused("roster_unavailable", f"the recorded roster row of seat {seat_id} is not operation {named}")
     try:

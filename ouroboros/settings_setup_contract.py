@@ -156,7 +156,7 @@ _STEPS = _rows(("id", "title", "railTitle", "railCopy", "copy", "footer"), (
     ("review_mode", "Choose access", "Access", "Reach", "Choose how much access Ouroboros gets.", ""),
     ("consciousness", "Consciousness", "Consciousness", "When it acts", "", ""),
     ("skills", "Skills", "Skills", "What it can do", "Ouroboros starts with the ticked skills; clear any you do not want.", "Add or remove skills any time in Extensions."),
-    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and optional API spending limits.", ""),
+    ("budget", "Review limits", "Limits", "Quota + API budget", "Review subscription quotas and API spending limits.", ""),
     ("summary", "Review before launch", "Review", "Final check", "Check your choices. Start Ouroboros saves them.", "The same onboarding values remain editable later in Settings."),
 ))
 _STEP_ORDER = [step["id"] for step in _STEPS]
@@ -570,6 +570,13 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     from ouroboros.server_runtime import local_fallback_only
 
     state["localFallbackOnly"] = bool(local_fallback_only(settings if document is None else document, settings))
+    # The shown named keys the operator's launch supplies (``provider_connections.launch_connection_ids``): Turn off,
+    # never Remove. Ids only, and only of rows ``connections`` already shows.
+    from ouroboros.provider_connections import launch_connection_ids
+    from ouroboros.provider_models import connection_id
+
+    shown = {connection_id(_string(row.get("kind")), _string(row.get("name"))) for row in state["connections"]}
+    state["launchBackedConnections"] = sorted(launch_connection_ids() & shown)
     return state
 
 

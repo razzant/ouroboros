@@ -185,12 +185,13 @@ def _selected(target: Mapping[str, Any], table: Any) -> Optional[Tuple[str, Any]
 def owner_prices(target: Mapping[str, Any]) -> bool:
     """Whether the owner's table may price this resolved endpoint at all: never the local lane, the subscription
     engine, a pinned catalog's route (Cloud.ru, DeepSeek, relocated or not), the public OpenRouter API (its catalog
-    prices it), the exact OpenCode Go Chat route (its own ``usage.cost``) or the Z.ai Coding Plan (a subscription)."""
+    prices it), the exact OpenCode Go Chat route (its own ``usage.cost``), Z.ai Coding Plan or Kimi Code membership."""
+    from ouroboros.kimi_code import is_kimi_code
     from ouroboros.opencode_go import is_go_chat_route
     from ouroboros.openrouter_attribution import is_public_openrouter_api
 
     provider, base_url = str(target.get("provider") or "").strip().lower(), target.get("base_url")
-    if provider in PINNED_ROUTES:
+    if provider in PINNED_ROUTES or is_kimi_code(target):
         return False
     if provider == "openrouter":
         return not is_public_openrouter_api(base_url)

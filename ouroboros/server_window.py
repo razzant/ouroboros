@@ -279,7 +279,8 @@ def local_health_window(model: str) -> int:
 
 
 def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: str, evidence_root,
-                         headers: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+                         headers: Optional[Dict[str, str]] = None, follow_redirects: bool | None = None,
+                         target: dict | None = None) -> Tuple[int, str]:
     """CW6 (v6.34.0): an OpenAI-compatible server (vLLM, Ollama, LM Studio, TGI, ...)
     commonly publishes the per-model window in GET {base_url}/models (Go: its documented list URL). vLLM's
     ``max_model_len`` and llama.cpp's ``meta.n_ctx`` are the server's own buffer (``server_metadata``), a catalog's
@@ -298,7 +299,8 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
         from ouroboros.opencode_go import compatible_models_url, go_client_headers, go_model_limits, is_go_chat_route
 
         headers.update(go_client_headers(provider, base_url))
-        resp = model_read_get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0)
+        redirect = {} if follow_redirects is None else {"follow_redirects": follow_redirects}
+        resp = model_read_get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0, **redirect)
         resp.raise_for_status()
         payload = resp.json()
         items = payload.get("data") if isinstance(payload, dict) else payload
@@ -319,7 +321,7 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
                    max((positive_limit(item.get("max_output_tokens")) for item in matched), default=0))
         # A listing that was read is an observation even when it publishes no maximum.
         record_metadata_limit(evidence_root, provider=provider, model=model,
-            base_url=base_url, maximum=maximum,
+            base_url=base_url, maximum=maximum, target=target,
             source="OpenCode Go /models limit.output" if go_route else "/models max_output_tokens")
         if go_route:
             window = max((go_model_limits(item)[0] for item in matched), default=0)
@@ -335,6 +337,13 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
         return 0, ""
     except Exception:
         return 0, ""
+
+
+def read_bound_metadata_window(model: str, target: dict, *, evidence_root) -> Tuple[int, str]:
+    """Use one resolved target for the address, credential, headers and redirect policy."""
+    return read_metadata_window(model, target["base_url"], target.get("api_key", ""), provider=target["provider"],
+                                evidence_root=evidence_root, headers=target.get("default_headers"),
+                                follow_redirects=target.get("follow_redirects"), target=target)
 
 
 def owned_local_server_ready(*, timeout: float) -> bool:

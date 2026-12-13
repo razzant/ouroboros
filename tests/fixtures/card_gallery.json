@@ -501,7 +501,7 @@
                 "title": "Skills"
               },
               {
-                "copy": "Review subscription quotas and optional API spending limits.",
+                "copy": "Review subscription quotas and API spending limits.",
                 "footer": "",
                 "id": "budget",
                 "railCopy": "Quota + API budget",
@@ -1036,7 +1036,7 @@
                 "title": "Skills"
               },
               {
-                "copy": "Review subscription quotas and optional API spending limits.",
+                "copy": "Review subscription quotas and API spending limits.",
                 "footer": "",
                 "id": "budget",
                 "railCopy": "Quota + API budget",
@@ -1755,6 +1755,7 @@
             "gigachatCredentials": "",
             "gigachatPassword": "",
             "gigachatUser": "",
+            "launchBackedConnections": [],
             "legacyCompatibleBaseUrl": "",
             "lightModel": "openai/gpt-6-luna",
             "localChatFormat": "",
@@ -2085,6 +2086,7 @@
             "gigachatCredentials": "",
             "gigachatPassword": "",
             "gigachatUser": "",
+            "launchBackedConnections": [],
             "legacyCompatibleBaseUrl": "",
             "lightModel": "",
             "localChatFormat": "",

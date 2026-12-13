@@ -1713,15 +1713,27 @@ def test_a_pointer_walk_that_fails_sends_the_pointer_in_the_view_its_count_admit
     assert "pointer's walk failed" in caplog.text and "could not be written" in caplog.text
 
 
-def _later_words(words):
+def _later_words(words, word=" detail"):
     """My human's later words, written before the start's first send: ``(the text the task's own queue holds, the
     row a request carries it in)``. ``_first_turn`` leaves the text in that queue and the round top drains it, the
     product's own way (``loop_round_limits._drain_incoming_messages``)."""
-    text = "Owner-revision." + " detail" * words + " End-revision."
+    text = "Owner-revision." + word * words + " End-revision."
     return text, "[Message from my human]: " + text
 
 
-def _count_planned_edge_start(routes, monkeypatch, tmp_path, **memory):
+def _cyrillic_dearer(counted, density=1.0):
+    """``_uniform`` with a further character's worth for each Cyrillic letter of the request's text: Russian words
+    cost more than a count of a start with less of them can tell."""
+    def tokens(payload):
+        counted.append(payload)
+        chars = context.estimate_context_prompt_tokens(payload["messages"], payload.get("tools") or [],
+                                                       provider="local", chars=True)
+        text = _flat(payload["messages"])
+        return math.ceil((chars + sum("а" <= ch <= "я" or "А" <= ch <= "Я" or ch in "ёЁ" for ch in text)) / 4 * density)
+    return tokens
+
+
+def _count_planned_edge_start(routes, monkeypatch, tmp_path, tokenizer=_uniform, **memory):
     """A cold ordinary local owner-Nano start (``_seeded(**memory)``), planned as the agent plans a task, with the
     Nano schemas its turn sends (``_first_turn``), which its own count admitted whole near the window's edge, with no
     exact receipt: a probe plan at density 1.0 prices the request, so the tokenizer's density lands it about 3 000
@@ -1733,11 +1745,11 @@ def _count_planned_edge_start(routes, monkeypatch, tmp_path, **memory):
     local, _remote, _foreign = routes
     env, core, task, lines = _seeded(tmp_path, **memory)
     tools = initial_tool_schemas(_task_tools(env, task), context_mode="nano")
-    _instance(monkeypatch, _exact(_uniform([], 1.0), window=80_000), window=80_000)
+    _instance(monkeypatch, _exact(tokenizer([], 1.0), window=80_000), window=80_000)
     probe = _start(env, core, task, local, tools=tools)()
     usable, request = probe.window_record.usable, probe.projected_tokens_with_tools("nano", tools, provider="local")
     counted, counts = [], []
-    tokens = _uniform(counted, (usable - 3_000) / request)
+    tokens = tokenizer(counted, (usable - 3_000) / request)
     _instance(monkeypatch, _exact(lambda payload: counts.append(tokens(payload)) or counts[-1], window=80_000),
               window=80_000)
     plan = _start(env, core, task, local, tools=tools)()
@@ -1776,18 +1788,19 @@ def _pointer_source(sent):
     return json.loads(pointer.rsplit("\n", 1)[1])
 
 
-def _first_turn(env, task, plan, monkeypatch, *, said=None, switch=None, answer=None):
+def _first_turn(env, task, plan, monkeypatch, *, said=None, switch=None, answer=None, rows=()):
     """The plan's first turn through the product's own loop (``loop.run_llm_loop``), as a worker runs a task in the
     owner's Nano mode whose start ``_count_planned_edge_start`` planned, at the effort it was planned for,
     on the stub server of ``_first_round``. ``said``: my human's later words, waiting in the task's own queue.
     ``switch``: another local model the round is switched to before its first send, by the product's one-shot switch
-    (the task's own route stays its primary). ``answer``: ``_served_task``'s. Returns the turn's answer, its usage,
-    what was sent, the checkpoints and the task's context."""
+    (the task's own route stays its primary). ``answer``: ``_served_task``'s. ``rows``: host rows the start appends to
+    its view. Returns the turn's answer, its usage, what was sent, the checkpoints and the task's context."""
     import queue
 
     llm, registry, sent = _served_task(env, task, monkeypatch, answer)
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "nano")
     ctx, messages, pending, events = registry._ctx, plan.messages_for(plan.initial_mode), queue.Queue(), queue.Queue()
+    messages.extend(rows)
     ctx.context_fit_plan, ctx.active_context_mode, ctx.messages = plan, plan.initial_mode, messages
     ctx.task_model_override, ctx.task_use_local_override = plan.model, True
     if switch:
@@ -2042,6 +2055,196 @@ def test_the_last_rescue_spends_no_round_of_an_owners_round_limit(routes, monkey
     assert _facts_rounds(sent[0]) == [f"[CONTEXT_FACTS] round 1 of {limit} max"]  # a working round, its one line
     assert (usage.get("reason_code") == "round_limit") is (limit == 1)  # as on the development branch
     assert passes.count("task_input_by_source") == 1 and counts[1] > usable >= counts[2]
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_a_host_cut_of_an_unread_start_spends_no_round_of_an_owners_round_limit(routes, monkeypatch, tmp_path, limit):
+    """#5336 (12.12, the parent's control): a host row the product appends at a start (the capability notice) took
+    that count-planned start past its server's exact count; the renewal cut that row alone, which the count admitted,
+    and the cut went out as the next round: at a limit of 1 the limit's finalization. Nothing was sent or generated, so
+    it goes out in this very round (``free_redial``), the round's latch spent on it: the task goes whole in round 1 at
+    either limit, and a later failure of that round renews or points by nothing."""
+    from ouroboros import context_renewal
+    from ouroboros.capability_breakage import START_KIND
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import bound_host_row
+
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", str(limit))
+    env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, mark_lines=1_650)
+    notice = bound_host_row(START_KIND, "[SYSTEM NOTICE]\n" + "\n".join(
+        f"- fixture-capability-{i:04d}: this work's tools leave the fixture skill out" for i in range(300)))
+    renewals, text, said = [], *_later_words(300)
+
+    def renew(limit_ctx, tools, real=context_renewal.renew_after_refusal):  # its result, and the latch after it
+        renewals.append((real(limit_ctx, tools), CONTEXT_REFUSAL_ROUND_KEY in limit_ctx.accumulated_usage))
+        return renewals[-1][0]
+
+    monkeypatch.setattr(context_renewal, "renew_after_refusal", renew)
+    order = _recovery_order(monkeypatch)
+    answer, usage, sent, passes, _ctx = _first_turn(env, task, plan, monkeypatch, said=text, rows=[notice])
+    assert answer == "Reply." and len(sent) == 1 and renewals == [(True, False)], (renewals, usage.get("reason_code"))
+    request = _flat(sent[0]["messages"])
+    assert _facts_rounds(sent[0]) == [f"[CONTEXT_FACTS] round 1 of {limit} max"] and "[ROUND_LIMIT]" not in request
+    assert json.loads(core.user_content_json) in request and said in request and "fixture-capability-" not in request
+    assert order == [("pointer", {}, False), *MEMORY_PASSES] and "task_input_by_source" not in passes
+    assert passes.count("context_view_renewed") == 1 and counts[-1] <= usable < counts[1]
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_a_host_cut_its_server_could_not_count_spends_no_round_of_an_owners_round_limit(routes, monkeypatch, tmp_path,
+                                                                                         limit):
+    """#5336 (o2 of revision 10): beside that notice my human wrote once more, in Russian, which the start's own count
+    of fewer Cyrillic letters prices too low. Another task's generation held the server's one slot while the renewal
+    judged the notice's cut, so only that estimate admitted it, and the cut waited for the next round: at a limit of 1
+    the limit's finalization, refused as well, so nothing was sent; at 2 a working round spent before the pointer. It
+    goes out in this very round, judged by its send's own count; refused there before sending, the round's last rescue
+    still sends the pointer in that round, as where no cut went
+    (``test_the_last_rescue_spends_no_round_of_an_owners_round_limit``)."""
+    from ouroboros import context_renewal, model_concurrency
+    from ouroboros.capability_breakage import START_KIND
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import bound_host_row
+
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", str(limit))
+    env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, tokenizer=_cyrillic_dearer, mark_lines=1_650)
+    notice = bound_host_row(START_KIND, "[SYSTEM NOTICE]\n" + "\n".join(
+        f"- fixture-capability-{i:04d}: this work's tools leave the fixture skill out" for i in range(300)))
+    queue, renewals, (text, said) = model_concurrency.built_in_route(), [], _later_words(505, " подробно")
+
+    def renew(limit_ctx, tools, real=context_renewal.renew_after_refusal):  # its result, the latch, its counts
+        before = len(counts)
+        with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue):  # another task's generation
+            renewed = real(limit_ctx, tools)
+        renewals.append((renewed, CONTEXT_REFUSAL_ROUND_KEY in limit_ctx.accumulated_usage, len(counts) - before))
+        return renewed
+
+    def answer(sent):  # the model reads the task from its source first, then answers by what the read returned
+        if len(sent) == 1:
+            read = _pointer_source(sent[0])["read"]
+            call = {"id": "read-the-task", "type": "function", "function": {
+                "name": read["tool"], "arguments": json.dumps({**read["arguments"], "max_chars": 600})}}
+            return {"finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": None, "tool_calls": [call]}}
+        results = [str(row.get("content")) for row in sent[-1]["messages"] if row["role"] == "tool"]
+        read = any("Hello, world." in result for result in results)
+        return {"message": {"role": "assistant", "content": "Read: the task." if read else "No tool result."}}
+
+    monkeypatch.setattr(context_renewal, "renew_after_refusal", renew)
+    order = _recovery_order(monkeypatch)
+    reply, usage, sent, passes, _ctx = _first_turn(env, task, plan, monkeypatch, said=text, answer=answer,
+                                                   rows=[notice])
+    # ca7acdd3: at 1 nothing sent, "Task exceeded MAX_ROUNDS (1)"; at 2 the cut refused in round 2, the pointer sent in
+    # that round, the answer the limit's finalization
+    assert len(sent) == 2 and reply == "Read: the task.", (len(sent), reply, usage.get("reason_code"), renewals)
+    assert ["[ROUND_LIMIT]" in json.dumps(request["messages"]) for request in sent] == [False, limit == 1]
+    assert _facts_rounds(sent[0]) == [f"[CONTEXT_FACTS] round 1 of {limit} max"]  # a working round, its one line
+    assert (usage.get("reason_code") == "round_limit") is (limit == 1)  # as where no cut went
+    assert renewals == [(True, False, 0), (False, True, 0)]  # the cut by that estimate alone; then none to cut
+    request = _flat(sent[0]["messages"])
+    assert said in request and "fixture-capability-" not in request
+    assert json.loads(core.user_content_json) not in request  # behind its pointer
+    assert order == [("pointer", {}, False), *MEMORY_PASSES, ("pointer", {}, False), ("pointer", {"last": True}, True)]
+    assert passes.count("context_view_renewed") == 1 and passes.count("task_input_by_source") == 1
+    assert [count > usable for count in counts] == [False, True, True, False, False]  # the view, then its cut, refused
+
+
+@pytest.mark.parametrize("cut", ["counted-whole", "refused-by-its-send"])
+@pytest.mark.parametrize("limit", [1, 2])
+def test_a_host_cut_of_an_unread_start_goes_out_in_its_round_after_a_second_local_route_refused_too(
+        routes, monkeypatch, tmp_path, limit, cut):
+    """#5336 (the pair of revision 10): the two host cuts above with a second local route configured
+    (``test_the_last_rescue_follows_configured_routes_that_sent_nothing``'s), whose own exact count refuses the round
+    after the plan's route did, before sending too. That later refusal stood latest, so the renewal read no refusal of
+    the plan's own route and the cut waited for the next round: at a limit of 1 the limit's finalization, refused as
+    well, so nothing was sent; at 2 a working round went before it. The walk keeps the round's own refusal whole, so
+    the cut still goes out in its round. ``counted-whole``: one request carries the task without the notice.
+    ``refused-by-its-send``: the pointer's request is that round's first, its read runs there, and only at a limit of 1
+    is the request after the read the limit's finalization."""
+    from ouroboros import context_renewal, model_concurrency
+    from ouroboros.capability_breakage import START_KIND
+    from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
+    from ouroboros.context_budget import bound_host_row
+
+    refused = cut == "refused-by-its-send"
+    for name, value in {"OUROBOROS_MAX_ROUNDS": str(limit), "OUROBOROS_MODEL_FALLBACKS": "other-local-fixture",
+                        "USE_LOCAL_FALLBACK": "true"}.items():
+        monkeypatch.setenv(name, value)
+    env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
+        routes, monkeypatch, tmp_path, tokenizer=_cyrillic_dearer if refused else _uniform, mark_lines=1_650)
+    notice = bound_host_row(START_KIND, "[SYSTEM NOTICE]\n" + "\n".join(
+        f"- fixture-capability-{i:04d}: this work's tools leave the fixture skill out" for i in range(300)))
+    queue, renewals, (text, said) = model_concurrency.built_in_route(), [], _later_words(
+        505 if refused else 300, " подробно" if refused else " detail")
+
+    def renew(limit_ctx, tools, real=context_renewal.renew_after_refusal):  # its result, the latch, its counts
+        before = len(counts)
+        if refused:  # another task's generation holds the built-in server's one slot while the cut is judged
+            with model_concurrency.model_call_slot(queue["usage_model"], True, route=queue):
+                renewed = real(limit_ctx, tools)
+        else:
+            renewed = real(limit_ctx, tools)
+        renewals.append((renewed, CONTEXT_REFUSAL_ROUND_KEY in limit_ctx.accumulated_usage, len(counts) - before))
+        return renewed
+
+    def answer(sent):  # the model reads the task from its source first, then answers by what the read returned
+        if len(sent) == 1:
+            read = _pointer_source(sent[0])["read"]
+            call = {"id": "read-the-task", "type": "function", "function": {
+                "name": read["tool"], "arguments": json.dumps({**read["arguments"], "max_chars": 600})}}
+            return {"finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": None, "tool_calls": [call]}}
+        results = [str(row.get("content")) for row in sent[-1]["messages"] if row["role"] == "tool"]
+        read = any("Hello, world." in result for result in results)
+        return {"message": {"role": "assistant", "content": "Read: the task." if read else "No tool result."}}
+
+    monkeypatch.setattr(context_renewal, "renew_after_refusal", renew)
+    order = _recovery_order(monkeypatch)
+    reply, usage, sent, passes, _ctx = _first_turn(env, task, plan, monkeypatch, said=text, rows=[notice],
+                                                   answer=answer if refused else None)  # else its default: "Reply."
+    first = _flat(sent[0]["messages"])
+    assert _facts_rounds(sent[0]) == [f"[CONTEXT_FACTS] round 1 of {limit} max"]  # this round, its one line
+    assert said in first and "fixture-capability-" not in first and "other-local-fixture" not in first
+    assert passes.count("context_view_renewed") == 1
+    if refused:
+        assert len(sent) == 2 and reply == "Read: the task." and "[Exact task input source]" in first
+        assert json.loads(core.user_content_json) not in first  # behind its pointer
+        forced = ["[ROUND_LIMIT]" in json.dumps(request["messages"]) for request in sent]
+        assert forced == [False, limit == 1]  # only at 1 is the request after the read the limit's finalization
+        assert (usage.get("reason_code") == "round_limit") is (limit == 1)  # as where one route refused
+        assert renewals == [(True, False, 0), (False, True, 0)]  # the cut by its estimate, then none to cut
+        assert passes.count("task_input_by_source") == 1
+        assert order[0] == ("pointer", {}, False) and order[-1] == ("pointer", {"last": True}, True)
+        assert all(count > usable for count in counts[1:-2]) and all(count <= usable for count in counts[-2:])
+    else:
+        assert len(sent) == 1 and reply == "Reply." and json.loads(core.user_content_json) in first
+        assert "[ROUND_LIMIT]" not in json.dumps(sent[0]["messages"]) and "[Exact task input source]" not in first
+        assert [(renewed, latched) for renewed, latched, _counts in renewals] == [(True, False)]
+        assert "task_input_by_source" not in passes and counts[1] > usable >= counts[-1]
+
+
+@pytest.mark.parametrize("latest,route,round_idx,kept", [
+    ("exact_local_count", "own", 3, True), ("provider_stated", "own", 3, False),
+    ("exact_local_count", "own", 2, False), ("exact_local_count", "other", 3, False)],
+    ids=["both-unsent", "a-sent-refusal", "an-earlier-round", "no-walk"])
+def test_a_later_routes_refusal_keeps_the_rounds_own_as_a_redial_basis_only_where_it_too_was_unsent(
+        latest, route, round_idx, kept):
+    """The pair's gate by itself: the renewal reads the round's own refusal where the latest one is a configured
+    route's only through the walk's kept copy, in this round and of the plan's route, and only beside a later refusal
+    that was a built-in server's exact count (taken before sending)."""
+    from types import SimpleNamespace
+    from ouroboros.context_renewal import _own_unsent_refusal
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, SIZE_REFUSAL_KEY
+
+    own = {"round": 3, "route_fp": "own-route", "basis": "exact_local_count", "tokens": 77_613}
+    usage = {SIZE_REFUSAL_KEY: {"round": 3, "route_fp": "other-route", "basis": latest, "tokens": 77_887}}
+    if route == "own":
+        usage[FALLBACK_PRESEND_SIZE_KEY] = {"size": dict(own, round=round_idx)}
+    plan = SimpleNamespace(route_fp="own-route")
+    assert _own_unsent_refusal(usage, 3, plan, {}) == (own if kept else {})
+    assert _own_unsent_refusal(usage, 3, plan, own) == own  # this route's own latest refusal stands as it was
+    assert _own_unsent_refusal(usage, 3, None, {}) == {} and _own_unsent_refusal({}, 3, plan, {}) == {}
 
 
 def test_a_configured_route_takes_a_refused_count_planned_start_whole_before_any_pointer(routes, monkeypatch, tmp_path):

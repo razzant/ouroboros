@@ -6,14 +6,27 @@ environment (``OUROBOROS_CONNECTIONS``, ``OPENAI_API_KEY``; the wizard adds name
 or a stored document; they are fixtures and nothing is sent anywhere. Main, Light and Fallbacks take the built-in
 key when it serves, else the only named one; with several named keys and no built-in one the owner picks Main's,
 and only the lanes the wizard proposed follow it. A saved blank lane stays blank whatever the environment says.
+
+A first start with only a Kimi Code membership: Add Kimi Code in setup, its key once, k3.1-pro as Main, Start.
+``/api/onboarding/subagents/preview``, ``/api/onboarding/complete`` (its atomic settings write) and
+``POST /api/providers/test`` are the real handlers. A key this setup has not saved offers no Test, only the line that
+says where it is tested. The draft's model-list read is the fixture's empty answer: the real one would ask Kimi with
+the typed key. That key is synthetic and nothing leaves this process: any model lookup or request a Test made would be
+recorded instead of made, the page may reach only 127.0.0.1, and a name resolution for any other host is refused and
+recorded.
 """
 from __future__ import annotations
 
 import json
+import os
+import re
+import socket
+from pathlib import Path
 
 import pytest
-from tests._wizard_walk import past_quick_steps, walk
+from tests._wizard_walk import past_quick_steps, step_order, walk
 
+from ouroboros.kimi_code import BASE_URL as KIMI_URL
 from ouroboros.provider_models import CONNECTIONS_KEY, DIRECT_PROVIDER_DEFAULTS
 from tests import test_subscription_setup_browser as setup_browser
 from tests.test_connection_aware_defaults import HOME, WORK
@@ -393,3 +406,400 @@ def test_saved_main_with_a_missing_key_is_not_described_as_unset(subscription_ui
     assert "Main is not set yet" not in row.inner_text()
     assert "This source has no key in Accounts." in row.inner_text()
     assert onboarding.saved() == document
+
+
+# --- Kimi Code membership: the first start on its key alone ---
+
+KIMI_KEY = "fixture-membership-key"
+KIMI_SOURCE = "openai-compatible@kimi-code"
+KIMI_TERMS = "https://www.kimi.com/code/docs/en/kimi-code/community-guidelines.html"
+QUOTA_ONLY = "On a subscription alone its wakes use the subscription's quota between your messages."
+KIMI_TEST_HINT = "Choose its model on the Models step. Test it after Start, in Settings → Accounts and keys."
+DESKTOP, NARROW = {"width": 1189, "height": 789}, {"width": 390, "height": 844}
+
+
+_LAYOUT = """() => ({viewport: [innerWidth, innerHeight], body: [document.body.clientWidth, document.body.scrollWidth],
+    overflow: [...document.querySelectorAll('input, select, button, .connection-row, .settings-provider-card')]
+        .filter(el => el.getBoundingClientRect().width && el.getBoundingClientRect().right > innerWidth + 1)
+        .map(el => ({tag: el.tagName, text: el.textContent.trim().slice(0, 40), right: el.getBoundingClientRect().right})),
+    // A card head's title keeps its own room: its text inside its box, no Add button over it.
+    heads: [...document.querySelectorAll('.settings-provider-head')].filter(head => head.getBoundingClientRect().width)
+        .flatMap(head => { const toggle = head.querySelector('.settings-provider-toggle'), t = toggle.getBoundingClientRect();
+            return [...(toggle.scrollWidth > toggle.clientWidth + 1 ? ['title overflows'] : []),
+                ...[...head.querySelectorAll(':scope > .btn')].map(b => [b.textContent.trim(), b.getBoundingClientRect()])
+                    .filter(([, b]) => b.left < t.right && b.right > t.left && b.top < t.bottom && b.bottom > t.top)
+                    .map(([text]) => `${text} over the title`)]; })})"""
+
+
+def _frames(page, name, report, *, narrow_view=None, themes=("light", "dark")):
+    """Screenshots of what is in view in each theme (and a narrow light one with ``narrow_view`` in view), with
+    where anything spills past the viewport or over a card head's title kept beside them."""
+    def shot(label, theme):
+        page.evaluate("theme => document.documentElement.dataset.theme = theme", theme)
+        setup_browser.capture(page, label)
+        report["frames"][label] = page.evaluate(_LAYOUT)
+
+    for theme in themes:
+        shot(f"{name}-{theme}", theme)
+    if narrow_view is not None:
+        page.set_viewport_size(NARROW)
+        narrow_view.scroll_into_view_if_needed()
+        shot(f"{name}-narrow-light", "light")
+        page.set_viewport_size(DESKTOP)
+    page.evaluate("document.documentElement.dataset.theme = 'light'")
+
+
+def _guarded(ui, onboarding, monkeypatch, **environ):
+    """The fresh wizard with the real Provider Test handler and no way out of this process; returns its records."""
+    from starlette.routing import Route
+
+    from ouroboros.gateway import models
+    from ouroboros.llm import LLMClient
+
+    seen = {"looked_up": [], "external": [], "sends": [], "tested": []}
+    resolve = socket.getaddrinfo
+
+    def local_only(host, *args, **kwargs):
+        if str(host) not in {"127.0.0.1", "localhost", "::1"}:
+            seen["looked_up"].append(str(host))
+            raise OSError(f"fixture: {host} is not reachable from this test")
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_only)
+    monkeypatch.setattr(models, "_discover_provider_test_model", lambda *a, **k: seen["sends"].append(("list", a)) or "")
+    monkeypatch.setattr(LLMClient, "probe_provider_readiness",
+                        lambda self, *a, **k: seen["sends"].append(("model", a)) or {"ok": False, "error": "sent"})
+    onboarding.client.app.router.routes.append(Route("/api/providers/test", models.api_provider_test, methods=["POST"]))
+
+    def provider_test(route):
+        request = route.request
+        headers = {k: v for k, v in request.headers.items() if k.lower() == "content-type" or k.lower().startswith("x-ouroboros-")}
+        response = onboarding.client.post("/api/providers/test", content=request.post_data_buffer, headers=headers)
+        seen["tested"].append({"sent": request.post_data_json, "status": response.status_code, "answer": response.json()})
+        route.fulfill(status=response.status_code, content_type="application/json", body=response.text)
+
+    page = ui["page"]
+    page.set_viewport_size(DESKTOP)
+    page.route("**/api/providers/test", provider_test)
+    page.route(re.compile(r"^(?!https?://127\.0\.0\.1[:/]).+"),
+               lambda route: seen["external"].append(route.request.url) or route.abort())
+    page = _open(ui, onboarding, monkeypatch, **environ)  # fresh: no settings.json; a provider only from ``environ``
+    assert not onboarding.settings_path.exists()
+    return page, seen
+
+
+def _open_compatible_card(page):
+    page.locator("[data-collapse='api-access'] > summary").click()
+    toggle = page.locator('[data-provider-card="compatible"] [data-provider-toggle]')
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+
+
+def test_kimi_code_only_first_start_reaches_main_without_another_provider(subscription_ui, onboarding, monkeypatch):
+    from playwright.sync_api import expect
+
+    ui = subscription_ui
+    report = {"frames": {}}
+    page, seen = _guarded(ui, onboarding, monkeypatch)
+
+    # Accounts: an empty first start has no way yet, so Continue waits; the compatible card adds the membership key.
+    expect(page.locator("#next-btn")).to_be_disabled()
+    report["empty_accounts"] = {"reason": page.locator(".wizard-error [role=status]").inner_text(),
+                                "badge": page.locator('[data-collapse="api-access"] > summary .selection-badge').all_inner_texts()}
+    _open_compatible_card(page)
+    expect(page.locator("[data-connection-row][data-uid]")).to_have_count(0)  # no row to start from
+    add = page.locator('[data-connection-add="openai-compatible"][data-connection-preset="kimi-code"]')
+    expect(add).to_have_text("Add Kimi Code")
+    add.click()
+    row = page.locator('[data-connection-row][data-profile="kimi-code"]')
+    expect(row).to_have_count(1)
+    expect(row.locator("[data-connection-label]")).to_have_value("Kimi Code")
+    base, key = row.locator('[data-connection-field="base_url"]'), row.locator('[data-connection-field="api_key"]')
+    expect(base).to_have_value(KIMI_URL)
+    expect(base).not_to_be_editable()
+    expect(key).to_be_focused()
+    expect(key).to_have_attribute("placeholder", "sk-kimi-...")
+    expect(row.get_by_role("link", name="Kimi Code Console")).to_be_visible()
+    # One neutral fact on the card: Kimi's own terms, linked, with no instruction about what to turn off.
+    profile_note = row.locator("[data-connection-profile-note]")
+    expect(profile_note.get_by_role("link", name="official terms")).to_have_attribute("href", KIMI_TERMS)
+    expect(profile_note).to_contain_text("personal interactive use only and exclude non-interactive automation")
+    # A Test would need a model saved for a role on this key: the row says where it is tested instead of offering it.
+    test_button, hint = row.locator("[data-connection-test]"), row.locator("[data-connection-test-hint]")
+    expect(test_button).to_be_hidden()
+    expect(hint).to_have_text(KIMI_TEST_HINT)
+    # Without its key nothing goes anywhere: Continue waits and says why.
+    expect(page.locator("#next-btn")).to_be_disabled()
+    expect(page.locator(".wizard-error [role=status]")).to_have_text("Enter your Kimi Code membership key.")
+    row.scroll_into_view_if_needed()
+    _frames(page, "accounts-keyless", report)
+
+    key.fill(KIMI_KEY)
+    expect(page.locator("#next-btn")).to_be_enabled()
+    expect(test_button).to_be_hidden()
+    row.scroll_into_view_if_needed()
+    _frames(page, "accounts", report, narrow_view=hint)
+
+    # Models: the owner chooses Main on the membership key and types its model; no background warning stands beside it.
+    page.click("#next-btn")
+    main = page.locator('[data-model-role="main"]')
+    source, model = main.locator("[data-model-role-source]"), main.locator("[data-model-role-model]")
+    expect(main).to_be_visible()
+    report["main_before_choice"] = {"source": source.input_value(), "model": model.input_value()}
+    report["main_sources"] = main.locator("[data-model-role-source] option").evaluate_all(
+        "nodes => nodes.map(n => ({value: n.value, label: n.textContent.trim()}))")
+    assert "api:" + KIMI_SOURCE in [option["value"] for option in report["main_sources"]]
+    expect(page.locator("#compatible-model-source")).to_have_count(0)  # the address loader does not offer this key
+    # Negative control, where the step offers OpenRouter without its key: a model on it is refused by name.
+    if "api:openrouter" in [option["value"] for option in report["main_sources"]]:
+        source.select_option("api:openrouter")
+        model.fill("k3.1-pro")
+        model.press("Escape")
+        expect(page.locator("#next-btn")).to_be_disabled()
+        report["typed_on_unkeyed_openrouter"] = page.locator(".wizard-error [role=status]").inner_text()
+        assert "OpenRouter" in report["typed_on_unkeyed_openrouter"]
+    source.select_option("api:" + KIMI_SOURCE)
+    model.fill("k3.1-pro")
+    model.press("Escape")
+    expect(page.locator("#next-btn")).to_be_enabled()
+    expect(page.locator("body")).not_to_contain_text("personal interactive")
+    expect(page.locator('[data-model-role-group="fallback"] [data-model-role]')).to_have_count(0)
+    light = page.locator('[data-model-role="light"]')
+    report["light_shown"] = ({"source": light.locator("[data-model-role-source]").input_value(),
+                              "model": light.locator("[data-model-role-model]").input_value()} if light.count() else None)
+    main.scroll_into_view_if_needed()
+    _frames(page, "models-main", report, narrow_view=main)
+
+    # Back and forth keeps the key, its fixed address, its profile and Main.
+    page.click("#back-btn")
+    expect(row).to_have_count(1)
+    expect(row.locator('[data-connection-field="api_key"]')).to_have_value(KIMI_KEY)
+    expect(row.locator('[data-connection-field="base_url"]')).not_to_be_editable()
+    expect(row.locator("[data-connection-profile-note]")).to_be_visible()
+    expect(hint).to_be_visible()
+    expect(test_button).to_be_hidden()  # still not saved: the row is redrawn, its hint stays
+    page.click("#next-btn")
+    expect(source).to_have_value("api:" + KIMI_SOURCE)
+    expect(model).to_have_value("k3.1-pro")
+
+    order = step_order(page)
+    report["steps"] = order
+    for index, step in enumerate(order[order.index("models") + 1:], start=order.index("models") + 2):
+        page.click("#next-btn")
+        expect(page.locator('.wizard-step[aria-current="step"]')).to_contain_text(str(index))
+        if step == "consciousness":  # On stays the first-run default; a membership key alone is said as quota, like a subscription
+            expect(page.locator('[data-consciousness-choice="on"]')).to_have_attribute("aria-pressed", "true")
+            limits = page.locator("[data-consciousness-step]")
+            expect(limits).to_contain_text(QUOTA_ONLY)
+            expect(limits).not_to_contain_text("Subscription quota is separate")
+            expect(page.locator("body")).not_to_contain_text("personal interactive")
+            _frames(page, "consciousness-on", report, narrow_view=limits)
+        if step == "budget":  # the membership key alone: no API limits asked, and how it waits is said
+            api_budget = page.locator('[data-collapse="api-budget"]')
+            expect(api_budget.locator("summary .selection-badge")).to_have_text("Optional with a membership key")
+            assert api_budget.get_attribute("open") is None
+            expect(page.locator(".panel-card", has_text="Kimi Code membership")).to_contain_text("you try again after the reset")
+            expect(page.locator("#next-btn")).to_be_enabled()
+        if step != "summary":
+            setup_browser.capture(page, f"step-{step}-light")
+    card = page.locator(".summary-card")
+    expect(card).to_contain_text("Kimi Code · membership key · k3.1-pro")
+    expect(card).not_to_contain_text("OpenRouter")
+    expect(card).to_contain_text("Waits for you to try again after the reset")
+    expect(card).not_to_contain_text("Total API budget")
+    report["summary_choices"] = page.locator('[data-summary-part="choices"]').inner_text()
+    report["summary_assignments"] = page.locator('[data-summary-part="assignments"]').text_content()
+    _frames(page, "summary", report, narrow_view=card)
+
+    with page.expect_response("**/api/onboarding/complete") as completion:
+        page.click("#next-btn")
+    assert completion.value.status == 200, completion.value.text()
+    page.wait_for_url(ui["url"] + "/")
+    sent = [body for path, body in ui["posts"] if path == "/api/onboarding/complete"][-1]
+    saved = onboarding.saved()
+    fields = ("kind", "name", "label", "base_url", "api_key", "profile")
+    for document in (sent, saved):
+        rows = document["OUROBOROS_CONNECTIONS"]
+        rows = json.loads(rows) if isinstance(rows, str) else rows
+        assert [{field: entry.get(field) for field in fields} for entry in rows] == [{
+            "kind": "openai-compatible", "name": "kimi-code", "label": "Kimi Code", "base_url": KIMI_URL,
+            "api_key": KIMI_KEY, "profile": "kimi-code"}]
+        assert document["OUROBOROS_MODEL"] == KIMI_SOURCE + "::k3.1-pro"
+        assert document.get("OUROBOROS_MODEL_FALLBACKS", "") == ""
+        assert not [k for k, v in document.items() if k.endswith(("_API_KEY", "_CREDENTIALS")) and str(v or "").strip()]
+    routes = {k: saved[k] for k in saved if k.startswith(("OUROBOROS_MODEL", "USE_LOCAL"))}
+    assert "openrouter" not in json.dumps(routes).lower()
+    roster = saved.get("OUROBOROS_SUBAGENTS") or {}
+    roster = json.loads(roster) if isinstance(roster, str) else roster
+    report.update(saved_routes=routes, saved_reviewers=[item.get("route") for item in roster.get("items", [])],
+                  saved_budget={k: saved.get(k) for k in ("TOTAL_BUDGET", "OUROBOROS_PER_TASK_COST_USD")},
+                  saved_background={k: saved.get(k) for k in saved if "CONSCIOUSNESS" in k or k.startswith("OUROBOROS_PRESENCE")},
+                  preview_answers=[[status, body.get("code", ""), str(body.get("error") or body.get("detail") or "")[:160]]
+                                   for status, body in ui.get("previews", [])],
+                  catalog_reads=[url for url in ui["reads"] if "/api/onboarding/model-catalog" in url],
+                  compatible_model_reads=[path for path, _ in ui["posts"] if path == "/api/openai-compatible/models"],
+                  provider_tests=seen["tested"], sends=seen["sends"], external=seen["external"], looked_up=seen["looked_up"])
+    evidence = os.environ.get("OUROBOROS_UI_EVIDENCE_DIR")
+    if evidence:
+        (Path(evidence) / "kimi-first-start.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    assert seen["sends"] == [] and seen["external"] == [] and seen["looked_up"] == []
+    assert report["compatible_model_reads"] == []
+    assert all(not facts["overflow"] and not facts["heads"] and facts["body"][1] <= facts["viewport"][0] + 1
+               for facts in report["frames"].values()), report["frames"]
+
+
+def test_an_ordinary_server_beside_a_kimi_code_key_keeps_the_address_loader(subscription_ui, onboarding, monkeypatch):
+    """The plain Add key row stays an ordinary server: no profile, its own address, listed by the address loader;
+    a key that bills by use beside the membership key keeps the allowance wording of paid access."""
+    from playwright.sync_api import expect
+
+    ui = subscription_ui
+    page, seen = _guarded(ui, onboarding, monkeypatch)
+    _open_compatible_card(page)
+    page.locator('[data-connection-add="openai-compatible"]:not([data-connection-preset])').click()
+    plain = page.locator("[data-connection-row][data-uid]").last
+    expect(plain).not_to_have_attribute("data-profile", "kimi-code")
+    expect(plain.locator("[data-connection-profile-note]")).to_have_count(0)
+    expect(plain.locator("[data-connection-test-hint]")).to_have_count(0)
+    expect(plain.locator("[data-connection-test]")).to_be_visible()
+    plain.locator("[data-connection-label]").fill("Research server")
+    plain.locator('[data-connection-field="base_url"]').fill("http://127.0.0.1:9/v1")
+    expect(plain.locator('[data-connection-field="base_url"]')).to_be_editable()
+    plain.locator('[data-connection-field="api_key"]').fill("b")
+    page.locator('[data-connection-preset="kimi-code"]').click()
+    page.locator('[data-connection-row][data-profile="kimi-code"] [data-connection-field="api_key"]').fill(KIMI_KEY)
+    page.click("#next-btn")
+    main = page.locator('[data-model-role="main"]')
+    expect(main).to_be_visible()
+    compatible = [value.removeprefix("api:") for value in main.locator("[data-model-role-source] option").evaluate_all(
+        "nodes => nodes.map(n => n.value)") if value.startswith("api:openai-compatible@")]
+    assert KIMI_SOURCE in compatible and len(compatible) == 2
+    ordinary = [value for value in compatible if value != KIMI_SOURCE]
+    loader = page.locator("#compatible-model-source option").evaluate_all("nodes => nodes.map(n => n.value)")
+    assert loader == ordinary
+    main.locator("[data-model-role-source]").select_option("api:" + ordinary[0])
+    main.locator("[data-model-role-model]").fill("same-model")
+    main.locator("[data-model-role-source]").select_option("api:" + KIMI_SOURCE)
+    main.locator("[data-model-role-model]").fill("k3.1-pro")
+
+    # Consciousness beside a key that bills by use: the paid wording, on the ordinary server's model and on Main's key.
+    order = step_order(page)
+    mind = page.locator('[data-model-role="consciousness"]')
+
+    def walk(start, stop, button):
+        for index in range(start, stop, 1 if button == "#next-btn" else -1):
+            page.click(button)
+            expect(page.locator('.wizard-step[aria-current="step"]')).to_contain_text(str(index + 1))
+
+    models, step = order.index("models"), order.index("consciousness")
+    mind.locator("[data-model-role-source]").select_option("api:" + ordinary[0])
+    mind.locator("[data-model-role-model]").fill("same-model")
+    mind.locator("[data-model-role-model]").press("Escape")
+    walk(models + 1, step + 1, "#next-btn")
+    expect(page.locator("[data-consciousness-choice]")).to_have_count(2)
+    expect(page.locator("[data-consciousness-step]")).to_contain_text("Subscription quota is separate")
+    expect(page.locator("[data-consciousness-step]")).not_to_contain_text(QUOTA_ONLY)
+    setup_browser.capture(page, "consciousness-ordinary-model-light")
+    walk(step - 1, models - 1, "#back-btn")
+    mind.locator("[data-model-role-model]").fill("")  # an emptied model gives the role back to Main (model_roles.js)
+    mind.locator("[data-model-role-model]").press("Escape")
+    expect(mind.locator("[data-model-role-source]")).to_have_value("inherit")
+    walk(models + 1, step + 1, "#next-btn")
+    expect(page.locator("[data-consciousness-step]")).to_contain_text("Subscription quota is separate")
+    assert seen["sends"] == [] and seen["external"] == [] and seen["looked_up"] == []
+
+
+def test_a_launch_held_kimi_code_key_has_no_clear_and_a_replacement_is_dropped_by_keep_saved_key(subscription_ui,
+                                                                                               onboarding, monkeypatch):
+    """The launch's membership key cannot be removed and its row cannot go on without it: the field offers neither
+    Remove nor Clear. A replacement typed over the mask, or erased, is dropped only by pressing Keep saved key, which
+    shows exactly then; nothing is put back by leaving the field, and nothing is sent."""
+    from playwright.sync_api import expect
+
+    held = {"kind": "openai-compatible", "name": "kimi-code", "label": "Kimi Code", "profile": "kimi-code",
+            "base_url": KIMI_URL, "api_key": KIMI_KEY}
+    ui = subscription_ui
+    page, seen = _guarded(ui, onboarding, monkeypatch, **{CONNECTIONS_KEY: json.dumps([held])})
+    row = page.locator('[data-connection-row][data-profile="kimi-code"]')
+    if not row.is_visible():
+        _open_compatible_card(page)
+    key, keep = row.locator('[data-connection-field="api_key"]'), row.locator("[data-connection-keep-saved]")
+    note, reason, nxt = row.locator("[data-connection-launch]"), page.locator(".wizard-error [role=status]"), page.locator("#next-btn")
+    status = row.locator("[data-connection-test-status]")
+    expect(note).to_be_visible()
+    expect(row.locator("[data-connection-remove]")).to_be_hidden()
+    expect(row.locator(".secret-clear")).to_be_hidden()
+    expect(row.locator(".secret-toggle")).to_be_visible()
+    expect(keep).to_be_hidden()  # the stored key shows untouched: nothing to drop
+    mask = key.input_value()
+    assert mask and mask != KIMI_KEY
+    expect(nxt).to_be_enabled()
+
+    def field_box():  # the input's width, then its field row's width and height
+        return key.evaluate("el => [el, ...Array(2).fill(el.closest('.secret-input-row'))].map((node, i) => "
+                            "Math.round(node.getBoundingClientRect()[i < 2 ? 'width' : 'height']))")
+
+    at_rest = field_box()
+    assert at_rest[0] == at_rest[1] > 200, at_rest  # at a desktop width the key has a line of its own
+
+    # Erased: no way on, and leaving the field changes nothing. Test sends nothing for an empty key.
+    key.fill("")
+    expect(nxt).to_be_disabled()
+    expect(reason).to_have_text("Enter your Kimi Code membership key.")
+    expect(keep).to_be_visible()
+    assert field_box() == at_rest  # the button that came narrows nothing and moves nothing below it
+    key.press("Tab")
+    expect(key).to_have_value("")
+    row.locator("[data-connection-test]").click()
+    expect(status).to_contain_text("Not tested")
+    report = {"frames": {}}
+    row.scroll_into_view_if_needed()
+    _frames(page, "wizard-kimi-launch-held-erased", report, narrow_view=note)
+    row.locator(".secret-toggle").click()
+    expect(key).to_have_value("")
+    assert seen["sends"] == [] and seen["looked_up"] == []
+
+    # One explicit press drops the edit: the stored mask shows, setup can go on, no request was made.
+    keep.click()
+    expect(key).to_have_value(mask)
+    expect(keep).to_be_hidden()
+    expect(nxt).to_be_enabled()
+    assert seen["sends"] == [] and seen["looked_up"] == []
+
+    # A replacement that was typed on purpose stays through leaving the field and another step; Keep saved key drops it.
+    key.fill("fixture-replacement-key")
+    key.press("Tab")
+    expect(key).to_have_value("fixture-replacement-key")
+    expect(keep).to_be_visible()
+    expect(nxt).to_be_enabled()
+    assert field_box() == at_rest
+    row.locator(".secret-toggle").click()  # Show reads the typed replacement, over the whole width of the field
+    shown = row.locator(".settings-secret-value")
+    expect(shown).to_have_text("fixture-replacement-key")
+    assert round(shown.bounding_box()["width"]) == at_rest[0]
+    _frames(page, "wizard-kimi-launch-held-replacement-shown", report, narrow_view=note)
+    row.locator(".secret-toggle").click()
+    nxt.click()
+    expect(page.locator('[data-model-role="main"]')).to_be_visible()
+    page.click("#back-btn")
+    expect(key).to_have_value("fixture-replacement-key")  # the draft's replacement, not a saved secret
+    expect(keep).to_be_visible()
+    keep.click()
+    expect(key).to_have_value(mask)
+    expect(keep).to_be_hidden()
+    expect(row.locator(".secret-clear")).to_be_hidden()
+    nxt.click()
+    expect(page.locator('[data-model-role="main"]')).to_be_visible()
+    page.click("#back-btn")
+    expect(key).to_have_value(mask)
+    expect(keep).to_be_hidden()
+    others = page.evaluate("() => [...document.querySelectorAll('.secret-input-row')]"
+                           ".filter(row => !row.closest('[data-profile=kimi-code]') && row.getBoundingClientRect().width)"
+                           ".map(row => getComputedStyle(row).display)")
+    assert others and set(others) == {"grid"}, others  # every other key field keeps its one-line layout
+    key.fill("")
+    note.evaluate("el => el.scrollIntoView({block: 'center'})")
+    _frames(page, "wizard-kimi-launch-held-erased-final", report, narrow_view=note)
+    assert all(not facts["overflow"] and facts["body"][1] <= facts["viewport"][0] + 1
+               for facts in report["frames"].values()), report["frames"]
+    assert seen["sends"] == [] and seen["external"] == [] and seen["looked_up"] == []

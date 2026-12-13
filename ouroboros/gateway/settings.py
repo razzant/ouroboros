@@ -48,7 +48,8 @@ from ouroboros.gateway.owner_settings import (
 from ouroboros.onboarding_wizard import render_onboarding_html
 from ouroboros.platform_layer import is_container_env
 from ouroboros.provider_connections import (
-    canonical_builtin_consent, connection_references, connections_meta, normalize_connections, seed_new_api_surfaces,
+    canonical_builtin_consent, connection_references, connections_meta, launch_connection_ids, normalize_connections,
+    seed_new_api_surfaces,
 )
 from ouroboros.remote_placement import PLACEMENT_KEYS, carry_legacy_computers, placement_save_error
 from ouroboros.provider_models import CONNECTIONS_KEY, normalize_builtin_choices
@@ -980,7 +981,7 @@ async def api_settings_get(request: Request) -> JSONResponse:
     from ouroboros.route_health import attach_connection_refusals
 
     meta["connections"] = attach_connection_refusals(
-        connection_revisions(connections_meta(settings, document), document),
+        connection_revisions(connections_meta(settings, document, launch_connection_ids()), document),
         os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR,
     )  # each with its revision and active refusal episode if any
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick

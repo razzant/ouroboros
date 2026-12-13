@@ -128,8 +128,7 @@ def _metadata(monkeypatch, tmp_path, routes, *, base_url="http://127.0.0.1:18080
 
     monkeypatch.setattr(httpx, "get", get)
     monkeypatch.setattr("ouroboros.vision_routing.record_catalog_image_input", lambda *a, **k: None)
-    reading = ce._openai_compatible_metadata_reading(model, base_url, True, "k", provider="openai-compatible",
-                                                     evidence_root=tmp_path)
+    reading = sw.read_metadata_window(model, base_url, "k", provider="openai-compatible", evidence_root=tmp_path)
     return reading, asked
 
 

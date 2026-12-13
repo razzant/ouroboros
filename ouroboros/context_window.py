@@ -9,7 +9,9 @@ cost is not measured). Both share the capability JSON store without migration.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from typing import Any, Dict, Optional
 
 from ouroboros.server_window import PHYSICAL_SOURCES as _PHYSICAL_SOURCES, physical_statement
@@ -54,6 +56,10 @@ class WindowRecord:
     # for another scope never inherits it, so only this scope's plan is read under its runner's current statement.
     load: Optional[int] = None
     account_window: Optional[tuple[str, int, str, str]] = None  # catalog proof as read, never re-keyed with the frame
+    unguessed: InitVar[Optional[tuple]] = None  # what stands without a guess (``window_authority``): not a stored field
+
+    def __post_init__(self, unguessed):
+        object.__setattr__(self, "unguessed", unguessed)
 
     @property
     def usable(self) -> Optional[int]:
@@ -238,9 +244,6 @@ def route_observation_scope(route, settings, *, target=None) -> str:
 
 def bound_target_scope(target, model) -> str:
     """Account, resolved route and routing headers of the dispatch whose server answered; digested, never in clear."""
-    import hashlib
-    import json
-
     from ouroboros.credential_refusal import target_account, target_credentials
 
     if not any(target_credentials(target).values()) and not target.get("keyless"):
@@ -291,8 +294,6 @@ def first_contact_scope(target, reply_cap: int, *, payload=None) -> str:
     scope = route_observation_scope(route, None, target={**target, "capability_route": {
         **target["capability_route"], "model": target["resolved_model"]}})
     if scope and target["provider"] == "openrouter":
-        import hashlib
-        import json
         from ouroboros.llm_routing import openrouter_chat_routing, sealed_provider_routing
 
         # A fresh chat has no assistant replay. At send, take the finalized SDK carrier, not current settings.
@@ -343,8 +344,6 @@ def signed_first_contact(physical, target, payload, reply_cap):
                      and actual.rpartition(":")[0] == planned.rpartition(":")[0]
                      and route_observation_scope(route, None, target=target) == physical.window_observation_fp)
     if scope or physical.first_contact_scope or bound != physical.window_witness_bound:
-        from dataclasses import replace
-
         return replace(physical, first_contact_scope=scope, first_contact_dispatch=None, window_witness_bound=bound)
     return physical
 
@@ -640,8 +639,6 @@ def load_order(plan, root=None) -> Optional[int]:
 
 
 def _number_read(record, limit, fp):
-    from dataclasses import replace
-
     current = next(iter(record.get("reads", [])), None)
     if current and statement_key(WindowLimit(**current)) == statement_key(limit):
         return replace(limit, sequence=current["sequence"], sequence_route=fp), True
@@ -649,7 +646,6 @@ def _number_read(record, limit, fp):
 
 
 def _put_read(record, limit, fp):
-    from dataclasses import asdict
     from ouroboros import capability_evidence as ce
 
     result, same = _number_read(record, limit, fp)
@@ -687,7 +683,6 @@ def _publish_read_once(root, fp: str, limit: WindowLimit, *, publish=True) -> Wi
     Publication is reserved for send/plan paths. Owner projections read the same
     frontier but only assign a hypothetical next number to an unpublished claim.
     """
-    from dataclasses import replace
     from ouroboros import capability_evidence as ce
 
     if not fp or limit.sequence_route == fp:
@@ -709,7 +704,7 @@ def _publish_read_once(root, fp: str, limit: WindowLimit, *, publish=True) -> Wi
         return replace(limit, sequence=0, sequence_route=fp)
 
 
-def window_authority(events):
+def window_authority(events, floor=None):
     """Pure precedence over route events in publication order (no clocks or IO).
 
     Owner declarations replace their kind. A changed serving statement replaces
@@ -718,18 +713,18 @@ def window_authority(events):
     smaller raiseable claim preceding it, but never establishes a total window.
     The newest refusal of each kind remains until a changed read or a larger
     acceptance. Owner declarations still cap it; such a total counts the reply.
+    Returns the limits and ``(floor, unguessed)``: the reply floor they leave, then
+    both without a numberless refusal's size no standing statement names, or None.
     """
     owners, refusals, physical, witness = {}, {}, None, None
     for event in events:
         if event.source == 'accepted':
-            disproved = False
+            disproved = bool(physical) and _later_acceptance(event, physical)
             for claims in (owners, refusals):
                 for kind, claim in list(claims.items()):
                     if claim.acceptance_can_raise and event.tokens > claim.tokens:
                         del claims[kind]
                         disproved = disproved or claims is owners
-            if physical and _later_acceptance(event, physical):
-                disproved = True
             if disproved or witness:
                 witness = max((x for x in (witness, event) if x), key=lambda x: x.tokens)
         elif event.source == 'refusal':
@@ -740,20 +735,26 @@ def window_authority(events):
             physical, witness, refusals = event, None, {}
         else:
             owners[event.kind] = event
-    limits = dict(owners)
-    candidates = list(refusals.values())
+    standing = [*owners.values(), *refusals.values()]
     if physical and not (witness and _later_acceptance(witness, physical)):
-        candidates.append(physical)
+        standing.append(physical)
     if witness:
-        candidates.append(witness)
-    inside = False
-    for claim in candidates:
-        current = limits.get(claim.kind)
-        if current is None or claim.tokens <= current.tokens:
+        standing.append(witness)
+    stated = {(claim.kind, claim.tokens) for claim in standing if claim.source not in {'refusal', 'accepted'}}
+    known = [claim for claim in standing if claim.basis != 'anchored_estimate' or (claim.kind, claim.tokens) in stated]
+    limits, left = _in_force(standing, floor)
+    return limits, (left, _in_force(known, floor) if len(known) < len(standing) else None)
+
+
+def _in_force(claims, floor):
+    """Least claim of each kind, the later of equals; a refused total above one counts the reply and leaves no floor."""
+    limits = {}
+    for claim in claims:
+        if claim.kind not in limits or claim.tokens <= limits[claim.kind].tokens:
             limits[claim.kind] = claim
         elif claim.source == 'refusal' and claim.kind == 'total':
-            inside = True
-    return limits, inside
+            floor = None
+    return limits, floor
 
 
 def _later_acceptance(accepted, physical):
@@ -829,7 +830,6 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
     if publish and physical and isinstance(evidence, ce.CapabilityEvidence):
         # Copies of an already-published receipt keep its order after a newer
         # read replaces the store's frontier; never publish an old capture anew.
-        from dataclasses import asdict
         evidence.window_sequence = physical.sequence
         evidence.window_sequence_route = physical.sequence_route
         if evidence.server_window:
@@ -858,17 +858,18 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
             timeline.append(WindowLimit(row["accepted"], "input", "accepted", row["ts"], sequence=row.get("sequence", 0)))
     if accepted_input_tokens and not physical:
         timeline.append(WindowLimit(accepted_input_tokens, "input", "accepted", sequence=0))
-    limits, inside = window_authority([*events, *sorted(timeline, key=lambda e: e.sequence)])
     output = getattr(evidence, "response_limit", {}) or {}
     maximum = output.get("max_output_tokens", 0)
     from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
     # The least a request leaves for its reply: Nano's own reserve, or a route's larger declared working room.
     working = getattr(evidence, "working_reserve_tokens", None) or route_window_kwargs(evidence)["working_reserve_tokens"] or 0
+    floor = min(int(reserve), max(NANO_MIN_HEADROOM_TOKENS, int(working)))
+    limits, (floor, unguessed) = window_authority([*events, *sorted(timeline, key=lambda e: e.sequence)], floor)
     return WindowRecord(fp, limits.get("input"), limits.get("total"),
                         WindowLimit(maximum, "output", output.get("source", "metadata"),
                                     output.get("observed_at", "")) if maximum and not output.get("stale")
                         else captured.output if captured else None,
-                        floor=None if inside else min(int(reserve), max(NANO_MIN_HEADROOM_TOKENS, int(working))),
+                        floor=floor, unguessed=unguessed,
                         reserve=reserve, accepted=accepted, declared=declared, accepted_at=accepted_at,
                         contradicted_by=contradiction, load=load, account_window=account,
                         retired_ack=getattr(evidence, "retired_ack", {}) or (captured.retired_ack if captured else {}))
@@ -891,7 +892,7 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     writes nothing, the measured size included: neither states a unit, and the host's estimate is no provider
     limit. A refusal typed only by the Z.ai 1261 pair while stating no token window (#3858, ``SizeRefusal.retry_only``)
     records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
-    (#3334). Below an accepted input, a token limit teaches only a single-server route
+    (#3334) or a byte bound (an HTTP body). Below an accepted input, a token limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
     serving endpoint; its smaller statement sizes only this round (``context_anchor._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
@@ -917,7 +918,7 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     limit = refusal.token_window
     if limit and refusal.store_kind == "unknown":
         return False
-    if not limit and refusal.retry_only:
+    if not limit and (refusal.retry_only or refusal.units == "bytes"):
         return False
     if not limit:
         if (int(refused_input or 0) > 0
@@ -957,7 +958,6 @@ def observed_plan(plan, usage, candidate=None):
         return None  # the final Chat target differed from the plan; its own soft outcome can still be read
     if getattr(plan, "provider", "") != "claudexor":
         return plan
-    from dataclasses import replace
     from ouroboros.capability_evidence import route_fingerprint
     from ouroboros.provider_models import parse_claudexor_model
 
