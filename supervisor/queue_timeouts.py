@@ -242,15 +242,14 @@ def _retain_unsubmitted_deadline(task: dict, before: dict, *, unmirrored: bool =
 def _yield_deadline_to_pause(task: dict, stored: dict) -> None:
     """Under Q, release a working recovery's uncommitted expiry to a newer park."""
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
-    from ouroboros.work_stop import current_stop, pause_marker
-    from supervisor.events_budget import HOLD_ROOT_FENCE_LIFTED
+    from ouroboros.work_stop import current_stop, deadline_yields_to_pause, pause_marker
     from supervisor.queue_publication import mark_dirty_locked
 
     if (not stored.get("status") or stored["status"] in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
             or _pending_continuation(task) != "_working_recovery" or pause_marker(task).get("exact_continuation")):
         return  # already-written terminal delivery and other custodians keep their marker
     stop = current_stop(task, {"budget": _queue().BUDGET_ROOT_FENCES})
-    if stop.get("cause") == "pause" or stop.get("reason") == HOLD_ROOT_FENCE_LIFTED:
+    if deadline_yields_to_pause(stop):
         task.pop("_terminalization_retry")
         mark_dirty_locked("pending_deadline_yielded_to_pause")
 

@@ -489,24 +489,35 @@ class TestOwnerReplyLink:
         assert [args[:2] for args, _ in turns] == [(1, "First reply"), (1, "Following up")]
         assert all(k["task_metadata"]["routing_contract"]["work_reply"]["state"] == "unresolved" for _, k in turns)
 
+    @staticmethod
+    def _nova_observer(room, tid):
+        """A different work admitted to Nova and one live helper in its own tree."""
+        from ouroboros.task_results import write_task_result
+
+        place = {"chat_id": room.nova, "project_id": "nova"}
+        write_task_result(room.root, tid, "running", title=tid, **place)
+        write_task_result(room.root, f"{tid}-helper", "running", root_task_id=tid, parent_task_id=tid,
+                          delegation_role="subagent", **place)
+        return {"id": tid, **place}
+
     @pytest.mark.parametrize("state", ["sleeping", "paused", "unknown_write", "torn_earlier_row"])
     def test_work_reply_delivery_boundary(self, room, state, monkeypatch):
         from ouroboros import server_owner_routing as router, utils
         from ouroboros.conversation_lease import root_intake
         from ouroboros.loop_round_limits import _drain_incoming_messages
         from ouroboros.model_sleep import wake_reason
-        from ouroboros.owner_mailbox import OwnerMailboxPeek, _mailbox_path
+        from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT, OwnerMailboxPeek, _mailbox_path
 
-        task = {"id": "nova-root", "chat_id": room.nova}
+        task = {"id": "nova-root", "chat_id": room.nova, "project_id": "nova"}
         if state == "sleeping":
             task["_budget_pause"] = {"reason": "sleep", "sleep": {"senders": ["someone-else"]}}
         if state == "paused":
             task["_owner_hold"] = True
-        peer = {"id": "watching", "chat_id": room.nova}
-        _born_in(room.root, peer["id"], room.nova)
+        peer = self._nova_observer(room, "watching")
         other = _project(room.root, "other")
         _born_in(room.root, "unrelated", other)
-        running = {peer["id"]: {"task": peer}, "unrelated": {"task": {"id": "unrelated", "chat_id": other}}}
+        running = {peer["id"]: {"task": peer},
+                   "unrelated": {"task": {"id": "unrelated", "chat_id": other, "project_id": "other"}}}
         running_states = {"unknown_write", "torn_earlier_row"}
         if state in running_states:
             running[task["id"]] = {"task": task}
@@ -526,9 +537,9 @@ class TestOwnerReplyLink:
 
             monkeypatch.setattr(utils, "append_jsonl", lost_receipt)
         torn = b'{"kind": "relay_entry", "msg_id": "relay:an-earlier-append", "text": "\xd0'
-        if state in running_states:  # one recipient: the addressed work's tree hears it from that work's carriage
+        if state in running_states:  # a direct Reply never uses the ordinary room message's carriage
             monkeypatch.setattr("ouroboros.owner_relay.carry_row_at_receipt",
-                                lambda *_a, **_k: pytest.fail("a direct Reply is carried to no member at receipt"))
+                                lambda *_a, **_k: pytest.fail("a direct Reply cannot also be an ordinary room delivery"))
         if state == "torn_earlier_row":  # an earlier append to this work tore mid-character
             _mailbox_path(room.root, task["id"]).parent.mkdir(parents=True, exist_ok=True)
             _mailbox_path(room.root, task["id"]).write_bytes(torn)
@@ -564,9 +575,19 @@ class TestOwnerReplyLink:
         else:
             assert not turns  # the append landed, but the sender couldn't know; never answer via a second author
             assert any(f.get("status") == "unconfirmed" and f.get("action") == "mailbox_delivery" for f in room.host.frames)
-        assert "Update the priority?" in _mailbox_path(room.root, watcher.task_id).read_text(encoding="utf-8")
+        (heard,) = map(json.loads, _mailbox_path(room.root, watcher.task_id).read_text(encoding="utf-8").splitlines())
+        assert heard["owner_rows"] == [row] and row["text"] == "Update the priority?"
+        assert heard["host_carried"]["context_only"] is True and not heard.get("work_reply")
         assert not OwnerMailboxPeek(waking_only=True).pending(room.root, watcher.task_id, set(), 1)
         assert not wake_reason(watcher, {"any_mail": True})
+        child = _mailbox_path(room.root, "watching-helper")
+        if state in {"sleeping", "torn_earlier_row"}:  # confirmed delivery, visible in Nova
+            assert heard["host_carried"][PROJECT_REPLY_CONTEXT] is True
+            (carried,) = map(json.loads, child.read_text(encoding="utf-8").splitlines())
+            assert carried["owner_rows"] == [row] and carried["host_carried"] == {"went_to": task["id"]}
+            assert not carried.get("work_reply")
+        else:  # fallback in Main or an unconfirmed write
+            assert PROJECT_REPLY_CONTEXT not in heard["host_carried"] and not child.exists()
 
     @pytest.mark.parametrize("landed", [True, False], ids=["append_landed", "append_lost"])
     def test_an_unconfirmed_addressed_write_is_only_context_elsewhere_and_a_replay_adds_nothing(
@@ -585,16 +606,20 @@ class TestOwnerReplyLink:
         from supervisor import message_bus
 
         other = _project(room.root, "other")
-        running = {tid: {"id": tid, "chat_id": chat} for tid, chat in (
-            ("nova-root", room.nova), ("peer", room.nova), ("main-peer", 1), ("held", room.nova), ("far", other))}
+        running = {tid: {"id": tid, "chat_id": room.nova, "project_id": "nova"}
+                   for tid in ("nova-root", "peer", "held")}
+        running["main-peer"] = {"id": "main-peer", "chat_id": 1}
+        running["far"] = {"id": "far", "chat_id": other, "project_id": "other"}
+        running["chat-only"] = {"id": "chat-only", "chat_id": room.nova}  # same number, no Project admission
         running["held"]["_owner_hold"] = True
-        running["helper"] = {"id": "helper", "chat_id": room.nova, "root_task_id": "nova-root",
-                             "parent_task_id": "nova-root", "delegation_role": "subagent"}
-        asleep = {"id": "asleep", "chat_id": room.nova,
+        for tid, parent in (("helper", "nova-root"), ("peer-helper", "peer"), ("main-helper", "main-peer")):
+            running[tid] = {**running[parent], "id": tid, "root_task_id": parent,
+                            "parent_task_id": parent, "delegation_role": "subagent"}
+        asleep = {"id": "asleep", "chat_id": room.nova, "project_id": "nova",
                   "_budget_pause": {"reason": "sleep", "sleep": {"sleep_id": "s"}}}
         for task in (*running.values(), asleep):
             write_task_result(room.root, task["id"], "running", chat_id=task["chat_id"], title=task["id"],
-                              **{k: v for k, v in task.items() if k in ("root_task_id", "parent_task_id",
+                              **{k: v for k, v in task.items() if k in ("project_id", "root_task_id", "parent_task_id",
                                                                         "delegation_role")})
         turns = []
         ctx = types.SimpleNamespace(DRIVE_ROOT=room.root, PENDING=[asleep],
@@ -635,7 +660,7 @@ class TestOwnerReplyLink:
             assert heard["host_carried"] == {"went_to": "nova-root", "context_only": True,
                                              "delivery_unconfirmed": True}
             assert not OwnerMailboxPeek(waking_only=True).pending(room.root, tid, set(), 1)
-            sleeper = _ctx(room.root, tid, room.nova)
+            sleeper = _ctx(room.root, tid, running[tid]["chat_id"])
             sleeper.task_attempt = 1
             assert not wake_reason(sleeper, {"any_mail": True})
 
@@ -842,17 +867,17 @@ class TestOwnerReplyLink:
         from ouroboros.conversation_lease import open_author_intake
         from ouroboros.task_carrier import LANE_CONVERSATION
 
-        paused = {"id": "nova-root", "chat_id": room.nova, "_owner_hold": True}
+        paused = {"id": "nova-root", "chat_id": room.nova, "project_id": "nova", "_owner_hold": True}
         main_turn = {"id": "main-turn", "chat_id": 1, "_is_direct_chat": True,
                      "execution_owner": {"kind": "direct", "lane": LANE_CONVERSATION},
                      "metadata": {"origin_suppressed": True}}
-        _born_in(room.root, "watching", room.nova)
+        watching = self._nova_observer(room, "watching")
         open_author_intake(room.root, "main-turn", "owner:1", attempt=1)
         turns = []
         ctx = types.SimpleNamespace(
             DRIVE_ROOT=room.root,
             RUNNING={"main-turn": {"task": main_turn, "lane": LANE_CONVERSATION, "reply_expected": True, "attempt": 1},
-                     "watching": {"task": {"id": "watching", "chat_id": room.nova}}},
+                     "watching": {"task": watching}},
             PENDING=[paused],
             handle_chat_direct=lambda *a, **k: turns.append((a, k)),
         )
@@ -898,6 +923,7 @@ class TestOwnerReplyLink:
         _drain_incoming_messages(obs_transcript, queue.Queue(), room.root, "watching", None, set(), obs_ctx)
         assert "the source room handles the answer; context only" in str(obs_transcript)
         assert "in the project room; routed by a head" not in str(obs_transcript)
+        assert not _mailbox_path(room.root, "watching-helper").exists()
 
         # No eligible Main owner turn -> fresh Main decision turn gets minimal routing_contract["work_reply"].
         ctx.RUNNING.pop("main-turn")
@@ -913,22 +939,23 @@ class TestOwnerReplyLink:
             "target": "nova-root", "state": "paused", "rule": FALLBACK_RULE,
             "reader": {"tool": "get_task_result", "arguments": {"task_id": "nova-root", "include_authority": True}},
         }
+        assert not _mailbox_path(room.root, "watching-helper").exists()
 
     def test_project_room_fallback_opens_project_turn_even_with_sole_reader(self, room):
         from ouroboros import server_owner_routing as router
         from ouroboros.conversation_lease import root_intake
-        from ouroboros.owner_mailbox import OwnerMailboxPeek, _mailbox_path
+        from ouroboros.owner_mailbox import PROJECT_REPLY_CONTEXT, OwnerMailboxPeek, _mailbox_path
         from ouroboros.owner_relay import KIND_RELAY, ROUTED_BY_HEAD
 
-        paused = {"id": "nova-root", "chat_id": room.nova, "_owner_hold": True}
+        paused = {"id": "nova-root", "chat_id": room.nova, "project_id": "nova", "_owner_hold": True}
         other = _project(room.root, "other")
-        _born_in(room.root, "proj-reader", room.nova)
+        reader = self._nova_observer(room, "proj-reader")
         _born_in(room.root, "other-reader", other)
         turns = []
         ctx = types.SimpleNamespace(
             DRIVE_ROOT=room.root,
-            RUNNING={"proj-reader": {"task": {"id": "proj-reader", "chat_id": room.nova}},
-                     "other-reader": {"task": {"id": "other-reader", "chat_id": other}}},
+            RUNNING={"proj-reader": {"task": reader},
+                     "other-reader": {"task": {"id": "other-reader", "chat_id": other, "project_id": "other"}}},
             PENDING=[paused],
             handle_chat_direct=lambda *a, **k: turns.append((a, k)),
         )
@@ -945,9 +972,14 @@ class TestOwnerReplyLink:
                                 "arguments": {"task_id": "nova-root", "include_authority": True}}
         proj_entries = [json.loads(line) for line in _mailbox_path(room.root, "proj-reader").read_text(encoding="utf-8").splitlines()]
         assert len(proj_entries) == 1 and proj_entries[0]["kind"] == KIND_RELAY
+        assert proj_entries[0]["owner_rows"] == [row] and not proj_entries[0].get("work_reply")
         assert proj_entries[0]["host_carried"] == {
-            "went_to": ROUTED_BY_HEAD, "handled_by_source_room": True, "context_only": True}
+            "went_to": ROUTED_BY_HEAD, "handled_by_source_room": True, "context_only": True, PROJECT_REPLY_CONTEXT: True}
         assert not OwnerMailboxPeek(waking_only=True).pending(room.root, "proj-reader", set(), 1)
+        child = _mailbox_path(room.root, "proj-reader-helper")
+        (carried,) = map(json.loads, child.read_text(encoding="utf-8").splitlines())
+        assert carried["owner_rows"] == [row] and carried["host_carried"] == {"went_to": ROUTED_BY_HEAD}
+        assert not carried.get("work_reply")
         assert not _mailbox_path(room.root, "other-reader").exists()
 
     def test_unconfirmed_fallback_write_keeps_single_author_while_refusal_before_append_starts_fresh(self, room, monkeypatch):
@@ -1012,6 +1044,7 @@ class TestOwnerReplyLink:
             "context_only": True,
         }
         assert [row["client_message_id"] for row in heard["owner_rows"]] == ["fb-refuse-main"]
+        assert not _mailbox_path(room.root, "watching-helper").exists()
 
 
 class TestDerivedIndex:

@@ -36,6 +36,7 @@ _PRICE_ONLY = {
     "ouroboros.context_review_menu.bounded_review_menu",
     "ouroboros.mermaid_repair._shown",  # reads its done words by their key
     "ouroboros.section_floor.predicted_section",
+    "ouroboros.tool_result_delivery._standin_source_ref",
     "ouroboros.tools.process_facts.check_output_views",
     "ouroboros.tools.review_brief_coupling._diff_page_preview",
     "ouroboros.tools.review_brief_coupling.paged_brief_page",
@@ -587,7 +588,7 @@ _TYPED_IDS = {
     "ouroboros.artifacts.materialize_tool_result_source": ("tool_results", "*-*.txt", "call"),
     "ouroboros.tool_result_delivery._accepted_prefix": ("tool_results", "*-*.txt", "call"),
     "ouroboros.tool_result_delivery._measured_frame": ("tool_results", "*-*.txt", "call"),
-    "ouroboros.tool_result_delivery._measured_frame.render": ("tool_results", "*-*.txt", "call"),
+    "ouroboros.tool_result_delivery._measured_frame.shape": ("tool_results", "*-*.txt", "call"),
 }
 
 # No blanket prefix equivalence: only these existing alternate names can use
@@ -753,7 +754,7 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "*-tool-*-*-*.*": _NATIVE + "_execute_inspection_call",
         "*.producer-*.txt": "tool_result_delivery.prepare_producer_sources",
         "<call>-*.txt": "artifacts.materialize_tool_result_source tool_result_delivery._accepted_prefix "
-                        "tool_result_delivery._measured_frame tool_result_delivery._measured_frame.render",
+                        "tool_result_delivery._measured_frame tool_result_delivery._measured_frame.shape",
         "browser_upload-*.*": "mcp_browser_guard.BrowserGuard._file_intake",
         "commit_review-*.txt": "review_evidence.capture_commit_review_evidence",
         "delegate-wake-*-*.json": "delegate_supervision._render_wake_payload",
