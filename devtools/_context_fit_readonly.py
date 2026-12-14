@@ -1,5 +1,6 @@
 """Read-only adapters for an offline diagnostic, never application store policy."""
 from contextlib import ExitStack, contextmanager, closing
+from contextvars import ContextVar
 import ctypes
 import json
 import os
@@ -56,6 +57,8 @@ def snapshot_root(source, destination):
     No source connection, checkpoint, lock file creation or journal change.
     Retry a changing file set; fail rather than present a torn snapshot as fact.
     """
+    from ouroboros import store
+
     def inputs():
         paths = [source / 'settings.json', source / 'projects.json']
         for directory in ('memory', 'state', 'knowledge', 'skills', 'projects'):
@@ -66,8 +69,14 @@ def snapshot_root(source, destination):
         return sorted(path for path in paths if path.is_file() and not path.name.endswith(('.lock', '.pid')))
     def stamp(paths):
         return [(str(path), path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for path in paths]
+    current_path = store.store_path(source)
     for _attempt in range(3):
         paths = inputs()
+        if current_path not in paths:
+            if store.file_identity(current_path) is not None:
+                raise ValueError('Current task store was not captured; retry on an offline copy')
+            # This copy omits task_results; checking absence in it could hide unimported task facts.
+            store._absent(source, write=False, service=False)
         before = stamp(paths)
         for path in paths:
             if path.is_symlink() or not path.resolve().is_relative_to(source):
@@ -101,7 +110,9 @@ _GUARDED = set()
 
 
 def _check_database(database):
-    database = str(database)
+    database = os.fsdecode(database)
+    if database == ':memory:':  # SQLite's literal in-memory database, not a relative filename
+        return
     try:  # a file URI's path as the platform maps it, as SQLite opens it (Windows: file:///C:/x is C:\x)
         path = Path(url2pathname(urlsplit(database).path) if database.startswith('file:') else database).resolve()
     except (OSError, ValueError):
@@ -137,13 +148,22 @@ sys.addaudithook(_audit)
 
 @contextmanager
 def readonly_inputs(root, *, source_root=None, scratch_root=None):
-    """Use immutable SQLite readers; skip migration, activation and name-lock writes."""
+    """Use immutable SQLite readers in this process; restore adapters and task-room caches on exit.
+
+    This is a standalone diagnostic scope, not a concurrent runtime reader.
+    """
     from ouroboros import config, dialogue_store, store, capability_evidence, usage_store, platform_layer, context_health
-    from ouroboros import settings_integrity, mcp_client, observability
+    from importlib import import_module
+    from ouroboros import settings_integrity, mcp_client, observability, memory_view_job, projects_registry, store_bindings
+    from ouroboros import task_store
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.memory import Memory
     from ouroboros.test_environment import default_temp_parent
     from supervisor import state
+
+    # The dialogue reader can import _owner_chat here. The module also imports open_store by name,
+    # but only the outbound label writer uses that alias; preload it without replacing it.
+    import_module('supervisor.message_origin')
 
     sqlite_connect = sqlite3.connect
     def checked_connect(database, *args, **kwargs):
@@ -170,12 +190,14 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
     def current(data, *, write=False, **kwargs):
         if write:
             raise PermissionError('Diagnostic cannot write current facts')
-        if not store.store_path(data).exists():  # a root without a store reads empty, as the store's own reader answers
+        path = store.store_path(data)
+        if store.file_identity(path) is None:
             from ouroboros import store_empty
+            store._absent(Path(data), write=False, service=False)
             with store_empty.empty_store(store._SCHEMA) as db:
                 yield store.Txn(db, data)
             return
-        with closing(connect(store.store_path(data))) as db:
+        with closing(connect(path)) as db:
             yield store.Txn(db, data)
 
     @contextmanager
@@ -215,7 +237,17 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
             write_blob = observability.write_blob
             for target, name, value in (
                 (sqlite3, 'connect', checked_connect), (sqlite3.dbapi2, 'connect', checked_connect),
-                (store, 'open_store', current), (dialogue_store, 'transaction', dialogue),
+                # Load the consumers before replacing the provider so their by-name imports cannot
+                # retain a diagnostic adapter after exit. Their actual readers still run unchanged.
+                (store, 'open_store', current), (task_store, 'open_store', current),
+                (projects_registry, 'open_store', current),
+                # An offline root can reuse a path and task ids. Apply the usual room resolver to
+                # this capture's own binding projection, lineage and derived room answers.
+                (store_bindings, '_HELD', {}),
+                (store_bindings, '_ONE_READ', ContextVar('offline_bindings_one_read', default=None)),
+                (projects_registry, '_TASK_LINEAGE', {}),
+                (projects_registry, '_ROOM_ANSWERS', {}),
+                (dialogue_store, 'transaction', dialogue),
                 (usage_store, 'read', usage),
                 (ChronicleStore, '_index', chronicle),
                 (ChronicleStore, 'ensure_activated', lambda self, **kw: self.activation()),
@@ -228,6 +260,8 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
                 # destination changes; neither fallback JSON nor diagnostic notices enter P.
                 (observability, 'write_blob', lambda data, payload, **kw: write_blob(scratch, payload, **kw)),
                 (context_health, '_stray_server_note', lambda env: ''),
+                # When report() runs inside a pool worker, its capture job would not inherit these readers.
+                (memory_view_job, 'JOBS_SINCE', None),
                 (capability_evidence, 'canonical_evidence_root', lambda: root),
                 (mcp_client, '_manager', mcp_client.MCPManager()),
             ):

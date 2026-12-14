@@ -7,10 +7,10 @@
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 const RISK = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
-const HOLD = "Nothing is sent there until this key's server identifies itself: let its metadata be read (GET /api/version) or use another key.";
+const HOLD = "Ouroboros rechecks the server before sending a message. If it can't identify the server software, it won't send the message there. If that happens, allow access to GET /api/version or use another connection.";
 const NEEDS = 'A request goes to one only with your consent.';
 const PRIOR = 'This key may send to one: its server is on record answering a request before this check existed.';
-const DRAFT = 'This address has not been checked: what was read at the saved one does not apply here. Test checks it.';
+const DRAFT = "Server details for the saved address don't apply here.";
 const UNREADABLE = 'What earlier checks stored about this address could not be read; its stored facts are unknown until it can be.';
 /** The stored word for a consent explicitly withdrawn where a launch environment holds one; every reader
  *  takes it for no consent (pairs `ouroboros/llm_ollama_guard.py` `CONSENT_REVOKED`). */
@@ -36,7 +36,7 @@ const named = (fact) => Boolean(fact?.checked?.type) && fact.checked.type !== 'u
  * A private key's note: Ollama read at its address (any key's, so it never says whose server it is), what this key's own
  * last check identified, then what follows. `state` names the server as known: `unchecked`, `unconfirmed` (no program
  * named), `identified`, `update` (this check named an Ollama the backend says is too old), `held` (Ollama was seen at the
- * address and this key's server did not identify itself: nothing is sent, whatever is ticked or set up before), `draft`
+ * address; a fresh check that finds no program withholds that request regardless of consent), `draft`
  * (`moved`: the address typed is not the one the facts speak of). '' for a key the check does not concern.
  */
 export function serverNote(entry, { moved = false } = {}) {
@@ -53,13 +53,14 @@ export function serverNote(entry, { moved = false } = {}) {
     const own = last === 'ollama';
     const shown = (row) => (row?.version ? ` ${row.version}` : '');
     const admission = fact.admission || '';
+    const at = `at the last recorded check${day(checked?.observed_at)}`;
     if (own && checked.update_to) {
-        return { state: 'update', admission, text: `Identified as Ollama${shown(checked)} at the last check${day(checked.observed_at)}. It can silently truncate history: update Ollama to ${checked.update_to} or later. Nothing is sent until then.` };
+        return { state: 'update', admission, text: `Identified as Ollama${shown(checked)} ${at}. That version can silently truncate history. If a fresh check still finds an unsupported Ollama version, Ouroboros won't send your message there. If that happens, update Ollama to ${checked.update_to} or later, or use another connection.` };
     }
     const seen = ollama && !own ? `Ollama${shown(ollama)} was seen at this address${day(ollama.observed_at)}.${ollama.update_to
-        ? ` It can silently truncate history until updated to ${ollama.update_to} or later.` : ''}` : '';
-    const type = named(fact) ? `Identified as ${own ? 'Ollama' : last}${shown(checked)} at the last check${day(checked.observed_at)}.`
-        : last ? `Server type not confirmed at the last check${day(checked.observed_at)}.` : '';
+        ? ` That version can silently truncate history; if it is still running here, update Ollama to ${ollama.update_to} or later.` : ''}` : '';
+    const type = named(fact) ? `Identified as ${own ? 'Ollama' : last}${shown(checked)} ${at}.`
+        : last ? `Server type not confirmed ${at}.` : '';
     const next = named(fact) ? '' : ollama ? HOLD
         : admission === 'consent' ? RISK : admission === 'prior' ? `${RISK} ${PRIOR}` : `${RISK} ${NEEDS}`;
     const state = named(fact) ? 'identified' : ollama ? 'held' : last ? 'unconfirmed' : 'unchecked';

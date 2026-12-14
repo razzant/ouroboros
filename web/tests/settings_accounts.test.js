@@ -1068,7 +1068,7 @@ test('a compatible key\'s consent is its own box: it stores the address shown, a
     const stored = () => world.state.values.OUROBOROS_CONNECTIONS[0].continue_unconfirmed;
     assert.equal(box().checked, false);
     assert.match(world.container.textContent, /Continue via the compatible API without confirmation that history is preserved/);
-    assert.match(world.find('[data-connection-unidentified]').textContent, /^Server type not confirmed at the last check.*A request goes to one only with your consent\.$/);
+    assert.match(world.find('[data-connection-unidentified]').textContent, /^Server type not confirmed at the last recorded check.*A request goes to one only with your consent\.$/);
     // Ticked and not saved: Test checks what a save would allow, and nothing is stored.
     await tick(true);
     await press('[data-connection-test]');
@@ -1134,17 +1134,36 @@ test('the consent box is offered only where a consent can matter', async (t) => 
 async function compatiblePage(t, { unidentified, row = { kind: 'openai-compatible', name: 'lab', label: 'Lab', base_url: 'http://lab.lan/v1', api_key: 'sk-lab' } } = {}) {
     const world = server(t, { values: { OUROBOROS_CONNECTIONS: [row] } });
     world.state.unidentified = unidentified;
-    await world.mount(keyPath('openai-compatible', 'lab'));
+    const mounted = await world.mount(keyPath('openai-compatible', 'lab'));
     const press = async (selector) => { await world.container.fire('click', { target: world.find(selector) }); await settle(); };
     const type = async (name, value) => { const input = world.find(`[data-connection-field="${name}"]`); input.value = value; await world.container.fire('input', { target: input }); };
     const tick = async (on) => { world.find('[data-connection-consent]').checked = on; await world.container.fire('input', { target: world.find('[data-connection-consent]') }); };
     const view = () => ({ offered: !world.find('.accounts-key-consent').hidden, why: world.find('.accounts-key-consent').dataset.consentOffer,
         ticked: world.find('[data-connection-consent]').checked, note: world.find('[data-connection-unidentified]'),
         line: world.find('[data-editor-result]') });
-    return { world, press, type, tick, view };
+    return { world, press, type, tick, view, mounted };
 }
 const REFUSAL = (code, error) => ({ ok: false, code, error });
 const NO_PROGRAM = 'The server at http://lab.lan does not show which program it runs, so Ouroboros cannot confirm that it keeps the whole history; nothing was sent.';
+
+test('Ollama Test works twice across reopening: the seen address warns about a future refusal, not either Test', async (t) => {
+    const { world, press, view, mounted } = await compatiblePage(t, { unidentified: {} });
+    world.state.testAnswer = () => {
+        // Test can record an address sighting, without recording a check for the key or changing its settings.
+        world.state.unidentified = { ollama: { type: 'ollama', version: '0.40.16', observed_at: '2026-11-19T10:00:00Z' } };
+        return { ok: true };
+    };
+    await press('[data-connection-test]');
+    assert.equal(view().line.textContent, 'Works');
+    mounted.unmount();
+    await world.mount(keyPath('openai-compatible', 'lab'));
+    const reopened = view().note.textContent;
+    assert.deepEqual([view().note.hidden, view().note.dataset.serverState, view().offered], [false, 'held', false]);
+    await press('[data-connection-test]');
+    assert.deepEqual([view().line.textContent, view().note.textContent, view().offered], ['Works', reopened, false]);
+    assert.equal(world.state.askedTests.length, 2);
+    assert.equal(world.posts().length, 0);
+});
 
 test('a Test that is refused for want of the consent opens its box unticked, even where the saved key knew a program; Test and Save then carry it', async (t) => {
     // The key was identified at its last check; now the server names nothing.
@@ -1207,7 +1226,8 @@ test('a draft whose address is not the saved one leaves the saved facts out, sta
     await type('base_url', 'http://other.lan/v1');
     assert.deepEqual([view().note.dataset.serverState, view().note.dataset.admission, view().ticked, view().offered], ['draft', undefined, false, false],
         'the earlier note is labelled as of the saved address; the consent was not given for this one');
-    assert.match(view().note.textContent, /^This address has not been checked/);
+    const draft = "Server details for the saved address don't apply here.";
+    assert.equal(view().note.textContent, draft);
     await press('[data-connection-test]');
     assert.deepEqual(world.state.askedTests.at(-1).overrides, { base_url: 'http://other.lan/v1', continue_unconfirmed: '' }, 'the draft is tested without the consent the saved address had');
     assert.deepEqual([view().offered, view().why, view().ticked], [true, 'test', false]);
@@ -1215,6 +1235,10 @@ test('a draft whose address is not the saved one leaves the saved facts out, sta
     // Another address typed: what the Test found at the last is gone, and so is the offer.
     await type('base_url', 'https://api.example.com/v1');
     assert.deepEqual([view().offered, view().line.dataset.testCode], [false, undefined]);
+    await type('api_key', 'sk-other-test');
+    world.state.testAnswer = () => ({ ok: true });
+    await press('[data-connection-test]');
+    assert.deepEqual([view().line.textContent, view().note.textContent], ['Works', draft]);
     // The saved address typed back: its facts and its consent stand again.
     await type('base_url', 'http://lab.lan/v1');
     assert.deepEqual([view().note.dataset.serverState, view().ticked, view().offered], ['unconfirmed', true, true]);
@@ -1606,7 +1630,7 @@ test('the wizard\'s provider step renders and collects as before', async (t) => 
 
 test('the wizard\'s compatible rows carry the same consent box: it opens by a Test, rides the Test and the draft, and a new address starts it false', async (t) => {
     const { createConnectionsEditor } = await import('../modules/settings_connections.js');
-    server(t);
+    const world = server(t);
     const element = globalThis.Element;
     globalThis.Element = NodeStub;
     t.after(() => { globalThis.Element = element; });
@@ -1671,7 +1695,22 @@ test('the wizard\'s compatible rows carry the same consent box: it opens by a Te
         const held = mount({ OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1' }, () => REFUSAL(code, 'Ollama 0.12.5 can silently truncate history. Upgrade to 0.12.6 or later.'));
         await held.test(held.row());
         assert.deepEqual([held.view(held.row()).offered, held.view(held.row()).line.dataset.testCode], [false, code]);
+        held.editor.destroy();
     }
+
+    // A later Test that succeeds is shown only as its own result, including after leaving and reopening the step.
+    const address = { OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1' };
+    for (let i = 0; i < 2; i += 1) {
+        const opened = mount(address);
+        const row = opened.row();
+        const before = opened.editor.collect();
+        await opened.test(row);
+        assert.deepEqual([opened.view(row).line.textContent, opened.view(row).offered], ['Works', false]);
+        assert.equal(opened.sent.length, 1);
+        assert.deepEqual(opened.editor.collect(), before, 'testing does not change the draft');
+        opened.editor.destroy();
+    }
+    assert.equal(world.posts().length, 0, 'Setup Test saves nothing');
 
     // A draft that already holds a consent (an install's, or the wizard's own after Back): shown ticked, as loaded; withdrawing is an edit.
     const loaded = mount({ OPENAI_COMPATIBLE_BASE_URL: 'http://lab.lan/v1', OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED: 'http://lab.lan/v1' });

@@ -522,7 +522,7 @@ class LLMClient(
                         target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
                         no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
                         window=configured_window(target), response_format=response_format,
-                        **({"tools_optional": True} if tools_optional else {}))
+                        **({"tools_optional": tools_optional} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)
                 return _one_shot_result(result, tools)
             except OllamaProgramChanged:  # retired: this call continues on /v1 below, its originals as they were

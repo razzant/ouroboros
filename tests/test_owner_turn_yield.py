@@ -731,8 +731,12 @@ def test_a_request_that_gave_way_is_read_again_even_when_its_slot_is_free_at_onc
     server = install_http(_LocalOllama(window=64 if case == "a load it does not fit" else 80_000))
     target, loads = dict(TARGET), []
     send_load = llm_ollama._send_load_sequence
-    monkeypatch.setattr(llm_ollama, "_send_load_sequence", lambda target, requested, window, load: (
-        loads.append(load) or send_load(target, requested, window, load)))
+
+    def observe_load(*args, **kwargs):
+        loads.append(args[3] if len(args) > 3 else kwargs["previous_load"])
+        return send_load(*args, **kwargs)
+
+    monkeypatch.setattr(llm_ollama, "_send_load_sequence", observe_load)
 
     def reply(_body):
         if len(server.posts) == 1:  # the cut, once Ollama loaded the model for this request
@@ -900,12 +904,12 @@ def test_a_refusal_the_server_gave_stays_its_own_when_the_owners_call_arrives_wh
     assert arrived.is_set() and outcome["owner"] == "its slot" and len(chats) == 1
 
 
-def test_a_queued_send_whose_tag_now_selects_a_cloud_model_is_not_cut_for_the_owner(tmp_path, monkeypatch, scope,
-                                                                                   install_http):
-    """Review r6 (Astra; A1 through a wait): a background native Ollama send waits in the local engine's queue, and
-    meanwhile its tag comes to select a cloud model; its own read at its slot (``_native_send``'s ``confirm``) finds
-    it. From that read on it is no local engine's send: a call of a turn the owner awaits on another local model of the
-    same server does not cut it (a cut would send the cloud request twice), and it is sent once and answered."""
+@pytest.mark.parametrize("unconfirmed", [False, True], ids=["cloud-confirmed", "show-unavailable"])
+def test_a_queued_send_without_fresh_locality_is_not_cut_for_the_owner(tmp_path, monkeypatch, scope,
+                                                                    install_http, unconfirmed):
+    """A full-catalogue native Ollama send waits in the local engine's queue, and
+    meanwhile its tag comes to select a cloud model with the old runner still listed. The tag's own read is cloud
+    or unavailable: a call to another local model cannot cut and resend this request."""
     import contextlib
 
     from ouroboros import config, llm_ollama
@@ -915,35 +919,32 @@ def test_a_queued_send_whose_tag_now_selects_a_cloud_model_is_not_cut_for_the_ow
     monkeypatch.setenv("OUROBOROS_MODEL_MAX_CONCURRENCY", "")  # a local engine: one request at a time
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     atomic_write_json(tmp_path / "settings.json", {})
-    monkeypatch.setattr(llm_attempt, "execute_physical_attempt",
-                        functools.partial(ua.execute_physical_attempt, extractor=_extract))
     mc.reset_for_tests()
     local = {"model_info": {"general.architecture": "qwen35", "qwen35.context_length": 131072},
-             "capabilities": ["completion"], "manifests": [{"digest": "sha256:local", "selected": True}]}
-    shown = {"doc": local}
-
-    def ollama(request):
-        document = {"/api/version": {"version": "0.40.16"}, "/api/show": shown["doc"], "/api/ps": {"models": [
-            {"name": "mock-model", "digest": "sha256:runner", "context_length": 80_000}]}}.get(request.url.path)
-        return httpx.Response(200, json=document) if document else httpx.Response(404, json={"error": "not found"})
-
-    install_http(ollama)
+             "capabilities": ["completion", "tools"], "manifests": [{"digest": "sha256:local", "selected": True}]}
+    shown, reads = dict(local), []
     target = dict(TARGET)
-    with httpx.Client() as client:
-        reader = llm_ollama._metadata_reader(client, target)
-        assert llm_ollama._drive(llm_ollama._discover(target), reader)
-        window, load = llm_ollama._drive(llm_ollama._load_window(target, 0, leave=True), reader)
-    _, request = llm_ollama._prepare(target, MESSAGES, TOOLS, "high", 64, "auto", None, False, None, window,
-                                     tools_optional=True)
-    assert "tools_withheld" in target["wire_layout"] and load == 80_000 and mc.stated_local_engine(target)
     sends, held, sending, tried, outcome = [], [], threading.Event(), threading.Event(), {}
     cut = net_transport.SendCut.cut
     monkeypatch.setattr(net_transport.SendCut, "cut", lambda self: (cut(self), tried.set()))
 
-    def physical(load):
-        sends.append((mc.stated_local_engine(target), load))
+    def ollama(request):
+        path = request.url.path
+        digest = shown["manifests"][0]["digest"]
+        if path == "/api/show":
+            reads.append(digest)
+            if unconfirmed and digest == "sha256:cloud":
+                return httpx.Response(503, json={"error": "no statement"})
+            return httpx.Response(200, json=shown)
+        if path == "/api/ps":
+            return httpx.Response(200, json={"models": [
+                {"name": "mock-model", "digest": "sha256:local", "context_length": 80_000}]})
+        if path == "/api/version":
+            return httpx.Response(200, json={"version": "0.40.16"})
+        assert path == "/api/chat" and request.method == "POST"
+        sends.append((mc.stated_local_engine(target), json.loads(request.content)))
         if len(sends) > 1:
-            return "answer"  # sent a second time
+            return httpx.Response(200, json=completed())  # counted if incorrectly sent a second time
         near, far = socket.socketpair()
         held.append(far)
         try:
@@ -953,18 +954,20 @@ def test_a_queued_send_whose_tag_now_selects_a_cloud_model_is_not_cut_for_the_ow
             near.settimeout(30)
             if near.recv(1) == b"":
                 raise ConnectionError("its connection was shut")
-            return "answer"
+            return httpx.Response(200, json=completed())
         finally:
             near.close()
 
     def background():
         try:
             with ua.usage_scope(scope):
-                outcome["background"] = llm_attempt._execute_candidate(
-                    request, llm_ollama._native_send(target, physical, True, 0, window, load, request), None)
+                message, _ = chat(target=target, messages=MESSAGES, tools=TOOLS, tools_optional=True)
+                outcome["background"] = message["content"]
         except BaseException as error:  # the test reads it
             outcome["background"] = error
 
+    install_http(ollama)
+    assert llm_ollama.is_ollama(target, no_proxy=True, before_send=True) and mc.stated_local_engine(target)
     other = {**target, "resolved_model": "another-local-model", "usage_model": "openai-compatible::another",
              "ollama_record": {"protocol": "ollama", "local_model": True}}  # another local model of that server
 
@@ -979,8 +982,9 @@ def test_a_queued_send_whose_tag_now_selects_a_cloud_model_is_not_cut_for_the_ow
         while not list(queue.glob("*/*.ticket")) and time.monotonic() < until:
             time.sleep(0.01)
         assert list(queue.glob("*/*.ticket")), "the background send never waited in line"
-        shown["doc"] = {**local, "remote_host": "https://ollama.com:443", "remote_model": "mock-model",
-                        "manifests": [{"digest": "sha256:cloud", "selected": True}]}
+        assert reads == ["sha256:local"] and not sends  # existing runner's ordinary request needed no extra show
+        shown.update(remote_host="https://ollama.com:443", remote_model="mock-model",
+                     manifests=[{"digest": "sha256:cloud", "selected": True}])
     assert sending.wait(30)
     again = threading.Thread(target=owner_again, name="owner")
     again.start()
@@ -993,9 +997,12 @@ def test_a_queued_send_whose_tag_now_selects_a_cloud_model_is_not_cut_for_the_ow
         again.join(30)
         for sock in held:
             sock.close()
-    assert outcome == {"background": "answer", "owner": "its slot"}, outcome
-    assert sends == [(False, 80_000)], "the cloud request was sent again"
-    assert not any(row.get("settle_reason") == YieldedToOwnerTurn.code for row in attempt_rows_in_start_order(tmp_path))
+    assert outcome == {"background": "391", "owner": "its slot"}, outcome
+    assert reads == ["sha256:local", "sha256:cloud"]
+    [(local_engine, post)] = sends
+    assert not local_engine and post["tools"][0]["function"]["name"] == TOOLS[0]["function"]["name"]
+    [row] = attempt_rows_in_start_order(tmp_path)
+    assert row["state"] == "settled" and row.get("settle_reason") != YieldedToOwnerTurn.code
     mc.reset_for_tests()
 
 
