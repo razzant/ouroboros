@@ -9,7 +9,9 @@ carrier no longer holds writes nothing. A record is saved as ``pending_send`` be
 dormant watcher's idle pass is one ``stat``. A change that leaves its record owed sets it inside its own transaction,
 before the commit, so no crash between the two leaves an owed record behind a clear flag (a change rolled back leaves
 at most a flag the next pass clears). It is cleared only under the database's write lock, which every change also
-takes, so a check that saw an older state can never clear it after a newer change. A Cursor chat holds at most one
+takes, so a check that saw an older state can never clear it after a newer change. A send can have ``begin`` test
+the earlier letters to its chat under that same lock (a Codex thread takes one at a time), so of two processes
+sending at once only one begins. A Cursor chat holds at most one
 hook letter: a second is refused under that lock and a slot is created, never replaced. The hook claims a slot by
 renaming it and writes the claim's facts afterwards, so a letter is taken back only by removing its unclaimed slot
 (``withdraw_cursor``): a claim, whole or still being written, is the chat's and stays as the hook wrote it. Terminal
@@ -27,6 +29,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
 
+from . import common as c
+
 PENDING_SEND, WAITING, POSTING, REPLIED, FAILED, EXPIRED, UNKNOWN = (
     "pending_send", "waiting_reply", "reply_to_post", "replied", "failed", "expired", "unknown")
 ACTIVE = frozenset({WAITING, POSTING})  # a carrier still owes these a check or a room delivery
@@ -41,6 +45,19 @@ _NOTICE = ("CREATE TABLE IF NOT EXISTS notice (key TEXT PRIMARY KEY, due REAL NO
            " data TEXT NOT NULL)")
 ACTIVE_SQL = "SELECT data FROM corr WHERE state IN (?, ?) ORDER BY updated"
 PENDING_SQL = "SELECT data FROM corr WHERE state = ?"
+_CHAT_KEYS = "json_extract(data, '$.program'), json_extract(data, '$.session_id')"
+_CHAT = "(" + _CHAT_KEYS + ") = (?, ?)"
+_HOLD = (f"(state IN ('{PENDING_SEND}', '{UNKNOWN}') OR json_extract(data, '$.transport_status') "
+         f"IN ('{c.QUEUED_NEXT_TURN}', '{c.SENT_UNCONFIRMED}')) "
+         "AND NOT COALESCE(json_extract(data, '$.pre_send_watermark.took'), 0) "
+         "AND NOT COALESCE(json_extract(data, '$.queue_observation.took'), 0)")
+_HOLDER_INDEX = f"CREATE INDEX IF NOT EXISTS corr_holders ON corr ({_CHAT_KEYS}, updated) WHERE {_HOLD}"
+_ROOM_REF = "'corr_id', corr_id, 'return_to', json_extract(data, '$.return_to')"
+_HOLDERS = f"FROM corr WHERE {_CHAT} AND {_HOLD} ORDER BY updated"
+HOLDERS_SQL = (f"SELECT json_object({_ROOM_REF}, 'state', state, 'pre_send_watermark', "
+               "json_extract(data, '$.pre_send_watermark'), 'queue_observation', "
+               f"json_extract(data, '$.queue_observation')) {_HOLDERS} LIMIT ?")
+FIRST_HOLDER_SQL = f"SELECT json_object({_ROOM_REF}) {_HOLDERS} LIMIT 1"
 
 
 def now_iso() -> str:
@@ -66,6 +83,7 @@ class Outbox:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(_SCHEMA)
         conn.execute(_INDEX)
+        conn.execute(_HOLDER_INDEX)
         conn.execute(_NOTICE)
         return conn
 
@@ -80,13 +98,19 @@ class Outbox:
         found = self._rows("SELECT data FROM corr WHERE corr_id = ?", (str(corr_id or ""),))
         return found[0] if found else None
 
-    def begin(self, **fields: Any) -> dict:
-        """The ``pending_send`` record, carried by the sender, durable before the transport is called."""
+    def begin(self, *, check_queue: bool = False, **fields: Any) -> dict:
+        """Save ``pending_send`` before a transport is called. For Codex, check the earlier possible holder and
+        insert under one write lock: of two senders to that thread only one begins."""
         record = {"corr_id": fields.pop("corr_id", None) or new_corr_id(), **fields, "state": PENDING_SEND,
                   "carrier": "inline", "created_at": now_iso(), "created": time.time()}
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if check_queue:
+                held = conn.execute(FIRST_HOLDER_SQL, ("codex", record.get("session_id"))).fetchone()
+                if held:
+                    conn.execute("ROLLBACK")
+                    return json.loads(held[0])
             conn.execute("INSERT INTO corr VALUES (?, ?, ?, ?, ?)", (record["corr_id"], PENDING_SEND, "inline",
                                                                     time.time(), json.dumps(record, ensure_ascii=False)))
             self.flag.touch()  # owed before it commits: a crash right after the commit still leaves the watcher awake
@@ -132,6 +156,22 @@ class Outbox:
 
     def active(self) -> list[dict]:
         return self._rows(ACTIVE_SQL, tuple(ACTIVE))
+
+    def queue_holders(self, session_id: str, limit: int) -> list[dict]:
+        """At most this many possible holders of a Codex thread, without their answers."""
+        return self._rows(HOLDERS_SQL, ("codex", session_id, limit))
+
+    def advance_queue(self, corr_id: str, prior: Optional[dict], mark: dict) -> None:
+        """Compare-and-set only the separate queue observation. Never change the watcher's cursor, the record's
+        outcome, or ``updated`` (and never recreate a pruned record)."""
+        conn = self._connect()
+        try:
+            conn.execute("UPDATE corr SET data = json_set(data, '$.queue_observation', json(?)) "
+                         "WHERE corr_id = ? AND state != ? AND json_extract(data, '$.queue_observation') IS json(?)",
+                         (json.dumps(mark, ensure_ascii=False), corr_id, PENDING_SEND,
+                          json.dumps(prior, ensure_ascii=False) if prior is not None else None))
+        finally:
+            conn.close()
 
     def pending(self) -> list[dict]:
         return self._rows(PENDING_SQL, (PENDING_SEND,))

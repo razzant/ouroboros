@@ -9,6 +9,7 @@ import collections
 import multiprocessing
 import os
 import pathlib
+import sys
 import types
 import uuid
 
@@ -67,6 +68,24 @@ def note_child(process, positional, kwargs) -> None:
         len(positional) > 6 or kwargs.get("start_new_session") or kwargs.get("preexec_fn")
         or kwargs.get("process_group") is not None
         or int(kwargs.get("creationflags") or 0) & 0x208)))  # CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS
+
+
+def retry_windows_jobs(children, interval: slice) -> None:
+    """Take one fresh idle sample of each eligible Job, without signalling or waiting."""
+    shell = sys.modules.get("ouroboros.tools.shell_process")
+    if shell is None:
+        return
+    for proc, _detached in children[interval]:
+        if type(proc) is not shell._ContainedPopen:
+            continue
+        held = vars(proc)
+        if (held.get("_ouroboros_containment_attempted") is True
+                and held.get("_ouroboros_job") is not None
+                and type(proc.returncode) is int
+                and held.get("_ouroboros_retirement_pending") is True
+                and not held.get("_ouroboros_tree_settled")
+                and proc in shell._active_subprocesses):
+            shell.retire_tracked(proc, killed=False)
 
 
 def _processes_gone() -> bool:

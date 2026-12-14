@@ -63,7 +63,7 @@ from ouroboros.review_session_custody import (
     recover_review_start,
     recorded_review_shape,
     review_recovery_facts, continuation_send_admitted, rejoin_recorded_review,
-    continuation_send_source, refuse_budget_pausing_send, continuation_held,
+    continuation_send_source, refuse_budget_pausing_send, paused_review_launch, prepare_live_review_reader,
     join_recorded_review_continuation, stopped_review_failure, full_session_answer,
 )
 from ouroboros.review_session_preparation import (
@@ -112,7 +112,7 @@ class ReviewRouteUnavailable(RuntimeError):
 
     A missing route fails loudly on its own slot; it never falls back to another
     route, model, or profile. ``code`` is the machine-readable refusal vocabulary
-    (a ``route_health`` reason or a site code); "" is an uncoded raise. ``held_before_send``: a temporary pause refused
+    (a ``route_health`` reason or a site code); "" is an uncoded raise. ``held_before_send``: a control or source check refused
     a selected continuation whose START is durably never handed off (``never_handed_off``), so its token keeps the fate
     it had (``review_custody``).
     """
@@ -308,6 +308,7 @@ class ReviewAssignment:
     # Canonical/budget drive for delegated custody; the API route never reads it.
     custody_root: Any = None
     dispatch_stamp: Any = None
+    review_record_id: str = ""  # only an exact rejoin; not part of the wire or operation identity
 
     @property
     def route(self) -> ReviewRouteKind:
@@ -662,6 +663,7 @@ class SessionInvocation:
     checking_source: Optional[Dict[str, Any]] = None
     answer_binding: Optional[Dict[str, Any]] = None
     first_send_only: bool = False
+    review_record_id: str = ""
 
 
 def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, Any],
@@ -728,15 +730,14 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             seat_engine, gateway = seat_gateway(record, root, custody_root=custody_drive)  # the recorded engine first reads what it accepted (#3138)
             run_id, started_custody, generation_end = rejoin_recorded_review(invocation, custody_drive, gateway, record, run_id, started_custody)
         else:
-            route = session_route if session_route is not None else review_session_route()
-            if route is None:
+            if (route := session_route if session_route is not None else review_session_route()) is None:
                 raise ReviewRouteUnavailable(
                     f"delegated review session has no configured session route ({REVIEW_SESSION_ROUTE_ENV} / "
                     "OUROBOROS_SUBAGENT_HARNESS are empty or `off`)", code="session_route_unconfigured")
-        if invocation.reconcile_only and not recovering:
-            raise ReviewRouteUnavailable("the exact delegated review invocation is no longer available for "
-                "reconciliation; refusing to start a second paid run", code="review_custody_lost")
-        seat_engine, gateway = (seat_engine, gateway) if recovering else seat_gateway(None, root, getattr(route, "engine", ""), custody_drive)  # else the route's
+            if invocation.reconcile_only:
+                raise ReviewRouteUnavailable("the exact delegated review invocation is no longer available for "
+                                             "reconciliation; refusing to start a second paid run", code="review_custody_lost")
+            seat_engine, gateway = seat_gateway(None, root, getattr(route, "engine", ""), custody_drive)
         if recovering and not run_id and (unproven := custody.replay_store_unproven(record, getattr(gateway, "store_identity", ""))):
             raise ReviewRouteUnavailable(f"{unproven}; the review start was not re-sent", code="invocation_store_unproven")
         if use_thread and shape.investigation and not run_id:
@@ -782,9 +783,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 input_limit=(getattr(gateway, "ask_input_limits", lambda: {})() or {}).get(route.route_id),
                 source_root=custody_drive, delivery_facts=delivery_facts, gateway=gateway)
         if not run_id:
-            author = continuation_send_source(invocation)  # a selected continuation answers to its deciding task
-            refuse_budget_pausing_send(invocation, author.task_id if author is not None else task_id, generation_end,
-                                       run_request, str(route.model or ""), custody_drive)
+            launch_source = (author := continuation_send_source(invocation)) or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
+            refuse_budget_pausing_send(invocation, launch_source.task_id, generation_end, custody_drive)
             if (not recovering and invocation.owner_deadline_at and owner_deadline_exhausted(
                 deadline_at=invocation.owner_deadline_at, reserve_sec=get_finalization_grace_sec())):
                 raise _deadline_exhausted_error()
@@ -807,7 +807,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 raise ReviewRouteUnavailable(f"{exc}; the delegated review session was NOT started",
                                              code="billing_authority_unavailable") from exc
             except BaseException as exc:  # an ambiguous write can be replayed; a registry refusal preceded the write
-                if getattr(exc, "registration_claim_refused", False):
+                if isinstance(exc, OwnerPauseRefused) or getattr(exc, "registration_claim_refused", False):
                     raise
                 unrequested = False
                 invoke_review_paid_stamp(invocation.dispatch_stamp)
@@ -822,10 +822,12 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             checkpoint_pending_invocation(
                 checkpoint=invocation.pending_invocation_checkpoint, invocation_id=invocation_id,
                 state=state, on_failure=lambda: None)  # The outer boundary owns cleanup.
+            prepare_live_review_reader(invocation, custody_drive, record, launch_source)
 
             def submit():
                 nonlocal start_attempted
-                continuation_send_admitted(invocation, generation_end, run_request, str(route.model or ""), custody_drive)
+                continuation_send_admitted(invocation, generation_end, custody_drive,
+                    replay_source=launch_source if recovering and author is None else None)
                 start_attempted = True  # Admission and preparation are not a POST.
                 if use_thread:
                     from ouroboros.review_thread_continuity import start_review_thread_turn
@@ -833,11 +835,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 return gateway.start_run(run_request, idempotency_key=invocation_id, **(
                     {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
             try:
-                launch_source = author or SimpleNamespace(drive_root=custody_drive, task_id=task_id, root_task_id=root_task_id)
                 handle = run_operation(launch_source, submit)
-            except OwnerPauseRefused as exc:  # the launch fence, before any POST
-                raise ReviewRouteUnavailable("New delegated review start is fenced.", code=getattr(exc, "code", str(exc)),
-                    held_before_send=exc.held and continuation_held(custody_drive, invocation, generation_end, run_request, str(route.model or ""))) from exc
             except ClaudexorUnavailable as exc:
                 if (remote_unrun := getattr(gateway, "stages_workspace", False) and start_proven_unrun(exc, recovering=recovering)):
                     raise
@@ -939,8 +937,10 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             "applied_access": str(summary.get("effectiveAccess") or ""),
             "requested_access": shape.access, "checking_evidence": checking.get("evidence") or {},
         }
-    except BaseException as exc:
+    except BaseException as failure:
         registry_preparation.close()
+        exc = (paused_review_launch(failure, custody_drive, invocation, generation_end, recovering=recovering)
+               if isinstance(failure, OwnerPauseRefused) and not (start_attempted or run_id) else failure)
         if start_attempted:
             exc.delegated_start_attempted = True
         if unrequested:  # fresh preparation only: no paid stamp or START_REQUESTED write
@@ -969,6 +969,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 exc.delegated_usage["review_continuations"] = continuations
         if checking.get("evidence"):
             exc.checking_evidence = checking["evidence"]
+        if exc is not failure:
+            raise exc from failure
         raise
     finally:
         if gateway is not None:
@@ -1376,6 +1378,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                                 if request.surface == "multi_model_review" else None),
                 first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
                                  or (self._first_send_only and not self._handoff_entered)),
+                review_record_id=self.assignment.review_record_id,
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:

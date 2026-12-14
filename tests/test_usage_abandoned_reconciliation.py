@@ -29,8 +29,8 @@ def env(tmp_path, monkeypatch):
     original_lock = usage._locked
 
     @contextmanager
-    def locked(root):
-        with original_lock(root) as heartbeat:
+    def locked(root, **kwargs):
+        with original_lock(root, **kwargs) as heartbeat:
             depth[0] += 1
             try:
                 yield heartbeat

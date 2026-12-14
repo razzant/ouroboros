@@ -861,6 +861,8 @@ async def api_tasks_list(request: Request) -> JSONResponse:
         payload = await asyncio.to_thread(_tasks_list_payload, drive_root, wanted, limit, queue_only)
     except StoreMigrating:
         return json_error("the task store is importing; retry shortly", 503, reason_code="migrating")
+    except StoreError:
+        return json_error("task results are unavailable", 503)
     return UTF8JSONResponse(payload)
 
 

@@ -367,12 +367,12 @@ def owner_row_receipt(role, client_message_id, annotations, chat_id=None, addres
     return InferredPlacement(view) if isinstance(annotation, InferredPlacement) else view
 
 
-def _placed_annotations(root, *, by_token=False, message_ids=None, weak_readers=()):
+def _placed_annotations(root, *, by_token=False, message_ids=None, weak_readers=(), placement_gaps=None):
     index = _annotation_index(pathlib.Path(root) / "logs" / _ANNOTATIONS_NAME, by_token=by_token, message_ids=message_ids)
-    return _place_annotation_index(root, index, weak_readers=weak_readers)
+    return _place_annotation_index(root, index, weak_readers=weak_readers, placement_gaps=placement_gaps)
 
 
-def _place_annotation_index(root, index, *, weak_readers=()):
+def _place_annotation_index(root, index, *, weak_readers=(), placement_gaps=None):
     """Place a copied index in one lookup, preserving append order and stated unplacement."""
     from ouroboros.dialogue_store import annotation_sources
     from ouroboros.store import StoreError
@@ -380,8 +380,10 @@ def _place_annotation_index(root, index, *, weak_readers=()):
     weak = {key[1] for key in index if key[-1] == ""}  # omitted keys only: a stated-unplaced key is ``None``
     weak.update(weak_readers)
     try:
-        legacy = annotation_sources(root, weak) if index else {}
-    except (OSError, StoreError):
+        legacy = annotation_sources(root, weak) if index and weak else {}
+    except (OSError, StoreError) as exc:
+        if placement_gaps is not None:
+            placement_gaps.append({"kind": "annotation_placement_unavailable", "detail": type(exc).__name__})
         legacy = {}
     placed = {}
     for (room, message, *token, address), row in index.items():
@@ -413,9 +415,9 @@ def message_receipts(root, sources):
     return [(key[1], row) for key, row in placed.items() if key[:3] in requested]
 
 
-def addressed_chat_annotations(root, *, by_token=False, message_ids=None):
-    """Only receipts a physical owner row can wear."""
-    placed, _ = _placed_annotations(root, by_token=by_token, message_ids=message_ids)
+def addressed_chat_annotations(root, *, by_token=False, message_ids=None, placement_gaps=None):
+    """Only receipts a physical owner row can wear. Append any legacy lookup failure to ``placement_gaps``."""
+    placed, _ = _placed_annotations(root, by_token=by_token, message_ids=message_ids, placement_gaps=placement_gaps)
     return {key: row for key, row in placed.items() if key[2]}
 
 

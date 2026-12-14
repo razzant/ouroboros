@@ -124,6 +124,10 @@ def test_once_schedule_refused_by_the_consciousness_door_waits_on_the_row(tmp_pa
     a refusal that can last hours) must not re-fire on every supervisor pass: the row waits
     with the typed reason until the alarm floor passes; no failed root, run point unchanged."""
     import datetime
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from supervisor import queue_schedules, schedule_occurrence, schedule_time
 
     queue, pending = _queue(tmp_path)
     monkeypatch.setenv("OUROBOROS_BG_WAKEUP_MIN", "900")
@@ -142,14 +146,42 @@ def test_once_schedule_refused_by_the_consciousness_door_waits_on_the_row(tmp_pa
             "_admission_detail": "$20.00 of $20.00 spent in the last 24 h"})
     before = datetime.datetime.now(datetime.timezone.utc)
     queue.check_scheduled_tasks()
-    queue.check_scheduled_tasks()  # the very next pass: still waiting
-    assert len(fires) == 1 and pending == []
     record = queue.list_scheduled_tasks(tmp_path)["tasks"][0]
+    retry_at = datetime.datetime.fromisoformat(record["hold"]["retry_after"])
+    instant = retry_at - datetime.timedelta(seconds=1)
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz):
+            return instant.astimezone(tz)
+
+    fake = SimpleNamespace(datetime=Clock, timezone=UTC, timedelta=datetime.timedelta)
+    monkeypatch.setattr(queue_schedules, "datetime", fake)
+    monkeypatch.setattr(schedule_occurrence, "datetime", fake)
+    transaction, locks = queue_schedules.schedule_transaction, []
+
+    @contextmanager
+    def counted(*args, **kwargs):
+        with transaction(*args, **kwargs):
+            locks.append(queue._queue_lock._is_owned())
+            yield
+
+    monkeypatch.setattr(queue_schedules, "schedule_transaction", counted)
+    queue.check_scheduled_tasks()  # observation pass, still waiting and no Q needed
+    assert locks == []
+    assert len(fires) == 1 and pending == []
+    assert queue.list_scheduled_tasks(tmp_path)["tasks"] == [record]
     assert record["enabled"] is True and not record.get("completed_at")
     assert record["trigger"]["run_at"] == "2000-01-01T00:00:00+00:00"
     assert record["hold"]["reason"] == "consciousness_allowance_exhausted"
     assert "$20.00" in record["hold"]["detail"]
-    assert datetime.datetime.fromisoformat(record["hold"]["retry_after"]) >= before + datetime.timedelta(seconds=890)
+    assert retry_at >= before + datetime.timedelta(seconds=890)
+    assert not schedule_time.pass_due(tmp_path, instant.timestamp())
+    assert schedule_time.pass_due(tmp_path, retry_at.timestamp())
+    # The now-due admission rechecks the still-refusing door with the same task id.
+    instant = retry_at
+    queue.check_scheduled_tasks()
+    assert not pending and len(fires) == 2 and fires[0] == fires[1]
 
 
 def test_re_enabled_completed_once_never_refires(tmp_path):

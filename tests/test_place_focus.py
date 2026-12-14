@@ -1730,46 +1730,90 @@ def test_a_routed_focus_says_why_on_every_root_child_and_continue_that_inherits_
     assert "routed" not in plain["focus"] and "routed" not in place_origin(plain)
 
 
-def test_a_place_focus_keeps_its_inherited_silence_when_its_human_writes(focus, monkeypatch):
+def test_a_place_focus_keeps_its_inherited_silence_when_its_human_writes(focus, monkeypatch, tmp_path_factory):
     """A place-bound run's final is speech to its place, not a message to its human: a focus turn that selected silence,
     met the one-shot facts and then read its human's words keeps the silence its prose inherits (outcome "silent"), as
-    on the base; only a run with no place binding turns that prose into a visible answer (``loop_delivery``)."""
+    on the base; only a run with no place binding turns that prose into a visible answer (``loop_delivery``).
+
+    #5157: the words join the hold of that very selection, the pre-delivery notice of its one unexamined write, under
+    conditions this test sets before the task reads them: its own user-files home and Deliverables beside the drive,
+    Act, review Off and no time budget."""
     import queue
 
     import ouroboros.loop as loop
+    from ouroboros import loop_delivery
+    from ouroboros.config import explicit_execution_timeout_sec, get_task_review_mode
+    from ouroboros.deadline_utils import review_deadline_reserve_exhausted
+    from ouroboros.outcomes import result_unexamined, reviewable_effect_projection
     from ouroboros.owner_mailbox import write_owner_message
     from ouroboros.presence_runner import build_presence_result_event
     from ouroboros.tools.registry import ToolRegistry
     from tests.test_finish_silent_wake import call, finish
 
+    home = tmp_path_factory.mktemp("user_files")  # beside tmp_path, which is the focus's drive and repo
+    for key, value in {"OUROBOROS_USER_FILES_ROOT": str(home), "OUROBOROS_DELIVERABLES_ROOT": str(home / "Deliverables"),
+                       "OUROBOROS_CONSCIOUSNESS_AUTONOMY": "act", "OUROBOROS_TASK_REVIEW_MODE": "off"}.items():
+        monkeypatch.setenv(key, value)
     root = focus[0]
     task = task_for(focus)
+    meta, contract = task["metadata"], task["task_contract"]
     registry = ToolRegistry(repo_dir=root, drive_root=root)
-    registry._ctx.task_metadata, registry._ctx.task_contract = task["metadata"], task["task_contract"]
+    registry._ctx.task_metadata, registry._ctx.task_contract = meta, contract
     registry._ctx.is_direct_chat = True
-    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    assert (meta["consciousness_autonomy"], get_task_review_mode()) == ("act", "off")
+    assert not any(part.get("deadline_at") for part in (task, meta, contract)) and explicit_execution_timeout_sec(task) is None
+    assert review_deadline_reserve_exhausted(registry._ctx) is None, "a time budget would skip the notice"
     monkeypatch.setattr("ouroboros.presence_context.confirmed_delivery_receipts", lambda _ctx: frozenset())
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_kw: (True, ""))
-    actual, steered = loop._maybe_inject_finalization_nudges, []
+    words, notice = "What about the appendix?", ("selection", "finalization_nudge", "pre_delivery_notice")
+    observed, inputs, holds, steered = loop_delivery.observe_completion_hold, [], [], []
 
-    def steer(*args, **kwargs):
-        held = actual(*args, **kwargs)
-        if held and not steered:
-            steered.append(write_owner_message(root, "What about the appendix?", task["id"], msg_id="m3"))
-        return held
-    monkeypatch.setattr(loop, "_maybe_inject_finalization_nudges", steer)
+    def observe(tools, ctx, origin, reason, subreason=""):
+        observed(tools, ctx, origin, reason, subreason)
+        facts = getattr(ctx, "llm_trace", None) or {}
+        hold = {"hold": (origin, reason, subreason), "calls": len(inputs),
+                "quiet": getattr(getattr(tools._ctx, "_delivery_candidate", None), "quiet", None),
+                "noticed": getattr(tools._ctx, "_pre_delivery_noticed", False), "unexamined": result_unexamined(facts),
+                "effects": [(effect["tool"], effect["args"].get("root")) for effect in reviewable_effect_projection(facts)]}
+        holds.append(hold)
+        # The notice's own latch: a changed skill's note holds under the same cause without it (``loop_nudges``).
+        if not steered and (hold["hold"], hold["quiet"], hold["noticed"]) == (notice, True, True):
+            # Keep the text this gate actually injected, without betting on its wording or position on the wire.
+            earlier = [row.get("content") for row in json.loads(inputs[-1]) if row.get("role") == "user"]
+            hold["reminder"], = [row["content"] for row in ctx.messages if row.get("role") == "user"
+                                 and isinstance(row.get("content"), str) and row["content"].startswith("[SYSTEM REMINDER]\n")
+                                 and row["content"] not in earlier]
+            write_owner_message(root, words, task["id"], msg_id="m3")
+            steered.append(hold)
+    monkeypatch.setattr(loop_delivery, "observe_completion_hold", observe)
     responses = iter([call("write_file", {"path": "report.md", "content": "Report", "root": "user_files"}),
                       finish("INTERNAL: a private note.", silent=True),
                       {"role": "assistant", "content": "The appendix is attached."},
                       finish("Fallback."), finish("Fallback.")])
-    monkeypatch.setattr(loop, "call_llm_with_retry", lambda *_a, **_kw: (next(responses), 0.0))
-    text, usage, _trace = loop.run_llm_loop([{"role": "user", "content": "Hello"}], registry,
-                                            SimpleNamespace(default_model=lambda: "test-model"), root / "logs",
-                                            lambda *_a, **_k: None, queue.Queue(), task_id=task["id"], drive_root=root)
+
+    def respond(_llm, messages, *_a, **_kw):
+        inputs.append(json.dumps(messages, default=str))
+        return next(responses), 0.0
+    monkeypatch.setattr(loop, "call_llm_with_retry", respond)
+    text, usage, trace = loop.run_llm_loop([{"role": "user", "content": "Hello"}], registry,
+                                           SimpleNamespace(default_model=lambda: "test-model"), root / "logs",
+                                           lambda *_a, **_k: None, queue.Queue(), task_id=task["id"], drive_root=root)
     result = build_presence_result_event(task, text, registry._ctx, terminal_origin=usage.get("terminal_origin"),
                                          silent=usage.get("wake_silent") is True)
-    assert steered, "my human wrote while the facts held the silent selection"
+    writes = [(row.get("is_error"), (row.get("args") or {}).get("root"))
+              for row in trace.get("tool_calls") or [] if row.get("tool") == "write_file"]
+    assert writes == [(False, "user_files")], writes
+    assert (home / "Deliverables" / "report.md").read_text(encoding="utf-8") == "Report"
+    assert steered, f"my human wrote while the facts held the silent selection; holds: {holds}"
+    [hold] = steered
+    assert (hold["calls"], hold["unexamined"], hold["effects"]) == (2, True, [("write_file", "user_files")]), hold
+    assert len(inputs) > hold["calls"], "the hold requested another model round"
+    next_words = [row["content"] for row in json.loads(inputs[hold["calls"]])
+                  if row.get("role") == "user" and isinstance(row.get("content"), str)]
+    assert any(words in text for text in next_words), "my human's words reached the next round"
+    assert any(hold["reminder"] in text for text in next_words), "the same round received the hold's notice"
     assert usage.get("wake_silent") is True and result.get("outcome") == "silent", result
+    assert result["text"] == result["message"] == "", "neither reply is published to the place"
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["model_final", "failed_or_forced"])

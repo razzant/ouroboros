@@ -17,7 +17,7 @@ import threading
 from typing import Callable, Optional
 
 from . import common as c
-from . import connect
+from . import codex, connect
 from .authority import _over
 from .store import REPLIED
 
@@ -32,10 +32,22 @@ class Notices:
         """The watcher's pass, then one attempt at each owed line that is due. A kept answer's pointer writes how it
         ended into its letter's record."""
         waiting = super().watch_once(live)
+        if _over(live) or not self._host_ok():
+            return waiting
         for row in self.outbox.due_notices():
+            if _over(live) or not self._host_ok():
+                break
+            corr_id = row.get("corr_id")
+            if corr_id and row["key"] == f"peer-reply:{corr_id}":
+                record = self.outbox.get(corr_id)
+                if not (record and record.get("reply_text")) or codex.unproved(record):
+                    if not self._host_ok() or _over(live):
+                        break
+                    self.outbox.end_notice(row["key"])
+                    continue
             done, why = self._post(row, live)
-            if done is not None and row.get("corr_id"):
-                self.outbox.transition(row["corr_id"], states={REPLIED},
+            if done is not None and corr_id:
+                self.outbox.transition(corr_id, states={REPLIED},
                                        pointer="noted" if done else f"not noted: {why}")
         return waiting
 

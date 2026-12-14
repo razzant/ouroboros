@@ -12,7 +12,7 @@ import { connectionLabel, routeConnectionId } from './connection_labels.js';
 import { fitText, fullText } from './text_fit.js';
 import { delegatedActivityBodyHtml, delegatedHeadline, delegatedLineView } from './delegated_activity.js';
 import { REUSABLE_TASK_IDS } from './task_control_menu.js';
-import { ownLiveDetail, paintLiveDetail, resetChildStart } from './task_phase_chip.js';
+import { mappedRuns, ownLiveDetail, paintLiveDetail, resetChildStart } from './task_phase_chip.js';
 import { fmt, tr } from './i18n.js';
 import { retriedOnStandardWords, signalStandardRetry, standardRetryStands, takeExecution } from './standard_retry.js';
 import { receiptWords } from './processing_choice.js';
@@ -1434,11 +1434,15 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     const { toolCalls: count = record.toolCalls, toolErrors = record.toolErrors } = record.attemptMetrics || record;
     const toolCalls = Number.isInteger(count) ? `${count} tool ${count === 1 ? 'call' : 'calls'}` : '';
     const rounds = Number.isInteger(record.rounds) && record.rounds >= 0 ? `${record.rounds} round${record.rounds === 1 ? '' : 's'}` : '';
-    const cost = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
+    const spent = (record.costMeta && Array.isArray(record.costMeta.meta)) ? record.costMeta.meta : [];
     // A Main portal is the collapsed form of a work that lives in its Project room: tool calls ·
     // cost · updated, plus the facts that change what the owner may trust. Executor, model and
     // effort details stay on the room's card.
     const portal = record.root?.dataset?.portal === '1';
+    // A root whose subagent map stands open beside it (task_map.js) says its money in its Details, by its explanation.
+    const mapped = !portal && /^(fork|team)$/.test(record.root?.dataset?.taskMap || ''), cost = mapped ? [] : spent;
+    // Its external runs, which its chip's line leaves to the map meanwhile, said here while its chip confirms its work.
+    const external = (record.runsSaid = mapped ? mappedRuns(record) : '');
     const clock = clockLabel(record);
     // A root card's clock moves whole to its head; a portal and a child keep it last on this line.
     const headClock = ordinaryRoot(record);
@@ -1490,6 +1494,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
                 ? `<span class="chat-live-meta-text chat-live-meta-error">${escapeHtml(`${toolErrors} error${toolErrors === 1 ? '' : 's'}`)}</span>` : '',
             ...[
                 Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
+                external,
                 !supervision && count > 0 ? toolCalls : '',
                 ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
                 ...cost,
@@ -1527,6 +1532,7 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         // success and no charge: the provider refused the requested tier before generation and the call ran again on Standard.
         [tr('task.fact.retried', 'Retry'), retried ? escapeHtml(tr('task.fact.retried_standard',
             'A call in this work (possibly a web search) was retried on Standard after the provider refused the requested tier before generation.')) : ''],
+        ...(mapped && spent.length ? [[tr('task.fact.cost', 'Cost'), escapeHtml(spent.join(META_PART_SEPARATOR))]] : []),
         ...(record.costBreakdownRows || []),  // a root's detail: where its money and work went
     ]);
     const detailChanged = paintLiveDetail(record, 'liveCostDetail', String(record.costMeta?.detail || ''));

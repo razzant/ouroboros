@@ -58,7 +58,7 @@ export function statusMarkHtml(extraClass = '', view = null) {
 }
 
 /** Paint `view` ({ shape, hue }) on a mark; a mark already showing it is not rewritten. Returns whether it changed.
- *  `stands`: the node stands for a member even at rest (the subagent map's bead, task_map.js), so no shape hides it. */
+ *  `stands`: the node stands for a member even at rest (a bud on the subagent map, task_map.js), so no shape hides it. */
 export function paintStatusMark(node, view = {}, { stands = false } = {}) {
     if (!node) return false;
     const shape = MARK_SHAPES.includes(view.shape) ? view.shape : 'none';

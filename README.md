@@ -116,6 +116,12 @@ The technical report, [Ouroboros: A Self-Developing Frontier Coding Agent with R
 
 [Talk in Russian](https://www.youtube.com/watch?v=8IWLBsQU7qE&t=4881s): an introduction to Ouroboros and its agent architecture at Practical ML Conf 2026.
 
+On [FrontierHarness Eval v1.1](https://ouroboros-agent.ai/benchmarks/frontierharness/), which runs every harness on the same five open models, Ouroboros ranks first of 23 harnesses: 63.79% of tasks passed at $0.77 per task, against 58.87% at $0.92 for Claude Code (self-reported, December 2026, with [every trace public](https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1)).
+
+<p align="center">
+  <a href="https://ouroboros-agent.ai/benchmarks/frontierharness/"><img src="assets/bench-frontierharness.png" width="760" alt="FrontierHarness Eval v1.1, pass rate against cost per task for 23 harnesses on the same five open models. Ouroboros has the highest pass rate, 63.79% at $0.77 per task; ZCode 61.94% at $0.66; Codex CLI 61.13% at $0.57; Claude Code 58.87% at $0.92"></a>
+</p>
+
 The charts below are self-reported results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench, measured against Codex, Claude Code, Cursor, and Hermes — on the same model where a matched pair was run, and against the public leaderboard where it was not.
 
 <p align="center">
@@ -182,10 +188,11 @@ This list is an orientation, not a second specification. [BIBLE.md](BIBLE.md) de
 
 ## Benchmarks
 
-Ouroboros has reproducible self-reported state-of-the-art results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench. In those model-matched results, it leads Codex, Claude Code, Cursor, and Hermes. The public SWE-bench Pro matched pair is a statistical tie with Codex CLI. A separate GAIA campaign reports 129/165 for Ouroboros and 131/165 for Claude Code, with strict pass@1 at 128/165 for both; its scrubbed trace capsule is still pending. Upstream review can take time, so open submissions are marked without delaying publication. Read every row as model plus harness because the same model can score differently inside a different harness.
+Ouroboros has reproducible self-reported state-of-the-art results on Terminal-Bench 2.1, OSWorld-Verified, and CL-Bench, and ranks first of 23 harnesses on FrontierHarness Eval v1.1, where every harness runs the same five open models. In those model-matched results, it leads Codex, Claude Code, Cursor, and Hermes. The public SWE-bench Pro matched pair is a statistical tie with Codex CLI. A separate GAIA campaign reports 129/165 for Ouroboros and 131/165 for Claude Code, with strict pass@1 at 128/165 for both; its scrubbed trace capsule is still pending. Upstream review can take time, so open submissions are marked without delaying publication. Read every row as model plus harness because the same model can score differently inside a different harness.
 
 | Benchmark | Model | Ouroboros | Comparison | Status | Evidence |
 |-----------|-------|----------:|------------|--------|----------|
+| FrontierHarness Eval v1.1 | Five open models: GLM-5.3, GLM-5.3-Flash, Kimi-K3, Muse Spark Open, DeepSeek-V4.1-Flash | **63.79%, rank 1 of 23 harnesses**, at $0.77 per task (before the online-lookup screen: 64.68%) | ZCode: 61.94% · Codex CLI: 61.13% · Claude Code: 58.87% at $0.92 per task | Self-reported, full traces | [comparison](https://ouroboros-agent.ai/benchmarks/frontierharness/) · [full traces](https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1) |
 | Terminal-Bench 2.1 | Claude Opus-5 high | **86.74%** after zeroing one disclosed reward-hack trial (raw: 86.97%) | Claude Code + Fable 5: 83.8% | Self-reported; community submissions closed | [submission](https://github.com/harbor-framework/terminal-bench-2-1/pull/175) · [run](https://hub.harborframework.com/jobs/2b145543-edeb-4a3b-b46f-4800310f1182) |
 | Terminal-Bench 2.1 | Claude Opus-4.8 high | **80.22%** | Claude Code: 78.9% | Self-reported, public run | [run](https://hub.harborframework.com/jobs/4b8e244f-8ab0-4d28-8218-7cf346282faa) |
 | Terminal-Bench 2.1 | GPT-5.5 | **84.3%** | Codex CLI: 83.1% | Self-reported, public run | [run](https://hub.harborframework.com/jobs/f02fd019-23e1-495f-af0a-ebd9a65f3079) |
@@ -459,7 +466,7 @@ Output: `dist/Ouroboros-<VERSION>.dmg`, containing `Ouroboros.app`, an `Applicat
 
 ### Linux (.AppImage and .tar.gz)
 
-The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack**, with the build packages and authenticated `deb-src` indices described in [the Linux packaging notes](packaging/appimage/README.md). Native window qualification is still pending. This is a target, not a minimum-distribution promise: older glibc systems and newer host drivers are not qualified. Existing `--no-ui` selects an external UI host; launching with both `DISPLAY` and `WAYLAND_DISPLAY` unset takes the existing browser/headless path instead of attempting the native backend. A native graphics-library abort is not a recoverable browser fallback.
+The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack** ([Linux packaging notes](packaging/appimage/README.md)). Its qualification is pending; it promises no minimum distribution, and older glibc and newer host drivers are unqualified. `--no-ui` selects an external UI host; with `DISPLAY` and `WAYLAND_DISPLAY` both unset, the app takes the browser/headless path. If WebKit's page renderer ends unexpectedly, Main and Setup explain it and try once to open their proved local server in the browser. Startup Failed, Git Required and the notice when both setup pages are missing show their explanations without opening a browser. The already-running notice is outside this fallback. A graphics abort in the app itself still ends it.
 
 ```bash
 bash scripts/download_python_standalone.sh

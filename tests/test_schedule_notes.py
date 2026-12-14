@@ -57,6 +57,18 @@ def _row(queue, root, schedule_id="note-1"):
     return next(r for r in queue.list_scheduled_tasks(root)["tasks"] if r["id"] == schedule_id)
 
 
+def _sweep_clock(monkeypatch, initial):
+    """Advance only scheduler time, not dialogue timestamps or the real lock implementation."""
+    import datetime
+
+    from supervisor import queue_schedules
+
+    clock = [initial]
+    monkeypatch.setattr(queue_schedules, "datetime", types.SimpleNamespace(
+        datetime=types.SimpleNamespace(now=lambda tz: clock[0].astimezone(tz)), timezone=datetime.timezone))
+    return clock
+
+
 def test_a_due_note_is_one_signed_system_row_and_never_a_task(host):
     _note(host.queue)
     host.queue.check_scheduled_tasks()
@@ -213,6 +225,93 @@ def test_a_cron_note_collapses_missed_points_into_one_and_moves_on(host):
     assert len(_chat_rows(host.root)) == 1
     row = _row(host.queue, host.root)
     assert row["enabled"] is True and not row.get("completed_at") and row["next_run_at"] > "2026"
+
+
+@pytest.mark.parametrize(("zone", "shift_at", "due", "scan", "applied", "next_run"), [
+    ("UTC", "q", "2026-12-13T12:00:00+00:00", "2026-12-13T12:00:59+00:00", "2026-12-13T12:01:02+00:00",
+     "2026-12-13T12:02:00+00:00"),
+    ("Europe/Berlin", "policy", "2026-03-29T01:59:00+01:00", "2026-03-29T00:59:59+00:00",
+     "2026-03-29T01:00:02+00:00", "2026-03-29T03:01:00+02:00"),
+], ids=["queue-wait", "policy-wait-across-dst"])
+def test_cron_note_uses_consumption_time_without_hiding_neighbours(
+        host, monkeypatch, zone, shift_at, due, scan, applied, next_run):
+    import datetime
+    from contextlib import contextmanager
+
+    from supervisor import followup_policy, message_bus, queue_schedules as schedules, schedule_time
+
+    scanned, consumed = map(datetime.datetime.fromisoformat, (scan, applied))
+    neighbour = (scanned + datetime.timedelta(seconds=1)).isoformat()
+    _note(host.queue, timezone=zone, trigger={"type": "cron", "expr": "* * * * *"})
+    _note(host.queue, "note-2", trigger={"type": "once", "run_at": neighbour})
+    data = schedules.load_schedule_store(host.root)
+    data["tasks"][0]["next_run_at"] = due
+    schedules._write_scheduled_tasks(data, host.root)
+    clock = _sweep_clock(monkeypatch, scanned)
+    transaction, refresh = schedules.schedule_transaction, followup_policy.refresh_policy
+    send = message_bus.send_with_budget
+
+    def lost_ack(*args, **kwargs):
+        send(*args, **kwargs)
+        raise OSError("fixture: delivery acknowledgement lost")  # no table rewrite to wake the skipped neighbour
+
+    @contextmanager
+    def wait_for_queue(*args, **kwargs):
+        with transaction(*args, **kwargs):
+            if shift_at == "q":
+                clock[0] = consumed
+            yield
+
+    def wait_for_policy(*args, **kwargs):
+        view = refresh(*args, **kwargs)
+        if shift_at == "policy":
+            clock[0] = consumed
+        return view
+
+    monkeypatch.setattr(schedules, "schedule_transaction", wait_for_queue)
+    monkeypatch.setattr(followup_policy, "refresh_policy", wait_for_policy)
+    monkeypatch.setattr(message_bus, "send_with_budget", lost_ack)
+    host.queue.check_scheduled_tasks()
+    assert [f["scheduled_for"] for f in host.frames if f.get("system_type") == "reminder"] == [due]
+    saved = _row(host.queue, host.root)
+    assert saved["next_run_at"] == next_run
+    assert datetime.datetime.fromisoformat(saved["last_run_at"]) == consumed
+    assert schedule_time.pass_due(host.root, consumed.timestamp()), "the skipped neighbour is due now, not in 20 seconds"
+    host.queue.check_scheduled_tasks()
+    assert [f["scheduled_for"] for f in host.frames if f.get("system_type") == "reminder"] == [due, neighbour]
+
+
+def test_cron_note_stays_due_if_wall_clock_goes_back_before_consumption(host, monkeypatch):
+    import datetime
+    from contextlib import contextmanager
+
+    from supervisor import queue_schedules as schedules, schedule_time
+
+    due = datetime.datetime(2026, 12, 13, 12, tzinfo=datetime.timezone.utc)
+    before = due - datetime.timedelta(seconds=1)
+    _note(host.queue, timezone="UTC", trigger={"type": "cron", "expr": "* * * * *"})
+    data = schedules.load_schedule_store(host.root)
+    data["tasks"][0]["next_run_at"] = due.isoformat()
+    schedules._write_scheduled_tasks(data, host.root)
+
+    clock = _sweep_clock(monkeypatch, due + datetime.timedelta(seconds=2))
+    transaction = schedules.schedule_transaction
+
+    @contextmanager
+    def clock_step(*args, **kwargs):
+        with transaction(*args, **kwargs):
+            clock[0] = before
+            yield
+
+    monkeypatch.setattr(schedules, "schedule_transaction", clock_step)
+    host.queue.check_scheduled_tasks()
+    assert not _chat_rows(host.root) and _row(host.queue, host.root)["next_run_at"] == due.isoformat()
+    assert not schedule_time.pass_due(host.root, before.timestamp())
+    assert schedule_time.pass_due(host.root, due.timestamp())
+    monkeypatch.setattr(schedules, "schedule_transaction", transaction)
+    clock[0] = due
+    host.queue.check_scheduled_tasks()
+    assert [f["scheduled_for"] for f in host.frames if f.get("system_type") == "reminder"] == [due.isoformat()]
 
 
 def test_a_cron_note_that_cannot_advance_is_never_shown(host):

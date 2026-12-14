@@ -434,6 +434,54 @@ def test_handle_tool_calls_delivers_through_the_measured_frame(tmp_path):
     assert trace["tool_result_delivery"][0]["round_id"] is None or isinstance(trace["tool_result_delivery"][0]["round_id"], str)
 
 
+@pytest.mark.parametrize(("args", "has_byte", "has_literal"), [
+    ({}, True, True),
+    ({"search": "\udcff"}, True, False),
+    ({"search": r"\udcff"}, False, True),
+    ({"words": ["needle"]}, True, True),
+    ({"words": ["needle\udcff"]}, True, True),
+], ids=["unfiltered", "byte", "literal", "words", "words-delimiter"])
+def test_chat_history_delivers_exact_byte_spellings_through_the_measured_frame(
+    tmp_path, monkeypatch, args, has_byte, has_literal,
+):
+    from ouroboros import dialogue_store
+    from ouroboros.loop_tool_execution import StatefulToolExecutor
+    from ouroboros.tool_result_record import read_tool_result_record
+    from ouroboros.tools.registry import ToolRegistry
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    ctx = _ctx(tmp_path)
+    byte_text = "needle café \udcff (keeps C:\\notes)"
+    literal_text = r"needle café \udcff (keeps C:\notes)"
+    for index, text in enumerate((byte_text, literal_text)):
+        dialogue_store.append(tmp_path, "chat", {
+            "ts": f"2026-08-21T09:0{index}:00Z", "direction": "in", "chat_id": 1, "text": text,
+        })
+    tools = ToolRegistry(repo_dir=ctx.repo_dir, drive_root=tmp_path)
+    tools.set_context(ctx)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    call = {"id": "history", "type": "function",
+            "function": {"name": "chat_history", "arguments": json.dumps(args)}}
+    messages = [{"role": "assistant", "content": "", "tool_calls": [call]}]
+    trace, measurements = {"tool_calls": []}, []
+    errors = handle_tool_calls([call], tools, logs, ctx.task_id, StatefulToolExecutor(), messages, trace,
+                               lambda _text: None, fit_candidate=measured_fit(window=20_000, calls=measurements))
+    assert errors == 0 and measurements and not trace["tool_calls"][0].get("result_partial")
+    reply = messages[-1]
+    record = read_tool_result_record(reply)
+    assert record["state"] == "recorded" and record["facts"]["status"] == "ok"
+    label = "[JSON literal] "
+    header, body = reply["content"].split("\n\n", 1)
+    total = int(has_byte) + int(has_literal)
+    assert (f"total={total};" in header if "words" in args else header.startswith(f"Showing {total} of {total} "))
+    lines = body.split("\n")
+    decoded = [json.loads(line[len(label):]) for line in lines if line.startswith(label)]
+    assert len(decoded) == int(has_byte)
+    assert not decoded or decoded[0].endswith(byte_text)
+    assert any(line.endswith(literal_text) for line in lines) is has_literal
+
+
 def test_truncate_tool_result_compat_invents_no_cap_without_an_allowance():
     big = "q" * 400_000
     for tool in ("run_command", "read_file", "get_task_result", "web_fetch", "unknown_tool"):

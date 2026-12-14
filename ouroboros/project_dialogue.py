@@ -165,7 +165,8 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
 
 def _text_sha256(value: Any) -> str:
     normalized = " ".join(str(value or "").split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    # Keep old UTF-8 digests and distinguish surrogate code points from literal backslashes.
+    return hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def build_owner_message_ref(*, chat_id: int, client_message_id: str, ts: str, text: str) -> Dict[str, Any]:

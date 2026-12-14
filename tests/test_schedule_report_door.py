@@ -336,7 +336,8 @@ def _outcome(root, usage, text, status):
     from ouroboros.task_finalization import terminal_result_fields
 
     write_task_result(root, TASK, status, result=text, _terminal_observed=True, **terminal_result_fields(usage))
-    return _scan_outcomes(root, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
+    preview, _stamp = _scan_outcomes(root, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
+    return preview
 
 
 def test_a_held_report_is_selected_once_and_stays_the_runs_quiet_record(tmp_path, monkeypatch, held):
@@ -840,7 +841,7 @@ def test_schedule_last_outcome_never_uses_a_legacy_report_as_its_preview(tmp_pat
 
     write_task_result(tmp_path, TASK, "completed", result=REPORT, metadata=run_metadata(), wake_silent=True,
                       task_contract={"capability_ceiling": ceiling()}, terminal_origin="model_final")
-    outcome = _scan_outcomes(tmp_path, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
+    outcome, _stamp = _scan_outcomes(tmp_path, {"tasks": [{"id": SCHEDULE, "last_task_id": TASK}]})[SCHEDULE]
     assert outcome["line"] == "" and outcome["quiet"] is True
 
 

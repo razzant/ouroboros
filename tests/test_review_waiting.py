@@ -249,11 +249,11 @@ def test_pause_precedes_a_ready_helper(tmp_path, monkeypatch, paused):
                             started_at=1, pause_before_launch=False, retry_state={})
     monkeypatch.setattr(review_pause, "author_paused", lambda _op: paused)
     monkeypatch.setattr(review_pause, "author_hears_mail", lambda: False)
-    monkeypatch.setattr(review_pause, "_author_coordinates", lambda _op: (str(tmp_path), "parent", "parent"))
     monkeypatch.setattr(owner_pause, "launch_lock", lambda *_a: contextlib.nullcontext())
     monkeypatch.setattr(waiting, "wake_reason", lambda *_a, **_kw: "task:child:completed")
+    operation = SimpleNamespace(wait=None, continuation_author=SimpleNamespace(task_id="parent", drive_root=tmp_path))
     with review_pause.receptive_author({"drive_root": tmp_path, "task_id": "parent"}):
-        assert review_pause.author_detaches(SimpleNamespace(wait=None), [entry])
+        assert review_pause.author_detaches(operation, [entry])
     assert entry.pause_before_launch is paused
     assert entry.author_left_for == ("" if paused else "helper_result")
 

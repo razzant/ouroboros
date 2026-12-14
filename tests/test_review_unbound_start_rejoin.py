@@ -364,7 +364,8 @@ def test_a_recorded_continue_successor_collects_its_predecessors_bound_run_attac
         assert not readers and record["state"] == "pending" and row["operation_state"] == "in_flight"
         return
     if case == "unbound":
-        assert "still running" in text and not readers, text
+        assert "Review outcomes are pending" in text and "no new reviewer was sent" in text and not readers, text
+        assert "still running" not in text, text
         assert record["state"] == "pending" and seat["operation_state"] != "custody_lost", seat
         assert not seat.get("reported_cause"), "an unbound start is no answer"
         assert (row["operation_state"], row["pending_invocation_id"]) == ("in_flight", token), "left as recorded"
@@ -372,7 +373,8 @@ def test_a_recorded_continue_successor_collects_its_predecessors_bound_run_attac
         return
     assert [reader.run_gets for reader in readers] == [[run_id]], "one bounded read of the bound run"
     if case == "running":
-        assert "still running" in text and record["state"] == "pending" and row["operation_state"] == "in_flight", text
+        assert "Review outcomes are pending" in text and "no new reviewer was sent" in text, text
+        assert record["state"] == "pending" and row["operation_state"] == "in_flight", text
         assert _attempt_has_active_review_custody(predecessor())
         return
     assert (record["state"], record["verdict"]["aggregate"], seat["status"]) == ("settled", "PASS", "responded"), text
