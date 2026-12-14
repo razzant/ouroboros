@@ -44,6 +44,8 @@ ClawHub lands atomically by file hash. Direct review precedes `ensure_skill_depe
 
 Composition/`PRODUCER_RESULT_SOURCE_JSON` vs `FULL_RESULT_SOURCE_JSON`: `tools/tool_result.py`, `loop_tool_execution.py`.
 
+`skills/desktop_agents/lib/`: `codex.py` reads state and cursor together. A CLI receipt confirms queueing; rollout proof of a take is separate from an answer. `store.py` reserves the thread atomically; bounded take checks outside the lock never advance the reply cursor or renew retention. The sending room can read for a take after the watch ends without reopening attribution or changing the record. `notices.py` rechecks deferred pointers.
+
 ### Extension import and isolation
 
 `_stage_extension_import_tree` shares complete `__extension_imports/` trees by one full content/runtime/dependency digest (65 characters shorter than two; depth still matters) while current or owned. Review/grants bind exact bytes. Local Delete refuses name collisions; under lifecycle and sign-in locks it unloads and removes payload, state, own sign-ins and handover clients without provider calls, tombstone or deferred cleanup. Same-name installs share state/grants.
