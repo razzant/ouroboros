@@ -21,19 +21,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: d06e21231e3b9df1f7107382320f99820d5d8d2c
+          ref: e252fc03cc3fe45ec313db23101522738b108bd8
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
           install-project: 'false'
-      - name: Read the same synthetic ledger after a refusal and preserve the original failure
+      - name: Check exact attempt recovery and record failed first opens
         run: |
           py=.venv/Scripts/python.exe
           exe="$("$py" -c 'import sys; print(sys.executable)' | tr -d '\r')"
           witness="$(cat <<'PYTHON'
-          REPETITIONS=10
+          REPETITIONS=20
           import os, sqlite3, time, pytest
-          from ouroboros import usage_store
+          from ouroboros import usage_store, store
           from tests import test_vision_model_wait as suite
 
           def error_info(exc):
@@ -57,6 +57,16 @@ jobs:
               @pytest.fixture(autouse=True)
               def capture(self, monkeypatch):
                   expected = {}
+                  seen = []
+                  class Trace(store._StoreConnection):
+                      def execute(self, sql, *args, **kwargs):
+                          try:
+                              return super().execute(sql, *args, **kwargs)
+                          except sqlite3.OperationalError as exc:
+                              if sql == "PRAGMA synchronous = FULL":
+                                  seen.append(getattr(exc, "sqlite_errorname", None))
+                              raise
+                  monkeypatch.setattr(store, "_StoreConnection", Trace)
                   unknown = suite.vision_process._unknown
                   read = suite.ledger_rows
                   def remember(*args, **kwargs):
@@ -82,7 +92,7 @@ jobs:
                                   break
                           raise
                       assert rows and expected["id"] and rows[-1]["attempt_id"] == expected["id"]
-                      print("COLD_OK", [r["state"] for r in rows], sizes(root), flush=True)
+                      print("COLD_OK", [r["state"] for r in rows], "initial failures", seen, sizes(root), flush=True)
                       return rows
                   monkeypatch.setattr(suite.vision_process, "_unknown", remember)
                   monkeypatch.setattr(suite, "ledger_rows", lookup)
@@ -94,3 +104,9 @@ jobs:
           PYTHON
           )"
           "$py" -I -S scripts/safe_test.py --timeout 720 -- "$exe" -c "$witness"
+      - name: Verify the connection protocol on Windows
+        if: always()
+        run: |
+          py=.venv/Scripts/python.exe
+          exe="$("$py" -c 'import sys; print(sys.executable)' | tr -d '\r')"
+          "$py" -I -S scripts/safe_test.py --timeout 220 -- "$exe" -m pytest -p no:cacheprovider -vv --tb=short tests/test_store_connections.py::test_windows_cold_truncate_reopens_once_before_any_transaction
