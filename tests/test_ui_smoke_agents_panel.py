@@ -371,8 +371,39 @@ def test_ui_smoke_agents_remove_asks_first_and_hands_the_caret_on(direct_server_
             level = _open_agents(page, direct_server_with_data["url"])
 
             def remove(agent_id, name):
+                # The cached roster is editable while the page's own read is in flight.
+                # Let that answer land between focus and Enter on the second agent.
+                if agent_id == "api_scout":
+                    waiting = []
+
+                    def hold_read(route):
+                        waiting.append(route)
+                        page.evaluate("window.agentReadHeld = true")
+
+                    page.route("**/api/settings", hold_read, times=1)
                 editor = open_entry(page, agent_id)
-                editor.locator("[data-editor-remove]").focus()
+                if agent_id == "claude_builder":
+                    # Discard vanishes after the read. The adjacent Save takes its place in the tab order.
+                    description = editor.locator('[data-subagent-field="recommended_use"]')
+                    original = description.input_value()
+                    description.fill("Unsaved change")
+                    discard = editor.locator("[data-editor-discard]")
+                    discard.focus()
+                    page.keyboard.press("Enter")
+                    expect(description).to_have_value(original)
+                    expect(discard).to_be_hidden()
+                    expect(editor.locator("[data-editor-save]")).to_be_focused()
+                button = editor.locator("[data-editor-remove]")
+                button.focus()
+                if agent_id == "api_scout":
+                    page.wait_for_function("() => window.agentReadHeld === true")
+                    expect(button).to_be_focused()
+                    page.evaluate("""() => document.addEventListener("settings-document:applied", () => {
+                        requestAnimationFrame(() => { window.agentReadApplied = true; });
+                    }, { once: true })""")
+                    waiting.pop().continue_()
+                    page.wait_for_function("() => window.agentReadApplied === true")
+                    expect(button).to_be_focused()
                 page.keyboard.press("Enter")
                 dialog = page.locator(".confirm-dialog")
                 dialog.wait_for(state="visible", timeout=10_000)

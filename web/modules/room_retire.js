@@ -289,6 +289,12 @@ export function createCatchUp(changed, bound = 300, pending = null, owner = null
         get active() { return active; },
         get reading() { return reading; },
         get wait() { return gate?.promise || null; },
+        // A jump may need the return's paint. Leave the reader where a later gesture or focus change took them.
+        forJump(position) {
+            if (!gate) return null;
+            const at = position.generation, focus = document.activeElement;
+            return gate.promise.then(() => position.generation === at && document.activeElement === focus);
+        },
         // A real reconnect's own whole read, still to come or out: the room's other reads wait for it, then read only
         // what is left (a return shares its paint receipt's read instead).
         get reconnecting() { return awaited && awaited === reading ? gate?.promise || null : null; },

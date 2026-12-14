@@ -549,7 +549,7 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
     """``maintenance.due`` decodes only its own jobs' rows and probes the import ledger by index: the
     verdict map the server keeps for its retained drives and a ledger of imported segments, both sized
     by history, add nothing to the look (JSON decoded, statements, VM steps equal at 1 and 30 units)."""
-    from ouroboros import dialogue_store as ds, server_maintenance as sm
+    from ouroboros import dialogue_store as ds, dialogue_word_index, server_maintenance as sm
     from ouroboros.startup_migrations import prepare_startup_state
     from tests._cost_meter import BOUNDARY, CostMeter
 
@@ -568,7 +568,10 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
             conn.executemany("INSERT INTO import_ledger (stream, name, base, size, state) VALUES ('chat', ?, ?, 1, 'done')",
                              [(f"chat_{index:06d}.jsonl", index) for index in range(20 * scale)])
         store.close_connections()
-        with CostMeter(root) as meter:
+        # Include SQLite's once-per-process FTS5 probe in both first looks. Match MaintenanceChild._run's
+        # zero wait: a timed open may need another busy_timeout statement if the clock ticks during connect.
+        monkeypatch.setattr(dialogue_word_index, "_FTS5", None)
+        with CostMeter(root) as meter, store.acquisition_budget(0):
             token = BOUNDARY.set("look")
             try:
                 due = maintenance.due(root)

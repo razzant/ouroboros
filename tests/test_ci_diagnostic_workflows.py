@@ -564,7 +564,7 @@ def _run_shell(step, tmp_path, *, diagnostic="viewport", result=0, scope="all"):
         pytest.skip("workflow shell unavailable on this host")
     args = tmp_path / "args"
     command = step["run"].replace("${{ runner.temp }}", str(tmp_path)).replace("${{ matrix.shard }}", "2")
-    command = command.replace("${{ matrix.shards }}", "4").replace("${{ strategy.job-total }}", "14")
+    command = command.replace("${{ matrix.shards }}", "4").replace("${{ strategy.job-total }}", "20")
     command = command.replace("${{ runner.os == 'Windows' && format('--default-suite-shard={0}/8', matrix.shard) || '' }}",
                               "--default-suite-shard=2/8")
     stub = ('xvfb-run() { test "$1" = -a || return 97; shift; DISPLAY=:ci-test "$@"; }\n'
@@ -732,22 +732,22 @@ def _ui_shard_counts(text):
 
 
 def test_the_ui_shard_count_is_one_number_wherever_the_workflow_states_it():
-    """Fourteen since run 44786693905 cut four of nine shards at the session limit on slower runners (nine by decision
-    on run 42833510999): a partial bump would leave nodes unrun or reconcile the wrong lane."""
+    """Runs 49104680146 and 49219885343 hit the step limit on four and five of fourteen shards.
+    A partial bump would leave nodes unrun or reconcile the wrong lane."""
     text = (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
     counts = _ui_shard_counts(text)
-    assert all(count == [14] for count in counts.values()), counts
+    assert all(count == [20] for count in counts.values()), counts
     # The guard still catches a partial bump: a matrix grown alone, or a reconciliation left behind.
-    grown = text.replace("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]")
-    assert _ui_shard_counts(grown)["reconcile count"] == [14] and _ui_shard_counts(grown)["matrix"] == [15]
-    assert _ui_shard_counts(text.replace("--count 14 ", "--count 9 "))["reconcile count"] == [9]
+    grown = text.replace(f"shard: {list(range(1, 21))}", f"shard: {list(range(1, 22))}")
+    assert _ui_shard_counts(grown)["reconcile count"] == [20] and _ui_shard_counts(grown)["matrix"] == [21]
+    assert _ui_shard_counts(text.replace("--count 20 ", "--count 14 "))["reconcile count"] == [14]
 
 
-def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path):
+def test_full_lane_runs_as_twenty_guarded_shards_under_step_ceilings(tmp_path):
     job = _workflow("ui-browser.yml")["jobs"]["ui-shard"]
     steps = _steps("ui-browser.yml", "ui-shard")
     assert job["needs"] == "scope" and job["if"] == FULL_LANE
-    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 15))}}
+    assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 21))}}
     install, lane, tools = steps["install_browsers"], steps["ui_tests"], steps["browser_tools"]
     # The lane itself drives the built-in browser in Chromium (tests/test_observer_view_browser.py): every shard lets
     # Chromium's sandbox start before the lane, under the lane's own condition, not only shard 1 before the tools smoke.
@@ -767,7 +767,7 @@ def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path)
     completed, args = _run_shell(lane, tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert args[args.index("pytest") + 1:][:4] == ["tests/", "-m", "ui_browser", "--require-ui-browser"]
-    assert "--ui-browser-shard=2/14" in args and "--session-timeout=4500" in args
+    assert "--ui-browser-shard=2/20" in args and "--session-timeout=4500" in args
     # A hung test fails alone at its per-test timeout (SIGALRM on this Linux runner); nothing narrows the lane.
     assert [arg for arg in args if arg.startswith("--timeout")] == ["--timeout=900"]
     assert not any(arg.startswith(("-k", "--deselect", "--ignore", "--lf", "-x", "-n")) for arg in args)

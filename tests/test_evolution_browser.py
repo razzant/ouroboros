@@ -89,6 +89,7 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
     from playwright.sync_api import expect
 
     from supervisor import state
+    from tests._usage_store_testing import fresh_tariff_reads
     from tests.worker_pool_support import fixed_pool
 
     monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
@@ -96,6 +97,10 @@ def test_parked_cycle_shows_budget_until_its_explicit_resume(subscription_ui, ga
     state.save_state({"owner_chat_id": 1, "evolution_mode_enabled": True})
     workers, pending, _ = assignment_with_an_evolution_row(gateway.root, monkeypatch, settle_at=5.0)
     pending[0]["admitted_dispatch"] = "none"
+    tariffs = fresh_tariff_reads(monkeypatch)
+    # At the limit the first pass starts a cold tariff read. The next can decide whether to park the row.
+    workers.assign_tasks()
+    assert tariffs.settled()
     workers.assign_tasks()
     assert pending[0]["_budget_pause"]["status"] == "paused_before_dispatch"
 

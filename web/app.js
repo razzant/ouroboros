@@ -998,9 +998,12 @@ async function revealQuotedSource(address, chatId, isCurrent, locate = null, con
         project = data?.projects?.length === 1 ? data.projects[0] : null;
         if (!project || project.lifecycle !== 'active' || Number(project.chat_id) !== chatId) return { state: 'unavailable' };
     }
-    // A work card Main already draws is its destination without a read: it stands before its task's first
-    // message gives around-history a row to find.
-    if (chatId !== 1 || !address.startsWith('task:') || !mainChat.drawsSource(address)) {
+    // Main may draw a task from tool evidence alone, before around-history has a message to find.
+    // Use a drawn card at once; otherwise let the room's own return draw it before looking up the address.
+    const task = chatId === 1 && address.startsWith('task:');
+    const returning = task && !mainChat.drawsSource(address) && mainChat.forJump?.();
+    if (returning && (!(await returning) || !current())) return null;
+    if (!task || !mainChat.drawsSource(address)) {
         // A current refusal takes the saved text and every copy painted from it, as a room's own reads do.
         page = await apiClient.chatHistory({ chatId, around: address, tags: { reason: 'navigate', mode: 'around' } })
             .catch((error) => { if (current()) previewsRefused(error); throw error; });

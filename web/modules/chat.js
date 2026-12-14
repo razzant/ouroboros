@@ -622,7 +622,7 @@ export function createChatInstance({
     // Text fitting changes layout a frame later; a follower lands again.
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
-        feed: messagesDiv, alive: () => !destroyed, band,
+        feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
         afterWrite: () => { rowSleep.flush(); roomWork?.update(); }, activity: () => { _hasNewActivity = true; },
         updateButton: updateScrollButton,
         visible: () => !destroyed && isInstanceVisible(),
@@ -2413,7 +2413,7 @@ export function createChatInstance({
         viewport: messagesDiv, header: pageHeader, composer: inputArea };
     const canRefreshRoom = () => !destroyed && isInstanceVisible() && !page.hidden;
     const sharedRead = createSharedReadTracker({ chatId, feed: messagesDiv, band,
-        shown: () => !destroyed && !leaving && !page.hidden && attended() });
+        shown: () => !destroyed && !page.hidden && attended() });
     const RECEIPT = { reason: 'read_receipt' };  // its reads and the pages its opening walks
     const readReceipt = createProjectReadReceipt({ onNote: sharedRead.sample, isConnected: wsUp, isUnopened: unopened,
         read: async (fresh, whole, why, current) => {
@@ -2845,15 +2845,15 @@ export function createChatInstance({
     historyControls.olderButton.addEventListener('click', loadOlderHistory);
 
     function settleHistoryViewport() {
-        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return;
+        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return false;
         retryHistoricalUpserts();
         historyPager.trim();
         if (pendingLiveEvictions.size) withStableViewport(releaseLiveOverflow);
         if (pendingHistoryEvictions.size) withStableViewport(() => releaseHistoryIds([...pendingHistoryEvictions]));
+        return true;
     }
     function navigateHistoryAtEdge(direction) {
-        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return;
-        settleHistoryViewport();
+        if (!settleHistoryViewport()) return;
         const snapshot = historyPager.getState();
         if (snapshot.loading || snapshot.error || !snapshot.initialized) return;
         if (direction < 0 && reading.fromStart < 80 && snapshot.canOlder) void historyPager.edge('older');
@@ -3333,6 +3333,7 @@ export function createChatInstance({
         revealQuestion,
         revealSource: replies.reveal,
         drawsSource: replies.draws,
+        forJump: () => catchUp.forJump(reading),
         search: replies.search,
         cancelHistoryPaint: readReceipt.cancel,
         // app.js offers each room its /api/state snapshots (it polls); a room away takes none, catching up on return.
