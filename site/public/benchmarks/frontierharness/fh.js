@@ -298,17 +298,19 @@
       });
       return near;
     };
-    let over = null, held = false; // the mark under the pointer; a tip opened by a click stays while the pointer is on no other mark
+    /* over: the mark under the pointer. pinned: the mark a click chose; its tip stays open while the pointer is on that
+       mark or on none, until another mark is entered, the tip is closed by a click elsewhere, or the pointer leaves. */
+    let over = null, pinned = null;
     svg.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch') return; // a finger taps
-      const g = pick(e, on);
-      if (!g) { over = null; if (!held) tip.classList.remove('on'); return; }
-      if (g !== over) held = false;
-      if (g !== over || !tip.classList.contains('on')) show(g); // also after the tip was closed by a click elsewhere
+      const g = pick(e, on), shown = tip.classList.contains('on');
+      if (!shown) pinned = null; // closed by a click elsewhere
+      if (!g) { over = null; if (!pinned) tip.classList.remove('on'); return; }
+      if (g !== pinned) { pinned = null; if (g !== over || !shown) show(g); }
       over = g;
     });
-    svg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { over = null; held = false; tip.classList.remove('on'); } });
-    svg.addEventListener('click', (e) => { const g = pick(e, on) || pick(e, (q, dx, dy, d) => d <= 30); if (g) { over = g; held = true; show(g); } });
+    svg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { over = null; pinned = null; tip.classList.remove('on'); } });
+    svg.addEventListener('click', (e) => { const g = pick(e, on) || pick(e, (q, dx, dy, d) => d <= 30); if (g) { over = g; pinned = g; show(g); } });
   };
 
   /* FLIP: animate rows from their old place to the new one after a re-render */
