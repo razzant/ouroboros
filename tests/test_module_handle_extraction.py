@@ -133,14 +133,14 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "utc_now_iso",
         # A disabled pool's frozen membership.
         "_WORKER_POOL_DISABLED_REASON",
-        # A moved work's placement readmission validates its new room folder at launch.
-        "REPO_DIR",
     })),
     # WP7 (pool-capacity): the assignment pass and its one predicate's store stage left worker_assignment.
     "supervisor/dispatch_choice.py": ("supervisor/workers.py", "_pool", frozenset({
         "DRIVE_ROOT", "PENDING", "_cancel_unauthorized_evolution", "_evolution_assignment_error",
         "_normalize_pending_task_depth", "_terminalize_invalid_pending_depth", "direct_chat_turn",
         "repo_writer_task_allowed",
+        # A moved work's new folder is checked while screening, before the launch claim.
+        "REPO_DIR",
     })),
     "supervisor/worker_health.py": ("supervisor/workers.py", "_pool", frozenset({
         # Runtime707: health hands off recovery; the reaper owns the respawn.
