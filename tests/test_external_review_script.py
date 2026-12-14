@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.contributor_review_evidence import finalize_contributor_outcome
+from scripts.contributor_review_evidence import bind_execution_receipts, finalize_contributor_outcome
 from scripts.run_external_review import (
     _REVIEW_SUBSTRATE_PATHS,
     _apply_contributor_landing_obligations,
@@ -20,7 +20,6 @@ from scripts.run_external_review import (
     _assert_contributor_review_config,
     _classify_exit,
     _configured_openrouter_models,
-    _contributor_execution_receipts,
     _contributor_proposal,
     _contributor_result,
     _freeze_contributor_slots,
@@ -129,6 +128,7 @@ def test_contributor_trust_boundary_covers_functional_review_dependencies():
         "ouroboros/review_verdict_extraction.py",
         "ouroboros/review_execution_projection.py",
         "scripts/contributor_review_evidence.py",
+        "scripts/contributor_session_evidence.py",
         # The contributor lane's isolation leaf and the runtime leaves its pin,
         # default panel and run cap are read through.
         "ouroboros/review_model_routes.py",
@@ -223,9 +223,10 @@ def _contributor_fakes(module, monkeypatch, repo: Path, drive: Path) -> None:
     monkeypatch.setattr(module, "REPO", repo)
     monkeypatch.setattr(module, "isolate_review_data", lambda **_kwargs: shared.isolation_record(drive))
     monkeypatch.setattr(module, "_load_settings_into_env", lambda: None)
+    monkeypatch.setattr(module, "_keys_file", lambda: None)
     monkeypatch.setattr(module, "_apply_contributor_review_env", lambda: None)
     monkeypatch.setattr(module, "_resolved_review_config",  # its frozen catalog resolves to the same
-                        lambda *, profile="production_commit_gate", catalog=None, view=None: json.loads(
+                        lambda *, profile="production_commit_gate", catalog=None, view=None, operator_env=None: json.loads(
                             json.dumps(shared.GOLDEN_CONFIG)))
     monkeypatch.setattr(module, "_select_healthy_openrouter_key", lambda **_kwargs: None)
     # The gate's panel is the review pool: the golden's three seats as catalog rows.
@@ -752,6 +753,90 @@ def test_a_pinned_fifty_row_panel_rides_no_environment_and_runs_as_it_was_resolv
         assert "OUROBOROS_SUBAGENTS" not in cfg.runtime_environ()
 
 
+@pytest.mark.parametrize("source", ["environment", "keys_file", "mirrored", "saved", "mirrored_fallback",
+                                    "saved_mirror", "saved_unhealthy", "missing"])
+def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(tmp_path, monkeypatch, source):
+    import asyncio
+
+    import scripts.run_external_review as module
+    from ouroboros import config as cfg
+    from ouroboros.llm import LLMClient
+    from ouroboros.settings_integrity import (
+        PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, SETTINGS_INTEGRITY_ENV,
+        runtime_setting, settings_read_environ, task_settings_scope,
+    )
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    key, operator, saved = "OPENROUTER_API_KEY", "fixture-operator-key", "fixture-document-key"
+    broken, backup = "fixture-unhealthy-key", "fixture-backup-key"
+    model = "openrouter::vendor/model-fixture"
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({key: saved if source.startswith("saved") else "", "OUROBOROS_SUBAGENTS":
+                                    pool_roster(pool_seat("api", model, effort="high"))}), encoding="utf-8")
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings)
+    for name in (key, "OPENROUTER_BASE_URL", PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(settings))
+    monkeypatch.setenv(SETTINGS_INTEGRITY_ENV, hashlib.sha256(settings.read_bytes()).hexdigest())
+    monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
+    monkeypatch.setenv("OUROBOROS_OBSERVABILITY_KEEP_RAW", "0")
+    if source in {"mirrored", "mirrored_fallback", "saved_mirror"}:
+        previous = {}
+        cfg.apply_settings_to_env({key: operator}, environ=previous)
+        monkeypatch.setenv(PROJECTED_SETTINGS_ENV, previous[PROJECTED_SETTINGS_ENV])
+    if source not in {"keys_file", "missing"}:
+        monkeypatch.setenv(key, operator)
+    keys_file = tmp_path / "fixture-keys.txt"
+    keys_file.write_text(f"openrouter: {broken}\nopenrouter_backup: {backup}\n", encoding="utf-8")
+    monkeypatch.setattr(module, "_keys_file", lambda: keys_file if source in {
+        "keys_file", "mirrored_fallback", "saved_unhealthy"} else None)
+    monkeypatch.setattr(module, "isolate_review_data", lambda **_kw: shared.isolation_record(tmp_path / "drive"))
+    monkeypatch.setattr(module, "_contributor_proposal", lambda *_a: {})
+    probed, sent = [], []
+
+    def health(token, *, probe_all_models, probe_models):
+        assert probe_all_models and probe_models == ["vendor/model-fixture"]
+        probed.append(token)
+        return token != broken and not (source == "saved_unhealthy" and token == saved), "synthetic"
+
+    class StubTransportReached(Exception):
+        pass
+
+    def transport(_client, target, **_kwargs):
+        sent.append((target["provider"], target["resolved_model"], target["api_key"]))
+        raise StubTransportReached
+
+    monkeypatch.setattr(module, "_openrouter_key_health", health)
+    monkeypatch.setattr(LLMClient, "_make_no_proxy_async_client", transport)
+    monkeypatch.setattr("socket.socket.connect", lambda *_a: pytest.fail("unexpected network call"))
+    args = SimpleNamespace(contributor=True, drive_root="", run_cap_usd=5, attach_host_engine=False,
+                           base_ref="base", head_ref="proposal")
+    _, resolved, view, operator_env = module._prepare_review_configuration(args)
+    launch = module._review_view(view, catalog=module._frozen_pool_catalog(resolved))
+
+    def fresh_wave():
+        return module._contributor_fresh_wave(launch, operator_env, module._configured_openrouter_models(resolved))
+
+    assert not probed
+    if source in {"mirrored", "missing", "saved_unhealthy"}:
+        with pytest.raises(RuntimeError, match="configured OpenRouter key" if source == "saved_unhealthy"
+                           else "no OpenRouter key candidates"):
+            with fresh_wave():
+                pytest.fail("a rejected key must never reach dispatch")
+        assert probed == ([saved] if source == "saved_unhealthy" else []) and not sent
+        return
+
+    expected = saved if source.startswith("saved") else operator if source == "environment" else backup
+    with task_settings_scope(launch), settings_read_environ(launch.environ), fresh_wave():
+        assert probed == ([broken, backup] if expected == backup else [expected])
+        with pytest.raises(StubTransportReached):
+            asyncio.run(LLMClient().chat_async(model=model, messages=[{"role": "user", "content": "fixture"}],
+                                               no_proxy=True))
+        assert sent == [("openrouter", "vendor/model-fixture", expected)]
+        settings.write_text(json.dumps({key: "must-not-be-used-after-pin-drift"}), encoding="utf-8")
+        assert runtime_setting(key, "") == ""  # an invalidated pin still refuses a credential at the live read
+
+
 def test_operator_preparation_keeps_the_whole_catalog_through_a_settings_save(tmp_path, monkeypatch):
     """A native 500001-char admission cannot execute a replacement packet seat; unticked advisers survive too."""
     import scripts.run_external_review as module
@@ -957,7 +1042,7 @@ def test_agent_session_only_preflight_needs_no_api_budget_or_key(monkeypatch):
     monkeypatch.setattr(module, "_contributor_proposal", lambda *_args: {"base_sha": "a" * 40})
     monkeypatch.setattr(module, "_apply_contributor_review_env", lambda: None)
     monkeypatch.setattr(module, "_resolved_review_config", lambda **_kwargs: config)
-    monkeypatch.setattr(module, "_freeze_contributor_slots", lambda value: value)
+    monkeypatch.setattr(module, "_freeze_contributor_slots", lambda value, **_kwargs: value)
     monkeypatch.setattr(
         module, "_select_healthy_openrouter_key",
         lambda **_kwargs: pytest.fail("agent-only review must not probe OpenRouter"),
@@ -970,7 +1055,7 @@ def test_agent_session_only_preflight_needs_no_api_budget_or_key(monkeypatch):
     with pytest.raises(RuntimeError, match="--attach-host-engine"):
         _prepare_review_configuration(args)
     args.attach_host_engine = True
-    proposal, resolved, _view = _prepare_review_configuration(args)
+    proposal, resolved, _view, _ = _prepare_review_configuration(args)
 
     assert proposal == {"base_sha": "a" * 40}
     assert resolved == config and resolved["data_isolation"] is isolation
@@ -1391,6 +1476,28 @@ def _persist_review_response(
     )
 
 
+@pytest.mark.parametrize("provider,configured,wire,verification", [
+    ("claudexor", "claudexor::codex=gpt-fixture", "claudexor::codex=gpt-fixture", "exact"),
+    ("claudexor", "claudexor::codex=gpt-fixture", "claudexor::claude=gpt-fixture", "mismatch"),
+    ("local", "owner-local (local)", "local-model", "not_reported"),
+])
+def test_api_receipts_bind_transport_without_treating_its_labels_as_sessions_or_reply_models(tmp_path, provider, configured, wire, verification):
+    prompt = _persist_review_prompt(tmp_path, call_id="prompt-api", slot={
+        "slot_id": "critic", "route": "api_chat", "model": configured, "effort": "high"})
+    usage = {"provider": provider, "resolved_model": wire}
+    if provider == "claudexor":
+        usage["claudexor"] = {"operation_id": "model-op", "route": {"model": "gpt-fixture"}}
+    response = _persist_review_response(tmp_path, call_id="api", usage=usage)
+    actors = [("pool", {"slot_id": "critic", "status": "responded", "prompt_ref": prompt, "response_ref": response})]
+    config = {"pool_slots": [{"slot_id": "critic", "route": {"kind": "api_chat", "target_id": configured},
+                              "effort": "high"}]}
+    [receipt], mismatches, _ = bind_execution_receipts(actors=actors, resolved_config=config, drive_root=tmp_path)
+    assert mismatches == ([f"model_mismatch:pool:critic:{configured}->{wire}"] if verification == "mismatch" else [])
+    assert receipt["observed"]["route_kind"] == "api_chat" and receipt["model_verification"] == verification
+    assert receipt["api_response_target"] == wire
+    assert receipt["observed"]["model"] == ("gpt-fixture" if provider == "claudexor" else None)
+
+
 @pytest.mark.parametrize("named,verification", [(None, "not_reported"), ("openai/gpt-5.6-sol", "exact"),
                                                ("gpt-5.6-sol", "reported_different"), ("gpt-5.6-other", "reported_different")])
 def test_contributor_receipts_bind_session_and_api_execution(tmp_path, named, verification):
@@ -1436,9 +1543,8 @@ def test_contributor_receipts_bind_session_and_api_execution(tmp_path, named, ve
         "status": "responded", "prompt_ref": api_prompt, "response_ref": api_ref,
     }])
 
-    unbound_receipts, unbound_mismatches, _ = _contributor_execution_receipts(
-        actors, config, tmp_path
-    )
+    unbound_receipts, unbound_mismatches, _ = bind_execution_receipts(
+        actors=actors, resolved_config=config, drive_root=tmp_path)
     assert "session_custody_settlement_absent:pool:t1:run-1" in unbound_mismatches
     assert unbound_receipts[0]["observed"]["settlement"] is None
     api = unbound_receipts[1]
@@ -1456,9 +1562,8 @@ def test_contributor_receipts_bind_session_and_api_execution(tmp_path, named, ve
     custody.emit(tmp_path, custody.PROJECT_RETIRED, {"run_id": "run-1"})
     custody._CUSTODY.clear()
 
-    receipts, mismatches, transcripts = _contributor_execution_receipts(
-        actors, config, tmp_path
-    )
+    receipts, mismatches, transcripts = bind_execution_receipts(
+        actors=actors, resolved_config=config, drive_root=tmp_path)
 
     assert mismatches == []
     assert receipts[0]["observed"] == {
@@ -1478,7 +1583,7 @@ def test_contributor_receipts_bind_session_and_api_execution(tmp_path, named, ve
     assert transcripts[0]["transcript"].endswith("EOF_SENTINEL")
     drifted = json.loads(json.dumps(config))
     drifted["pool_slots"][0]["route"]["target_id"] = "cursor=gpt-5.6-sol"
-    _, mismatches, _ = _contributor_execution_receipts(actors, drifted, tmp_path)
+    _, mismatches, _ = bind_execution_receipts(actors=actors, resolved_config=drifted, drive_root=tmp_path)
     assert any(item.startswith("harness_mismatch:pool:t1") for item in mismatches)
 
 
@@ -1522,8 +1627,8 @@ def test_contributor_receipts_fail_closed_on_blob_provider_model_and_status_drif
         "prompt_ref": session_prompt, "response_ref": session_response,
     }]
 
-    _, mismatches, _ = _contributor_execution_receipts(
-        _actors([triad_actor], scope_actors), config, tmp_path)
+    _, mismatches, _ = bind_execution_receipts(
+        actors=_actors([triad_actor], scope_actors), resolved_config=config, drive_root=tmp_path)
 
     assert any(item.startswith("provider_mismatch:pool:t1") for item in mismatches)
     assert any(item.startswith("model_mismatch:pool:t1") for item in mismatches)
@@ -1536,16 +1641,14 @@ def test_contributor_receipts_fail_closed_on_blob_provider_model_and_status_drif
 
     missing_response = json.loads(json.dumps(triad_actor))
     missing_response["response_ref"] = {}
-    _, missing_response_mismatches, _ = _contributor_execution_receipts(
-        _actors([missing_response], scope_actors), config, tmp_path
-    )
+    _, missing_response_mismatches, _ = bind_execution_receipts(
+        actors=_actors([missing_response], scope_actors), resolved_config=config, drive_root=tmp_path)
     assert "response_receipt_absent:pool:t1" in missing_response_mismatches
 
     tampered = json.loads(json.dumps(triad_actor))
     tampered["response_ref"]["redacted_projection_ref"]["sha256"] = "0" * 64
-    _, tampered_mismatches, _ = _contributor_execution_receipts(
-        _actors([tampered], scope_actors), config, tmp_path
-    )
+    _, tampered_mismatches, _ = bind_execution_receipts(
+        actors=_actors([tampered], scope_actors), resolved_config=config, drive_root=tmp_path)
     assert any(item.startswith("unreadable_response_receipt:pool:t1")
                for item in tampered_mismatches)
 
@@ -1587,7 +1690,7 @@ def test_contributor_receipts_require_settlement_but_keep_advisory_delta(tmp_pat
     custody.emit(tmp_path, custody.PROJECT_RETIRED, {"run_id": "run-1"})
     custody._CUSTODY.clear()
 
-    _, mismatches, _ = _contributor_execution_receipts(actors, config, tmp_path)
+    _, mismatches, _ = bind_execution_receipts(actors=actors, resolved_config=config, drive_root=tmp_path)
 
     assert "session_settlement_unproven:pool:t1:settled,ledger_recorded" in mismatches
     assert not any(item.startswith("capability_delta:") for item in mismatches)
@@ -1612,7 +1715,7 @@ def test_contributor_receipts_accept_present_usage_less_error_payload(tmp_path):
         "slot_id": "t1", "status": "error",
         "prompt_ref": prompt_ref, "response_ref": response_ref,
     }])
-    receipts, mismatches, _ = _contributor_execution_receipts(actors, config, tmp_path)
+    receipts, mismatches, _ = bind_execution_receipts(actors=actors, resolved_config=config, drive_root=tmp_path)
     assert mismatches == []
     assert receipts[0]["observed"]["route_kind"] is None
 

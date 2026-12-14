@@ -309,8 +309,11 @@ MEASURED_DELIVERY = [
                                      # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
     (150, 254, 100_000, "diff"),     # whole design section still fits
     # 7324fe6fa0 shortened the inlined chapter 10 on current facts: one more fixture line fits at each edge.
-    (150, 256, 100_000, "diff"),     # the last size with the whole design section
-    (150, 257, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+    (150, 256, 100_000, "diff"),
+    (150, 257, 100_000, "diff"),     # the previous principles-only case now holds the whole section
+    # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
+    (150, 262, 100_000, "diff"),     # the last size with the whole design section
+    (150, 263, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
                                      # This pair moves with the inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
@@ -340,7 +343,9 @@ SELECTED = {
     (150, 253): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 254): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 565): _RULES,
 }

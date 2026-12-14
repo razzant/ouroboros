@@ -817,15 +817,13 @@ def _settle(ctx: ToolContext, wave: _Wave, facts: Dict[str, Any], outcome: Dict[
     _finish_record(record, wave, outcome, reuse_key=str(facts.get("reuse_key") or ""), retention=retention)
     if outcome.get("failure"):  # retained before the index row names the record
         record.verdict = {**dict(record.verdict or {}), "wave_failures": [wave_failure_note(drive, record, outcome["failure"])]}
-    # A rejoin settles the SAME record the open operation left pending: the gate's
-    # rule (commit_gate: a later settlement raises ``revision``, never a second record).
+    # A rejoin revises the original record. Only this wave's timestamped executions take its id.
     payload, durable = _write(drive, record, rejoin=wave.rejoin is not None)
-    # The gate's binding: this wave's OWN execution rows (keyed by seat, stamped
-    # with the wave's timestamps) take the record id; a later run of a seat by
-    # another surface keeps its own.
     with contextlib.suppress(Exception):
         bind_reviewer_slot_record_id(dict(facts.get("slot_executions") or {}), str(payload.get("record_id") or ""))
-    durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
+    # An unwritten verdict leaves the paid reservation collectable from its exact producer receipts.
+    if durable or not (outcome.get("attempt") or {}).get("paid"):
+        durable = settle_attempt(ctx, wave, outcome, payload, facts) is not False and durable
     result = _result_with_stopped_offers(ctx, payload, reused=False)
     result["durable"] = durable
     if wave.request.surface == SKILL:
@@ -1124,10 +1122,11 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     return result
 
 
-def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
+def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontext, **args: Any) -> Dict[str, Any]:
     """The tool's runtime entry, shared with the operator script: one subject, at
     most one paid wave, one ledger record. A deterministic call error raises
-    ``ReviewChangeArgumentError`` before any reviewer is paid."""
+    ``ReviewChangeArgumentError`` before any reviewer is paid. In-process callers
+    may scope fresh dispatch only, after exact reuse and rejoin and before reservation."""
     binding = args.pop("_resolved_binding", None)
     # In-process callers (the commit gate's look, the contributor lane) hand the test
     # execution they established; the tool surface has no such argument.
@@ -1302,7 +1301,8 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
             from ouroboros.review_wave import producers_reading
 
             try:
-                return _run_change_wave(ctx, wave, retention, unfrozen)
+                with _new_wave_scope() if rejoin is None else contextlib.nullcontext():
+                    return _run_change_wave(ctx, wave, retention, unfrozen)
             finally:
                 # A seat that registered before an interruption still reads the frozen checkout.
                 retention.update(producers_reading(task_id, str(getattr(frozen, "checkout", "") or "")))

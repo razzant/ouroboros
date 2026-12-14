@@ -420,7 +420,8 @@ def test_the_standalone_review_entry_pins_its_source_before_the_gate_loads(tmp_p
     out = json.loads(done.stdout.strip().splitlines()[-1])
     assert out["loaded"] is not None and out["baseline"] == out["disk"]
     assert not {"ouroboros.preflight_runner", "ouroboros.commit_admission", "ouroboros.config",
-                "ouroboros.tools.review_change", "scripts.contributor_review_evidence"} & set(out["loaded"])
+                "ouroboros.tools.review_change", "scripts.contributor_review_evidence",
+                "scripts.contributor_session_evidence"} & set(out["loaded"])
 
 
 def test_the_server_seam_pins_the_executing_source_and_a_later_capture_never_replaces_it(monkeypatch):
