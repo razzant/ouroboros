@@ -432,16 +432,16 @@ function focusSnapshot(host, doc) {
     return {
         rowId: row?.dataset?.subagentRow || '', field: active.matches?.('[data-source-picker]') ? 'route' : active.dataset?.subagentField || '',
         summary: active.tagName === 'SUMMARY' ? disclosureKind(active.parentElement) : '',
+        action: ['data-subagent-remove', 'data-subagent-duplicate', 'data-editor-discard'].find(key => active.hasAttribute?.(key)),
         start: typeof active.selectionStart === 'number' ? active.selectionStart : null, end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
     };
 }
 
 function restoreFocus(host, saved) {
     if (!saved) return;
-    const rows = host.querySelectorAll?.('[data-subagent-row]') || [];
-    const row = [...rows].find((item) => item.dataset?.subagentRow === saved.rowId);
+    const row = host.querySelector?.(`[data-subagent-row="${saved.rowId}"]`);
     const field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
-        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : row?.querySelector?.('[data-editor-save]');
+        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : row?.querySelector?.(`[${saved.action || 'data-editor-save'}]`);
     if (field?.focus) field.focus({ preventScroll: true });
     if (saved.start !== null && field?.setSelectionRange) field.setSelectionRange(saved.start, saved.end);
 }

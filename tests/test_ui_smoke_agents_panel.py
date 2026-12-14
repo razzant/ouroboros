@@ -371,8 +371,28 @@ def test_ui_smoke_agents_remove_asks_first_and_hands_the_caret_on(direct_server_
             level = _open_agents(page, direct_server_with_data["url"])
 
             def remove(agent_id, name):
+                # The cached roster is editable while the page's own read is in flight.
+                # Let that answer land between focus and Enter on the second agent.
+                if agent_id == "api_scout":
+                    waiting = []
+
+                    def hold_read(route):
+                        waiting.append(route)
+                        page.evaluate("window.agentReadHeld = true")
+
+                    page.route("**/api/settings", hold_read, times=1)
                 editor = open_entry(page, agent_id)
-                editor.locator("[data-editor-remove]").focus()
+                button = editor.locator("[data-editor-remove]")
+                button.focus()
+                if agent_id == "api_scout":
+                    page.wait_for_function("() => window.agentReadHeld === true")
+                    expect(button).to_be_focused()
+                    page.evaluate("""() => document.addEventListener("settings-document:applied", () => {
+                        requestAnimationFrame(() => { window.agentReadApplied = true; });
+                    }, { once: true })""")
+                    waiting.pop().continue_()
+                    page.wait_for_function("() => window.agentReadApplied === true")
+                    expect(button).to_be_focused()
                 page.keyboard.press("Enter")
                 dialog = page.locator(".confirm-dialog")
                 dialog.wait_for(state="visible", timeout=10_000)
