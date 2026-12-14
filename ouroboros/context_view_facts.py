@@ -707,7 +707,7 @@ def required_book_row(record, cause):
 def refusal_route(unfit, route, record):
     """Stamp the route and window (source, basis and date) on a ``MinimumViewUnfit`` from the fit or early bound.
     ``realtime_setup.capacity_notice`` credits that same window. Return ``unfit``."""
-    from ouroboros.server_window import ollama_window_advice_facts
+    from ouroboros.llm_ollama_policy import ollama_window_advice_facts
 
     unfit.route_model = str(route.get("model") or "")
     unfit.ollama_may_run_locally, unfit.ollama_maximum = ollama_window_advice_facts(route.get("_resolved_target") or {})

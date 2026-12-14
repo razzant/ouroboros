@@ -1,7 +1,7 @@
 """A measured start refusal names a size its own start holds at, its first request admitted (#5226).
 
-The issue's own row: the bound tests' fresh drive on a provider route whose fresh witness prices sizes near its own
-at 0.8, Nano. A provider input ceiling is diagnosis, not an edit to a role's total-window setting.
+The issue's own row: a fixed Nano capture on a provider route whose fresh witness prices sizes near its own
+at 0.8. A provider input ceiling is diagnosis, not an edit to a role's total-window setting.
 The ordinary text path: the repository's books, core and tool catalog on an OpenAI route, with
 the Main loop's own first request asked of the loop's own admission, including the clock and reply allowance. The
 built-in lane's exact-count cases live with its local wire and tokenizer tests."""
@@ -18,7 +18,7 @@ from ouroboros.agent_dispatch import _context_capacity_terminal
 from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, normalize_model_role_options
 from ouroboros.response_limits import apply_context_role_window
 from tests import _memory_scale_fixture as scale
-from tests._context_start_testing import build, distinct_routes, route_at, witness as _witness
+from tests._context_start_testing import witness as _witness
 from tests._main_loop import main_loop as main_loop
 from tests._ollama import install_http as install_http
 
@@ -54,26 +54,32 @@ def _watched(monkeypatch, root, counted=()):
 
 @pytest.fixture
 def issue_row(tmp_path, monkeypatch):
-    """``start(window)``: the row's start at ``window``, its early bound on; ``kind``: the limit the route declares;
+    """``start(window)``: fit the same captured request at ``window``; ``kind``: the limit the route declares;
     ``advised=False``: the fitter names nothing. ``start.store``: the route's evidence file; ``start.effects``: what
     each advice changed (``_watched``)."""
-    from ouroboros import context_start_advice
+    from ouroboros import context_input_selection, context_start_advice
+    from tests import _memory_view_synthetic as syn
 
     effects = _watched(monkeypatch, tmp_path)
     monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
     whole, retained = [], []
     root = tmp_path / "evidence"
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: root)
-    facts = next(row for row in distinct_routes() if row[1] == "gemini_live")[2]
     path = ce._store_path(root)
     path.parent.mkdir(parents=True)
     pairs = [_witness(0.8, 40_000, hours=5, fp="gemini_live-route"),
              _witness(0.95, 400_000, hours=1, fp="gemini_live-route")]
     path.write_text(json.dumps({"token_density": {"gemini_live": {"pairs": pairs}}}), encoding="utf-8")
-    drive, advise = scale.installed(tmp_path, "fresh"), context_start_advice.advise
-    from ouroboros import context_input_selection
-
-    pointer = context_input_selection.task_input_pointer
+    # Pin the captured inputs, not their price: at 0.8 the fixed frame (with either assignment form) fits
+    # in 19,956 input tokens; protected owner words put it past that edge. At cold density it exceeds 25,000.
+    # The test of a real Main capture below still reads the running checkout's books and catalog.
+    env = SimpleNamespace(drive_root=tmp_path)
+    task = {"id": "start", "type": "task", "chat_id": 1, "text": "Continue in this room.", "_is_direct_chat": True}
+    core = dataclasses.replace(_small_core(owner_chars=4_800, fixed=syn.prose(90_800)),
+                               user_content_json=json.dumps(task["text"]))
+    schemas = scale.tools()
+    route = {"provider": "gemini_live", "model": "gemini_live", "model_role": "main"}
+    advise, pointer = context_start_advice.advise, context_input_selection.task_input_pointer
 
     def save_pointer(*args):
         found = pointer(*args)
@@ -88,18 +94,16 @@ def issue_row(tmp_path, monkeypatch):
 
     def start(window, *, advised=True, kind="total", manual=False, catalogue_ceiling=0):
         original = 29_956 if kind == "total" else 19_956
-        resolve = route_at("gemini_live", facts, original if manual or kind == "input" else window)
+        observed = ce.CapabilityEvidence(original if manual or kind == "input" else window,
+            "confirmed", ce.SOURCE_PROVIDER_METADATA, "gemini_live-route", window_kind=kind,
+            route_facts={"basis": "provider", "working_reserve_tokens": 10_000})
+        if catalogue_ceiling:
+            observed.server_window = {"tokens": catalogue_ceiling, "source": ce.SOURCE_PROVIDER_METADATA, "kind": "total"}
 
-        def declared(task, *, allow_fetch):
-            route, evidence = resolve(task, allow_fetch=allow_fetch)
-            route = {**route, "model_role": "main"}
-            observed = ce.CapabilityEvidence(**{**vars(evidence), "source": ce.SOURCE_PROVIDER_METADATA}, window_kind=kind)
-            if catalogue_ceiling:
-                observed.server_window = {"tokens": catalogue_ceiling, "source": ce.SOURCE_PROVIDER_METADATA, "kind": "total"}
-            return route, _main_window(route, observed, window) if manual else observed
         with monkeypatch.context() as patch:
             patch.setattr(context_start_advice, "advise", advise_full if advised else lambda *_a, **_kw: None)
-            return build(drive, declared, mode="nano")
+            return fit.build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=schemas,
+                route_resolver=lambda *_a, **_kw: (route, _main_window(route, observed, window) if manual else observed))
     start.store, start.effects, start.whole, start.retained = path, effects, whole, retained
     return start
 
@@ -130,7 +134,9 @@ def test_the_issue_rows_refusal_names_a_window_its_own_start_holds_at(issue_row,
     unfit = _refused(issue_row, 29_956, manual=manual, catalogue_ceiling=catalogue_ceiling)
     [whole], [pointer] = issue_row.whole, issue_row.retained
     assert pointer and "[Exact task input source]" in pointer and unfit.alternate_start_input
-    assert whole.memory_measured and whole.measurement_density == pytest.approx(0.8)
+    for refusal in (whole, unfit):
+        assert refusal.memory_measured and refusal.measurement_density == pytest.approx(0.8)
+        assert refusal.fixed_input_tokens <= 19_956 < refusal.estimated_input_tokens
     base = _rounded(whole.estimated_input_tokens + whole.response_reserve_tokens)
     again = _refused(issue_row, base, advised=False)  # the regression: the number named before is refused
     assert again.measurement_density > unfit.measurement_density

@@ -136,9 +136,9 @@ def _buffer(window):
 def _window_edit(state, snapshot, record):
     """Empty setting means a size estimate only, not a Main edit. A role cap is distinct from the serving buffer."""
     from ouroboros import capability_evidence as ce
-    from ouroboros.llm_ollama_policy import native_target_key
+    from ouroboros.llm_ollama_policy import native_target_key, ollama_window_advice_facts
     from ouroboros.route_choice import LEAD_ROLE
-    from ouroboros.server_window import ollama_window_advice_facts, physical_statement, private_host
+    from ouroboros.server_window import physical_statement, private_host
 
     evidence, route, limit = state.evidence, state.route, record.total
     role = route.get("model_role", "main")

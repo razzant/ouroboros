@@ -39,6 +39,28 @@ def explicit_load_window(requested, maximum):
     return min(requested, maximum) if maximum else None
 
 
+def ollama_window_advice_facts(target: dict) -> tuple[bool, int | None]:
+    """Project passive sizing advice from the captured local /show and any digest already read.
+
+    An explicit cloud tag or a fresh cloud statement excludes local advice. Stale or mismatched
+    evidence allows conditional guidance, never a number. This reads no server and changes no record.
+    """
+    from ouroboros.capability_evidence import _CONFIRMED_TTL_SEC, _age_seconds
+    from ouroboros.server_window import ollama_cloud_tag
+
+    record = target.get("ollama_record") or {}
+    if record.get("protocol") != "ollama" or ollama_cloud_tag(target.get("resolved_model")):
+        return False, None
+    digest = target.get("ollama_sizing_digest")
+    if ((digest and digest != record.get("digest"))
+            or _age_seconds(str(record.get("shown_at") or "")) >= _CONFIRMED_TTL_SEC):
+        return True, None
+    if record.get("cloud_proxy") is True:
+        return False, None
+    maximum = record.get("maximum")
+    return True, maximum if record.get("local_model") is True and type(maximum) is int and maximum > 0 else None
+
+
 def native_target_key(target):
     """Only an account-bound physical target may reuse a native protocol or load receipt."""
     from ouroboros.context_window import bound_target_scope
