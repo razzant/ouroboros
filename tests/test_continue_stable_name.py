@@ -522,7 +522,10 @@ def test_late_coined_name_reopens_over_its_terminal_publication(env, monkeypatch
         return page, next(row for row in page if row.get("summary_kind") == "terminal_root_projection")
 
     page, receipt = reload()
-    frozen = receipt["historical_terminal"]
+    # Only the matching attempt gets the live conversion offer. The publication never stores it.
+    frozen = dict(receipt["historical_terminal"])
+    assert frozen.pop("convertible_to_project") is True
+    assert "convertible_to_project" not in published
     assert (frozen["suggested_name"], frozen["named_by_summary"]) == (initial, initial == "Ready!")
     [progress] = [row for row in page if row["is_progress"]]
     assert page.index(progress) < page.index(receipt) and progress["named_by_summary"] is False

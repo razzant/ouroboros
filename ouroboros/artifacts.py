@@ -8,6 +8,7 @@ import logging
 import os
 import pathlib
 import re
+import stat
 from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -1247,13 +1248,36 @@ def _register_task_artifact_records(artifact_dir: pathlib.Path, records: Iterabl
     update_json_locked(artifact_dir / _ARTIFACT_MANIFEST, merge)
 
 
-def registered_task_artifact(drive_root: Any, task_id: str, name: str) -> Optional[Dict[str, Any]]:
-    """Read one host registration, including an output published before task finality."""
+def registered_task_artifact(drive_root: Any, task_id: str, name: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:
+    """Read one host registration; destructive callers must distinguish unreadable from absent."""
     from ouroboros.confined_files import read_confined_json
 
     root = pathlib.Path(drive_root).resolve()
     path = task_artifact_dir_path(root, task_id) / _ARTIFACT_MANIFEST
-    manifest = (read_confined_json(root, path.relative_to(root).parts) or {}).get("artifacts")
+    document = read_confined_json(root, path.relative_to(root).parts, strict=strict)
+    manifest = document.get("artifacts") if document is not None else None
+    if strict and document is not None:
+        if document.get("schema_version") != 1 or not isinstance(manifest, dict):
+            raise ValueError("invalid artifact manifest")
+        if name in manifest and not isinstance(manifest[name], dict):
+            raise ValueError("invalid artifact registration")
+        if name not in manifest:
+            for key, record in manifest.items():
+                if key.casefold() != name.casefold():
+                    continue
+                # A name alone cannot distinguish a filesystem alias from a case-sensitive sibling.
+                try:
+                    wanted, registered = (path.with_name(part).lstat() for part in (name, key))
+                    known = all(info.st_ino and stat.S_ISREG(info.st_mode)
+                                and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                                for info in (wanted, registered))
+                    if known and not os.path.samestat(wanted, registered):
+                        continue
+                except OSError:
+                    pass  # uncertain identity protects the registration
+                if not isinstance(record, dict):
+                    raise ValueError("invalid artifact registration")
+                return dict(record)
     row = manifest.get(name) if isinstance(manifest, dict) else None
     return dict(row) if isinstance(row, dict) else None
 

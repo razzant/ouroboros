@@ -74,8 +74,9 @@ def test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider(d
     server["stop_server"]()
     settings_path = server["data_dir"] / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    # The loopback provider names one local engine. Alpha's turn and Gamma's project worker both hold a call.
     settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light",
-                    OUROBOROS_MODEL_FALLBACKS=f"{SOURCE}::mock-fallback",
+                    OUROBOROS_MODEL_FALLBACKS=f"{SOURCE}::mock-fallback", OUROBOROS_MODEL_MAX_CONCURRENCY=2,
                     OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off",
                     OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
@@ -263,14 +264,21 @@ def test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider(d
                                        ".some((node) => node.textContent === 'Recent')", timeout=20_000)
                 sheet = page.evaluate(_SHEET)
                 seen.setdefault("recent_sheets", []).append(sheet)
-                # No row follows Main; the chat's own model stands first among the recent ones, chosen, then the
-                # recent picks, newest first, never twice.
+                # Main is available but not selected. The chat's own model leads the recent picks, newest first.
                 recent = next(group for group in sheet["groups"] if group["heading"] == "Recent")
                 assert [(row["id"], row["selected"]) for row in recent["rows"]] == \
                     [("mock-other", True), ("mock-queued", False), ("mock-picked", False)], sheet
-                assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], sheet
+                assert [(row["row"], row["selected"]) for row in sheet["groups"][0]["rows"]] == [("main", False)], sheet
                 assert _preferences(page)["model_recents"] == recents
                 _close_sheet(page)
+            # One press restores following Main without writing the role or choosing one of the recent routes.
+            _sheet_follow(page, "#chat-model-mode")
+            page.wait_for_function("() => document.querySelector('#chat-model-mode').dataset.own === 'false'", timeout=20_000)
+            assert writes[-1] == ("owner/chat-model", {"kind": "main", "scope": "main_chat"}), writes
+            state = _state(page)
+            assert state["main_chat"]["model_choice"] == {"kind": "main"}
+            assert state["main_route"] == {"model": MAIN, "use_local": False}
+            assert _preferences(page)["model_recents"] == recents
         finally:
             provider.release_all()
             (evidence / "wire-seen.json").write_text(json.dumps(seen, indent=2, default=str), encoding="utf-8")

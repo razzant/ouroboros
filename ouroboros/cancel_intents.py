@@ -254,8 +254,8 @@ def settled_status(drive_root: Any, task_id: str) -> str:
         return ""
 
 
-def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) -> str:
-    """Follow reciprocal stored retry links within the caller's control decision. Same-id retries stay exact."""
+def _validated_retry_chain(drive_root: Any, task_id: str, *, txn=None) -> tuple[str, set[str]]:
+    """Follow reciprocal stored retry links and return the leaf and checked IDs. Same-id retries stay exact."""
     from ouroboros.task_results import _admit_stored, load_task_result, resolve_task_lineage
 
     def read(tid):
@@ -281,7 +281,7 @@ def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) 
         superseded_by = str(current.get("superseded_by") or "").strip()
         retry_task_id = str(current.get("retry_task_id") or "").strip()
         if not superseded_by and retry_task_id in ("", current_id):
-            return current_id
+            return current_id, seen
         if not superseded_by or superseded_by != retry_task_id:
             raise CancelIntentLineageIndeterminate(
                 f"timeout retry lineage from {current_id} is not reciprocal"
@@ -331,12 +331,17 @@ def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) 
     )
 
 
-def _validated_retry_root_cancel_key(
-    drive_root: Any, task_id: str, *, task_hint: Any = None,
-) -> str:
-    """Return the logical root key for a proven physical root retry leaf.
+def _validated_single_cancel_target(drive_root: Any, task_id: str, *, txn=None) -> str:
+    """The physical target of a single-task control, after the bounded retry walk."""
+    return _validated_retry_chain(drive_root, task_id, txn=txn)[0]
 
-    Ordinary tasks and same-id retries return ``""``.  A new-id retry is an
+
+def _validated_retry_root(
+    drive_root: Any, task_id: str, *, task_hint: Any = None,
+) -> tuple[str, set[str] | None]:
+    """Return the logical root key and checked IDs for a proven physical root retry leaf.
+
+    Ordinary tasks and same-id retries return ``("", None)``.  A new-id retry is an
     alias of its logical root only when its durable row has the typed root
     attempt shape *and* the reciprocal forward chain from that root ends at
     this exact physical id.  Retry admission uses this while checking cancel
@@ -373,7 +378,7 @@ def _validated_retry_root_cancel_key(
             raise CancelIntentLineageIndeterminate(
                 f"task-result authority has no durable row for retry leaf {tid}"
             )
-        return ""
+        return "", None
     lineage = resolve_task_lineage(
         tid,
         metadata=current.get("metadata"),
@@ -384,13 +389,19 @@ def _validated_retry_root_cancel_key(
         timeout_retry_from=current.get("timeout_retry_from"),
     )
     if not lineage.get("is_retry_root_attempt"):
-        return ""
+        return "", None
     logical_root = _valid_task_id(str(lineage.get("root_task_id") or ""))
-    if _validated_single_cancel_target(drive_root, logical_root) != tid:
+    leaf, attempts = _validated_retry_chain(drive_root, logical_root)
+    if leaf != tid:
         raise CancelIntentLineageIndeterminate(
             f"logical retry root {logical_root} does not resolve to {tid}"
         )
-    return logical_root
+    return logical_root, attempts
+
+
+def _validated_retry_root_cancel_key(drive_root: Any, task_id: str, *, task_hint: Any = None) -> str:
+    """Only the logical cancellation alias; an ordinary or same-id attempt has none."""
+    return _validated_retry_root(drive_root, task_id, task_hint=task_hint)[0]
 
 
 def request_cancel(
@@ -1482,24 +1493,33 @@ def cancel_state_fields(drive_root: Any, task_id: str, *, intents: Optional[Dict
     return fields
 
 
-def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False) -> bool:
+def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False,
+                   also_intent_for: str = "") -> bool:
     """Both cancel-pending carriers in ONE predicate — fail-soft.
 
     The durable intent projection is the live authority; the legacy
     ``cancel_requested`` STATUS latch covers pre-redesign result files that boot
     migration has not converted yet. Steering-refusal call sites must consult
     both, or a task wedged in the old shape still accepts new owner messages
-    while the supervisor is tearing it down.
+    while the supervisor is tearing it down. ``also_intent_for`` adds a running retry's intent
+    from the same projection read (boot migration gives any legacy latch its intent).
     """
-    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy) is not None
+    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy,
+                           also_intent_for=also_intent_for) is not None
 
 
-def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool) -> Optional[Dict[str, Any]]:
+def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool,
+                    also_intent_for: str = "") -> Optional[Dict[str, Any]]:
     """``cancel_pending``'s one read: the active intent row, ``{}`` for the legacy latch alone, None for neither."""
     from ouroboros.store import StoreBusy
 
     try:
-        if (row := active_intent(drive_root, task_id, strict=strict)) is not None:
+        if also_intent_for:
+            intents = active_intents(drive_root, strict=strict)
+            row = intents.get(_valid_task_id(task_id), intents.get(_valid_task_id(also_intent_for)))
+        else:
+            row = active_intent(drive_root, task_id, strict=strict)
+        if row is not None:
             return row
     except Exception:
         if strict:

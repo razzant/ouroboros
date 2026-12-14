@@ -308,6 +308,10 @@ MEASURED_DELIVERY = [
                                      # 87c17e8df8: 274; 121f4a75bf before row 26's paragraph: 272; 9cb38a83a7: 264;
                                      # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
     (150, 254, 100_000, "diff"),     # whole design section still fits
+    # 7324fe6fa0 shortened the inlined chapter 10 on current facts: one more fixture line fits at each edge. Chapter
+    # 10's decision row and closed road for the telling (71 characters more in every body packet) take that line
+    # back: measured on the two together, the whole design section holds through 255, the last whole source is 261,
+    # the last reviewed size 564.
     (150, 255, 100_000, "diff"),     # the last size with the whole design section
     (150, 256, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
                                      # This pair moves with the inlined text (the 06-1 preamble lost 3

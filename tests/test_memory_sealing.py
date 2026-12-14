@@ -172,3 +172,58 @@ def test_story_links_terminal_rows_once_per_capture_without_reading_room_history
     # The writers' terminal rows come from the stored facts of the rows after the frontier: the capture reads
     # the stored prefix's last row again (its anchor) and nothing else, the room's foreign history least of all.
     assert chain.rows == dialogue.rows == 0 and tail.rows == 1
+
+
+@pytest.mark.parametrize("home", ["555", "1"])
+def test_a_close_by_telling_links_its_writers_later_terminal_rows_in_each_room_it_tells(tmp_path, home):
+    """A work that closes with a telling, then finishes: its own final reply and the host's summary land after the
+    telling. They are linked below it, as below a page, in the telling's home room and in every room it took rows
+    in, so the room it told does not reopen and owes no page. Another work's terminal rows, a child's, and the
+    writer's rows once the telling is withdrawn stay open."""
+    from ouroboros import memory_sealing
+
+    store = ChronicleStore(tmp_path)
+    store.ensure_activated()
+    rows = chat(tmp_path, [
+        {"chat_id": 555, "direction": "in", "ts": ts(1), "text": "please count the crates", "client_message_id": "c1"},
+        {"chat_id": 555, "direction": "out", "ts": ts(2), "text": "counting", "task_id": "writer01"},
+        {"chat_id": 555, "direction": "out", "ts": ts(3), "text": "twelve crates", "task_id": "writer01"}])
+    main = {"id": "next0001", "chat_id": 1}
+
+    def view():
+        return mv.capture_memory_view(tmp_path, main, mv.view_spec_for_task(main, tmp_path))
+
+    def open_rooms(snapshot):
+        return {room["room_id"] for group in snapshot.conversations for room in group["rooms"]}
+
+    assert "555" in open_rooms(view())
+    ctx = ctx_for(tmp_path, "writer01", current_chat_id=555)
+    told = write(ctx, kind="telling", room_id=home, text="I counted the crates: twelve.",
+                 over=[{"room_id": "555", "to": addr(rows[-1])}])
+    assert told["ok"] and told["rows"] == 3, told
+    final, summary = chat(tmp_path, [
+        {"chat_id": 555, "direction": "out", "ts": ts(20), "text": "Final", "task_id": "writer01", "terminal_origin": "model_final"},
+        {"chat_id": 555, "direction": "system", "ts": ts(21), "text": "Done", "task_id": "writer01", "type": "task_summary",
+         "status": "completed"}])
+    by_room = {"555": [(chat_chain.row_address(row), row, n) for n, row in enumerate((final, summary))]}
+    assert memory_sealing.linked_rows(tmp_path, store, by_room) == {sha(final), sha(summary)}
+    line = (f"- Later terminal rows of task writer01 (host-linked, not what the telling stands over): task final report "
+            f"(status not recorded); host summary (completed); memory_read(room_id='555', rows=true, "
+            f"from='{addr(final)}', to='{addr(summary)}')")
+    assert line in _memory_read(ctx, node_id=told["node_id"]).splitlines()
+    snapshot = view()
+    assert line in mv.render_story(snapshot).splitlines()
+    assert "555" not in open_rooms(snapshot) and snapshot.waiting["conversations"]["count"] == 0  # told: nothing reopens
+    assert not {sha(final), sha(summary)} & store.sealed_row_refs("555")  # linked, never taken into its coverage
+    # The other direction: another work's final and a child's are nobody's to link, and the room shows them.
+    foreign, child = chat(tmp_path, [
+        {"chat_id": 555, "direction": "out", "ts": ts(30), "text": "Another work's final", "task_id": "other001",
+         "terminal_origin": "model_final"},
+        {"chat_id": 555, "direction": "out", "ts": ts(31), "text": "A child's final", "task_id": "child001",
+         "root_task_id": "writer01", "terminal_origin": "model_final"}])
+    after = {"555": [(chat_chain.row_address(row), row, n) for n, row in enumerate((final, summary, foreign, child))]}
+    assert memory_sealing.linked_rows(tmp_path, store, after) == {sha(final), sha(summary)}
+    assert "555" in open_rooms(view()) and "other001" not in _memory_read(ctx, node_id=told["node_id"])
+    # Withdrawn, the telling links nothing: its writer's terminal rows are open rows of the room again.
+    assert store.decide(told["node_id"], False, MIND, "told wrongly").ok
+    assert memory_sealing.linked_rows(tmp_path, store, after) == set()

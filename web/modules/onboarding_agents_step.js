@@ -14,6 +14,7 @@ import {
 } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
+import { tierMapKey } from './model_role_values.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
 export const AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }));
@@ -187,6 +188,26 @@ export function onboardingSettingsDraft({
  *  a draft names it untouched in `propose_models` until an edit types, picks, adds or removes a Fallback route (the roles
  *  editor's `route`). From then on its text is the owner's, that very label included; it is never told by the text. */
 export const keptLocalFallback = (state) => (state.localFallbackOnly === true ? ['OUROBOROS_MODEL_FALLBACKS'] : []);
+
+/** Main as Skip agent defaults prepares the reviewers for it: its model, account and the tier it runs on, its own, else
+ *  the kept old tier until one is picked for Main, Default too (model_role_values.retainedTierOf). */
+export function setupMainBinding(state) {
+    const kept = state.retainedTier && !state.tierChoices?.includes('main') ? state.retainedTier.tier : '';
+    return JSON.stringify([state.mainModel, state.modelAccounts?.main || '', state.modelProcessingPreferences?.main || kept || '']);
+}
+
+/** Accept an answer for the draft plus the proposals the wizard will actually take. If some differ, or the role tier
+ *  map Start sends on those final routes (`tiersOf`: a kept old tier fills a role a proposal leaves serving itself)
+ *  differs from the one asked with, ask once for the held draft, keeping the existing preview generation check and
+ *  the request's tier read and choice. */
+export function heldModelPreview(request, answer, held, mayPropose, kept, tiersOf = (draft) => draft) {
+    const proposed = answer?.model_settings || {};
+    const final = Object.fromEntries(Object.entries(held).map(([key, value]) => [key, mayPropose.has(key) && key in proposed ? proposed[key] : value]));
+    const next = tiersOf({ ...request, ...final });
+    return Object.entries(final).some(([key, value]) => value !== (key in proposed ? proposed[key] : request[key]))
+        || tierMapKey(next[MODEL_PROCESSING_PREFERENCES_KEY]) !== tierMapKey(request[MODEL_PROCESSING_PREFERENCES_KEY])
+        ? { ...next, propose_models: kept } : null;
+}
 
 /** While it is kept, the Fallback shown is what the server reads from the choice (server_runtime.local_fallback_only):
  *  Main's local label while the Fallback lane runs local (`localOn`), the saved blank once it does not, never a key's

@@ -30,6 +30,7 @@ from ouroboros.tools.chronicle import (
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
 from tests._store_shared import result_exists, seed_result
+from tests._chronicle_pages import read_everything
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = tool_result_limit("memory_read")
@@ -39,7 +40,11 @@ LIGHT = {"kind": "helper", "route": "configured-light"}
 
 def ctx_for(root: pathlib.Path, task_id: str = "root0001", **fields) -> ToolContext:
     fields.setdefault("current_chat_id", 1)
-    return ToolContext(repo_dir=root, drive_root=root, task_id=task_id, **fields)
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id=task_id, **fields)
+    # These tests' subject is not the read floor (tests/test_chronicle_telling.py owns it): their integrating mind
+    # read what it writes over. A delegated focus keeps its real, empty record: its floor is tested here.
+    delegated = (fields.get("task_metadata") or {}).get("delegation_role") == "subagent"
+    return ctx if delegated else read_everything(ctx)
 
 
 def ts(n: int) -> str:
@@ -967,8 +972,10 @@ def test_tools_module_imports_no_retired_memory_machinery_and_lazy_domains_stay_
     # Retained source bytes reach D05 through its scoped reader (``recent_tasks.read_scoped_actor_source``), which admits
     # the reading actor before the artifact loader runs. A task page's owner lookups live in chronicle_task_coverage.py:
     # the D15->D17 boundary they cross stays lazy there.
-    lazy = {"tools/chronicle.py": {"ouroboros.dialogue_evidence", "ouroboros.projects_registry",
-                                   "ouroboros.store_bindings", "ouroboros.terminal_projection", "ouroboros.tools.recent_tasks"},
+    # The room, the row expansion and the host stamp live in tools/chronicle_coverage.py with their lazy boundaries.
+    lazy = {"tools/chronicle.py": {"ouroboros.projects_registry", "ouroboros.store_bindings", "ouroboros.tools.recent_tasks"},
+            "tools/chronicle_coverage.py": {"ouroboros.dialogue_evidence", "ouroboros.store_bindings",
+                                            "ouroboros.terminal_projection"},
             "chronicle_task_coverage.py": {"ouroboros.chat_annotations", "ouroboros.project_dialogue",
                                            "ouroboros.projects_registry"}}
     top, nested = {}, {}
@@ -979,15 +986,17 @@ def test_tools_module_imports_no_retired_memory_machinery_and_lazy_domains_stay_
         assert not (top[path] | nested[path]) & forbidden, path
         assert lazy[path] <= nested[path] and not lazy[path] & top[path], path
         assert not top[path] & {"ouroboros.artifacts", "ouroboros.project_dialogue"}, path
-    assert "ouroboros.chronicle_task_coverage" in top["tools/chronicle.py"]  # the facade's page selection is its owner's
+    assert "ouroboros.chronicle_task_coverage" in top["tools/chronicle_coverage.py"]  # a task page's selection is its owner's
+    assert "ouroboros.tools.chronicle" not in top["tools/chronicle_coverage.py"] | nested["tools/chronicle_coverage.py"]
 
 
 def test_the_write_and_read_schemas_carry_account_selection_and_revision():
     from ouroboros.tools.chronicle import chronicle_tools
 
     schemas = {entry.name: entry.schema["parameters"]["properties"] for entry in chronicle_tools()}
-    assert schemas["chronicle_write"]["kind"]["enum"] == ["page", "part", "note", "correction", "decision", "account", "selection"]
-    assert {"sources", "replaces", "shown"} <= set(schemas["chronicle_write"])
+    assert schemas["chronicle_write"]["kind"]["enum"] == ["telling", "page", "part", "note", "correction", "decision",
+                                                          "account", "selection"]  # the one act first, the old kinds kept
+    assert {"sources", "replaces", "shown", "over", "cite", "accept", "target_ids"} <= set(schemas["chronicle_write"])
     assert schemas["chronicle_write"]["sources"]["type"] == "array" and schemas["chronicle_write"]["shown"]["type"] == "boolean"
     assert schemas["memory_read"]["revision"]["type"] == "string"
     assert "'*'" in schemas["memory_read"]["room_id"]["description"]
@@ -1582,8 +1591,17 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
         monkeypatch.setattr(fr, "_own_size", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
     elif kind == "part":  # the members' reads by id, after the part is saved
         monkeypatch.setattr(fr, "_read", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
-    else:
-        monkeypatch.setattr(ChronicleStore, "get", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
+    else:  # every read by id once the record is saved (the read floor reads an account's sources before it)
+        saved, get, commit = [], ChronicleStore.get, ChronicleStore._commit
+
+        def committed(self, *a, **kw):
+            result = commit(self, *a, **kw)
+            saved.append(result)
+            return result
+
+        monkeypatch.setattr(ChronicleStore, "_commit", committed)
+        monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: (_ for _ in ()).throw(OSError("index unreadable"))
+                            if saved else get(self, ident))
     args = {"page": dict(text="Next.", covers={"from": addr(rows[1]), "to": addr(rows[1])}),
             "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
             "account": dict(text="About it.", sources=[page]),

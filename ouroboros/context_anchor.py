@@ -129,7 +129,7 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
     usage[INPUT_ANCHOR_KEY] = anchors
     from ouroboros.context_window import observation_scope, record_observation
     accepted, scope = real if capacity is None else min(real, capacity), observation_scope(plan)
-    # A native send carries the load statement it was dispatched under (``llm_ollama._load_statement``): its
+    # A native send carries the load statement it was dispatched under (``llm_ollama_policy.load_statement``): its
     # acceptance is capacity only for that load. This task's floor is kept under that statement's order and read
     # under the order current at a fit (``main_input_anchor``), and ``record_observation``'s conditional write drops
     # the durable row once a newer statement was published, as ``record_refusal`` binds a refusal to its dispatch.

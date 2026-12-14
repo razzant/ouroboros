@@ -16,6 +16,8 @@ from tests.ui_console_errors import record_console_errors, record_failed_loads, 
 
 pytestmark = [pytest.mark.ui_browser]
 
+_ADD_COMPATIBLE = '[data-connection-add="openai-compatible"]:not([data-connection-preset])'
+
 
 @contextmanager
 def _server():
@@ -99,7 +101,7 @@ def test_first_run_named_servers_keep_routes_and_credentials_in_settings(direct_
         # These are deliberate no-engine fixture reads; retain all raw diagnostics below.
         page.goto(ui["url"] + "/onboarding", wait_until="networkidle")
         _open_compatible_card(page)
-        expect(page.locator('[data-connection-add="openai-compatible"]')).to_be_visible()
+        expect(page.locator(_ADD_COMPATIBLE)).to_be_visible()
         # The card's shared renderer resolves assets beside its own builtin module,
         # independently of the main interface's selected /static tree.
         icon = page.locator('[data-provider-card="compatible"] .settings-provider-icon')
@@ -119,7 +121,7 @@ def test_first_run_named_servers_keep_routes_and_credentials_in_settings(direct_
         }
         for label, url, key in (("Local reasoning server with a long descriptive name", alpha_url, ""),
                                 ("Research server", beta_url, "b")):
-            page.locator('[data-connection-add="openai-compatible"]').click()
+            page.locator(_ADD_COMPATIBLE).click()
             row = page.locator('[data-connection-row][data-uid]').last
             row.locator('[data-connection-field="base_url"]').fill(url)
             expect(page.locator('#next-btn')).to_be_disabled()
@@ -296,7 +298,7 @@ def test_undo_named_server_edits_restores_the_current_wizard_draft(direct_server
         expect(default.locator('[data-connection-status]')).to_have_text('No key')
         base.fill('')
         page.locator('#s-openai-compatible-key').fill('')
-        page.locator('[data-connection-add="openai-compatible"]').click()
+        page.locator(_ADD_COMPATIBLE).click()
         row = page.locator('[data-connection-row][data-uid]').last
         row.locator('[data-connection-label]').fill('Research server')
         row.locator('[data-connection-field="base_url"]').fill(url)

@@ -925,9 +925,21 @@ def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monk
     tss.put_source(data, tid, "workspace_residual/w/row.txt", b"sample 47\n", category="workspace_residual", source_id="w")
     ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    with monkeypatch.context() as fallback:
+        fallback.setattr(code_search_rg, "_rg_binary", lambda: "")
+        python_out = core._code_search(ctx, "[0-9]+", root="artifact_store", regex=True)
+        assert "loose_note.txt:1:" in python_out and "workspace_residual/w/row.txt:1:" in python_out
+        assert "ripgrep" not in python_out
+
+    # A source checkout need not have rg. Still exercise the mixed-engine
+    # disclosure there. Only real rg understands the POSIX digit class.
+    query = "[[:digit:]]+"
     if not code_search_rg._rg_binary():
-        pytest.skip("ripgrep is not available on this host")
-    regex_out = core._code_search(ctx, "[[:digit:]]+", root="artifact_store", regex=True)
+        from tests.test_code_search_rg import _install_fake_rg
+
+        _install_fake_rg(tmp_path, monkeypatch)
+        query = "sample 47"
+    regex_out = core._code_search(ctx, query, root="artifact_store", regex=True)
     assert "loose_note.txt:1:" in regex_out
     assert "1 container/packed source(s) searched with Python regex" in regex_out
     literal_out = core._code_search(ctx, "sample 47", root="artifact_store")
@@ -1354,7 +1366,7 @@ def test_partial_containers_concurrent_confined_reads_and_reserved_copy(tmp_path
     z_db.write_bytes(b"")
     a_db = tss.container_path_for_task(data, "t-app")
     a_db.parent.mkdir(parents=True)
-    with sqlite3.connect(str(a_db)) as c:
+    with contextlib.closing(sqlite3.connect(str(a_db))) as c:
         c.execute(f"PRAGMA application_id = {tss._CONTAINER_APP_ID}")
         c.commit()
 

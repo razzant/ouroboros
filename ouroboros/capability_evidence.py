@@ -40,7 +40,7 @@ import pathlib
 import re
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from ouroboros.deadline_utils import parse_deadline_ts, utc_now
@@ -56,9 +56,6 @@ from ouroboros.context_budget import _parse_ctx_limit_number  # noqa: F401 — s
 
 log = logging.getLogger(__name__)
 
-# Every whole-store load->mutate->save (``_store_transaction``) runs under this RLock for the
-# process's threads and a stable sidecar lock for other processes; atomic_write_json alone only
-# prevents torn files, so a stale snapshot could otherwise erase or resurrect a newer record.
 _STORE_LOCK = threading.RLock()
 _STORE_LOCK_WAIT_SEC = 4.0  # the platform lock's established bounded wait
 
@@ -352,23 +349,11 @@ def _store_path(drive_root: Any) -> pathlib.Path:
 
 
 def _load(drive_root: Any) -> Dict[str, Any]:
-    data = read_json_dict(_store_path(drive_root))
-    if isinstance(data, dict):
-        data.setdefault("probes", {})
-        data.setdefault("owner_acks", {})
-        # Model-global rows older releases learned (effort bands, rejected parameters) stay
-        # loadable and every writer carries them forward; nothing reads them. Exact-route
-        # request adaptation belongs to ``request_wire_recovery``.
-        data.setdefault("effort_ceilings", {})
-        data.setdefault("effort_floors", {})
-        data.setdefault("rejected_params", {})
-        data.setdefault("token_density", {})
-        data.setdefault("image_input", {})  # route-scoped catalog statements (vision_routing)
-        return data
-    return {
-        "probes": {}, "owner_acks": {}, "effort_ceilings": {},
-        "effort_floors": {}, "rejected_params": {}, "token_density": {}, "image_input": {},
-    }
+    data = read_json_dict(_store_path(drive_root)) or {}
+    # Preserve legacy model-global effort and rejected-parameter rows; request_wire_recovery owns adaptation now.
+    for kind in ("probes", "owner_acks", "effort_ceilings", "effort_floors", "rejected_params", "token_density", "image_input"):
+        data.setdefault(kind, {})
+    return data
 
 
 def _read(drive_root: Any) -> Dict[str, Any]:
@@ -389,14 +374,11 @@ def _save(drive_root: Any, data: Dict[str, Any]) -> bool:
 
 @contextmanager
 def _store_transaction(drive_root: Any) -> Iterator[None]:
-    """Hold the store for one fresh load -> mutation -> atomic save, across threads and processes.
+    """Serialize load→mutate→save (atomic rename alone cannot prevent lost updates).
 
-    Threads of this process queue on ``_STORE_LOCK``; other processes on the store's sidecar
-    ``capability_evidence.json.lock``, the one ``update_json_locked`` would take (``json_update_lock``).
-    Not re-entrant per store: a nested transaction on the same store waits out the bounded wait.
-    Raises ``TimeoutError`` when another process keeps the sidecar past that wait: a best-effort
-    observation skips its write, an owner action reports the failure. Network reads stay outside.
-    """
+    The process RLock precedes the bounded JSON sidecar, shared with ``update_json_locked``.
+    Same-store nesting times out on the sidecar. Network stays outside; on timeout
+    best-effort writers skip the write, owner operations report the failure."""
     with _STORE_LOCK, json_update_lock(_store_path(drive_root), timeout_sec=_STORE_LOCK_WAIT_SEC):
         yield
 
@@ -1215,17 +1197,18 @@ def _probe_window(
         raise
     except OllamaRouteUnsettledError as exc:
         return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
-    native_mode = ""
     if native is not None:
-        from ouroboros.llm_ollama_policy import native_target_key
+        from ouroboros.llm_ollama_policy import load_detail, native_target_key, planned_window
         cache_key = native_target_key(native[0])
-        requested = native[1]
-        native_mode = f"Ollama /api/show ({requested})" if requested else "Ollama /api/ps"
+        if native[1] and not allow_fetch:
+            record = native[0].get("ollama_record") or {}
+            maximum = (record.get("maximum") or 0) if _age_seconds(record.get("shown_at", "")) <= _CONFIRMED_TTL_SEC else 0
+            return planned_window(native[1], min(native[1], maximum), fp, model, provider), ""
     cached = data.get("probes", {}).get(cache_key)
-    if native_mode and (cached or {}).get("detail") != native_mode:
-        cached = None  # Settings changed the load this route will request.
-    elif not native_mode and str((cached or {}).get("detail", "")).startswith("Ollama /api/"):
-        cached = None  # Pre-binding native receipts cannot identify the answering account.
+    detail = str((cached or {}).get("detail", ""))
+    if (native is not None and not detail.startswith(load_detail())
+            or native is None and detail.startswith("Ollama /api/")):
+        cached = None  # Neither a legacy /show setting nor a pre-binding row is evidence of this runner.
 
     if subscription and not account_bound and str((cached or {}).get("status") or "") in _KNOWN_STATUS:
         # Model-only legacy evidence cannot certify any subscription account.
@@ -1268,8 +1251,10 @@ def _probe_window(
         from ouroboros.llm_ollama import OllamaProgramChanged
         try:
             window, observed_at, stated = read_ollama_window(*native), utc_now_iso(), [SOURCE_SERVER_METADATA]
+            if native[1]:
+                return planned_window(native[1], window, fp, model, provider, observed_at, native[0].get("ollama_plan_baseline")), "answered" if window else "failed"
         except OllamaProgramChanged:
-            native, native_mode, cached, cache_key = None, "", None, fp
+            native, cached, cache_key = None, None, fp
         except OllamaUpgradeRequired:
             raise
         except OllamaRouteUnsettledError as exc:
@@ -1289,7 +1274,7 @@ def _probe_window(
         # The current selected model has no reported load. An earlier /ps
         # cannot size this call, or a subsequent cache-only projection.
         ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider,
-                                ts=observed_at, detail=native_mode)
+                                ts=observed_at, detail=load_detail())
         from ouroboros.llm_ollama_policy import record_window
         record_window(native[0], 0, root=drive_root, previous=data.get("probes", {}).get(cache_key))
         return ev, "answered"
@@ -1302,10 +1287,10 @@ def _probe_window(
             # rides back to the planner on the stored row; a losing read returns
             # the winner's current statement instead of replacing the current load.
             from ouroboros.llm_ollama_policy import record_window
-            sequence = record_window(native[0], window, requested=native[1], root=drive_root,
-                                     previous=data.get("probes", {}).get(cache_key))
+            sequence = record_window(native[0], window, root=drive_root, previous=data.get("probes", {}).get(cache_key))
             held = _read(drive_root).get("probes", {}).get(cache_key)
-            if isinstance(held, dict) and (sequence is not None or str(held.get("status") or "") in _KNOWN_STATUS):
+            if (isinstance(held, dict) and str(held.get("detail", "")).startswith(load_detail())
+                    and (sequence is not None or str(held.get("status") or "") in _KNOWN_STATUS)):
                 # This call's own answer only while the stored row still carries the order its
                 # write was given: a statement published since is recorded, never just measured.
                 return _cached_evidence(held, fp, model, provider, stale=_probe_age(held) > _CONFIRMED_TTL_SEC), (
@@ -1313,10 +1298,10 @@ def _probe_window(
             # The winning statement was itself retired (a concurrent Auto read found
             # no load): this call's sizing stays unknown, never its superseded read.
             return CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider,
-                                      ts=observed_at, detail=native_mode), "answered"
+                                      ts=observed_at, detail=load_detail()), "answered"
         ev = CapabilityEvidence(window, STATUS_CONFIRMED, (stated or [SOURCE_PROVIDER_METADATA])[0], fp, model, provider,
                                 ts=observed_at, stale=_age_seconds(observed_at) > _CONFIRMED_TTL_SEC,
-                                detail=native_mode or "provider metadata")
+                                detail="provider metadata")
         stamp_receipt(ev)
         _store_evidence(drive_root, "probes", cache_key, ev.to_json())
         return ev, "answered"
@@ -1342,16 +1327,20 @@ def _probe_window(
     else:
         ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
                                 detail="no provider window metadata; sizing evidence is unknown")
-    _store_evidence(drive_root, "probes", cache_key, ev.to_json())
+    if native is None:  # No observation of a native load; do not replace a concurrent /ps receipt.
+        _store_evidence(drive_root, "probes", cache_key, ev.to_json())
     return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_code(target) else ""  # do not repeat Kimi's read for output
 
 
 def with_role_window(evidence: CapabilityEvidence, window: int) -> CapabilityEvidence:
     """The role declaration wins without borrowing a metadata observation date."""
-    from dataclasses import replace
-
-    return replace(evidence, window_tokens=window, window_kind="total", status=STATUS_ASSERTED,
-                   source=SOURCE_USER_SETTING, stale=False, ts="", detail="role Window set by owner") if window else evidence
+    if not window:
+        return evidence
+    facts = evidence.route_facts
+    return replace(evidence, window_tokens=min(window, facts.get("next_load") or window), window_kind="total",
+                   status=STATUS_ASSERTED, source=SOURCE_USER_SETTING, stale=False, ts="",
+                   detail="role Window set by owner",
+                   route_facts={**facts, "role_window": window} if "requested_load" in facts else facts)
 
 
 def _pool_bound(drive_root: Any, evidence: CapabilityEvidence, route: Dict[str, Any]) -> Optional[CapabilityEvidence]:
@@ -1441,7 +1430,6 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     (its identity). That account's fresh record answers without a question; otherwise ``ask`` is asked, so a
     preference never becomes a pin, and the pool bound or the pin's record follow that question.
     """
-    from dataclasses import asdict, replace
     from ouroboros.response_limits import probe_response_limit
 
     from ouroboros.qwencloud import is_qwencloud_target
@@ -1463,7 +1451,7 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
         route = {**route, "options": ask} if identity else route
         evidence, read = _probe_window(drive_root, target=target, **route)
     read_failed, stated = read == "failed" or evidence.status == STATUS_FAILED, dict(evidence.response_limit or {})
-    if is_known(evidence, require_fresh=True):  # with the order a native read was published under: never renumbered
+    if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
         evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
                                       source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
                                       instance_id=evidence.window_instance_id, sequence=evidence.window_sequence,
@@ -1487,9 +1475,11 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     if retired_owner_ack(ack):
         evidence.retired_ack = {key: ack.get(key) for key in ("window_tokens", "ts", "note")}
     elif ack and bound:
-        evidence = replace(evidence, window_tokens=int(ack.get("window_tokens") or 0),
+        asserted = int(ack.get("window_tokens") or 0)
+        evidence = replace(evidence, window_tokens=min(asserted, evidence.route_facts.get("next_load") or asserted),
             window_kind="total", status=STATUS_ASSERTED, source=SOURCE_OWNER_ACK, stale=False,
-            ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}",
+            ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}", route_facts=(
+                {**evidence.route_facts, "ack_window": asserted} if evidence.route_facts.get("requested_load") else evidence.route_facts),
             **{key: str(options.get(key) or "") for key in (
                 "source_id", "credential_profile_id", "account_fingerprint")})
     if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.

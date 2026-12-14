@@ -60,7 +60,7 @@ def is_probe(argv: list[str]) -> bool:
     """A place fact the skill reads around an input (who is in front, the native helper, a window listing)."""
     return (argv[:1] == ["lsappinfo"] or argv[:2] == ["xdotool", "getactivewindow"] or argv[:2] == ["wmctrl", "-lpxG"]
             or any(str(part).endswith("macos_native.py") for part in argv)
-            or (argv[:1] == ["osascript"] and '"op":"resolve"' in argv[-1]))  # a key sequence's lookup: posts nothing
+            or (argv[0] in {"osascript", "ssh"} and '"op":"resolve"' in argv[-1]))  # a sequence lookup posts nothing
 
 
 class Transport:
@@ -77,7 +77,8 @@ class Transport:
         argv = sent_command([str(part) for part in cmd], kwargs.get("input"))
         if is_probe(argv):
             self.probes.append(argv)  # a sequence's lookup answers that the layout has every key it names
-            return subprocess.CompletedProcess(cmd, 0, '{"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}\n' if '"op":"resolve"' in argv[-1] else "", "")
+            prefix = "__INPUT_RESULT__ " if argv[0] == "ssh" else ""
+            return subprocess.CompletedProcess(cmd, 0, prefix + '{"layout":"com.apple.keylayout.ABC","post_events":true,"missing":[],"missing_command":[]}\n' if '"op":"resolve"' in argv[-1] else "", "")
         self.calls.append(argv)
         outcome = self.answer(argv, len(self.calls) - 1)
         if isinstance(outcome, BaseException):
@@ -153,7 +154,7 @@ def test_a_successful_mac_input_carries_the_mark(tmp_path, monkeypatch, tool, ar
     assert result["cmd"][:4] == transport.calls[0][:4] and json.loads(result["cmd"][-1])["ops"] == ops, "the receipt names what ran"
 
 
-@pytest.mark.parametrize("outcome", [1, TIMEOUT])
+@pytest.mark.parametrize("outcome", [1, -9, TIMEOUT])
 def test_a_failed_or_timed_out_single_process_carries_no_mark(tmp_path, monkeypatch, outcome):
     """One process whose outcome is unknown (a nonzero exit of the input program or of the Command chord program, or
     a timeout): unlike either program's own refusal, it may have posted something."""
@@ -161,7 +162,9 @@ def test_a_failed_or_timed_out_single_process_carries_no_mark(tmp_path, monkeypa
     for tool, args, helper in (("click", {"x": 1, "y": 2, "raw": True}, "osascript"), ("key", {"keys": "cmd+s"}, "osascript"),
                                ("key", {"keys": "cmd+shift+s"}, "osascript"), ("type_text", {"text": "x"}, "osascript")):
         result = receipt(tools[tool](**args))
-        assert result["ok"] is False and not marked(result) and result["dispatched"] is True, result
+        assert result["ok"] is False and not marked(result), result
+        assert result["dispatched"] is (True if outcome == 1 else None), result
+        assert result.get("transport_failed", False) is (outcome != 1), result
         assert "unknown" in result["note"] and "not sent" not in result["note"], result
         assert result["error"] and result["cmd"][0] == helper, "the diagnostics stay"
         transport.calls.clear()

@@ -33,6 +33,7 @@ import concurrent.futures
 import logging
 import uuid
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from starlette.requests import Request
@@ -59,6 +60,7 @@ from ouroboros.gateway.owner_settings import (
     _owner_audit,
     _owner_write_settings,
     post_commit_failure_response,
+    read_retained_tiers,
     settings_document_digest,
     SettingsDocumentBusy,
     settings_document_mutation,
@@ -80,8 +82,8 @@ from ouroboros.skill_starter import (
     reset_selection_for_completion,
 )
 from ouroboros.settings_setup_contract import (
-    ONBOARDING_COMPLETED_KEY, completion_facts, local_routing_flags,
-    parse_completion_attempt, parse_subscription_intent,
+    ONBOARDING_COMPLETED_KEY, TIERS_READ_FIELD, completion_facts, local_routing_flags,
+    parse_completion_attempt, parse_subscription_intent, setup_tier_read_token,
 )
 from ouroboros.subscription_install_presets import (
     HARNESS_CODEX, PRESET_HARNESSES,
@@ -444,6 +446,7 @@ async def resolve_install_preset(
     subscriptions_connected: bool = True,
     owner_draft: Optional[ConfiguredSubagents] = None,
     select_model_settings: Optional[Callable[[Mapping[str, Any]], Dict[str, Any]]] = None,
+    project_actor_settings: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[Optional[SubscriptionInstallPreset], Optional[PresetFailure]]:
     """Zero daemon reads for API/local-only, exactly one when subscriptions exist."""
     snapshot: Dict[str, Any] = {}
@@ -481,6 +484,7 @@ async def resolve_install_preset(
         capability=capability,
         model_catalog=snapshot.get("model_catalog") or (),
         select_model_settings=select_model_settings,
+        project_actor_settings=project_actor_settings,
     )
     if not preset.ok:
         refusal = preset.refusal.as_dict() if preset.refusal else {}
@@ -593,6 +597,9 @@ ASSIGNMENTS_FIELD = "assignments_if_unchanged"
 ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
                        "Reload saved agents, check them, then start again.")
+TIERS_CODE = "tiers_changed_elsewhere"
+TIERS_CHANGED = ("Processing tiers changed on another device after setup read them, so nothing was saved. "
+                 "Reload this page to see them, then start again.")  # setup keeps its read until then
 # A preview's own field: the model settings its proposals may fill (absent: any the catalog proposes; ``[]``: none,
 # the draft is compiled exactly as sent). The wizard names the slots nobody chose.
 PROPOSE_MODELS_FIELD = "propose_models"
@@ -808,18 +815,35 @@ def _prepared_settings(body: Dict[str, Any], read: Mapping[str, Any], stored: Ma
     return old_settings, normalized, set(held), beside, ""
 
 
-def _setup_read() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """``(settings, document)``: ONE strict read of the saved settings, as a skill reads them (operator variables,
+def _tiers_chosen(body: Mapping[str, Any], current: Mapping[str, Any], read: Mapping[str, Any]) -> bool:
+    """A draft that binds its tier read (``TIERS_READ_FIELD``) chooses the role tier map by posting it, even one equal
+    to that read; for an older client only a map other than the one read is a choice."""
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, normalize_model_role_options
+
+    if TIERS_READ_FIELD in body:
+        return tiers in body
+    return normalize_model_role_options(tiers, current.get(tiers))[1] != normalize_model_role_options(tiers, read.get(tiers))[1]
+
+
+def _tiers_refusal(body: Mapping[str, Any], settings: Mapping[str, Any], stored: Mapping[str, Any]) -> Optional[JSONResponse]:
+    """409 when the draft's tier read no longer describes Start's deciding read, which the write also binds."""
+    if TIERS_READ_FIELD in body and body[TIERS_READ_FIELD] != setup_tier_read_token(settings, stored):
+        return unsaved_error(TIERS_CHANGED, 409, code=TIERS_CODE)
+    return None
+
+
+def _setup_read(*, strict: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """``(settings, document)``: ONE read of the saved settings, as a skill reads them (operator variables,
     never our mirrors) and as authored, from the same bytes (``settings_read_view``). The preview takes its guard, the
     install's own catalog, where each agent runs and the settings it judges a draft on from it; completion takes its
     deciding read. So no second, lenient read can show a saved roster as the automatic one or drop its computers while
     the guard still vouches for them. Only an absent document is new: one that cannot be read raises
-    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``)."""
+    ``SettingsDocumentUnreadable`` (``409 settings_unreadable``) except for the display-only bootstrap."""
     from ouroboros.gateway.owner_settings import settings_read_view
     from ouroboros.settings_integrity import settings_read_environ
 
     with settings_read_environ(skill_environ()):
-        return settings_read_view(strict=True)
+        return settings_read_view(strict=strict, snapshot_out=None if strict else {})  # bootstrap still distinguishes an unreadable file
 
 
 def install_catalog_kept(document: Mapping[str, Any]) -> bool:
@@ -987,12 +1011,14 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         return unsaved_error(fill_error, 400, code="invalid_onboarding_settings")
     # The wizard names the slots still its proposal's. A body without the field may be offered any model the catalog
     # proposes (none over a model of its own); the rest it takes as Start fills it, so a Light or Fallback it sends stays.
+    project_tiers = partial(read_retained_tiers, document=stored, chosen=_tiers_chosen(body, current, saved_settings))
     preset, failure = await resolve_install_preset(
         current,
         subscriptions_connected=subscriptions_connected and not skip_presets,
         owner_draft=owner_draft,
         select_model_settings=lambda found: _offered_models(found, current, (
             fill if fill is not None else _start_leaves_open(body, authored) | found.keys()) - authored),
+        project_actor_settings=project_tiers,
     )
     if failure is not None:
         return unsaved_error(
@@ -1002,6 +1028,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         )
     assert preset is not None
     current.update(preset.model_settings)  # the one draft its roster, reviewers and limits are made for
+    project_tiers(current)  # with the tiers Start reads for it
     from ouroboros.gateway.settings import ALLOW_EMPTY_REVIEW_POOL
     try:
         catalog = shown_catalog(preset, current, owner_draft, kept=kept,
@@ -1015,7 +1042,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
     from ouroboros.remote_placement import new_sessions_computer, stored_places, writer_computers
 
     shown = configured_subagents_dict(available)
-    gaps, partial = spend_coverage(current, shown)
+    gaps, partly_counted = spend_coverage(current, shown)
     # Where each agent runs is what the save keeps beside the roster for its stable id (a PR-era engine saved in the
     # roster included) in the read the guard vouches for, never what this draft's copy of the row says: an edited or
     # reposted row keeps its place.
@@ -1045,7 +1072,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         "processing_preference": "",
         **({ASSIGNMENTS_FIELD: read} if read else {}),
         # What the limits of this draft cannot count, as Dashboard › Costs names it after the save.
-        "known_spend_gaps": gaps, "partly_counted_spend": partial,
+        "known_spend_gaps": gaps, "partly_counted_spend": partly_counted,
         "source": preset.source,
         "diagnostics": list(preset.diagnostics),
     })
@@ -1056,14 +1083,15 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
              *, consent: Any = None, explicit_choice: bool = False,
              keep_saved_safety_model: bool = False, unsaved: frozenset = frozenset(),
-             beside: Optional[Mapping[str, Any]] = None) -> None:
+             beside: Optional[Mapping[str, Any]] = None, tiers_chosen: bool = False) -> None:
     """The ONE write, plus the established post-save seams.
 
     ``boundary`` is committed the instant the bytes land, so the endpoint can
     distinguish "the transaction was refused" from "the transaction landed and
     a later step failed" — two facts that were previously both reported as
     ``saved=False``. ``unsaved`` keys stay out of the document and in force (``_left_to_access``);
-    ``beside`` is saved in place of what ``current`` puts in force (``_local_fallback_kept``)."""
+    ``beside`` is saved in place of what ``current`` puts in force (``_local_fallback_kept``);
+    ``tiers_chosen``: the role tier map is the owner's (``_tiers_chosen``)."""
     from ouroboros.config import apply_settings_to_env, get_runtime_mode
     from ouroboros.gateway.settings import (
         _apply_settings_save_side_effects,
@@ -1073,6 +1101,7 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
     to_save = {**{key: value for key, value in current.items() if key not in unsaved}, **(beside or {}),
                "OUROBOROS_RUNTIME_MODE": pending_mode}
     authored = ("OUROBOROS_MODEL_SAFETY",) if keep_saved_safety_model else ()  # the prologue would elide a saved blank
+    authored += ("OUROBOROS_MODEL_PROCESSING_PREFERENCES",) if tiers_chosen else ()
     # Under the seam-wide document lock: the fingerprint precondition protects
     # THIS write from a stale merge, but not a generic save whose (locked)
     # read happened before this write — without the lock that save would land
@@ -1161,8 +1190,12 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     old_settings, current, authored, beside, error = _prepared_settings(body, saved_settings, stored)
     if error:
         return unsaved_error(error, 400)
+    if (refusal := _tiers_refusal(body, saved_settings, stored)) is not None:
+        return refusal
 
     subscriptions_connected, skip_presets = parse_subscription_intent(body)
+    tiers_chosen = _tiers_chosen(body, current, old_settings)
+    project_tiers = partial(read_retained_tiers, document=stored, chosen=tiers_chosen)
     eligible = preset_eligible(old_settings)
     preset: Optional[SubscriptionInstallPreset] = None
     preset_reason = "not_requested"
@@ -1181,7 +1214,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     else:
         preset, failure = await resolve_install_preset(
             current, subscriptions_connected=subscriptions_connected, owner_draft=owner_draft,
-            select_model_settings=lambda found: _offered_models(found, current, _start_leaves_open(body, authored)))
+            select_model_settings=lambda found: _offered_models(found, current, _start_leaves_open(body, authored)),
+            project_actor_settings=project_tiers)
         if failure is not None:
             return failure.as_response()
         preset_reason = "applied"
@@ -1190,6 +1224,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         current.update(preset.settings_keys())
         # Only a slot the body leaves open takes a proposal — the one its preview showed for this same body.
         current.update(preset.model_settings)
+    project_tiers(current)  # the catalog, judgements and projection below read the same tiers
 
     if not has_startup_ready_provider(current):
         return unsaved_error("The connected accounts do not provide a Main model. Connect Codex, an API provider, or a local model.",
@@ -1263,7 +1298,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 install_preset_applied, boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
                 keep_saved_safety_model=_SAFETY_KEY in stored, unsaved=_left_to_access(declared, authored, current),
-                beside=beside,
+                beside=beside, tiers_chosen=tiers_chosen,
             )
             # The committed completion is audited before any post-commit effect that could still fail.
             _owner_audit(request, "onboarding_complete", {

@@ -30,6 +30,7 @@ from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
 from tests._memory_view_context import blocks, room_text, world
 from tests._store_shared import seed_result
+from tests._chronicle_pages import read_everything
 
 PRESENCE = {"presence": {"binding_id": "b1", "event": {"provider": "telegram", "conversation_id": "c1"}}}
 CHILD = {"delegation_role": "subagent", "parent_task_id": "t1", "root_task_id": "t1"}
@@ -399,7 +400,7 @@ def test_showing_reading_sealing_and_a_fitted_window_never_release_it(tmp_path):
     assert json.loads(shown) == {key: _late_marks(tmp_path)[0]["target_ref"][key]
                                  for key in ("kind", "root", "path", "size", "sha256", "task_id")}
     rows = memory_inventory.open_room_rows(tmp_path, "1")
-    sealed = json.loads(_chronicle_write(ctx, kind="page", text="Main so far, sealed.",
+    sealed = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Main so far, sealed.",
                                          covers={"to": chat_chain.format_address(rows[-1][0])}))
     assert sealed["ok"], sealed
     snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
@@ -1293,6 +1294,7 @@ def test_ended_plan_reply_with_proven_room_publishes_during_current_store_outage
     h, transport = council.h, council.transport
     _end(h)
     publish = late.publish_late_review
+    published = threading.Event()
 
     def during_outage(root, record):
         assert record["room_id"] == "1"  # the real plan organ established it before this fault
@@ -1300,10 +1302,16 @@ def test_ended_plan_reply_with_proven_room_publishes_during_current_store_outage
             def unavailable(*_args, **_kwargs):
                 raise store.StoreBusy("current.sqlite unavailable at publication")
             broken.setattr(store, "open_store", unavailable)
-            return publish(root, record)
+            result = publish(root, record)
+        published.set()
+        return result
 
-    monkeypatch.setattr(late, "publish_late_review", during_outage)
-    transport.release("m/a")
+    # Remove the fault before council teardown releases the other two seats.
+    # Concurrent patches of the same module attribute can restore each other's stub.
+    with monkeypatch.context() as seat:
+        seat.setattr(late, "publish_late_review", during_outage)
+        transport.release("m/a")
+        assert published.wait(20)
     [mark] = _until(lambda: _plan_marks(h.drive))
     assert mark["room_id"] == "1" and "Add the rollback step." in mark["text"]
     assert "Add the rollback step." in _memory_read(_ctx(h.drive, "main1", direct=True), source_ref=mark["target_ref"])

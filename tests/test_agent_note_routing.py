@@ -458,6 +458,7 @@ def _torn_after_the_object(monkeypatch, mailbox_name):
     def append(path, entry, **kw):
         if path.name != mailbox_name:
             return real(path, entry, **kw)
+        path.parent.mkdir(parents=True, exist_ok=True)  # append_jsonl owns the first write's directory
         torn = path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
         with path.open("ab") as handle:
             handle.write((b"\n" if torn else b"") + machine_json(entry).encode("utf-8"))

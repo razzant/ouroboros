@@ -379,13 +379,17 @@ def admitted_results(drive_root: Any, task_ids: Iterable[str]) -> Dict[str, Opti
     return results
 
 
+class TaskResultSetAside(ValueError):
+    """The importer reserved this identity without admitting a row."""
+
+
 def _refuse_occupied(drive_root: Any, task_id: str, *, write: bool) -> None:
     """ABI-2: an identity whose file the import refused or quarantined has no row, yet a strict
     reader or a create-only writer must not readmit it as a fresh absence."""
     from ouroboros.store_import import occupied_reason
 
     if occupied_reason(drive_root, task_id, write=write):
-        raise ValueError(f"task result authority is unreadable or invalid: task:{task_id}")
+        raise TaskResultSetAside(f"task result authority is unreadable or invalid: task:{task_id}")
 
 
 def set_aside(drive_root: Any) -> Dict[str, str]:

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
 import re
 import shutil
+import stat
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -123,15 +125,55 @@ LIFECYCLE_SNAPSHOT_FILENAMES = (
 )
 
 
-def snapshot_lifecycle_state(drive_root: pathlib.Path, skill_name: str) -> Dict[str, Optional[bytes]]:
-    from ouroboros.skill_loader import skill_state_dir
+def owns_payload_directory(path: pathlib.Path, identity: os.stat_result) -> bool:
+    current = path.lstat()
+    return bool(identity.st_ino and stat.S_ISDIR(current.st_mode) and os.path.samestat(identity, current))
 
-    state_dir = skill_state_dir(drive_root, skill_name)
-    return {
-        name: path.read_bytes() if path.is_file() else None
-        for name in LIFECYCLE_SNAPSHOT_FILENAMES
-        for path in (state_dir / name,)
-    }
+
+def publish_new_builtin_directory(staged: pathlib.Path, target: pathlib.Path) -> None:
+    """Publish without displacing another folder, including POSIX volumes without exclusive rename."""
+    from ouroboros.platform_file_rename import UNAVAILABLE_ERRNOS, rename_exclusive
+
+    try:
+        rename_exclusive(staged, target)
+        return
+    except OSError as exc:
+        if os.name == "nt" or exc.errno not in UNAVAILABLE_ERRNOS:
+            raise
+    target.mkdir()  # an existing empty directory is not this call's claim
+    claim = target.lstat()
+    try:
+        if not owns_payload_directory(target, claim):
+            raise FileExistsError(f"The claim for {target.name} changed before publication.")
+        staged.rename(target)  # the kernel also refuses a claim that gained content
+    except OSError:
+        try:
+            if owns_payload_directory(target, claim):
+                target.rmdir()  # never removes content from a claim someone began using
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Could not release the publication claim for %s; it was left in place", target, exc_info=True)
+        raise
+
+
+def snapshot_lifecycle_state(drive_root: pathlib.Path, skill_name: str, *, strict: bool = False) -> Dict[str, Optional[bytes]]:
+    from ouroboros.skill_loader import skill_state_dir, skill_state_dir_path
+
+    state_dir = (skill_state_dir_path if strict else skill_state_dir)(drive_root, skill_name)
+    saved = {}
+    for name in LIFECYCLE_SNAPSHOT_FILENAMES:
+        path = state_dir / name
+        if strict:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                saved[name] = None
+            else:
+                saved[name] = path.read_bytes()  # a present record that cannot be read cannot be rolled back
+        else:
+            saved[name] = path.read_bytes() if path.is_file() else None
+    return saved
 
 
 def restore_lifecycle_state(drive_root: pathlib.Path, skill_name: str, snapshot: Dict[str, Optional[bytes]]) -> List[str]:

@@ -232,13 +232,17 @@ def test_the_batch_and_the_single_wait_share_one_projection(tmp_path, monkeypatc
     _seed_child(tmp_path, record=_cursor_record())
     calls = []
     real = mod._compact_child_projection
-    monkeypatch.setattr(mod, "_compact_child_projection",
-                        lambda tid, data, known: calls.append(tid) or real(tid, data, known))
+
+    def watched(tid, data, known, *, reader, dispatch):
+        calls.append((tid, reader))
+        return real(tid, data, known, reader=reader, dispatch=dispatch)
+
+    monkeypatch.setattr(mod, "_compact_child_projection", watched)
 
     batch = json.loads(mod._wait_for_tasks(_ctx(tmp_path), [CHILD], timeout_sec=0))["tasks"][CHILD]
     single = _projection(mod._wait_for_task(_ctx(tmp_path), CHILD, timeout_sec=0))
 
-    assert calls == [CHILD, CHILD]
+    assert calls == [(CHILD, "parent")] * 2
     single.pop("delegated_runs")
     assert single == batch
 

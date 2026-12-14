@@ -198,10 +198,13 @@ def _rendered_changes(kind, form, source):
     A nested change keeps both readers: the change's, and the frozen revision its citing edge names
     (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
     if kind == "story_record" and form != "address" or kind == "room_record" and form == "whole" and "stamp" in source:
-        return [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
-    if kind != "account":
+        changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
+        if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
+            return changes
+    elif kind != "account":
         return []
-    changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("told_fixes") or ()]
+    else:
+        changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("told_fixes") or ()]
     for src in source.get("sources") or ():
         if src.get("missing"):
             continue
@@ -613,7 +616,7 @@ def _holding_room(snapshot, level):
     grouped_ids = {e["id"] for e in aggregated}
     seen.update(grouped_ids)
     if aggregated:
-        hold("story lists", "", "memory_read(story=true, start=0)", label="older pages and parts",
+        hold("story lists", "", "memory_read(story=true, start=0)", label="older " + mv.tellings.counted(aggregated),
              unmarked=sum("lead_rule" not in e for e in aggregated), tokens=held(
                  ("story list", tuple(map(id, aggregated)), tuple(_quotes_gone(snapshot, e, gone) for e in aggregated)),
                  lambda: "\n".join([mv._story_line(aggregated), *(line for e in aggregated for line in
@@ -628,7 +631,7 @@ def _holding_room(snapshot, level):
             mv._page_short(entry, gone.get("F7", ())) if form == "F5" else
             mv._page_short(entry, gone.get("F7", ()), lead=True) if form == "F5l" else
             "\n".join(mv._page_lines(entry, gone.get("F7", ())))))
-        hold({"account": "accounts", "part": "parts"}.get(kind, "pages without part"), "",
+        hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
              f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
              unmarked=kind != "account" and "lead_rule" not in entry, tokens=tokens)
     for key, records in _kept(snapshot, ("pointer rooms",), lambda: legacy.pointer_rooms(snapshot.story)).items():

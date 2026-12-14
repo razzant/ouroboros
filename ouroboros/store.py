@@ -33,6 +33,11 @@ from ouroboros.store_connections import (  # noqa: F401 -- store facade, includi
     close_connections_under, drained_connections_under, thread_read_connections,
     _Inode, _INODES, _inode_access, release_inode as _return,
 )
+from ouroboros.store_access import (
+    _ADMISSION_NO_WAIT as _ADMISSION_NO_WAIT, _WAIT_BUDGET as _WAIT_BUDGET, _PUBLISHED_ONLY,
+    acquisition_budget as acquisition_budget, admission_acquisition as admission_acquisition, bounded_wait,
+    physical_acquisition as physical_acquisition, published_transactions as published_transactions,
+)
 from ouroboros.swarm_rollup import retain_swarm_basis
 
 STORE_REL = pathlib.Path("state/current.sqlite")
@@ -115,29 +120,6 @@ class StoreOpenUnavailable(sqlite3.OperationalError):
     """The file could not be inspected at native open, independent of SQLite's locks and bytes."""
 
 
-_WAIT_BUDGET = contextvars.ContextVar("current_store_wait_budget", default=None)
-_ADMISSION_NO_WAIT = contextvars.ContextVar("current_store_admission_no_wait", default=False)
-
-
-@contextlib.contextmanager
-def acquisition_budget(seconds: float):
-    """Narrow nested store acquisitions; zero makes an interlocked probe nonblocking."""
-    prior = _WAIT_BUDGET.get()
-    token = _WAIT_BUDGET.set(min(prior, seconds) if prior is not None else seconds)
-    try:
-        yield
-    finally:
-        _WAIT_BUDGET.reset(token)
-
-
-def bounded_wait(wait_sec: float) -> float:
-    """The wait one acquisition may spend: none under ``admission_acquisition``, else narrowed by ``acquisition_budget``."""
-    if _ADMISSION_NO_WAIT.get():
-        return 0.0
-    budget = _WAIT_BUDGET.get()
-    return wait_sec if budget is None else min(wait_sec, budget)
-
-
 def acquisition_deadline(wait_sec: float) -> float:
     """One monotonic allowance for an open and its dependent waits; zero never waits."""
     seconds = bounded_wait(wait_sec)
@@ -148,29 +130,6 @@ def narrow_busy_timeout(conn: sqlite3.Connection, wait_sec: float) -> None:
     """A caller's enclosing clock may shorten, never refill, the handle's current allowance."""
     current = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     conn.execute(f"PRAGMA busy_timeout = {min(current, max(0, int(wait_sec * 1000)))}")
-
-
-@contextlib.contextmanager
-def admission_acquisition():
-    """Probe/claim without waiting; this temporary guard is not the body's IO policy."""
-    token = _ADMISSION_NO_WAIT.set(True)
-    try:
-        yield
-    finally:
-        _ADMISSION_NO_WAIT.reset(token)
-
-
-@contextlib.contextmanager
-def physical_acquisition():
-    """At accepted handoff, copy only the caller's physical budget into its body.
-
-    Other ContextVars and explicit acquisition_budget scopes remain unchanged;
-    a nested physical start must acquire its own fresh admission guard."""
-    token = _ADMISSION_NO_WAIT.set(False)
-    try:
-        yield
-    finally:
-        _ADMISSION_NO_WAIT.reset(token)
 
 
 _PROCESS_LOCKS: Dict[str, threading.RLock] = {}
@@ -1009,6 +968,19 @@ def _typed(exc: sqlite3.Error) -> StoreError:
     return StoreError(f"current store unavailable: {exc}")
 
 
+_NAME_LOCK_REFUSAL = contextvars.ContextVar("store_name_lock_refusal", default=None)
+
+
+@contextlib.contextmanager
+def observe_name_lock_refusals(observe: Callable[[StoreBusy], Any]) -> Iterator[None]:
+    """Observe actual name-lock refusals in this scope before readers mask or rewrap them."""
+    token = _NAME_LOCK_REFUSAL.set(observe)
+    try:
+        yield
+    finally:
+        _NAME_LOCK_REFUSAL.reset(token)
+
+
 @contextlib.contextmanager
 def name_lock(root: Any, filename: str, *, timeout_sec: float, stale_sec: float = 90.0) -> Iterator[None]:
     """The owner-aware name lock under ``state/`` (the name tier's one lock, the import lock)."""
@@ -1020,8 +992,11 @@ def name_lock(root: Any, filename: str, *, timeout_sec: float, stale_sec: float 
     fd = acquire_exclusive_file_lock(path, timeout_sec=timeout_sec, stale_sec=stale_sec,
                                      owner_aware_stale=True, outcome=outcome)
     if fd is None:
-        error = StoreBusy(f"current store lock unavailable: {path}", reason=outcome.get("reason", "unknown"))
+        error = StoreBusy(f"current store lock unavailable: {path}", reason=outcome.get("reason", "unknown"), lock_name=filename)
         error.rollback_confirmed = True  # No connection/transaction opened behind this name lock.
+        if (observe := _NAME_LOCK_REFUSAL.get()) is not None:
+            with contextlib.suppress(Exception):  # a diagnostic must not replace the refusal
+                observe(error)
         raise error
     try:
         yield
@@ -1116,7 +1091,7 @@ def holds_facts(root: pathlib.Path) -> bool:
     return _holds(root)
 
 
-def _absent(root: pathlib.Path, *, write: bool, service: bool) -> bool:
+def _absent(root: pathlib.Path, *, write: bool, service: bool, published_only: bool) -> bool:
     """The typed answer for an absent store; a first-touch import when a public WRITE asks for
     one and nothing forbids it (the window, a nested open); ``True`` when a READ may answer
     empty because ROOT holds no facts to import (a read never imports: a root with facts is
@@ -1127,7 +1102,7 @@ def _absent(root: pathlib.Path, *, write: bool, service: bool) -> bool:
     if retired is not None:
         raise StoreRetired(f"current store retired by an export as {retired.name}: the files are the authority")
     entered = getattr(_FIRST_TOUCH, "roots", None) or set()
-    if _in_window(root) or str(root) in entered or (write and service):
+    if _in_window(root) or str(root) in entered or (write and (service or published_only)):
         raise StoreMigrating(f"current store not published yet: {store_path(root)}")
     if not write:
         if holds_facts(root):
@@ -1152,19 +1127,17 @@ def _absent(root: pathlib.Path, *, write: bool, service: bool) -> bool:
 
 @contextlib.contextmanager
 def open_store(root: Any, *, write: bool, wait_sec: float = STORE_WAIT_SEC, service: bool = False,
-               barrier: bool = False) -> Iterator["Txn"]:
+               barrier: bool = False, published_only: bool = False) -> Iterator["Txn"]:
     """One transaction on the published store: ``StoreMigrating`` while the lifespan imports or
     for a read of a never-imported root that holds facts (a read never imports; a root without
     facts, or one that does not exist, reads empty and creates nothing), a first-touch import
     when a public write reaches a never-imported root (a nested drive's first row), ``StoreLost``
     for a missing store beside its completed stamp, ``StoreRetired`` for one an export set aside
     (the files are the authority until the next import), ``StoreBusy`` on contention;
-    ``mode=rw``, never creating here.
-
-    The one write gate: a public write (``write`` without ``service``) refuses ``StoreMigrating``
-    while ROOT is in the import window and ``StoreRetired`` inside the transaction when the phase
-    is not PUBLISHED. ``service`` is the importer's, the exporter's and the seam's mode (also the
-    import owner thread's, ``service_thread``): their transactions pass both checks. A ``barrier``
+    ``mode=rw``, never creating here. Public writes refuse ``StoreMigrating`` in the import window and ``StoreRetired`` outside
+    the published phase; service writers bypass both. ``published_only`` (explicit or scoped by
+    ``published_transactions``) applies the phase gate to reads too, without preparing a handoff
+    or importing an absent store. A ``barrier``
     holds the write lock and the gate without writing (the evidence packer's phase gate) and ends
     in ROLLBACK, so its release never waits for readers to drain as a COMMIT would."""
     from ouroboros.install_identity import check_store_root
@@ -1172,10 +1145,12 @@ def open_store(root: Any, *, write: bool, wait_sec: float = STORE_WAIT_SEC, serv
     wait_sec = bounded_wait(wait_sec)
     root = pathlib.Path(root)
     service = service or bool(getattr(_SERVICE, "active", False))
-    if write and not service and _in_window(root):
+    published_only = published_only or _PUBLISHED_ONLY.get()
+    if (published_only or write and not service) and _in_window(root):
         raise StoreMigrating(f"current store not published yet: the import of {root} runs")
     state, tier = probe(root)
-    if state == "absent" and ((not write and not root.is_dir()) or _absent(root, write=write, service=service)):
+    if state == "absent" and ((not write and not root.is_dir()) or
+                              _absent(root, write=write, service=service, published_only=published_only)):
         with store_empty.empty_store(_SCHEMA) as conn, transaction(conn, write=False):
             yield Txn(conn, root)
         return
@@ -1199,8 +1174,10 @@ def open_store(root: Any, *, write: bool, wait_sec: float = STORE_WAIT_SEC, serv
                              commit_wait_sec=wait_sec if tier == TIER_ENFORCED and not barrier else None):
                 txn = Txn(conn, root)
                 phase = txn.phase()
-                handoff = seam = phase != PUBLISHED
-                if write and not service and handoff:
+                handoff = seam = phase != PUBLISHED and not published_only
+                if published_only and _in_window(root):
+                    raise StoreMigrating(f"current store not published yet: the import of {root} runs")
+                if (published_only or write and not service) and phase != PUBLISHED:
                     raise StoreRetired(f"current store phase is {phase}: the files are the authority")
                 yield txn
                 if barrier and conn.total_changes != changes:

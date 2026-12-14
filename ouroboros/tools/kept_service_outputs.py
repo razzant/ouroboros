@@ -135,17 +135,81 @@ def _held_places(path: pathlib.Path, declaration: Any) -> list:
     return places
 
 
-def owed_output_hold(root: Any, location: Any, *, owed: Any = None) -> str:
+def owed_output_hold(root: Any, location: Any, *, owed: Any = None, file: bool = False) -> str:
     """Why ``location`` (a drive, copy or session scratch a retirer would delete) must stay:
     ``"kept_service_capture_owed"`` when an owed declaration's working directory, declared output or capture drive lies
     inside it, else ``""``. ``owed``: the selection this operation already read (``owed_declarations``), so its
     candidates share one read; an effect-time recheck passes none and reads its own (raising, like the operation's first
-    read, when the debts cannot be known). Specific by construction: no other drive or copy is held."""
+    read, when the debts cannot be known). ``file`` asks whether capture needs this exact file or includes it in
+    a declared directory, rather than whether deleting a tree would remove the producer's places."""
     target = pathlib.Path(location).resolve(strict=False)
-    for path, declaration in owed_declarations(root) if owed is None else owed:
-        if any(_inside(pathlib.Path(place).resolve(strict=False), target) for place in _held_places(path, declaration)):
-            return "kept_service_capture_owed"
-    return ""
+    selected = owed_declarations(root) if owed is None else owed
+    holds = (_file_output_held(target, selected) if file else any(
+        _inside(place.resolve(strict=False), target)
+        for path, declaration in selected for place in _held_places(path, declaration)))
+    return "kept_service_capture_owed" if holds else ""
+
+
+def _file_output_held(target: pathlib.Path, owed: list) -> bool:
+    from ouroboros.tools.shell_outputs import _backend_cwd, _declared_output_paths
+    from ouroboros.workspace_executor_paths import docker_output_request, normalize_executor_ref
+
+    if not owed:
+        return False
+    # Compare identities, not folded strings: case-sensitive siblings can coexist even on Windows.
+    places = [(place, place.stat()) for place in (target, *target.parents)]
+
+    def includes(source):
+        try:
+            info = source.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return any(os.path.samestat(info, known) if info.st_ino and known.st_ino else source == place
+                   for place, known in places)
+
+    for _, declaration in owed:
+        context = declaration.get("context") or {}
+        executor = normalize_executor_ref(context.get("executor_ref") or {})
+        cwd = pathlib.Path(declaration["cwd"])
+        if not cwd.is_absolute():
+            raise KeptDeclarationUnreadable("kept service working directory is not absolute")
+        docker = executor is not None and executor.kind == "docker_exec"
+        backend_cwd = _backend_cwd(executor, cwd) if docker else ""
+        for raw in declaration["outputs"]:
+            output = raw.strip()
+            if backend_cwd and docker_output_request(executor, backend_cwd, output) is not None:
+                continue  # only the backend resolves its paths; the mapping hold below covers them
+            _, source = _declared_output_paths(output, cwd, executor)
+            if includes(source):
+                return True
+        if docker:
+            # Capture resolves backend aliases and nested mounts in Docker. Cleanup cannot run a backend
+            # probe; hold possible members inside those mappings, never unrelated host locations.
+            if any(includes(mapping.host_path) for mapping in executor.mappings):
+                return True
+    return False
+
+
+def owed_file_probe(root: Any):
+    """Share only holds. A negative is fresh for a candidate already proven over, since later candidates may
+    have declared their output and finished meanwhile. Read before registration so an in-place capture cannot
+    slip between those two checks. An unreadable inventory holds the rest of this pass for retry."""
+    owed = []
+    unreadable = False
+
+    def held(path):
+        nonlocal owed, unreadable
+        if unreadable:
+            return True
+        try:
+            if owed and owed_output_hold(root, path, owed=owed, file=True):
+                return True
+            owed = owed_declarations(root)
+            return bool(owed_output_hold(root, path, owed=owed, file=True))
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError):
+            unreadable = True
+            return True
+    return held
 
 
 def executor_launch(executor_key: str) -> tuple:

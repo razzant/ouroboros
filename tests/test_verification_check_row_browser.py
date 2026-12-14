@@ -61,8 +61,8 @@ class _CheckModel:
             "function": {"name": name, "arguments": json.dumps(arguments)}}]}, "tool_calls"
 
     def handle(self, handler):
+        from tests._owner_controls_model import _reply
         from tests.system_e2e.harness import turn_texts
-        from tests.test_batch4_owner_controls_browser import _reply
 
         length = int(handler.headers.get("Content-Length", 0) or 0)
         payload = json.loads(handler.rfile.read(length) or b"{}")

@@ -19,6 +19,7 @@ import pytest
 
 from ouroboros import dialogue_store
 from tests import _dialogue as dialogue_test
+from tests._landing_marks import record_marks, start_landing
 from tests._shared import producer_evidence_dir
 from tests._room_archive_world import lost_registry
 from tests._store_shared import seed_result
@@ -521,20 +522,30 @@ def _seed_late_delivery_pending(root):
 @pytest.mark.parametrize("direct_server_with_data", [_seed_project_terminal_history], indirect=True, ids=["1050x679"])
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_project_history_distinguishes_late_delivery_from_quota(direct_server_with_data, tmp_path, engine):
-    """Open the real room from history; read the three actions without pressing any of them."""
+    """Open each real room from history and read the three actions without pressing any of them; in Main, press only
+    the late answer's copy, before and after a reload, and land on that answer's own row in its Project."""
     from playwright.sync_api import expect, sync_playwright
+    from ouroboros.chat_chain import format_address, row_address
     from ouroboros.projects_registry import get_project
+    from supervisor.terminal_delivery import delivery_id_for
     from tests.test_chat_history_recovery_browser import _click_project
     from tests.ui_console_errors import PageErrors
 
     root, url = direct_server_with_data["data_dir"], direct_server_with_data["url"]
     evidence = _evidence_dir(tmp_path)
     projects = {tid: get_project(root, tid, strict=True) for tid, *_ in _TERMINAL_CASES}
+    # Main's copy of the late answer opens that answer's own row in its Project: the one saved row carrying the
+    # answer's delivery id (DESIGN "Project completion mirror"), found here by that id, never by its words.
+    [delivered] = [row for row in dialogue_test.chat_rows(root)
+                   if row.get("delivery_id") == delivery_id_for(_LATE_ANSWER, _LATE_TEXT)]
+    assert (str(delivered["chat_id"]), delivered["text"]) == (str(projects[_LATE_ANSWER]["chat_id"]), _LATE_TEXT)
+    answer_address = format_address(row_address(delivered))
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch()
         try:
             page = browser.new_page(viewport={"width": 1050, "height": 679}, reduced_motion="reduce")
             errors = PageErrors(page, engine)
+            record_marks(page)
             page.goto(url, wait_until="domcontentloaded", timeout=30_000)
 
             def check_card(scope, tid, phase, reason, stage):
@@ -573,6 +584,30 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                 expect(messages.filter(has_text=_OWED_TEXT)).to_have_count(0)
                 return late
 
+            def land_on_answer(door):
+                """A real press of the copy's door opens its Project with that exact row marked (chat_reply.js
+                `markTarget`), never merely the room. The mark stands 1.6 s, so every mark from this press on is
+                recorded as it is set (``tests/_landing_marks.py``) and read from that record, however late. Once
+                this press's marks have ended, the record holds that one row in that one feed and nothing else, so
+                a wrong landing in any other feed fails beside the right one."""
+                feed = f'#pchat-{projects[_LATE_ANSWER]["id"]}-messages'
+                answer = f"{feed} .chat-bubble.assistant[data-row-address={json.dumps(answer_address)}]"
+                start_landing(page)
+                door.click()
+                expect(page.locator(feed)).to_be_visible()
+                page.wait_for_function("""(landed) => {
+                    const row = document.querySelector(landed);
+                    return Boolean(row && window.__quoteMarks.includes(row));
+                }""", arg=answer, timeout=15_000)
+                expect(page.locator(answer)).to_be_in_viewport()
+                expect(page.locator(f"{answer} .message")).to_have_text(_LATE_TEXT)
+                ended = "() => window.__quoteMarks.every(node => !node.classList.contains('is-quote-target'))"
+                page.wait_for_function(ended, timeout=15_000)  # each mark of this press stands 1.6 s
+                marks = page.evaluate("""(feed) => window.__quoteMarks.map(
+                    node => [Boolean(node.closest(feed)), node.dataset.rowAddress || node.className])""", feed)
+                assert marks == [[True, answer_address]], marks  # the answer's own row, and no other row in any feed
+                return feed
+
             for tid, phase, reason, refusal in _TERMINAL_CASES:
                 project = projects[tid]
                 chat_id = str(project["chat_id"])
@@ -610,7 +645,8 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                 project_name = projects[_LATE_ANSWER]["name"]
                 reference = mirror.locator('button.chat-live-project-card-btn[data-intent="open-project"]')
                 expect(reference).to_be_visible()
-                expect(reference).to_have_attribute("aria-label", f"Open project {project_name}")
+                # The copy's door says what it opens, this answer, its row known (a work portal's door names the Project).
+                expect(reference).to_have_attribute("aria-label", f"Open this answer in {project_name}")
                 expect(reference.locator(".chat-live-project-name")).to_have_text(project_name)
                 endings = page.locator(f"{MAIN} .chat-bubble.system .project-ending")
                 for tid, phase, reason, _ in _TERMINAL_CASES:
@@ -629,12 +665,13 @@ def test_project_history_distinguishes_late_delivery_from_quota(direct_server_wi
                     expect(cause).to_be_visible()
                     expect(cause).to_have_text(reason)
                     entry.screenshot(path=evidence / f"history-{tid}-{stage}-{engine}.png", animations="disabled")
+                if stage == "main-portal":
+                    land_on_answer(reference)  # its room already drawn; after the reload, below, it is read again
+                    page.locator("#project-panel-close").click()
 
             for tid, phase, reason, _ in _TERMINAL_CASES:
                 if tid == _LATE_ANSWER:
-                    reference.click()
-                    feed = f'#pchat-{projects[tid]["id"]}-messages'
-                    expect(page.locator(feed)).to_be_visible()
+                    feed = land_on_answer(reference)
                 else:
                     feed = _click_project(page, projects[tid])
                 check_card(feed, tid, phase, reason, "project-reopen")

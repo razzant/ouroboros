@@ -1,9 +1,10 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
 import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
 
-/** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted. */
-export function resolveModelRoleAssignments(settings, slots, localSlot) {
-    const rows = modelRoleRows(settings, slots);
+/** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted.
+ *  `retained`: the old tier its reader still fills (retainedTierOf), `chosen` naming the roles whose tier was picked. */
+export function resolveModelRoleAssignments(settings, slots, localSlot, retained = null) {
+    const rows = markChosenTiers(modelRoleRows(settings, slots), retained);
     return rows.map((row) => {
         const target = modelRoleTarget(row, rows);
         const { source = DEFAULT_API_PROVIDER, model = '' } = target || {};
@@ -13,7 +14,8 @@ export function resolveModelRoleAssignments(settings, slots, localSlot) {
             local, inherits: row.source === 'inherit' ? inheritTargetOf(row.slot) : '',
             account: !local && isSubscriptionSource(source) ? modelRoleOption(row, rows, 'account', localSlot) : '',
             context: Number(modelRoleOption(row, rows, 'context', localSlot) || 0), processing: row.processing_preference,
-            inheritedProcessing: modelRoleOption(row, rows, 'processing_preference', localSlot) || '' };
+            // the kept old tier (`retained`, its `chosen` roles excepted) reads as the Models-wide tier it was
+            inheritedProcessing: modelRoleOption(row, rows, 'processing_preference', localSlot, retained) || '' };
     });
 }
 
@@ -152,17 +154,75 @@ export function roleBreaksFollow(entry, main, localSlot = null) {
     return Boolean(!['safety', 'vision'].includes(entry.slot.slot) && isLocal(entry) && !mainLocal);
 }
 
+/** The old global tier a reader still fills (`retained.tier`, Settings' `_meta.retained_tier`, setup's `retainedTier`)
+ *  on a role with no tier of its own and none picked here (`row.tierChosen`): Main, and a single-model role that serves
+ *  itself (model_slots._fill_retired_processing); never a Fallback, nor a checker a deployment manages, whose entry is
+ *  its policy's (deployment_policy._keep_raw_entry). The launch map takes precedence. */
+export function retainedTierOf(row, rows, retained, localSlot = null) {
+    const slot = row.slot.slot;
+    if (!retained?.tier || row.processing_preference || row.tierChosen || row.slot.managed) return '';
+    return slot === 'main' || ((FOLLOW_ROLES.has(slot) || slot === 'websearch')
+        && roleBreaksFollow(row, rows.find((entry) => entry.slot.slot === 'main'), localSlot)) ? retained.tier : '';
+}
+
+/** `rows` with the roles `retained.chosen` names marked as picked (`tierChosen`): no old tier fills them. */
+export function markChosenTiers(rows, retained) {
+    for (const row of rows) if (retained?.chosen?.includes(row.slot.slot)) row.tierChosen = true;
+    return rows;
+}
+
+/** The role tier map that keeps what `rows` show once it is saved as a choice: each single role's own tier, else the
+ *  old one its reader would fill (retainedTierOf); `map`'s Fallback lists as they are. */
+function retainedRoleTiers(map, rows, retained, localSlot = null) {
+    const tiers = { ...modelRoleMap(map) };
+    for (const row of markChosenTiers(rows, retained)) {
+        const tier = row.slot.slot !== 'fallback' && retainedTierOf(row, rows, retained, localSlot);
+        if (tier) tiers[row.slot.slot] = tier;
+    }
+    return tiers;
+}
+
+/** A Fallback list of a per-role map without its trailing blanks: no fallback holds an entry past them. */
+function trimmedList(list) {
+    const kept = Array.isArray(list) ? [...list] : [];
+    while (kept.length && !kept.at(-1)) kept.pop();
+    return kept;
+}
+
+/** A role tier map as a choice compares it: blank entries and a Fallback list's trailing blanks are none, so the blank
+ *  an added fallback pads the list with is no choice, and a tier moved or removed with a fallback is one. */
+export function tierMapKey(value) {
+    const kept = Object.entries(modelRoleMap(value)).sort(([a], [b]) => (a < b ? -1 : 1))
+        .map(([role, tier]) => [role, Array.isArray(tier) ? trimmedList(tier.map((entry) => String(entry || ''))) : String(tier || '')])
+        .filter(([, tier]) => tier.length);
+    return JSON.stringify(kept);
+}
+
+/** `draft` as setup sends it beside its tier read (`token`, the bootstrap's `role_tiers_if_unchanged`): the role tier
+ *  map only once the owner chose one (`chosen` roles picked a tier, or the map moved from `base`, its `tierMapKey`),
+ *  then holding the kept old tier (`retained`) on each role it fills; left out, Start reads the saved one. */
+export function setupTiers(draft, slots, localSlot, { token, base, retained, chosen = [] }) {
+    if (typeof token !== 'string') return draft;  // a bootstrap without the token: the map goes as drafted
+    const { [MODEL_PROCESSING_PREFERENCES_KEY]: map, ...rest } = draft;
+    if (!chosen.length && tierMapKey(map) === base) return { ...rest, role_tiers_if_unchanged: token };
+    const kept = retained?.tier ? { tier: retained.tier, chosen } : null;
+    return { ...rest, [MODEL_PROCESSING_PREFERENCES_KEY]: retainedRoleTiers(map,
+        modelRoleRows(draft, slots), kept, localSlot), role_tiers_if_unchanged: token };
+}
+
 // An empty single-model role inherits ordinary processing tier and manual context window along its follow chain,
 // stopping on an explicit model or local-lane break; account pins stay role-owned except Safety (model_slots.model_role_option).
-export function modelRoleOption(row, rows, field, localSlot = null) {
-    if (row[field]) return row[field];
+// `retained`: a tier is also the old one its reader fills (retainedTierOf), as the read map holds it.
+export function modelRoleOption(row, rows, field, localSlot = null, retained = null) {
+    const own = (entry) => entry[field] || (field === 'processing_preference' ? retainedTierOf(entry, rows, retained, localSlot) : '');
+    if (own(row)) return own(row);
     const slot = row.slot.slot;
     if (!FOLLOW_ROLES.has(slot) || (field === 'account' && slot !== 'safety')) return field === 'context' ? 0 : '';
     const main = rows.find((entry) => entry.slot.slot === 'main');
     const seen = new Set([slot]);
     let current = row;
     for (let step = 0; step < 4 && current; step += 1) {
-        const value = current[field];
+        const value = own(current);
         if (value && !(field === 'processing_preference' && current !== row && slot !== 'safety' && value === 'ultrafast')) {
             return value;
         }
@@ -201,14 +261,15 @@ export function fallbackEntries(settings) {
     }));
 }
 
-/** The keys that hold `list` as the fallbacks: the order, and the fallback entry of each per-role map that has one. An
- *  emptied list clears the Local box too: no lane is left for the next fallback to start on. */
+/** The keys that hold `list` as the fallbacks: the order, and each per-role map whose fallback entries `list` changes,
+ *  moves or takes away with a fallback (a blank past the last one is none, so removing an untiered fallback leaves the
+ *  maps as read). An emptied list clears the Local box too: no lane is left for the next fallback to start on. */
 export function fallbackBody(fresh, list) {
     const body = { [FALLBACKS_KEY]: list.map((entry) => entry.value).join(', '), ...(list.length ? {} : { USE_LOCAL_FALLBACK: false }) };
     for (const key of MAP_KEYS) {
         const map = modelRoleMap(fresh[key]);
         const values = list.map((entry) => entry[MAP_FIELDS[key][0]] || MAP_FIELDS[key][1]);
-        if (values.some(Boolean) || 'fallback' in map) body[key] = { ...map, fallback: values };
+        if (JSON.stringify(trimmedList(values)) !== JSON.stringify(trimmedList(map.fallback))) body[key] = { ...map, fallback: values };
     }
     return body;
 }
@@ -229,7 +290,17 @@ export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
     for (const key of MAP_KEYS) {
         const map = modelRoleMap(fresh[key]);
         const value = entry[MAP_FIELDS[key][0]] || MAP_FIELDS[key][1];
-        if (value || slot in map) body[key] = { ...map, [slot]: value };
+        // Default is a choice too, even when this role had no entry.
+        if (value || slot in map || (key === MODEL_PROCESSING_PREFERENCES_KEY && entry.tierChosen)) body[key] = { ...map, [slot]: value };
+    }
+    const retained = fresh._meta?.retained_tier, slots = fresh._meta?.setup_contract?.modelSlots;
+    if (entry.tierChosen && retained?.tier && Array.isArray(slots)) {
+        // Retiring the old tier keeps its fill on the routes this Save installs, not on the routes of the GET.
+        // Start with the launch map (it already carries Web search, which the role editor cannot move).
+        const key = MODEL_PROCESSING_PREFERENCES_KEY;
+        const tiers = { ...modelRoleMap(retained.launch), [slot]: entry.processing || '' };
+        body[key] = retainedRoleTiers(tiers, modelRoleRows({ ...fresh, ...body, [key]: tiers }, slots),
+            { tier: retained.tier, chosen: [slot] });
     }
     return body;
 }

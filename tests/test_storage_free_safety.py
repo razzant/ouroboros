@@ -108,7 +108,7 @@ def test_a_late_write_after_the_first_look_is_captured_by_the_decision_at_the_bo
 
     def live(_task):
         if not calls:
-            late.write_text("arrived during the pass\n", encoding="utf-8")
+            late.write_bytes(b"arrived during the pass\n")
         calls.append(1)
         return False
 
@@ -175,7 +175,7 @@ def test_a_failed_capture_holds_only_a_copy_with_work_of_its_own(copies, failure
     if content == "ignored_only":
         (path / "scratch.tmp").write_bytes(b"rebuildable")
     if content == "own_work":
-        (path / "work.txt").write_text("only here\n", encoding="utf-8")
+        (path / "work.txt").write_bytes(b"only here\n")
     row = sw._record_at(handle.path, copies[0])
     expected = {"clean": "no_unique_work", "ignored_only": "auto_capture_ready", "own_work": "capture_unproven"}[content]
     assert proof.plain_copy_verdict(row, copies[0])["reason"] == expected
@@ -195,7 +195,7 @@ def test_a_copy_whose_capture_never_ran_stays_whole(copies):
     from ouroboros import task_source_store as tss
 
     handle = _copy(copies)
-    (Path(handle.path) / "work.txt").write_text("only here\n", encoding="utf-8")
+    (Path(handle.path) / "work.txt").write_bytes(b"only here\n")
     assert _prune(copies)["removed"] == 1 and not Path(handle.path).exists()
     sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
     blobs = [s for s in sources if "/blobs/" in s["path"]]
@@ -219,10 +219,10 @@ def test_a_file_changed_after_a_good_capture_stays(copies):
 
     handle = _copy(copies)
     path = Path(handle.path)
-    (path / "work.txt").write_text("saved\n", encoding="utf-8")
+    (path / "work.txt").write_bytes(b"saved\n")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     stamp = os.stat(path / "work.txt")
-    (path / "work.txt").write_text("later\n", encoding="utf-8")
+    (path / "work.txt").write_bytes(b"later\n")
     os.utime(path / "work.txt", (stamp.st_atime, stamp.st_mtime))
     assert _prune(copies)["removed"] == 1 and not path.exists()
     sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
@@ -270,7 +270,7 @@ def test_a_saved_patch_whose_bytes_changed_proves_nothing(copies):
     from ouroboros import task_source_store as tss
 
     handle = _copy(copies)
-    (Path(handle.path) / "work.txt").write_text("saved\n", encoding="utf-8")
+    (Path(handle.path) / "work.txt").write_bytes(b"saved\n")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     patch = task_artifacts_dir(copies[0], "finished") / "workspace.patch"
     patch.write_bytes(patch.read_bytes() + b"\n")
@@ -283,7 +283,7 @@ def test_an_ignored_file_the_patch_left_out_goes_with_the_copy_and_is_listed(cop
     handle = _copy(copies)
     path = Path(handle.path)
     (path / ".gitignore").write_text("secret.txt\n", encoding="utf-8")
-    (path / "secret.txt").write_text("only here\n", encoding="utf-8")
+    (path / "secret.txt").write_bytes(b"only here\n")
     assert _capture(copies, handle)["status"] == "ready_with_changes"
     assert _prune(copies)["removed"] == 1 and not path.exists()
     assert _released_ignored(copies) == {"secret.txt": len("only here\n")}
@@ -424,7 +424,7 @@ def test_a_file_result_made_read_only_after_its_capture_is_captured_and_released
         assert stat.S_IMODE(blob.stat().st_mode) != saved
         assert proof.plain_copy_verdict(row, copies[0])["reason"] == "auto_capture_ready"
         (Path(handle.path) / ".gitignore").write_text("keep.env\n", encoding="utf-8")
-        (Path(handle.path) / "keep.env").write_text("TOKEN=1\n", encoding="utf-8")
+        (Path(handle.path) / "keep.env").write_bytes(b"TOKEN=1\n")
         assert proof.plain_copy_verdict(row, copies[0])["reason"] == "auto_capture_ready"
         assert _prune(copies)["removed"] == 1 and not blob.exists()
         assert _released_ignored(copies) == {"keep.env": len("TOKEN=1\n")}
@@ -525,7 +525,7 @@ def test_an_awkwardly_named_file_edited_after_its_capture_still_keeps_the_copy(c
     (path / name).write_text("saved\n", encoding="utf-8")
     (path / "other.txt").write_text("saved\n", encoding="utf-8")
     _capture(copies, handle)
-    (path / name).write_text("edited\n", encoding="utf-8")
+    (path / name).write_bytes(b"edited\n")
     assert _prune(copies)["removed"] == 1 and not path.exists()
     sources = tss.list_sources(copies[0], "finished", category="workspace_residual")
     m = next(json.loads(tss.get_source_bytes(copies[0], "finished", s["path"]).decode("utf-8"))
@@ -665,7 +665,7 @@ def test_a_body_candidate_saves_what_only_a_name_called_disposable_before_it_goe
     ctx, data, scratch = candidate
     target = Path(ctx.repo_dir) / rel
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("unique sentinel\n", encoding="utf-8")
+    target.write_bytes(b"unique sentinel\n")
     with monkeypatch.context() as failing:
         failing.setattr(workspace_residual, "capture_workspace_to_container",
                         lambda *_a, **_k: (_ for _ in ()).throw(OSError("container unavailable")))

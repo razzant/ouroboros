@@ -857,27 +857,39 @@ def _walk_skill_packages(
     include_manifestless_root: bool = False,
     excluded_manifestless_children: frozenset[str] = frozenset(),
     listdir: Optional[Callable[[pathlib.Path], List[pathlib.Path]]] = None,
+    claim_name: Optional[Callable[[str], bool]] = None,
 ) -> List[pathlib.Path]:
     """Yield ordinary packages plus one exact selected manifestless target.
 
     ``listdir`` overrides the traversal reader: the runtime keeps the
     fail-soft ``_safe_listdir`` default (an unreadable repo loads as empty),
     while a strict consumer (the RC auditor) passes a raising lister so a
-    traversal ``OSError`` surfaces instead of silently emptying the walk."""
+    traversal ``OSError`` surfaces instead of silently emptying the walk. Name claims additionally
+    require a readable root, and compare the canonical name of the physical directory."""
     if listdir is None:
         listdir = _safe_listdir
+
+    def selected(path: pathlib.Path) -> bool:
+        if claim_name is not None:
+            # Windows junctions, like symlinks, can give a leaf a different physical name.
+            return claim_name(path.resolve(strict=True).name)
+        if not selected_manifestless_name:
+            return False
+        return _sanitize_skill_name(path.name) == selected_manifestless_name
+
     out: List[pathlib.Path] = []
-    if not root.is_dir():
+    if claim_name is None and not root.is_dir():
         return out
     if _looks_like_skill_dir(root):
         # Back-compat: OUROBOROS_SKILLS_REPO_PATH may point at one skill.
+        if claim_name is not None:
+            next(root.iterdir(), None)  # prove it can be listed, without inspecting links inside its payload
         out.append(root)
         return out
     root_is_selected_manifestless = (
         include_manifestless_root
-        and selected_manifestless_name
         and not _is_orphan_marker_name(root.name)
-        and _sanitize_skill_name(root.name) == selected_manifestless_name
+        and selected(root)
     )
     found_manifest_package = False
     for child in listdir(root):
@@ -896,23 +908,18 @@ def _walk_skill_packages(
                 out.append(grandchild)
                 child_has_manifest_package = True
                 found_manifest_package = True
-            elif (
-                selected_manifestless_name
-                and _sanitize_skill_name(grandchild.name)
-                == selected_manifestless_name
-            ):
+            elif selected(grandchild):
                 out.append(grandchild)
         if (
-            selected_manifestless_name
-            and not child_has_manifest_package
+            not child_has_manifest_package
             and child.name not in excluded_manifestless_children
-            and _sanitize_skill_name(child.name) == selected_manifestless_name
+            and selected(child)
         ):
             out.append(child)
     if root_is_selected_manifestless and not found_manifest_package:
         # Preserve the direct-checkout interpretation only for a leaf package;
         # a checkout root containing real child packages remains a container.
-        return [root]
+        return [root, *out] if claim_name is not None else [root]
     return out
 
 

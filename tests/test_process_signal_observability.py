@@ -9,7 +9,8 @@ meta, and the rendered prose of healthy runs stays byte-identical (no duration
 in prose — roast finding R5).
 
 D6/R4 — verify_and_record receipts gain ``duration_ms`` (always, for run-kind
-checks), ``signal`` (killed checks, POSIX name), and ``resolved_runtime``
+checks), ``signal`` (killed checks, POSIX name), ``timed_out`` (true only
+for an expired wait with no comparison, never Stop now), and ``resolved_runtime``
 (present ONLY when the interpreter resolver substituted the physical
 executable — the Stream-A seam ``ctx._process_resolved_runtime``). Both FIXED
 projections (``_outcome_receipts.verification_receipt_ledger_row`` and
@@ -370,6 +371,7 @@ def test_verify_receipt_records_duration_and_signal_for_killed_check(tmp_path):
     assert row["signal"] == "SIGKILL"
     assert isinstance(row["duration_ms"], int) and row["duration_ms"] >= 0
     assert "resolved_runtime" not in row
+    assert "timed_out" not in row  # The wait reported a signal exit, not a timeout.
     # Agent-visible text is UNCHANGED (legacy `exit=-9` shape, no new fields).
     assert "FAIL: exit=-9" in out_text
     assert "duration_ms" not in out_text and "SIGKILL" not in out_text
@@ -388,6 +390,7 @@ def test_verify_receipt_healthy_default_has_duration_and_no_other_new_keys(tmp_p
     assert isinstance(row["duration_ms"], int)
     assert "signal" not in row
     assert "resolved_runtime" not in row
+    assert "timed_out" not in row
     assert "recorded: exit=0" in out_text and "PASS" not in out_text and "duration_ms" not in out_text
 
 
@@ -405,20 +408,31 @@ def test_verify_receipt_stores_resolved_runtime_when_attested(tmp_path):
     assert row["check"] == "sh -c true"  # identity text untouched by disclosure
 
 
-def test_verify_timeout_receipt_carries_duration(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ended", ["timeout", "stop"])
+def test_verify_interrupted_receipt_carries_duration_and_marks_only_a_timeout(tmp_path, monkeypatch, ended):
+    """Timeout and Stop now both record ``fail`` without an exit code or comparison.
+    Only the timeout carries ``timed_out``. Neither receipt includes ``signal``,
+    ``exit_code``, or ``killed_by_host`` from the process metadata."""
+    from ouroboros.tools.shell_process import CommandStopped
     from ouroboros.tools.verify import _verify_and_record
 
     ctx, drive = _verify_ctx(tmp_path)
 
-    def raise_timeout(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 1)
+    def interrupted(cmd, **kwargs):
+        if ended == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 1)
+        raise CommandStopped(cmd, "", "", exit_observed=True)
 
-    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", raise_timeout)
+    monkeypatch.setattr("ouroboros.tools.shell._tracked_subprocess_run", interrupted)
     _verify_and_record(ctx, contract_kind="explicit_command", check=["sh", "-c", "sleep 999"])
     row = _read_receipts(drive)[-1]
-    assert row["status"] == "fail" and row["returncode"] is None
+    assert row["status"] == "fail" and row["returncode"] is None and row["matched"] is None
     assert isinstance(row["duration_ms"], int)
-    assert "signal" not in row
+    assert not {"signal", "exit_code", "killed_by_host", "check_unconfirmed"} & set(row)
+    if ended == "timeout":
+        assert row["timed_out"] is True
+    else:
+        assert "timed_out" not in row
 
 
 def test_verify_refused_before_start_records_no_receipt_and_is_a_no_effect_refusal(tmp_path, monkeypatch):
@@ -457,6 +471,30 @@ def test_ledger_row_carries_disclosure_keys_only_when_present():
     assert "duration_ms" not in bare
     assert "signal" not in bare
     assert "resolved_runtime" not in bare
+    assert "timed_out" not in bare and "timed_out" not in row
+
+    timed = {"status": "fail", "check": "sleep 9", "returncode": None, "matched": None, "duration_ms": 1000}
+    assert verification_receipt_ledger_row({**timed, "timed_out": True})["timed_out"] is True
+    for malformed in ("true", 1, False, None, {"value": True}):  # only the boolean the producer writes is carried
+        assert "timed_out" not in verification_receipt_ledger_row({**timed, "timed_out": malformed})
+
+
+def test_the_red_check_fact_says_timed_out_only_from_the_receipts_own_boolean():
+    """The finish door and the task record read ``red_check_fact``: a timed-out red keeps ``timed_out`` there, so their
+    words say so (``check_cause``); a Stop now, an older receipt and any other value still read as no exit code."""
+    from ouroboros._outcome_receipts import red_check_fact
+    from ouroboros.tool_error_words import check_cause
+
+    timed = {"status": "fail", "contract_kind": "explicit_command", "check": "sleep 9", "returncode": None,
+             "matched": None, "timed_out": True}
+    other = {"status": "pass", "contract_kind": "explicit_command", "check": "pytest -q", "returncode": 0}
+    fact = red_check_fact([timed, other])
+    assert (fact["timed_out"], fact["passed_after"], check_cause(fact)) == (True, 1, "timed out")
+    stopped = {key: value for key, value in timed.items() if key != "timed_out"}
+    for unmarked in (stopped, {**timed, "timed_out": "true"}):
+        fact = red_check_fact([unmarked, other])
+        assert "timed_out" not in fact and check_cause(fact) == "no exit code"
+    assert red_check_fact([timed, {**other, "check": "sleep 9"}]) is None  # the same check passed after it
 
 
 def test_build_verification_ledger_entry_carries_new_keys():
@@ -493,6 +531,14 @@ def test_accept_summary_carries_latest_disclosure_keys():
     assert "latest_duration_ms" not in plain
     assert "latest_signal" not in plain
     assert "latest_resolved_runtime" not in plain
+    assert "latest_timed_out" not in plain and "latest_timed_out" not in summary
+
+    timed = {"status": "fail", "check": "sleep 9", "returncode": None, "matched": None, "timed_out": True}
+    assert _accept_verification_summary([timed])["latest_timed_out"] is True
+    # Only the LATEST receipt speaks here: a later run of anything else leaves no `latest_timed_out`.
+    assert "latest_timed_out" not in _accept_verification_summary([timed, {"status": "pass", "check": "true"}])
+    for malformed in ("true", 1, False, None):
+        assert "latest_timed_out" not in _accept_verification_summary([{**timed, "timed_out": malformed}])
 
 
 def test_the_memory_fact_is_carried_only_as_a_typed_mapping_by_both_projections():
@@ -523,6 +569,11 @@ def test_reconciliation_and_identity_unchanged_by_disclosure_keys():
     # And an UNRECONCILED red keyed the same way still reads red.
     alone = _accept_verification_summary([red])
     assert alone["unreconciled_red"] is True
+    # A timed-out red is the same verification as its later green: `timed_out` never enters the identity.
+    timed = {"status": "fail", "check": "pytest -q", "check_rendering": "shlex_join", "returncode": None,
+             "matched": None, "duration_ms": 1000, "timed_out": True}
+    assert receipt_identity(timed) == receipt_identity(green)
+    assert _accept_verification_summary([timed, green])["unreconciled_red"] is False
 
 
 # ---------------------------------------------------------------------------
