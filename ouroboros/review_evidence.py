@@ -201,8 +201,8 @@ def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dic
     return {}
 
 
-def pending_skill_review_origin(ctx: Any) -> tuple[dict, str]:
-    """Recover the original preflight exhibit and billing identity before the first ledger write."""
+def pending_review_origin(ctx: Any) -> tuple[dict, str]:
+    """A rejoined wave's original preflight exhibit and purchase id, from its retained seat requests."""
     execution, wave_id = {}, ""
     for exhibit, original_wave_id in _pending_review_facts(ctx, "preflight_execution"):
         execution = execution or exhibit

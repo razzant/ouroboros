@@ -640,10 +640,16 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any 
     a POST with no bound run could begin paid work. A refusal keeps its key and bytes: its outcome stays UNKNOWN,
     never a definite absence, and its other refusals precede the deciding task's own Pause or budget pause, which holds
     only a START never handed off. An admitted send marks its START handed off (``START_HANDOFF``, one way) before the
-    transport call; a mark that did not land sends nothing. A replay without a deciding operation still meets its owning
-    task's durable Stop (``replay_source``).
+    transport call; a mark that did not land sends nothing. The same locked read tells the sending call's own ledger
+    (``continuation_sends``, ``review_price.note_send``) whether this send handed the START off first (True) or
+    re-posted one already handed off (False): only the first may price the successor as that call's
+    (``review_collection.continued_bill``). A replay without a deciding operation still meets its owning task's
+    durable Stop (``replay_source``); a reconciling call's POST of an original seat's recorded start under its key
+    (a lookup missed its run) may begin paid work too, so it is noted False.
     Initial sends and observation of known runs keep their existing rails."""
-    if replay_source is not None:
+    from ouroboros.review_price import note_send
+
+    if replay_source is not None:  # a refusal here precedes any POST: this call has nothing to note
         from ouroboros.review_custody import review_retry_cancelled
         from ouroboros.review_execution import ReviewRouteUnavailable
 
@@ -651,6 +657,8 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any 
             raise ReviewRouteUnavailable("The owning task no longer admits this review start's replay.",
                                          code="review_replay_author_fenced")
     if not continuation_send(invocation):
+        if getattr(invocation, "reconcile_only", False):  # only a recorded start is ever POSTed here
+            note_send(getattr(invocation, "continuation_sends", None), invocation.operation_id, False)
         return
     from ouroboros.budget_pause import dispatch_fenced
     from ouroboros.review_execution import ReviewRouteUnavailable
@@ -666,13 +674,14 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any 
     import contextlib
     from ouroboros.delegate_custody import START_HANDOFF, actor_decision_lock, emit
 
-    token = _start_token(invocation)
+    token, unsent = _start_token(invocation), False
     if root is not None and token:
         owner_task = str(invocation.task_id or "")
         lock_ctx = actor_decision_lock(root, owner_task) if owner_task else contextlib.nullcontext()
         try:  # short local read+transition only under the existing actor decision lock; network stays outside
             with lock_ctx:
-                if getattr(invocation, "first_send_only", False) and not never_handed_off(root, invocation):
+                unsent = never_handed_off(root, invocation)
+                if getattr(invocation, "first_send_only", False) and not unsent:
                     raise ReviewRouteUnavailable(
                         "this continuation's recorded start is not proven unsent; nothing was re-posted "
                         "and its outcome stays unknown", code="review_continuation_handoff_unknown")
@@ -687,6 +696,8 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any 
             raise ReviewRouteUnavailable("this continuation's handoff could not be recorded, so its recorded start was "
                                          "not POSTed; its outcome stays unknown",
                                          code="review_continuation_handoff_unrecorded")
+    # A send with no proven-unsent START to mark is a re-post: its price stays unknown.
+    note_send(getattr(invocation, "continuation_sends", None), invocation.operation_id, unsent)
 
 
 def _continuation_ended(invocation: Any, end: Optional[float]) -> None:

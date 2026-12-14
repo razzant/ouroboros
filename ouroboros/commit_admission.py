@@ -615,7 +615,9 @@ def preflight_test_workload(
     from ouroboros.test_parallelism import requested_workers
 
     base = default_temp_parent() / "ouroboros-preflight-contract"
-    node_tests = tuple(candidate_node_tests(repo))
+    # The Node tests the run executes: a selection's floor, else every web test (`test_selection.node_scope`).
+    floor = getattr(selection, "node_tests", None)
+    node_tests = tuple(candidate_node_tests(repo)) if floor is None else tuple(floor)
     node = resolve_node() if node_tests else None
     # The workload names the requested worker count. The count free memory admits
     # is an execution fact frozen in the run's own probe, so a memory sample never

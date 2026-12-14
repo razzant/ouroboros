@@ -59,6 +59,15 @@ def _git(repo, *args) -> str:
                           check=True).stdout.strip()
 
 
+def _usable_node() -> bool:
+    from ouroboros.node_runtime import probe_node_version
+    from ouroboros.preflight_node import NODE_MIN_VERSION, _version_tuple, resolve_node
+
+    node = resolve_node()
+    version = probe_node_version(node) if node else ""
+    return bool(version) and _version_tuple(version) >= NODE_MIN_VERSION
+
+
 def _lay_tiny_repo(repo: pathlib.Path, *, web: bool, lanes: tuple) -> None:
     (repo / "tests").mkdir()
     (repo / "pytest.ini").write_text("[pytest]\nmarkers =\n    serial: serial lane\n", encoding="utf-8")

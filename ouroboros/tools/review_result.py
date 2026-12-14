@@ -209,8 +209,8 @@ def _retained_subject_text(ctx: Any, digest: str) -> str:
 def earlier_request_subject(ctx: Any, subject: Any, rows: Optional[List[Dict[str, Any]]] = None, *,
                             state: str) -> Optional[Tuple[Dict[str, Any], Any]]:
     """This task's newest result record of exactly this answer (the same ``tree_sha``: reply, produced material,
-    verification) that judged an earlier request, in ``state`` ("pending": a review still running, collected at
-    $0; "settled": a review of this answer before the owner's words changed), with its own frozen subject rebuilt
+    verification) that judged an earlier request, in ``state`` ("pending": a review still running, collected, never
+    rebought; "settled": a review of this answer before the owner's words changed), with its own frozen subject rebuilt
     from its retained text. A NOT_DISPATCHED one stands here as its record proves (``_refusal_stands``: a seat that may
     have been sent, or its own standing refusal), never a revised answer; one proven unsent that no longer stands is
     scanned past, and one unreadable now is still this answer's known review (``_earlier_request_record`` names it),
@@ -273,7 +273,7 @@ def _request_changed_text(ctx: Any, record: Dict[str, Any], *, outcome: bool = F
 
 def running_earlier_request(ctx: Any, subject: Any) -> Any:
     """The mind's own call of an unchanged answer whose review is still running under an earlier request
-    collects that review at $0 (its frozen subject); else, its text lost too, the live subject stands (its own call)."""
+    collects that review (its frozen subject); else, its text lost too, the live subject stands (its own call)."""
     found = earlier_request_subject(ctx, subject, state="pending")
     return found[1] if found is not None and found[1] is not None else subject
 
@@ -506,7 +506,7 @@ def running_result_review(rows: List[Dict[str, Any]], subject_sha: str) -> str:
 
 
 def _collect_running(ctx: Any, content: str, record_id: str, subject: Any) -> Dict[str, Any]:
-    """Rejoin the running result review ``record_id`` at $0: the same brief and frozen subject, under its
+    """Rejoin the running result review ``record_id``, buying no new wave: the same brief and frozen subject, under its
     recorded round (the record's identity never moves to material its seats did not see). A record unread now, or
     one naming no round, is a typed collection gap (``_owed_wave``), never an empty key that could seat a new wave."""
     from ouroboros.review_continuation import ContinuationRefused
@@ -824,8 +824,8 @@ def _ready_first(ctx: Any, llm_trace: Dict[str, Any], record_id: str, hold: Any,
             f"[Result review] Review record {record_id}; unresolved seats: {len(rows) - len(closed)}.")
     detail = ("\nRecorded outcomes not yet shown to you:\n" + json.dumps(ready, ensure_ascii=False, indent=2, default=str)
               if ready else "")
-    return _show(ctx, hold, lead + detail + f"\nFinish with {_finish_now(ctx)} to deliver now, "
-                 "or try collecting this same review again at $0. Any late outcome remains owed."
+    return _show(ctx, hold, lead + detail + f"\nFinish with {_finish_now(ctx)} to deliver now, or collect this same "
+                 f"review again. {_DELIVERY_COST} Any late outcome remains owed."
                  + _open_seat_gap_suffix(rows),
                  record, "pending_ready" if ready else "pending", outcome=bool(ready), llm_trace=llm_trace,
                  names_verdict=False)  # this text lists seat answers, not a panel verdict
@@ -962,7 +962,7 @@ def record_review_decision(llm_trace: Dict[str, Any], trigger: str, reason: str 
 
 def _other_version(ctx: Any, subject: Any, rows: List[Dict[str, Any]], *, state: str, required: bool = False) -> Any:
     """This task's newest result review of another version of its result, in ``state``: a pending one as ``(row, its
-    frozen subject)`` from its retained text (collectable at $0), or ``(row, None)`` when that text cannot be read now
+    frozen subject)`` from its retained text (collectable), or ``(row, None)`` when that text cannot be read now
     (as ``earlier_request_subject``'s: still the review owed, never a second wave); a settled one of other bytes (another
     ``tree_sha``; the same bytes under changed words are ``earlier_request_subject``'s) as its record, its $0 refusal too
     (a revision keeps the review chosen for it, as after a FAIL; root, 9 Nov). An obsolete unsent record
@@ -1219,13 +1219,14 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
             return False
         if _reserve_refused(ctx, llm_trace, outcome):  # the reserve began while it was sending: its speech leaves
             return False
-        record = settled_result_record(ctx, subject.diff_sha) or (  # else its $0 refusal, read as delivery reads it
-            settled_result_record(ctx, subject.diff_sha, refusal=True)
+        rows = _result_rows(ctx)  # one index read: a second could miss the row a rotation moved meanwhile
+        record = settled_result_record(ctx, subject.diff_sha, rows) or (  # else its $0 refusal, read as delivery reads it
+            settled_result_record(ctx, subject.diff_sha, rows, refusal=True)
             if outcome.get("state") != "pending" and not _unread(ctx) else None)
         if record is None and _unread(ctx):  # settled, unread now: bound by its indexed verdict, its mark owed below
-            row = _indexed(_result_rows(ctx), _unread(ctx))
+            row = _indexed(rows, _unread(ctx))  # its custody key; an older row's wave id was that key
             review_pause.owe_unwaited_review(ctx, surface=RESULT_KIND, left="unread", record_id=_unread(ctx),
-                                             retry_key=str(row.get("review_wave_id") or ""))
+                                             retry_key=str(row.get("retry_key", row.get("review_wave_id")) or ""))
             return _unread_review(ctx, None, llm_trace, subject, row, content=str(content or ""), speech=True)
     if record is not None:
         earlier = str((record.get("subject") or {}).get("diff_sha") or "") != subject.diff_sha
@@ -1243,10 +1244,13 @@ def _presence_result_review(ctx: Any, content: str, llm_trace: Dict[str, Any], s
     return False
 
 
+_DELIVERY_COST = "Sending a carried start, retrying it under its original key or a first Light reading may cost."
+
+
 def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, subject: Any, collect: Any, running: str,
                *, required: str, other: Any) -> Tuple[Optional[bool], Optional[Dict[str, Any]]]:
     """The one wave a delivery owes, through the same machinery as a mind's call: the running review (of this result or
-    an earlier version, ``collect``) collected at $0, else Required's floor seated by the host. ``(decision, None)`` when
+    an earlier version, ``collect``) collected, else Required's floor seated by the host. ``(decision, None)`` when
     the delivery ends here (nothing dispatched; unresolved unless its author chose ``pending_review=finish``), else
     ``(None, its settled record)``, a $0 refusal included (the allowance is spent). A collected round no longer running
     (collected, or settled or out of custody after the lookup) is read again: one proven unsent that no longer stands
@@ -1300,11 +1304,11 @@ def _owed_wave(ctx: Any, content: str, llm_trace: Dict[str, Any], hold: Any, sub
                 "diff_sha": getattr(target, "diff_sha", ""), "tree_sha": getattr(target, "tree_sha", "")}), None
         ctx._completion_hold_cause = "pending"
         unsent = (outcome.get("continuation") or {}).get("message")
-        hold((f"[Result review] The continuation you chose for this review is recorded but was not sent ({unsent}). "
-              "Your next delivery sends that same recorded choice; nothing is decided again."
+        hold((f"[Result review] Your chosen continuation is recorded but was not sent ({unsent}). "
+              "The next delivery can send that same choice without deciding it again."
               if unsent else "[Result review] The review of your result is still running (an addressed message or a "
-              "seat still answering). Read what reached you; your next delivery collects the same review at $0.")
-             + f" You may instead finish with {_finish_now(ctx)}; the reviewers then settle later."
+              "seat still answering). Read what reached you; the next delivery can collect this same review.")
+             + f" {_DELIVERY_COST} You may instead finish with {_finish_now(ctx)}; the reviewers then settle later."
              + _open_seat_gap_suffix(outcome.get("rows") or ()))
         return True, None
     ctx._result_review_pending = ""
@@ -1332,7 +1336,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
     mind's own call. An outcome the mind has not received whole, a PASS included, is shown once with every finding
     (``hold(text)``, ``_outcome_received``). Then a PASS delivers, and any other outcome delivers on the mind's next
     decision, its acceptance bound to this exact subject. A revised result: ``_revised``. The wave a delivery owes
-    (``_owed_wave``): a review still running, of this result or an earlier version, collected at $0 unless the mind
+    (``_owed_wave``): a review still running, of this result or an earlier version, collected unless the mind
     chose to finish before its verdict (``_finishes_before_verdict``), else Required's floor; a settled review the index
     names but that cannot be read now is still the known one (``_unread_review``); a raised ceiling never buys an
     author's own refused review again. When the only review of this exact answer judged an earlier request, the new words are asked about once
@@ -1384,7 +1388,7 @@ def result_review_at_delivery(ctx: Any, content: str, llm_trace: Dict[str, Any],
         if kept.get("ceiling") == _ceiling():  # still spent: bound as it stands
             record = shown
     # The only review of this exact answer may have judged an earlier request (the owner's words changed since): one
-    # running is collected at $0 under its own subject, a settled one asked about once (owner, 18.10). A review of an
+    # running is collected under its own subject, a settled one asked about once (owner, 18.10). A review of an
     # earlier version still running is the one duty awaited (never a parallel wave); a settled one is ``_revised``'s.
     # A settled review the index names but that cannot be read now (``gap``: of this answer, of it under earlier words, or
     # of an earlier version) is ``_unread_review``'s known review: never bought again and never awaited.

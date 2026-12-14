@@ -288,6 +288,8 @@ class TestCollectedRecordTestsFact:
             assert settled["preflight_execution"] == dispatch["preflight_execution"], "the dispatch's frozen exhibit stays"
             exhibit = _tests_handback(collected["result"])
             assert (exhibit["status"], exhibit["tests_this_call"]) == ("passed", "ran")
+            frozen = dispatch["preflight_execution"]  # the scope its seats were shown, never this call's rerun
+            assert (exhibit["tier"], exhibit["node_lane"]) == (frozen["tier"], frozen["node_lane"]), exhibit
             assert settled["verdict"] == before["verdict"] and settled["state"] == before["state"]
             assert [(row["seat_id"], row["answers"]) for row in settled["rows"]] == [
                 (row["seat_id"], row["answers"]) for row in before["rows"]], "the seats' answers are the review's"

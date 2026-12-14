@@ -705,6 +705,7 @@ def test_a_status_reference_has_shown_nothing_and_asks_for_the_free_read(candida
     reference, reviews = _returned_partial(ctx, monkeypatch)
     projected = json.loads(_handle_review_status(ctx))
     assert "shown_outcomes" not in projected["review_reference"] and "no author_disposition" in projected["next_step"]
+    assert "Light" in projected["next_step"] and "may also cost" in projected["next_step"]
     head = _head(ctx)
     git.run_cmd(["git", "reset"], cwd=ctx.repo_dir)
     refused = git._repo_commit_push(ctx, "Fix amount", review_reference=projected["review_reference"], author_disposition=DECISION)
