@@ -24,7 +24,7 @@ _OFFLINE_GIT = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
 _PASS_THROUGH_ENV = ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT", "TMP", "TEMP", "TMPDIR", "TERM")
 
 _MEASURE_SCRIPT = r'''
-import datetime, json, os, pathlib, re, sys, tempfile
+import datetime, json, os, pathlib, re, sys
 from types import SimpleNamespace
 
 repo_dir = pathlib.Path(sys.argv[1]).resolve()
@@ -54,8 +54,7 @@ for _rel, _symbols in _REQUIRED_ENTRYPOINTS:
 
 sys.path.insert(0, str(repo_dir))
 
-with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _td:
-    tmp_root = pathlib.Path(_td).resolve()
+def measure(tmp_root):
     data_dir = tmp_root / "data"
     home_dir = tmp_root / "home"
     (data_dir / "memory").mkdir(parents=True, exist_ok=True)
@@ -192,7 +191,9 @@ with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as _
             payload = _normalize(json.dumps({"messages": msgs, "tools": schemas}, ensure_ascii=False, sort_keys=True))
             results[key] = len(payload.encode("utf-8"))
         results["first_request_low_max"] = results["first_request_low"]
-    print(json.dumps(results))
+    return results
+
+print(json.dumps(measure(pathlib.Path(sys.argv[2]).resolve())))
 '''
 
 
@@ -205,13 +206,15 @@ def _isolated_env() -> dict[str, str]:
 
 def _measure_tree(tree_dir: pathlib.Path, label: str) -> dict[str, int] | None:
     try:
-        done = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", _MEASURE_SCRIPT, str(tree_dir)],
-            cwd=str(tree_dir),
-            capture_output=True,
-            timeout=120,
-            env=_isolated_env(),
-        )
+        # The measured revision can cache SQLite handles until interpreter exit. Only then can Windows remove its data.
+        with tempfile.TemporaryDirectory(prefix="ob-first-req-", suffix=".noindex") as profile:
+            done = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", _MEASURE_SCRIPT, str(tree_dir), profile],
+                cwd=str(tree_dir),
+                capture_output=True,
+                timeout=120,
+                env=_isolated_env(),
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         raise UnmeasuredText(f"{label}: first-request assembler did not answer: {exc}") from exc
     if done.returncode != 0:

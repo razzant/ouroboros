@@ -373,7 +373,9 @@ def test_s42_a_returned_room_turn_continues_on_its_lane_while_background_work_ho
     held_background = ModelGate(lambda body: bool(body.get("tools")) and BG in _current(body), timeout=900)
     root = tmp_path / "server"
     with _ReturnStub(_Gates(held_turn, held_background)) as stub, _released(held_turn), _released(held_background):
-        settings = keyless_settings(stub, OUROBOROS_MAX_WORKERS=1)
+        # One project worker, two simultaneous calls to the same local model. With only one model slot
+        # the resumed turn preempts the background call and its retry passes the one-shot ModelGate.
+        settings = keyless_settings(stub, OUROBOROS_MAX_WORKERS=1, OUROBOROS_MODEL_MAX_CONCURRENCY=2)
         server = start_server(s42_candidate, root, settings)
         try:
             oracle = ArtifactOracle(server.data_root)
@@ -425,6 +427,7 @@ def test_s42_a_returned_room_turn_continues_on_its_lane_while_background_work_ho
             assert int(stored.get("task_attempt") or 0) == 2 == int(stored.get("admitted_dispatch_attempt") or 0)
             assert str(oracle.task_result(background).get("status") or "") not in {"completed", "failed", "cancelled"}
             assert background in oracle.running_ids(), "the background work still held its slot throughout"
+            assert held_background.matched == 1 and not held_background.timed_out
             held_background.release.set()
             assert wait_durable_result(oracle, background, timeout=180).get("status") == "completed"
             assert stub.served.count("R:work") == 1, stub.served

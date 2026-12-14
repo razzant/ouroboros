@@ -93,6 +93,10 @@ def test_deadline_and_both_lists_refresh_without_reload_or_hover(subscription_ui
     page.wait_for_function("document.querySelector('[data-cx-wake-group=own] details').open")
     page.evaluate("async () => { raw.recent_wakes = raw.recent_wakes.filter(row => row.cause === 'own'); await repaint(); }")
     assert page.locator('[data-cx-wake-group="own"] details').first.evaluate("el => el.open")
+    # The reader keeps the open note across a refresh until they close it.
+    assert wake.locator("details").evaluate("el => el.open") and uncertain.is_visible()
+    wake.locator("summary").click()
+    wake.wait_for(state="detached")
     assert "No wakes in places in the last 48 h." in page.locator('[data-cx-wake-group="places"]').inner_text()
     own_note.tap() if width < 980 else own_note.click()
     page.wait_for_function("!document.querySelector('[data-cx-wake-group=own] details').open")
