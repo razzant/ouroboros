@@ -108,6 +108,7 @@ def density_probe_before_size_refusal(ctx: Any, model: str, sample: str, *, surf
             call_type=DENSITY_PROBE_CALL_TYPE, source="commit_gate_cold_start_probe",
             model_role=(window_binding or {}).get("model_role", ""),
             model_account_override=(window_binding or {}).get("credential_profile_id"),
+            use_local=bool((window_binding or {}).get("use_local")),
         )
         reason = ""
     except BudgetExceeded as exc:

@@ -51,7 +51,7 @@ def _probe_chat(calls: list, density: float = 0.9):
 def _triad_env(monkeypatch, prefix_tokens: int):
     import ouroboros.tools.review as review
 
-    monkeypatch.setattr(review, "reviewer_context_window", lambda model: 1_000_000)
+    monkeypatch.setattr(review, "reviewer_context_window", lambda model, **_binding: 1_000_000)
     monkeypatch.setattr(review, "run_cmd", lambda *a, **kw: "")
     monkeypatch.setattr(review, "_REVIEW_PROMPT_TEMPLATE_STABLE", "{preamble}")
     monkeypatch.setattr(review, "_REVIEW_PROMPT_TEMPLATE_DYNAMIC",
@@ -87,6 +87,58 @@ def test_triad_cold_store_probes_the_overflowed_slot_once_and_fits(tmp_path, dri
     assert ce.resolve_review_token_density(drive, model)[1] == "measured"
     events = [e for e in ctx.pending_events if e.get("type") == admission.DENSITY_PROBE_EVENT]
     assert len(events) == 1 and events[0]["surface"] == "triad_review"
+
+
+def test_oversized_local_packet_probes_locally_beside_a_cloud_native_seat(tmp_path, drive, monkeypatch):
+    from ouroboros.llm import LLMClient
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.remote_recipients import seated_review
+    from ouroboros.review_execution import ReviewAssignment
+    from ouroboros.review_native_episode import NativeToolRoundReviewExecutor
+    from ouroboros.review_records import ReviewRequest, ReviewSlot
+    from ouroboros.reviewer_slot_config import row_plan_retrieves
+
+    local = "owner-local (local)"
+    cloud = ReviewSlot("cloud", "openrouter::openai/fixture-reviewer", native_retrieval_override=True)
+    # The frozen CLI panel: the wave has a synthetic fallback key, while only
+    # the declared cloud seat is entitled to use the network lane.
+    plan = {"slot_ids": ["packet", cloud.slot_id], "models": [local, cloud.model],
+            "session_profiles": ["", ""], "use_local": [True, cloud.use_local], "retrieves": [False, cloud.retrieves]}
+    indices = [i for i in range(len(plan["models"])) if not row_plan_retrieves(plan, i)]
+    slots, votes = admission.packet_seats(plan, indices)
+    calls = []
+
+    def transport_local(_client, messages, *_args, model_role, **_kwargs):
+        calls.append(("local", model_role, len(messages[-1]["content"])))
+        return {"role": "assistant", "content": "OK"}, {"prompt_tokens": 18_000, "resolved_model": "local-model"}
+
+    def transport_remote(_client, target, messages, *_args, model_role, **_kwargs):
+        calls.append((target["provider"], model_role, len(messages[-1]["content"])))
+        return {"role": "assistant", "content": "OK"}, {"prompt_tokens": 18_000, "resolved_model": target["resolved_model"]}
+
+    monkeypatch.setattr(LLMClient, "_chat_local", transport_local)
+    monkeypatch.setattr(LLMClient, "_chat_remote", transport_remote)
+    monkeypatch.setattr(LLMClient, "_resolve_remote_target",
+                        lambda _client, model: resolve_target(model, {"OPENROUTER_API_KEY": "fixture-key"}))
+    assemble = _triad_env(monkeypatch, 620_000)  # above the 1M cold cap, even with no output reserve
+    ctx = SimpleNamespace(drive_root=drive, task_id="mixed-panel", emit_progress_fn=lambda _t: None, pending_events=[])
+    _prompt, _stable, overflow = admission.fit_triad_prompt(
+        [slot.model for slot in slots], assemble, "files", "+x", "a.py", tmp_path, ctx=ctx,
+        slots=slots, votes=votes, compact_diff=lambda: "")
+
+    # The native seat goes through its own transport and carries its own brief.
+    client = LLMClient()
+    executor = NativeToolRoundReviewExecutor(ReviewAssignment(ReviewRequest(surface="own_body", goal="fixture"), cloud))
+    brief = "Synthetic native brief"
+    with seated_review(cloud):
+        reply, _usage = client.chat(**executor._chat_kwargs([{"role": "user", "content": brief}], [], 8))
+
+    assert reply["content"] == "OK"
+    assert calls == [("local", "reviewer:packet", DENSITY_PROBE_SAMPLE_CHARS),
+                     ("openrouter", cloud.model_role, len(brief))]
+    # A mismatched wire model may not size this packet.
+    assert "REVIEW_BLOCKED" in overflow
+    assert ce.resolve_review_token_density(drive, local)[1] == "cold_conservative"
 
 
 def test_triad_warm_store_never_probes(tmp_path, drive, monkeypatch):
