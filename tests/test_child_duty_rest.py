@@ -13,7 +13,9 @@ from tests.test_plan_record import _participant, _record
 
 def measured_rest(root, job):
     store.close_connections()
-    with CostMeter(root) as meter:
+    # Compare uncontended opens at a fixed zero wait. A timed open can spend one extra
+    # busy_timeout statement when the clock crosses a millisecond during connect.
+    with CostMeter(root) as meter, store.acquisition_budget(0):
         token = BOUNDARY.set("rest")
         try:
             assert maintenance.run_job(root, job) is None
@@ -29,7 +31,7 @@ def measured_rest(root, job):
 def measured_wait(root, job):
     """A child already running takes JOB up and finds it waiting: no write and no history listing."""
     store.close_connections()
-    with CostMeter(root) as meter:
+    with CostMeter(root) as meter, store.acquisition_budget(0):
         token = BOUNDARY.set("wait")
         try:
             assert maintenance.run_job(root, job) is not None
