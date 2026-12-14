@@ -20,7 +20,7 @@ from ouroboros.loop_messages import CONTEXT_FACTS_NAME
 from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from tests.test_context_reclaim_materializer import _request
-from tests.test_main_authored_context import main_loop as _main_loop
+from tests._main_loop import main_loop as _main_loop
 from tests._context_source_fixtures import BODY, _observation, _tool
 
 main_loop = _main_loop

@@ -771,15 +771,16 @@ def statement_key(limit):
 
 
 def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, observation_fp=None,
-                   accepted_input_tokens: int = 0, publish: bool = True, load: Optional[int] = None) -> WindowRecord:
-    """``load``: the native Ollama load the route of a new Main plan requests (0: Auto), kept on its record
-    (``WindowRecord.load``). A plan resolved again reads its own record's."""
+                   accepted_input_tokens: int = 0, publish: bool = True, load: Optional[int] = None, snapshot=None) -> WindowRecord:
+    """Resolve a route's window. ``load``: the requested native Ollama load (0: Auto); a plan keeps its own.
+    ``snapshot``: price a hypothetical window against captured observations, without publishing a read."""
     from ouroboros import capability_evidence as ce
 
     root = root or ce.canonical_evidence_root()
     fp = observation_scope(evidence) if observation_fp is None else observation_fp
-    data = ce._read(root) if bound and fp else {}
-    rows = (data.get("main_windows", {}).get(fp) or {}).get("observations", [])
+    data = (ce._read(root) if snapshot is None else snapshot) if bound and fp else {}
+    stored = data.get("main_windows", {}).get(fp) or {}
+    rows = stored.get("observations", [])
     captured = getattr(evidence, "window_record", None)
     facts = getattr(evidence, "route_facts", {}) or {}
     if captured is not None:
@@ -789,9 +790,9 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
     next_load = (getattr(captured, "next_load", 0) if captured else facts.get("next_load", 0)) if load else 0
     load_baseline, load_cap = (0, ""), None
     account = getattr(captured if captured is not None else evidence, "account_window", None)
-    limits = ({limit.kind: limit for limit in captured.declared}
-              if captured is not None and ce.is_known(evidence, require_fresh=True) else {})
-    if captured is None and ce.is_known(evidence, require_fresh=True):
+    fresh = ce.is_known(evidence, require_fresh=True)
+    limits = {limit.kind: limit for limit in captured.declared} if fresh and captured is not None else {}
+    if fresh and captured is None:
         kind = str(getattr(evidence, "window_kind", "total") or "total")
         source = str(getattr(evidence, "source", None) or getattr(evidence, "evidence_source", "metadata"))
         # On a native load the runner states its own buffer, so a role's window is that role's cap, not a claim
@@ -813,18 +814,17 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
         limits, contradiction, rows, load_baseline, load_cap = plan_load(data, fp, load, next_load, limits, captured, facts)
         if load and not contradiction:
             accepted_input_tokens = 0  # the old physical load does not floor this planned request
-    accepted = max((row.get("accepted", 0) for row in rows), default=0)
-    accepted_at = next((row["ts"] for row in rows if accepted and row.get("accepted") == accepted), "")
-    accepted = max(accepted, int(accepted_input_tokens or 0))
-    declared = tuple(limits.values())
+    largest = max(rows, key=lambda row: row.get("accepted", 0), default={})
+    accepted = max(largest.get("accepted", 0), int(accepted_input_tokens or 0))
     # A serving buffer is authority only on the custom OpenAI-compatible/local route. A cloud
     # catalog (even one using the same field name) cannot overrule an owner's choice.
     physicals = [limit for limit in (*limits.values(), contradiction) if limit is not None and serving(limit)
         and _window_age(limit.observed_at) <= ce._CONFIRMED_TTL_SEC]
     if bound and fp:
-        physicals = [_publish_read(root, fp, limit, publish=publish) for limit in physicals]
+        physicals = [(_publish_read(root, fp, limit, publish=publish) if snapshot is None else
+                      limit if limit.sequence_route == fp else _number_read(stored, limit, fp)[0]) for limit in physicals]
     physical = max(reversed(physicals), key=lambda limit: limit.sequence, default=None)
-    if publish and physical and isinstance(evidence, ce.CapabilityEvidence):
+    if snapshot is None and publish and physical and isinstance(evidence, ce.CapabilityEvidence):
         # Copies of an already-published receipt keep its order after a newer
         # read replaces the store's frontier; never publish an old capture anew.
         evidence.window_sequence = physical.sequence
@@ -833,15 +833,15 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
             evidence.server_window = asdict(physical)
     if contradiction and (_window_age(contradiction.observed_at) > ce._CONFIRMED_TTL_SEC or not any(
             limit.source in {ce.SOURCE_OWNER_ACK, ce.SOURCE_USER_SETTING} and
-            (limit.tokens, limit.kind) != (contradiction.tokens, contradiction.kind) for limit in declared)):
+            (limit.tokens, limit.kind) != (contradiction.tokens, contradiction.kind) for limit in limits.values())):
         contradiction = None
     if physical:
         limits = {kind: physical if (limit.tokens, limit.kind, limit.source, limit.observed_at, limit.read_id) ==
                   (physical.tokens, physical.kind, physical.source, physical.observed_at, physical.read_id) else limit
                   for kind, limit in limits.items()}
-        declared = tuple(limits.values())
         if contradiction and (contradiction.tokens, contradiction.observed_at) == (physical.tokens, physical.observed_at):
             contradiction = physical
+    declared = tuple(limits.values())
     # Everything below is a projection of ordered events. Freshness is filtered
     # here; it never changes publication order in the pure reducer.
     # A serving statement reaches the timeline only as the fresh selected read: an expired one is unknown.
@@ -867,7 +867,8 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
                                     output.get("observed_at", "")) if maximum and not output.get("stale")
                         else captured.output if captured else None,
                         floor=floor, unguessed=unguessed,
-                        reserve=reserve, accepted=accepted, declared=declared, accepted_at=accepted_at,
+                        reserve=reserve, accepted=accepted, declared=declared,
+                        accepted_at=largest["ts"] if largest.get("accepted") else "",
                         contradicted_by=contradiction, load=load, next_load=next_load, account_window=account,
                         load_baseline=load_baseline, load_cap=load_cap,
                         retired_ack=getattr(evidence, "retired_ack", {}) or (captured.retired_ack if captured else {}))

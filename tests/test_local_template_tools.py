@@ -469,6 +469,7 @@ def test_a_tag_that_now_selects_a_cloud_model_is_no_local_engine_for_the_send_th
     record = next(iter(ce._read(ce.canonical_evidence_root())["native_protocols"].values()))
     assert len(server.shows) == reads + 1 and (record["digest"], record["selected"], record["local_model"]) == (
         "sha256:test-model", "sha256:cloud", False)  # this send's own read; /api/ps names the old runner still
+    assert record["cloud_proxy"] is True and "remote_host" not in record and "remote_model" not in record
     assert engines and not any(engines) and not stated_local_engine(dict(target))
 
 

@@ -12,7 +12,7 @@ from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
 from ouroboros.tools.compact_context import _compact_context, record_context_view
 from tests.test_actor_context_view import _apply, _unit
 from tests.test_context_view_tool import _context, _source
-from tests.test_main_authored_context import call, main_loop  # noqa: F401
+from tests._main_loop import call, main_loop  # noqa: F401
 
 
 @pytest.fixture

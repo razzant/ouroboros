@@ -11,7 +11,7 @@ from ouroboros.loop_messages import append_context_facts
 from ouroboros.task_results import load_task_result, write_task_result
 from tests._store_shared import read_result, result_signature, unreadable_result
 from tests.test_loop_compaction import _ctx
-from tests.test_main_authored_context import call, main_loop  # noqa: F401
+from tests._main_loop import call, main_loop  # noqa: F401
 from tests.test_subscription_main_wait import (  # noqa: F401
     MODEL, main_call, live_wait, setup,
 )

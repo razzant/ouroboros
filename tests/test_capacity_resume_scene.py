@@ -165,8 +165,10 @@ def test_other_terminals_keep_their_own_words(tmp_path):
 def test_a_refused_start_and_an_ended_call_compare_in_one_unit():
     start, call = refused_start_row(), ended_call_row()
     # An input limit is compared with the input alone: nothing names the frame's total (the limit plus the reserve).
-    assert start["text"] == ("This work's start needs about 300,000 tokens of input, and this model's input limit "
-                             "here is 272,000 tokens.")
+    assert "300,000 input tokens" in start["text"] and "272,000-token input limit" in start["text"]
+    assert "No reliable retry size" in start["text"] and "does not enlarge the provider's window" in start["text"]
+    assert start["notice"]["values"] == {"estimate": "300,000", "limit": "272,000"}
+    assert "Measured, in tokens: input 300,000" in start["notice"]["details"]
     assert start["notice"]["step"] == "larger_window" and "296,576" not in start["text"] + start["notice"]["details"]
     assert call["text"] == ("The call on Synthetic · Voice ended: this room needs 300,000 tokens of input, and the "
                             "selected model takes 272,000 on this route today. Its transcript is in this room.")
