@@ -789,6 +789,27 @@ test('an image opens fitted, zooms through scene controls, and returns focus wit
         zoom.querySelector('[data-reader-zoom="in"]').click();
         zoom.querySelector('[data-reader-zoom="reset"]').click();
         assert.equal(zoom.querySelector('[data-reader-zoom="reset"]').textContent, 'Reset');
+        // + and − zoom the picture; with ⌘ or Ctrl (or Alt) they are the window's, and one the app already took for the
+        // window's size (its capture listener prevented it) is not the picture's too.
+        const values = new Map();
+        stage.style = { setProperty: (name, value) => values.set(name, value), getPropertyValue: (name) => values.get(name) || '' };
+        zoom.querySelector('[data-reader-zoom="reset"]').click();
+        const scale = () => stage.style.getPropertyValue('--image-scale');
+        const fitted = scale();
+        assert.notEqual(fitted, '');
+        const press = (init) => fx.dialog().dispatch('keydown', init).defaultPrevented;
+        // Fitted, each of these would zoom the picture in or reset it (a key it takes) if it were the picture's.
+        assert.deepEqual([{ key: '+', metaKey: true }, { key: '+', ctrlKey: true }, { key: '0', altKey: true },
+            { key: '+', defaultPrevented: true }].map(press), [false, false, false, true]);
+        assert.equal(scale(), fitted, 'the picture keeps its zoom');
+        assert.equal(press({ key: '+' }), true);
+        const zoomed = scale();
+        assert.notEqual(zoomed, fitted, 'a plain + zooms the picture');
+        // Zoomed in, ⌘− and Ctrl− (the window's smaller size) would zoom it out if they were the picture's.
+        assert.deepEqual([{ key: '-', metaKey: true }, { key: '-', ctrlKey: true }].map(press), [false, false]);
+        assert.equal(scale(), zoomed, 'the window\'s − leaves the picture as it is');
+        assert.equal(press({ key: '0' }), true);
+        assert.equal(scale(), fitted);
         assert.deepEqual([body.children[0], stage.children[0], images.length], [stage, images[0], 1], 'the decoded image is kept, nothing loads again');
         fx.dialog().dispatch('keydown', { key: 'Escape' });
         assert.equal(fx.dialog(), null);

@@ -2918,13 +2918,12 @@ Rules every module author follows:
   — a second window or device runs a second instance. A program that must be a
   singleton, be supervised, or be independent of any window is a
   `companion_process`, not a widget.
-- **Hidden pages are throttled by the browser, not by the host.** In
-  Chromium-based browsers animation frames pause while the page is hidden;
-  timers, audio, and bridged requests continue at the rate the browser allows.
-  The macOS desktop shell (WKWebView) does not throttle hidden frames; the
-  Windows shell (WebView2) and ordinary Chromium browsers pause animation
-  frames while hidden. No tick rate is promised. Keep work that must progress
-  off `requestAnimationFrame`.
+- **Hidden pages are throttled by the browser, not by the host.** While the
+  page or the widgets view is hidden, Chromium-based browsers and the Windows
+  shell (WebView2) pause a kept frame's animation frames, and the macOS shell
+  (WKWebView) may slow or stop them; timers, audio, and bridged requests
+  continue at the rate the browser allows. No tick rate is promised. Keep work
+  that must progress off `requestAnimationFrame`.
 - **A visible placement starts the card.** Installation and enabling do not execute
   browser code themselves. Showing Widgets, showing Costs for a card placed there,
   or adding a card to either page while it is open can start it under its launch policy.

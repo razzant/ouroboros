@@ -242,12 +242,13 @@ def test_a_running_widget_fault_reaches_the_events_log(direct_server_with_data, 
                 page.locator(f"{card('isolation')} iframe").wait_for(state="detached")
                 fault_status.scroll_into_view_if_needed()
                 _capture(page, f"widget-{browser_name}-board")
-                # Leave Widgets before the Keep running frame throws: its card is retained, not shown.
+                # Leave Widgets before the Keep running frame throws: its card is retained, not shown (its hidden page
+                # may keep its box, unseen and skipped: style.css).
                 page.evaluate("""() => [...document.querySelectorAll('[data-nav-page="dashboard"]')]
                     .find((item) => getComputedStyle(item).display !== 'none')?.click()""")
                 page.wait_for_function("""(selector) => {
                     const card = document.querySelector(selector);
-                    return card && card.querySelector('iframe') && card.getClientRects().length === 0;
+                    return card && card.querySelector('iframe') && !card.checkVisibility();
                 }""", arg=card("late"), timeout=10_000)
                 page.locator(f"{card('late')} iframe").evaluate(
                     "frame => frame.contentWindow.postMessage({type: 'fault-probe-trigger'}, '*')")
