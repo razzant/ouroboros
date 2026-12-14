@@ -360,7 +360,7 @@ def _dispatch_tool_batch(limit: _RoundLimitContext, tools: ToolRegistry, tool_ca
         handle_tool_calls(
             tool_calls, tools, limit.drive_logs, limit.task_id, executor,
             limit.messages, limit.llm_trace, limit.emit_progress, tool_schemas=limit.tool_schemas,
-            fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx,
+            fit_candidate=functools.partial(_measure_tool_result_batch, tools._ctx, next_send=limit, trial_money={},
                 round_id=f"{limit.accumulated_usage.setdefault('execution_id', new_execution_id())}:round:{limit.round_idx}"),
             **({"ended_by": ended_by} if ended_by is not None else {}))  # an ordinary batch's call stays as it was
     except ModelWaitInterrupted as error:
@@ -711,12 +711,56 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     count_history_change(accumulated_usage, fact, drive_root=canonical_data_root(ctx), task_id=task_id)
 
 
-def _measure_tool_result_batch(ctx, messages, schemas, *, round_id):
-    """Measure on the adopted route, including a same-round fallback or rebind."""
-    return _measure_main_context_view(
-        getattr(ctx, "context_fit_plan", None), messages, schemas,
-        getattr(ctx, "active_context_mode", "max"),
+def _measure_tool_result_batch(ctx, messages, schemas, *, round_id, next_send=None, trial_money=None):
+    """Measure on the adopted route, including a same-round fallback or rebind. For Main's own batch (``next_send``:
+    its round) ``send_tail`` prices, when asked, the rows that round's next send adds after ``messages``; not on
+    GigaChat, whose adapter re-encodes each result's text (``llm_gigachat._gigachat_function_result``) where this
+    canonical count does not follow it."""
+    plan = getattr(ctx, "context_fit_plan", None)
+    fit = _measure_main_context_view(
+        plan, messages, schemas, getattr(ctx, "active_context_mode", "max"),
         getattr(ctx, "active_effort", "medium"), round_id, usage=getattr(ctx, "_accumulated_usage", None))
+    if next_send is not None and getattr(plan, "provider", "") != "gigachat":
+        fit["send_tail"] = functools.partial(_next_send_tail, next_send, messages, fit["estimated_input_tokens"], trial_money)
+    return fit
+
+
+def _next_send_tail(limit: _RoundLimitContext, messages: list, measured: int, trial_money=None,
+                    pending_calls: int = 0) -> Optional[tuple[int, float]]:
+    """Tokens the next round's send adds after ``messages`` (``measured`` here): their seal and that round's facts row
+    from its one producer, measured as that round measures (``loop_round_limits._measure_trial_candidate``), and the
+    clock line the send stamps. An anchor already includes that line in its accepted input; without one the send
+    prices the entire stamped candidate at its density. None when these rows cannot be priced: unknown is not zero.
+    Return the increment and the density used to price the batch beside it. The final send check still decides."""
+    import math
+    from types import SimpleNamespace
+
+    from ouroboros.loop_round_limits import _measure_trial_candidate
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    try:
+        slot = limit.tools._ctx
+        plan = getattr(slot, "context_fit_plan", None)
+        if plan is None:
+            return None
+        trial = SimpleNamespace(**{**vars(limit), "context_fit_plan": plan, "active_model": getattr(plan, "model", ""),
+                                   "active_context_mode": getattr(slot, "active_context_mode", "max"),
+                                   "round_idx": limit.round_idx + 1, "refused_density": None,
+                                   "fallback_trial": None, "unsent_max": None, "_pending_trace_calls": pending_calls,
+                                   "_batch_money_usage": trial_money if trial_money is not None else {}})
+        sent = _measure_trial_candidate(trial, messages)
+        if sent is None:
+            return None
+        cost = sent.measurement
+        if cost.reprojection_anchor is not None:
+            added = cost.estimated_input_tokens - measured
+        else:
+            clock = pending_clock_row_tokens(getattr(slot, "task_metadata", None), task_type=limit.task_type)
+            added = math.ceil((cost.raw_input_tokens + clock) * cost.measurement_density) - measured
+    except Exception:  # an unpriced send grows no page; the batch is delivered all the same
+        log.debug("the next send's rows are not priced for this batch", exc_info=True)
+        return None
+    return added, cost.measurement_density
 
 
 def _reset_turn_state(ctx: Any) -> None:

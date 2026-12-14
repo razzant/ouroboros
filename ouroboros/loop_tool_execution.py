@@ -38,7 +38,7 @@ from ouroboros.tool_capabilities import (
 from ouroboros.tool_policy import call_label, miss_form, miss_label
 from ouroboros.tool_result_delivery import (
     FitCandidate, delivery_notes, prepare_producer_sources, project_tool_result_batch, reader_text, render_result_view,
-    split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
+    source_reader, split_allowance, typed_result_facts, with_delivery_note, with_producer_source,
 )
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
 from ouroboros.tools.registry import ToolRegistry
@@ -389,7 +389,7 @@ def _deliver_tool_results(
     rows, receipt = project_tool_result_batch(
         results, messages, list(tool_schemas or []),
         drive_root=pathlib.Path(ctx.drive_root), task_id=task_id_for_artifacts(ctx),
-        fit_candidate=complete_fit, policy="measured_frame",
+        fit_candidate=complete_fit, policy="measured_frame", reader_available=source_reader(ctx),
     )
     if receipt.get("status") != "complete":
         llm_trace.setdefault("tool_result_delivery", []).append({
