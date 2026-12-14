@@ -554,10 +554,10 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         assert native_origins == [("quote", "http://127.0.0.1:8125"), ("media", "http://127.0.0.1:8125")]
 
 
-def test_the_windows_box_before_pywebview_names_the_real_launcher_log(native_guard, monkeypatch):
+def test_the_windows_box_before_pywebview_names_the_real_launcher_log(native_guard, monkeypatch, caplog):
     """When WebView2/pythonnet cannot start, the native box is the only window: it names launcher.log's own path."""
     import launcher
-    from ouroboros import delegate_recovery
+    from ouroboros import delegate_recovery, launcher_windows_runtime
 
     shown = []
     monkeypatch.setattr(delegate_recovery, "observe_restart_parent", lambda: {})
@@ -565,8 +565,88 @@ def test_the_windows_box_before_pywebview_names_the_real_launcher_log(native_gua
         monkeypatch.setattr(launcher, name, getattr(launcher, name))
     monkeypatch.setattr(launcher, "IS_WINDOWS", True)
     monkeypatch.setattr(launcher, "_prepare_windows_webview_runtime", lambda: (False, "WebView2 is missing"))
-    monkeypatch.setattr(launcher, "_show_windows_message", lambda title, message: shown.append((title, message)))
+    monkeypatch.setattr(launcher_windows_runtime, "_show_windows_message", lambda title, message: shown.append((title, message)))
     monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: pytest.fail("no lock before the runtime exists"))
     launcher.main([])
-    assert shown == [("Ouroboros — Startup Failed", "Windows UI runtime initialization failed.\n\n"
-                      f"WebView2 is missing\n\nCheck {launcher._log_dir / 'launcher.log'} for details.")]
+    assert shown == [("Ouroboros — Startup Failed", "Ouroboros couldn't open its window.\n\n"
+                      "Try launching from a fresh Windows download.\n\n"
+                      f"Check {launcher._log_dir / 'launcher.log'} for details.")]
+    assert "WebView2 is missing" in caplog.text
+
+
+@pytest.mark.parametrize(("panic", "legacy_input"), [(False, False), (False, True), (True, False), (True, True)])
+def test_windows_source_webview_preflight_stays_between_panic_and_server(native_guard, monkeypatch, tmp_path,
+                                                                      panic, legacy_input):
+    import launcher
+    from ouroboros import delegate_recovery, launcher_windows_runtime, platform_layer, server_control
+    from ouroboros.launcher_bootstrap import BUNDLE_MANIFEST_NAME
+
+    shown = []
+    for name in ("_external_ui", "_external_host_update", "_external_seed_bundle", "_launch_argv", "_launch_intent"):
+        monkeypatch.setattr(launcher, name, getattr(launcher, name))
+    monkeypatch.setattr(launcher, "IS_WINDOWS", True)
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    monkeypatch.setattr(launcher, "IS_MACOS", False)
+    monkeypatch.setattr(launcher, "_headless", False)
+    # body_switch can preserve --seed-bundle without preserving the one-shot handoff environment marker.
+    monkeypatch.setattr(launcher, "_reset_legacy_input", legacy_input)
+    monkeypatch.setattr(delegate_recovery, "observe_restart_parent", lambda: {})
+    monkeypatch.setattr(launcher, "prepare_windows_desktop_identity", lambda seed: None)
+    monkeypatch.setattr(launcher, "_prepare_windows_webview_runtime", lambda: (True, ""))
+    monkeypatch.setattr(launcher, "_detect_headless", lambda: None)
+    monkeypatch.setattr(launcher, "attach_every_window", lambda *args, **kwargs: None)
+    monkeypatch.setitem(sys.modules, "webview", ModuleType("webview"))
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: True)
+    monkeypatch.setattr(atexit, "register", lambda *_: None)
+    monkeypatch.setattr(server_control, "pin_panic_root", lambda *_: None)
+    monkeypatch.setattr(launcher, "handed_panic_input", lambda *args: None)
+    monkeypatch.setattr(launcher, "automatic_launch_allowed", lambda *args: not panic)
+    monkeypatch.setattr(launcher_windows_runtime, "_show_windows_message", lambda title, message: shown.append((title, message)))
+    monkeypatch.setattr(launcher, "Background", lambda *_a, **_kw: pytest.fail("preflight did not stop startup"))
+
+    def preflight(manifest, interpreters, hint):
+        assert manifest == tmp_path / BUNDLE_MANIFEST_NAME
+        assert interpreters == platform_layer.embedded_python_candidates(tmp_path)
+        assert hint == f"Check {launcher._log_dir / 'launcher.log'} for details."
+        assert not panic, "Panic must prevent managed WebView2 preflight"
+        return False, "CLR refused the assembly"
+
+    monkeypatch.setattr(launcher, "prepare_windows_source_webview", preflight)
+    launcher.main(["--seed-bundle", str(tmp_path), "--launch-intent", "automatic"])
+    assert shown == ([] if panic else [(
+        "Ouroboros — Startup Failed", "Ouroboros couldn't open its window.\n\n"
+        "Try launching from a fresh Windows download.\n\n"
+        f"Check {launcher._log_dir / 'launcher.log'} for details.",
+    )])
+
+
+@pytest.mark.parametrize("case", ["other_copy", "activated", "no_activation", "automatic"])
+def test_windows_handoff_losing_the_lock_can_show_a_notice_without_pywebview(native_guard, monkeypatch, tmp_path, case):
+    import launcher
+    from ouroboros import delegate_recovery
+
+    shown, activated = [], []
+    for name in ("_external_ui", "_external_host_update", "_external_seed_bundle", "_launch_argv", "_launch_intent"):
+        monkeypatch.setattr(launcher, name, getattr(launcher, name))
+    monkeypatch.setattr(launcher, "IS_WINDOWS", True)
+    monkeypatch.setattr(launcher, "IS_MACOS", False)
+    monkeypatch.setattr(launcher, "_headless", False)
+    monkeypatch.setattr(launcher, "_reset_legacy_input", False)
+    monkeypatch.setattr(delegate_recovery, "observe_restart_parent", lambda: {})
+    monkeypatch.setattr(launcher, "prepare_windows_desktop_identity", lambda seed: None)
+    monkeypatch.setattr(launcher, "_prepare_windows_webview_runtime", lambda: (True, ""))
+    monkeypatch.setattr(launcher, "_detect_headless", lambda: None)
+    monkeypatch.setattr(launcher, "attach_every_window", lambda *args, **kwargs: None)
+    monkeypatch.setitem(sys.modules, "webview", ModuleType("webview"))  # importing the module is OK; no renderer exists
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: False)
+    monkeypatch.setattr(launcher, "other_copy_line", lambda *_: "Quit the other copy." if case == "other_copy" else "")
+    monkeypatch.setattr(launcher, "activate_running_instance", lambda *_: activated.append(True) or case == "activated")
+    monkeypatch.setattr(launcher, "_show_windows_message", lambda *args: shown.append(args))
+
+    launcher.main(["--seed-bundle", str(tmp_path), "--launch-intent", "automatic" if case == "automatic" else "owner"])
+    assert activated == ([] if case == "automatic" else [True])
+    assert shown == {
+        "other_copy": [("Ouroboros is already running", "Quit the other copy.")],
+        "no_activation": [("Ouroboros is already running", "Only one instance can run at a time.")],
+        "activated": [], "automatic": [],
+    }[case]

@@ -79,6 +79,7 @@ from ouroboros.config import (
     save_settings,
 )
 from ouroboros.launcher_bootstrap import (
+    BUNDLE_MANIFEST_NAME,
     BootstrapContext,
     bootstrap_repo as _bootstrap_repo,
     launcher_sources_changed, remember_loaded_checkout,
@@ -112,12 +113,14 @@ from ouroboros.standalone_page import window_page as _window_page
 from ouroboros.launcher_windows_runtime import (  # noqa: F401  (re-exported: same objects, prior launcher surface)
     _prepare_windows_webview_runtime,
     _show_windows_message,
+    _windows_ui_ready,
     attach_windows_window_icon,
     prepare_windows_desktop_identity,
+    prepare_windows_source_webview,
 )
 from ouroboros.platform_layer import (
     BUNDLE_DIR_ENV, IS_LINUX, IS_MACOS, IS_WINDOWS, assign_pid_to_job, close_job, common_tool_directories,
-    create_kill_on_close_job, current_process_group_id, force_kill_pid,
+    create_kill_on_close_job, current_process_group_id, embedded_python_candidates, force_kill_pid,
     install_shutdown_signal_handlers, kill_pid_tree, kill_process_group_id, kill_process_tree, merge_hidden_kwargs,
     open_path_external, pid_provably_gone, process_command, process_group_id, resume_process,
     subprocess_new_group_kwargs, terminate_job, terminate_process_group_id,
@@ -202,7 +205,9 @@ def _bundle_dir() -> pathlib.Path:
 
 
 def _already_running_window(line: str) -> None:
-    """A second launch's pre-server notice (``webview`` is imported by then)."""
+    """A second launch's notice; a handoff that lost the lock does not initialize its renderer."""
+    if IS_WINDOWS and _external_seed_bundle is not None and not getattr(sys, "frozen", False):
+        return _show_windows_message("Ouroboros is already running", line)
     import webview
     paint_room(webview.create_window("Ouroboros", html=_window_page(
         "Ouroboros", f"<h2>Ouroboros is already running</h2><p>{html.escape(line)}</p>"), width=440, height=200))
@@ -1168,14 +1173,7 @@ def main(argv=()):
     if IS_WINDOWS and not _external_ui:
         if _external_seed_bundle is not None or getattr(sys, "frozen", False):
             windows_icon = prepare_windows_desktop_identity(_bundle_dir())
-        ok, reason = _prepare_windows_webview_runtime()
-        if not ok:
-            log.error("Windows UI runtime initialization failed: %s", reason)
-            _show_windows_message(
-                "Ouroboros — Startup Failed",
-                "Windows UI runtime initialization failed.\n\n"
-                f"{reason}\n\n" + log_hint(_log_dir),
-            )
+        if not _windows_ui_ready(_prepare_windows_webview_runtime(), log_hint(_log_dir)):
             return
 
     if not _external_ui:
@@ -1224,6 +1222,13 @@ def main(argv=()):
         _panic_exit(standing == "panic")  # a handed successor's argv keeps owner intent: Panic exits before bootstrap
     if not automatic_launch_allowed(options.launch_intent, DATA_DIR, log, handed):
         return
+    if IS_WINDOWS and not _headless and options.seed_bundle is not None:
+        seed = options.seed_bundle.absolute()  # Canonicalize only the install root, not its contents.
+        hint = log_hint(_log_dir)
+        runtime = prepare_windows_source_webview(seed / BUNDLE_MANIFEST_NAME, embedded_python_candidates(seed), hint)
+        if not _windows_ui_ready(runtime, hint):
+            return
+
     def _on_closing() -> None:  # Background's close body: its exit_launcher latched shutdown on the UI thread
         log.info("Window closing — graceful shutdown.")  # an owner's exit set _quit.requested, a UI failure never
         from ouroboros.launcher_bootstrap import stop_bootstrap_commands
