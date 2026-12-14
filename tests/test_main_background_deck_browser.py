@@ -498,7 +498,7 @@ def _seed_second_stack(root: Path) -> None:
 
 
 # Screen positions on both sides of a gesture, and painted-frame samples until the feed holds still.
-_TRACK = """async ({ names, act, delayFirstFrame }) => {
+_TRACK = """async ({ names, act, delayFirstFrame, closing }) => {
     const feed = document.querySelector('#chat-messages');
     const tops = () => names.map((name) => {
         const el = feed.querySelector(`[data-track="${name}"]`);
@@ -515,6 +515,7 @@ _TRACK = """async ({ names, act, delayFirstFrame }) => {
     const frames = [];
     let stop = false;
     const loop = (t) => { if (stop) return; frames.push({ t, tops: tops() }); requestAnimationFrame(loop); };
+    const prior = new Set(document.getAnimations());
     const action = window[act]();
     if (delayFirstFrame) {
         // Miss one render opportunity with the old clock already armed. In WebKit the start pose must still
@@ -523,13 +524,41 @@ _TRACK = """async ({ names, act, delayFirstFrame }) => {
         const end = performance.now() + a.effect.getComputedTiming().duration / 2;
         while (performance.now() < end) { /* one simulated cold frame */ }
     }
+    // The first frame belongs to the deck, including its clock start. Inspect before holding anything.
+    // A slow runner can paint the next frame after the entire flight (#4656). Let that first paint
+    // finish at the starting pose. Only the browser may produce an intermediate position.
+    const start = performance.now(), frame = () => new Promise(requestAnimationFrame);
+    const first = await frame();
+    frames.push({ t: first, tops: tops() });
+    const sheet = getComputedStyle(document.documentElement);
+    const duration = parseFloat(sheet.getPropertyValue(closing ? '--motion-close' : '--motion-open'));
+    const compact = text => text.replaceAll(' ', '').trim();
+    const ease = compact(sheet.getPropertyValue('--ease-sheet'));
+    // A reversed fold can still have ledges settling on the previous clock. Measure the rows and pictures.
+    const group = document.getAnimations().filter(a => !prior.has(a) && a.constructor.name === 'Animation'
+        && (a.effect.target.parentElement === feed || a.effect.target.parentElement?.classList.contains('chat-deck-pictures')));
+    if (!group.length) throw Error('no native deck flight');
+    let finished = 0;
+    for (const a of group) {
+        const timing = a.effect.getTiming();
+        if (a.playState !== 'running' || a.startTime === null || Math.abs(a.startTime - first) > 1
+            || Math.abs(a.currentTime) > 1 || a.playbackRate !== 1 || timing.duration !== duration || compact(timing.easing) !== ease)
+            throw Error('wrong deck clock ' + JSON.stringify([first, a.startTime, a.playState, timing, duration, ease]));
+        a.finished.then(() => { finished++; }, () => {});
+        a.pause();
+        a.currentTime = 0;
+    }
+    await frame();
+    for (const a of group) {
+        if (a.playState !== 'paused') throw Error('the glide ended before the first paint');
+        a.play();
+    }
     requestAnimationFrame(loop);
     await action;
     const moving = () => Boolean(feed.parentElement.querySelector(':scope > .chat-deck-pictures'))
         || document.getAnimations().some((a) => ['paused', 'running'].includes(a.playState) && a.effect?.target?.parentElement === feed);
-    const start = performance.now();
     while (moving() && performance.now() - start < 3000) await new Promise((done) => requestAnimationFrame(done));
-    if (moving()) throw Error('the stack did not settle');
+    if (moving() || finished !== group.length) throw Error('the stack did not finish: ' + finished + '/' + group.length);
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     stop = true;
     return { before, frames, after: tops(), presses, delayFirstFrame };
@@ -785,11 +814,11 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             followed = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__openB"})
             _glides(followed, 1, "reply beside the stack, opening while following")
             _glides(followed, 0, "front of the stack, opening while following", moves=False)
-            folded = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__foldB"})
+            folded = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__foldB", "closing": True})
             _glides(folded, 1, "reply beside the stack, folding while following")
             _glides(folded, 0, "front of the stack, folding while following", moves=False)
             # Quick reversal: the head pressed while the group still opens; every row sets out from where it is drawn.
-            reversed_ = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__reverseB"})
+            reversed_ = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__reverseB", "closing": True})
             _glides(reversed_, 1, "reply beside the stack, reversing")
             _glides(reversed_, 0, "front of the stack, reversing", moves=False)
             assert _deck(page, FRONT_B) == "closed" and head.count() == 0
