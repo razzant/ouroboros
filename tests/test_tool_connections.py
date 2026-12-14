@@ -761,16 +761,17 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # Rolled Main's three Low/Max maps for a video, audio or PDF original (owner, 2026-12-10): vlm_query's cold
 # description names those files and where their bytes go, in its earlier length; nothing else changed.
 # For #4554, only the resume_child_task line changes in Main's three Low/Max maps.
+# For #5364, only the chronicle_write and close_project descriptions change in the same three forms.
 BASE_MAPS = {
-    "main": ("68a088665d5d34ebcef61f557d1fa13610572d52cbc9ee62f5ee6628c700e8ec",
+    "main": ("2befb394f255adebdf3574e6239e89a286128edea00ad21b06faa6e86721eca9",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("f09176149b993cc36e372eb3283622cd9ea89a2bfe7363eb2d18463da64e846e",
+    "main without list_available_tools": ("1a9e123f84b67db20c31cb6bbacc1a26483c6c84662c954ac8b2889e012f44e5",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("b7d62602785585072b9b1d500126ef9c21a68d7427e7f47cfcf3e73d2a8df3e3",
+    "main without enable_tools": ("37ea630041b2b71a4f47e37b8c92e138f3c86c299936426f664dc85fa1a85c29",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
