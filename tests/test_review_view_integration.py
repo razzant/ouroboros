@@ -18,13 +18,13 @@ from ouroboros.loop_tool_execution import process_tool_results
 from ouroboros.task_results import load_task_result
 from ouroboros.tools.compact_context import _compact_context, record_context_view
 from tests import _legacy_plan_shared as legacy
+from tests._main_loop import call, main_loop as main_loop
 from tests.test_plan_dispute_history import (
     _first_two_rounds, _state, harness as _plan_harness, LATE_FEEDBACK, RATIONALE, OWNER_CHOICES, RAW_REASON,
 )
 from tests.test_review_history_view import commit_view, record_view, same_decisions
 
 harness = _plan_harness
-from tests.test_main_authored_context import call
 
 NOTE = "I retain charts. The owner authorized no new service; the rejected tables recommendation remains attributed evidence."
 
@@ -352,11 +352,6 @@ def test_late_supplement_after_selection_keeps_new_text_and_old_verdict(tmp_path
     cold = _capture(ctx)
     assert any(LATE_FEEDBACK in row["content"] or json.dumps(LATE_FEEDBACK)[1:-1] in row["content"] for row in cold if view.REVIEW_HISTORY_MESSAGE_KEY in row)
     assert load_plan_review_state(tmp_path, task)["waves"][-1]["historical_supplements"][0]["operation_id"] == late["operation_id"]
-
-
-from tests.test_main_authored_context import main_loop as _main_loop  # noqa: E402
-
-main_loop = _main_loop
 
 
 def test_main_physical_observation_selects_typed_review_body_and_keeps_resident_index(main_loop):

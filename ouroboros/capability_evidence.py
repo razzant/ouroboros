@@ -676,13 +676,8 @@ def get_token_density(drive_root: Any, fingerprint: str) -> float:
     if not fp:
         return 0.0
     try:
-        pairs = (_read(drive_root).get("token_density", {}).get(fp) or {}).get("pairs") or []
-        return max([
-            _density_of(pair.get("prompt_chars"), pair.get("prompt_tokens"))
-            for pair in pairs
-            if isinstance(pair, dict)
-            and _age_seconds(str(pair.get("observed_at") or "")) < _TOKEN_DENSITY_TTL_SEC
-        ] or [0.0])
+        return max((ratio for _, ratio in _fresh_density_pairs(_read(drive_root).get("token_density", {}) or {}, fp)),
+                   default=0.0)
     except Exception:
         return 0.0
 
@@ -723,22 +718,22 @@ def _fresh_density_pairs(
 _SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
 
 
-def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: str, *, include_parent_turn: bool = False, estimate_tokens: Optional[int] = None
-                            ) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh Main witnesses of this view; a supplied estimate requires a comparable (0.5x..2x) raw input."""
+def _density_views(view_kind):
+    return (view_kind, "owner_turn") if view_kind in _SUBAGENT_TREE_VIEWS else (view_kind,)
+
+
+def _comparable(row, size):
+    return size is None or 2 * size <= int(row["prompt_chars"]) <= 8 * size
+
+
+def main_density_witnesses(store, route_fp, model_id, view_kind):
+    """Fresh candidate pairs for this route and view; collect them once before comparing different input sizes."""
     route = str(route_fp or "").strip()
-    allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
-
-    def eligible(item):
-        row = item[0]
-        return str(row.get("view_kind") or "") in allowed and (estimate_tokens is None or
-                estimate_tokens / 2 <= int(row["prompt_chars"]) / 4 <= estimate_tokens * 2)
-
-    route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
-                   if route and str(item[0].get("route_fp") or "") == route and eligible(item)]
+    views = _density_views(view_kind)
+    route_pairs = [item for item in (_fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS) if route else ())
+                   if str(item[0].get("route_fp") or "") == route and str(item[0].get("view_kind") or "") in views]
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if _engine_route(model_id) and item[0].get("route_fp") and eligible(item)]
+                   if item[0].get("route_fp") and str(item[0].get("view_kind") or "") in views] if _engine_route(model_id) else []
     return route_pairs, model_pairs
 
 
@@ -751,34 +746,27 @@ def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, 
     Lower bound of ``resolve_main_token_density`` for ``context_start_bound``."""
     try:
         store = (json_snapshot(_store_path(drive_root), strict=True) or {}).get("token_density", {}) or {}
-        witnesses = _main_density_witnesses(store, route_fp, model_id, view_kind, include_parent_turn=True)
+        witnesses = main_density_witnesses(store, route_fp, model_id, view_kind)
     except Exception:
         log.debug("Density witnesses unreadable; no lower bound", exc_info=True)
         return None
     return min([1.0, *(density for pairs in witnesses for _pair, density in pairs)])
 
 
-def resolve_main_token_density(
-    drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
-    view_kind: str = "",
-) -> Tuple[float, str]:
+def resolve_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, estimate_tokens: Optional[int] = None,
+                               view_kind: str = "", witnesses=None) -> Tuple[float, str]:
     """Newest comparable witness (0.5x..2x raw input) of this exact route/view, else cold estimate.
     ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
-        store = _read(drive_root).get("token_density", {}) or {}
-        def newest(items):
-            return max(enumerate(items), key=_recency)[1][1]
-
-        route_pairs, model_pairs = _main_density_witnesses(store, route_fp, model_id, view_kind, estimate_tokens=estimate_tokens)
-        if route_pairs:
-            return newest(route_pairs), "fresh_route_usage"
-        if view_kind in _SUBAGENT_TREE_VIEWS:
-            parent_route, parent_model = _main_density_witnesses(store, route_fp, model_id, "owner_turn", estimate_tokens=estimate_tokens)
-            if parent_route:
-                return newest(parent_route), "fresh_route_usage"
-            model_pairs = model_pairs or parent_model
-        if model_pairs:
-            return newest(model_pairs), "fresh_model_usage"
+        if witnesses is None:
+            witnesses = main_density_witnesses(_read(drive_root).get("token_density", {}) or {}, route_fp, model_id, view_kind)
+        for pairs, basis in zip(witnesses, ("fresh_route_usage", "fresh_model_usage")):
+            for view in _density_views(view_kind):
+                newest = max(((i, (row, ratio)) for i, (row, ratio) in enumerate(pairs)
+                              if str(row.get("view_kind") or "") == view and _comparable(row, estimate_tokens)),
+                             key=_recency, default=None)
+                if newest is not None:
+                    return newest[1][1], basis
     except Exception:
         pass
     # Empirical tokenizer classes (audit D8), never a per-model window table.
@@ -793,8 +781,9 @@ def comparable_main_density_witnesses(
     """The exact route/view's whole comparable density witnesses, newest first, without role or model fallback."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-        route, _ = _main_density_witnesses(store, route_fp, model_id, view_kind, estimate_tokens=estimate_tokens)
-        return [pair[0] for _, pair in sorted(enumerate(route), key=_recency, reverse=True)]
+        route, _ = main_density_witnesses(store, route_fp, model_id, view_kind)
+        return [row for _, (row, _) in sorted(enumerate(route), key=_recency, reverse=True)
+                if str(row.get("view_kind") or "") == view_kind and _comparable(row, estimate_tokens)]
     except Exception:
         return []
 

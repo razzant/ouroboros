@@ -213,9 +213,15 @@ def test_loaded_ollama_settings_window_applies_before_start_fit(tmp_path, monkey
             helpers._episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET['base_url']))
         from ouroboros import capability_evidence as ce
         assert any(row.get("window_tokens") == expected for row in ce._read(tmp_path / "data").get("probes", {}).values())
-        text = _context_capacity_terminal(caught.value)[0]
+        text, usage, _ = _context_capacity_terminal(caught.value)
         assert 'OLLAMA_CONTEXT_LENGTH' in text and 'start a new turn' in text
         assert 'restart Ollama and reload the model' in text and '/api/ps' in text
+        row = usage['host_notice_row']
+        assert 'OLLAMA_CONTEXT_LENGTH' not in row['text']
+        details = row['notice']['details']
+        for words in ('OLLAMA_CONTEXT_LENGTH', 'restart Ollama and reload the model', '/api/ps', 'start a new turn',
+                      'Measured, in tokens:', 'was not sent'):
+            assert words in details
         assert not server.posts
         return
     episode = helpers._episode(tmp_path, monkeypatch, SimpleNamespace(base_url=TARGET['base_url']))

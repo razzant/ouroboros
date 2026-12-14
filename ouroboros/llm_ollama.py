@@ -28,8 +28,8 @@ import httpx
 from ouroboros import llm_ollama_guard as guard
 from ouroboros.deadline_utils import llm_transport_timeout_sec
 from ouroboros.llm_ollama_policy import (
-    completed_load as _completed, fits_load, load_frontier, load_statement, loaded_window, local_chat_model,
-    optional_show_record, record_window, settled_load, shown_manifest, stamp_refusal_load as _stamp_refusal,
+    completed_load as _completed, explicit_load_window, fits_load, load_frontier, load_statement, loaded_window,
+    local_chat_model, optional_show_record, record_window, settled_load, shown_manifest, stamp_refusal_load as _stamp_refusal,
     thinking_mode_from_show, tools_from_show)
 from ouroboros.llm_ollama_policy import native_target_key as _identity
 from ouroboros.llm_ollama_wire import (  # noqa: F401 - error classes are this module's public names
@@ -41,7 +41,7 @@ from ouroboros.local_role_order import (
     template_caution,
 )
 from ouroboros.net_transport import send_cut_scope
-from ouroboros.server_window import ollama_load, ollama_model_maximum, private_host, server_root
+from ouroboros.server_window import ollama_load, ollama_model_maximum, ollama_proxy_evidence, private_host, server_root
 
 
 def _client_options(target, no_proxy, timeout, *, async_client=False):
@@ -292,13 +292,15 @@ def _model_record(shown, digest, version, model):
     ``digest``: the loaded runner's (``/api/ps``), what the record is fresh for; ``selected``: the manifest ``show``
     selected, the identity of its ``tools`` statement (``llm_ollama_policy.shown_manifest``); ``local_model``: a chat
     model that runs on this server, loaded or not (``llm_ollama_policy.local_chat_model``), the one statement that makes
-    the route a local engine (``model_concurrency.stated_local_engine``); a record saved without it is not current."""
+    the route a local engine (``model_concurrency.stated_local_engine``); a record saved without it is not current.
+    ``cloud_proxy`` records only affirmative proxy evidence for advice, without retaining its host or model name."""
     from ouroboros.utils import utc_now_iso
     source = {"template_source": shown["template_source"]} if isinstance((shown or {}).get("template_source"), str) else {}
     return {"protocol": "ollama", "version": version, "source": "/api/version+/api/ps+/api/show",
             **({"thinking_mode": thinking_mode_from_show(shown), "maximum": ollama_model_maximum(shown),
                 "tools": tools_from_show(shown, model), "selected": shown_manifest(shown), "digest": digest,
-                "local_model": local_chat_model(shown, model), "shown_at": utc_now_iso(), **source}
+                "local_model": local_chat_model(shown, model), "cloud_proxy": ollama_proxy_evidence(shown) is True,
+                "shown_at": utc_now_iso(), **source}
                if shown is not None else {})}
 
 
@@ -424,9 +426,11 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
     same_version = record.get("version") == version
     load = ollama_load(ps, {target["resolved_model"]})
     loaded = loaded_window(ps, target)
+    digest = load.get("digest")
+    if sizing_only:
+        target["ollama_sizing_digest"] = digest  # a forecast can reject stale /show facts without another read
     if sizing_only and not requested and same_version:
         return 0, loaded
-    digest = load.get("digest")
     fresh = bool(record.get("shown_at") and _window_age(record["shown_at"]) < _CONFIRMED_TTL_SEC)
     current = bool(same_version and digest and record.get("digest") == digest and fresh and "local_model" in record)
     # Read leave after /ps: the old runner can still be loaded after a tag is repulled or the owner edits Fallback.
@@ -443,10 +447,11 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
             updated = _model_record(shown, digest, version, target["resolved_model"]) if recognized else None
             target["ollama_local_model"] = (updated or {}).get("local_model")  # this send's own answer, saved or not
             if extra and recognized:
-                updated = optional_show_record(record, updated, shown)
+                updated = {**optional_show_record(record, updated, shown),
+                           **({"cloud_proxy": updated["cloud_proxy"]} if shown else {})}
             if recognized and record and (any(record.get(key) != updated.get(key) for key in (
                     "version", "digest", "maximum", "thinking_mode", "template_source", "tools", "selected",
-                    "local_model"))
+                    "local_model", "cloud_proxy"))
                            or "tools" in updated and "tools" not in record
                            or bool(shown) != bool(record.get("shown_at")) or shown is not None and not fresh):
                 _remember(target, updated)
@@ -459,7 +464,8 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
             target["ollama_tools_read"] = True
         else:
             record = {**record, "tools": None}  # this send knows nothing of the tools: the catalogue goes
-    if requested and not record.get("maximum"):
+    window = explicit_load_window(requested, record.get("maximum"))
+    if window is None:
         error = OllamaRouteUnsettledError(
             "Ollama did not state the selected model's context maximum. Pull the model or use Auto in Settings.")
         error.code, error.kind, error.retryable = "ollama_window_unavailable", "bad_request", False
@@ -467,7 +473,6 @@ def _load_window(target, requested, *, sizing_only=False, leave=False, refresh_l
         raise error
     target["ollama_thinking_mode"], target["ollama_tools"] = record.get("thinking_mode"), record.get("tools")
     target["ollama_selected"] = record.get("selected", "")
-    window = min(requested, record.get("maximum") or 0)
     return window, loaded
 
 

@@ -8,7 +8,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from tests.test_call_task_lifecycle import direct_call as direct_call
-from tests.test_context_minimum_view_unfit import FACTS, build_minimum_view
+from tests._context_start_testing import FACTS, build_minimum_view
 
 
 def _prepare_call(world, tmp_path, monkeypatch, call, shape, *, refine=None):

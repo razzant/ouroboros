@@ -2271,7 +2271,7 @@ def test_a_nonfit_start_ends_its_task_named_and_the_same_worker_runs_the_next(tm
     details = notice["details"]
     assert "directly requires the whole development handbook" in details and "without it the start fits" in details
     assert "too small to start this work" not in details and details.split("\n\n", 1)[1] in record
-    assert "the model's limit here is 150,000" in record
+    assert "150,000-token context window" in record
     # The measured parts name the handbook on its own and add up to the input: the core part excludes it.
     measured = details.split("Measured, in tokens: ", 1)[1]
     parts = dict(re.findall(r"(core, request and tools|handbook|further memory) ([\d,]+)", measured))

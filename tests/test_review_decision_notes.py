@@ -318,7 +318,7 @@ def test_ordinary_note_discloses_full_decisions_and_lost_selection_restores_them
 def test_actual_inspect_pair_remains_in_newer_tail_without_echoing_original_reason(harness):
     from types import SimpleNamespace
     from ouroboros.loop_tool_execution import process_tool_results
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
     ctx = first_plan(harness)
     messages = _capture(ctx)
     ctx.messages, ctx.active_context_mode = messages, 'max'
