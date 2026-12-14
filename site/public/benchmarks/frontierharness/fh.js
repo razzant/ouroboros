@@ -283,18 +283,26 @@
       tip.style.top = (y - reach - tip.offsetHeight >= 0 ? y - reach - tip.offsetHeight : y + reach) + 'px';
       tip.classList.add('on');
     };
-    marks.forEach((g) => {
-      g.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') show(g); }); // a mouse or a pen hovers; a finger taps
-      g.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') tip.classList.remove('on'); });
-    });
-    /* A click or a tap picks the nearest point within reach, so a point beside a neighbour can still be read. */
-    svg.addEventListener('click', (e) => {
+    /* The pointer picks the nearest point: a mouse or a pen while it is on a mark, a click or a tap within reach of
+       one. Hover and click so name the same harness, and a point beside or under a neighbour can still be read. */
+    const half = new Map(marks.map((g) => [g, g.getBoundingClientRect().width / 2])); // each mark's radius on screen
+    const pick = (e, reach) => {
       const box = svg.getBoundingClientRect(), k = svg.viewBox.baseVal.width / box.width;
       const x = (e.clientX - box.left) * k, y = (e.clientY - box.top) * k;
-      let near = null, reach = 30 * k;
-      marks.forEach((g) => { const d = Math.hypot(+g.dataset.x - x, +g.dataset.y - y); if (d < reach) { reach = d; near = g; } });
-      if (near) show(near);
+      let near = null, best = Infinity;
+      marks.forEach((g) => { const d = Math.hypot(+g.dataset.x - x, +g.dataset.y - y) / k; if (d < best && d <= reach(g)) { best = d; near = g; } });
+      return near;
+    };
+    let over = null, held = false; // the mark under the pointer; a tip opened by a click stays while the pointer is on no other mark
+    svg.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return; // a finger taps
+      const g = pick(e, (q) => half.get(q) + 2);
+      if (g === over || (!g && held)) return;
+      over = g; held = false;
+      if (g) show(g); else tip.classList.remove('on');
     });
+    svg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { over = null; held = false; tip.classList.remove('on'); } });
+    svg.addEventListener('click', (e) => { const g = pick(e, () => 30); if (g) { over = g; held = true; show(g); } });
   };
 
   /* FLIP: animate rows from their old place to the new one after a re-render */
