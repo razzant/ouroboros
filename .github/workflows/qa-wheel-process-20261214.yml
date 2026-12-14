@@ -1,0 +1,102 @@
+# Standalone evidence for #5443. This branch only, no release authority.
+name: Selected release checks for wheel, gestures and subprocesses
+on:
+  push:
+    branches: ['qa/release-wheel-and-process-20261214']
+permissions:
+  contents: read
+jobs:
+  selected:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ee4003d8f01ede377e435a324adfddbb2b14886a
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Select the locked environment
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "$GITHUB_WORKSPACE\.venv\Scripts" >> "$GITHUB_PATH"
+            echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+            echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          else
+            echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Verify the live wait and process retirement, dispatcher costs and chronicle maps
+        run: |
+          python -c 'import sys,pytest; print(sys.executable,pytest.__version__); assert sys.version_info[:2] == (3,12)'
+          python -I -S scripts/safe_test.py --timeout 550 -- python -m pytest -o addopts="" -vv --tb=short \
+            tests/test_vision.py::test_vision_query_with_timeout_returns_without_waiting_for_hung_worker \
+            tests/test_maintenance_child.py::test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_hold \
+            tests/test_tool_connections.py::test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes
+      - name: Install the two browsers
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        id: engines
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Observe wheel target and cancellation at dispatch in the original test
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          cat > "$RUNNER_TEMP/wheel.py" <<'PY'
+          import pytest,inspect
+          from tests import test_history_continuity_browser as k
+          fn=k._wheel_at
+          s=inspect.getsource(fn)
+          assert s.count('    page.mouse.move(x, y)')==1
+          marks="""    part = page.locator('[data-wheel-control][data-wheel-probe]')
+              examine = scroller and part.count()==1
+              def trace(phase):
+                  print('wheel',phase, page.evaluate(\"\"\"([f,x,y])=>{
+                      const part = document.querySelector('[data-wheel-control]'), feed=document.querySelector(f);
+                      const hit = document.elementFromPoint(x,y), r=part?.getBoundingClientRect();
+                      return [x,y,!!part,r?.top,r?.bottom,part?.scrollTop,feed.scrollTop,feed.scrollHeight,hit?.tagName,hit?.className,part?.contains(hit),window.__evt];
+                  }\"\"\",[feed,x,y]),flush=True)
+              if examine:
+                  page.evaluate(\"\"\"() => {window.__evt=[];
+                  document.addEventListener('wheel',e=>{
+                      const b=document.querySelector('[data-wheel-control]');
+                      const v=[e.clientX,e.clientY,e.target.tagName,e.target.className,b?.contains(e.target),e.cancelable];
+                      window.__evt.push(v);
+                      setTimeout(()=>v.push(e.defaultPrevented),0);
+                  },{once:true,capture:true});}\"\"\")
+                  trace('aim')
+              page.mouse.move(x, y)"""
+          s=s.replace('    page.mouse.move(x, y)',marks).replace('    page.mouse.wheel(0, dy)',"""    if examine:trace('before')
+              page.mouse.wheel(0, dy)""").replace("    return {'feed':","    if examine:trace('after')\n    return {'feed':")
+          exec(compile(s,'<wheel capture>','exec'),k.__dict__)
+          raise SystemExit(pytest.main(['-p','no:cacheprovider','-o','addopts=','-s','--tb=short','-q','-m','ui_browser','tests/test_history_continuity_browser.py::test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_it']))
+          PY
+          xvfb-run -a python -I -S scripts/safe_test.py --timeout 540 -- env PYTHONPATH="$PWD" python "$RUNNER_TEMP/wheel.py"
+      - name: Run the selected cases unmodified on the checked-out commit
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          xvfb-run -a python -I -S scripts/safe_test.py --timeout 1500 -- python -m pytest -vv --tb=short -o addopts="" -m ui_browser \
+            tests/test_history_continuity_browser.py::test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_it \
+            tests/test_card_details_keyboard_browser.py::test_capped_details_parts_are_keyboard_regions_only_while_they_scroll \
+            tests/test_main_background_deck_browser.py::test_main_group_keeps_a_jump_and_the_reading_place \
+            tests/test_main_background_deck_browser.py::test_main_group_head_outside_press_escape_and_motion \
+            tests/test_ui_smoke_agents_panel.py::test_ui_smoke_agents_remove_asks_first_and_hands_the_caret_on \
+            'tests/test_project_pin_browser.py::test_many_pins_order_within_groups_long_names_and_short_windows[webkit-390-light-touch]' \
+            tests/test_phone_keyboard_recovery_browser.py::test_partial_restore_that_pauses_and_then_completes
