@@ -119,6 +119,25 @@ def _provider_catalog_class():
     return real[-1] if real else None
 
 
+_FUNCTION_JOB_BIRTHS = pytest.StashKey()
+
+
+@pytest.fixture(autouse=True)
+def _record_function_job_births(request):
+    """Bound the idle recheck to the ordinary function fixture interval, not ownership."""
+    if sys.platform != "win32" or not _PYTEST_POPEN_PATCHED:
+        yield
+        return
+    children = _test_folders.custody.children
+    start = len(children)
+    try:
+        yield
+    finally:
+        # A nested in-process run can replace the birth list; never use its indices.
+        if children is _test_folders.custody.children and start < len(children):
+            request.node.stash[_FUNCTION_JOB_BIRTHS] = children, slice(start, len(children))
+
+
 @pytest.fixture(autouse=True)
 def _provider_catalog_state_returns():
     """Hand `LLMClient`'s provider-catalog class state back as the test found it.
@@ -1738,14 +1757,21 @@ def pytest_runtest_teardown(item, nextitem):  # noqa: ARG001
     try:
         outcome = yield  # fixture finalizers and teardown run here
     finally:
+        births = item.stash.get(_FUNCTION_JOB_BIRTHS, None)
+        if births is not None:
+            del item.stash[_FUNCTION_JOB_BIRTHS]
         teardown_loop.close()
         asyncio.set_event_loop(None)
         from tests._store_journal_shared import give_back_converted_journals
 
         give_back_converted_journals()  # every monkeypatch undone: what a forced journal converted reverts
         _restore_a_first_imported_launcher(item)
-        _fail_if_the_password_resolver_leaked(item)
-        _fail_if_a_thread_leaked(item)
+        try:
+            _fail_if_the_password_resolver_leaked(item)
+            _fail_if_a_thread_leaked(item)
+        finally:
+            if births is not None:
+                _test_folders.retry_windows_jobs(*births)
         _fail_if_retention_was_left(item, tmp)
         if outcome is not None and outcome.excinfo is None:
             _test_folders.release_passed(tmp, run_root=_SAFE_TEMP_ROOT, child_seam=_PYTEST_POPEN_PATCHED)
