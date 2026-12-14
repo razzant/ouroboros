@@ -290,12 +290,13 @@ def test_snapshot_measures_a_held_root_and_its_wal_without_probing_liveness(tmp_
         alive, snapshot, copies, opened = readonly.server_alive, readonly.snapshot_root, [], []
 
         def copy_then_read(source, destination):
-            snapshot(source, destination)
+            pending_files = snapshot(source, destination)
             assert not (destination / 'state/dialog.sqlite-wal').exists()
             uri = dialogue_store.path(destination).as_uri() + '?mode=ro&immutable=1'
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 copies.append((destination, db.execute(
                     "SELECT count(*) FROM dialogue WHERE client_message_id = 'wal-only'").fetchone()[0]))
+            return pending_files
         connect = sqlite3.connect
 
         def recorded(database, *args, **kwargs):

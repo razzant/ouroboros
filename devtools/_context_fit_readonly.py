@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 from unittest.mock import patch
@@ -51,13 +52,92 @@ def _clone(source, destination):
     shutil.copyfile(source, destination)
 
 
+def _strict_legacy_facts(root):
+    """Only a complete listing or a confirmed missing directory can prove no legacy facts."""
+    from ouroboros.installation_stop import confirm_absent
+    from ouroboros.store_import import _unreadable, set_file_path
+    from ouroboros.task_results import task_results_dir
+
+    for directory, what in (
+        (task_results_dir(root, create=False), 'task results'),
+        (set_file_path(root, 'nonterminal').parent, 'obligation sets'),
+    ):
+        try:
+            try:
+                with os.scandir(directory) as entries:
+                    if any(entry.name.endswith('.json') for entry in entries):
+                        return True
+            except FileNotFoundError:
+                confirm_absent(directory)
+        except OSError as exc:
+            raise _unreadable(exc, directory, what) from exc
+    return False
+
+
+def _require_absent_current(root):
+    from ouroboros import store
+    from ouroboros.installation_stop import confirm_absent
+
+    confirm_absent(store.store_path(root))
+    # Keep the application's stamp, retirement and import precedence; replace only its
+    # best-effort directory predicate in this standalone diagnostic.
+    with patch.object(store, 'holds_facts', _strict_legacy_facts):
+        store._absent(root, write=False, service=False, published_only=False)
+
+
 def snapshot_root(source, destination):
     """Copy only context inputs; stabilize SQLite/WAL on the private copy.
 
     No source connection, checkpoint, lock file creation or journal change.
     Retry a changing file set; fail rather than present a torn snapshot as fact.
+    For a missing registry, retain archive metadata without copying segment contents.
+    Without cloning, a small install with 20 MiB of selected files plus a 5 MiB WAL
+    and a 10 MiB recovered database needs roughly 35 MiB at peak in private scratch.
     """
-    from ouroboros import store
+    from ouroboros import dialogue_store, project_registry_recovery as registry, store, store_bindings
+    from ouroboros.dialogue_history_evidence import _pending_dialogue_files
+    from ouroboros.installation_stop import confirm_absent
+    from ouroboros.launch_roots import witness_path
+    from ouroboros.utils import file_identity
+
+    primary = registry.registry_path(source)
+    lock = registry._lock_path(primary)
+    archive = source / 'archive'
+
+    def observed(path, expected=None):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            confirm_absent(path)
+            return None
+        if stat.S_ISLNK(info.st_mode) or not path.resolve().is_relative_to(source):
+            raise ValueError('Snapshot refuses symlinked context inputs')
+        if expected is not None and not expected(info.st_mode):
+            raise FileNotFoundError('First-use evidence is not a regular input')
+        return info.st_mode, file_identity(info)
+
+    def dialogue_files():
+        directory = observed(archive, stat.S_ISDIR)
+        observed(source / 'logs', stat.S_ISDIR)
+        live = {stream: observed(source / relative, stat.S_ISREG)
+                for stream, relative in dialogue_store.LIVE_REL.items()}
+        prefixes = tuple(stream + '_' for stream in dialogue_store.LIVE_REL)
+        segments = tuple(sorted(
+            (path.name, observed(path)) for path in archive.iterdir()
+            if path.name.startswith(prefixes) and path.name.endswith('.jsonl')
+        )) if directory is not None else ()
+        return directory, live, segments
+
+    def first_use_files():
+        confirm_absent(primary)
+        observed(source / 'projects', stat.S_ISDIR)
+        if registry._marked_or_named_shelves(source):
+            raise FileNotFoundError('The Project registry is missing, but a claimed shelf remains')
+        # A non-regular witness would be skipped by the ordinary file walk.
+        for path in (registry.witness_path(source), registry._restore_receipt(primary),
+                     primary.with_name('project_task_bindings.json'), witness_path(source)):
+            observed(path, stat.S_ISREG)
+        return observed(lock, stat.S_ISREG), dialogue_files()
 
     def inputs():
         paths = [source / 'settings.json', source / 'projects.json']
@@ -71,21 +151,30 @@ def snapshot_root(source, destination):
         return [(str(path), path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns) for path in paths]
     current_path = store.store_path(source)
     for _attempt in range(3):
+        missing_current = store.file_identity(current_path) is None
+        if missing_current:
+            # task_results is not copied. Check the original before the generic walk,
+            # which can also encounter an unreadable state/obligations directory.
+            _require_absent_current(source)
         paths = inputs()
-        if current_path not in paths:
-            if store.file_identity(current_path) is not None:
-                raise ValueError('Current task store was not captured; retry on an offline copy')
-            # This copy omits task_results; checking absence in it could hide unimported task facts.
-            store._absent(source, write=False, service=False)
+        if (current_path in paths) == missing_current:
+            raise ValueError('Current task store changed or was not captured; retry on an offline copy')
+        # The copied store may predate the first bindings import receipt. Its legacy
+        # file is part of state; an omitted or unreadable input is not an empty map.
+        legacy = store_bindings.legacy_path(source)
+        if legacy not in paths:
+            confirm_absent(legacy)
         before = stamp(paths)
-        for path in paths:
+        first_use = first_use_files() if primary not in paths else None
+        evidence_paths = [lock] if first_use is not None and first_use[0] is not None else []
+        for path in (*paths, *evidence_paths):
             if path.is_symlink() or not path.resolve().is_relative_to(source):
                 raise ValueError('Snapshot refuses symlinked context inputs')
             target = destination / path.relative_to(source)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.unlink(missing_ok=True)
             _clone(path, target)
-        if before == stamp(inputs()):
+        if before == stamp(inputs()) and (first_use is None or first_use == first_use_files()):
             break
         shutil.rmtree(destination)
         destination.mkdir()
@@ -104,6 +193,41 @@ def snapshot_root(source, destination):
         frozen.replace(database)
         wal.unlink(missing_ok=True)
         Path(str(database) + '-shm').unlink(missing_ok=True)
+
+    if first_use is None:
+        return None
+    _, (directory, live, segments) = first_use
+    archive_stamp = None
+    if directory is not None:
+        _, (_device, inode, _size, mtime_ns, _change_ns) = directory
+        archive_stamp = [inode, mtime_ns]
+
+    def size(evidence):
+        if evidence is None:
+            return 0
+        _, (_device, _inode, length, _mtime_ns, _change_ns) = evidence
+        return length
+
+    def pending_files(data, *, streams=dialogue_store.STREAMS, planned_archive=None, imported=None):
+        if Path(data) != destination:
+            return _pending_dialogue_files(data, streams=streams, planned_archive=planned_archive, imported=imported)
+        # Apply dialogue_history_evidence._pending_dialogue_files to the captured metadata.
+        # The caller supplies the import ledger of the copied database.
+        if any(size(live[stream]) for stream in streams):
+            return True
+        if archive_stamp is not None and archive_stamp == planned_archive:
+            return False
+        for name, evidence in segments:
+            stream = next((item for item in streams if name.startswith(item + '_')), None)
+            if stream is None:
+                continue
+            if imported is None or evidence is None:
+                return True
+            if stat.S_ISREG(evidence[0]) and imported(stream, name) != size(evidence):
+                return True
+        return False
+
+    return pending_files
 
 
 _GUARDED = set()
@@ -147,7 +271,7 @@ sys.addaudithook(_audit)
 
 
 @contextmanager
-def readonly_inputs(root, *, source_root=None, scratch_root=None):
+def readonly_inputs(root, *, source_root=None, scratch_root=None, snapshot_pending_files=None):
     """Use immutable SQLite readers in this process; restore adapters and task-room caches on exit.
 
     This is a standalone diagnostic scope, not a concurrent runtime reader.
@@ -186,6 +310,16 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
         db.execute('PRAGMA query_only=ON')
         return db
 
+    counted_connect = store.counted_connect
+    dialogue_path = dialogue_store.path(root).absolute()
+    history_uri = dialogue_path.as_uri() + '?mode=ro&readonly_shm=1'
+
+    def history_connect(target, path, **kwargs):
+        # First-use proof opens rollback dialogue directly; WAL already uses dialogue.transaction.
+        if target == history_uri and kwargs.get('uri') is True and Path(path).absolute() == dialogue_path:
+            return connect(dialogue_path)
+        return counted_connect(target, path, **kwargs)
+
     @contextmanager
     def current(data, *, write=False, **kwargs):
         if write:
@@ -193,7 +327,7 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
         path = store.store_path(data)
         if store.file_identity(path) is None:
             from ouroboros import store_empty
-            store._absent(Path(data), write=False, service=False)
+            _require_absent_current(Path(data))
             with store_empty.empty_store(store._SCHEMA) as db:
                 yield store.Txn(db, data)
             return
@@ -248,6 +382,7 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
                 (projects_registry, '_TASK_LINEAGE', {}),
                 (projects_registry, '_ROOM_ANSWERS', {}),
                 (dialogue_store, 'transaction', dialogue),
+                (store, 'counted_connect', history_connect),
                 (usage_store, 'read', usage),
                 (ChronicleStore, '_index', chronicle),
                 (ChronicleStore, 'ensure_activated', lambda self, **kw: self.activation()),
@@ -266,6 +401,11 @@ def readonly_inputs(root, *, source_root=None, scratch_root=None):
                 (mcp_client, '_manager', mcp_client.MCPManager()),
             ):
                 stack.enter_context(patch.object(target, name, value))
+            if snapshot_pending_files is not None:
+                from ouroboros import dialogue_history_evidence
+
+                stack.enter_context(patch.object(dialogue_history_evidence, '_pending_dialogue_files',
+                                                 snapshot_pending_files))
             # Saved settings belong to the inspected root, not the invoking shell.
             with settings_integrity.settings_read_environ({}):
                 settings = config.load_settings()
