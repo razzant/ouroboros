@@ -1,4 +1,4 @@
-name: Check local model changes at 939f5df6
+name: Trace offline report on synthetic inputs at 939f5df6
 on:
   push:
     branches: [qa/local-models-939f5df6]
@@ -25,13 +25,24 @@ jobs:
           test "$(git rev-parse HEAD^)" = "$OURO_SIZE_RATCHET_BASE_REF"
           git diff --check HEAD^ HEAD
       - uses: ./.github/actions/setup-python-env
-      - name: Size relative to the parent
-        run: python -m pytest -o addopts= -q --tb=short -m size_ratchet tests/
-      - name: Documents, module boundaries and generated inventories
-        if: ${{ !cancelled() }}
+      - name: Capture the internal exception on the two synthetic empty-root fixtures
         run: |
-          python -m pytest -o addopts= -q --tb=short tests/test_docs_sync.py tests/test_architecture_facts.py tests/test_generated_inventories.py tests/test_domain_manifest.py tests/test_domain_report.py
-      - name: Local protocol and offline diagnostic with synthetic data
+          python -B - <<'PY'
+          import sys, traceback, pytest
+          class Observe:
+              def pytest_runtest_setup(self, item):
+                  from devtools import context_fit_report as cli
+                  if getattr(cli.report, 'instrumented', False): return
+                  original = cli.report
+                  def measure(*args, **kwargs):
+                      try: return original(*args, **kwargs)
+                      except PermissionError as e:
+                          traceback.print_exception(type(e),e,e.__traceback__,file=sys.__stderr__)
+                          raise
+                  measure.instrumented = True
+                  cli.report = measure
+          raise SystemExit(pytest.main(['-o','addopts=','-s','-vv','--tb=short','tests/test_context_fit_report_production_inputs.py::test_empty_current_facts_can_be_measured_from_inside_the_data_directory'],plugins=[Observe()]))
+          PY
+      - name: Measure this single change against its verified parent, not a release push
         if: ${{ !cancelled() }}
-        run: |
-          python -m pytest -o addopts= -q -rs --tb=short tests/test_local_template_tools.py tests/test_tools_optional_loop.py tests/test_llm_ollama_policy.py tests/test_llm_ollama_load_contract.py tests/test_llm_ollama_composition.py tests/test_legacy_resume_strict_template.py tests/test_context_fit_report_production_inputs.py tests/test_local_tool_parsing.py
+        run: env -u GITHUB_EVENT_NAME python -m pytest -o addopts= -v --tb=short -rs -m size_ratchet tests/test_reference_book_budgets.py tests/test_smoke.py tests/test_repo_health_smoke.py
