@@ -1468,7 +1468,7 @@ def _registered_room(root, project_id="room"):
 def test_a_returned_room_turn_takes_a_carrier_while_its_rooms_lease_is_held(tmp_path, monkeypatch):
     """#2870: background work in the room's folder holds that folder's one-writer lane; my human's returned room turn
     holds none and continues on its lane in the same pass, the background work on its project slot."""
-    from ouroboros.project_lease import lane_holders
+    from ouroboros.project_lease import folder_file_ids, lane_holders
     from supervisor.restart_retention import prepare_restart_returns
     from tests.test_restart_saved_work import _ack
 
@@ -1480,6 +1480,8 @@ def test_a_returned_room_turn_takes_a_carrier_while_its_rooms_lease_is_held(tmp_
     _save_work(tmp_path, turn)
     lane = _room_lane(tmp_path, "room")
     held = {lane: {"bg"}, lane + ("acting",): {"bg"}}
+    held.update({key: {"bg"} for identity in folder_file_ids([lane[1]]).values()
+                 for key in (("directory", identity), ("directory", identity, "acting"))})
     assert lane_holders(system.workers.RUNNING.values(), []) == held, "the lane turn holds no lease"
     assert prepare_restart_returns(tmp_path, system.workers.RUNNING, system.workers.PENDING,
                                    transaction_id="tx-lease") == {"bg", turn.id}
@@ -1969,7 +1971,7 @@ def test_a_returned_turn_continues_beside_a_cold_room_writer_and_pooled_work_wai
     outside the project lease): my human's turn held by a quit, moved into that room (readmission: the room's basis
     and folder) or already in it, continues on its lane after Resume while the writer stays parked with its receipt.
     The turn the mind sent to the pool, moved there the same way, waits for the lane, as pooled work does."""
-    from ouroboros.project_lease import lane_holders
+    from ouroboros.project_lease import folder_file_ids, lane_holders
     from ouroboros.projects_registry import create_project, get_project
     from ouroboros.sleep_custody import carrier_receipt
 
@@ -1991,8 +1993,10 @@ def test_a_returned_turn_continues_beside_a_cold_room_writer_and_pooled_work_wai
     [writer] = [row for row in system.workers.PENDING if row["id"] == "bg"]
     assert carrier_receipt(writer)["retains_project_lane"]
     assert not [row for row in _launched(system) if "id" in row], "no work on a project slot (a probe is no launch)"
-    assert lane_holders(system.workers.RUNNING.values(), system.workers.PENDING) == {
-        _room_lane(tmp_path, "cold-room"): {"bg"}}, "the writer keeps its folder's lane"
+    lane = _room_lane(tmp_path, "cold-room")
+    alias = {("directory", identity): {"bg"} for identity in folder_file_ids([lane[1]]).values()}
+    assert lane_holders(system.workers.RUNNING.values(), system.workers.PENDING) == {lane: {"bg"}, **alias}, \
+        "only the writer keeps the folder lane"
     if work == "detached":
         assert not _carried(system) and sorted(row["id"] for row in system.workers.PENDING) == sorted(["bg", turn.id])
         return

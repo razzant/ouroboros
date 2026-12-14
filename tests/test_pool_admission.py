@@ -576,7 +576,7 @@ def test_the_machine_is_read_once_a_pass_outside_q_and_the_serializer_and_never_
     assert calls == [] and len(workers.RUNNING) == 6
     from supervisor import worker_assignment
 
-    def contended(_queue, row, _worker, deferred=None):  # the launch defers it: the same work retries, still demand
+    def contended(_queue, row, _worker, *, deferred=None, off_q=None):  # the same work retries, still demand
         deferred.add(row["id"])
         return False
 

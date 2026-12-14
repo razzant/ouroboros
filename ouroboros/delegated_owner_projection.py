@@ -23,6 +23,7 @@ COPY_EVENT = "copied_owner_event_sha256"  # presentation only; not a corpus iden
 CONTINUE_SPANS = "continuation_objective_word_spans"
 WORK_ORDER_PROJECTION = "work_order_owner_body_projection"
 REPLY_ADDRESS = "reply_address"  # the message a whole-message Reply answers; presentation only, as COPY_EVENT is
+WORK_CARD_REPLY = "work_card_reply"  # accepted card context beside an inherited row, never part of its identity
 COPY_WORDS = "copied_owner_words_chars"  # how long the words are (all the text if no door's note follows); presentation only too
 CARD_FACTS = "answered_card_facts"  # what an answer's own snapshot gives beyond its card (``reply_context``); presentation only
 # A Reply target's producer's proof that its text opens with its message's authored words (``chat_references.
@@ -415,7 +416,8 @@ def named_by_adjacency(rows):
         return ("row_sha256", digest) if digest else ("ref", row["ref"]) if row.get("ref") else ("row", id(row))
 
     def answers(row):  # a row with no record of what it answers, no selected passage and no card answer
-        return row.get("source") != REPLY_TARGET and not any(row.get(key) for key in ("reply_citation", "answer_input", REPLY_ADDRESS))
+        return row.get("source") != REPLY_TARGET and not any(row.get(key) for key in (
+            "reply_citation", "answer_input", REPLY_ADDRESS, WORK_CARD_REPLY, "reply_beside"))
     out, able, named = [], set(), set()
     for row in rows:
         if (out and row.get("source") == REPLY_TARGET and row.get("ref") and not row.get("reply_view") and row["ref"] not in named
@@ -480,11 +482,14 @@ def reply_context(found, reference, block, asker):
     """``found``, one chat row's rows (``owner_words._chat_words``), with what that row's own record gives of the message
     it answers: beside the words, a work card as acceptance captured it (its address and preview: no task is read and
     nothing granted); on an answered card's row, what the answer's snapshot gives beyond it (``with_card_facts``)."""
+    from ouroboros.chat_references import accepted_work_card
     from ouroboros.dialogue_provenance import relation_text
     from ouroboros.owner_quiz import answer_card_facts
 
     if str(reference.get("address") or "").startswith("task:"):
         found[0]["reply_beside"] = relation_text({"reply_to": reference}, model=True).strip()
+        if len(found) == 1 and not block and "answer_input" not in found[0] and (card := accepted_work_card(reference)):
+            found[0][WORK_CARD_REPLY] = card
     if block and len(found) > 1 and found[1]["ref"].startswith("quiz ") and (facts := answer_card_facts(block, str(asker or ""))):
         found[1][CARD_FACTS] = facts
     return found

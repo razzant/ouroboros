@@ -2259,19 +2259,16 @@ the message that confirmed it started or told it, and his earlier Reply to a wor
 a host refusal are never linked. An ordinary quote keeps its routing and appearances; a linked row that lost its
 addressee is answered by its source room. The quote stays the exact row he pressed, with its own author; a row inside
 a card has its own Reply, and Resume, Pause and Stop… stay the card’s own.
-The host hands his words over at once, with no separate Main turn. A reading work takes them at its next step, a
-long step delays the answer; a queued work at its first drain; a sleeping work wakes unless a hold keeps it asleep.
-The work’s own helpers and open sessions hear them at once as any message to that work: a sleeping helper wakes, a
-session takes them live where its engine allows, else with its next continuation; only the work answers.
-Other work reading now in the source or the work’s room hears them as context only: no second answer, no wake, and
-nothing of them is carried to that work’s running helpers or sessions. A work not reading now (last drain closed, result settled,
-or a Stop, Pause, money pause or other hold keeps it) or unable to answer keeps that state, the room answers from
-what the work saved, and a Reply lifts none of them; a paused work finds the words as context later; a work that
-reads but cannot answer keeps them as a quiet context copy: its helpers hear them as context, its sessions get no
-frame. If a write began but its outcome is not confirmed, his message says it may not have arrived, no other turn
-answers in its place, and the work may still read and answer. A late quiz answer is not such a Reply. Answers stay
-in the room where he wrote, one row under his words, which also show in the work’s room. Neither is a copy, and
-neither folds away.
+The host hands over his words without a new turn: at the work's next step (a long step delays it), at a queued work's
+first drain, or by waking an unheld sleeper. Its helpers hear a message to their work and wake; sessions take it live
+where supported, else on continuation. Other roots do not wake or answer. A delivered Reply visible in their open
+Project reaches their helpers and sessions as room context, even during the root's unheld cold sleep.
+If the last drain closed, the work ended, is held or cannot answer, the source room answers from saved facts. In a
+Project its observers' trees hear the saved Reply as room context too. Main and uncertain writes get no tree carriage
+for observers. Reply lifts no hold: a paused addressee finds the words later; one that reads but cannot answer shares
+its quiet copy with helpers only. An unconfirmed write is marked; only that work may still answer. A late quiz answer
+is separate. The answer stays beneath the Reply where written; the Reply also appears in the work's room
+by the room rule. Each is one row and neither folds away.
 Saved bubbles offer Reply beside Copy and in the row menu; work cards and the rows inside them use the
 menu. Reply on a question card quotes the question in the composer. Only the card's own field and buttons submit a decision.
 On an older card the menu opens at once; it gains the saved question's Reply and message actions when its address (and any missing question text) arrives, without moving focus from another command.

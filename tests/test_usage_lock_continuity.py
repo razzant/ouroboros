@@ -156,6 +156,7 @@ def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(ro
     from ouroboros import _usage_wait
     from ouroboros.llm_stream import consume_stream_async
     from ouroboros.openrouter_cost import binding_for_target
+    from ouroboros.transport_custody import _capture_on_chain
     from tests._openrouter_wire import WireResponse, chunk, sse, target
 
     usage_store.migrate_from_journal(root)  # ordinary store setup, before starting either bound
@@ -208,10 +209,20 @@ def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(ro
                 raise value
             return await consume_stream_async(wire)
 
+        cancelled_in_run = []
+
         async def run():
             req = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2,
                                     drive_root=root, provider_receipt_binding=binding_for_target(target()))
-            response = await ua.execute_physical_attempt_async(req, send)
+            try:
+                response = await ua.execute_physical_attempt_async(req, send)
+            except asyncio.CancelledError as exc:
+                # CPython 3.10 can replace the exception when awaiting the Task.
+                capture = exc.physical_attempt_capture
+                assert isinstance(capture, ua.PhysicalAttemptCapture)
+                assert ua.last_physical_attempt_capture() is capture
+                cancelled_in_run.append(capture)
+                raise
             return response, ua.last_physical_attempt_capture()
 
         monkeypatch.setattr(ua, "bind_provider_generation", observe)
@@ -242,7 +253,9 @@ def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(ro
             if cancel:
                 with pytest.raises(asyncio.CancelledError) as interrupted:
                     await task
-                capture = interrupted.value.physical_attempt_capture
+                assert task.cancelled()
+                [capture] = cancelled_in_run
+                assert _capture_on_chain(interrupted.value) is capture
             else:
                 response, capture = await task
                 assert response.model_dump()["choices"][0]["message"]["content"] == "answer"
