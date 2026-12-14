@@ -1,0 +1,603 @@
+name: D03 targeted verification
+
+on:
+  push:
+    branches: [qa/storage-stop-check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d03-storage-stop-qualification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  d03:
+    name: D03 (${{ matrix.journal }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped, journal: WAL}
+          - {os: windows-latest, interpreter: setup-python, journal: PERSIST}
+          - {os: macos-latest, interpreter: shipped, journal: WAL}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a disposable GitHub-hosted runner
+        env:
+          D03_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: test "$D03_RUNNER_ENVIRONMENT" = github-hosted
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+
+      - name: Bind and check out the product, not the workflow wrapper
+        id: subject
+        env:
+          D03_EXPECTED_TREE: '9360c9b2206b2f4bec4e5f95b954c25787024456'
+          D03_EXPECTED_BASE: '59695fb206e41f1751fdf5483754b1d0d7d07a61'
+        run: |
+          test "$GITHUB_REF" = refs/heads/qa/storage-stop-check
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          read -r wrapper product extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          test "$wrapper" = "$GITHUB_SHA"
+          test -n "$product"
+          test -z "$extra"
+          expected=$'A\t.github/workflows/qa-storage-stop.yml'
+          test "$(git diff --name-status --no-renames "$product" "$wrapper" --)" = "$expected"
+          base="$(git rev-parse --verify "$product^1")"
+          tree="$(git rev-parse --verify "$product^{tree}")"
+          test "$base" = "$D03_EXPECTED_BASE"
+          test "$(git rev-list --parents -n 1 "$product")" = "$product $base"
+          test "$tree" = "$D03_EXPECTED_TREE"
+          git checkout --detach "$product"
+          test "$(git rev-parse HEAD)" = "$product"
+          test "$(git write-tree)" = "$tree"
+          test -z "$(git status --porcelain)"
+          printf 'product=%s\nbase=%s\ntree=%s\n' "$product" "$base" "$tree" >> "$GITHUB_OUTPUT"
+          printf 'workflow=%s\nproduct=%s\ntree=%s\nbase=%s\nrun=%s\nattempt=%s\n' \
+            "$wrapper" "$product" "$tree" "$base" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+
+      - name: Put Windows temp on the runner work disk
+        if: runner.os == 'Windows'
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Check changed Python for F-series lint
+        if: runner.os == 'Linux'
+        env:
+          D03_BASE: ${{ steps.subject.outputs.base }}
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          changed = subprocess.check_output([
+              "git", "diff", "--name-only", "-z", "--diff-filter=ACMRT",
+              os.environ["D03_BASE"], "HEAD", "--", "*.py",
+          ])
+          paths = [os.fsdecode(p) for p in changed.split(b"\0") if p]
+          if not paths:
+              raise SystemExit("No changed Python files in the product range")
+          subprocess.run([sys.executable, "-m", "ruff", "check", "--no-cache",
+                          "--select", "F", "--", *paths], check=True)
+          PY
+
+      - name: Install pinned UI browsers (Linux only)
+        if: runner.os == 'Linux'
+        timeout-minutes: 60
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/d03-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+
+      - name: Run only the named D03 witnesses
+        id: verify
+        env:
+          D03_BASE: ${{ steps.subject.outputs.base }}
+          D03_PRODUCT: ${{ steps.subject.outputs.product }}
+          D03_TREE: ${{ steps.subject.outputs.tree }}
+          D03_JOURNAL: ${{ matrix.journal }}
+        run: |
+          python - <<'PY'
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import xml.etree.ElementTree as ET
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          def check_checkout():
+              require(git("rev-parse", "HEAD") == os.environ["D03_PRODUCT"], "Wrong product checkout")
+              require(git("rev-parse", "HEAD^1") == os.environ["D03_BASE"], "Wrong product parent")
+              require(git("rev-parse", "HEAD^{tree}") == os.environ["D03_TREE"], "Wrong committed tree")
+              require(git("write-tree") == os.environ["D03_TREE"], "Wrong index tree")
+              require(not git("status", "--porcelain"), "Product checkout is not clean")
+
+          def nodes(file, *tests):
+              return [f"tests/{file}.py::{test}" for test in tests]
+
+          root = Path(tempfile.mkdtemp(prefix="d03-", dir=os.environ["RUNNER_TEMP"]))
+
+          def safe_run(name, command, *, env=None, capture=False):
+              check_checkout()
+              work = root / name
+              work.mkdir(exist_ok=True)
+              raw = work / "launcher"
+              result = subprocess.run([
+                  sys.executable, "-I", "-S", "scripts/safe_test.py",
+                  "--timeout", "900", "--evidence-dir", str(raw), "--", *command,
+              ], env=env, stdout=subprocess.PIPE if capture else None,
+                 encoding="utf-8", errors="replace")
+              if capture:
+                  print(result.stdout, end="", flush=True)
+              result.check_returncode()
+              receipts = list(raw.glob("run-*/result.json"))
+              require(len(receipts) == 1, f"{name}: missing or ambiguous launcher receipt")
+              receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
+              require(receipt.get("execution") == "executed" and receipt.get("returncode") == 0
+                      and all(receipt.get(key) == "" for key in
+                              ("containment_error", "launch_error", "stopped", "evidence_error", "source_gap")),
+                      f"{name}: incomplete or unconfirmed launcher receipt")
+              source = json.loads((receipts[0].parent / "source" / "source.json").read_text(encoding="utf-8"))
+              require(source.get("source_snapshot") == "complete"
+                      and source.get("head") == os.environ["D03_PRODUCT"]
+                      and source.get("index", {}).get("tree") == os.environ["D03_TREE"]
+                      and source.get("worktree", {}).get("tree") == os.environ["D03_TREE"],
+                      f"{name}: launcher did not record the exact product source")
+              print(f"{name}: source {source['head']} / {source['worktree']['tree']}", flush=True)
+              check_checkout()
+              return result.stdout
+
+          def pytest_run(name, tests, *, extra=(), inside=(), env=None, evidence=None, count=None):
+              xml = root / name / "junit.xml"
+              evidence = evidence if evidence is not None else root / name / "pytest-evidence"
+              safe_run(name, [
+                  *inside, sys.executable, "-m", "pytest", "-o", "addopts=",
+                  "-o", "xfail_strict=true", "-o", "junit_family=xunit2",
+                  "-p", "no:cacheprovider", "-q", "--tb=short",
+                  f"--ci-evidence-dir={evidence}", f"--junitxml={xml}", *extra, *tests,
+              ], env=env)
+              facts = json.loads((evidence / "results.json").read_text(encoding="utf-8"))
+              selected = facts["selected_nodeids"]
+              require(facts["session_exit_code"] == 0 and not facts["collection_failures"]
+                      and not facts["collection_skips"] and not facts.get("worker_crash"),
+                      f"{name}: incomplete pytest collection or failed session")
+              require(bool(selected) and len(selected) == len(set(selected)) == facts["tests_collected"],
+                      f"{name}: empty or duplicate collection")
+
+              def matches(nodeid, selector):
+                  return ((selector.endswith("/") and nodeid.startswith(selector))
+                          or nodeid == selector or nodeid.startswith(selector + "::")
+                          or nodeid.startswith(selector + "["))
+
+              require(all(any(matches(nodeid, selector) for nodeid in selected) for selector in tests)
+                      and all(any(matches(nodeid, selector) for selector in tests) for nodeid in selected),
+                      f"{name}: collection and requested selectors disagree")
+              reports = facts["reports"]
+              require(all(row["outcome"] == "passed" and row.get("wasxfail") is None for row in reports),
+                      f"{name}: a pytest phase failed, skipped or xfailed")
+              got = Counter((row["nodeid"], row["phase"]) for row in reports if not row.get("is_subtest"))
+              want = Counter((nodeid, phase) for nodeid in selected for phase in ("setup", "call", "teardown"))
+              require(got == want, f"{name}: missing, foreign or duplicate pytest phases")
+
+              def junit_key(nodeid):
+                  address, sep, parameter = nodeid.partition("[")
+                  parts = address.split("::")
+                  parts[0] = parts[0].replace("\\", "/").removesuffix(".py").replace("/", ".")
+                  return ".".join(parts[:-1]), parts[-1] + sep + parameter
+
+              report = ET.parse(xml).getroot()
+              cases = report.findall(".//testcase")
+              require(bool(cases) and not any(report.findall(f".//{tag}") for tag in ("skipped", "error", "failure")),
+                      f"{name}: empty, skipped, failed, or incomplete JUnit")
+              require(all(int(suite.get(field, "0")) == 0 for suite in report.iter("testsuite")
+                          for field in ("skipped", "errors", "failures")), f"{name}: nonzero JUnit tally")
+              keys = Counter((case.get("classname"), case.get("name")) for case in cases)
+              require(all(n == 1 for n in keys.values())
+                      and keys == Counter(map(junit_key, selected)), f"{name}: JUnit differs from selected cases")
+              if count is not None:
+                  require(len(cases) == count, f"{name}: expected {count} cases, got {len(cases)}")
+              print(f"{name}: {len(cases)} passed, including teardown; zero skips", flush=True)
+              check_checkout()
+
+          cancel = "test_cancel_live_kill_path"
+          stop = "test_remote_stop_snapshot"
+          drives = "test_child_drive_settlement"
+          outputs = "test_workspace_file_outputs"
+          gitlinks = "test_a_pinned_body_copy_with_gitlink_contents_is_kept_and_the_preview_names_it"
+          related = "test_a_finished_grandchild_waits_for_its_live_tree_and_then_settles"
+          handles = "test_the_move_releases_the_store_handles_the_pass_itself_opened_inside_the_drive"
+          opened = "test_the_worker_that_ran_the_task_releases_its_own_handles_on_the_drive"
+          readonly = "test_read_only_folders_in_custody_leftovers_never_strand_them"
+          owed = "test_engine_listing_keeps_the_start_until_every_found_stop_is_durable"
+          unreadable = "test_engine_listing_discloses_the_snapshot_read_failure"
+          readback = "test_registered_output_after_drive_retirement"
+
+          # Same capability probe as post-merge, but mismatch is fatal for this qualification.
+          safe_run("journal", [sys.executable, "-c",
+              "from pathlib import Path; import os, sqlite3, sys; from ouroboros import store; "
+              "probe = Path(os.environ['OUROBOROS_TEST_TEMP_ROOT']) / 'journal-probe.sqlite'; "
+              "db = store.connect(probe, store.TIER_ENFORCED, create=True); "
+              "mode = db.execute('PRAGMA journal_mode').fetchone()[0].upper(); db.close(); "
+              "print('SQLite', sqlite3.sqlite_version, 'journal', mode, flush=True); "
+              "sys.exit(mode != sys.argv[1])", os.environ["D03_JOURNAL"]])
+
+          barrier = nodes("test_queue_lock_io_inventory",
+                          "test_drive_settlement_opens_zero_wait_write_barrier_before_move")
+          addressed = [
+              *nodes("test_free_storage_tool",
+                     "test_the_registry_keeps_the_old_tool_forms_and_refuses_other_arguments",
+                     "test_a_preview_and_a_refusal_keep_their_own_replies_across_later_effects",
+                     "test_request_read_failure_reports_a_gap_without_resending",
+                     "test_scoped_free_uses_the_registry_grant_and_returns_counts",
+                     "test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames",
+                     "test_unknown_whole_pool_send_never_requeues"),
+              *nodes("test_query_data", "test_scoped_storage_count_does_not_publish_another_tasks_free_receipt"),
+          ]
+          receipt_locks = nodes("test_free_storage_tool",
+                                "test_busy_free_admission_publishes_an_addressed_refusal_without_erasing_effects",
+                                "test_busy_receipt_read_waits_briefly_under_persist",
+                                "test_tool_reads_its_own_refusal_after_the_persist_writer_releases")
+          retirement_witnesses = [
+              *nodes("test_child_duty_rest",
+                     "test_marked_wire_waiters_share_spared_roots_but_a_new_owner_rechecks_them",
+                     "test_queue_negative_wire_waiters_share_custody_only_to_withhold_removal"),
+              *nodes("test_body_candidate_retention",
+                     "test_free_reports_failed_removal_then_offers_only_a_proven_remainder",
+                     "test_stop_owns_git_during_the_remainder_preview"),
+          ]
+          storage_stop = nodes("test_storage_free",
+                               "test_a_stop_between_the_requests_list_and_its_run_keeps_the_list_and_runs_nothing",
+                               "test_a_stopped_run_whose_own_child_was_not_seen_to_exit_never_says_stopped",
+                               "test_stop_tracks_both_exits_through_the_real_copy_recheck_and_remover",
+                               "test_stop_cleans_a_local_private_index_only_after_its_reader_exits")
+          stop_deadline = nodes("test_tracked_stop_deadline",
+                                "test_timeout_retirement_gets_only_the_leftover_drain_and_the_kill_fact",
+                                "test_restore_consumes_the_generations_receipt_not_a_later_empty_registry",
+                                "test_reset_handoff_consumes_the_same_stop_receipt")
+          receipt_result = nodes("test_free_storage_tool", "test_the_tools_answer_follows_the_receipt")
+          drive_proof = "test_drive_release_proof"
+          late_launch = "test_two_changing_launch_reads_leave_the_next_drive_usable"
+          read_scope = "test_a_sibling_marker_then_its_local_denied_birth_hold_only_known_execution_addresses"
+          tracked = "test_tracked_command_publication"
+          wrap = "test_wrap_up_distinguishes_legacy_recovery_files_from_a_clean_modern_capture"
+
+          if sys.platform == "darwin":
+              pytest_run("macos-ownership", [
+                  *nodes(cancel, "test_cancel_keeps_a_split_drive_until_its_detached_marked_process_exits",
+                         "test_e2e_cancel_of_inflight_run_command_child_never_reads_as_tool_failure"),
+                  *nodes("test_process_custody_install_identity",
+                         "test_process_custody_refuses_foreign_before_any_effect_but_owns_local_and_bare"),
+                  *nodes(drive_proof, late_launch, read_scope,
+                         "test_a_bound_split_launch_is_settled_at_its_canonical_scope_address",
+                         "test_a_canonical_terminal_cannot_discharge_an_execution_only_scope",
+                         "test_drive_release_reads_real_ordinary_custody_and_keeps_only_its_family[execution_only]"),
+                  *stop_deadline, *storage_stop,
+                  *nodes(tracked, "test_a_publication_during_the_kill_loop_keeps_its_name_until_its_exit",
+                         "test_a_real_producer_published_into_the_stop_is_ended_by_its_starter[run_command]"),
+                  *nodes(outputs, "test_backslash_recovery_published_through_disposition_and_drive_retirement"),
+              ])
+              sys.exit(0)
+
+          if sys.platform == "win32":
+              pytest_run("windows", [
+                  *nodes("test_body_candidate_retention", "test_candidate_retry_preserves_first_pin_and_residual",
+                         "test_candidate_retry_refuses_unproven_remainder", "test_candidate_stop_before_deletion_can_capture_new_work"),
+                  *nodes(cancel, "test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost"),
+                  *nodes(stop, owed, unreadable, "test_owed_start_attempts_only_its_durable_members_over_the_normal_cancel_path",
+                         "test_owed_start_cannot_be_cancelled_without_its_recorded_store"),
+                  *nodes(tracked, "test_a_publication_during_the_kill_loop_keeps_its_name_until_its_exit"),
+                  *nodes(drive_proof, late_launch, read_scope,
+                         "test_a_bound_split_launch_is_settled_at_its_canonical_scope_address",
+                         "test_a_canonical_terminal_cannot_discharge_an_execution_only_scope",
+                         "test_drive_release_reads_real_ordinary_custody_and_keeps_only_its_family[windows]"),
+                  *nodes("test_drive_settlement_ownership_refresh",
+                         "test_the_file_backed_child_store_is_never_opened_under_the_interlock"),
+                  *stop_deadline, *storage_stop, *barrier,
+                  *addressed, *receipt_locks, *receipt_result, *retirement_witnesses,
+                  *nodes("test_delegate_retry_disposition", f"{wrap}[clean]"),
+                  *nodes(drives, handles, opened, readonly),
+                  *nodes("test_body_candidate_retention", gitlinks),
+                  *nodes("test_native_directory_workspace", readback),
+                  *nodes(outputs, "test_git_capture_after_drive_retirement",
+                         "test_windows_file_output_addresses_refuse_ambiguous_native_spelling"),
+              ])
+              sys.exit(0)
+
+          require(sys.platform.startswith("linux"), "Expected Linux after macOS and Windows dispatch")
+          pytest_run("linux", [
+              *nodes("test_child_drive_settlement",
+                     "test_a_verified_timeout_retry_holds_a_child_until_the_new_attempt_is_over"),
+              *nodes("test_storage_free",
+                     "test_free_reads_each_related_result_once_across_work_folder_layouts",
+                     "test_stop_ends_a_pins_read_at_once_and_nothing_stays_published",
+                     "test_a_press_reaches_a_pins_read_inside_its_publication_and_one_before_a_launch_starts_no_reader",
+                     "test_a_local_listing_git_read_past_its_deadline_is_ended_once_and_read_once",
+                     "test_a_pins_read_that_will_not_end_nor_die_never_holds_the_count"),
+              *nodes("test_workspace_file_outputs",
+                     "test_captured_patch_does_not_release_drive_until_its_real_parent_ends"),
+              *nodes("test_body_candidate_retention", "test_candidate_retry_preserves_first_pin_and_residual",
+                     "test_candidate_retry_refuses_unproven_remainder", "test_candidate_stop_before_deletion_can_capture_new_work"),
+              *nodes("test_workspace_residual", "test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_ignored_ones",
+                     "test_body_candidate_captures_an_excluded_file_beside_a_named_pipe_and_goes"),
+              *nodes("test_body_candidate_retention", "test_candidate_preserve_interleaves_with_a_stopped_second_writer",
+                     "test_stale_candidate_capture_cannot_replace_the_winners_pin",
+                     "test_failing_receipt_of_ignored_entries_does_not_keep_a_pinned_candidate"),
+              *nodes("test_body_adoption_repairs", "test_preserve_keeps_the_staged_version_distinct_from_the_file_on_disk"),
+              *nodes("test_storage_free", "test_a_count_publishes_the_same_list_as_its_next_revision",
+                     "test_a_stop_accepted_after_the_runs_last_item_leaves_it_done_and_still_ends"),
+              *nodes("test_storage_free_manual", "test_discard_stop_interrupts_the_nested_size_walk_before_removal"),
+              *nodes("test_body_candidate_retention",
+                     "test_body_retiring_fences_only_a_removal_that_can_have_changed_files",
+                     "test_a_stopped_body_proof_does_not_record_capture_incomplete"),
+              *nodes("test_storage_free",
+                     "test_a_final_pins_read_observes_stop_even_if_git_returned_normally",
+                     "test_lost_checkout_unregister_uses_the_free_owner_after_files_are_gone",
+                     "test_review_checkout_batch_preserves_results_before_and_at_stop",
+                     "test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_dropped",
+                     "test_private_bundle_cleanup_distinguishes_no_command_failure_and_unknown_exit"),
+              *nodes("test_storage_free_manual",
+                     "test_discard_stop_keeps_the_addressed_result_at_the_deletion_boundary"),
+              *nodes("test_isolated_deps",
+                     "test_interrupted_installer_shares_one_deadline_with_real_retirement"),
+              *nodes("test_query_code", "test_query_code_preserves_the_two_work_exit_receipts"),
+              *nodes("test_remote_panic_gate",
+                     "test_unreadable_custody_is_unknown_once_a_remote_engine_was_reached_and_never_read_before"),
+              *nodes("test_remote_engines",
+                     "test_a_panic_boot_without_a_remote_engine_never_reads_anything_remote"),
+              "tests/test_cancel_live_kill_path.py",
+              "tests/test_tracked_stop_deadline.py",
+              "tests/test_remote_stop_snapshot.py",
+              "tests/test_cancel_terminal_file_recovery.py",
+              "tests/test_tracked_command_publication.py",
+              *nodes("test_tracked_command_stop", "test_a_local_executor_command_stops_through_its_own_tree_kill",
+                     "test_without_a_reader_the_wait_is_the_one_communicate_it_was"),
+              *nodes("test_storage_free",
+                     "test_the_preview_keeps_a_folder_a_continue_still_borrows_in_use",
+                     "test_a_stop_between_the_requests_list_and_its_run_keeps_the_list_and_runs_nothing",
+                     "test_a_folder_the_sizing_cannot_list_keeps_an_unknown_size_never_zero",
+                     "test_a_stop_while_the_requests_list_is_named_runs_nothing_and_says_so",
+                     "test_the_listing_reports_examined_copies_and_stops_its_inflight_git_status",
+                     "test_mapped_listing_git_stops_in_its_executor_and_discloses_unconfirmed_exit",
+                     "test_a_stopped_count_whose_child_is_not_seen_to_exit_says_so_even_when_the_count_failed",
+                     "test_a_stopped_run_whose_own_child_was_not_seen_to_exit_never_says_stopped",
+                     "test_a_childs_work_folder_and_session_scratch_follow_their_own_holders",
+                     "test_cancelled_child_ending_the_work_shows_the_same_wait_as_maintenance",
+                     "test_storage_cancel_during_mapped_git_drain_requires_both_exit_proofs",
+                     "test_private_index_listing_keeps_mapped_command_exit_truth",
+                     "test_a_mapped_read_unsettled_before_stop_keeps_the_requests_stop_unconfirmed",
+                     "test_pins_cancel_uses_the_drain_bound_even_after_the_git_leader_exits"),
+              *nodes("test_free_storage_tool", "test_a_stop_of_the_minds_listing_reaches_the_run_it_became"),
+              *addressed, *receipt_locks, *receipt_result, *retirement_witnesses, *barrier,
+              *nodes("test_storage_free",
+                     "test_stop_tracks_both_exits_through_the_real_copy_recheck_and_remover",
+                     "test_stop_cleans_a_local_private_index_only_after_its_reader_exits"),
+              *nodes("test_queue_lock_io_inventory", "test_no_io_under_q_beyond_the_named_inventory"),
+              *nodes("test_drive_settlement_ownership_refresh",
+                     "test_moving_a_family_reuses_only_signed_unchanged_compact_rows[1]",
+                     "test_moving_a_family_reuses_only_signed_unchanged_compact_rows[16]",
+                     "test_moving_a_family_reuses_only_signed_unchanged_compact_rows[100]",
+                     "test_a_slow_drive_close_allows_neighbor_queue_and_store_work",
+                     "test_a_new_database_occupant_after_census_retains_the_drive",
+                     "test_a_late_commit_outside_the_pool_still_retains_the_drive",
+                     "test_the_file_backed_child_store_is_never_opened_under_the_interlock"),
+              *nodes("test_delegate_capture_child",
+                     "test_continuation_between_child_return_and_server_acceptance_keeps_its_snapshot"),
+              *nodes("test_child_raw_evidence_custody",
+                     "test_a_child_local_run_reaches_the_parent_and_outlives_the_drive",
+                     "test_a_generation_closed_in_the_settlement_arms_no_gap_and_keeps_the_drive"),
+              *nodes("test_review_continue_separate_drive",
+                     "test_a_selection_lends_its_source_drive_until_its_duty_is_discharged",
+                     "test_a_selection_and_its_source_drives_retirement_are_serialised"),
+              *nodes("test_remote_folder_copy",
+                     "test_a_forked_runs_readers_find_the_returned_files_at_their_one_home_and_its_own_file_stays_its_own"),
+              *nodes("test_delegated_action_preparation",
+                     "test_apply_shows_a_fresh_recovery_only_file_before_releasing_the_copy"),
+              *nodes("test_body_candidate_retention", gitlinks,
+                     "test_a_body_copy_whose_work_the_preview_cannot_read_is_named_and_kept"),
+              "tests/test_drive_retention_projection.py",
+              "tests/test_drive_release_proof.py",
+              *nodes("test_body_adoption_repairs", "test_candidate_custody_reads_real_owned_records_and_child_lineage",
+                     "test_removal_rechecks_new_custody_after_clean_verdict"),
+              *nodes(drives, related, "test_continue_successor_drive_waits_for_predecessors_other_live_members", "test_late_family_evidence_keeps_the_published_drive_at_its_address",
+                     "test_a_measured_launch_keeps_its_family_drive_until_its_record_and_tree_are_read",
+                     "test_denied_scope_keeps_the_drive_until_its_saved_birth_exits",
+                     "test_continue_bound_before_publication_wins_against_the_drive_move",
+                     "test_a_family_change_during_unanswered_mail_settlement_restarts_the_retention_proof",
+                     "test_late_delegated_debt_holds_until_its_publisher_clears_it",
+                     "test_a_pending_artifact_may_be_adopted_before_the_move_gate",
+                     "test_reassignment_after_preparation_serves_no_prepared_bytes_or_rows",
+                     "test_the_move_happens_only_under_the_interlock_with_a_fresh_census_and_probe"),
+              *nodes("test_maintenance_child", "test_a_published_drive_arrival_is_looked_at_alone_consumed_once_and_best_effort",
+                     "test_the_arrival_publication_never_waits_for_a_busy_store_and_lands_on_a_free_one"),
+              *nodes(outputs, "test_backslash_file_route_keeps_exact_unapplied_postimage",
+                     "test_backslash_recovery_published_through_disposition_and_drive_retirement",
+                     "test_backslash_recovery_io_failure_keeps_capture_failed"),
+              *nodes("test_delegate_retry_disposition", "test_legacy_backslash_recovery_lives_beside_published_patch", wrap),
+              *nodes("test_work_domain", "test_workspace_recovery_uses_literal_names_under_the_work_mapping",
+                     "test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_the_service",
+                     "test_a_mapped_command_stopped_before_popen_starts_neither_side"),
+              *nodes("test_native_directory_workspace", readback),
+              *nodes("test_process_custody", "test_spawn_sites_are_custodied_or_allowlisted",
+                     "test_every_process_kind_names_who_stops_it_at_each_door"),
+              *nodes("test_tool_connections", "test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes"),
+              *nodes("test_gateway_parity", "test_gateway_contract_endpoint_index_matches_router_and_types"),
+              "tests/test_domain_report.py",
+              "tests/test_architecture_facts.py",
+              "tests/test_domain_manifest.py",
+              "tests/test_generated_inventories.py",
+              "tests/test_docs_sync.py",
+          ])
+
+          pytest_run("linux-neighbors", [
+              *nodes("test_delegated_released_copies", "test_a_released_executable_applies_on_a_repository_that_ignores_file_modes",
+                     "test_once_the_owner_released_the_pins_and_git_collected_b_an_apply_still_proves_drift"),
+              *nodes("test_workspace_residual", "test_filename_sanitization_discard_offer_capture_id_and_work_domain"),
+              *nodes("test_body_adoption", "test_direct_server_entry_switches_before_body_imports_and_keeps_argv"),
+              *nodes("test_hot_facts", "test_derivation_job_resumes_and_leaves_body_and_write_sequence_unchanged"),
+              *nodes("test_presence_authority", "test_ceiling_compiles_exact_tools_scripts_resources_and_digest"),
+              *nodes("test_workspace_executor_docker", "test_scripted_docker_process_never_reaches_host_stop"),
+              *nodes("test_workspace_executor_services", "test_executor_start_uses_the_validated_readiness_timeout"),
+              *nodes("test_headless_task_api", "test_task_api_admission_refusal_is_terminal_not_scheduled_phantom"),
+              *nodes("test_review_cycles_gates",
+                     "test_a_continue_successor_inherits_the_waves_its_predecessors_spent_on_their_own_drives",
+                     "test_a_paid_commit_wave_on_a_tasks_own_drive_stays_counted_after_that_drive_is_retired"),
+              *nodes("test_stream_timeout_recovery", "test_parent_reads_failure_facts_after_actual_drive_settlement"),
+              *nodes("test_mcp_result_images",
+                     "test_a_split_drive_child_s_embedded_blob_is_one_deliverable_for_every_lifecycle_reader",
+                     "test_every_delivered_locator_outlives_child_retirement_for_its_consumers"),
+              *nodes("test_knowledge_canonical_root", "test_an_admitted_child_keeps_knowledge_where_every_reader_reads"),
+              *nodes("test_published_artifact_identity", "test_retaining_identical_bytes_keeps_the_exact_parent_decision"),
+              *nodes("test_context_view_tool", "test_checkpoint_event_still_explains_its_structures_after_child_gc"),
+              *nodes("test_owner_stop_retained_work", "test_literal_published_reader_survives_child_drive_retention"),
+              *nodes("test_child_result_disposition", "test_cancellation_wins_and_late_scratch_result_is_deleted"),
+              *nodes("test_child_scratch_custody",
+                     "test_an_unaccepted_cancelled_childs_drive_outlives_early_session_scratch_release"),
+              *nodes("test_process_resource_leaks", "test_remove_task_scratch_never_promotes_forged_terminal_result",
+                     "test_remove_subagent_drive_does_not_promote_custom_late_result"),
+              *nodes("test_kept_service_release",
+                     "test_owed_outputs_in_an_allocated_scratch_wait_for_their_capture_and_then_release",
+                     "test_an_unreadable_declaration_keeps_a_drive_at_the_settlements_own_error_boundary"),
+              *nodes("test_session_scratch_release", "test_a_note_whose_record_retired_with_its_drive_is_dropped",
+                     "test_a_retained_sibling_does_not_pin_the_retired_drive_and_keeps_only_its_own_record",
+                     "test_a_failed_release_or_handoff_keeps_the_trash_entry_and_every_record_in_it[failed_handoff]"),
+              *nodes("test_session_scratch_identity_hold",
+                     "test_an_unverified_scratch_keeps_its_record_and_releases_its_proven_sibling"),
+              *nodes("test_session_service_directories", "test_existing_drive_settlement_retires_only_its_short_scratch",
+                     "test_failed_scratch_removal_keeps_its_ownership_record",
+                     "test_replaced_short_directory_is_neither_granted_nor_deleted"),
+              *nodes("test_storage_free_manual", "test_a_marked_record_still_in_its_moved_drive_is_freed_as_that_exact_entry"),
+              *nodes("test_workspace_preparation", "test_exact_child_stop_during_copy_prevents_admission_and_frees_only_its_copy",
+                     "test_control_during_copy_refuses_typed_and_disposes_its_copy_only_after_the_receipt"),
+              *nodes("test_payload_release", "test_real_release_child_settlement_reader_download_chain",
+                     "test_raw_evidence_settlement_respects_release"),
+              *nodes("test_late_tool_result_delivery", "test_the_late_source_survives_its_child_drive_disposal"),
+              *nodes("test_extension_dispatch_provenance", "test_run_child_marks_only_post_popen_exceptions",
+                     "test_run_child_marks_registration_exceptions", "test_run_child_cleanup_exception_over_a_marked_one_stays_marked"),
+              *nodes("test_extension_process_runner", "test_child_deadline_keeps_its_timeout_before_any_result_handoff"),
+              *nodes("test_external_unmetered_dispatch", "test_skill_exec_timeout_keeps_one_post_spawn_disclosure",
+                     "test_extension_child_timeout_keeps_one_post_spawn_disclosure"),
+              *nodes("test_git_ops_recovery", "test_prepared_git_stdin_closes_on_failure_without_retry"),
+              *nodes("test_process_scope_launch_boundaries", "test_an_error_after_popen_is_not_relabelled_as_no_process"),
+              *nodes("test_process_signal_observability",
+                     "test_extension_timeout_shares_one_cleanup_window_and_records_only_a_confirmed_request"),
+              *nodes("test_session_scratch_nonce",
+                     "test_a_real_timeout_exception_keeps_the_writer_uncertainty_through_effect_and_preparation"),
+              *nodes("test_shell_extraction", "test_shell_facade_reexports_every_moved_identity"),
+              *nodes("test_tracked_tree_containment", "test_fast_roots_keep_exact_results_and_reap_zombie_only_groups"),
+              *nodes("test_update_merge_assisted", "test_restart_smoke_timeout_kills_process_tree"),
+              *nodes("test_vision", "test_vision_query_with_timeout_returns_without_waiting_for_hung_worker"),
+              *nodes("test_work_domain_flows", "test_a_work_domain_deadline_without_a_confirmed_end_reaches_query_code_with_what_arrived"),
+              *nodes("test_store_import", "test_the_import_publishes_stamps_quarantines_and_covers_child_roots"),
+              *nodes("test_store_switch", "test_the_seam_exports_consumes_the_intent_retires_the_store_and_only_then_switches"),
+              *nodes("test_store_activation", "test_switch_at_restart_refuses_on_an_unconfirmed_stop_and_moves_nothing",
+                     "test_switch_at_restart_on_a_clean_census_exports_and_switches_through_the_door_owner"),
+              *nodes("test_store_switch_notice", "test_next_boot_reports_failed_switch_once"),
+          ])
+
+          # Reinsert exactly the size controls AFTER safe_test cleans the environment.
+          # The test treats a non-ouroboros push as a release span, not a one-change comparison.
+          pytest_run("size", ["tests/"],
+                     extra=("-m", "size_ratchet"), count=11,
+                     inside=("/usr/bin/env", "-u", "GITHUB_EVENT_NAME",
+                             f"OURO_SIZE_RATCHET_BASE_REF={os.environ['D03_BASE']}",
+                             "OURO_BOOK_GROWTH_MODE=block"))
+
+          node = Path.cwd() / "node-standalone" / "bin" / "node"
+          require(node.is_file(), "The pinned Node installed for Playwright is missing")
+          for module, expected in (("storage", 23), ("storage_free", 48)):
+              tap = safe_run(f"node-{module}", [
+                  str(node), "--test", "--test-timeout=300000", "--test-reporter=tap",
+                  f"web/tests/{module}.test.js",
+              ], capture=True)
+              plans = re.findall(r"^1\.\.(\d+)[ \t]*\r?$", tap, re.M)
+              items = re.findall(r"^(ok|not ok) (\d+)(?:[ \t]|$)", tap, re.M)
+              require(plans == [str(expected)] and items == [
+                  ("ok", str(index)) for index in range(1, expected + 1)
+              ] and not re.search(r"^Bail out!", tap, re.M), f"Unexpected TAP plan or results for {module}")
+              counts = re.findall(r"^# (tests|pass|fail|cancelled|skipped|todo) (\d+)[ \t]*\r?$", tap, re.M)
+              require(len(counts) == 6 and dict(counts) == {
+                  "tests": str(expected), "pass": str(expected), "fail": "0",
+                  "cancelled": "0", "skipped": "0", "todo": "0",
+              }, f"Unexpected Node results for {module}: {counts}")
+
+          stop_case = "test_storage_stop_stays_visible_until_that_listing_settles"
+          neighbor = "test_storage_dashboard_real_server_consumer"
+          warning = "test_storage_warns_when_a_stopped_cleanup_command_may_still_run"
+          engines, phases = ("chromium", "webkit"), ("listing", "running")
+          scenario_names = [f"{case}[{engine}]" for case in (stop_case, neighbor) for engine in engines]
+          scenario_names += [f"{warning}[{phase}-{engine}]" for phase in phases for engine in engines]
+          evidence = root / "ui-private"
+          browser_env = {**os.environ,
+                         "OUROBOROS_RUN_UI_SMOKE": "1",
+                         "OUROBOROS_EXPECT_BROWSER_ENGINES": ",".join(engines),
+                         "PLAYWRIGHT_BROWSERS_PATH": str(Path(os.environ["RUNNER_TEMP"]) / "d03-browsers"),
+                         "PLAYWRIGHT_NODEJS_PATH": str(node)}
+          pytest_run("browser", nodes("test_ui_smoke_storage", *scenario_names), env=browser_env,
+                     extra=("-m", "ui_browser"), evidence=evidence, count=8)
+
+          from PIL import Image
+          frames = root / "frames"
+          frames.mkdir()
+          approved_names = set()
+          for engine in engines:
+              wanted = [
+                  (f"{stop_case}[{engine}]", "storage-listing-stop-pending.png", "stop-pending"),
+                  (f"{stop_case}[{engine}]", "final.png", "stop-settled"),
+                  (f"{neighbor}[{engine}]", "storage-desktop-dark.png", "dashboard-neighbor"),
+                  *((f"{warning}[{phase}-{engine}]", f"storage-{phase}-stop-unconfirmed.png",
+                     f"{phase}-stop-unconfirmed") for phase in phases),
+              ]
+              for case, frame, label in wanted:
+                  src = evidence / case / frame
+                  dest = f"{engine}-{label}.png"
+                  require(dest not in approved_names and src.is_file() and not src.is_symlink(),
+                          f"Missing or duplicate {engine}/{label}")
+                  with Image.open(src) as image:
+                      require(image.format == "PNG", f"Not a PNG: {engine}/{label}")
+                      image.verify()
+                  with Image.open(src) as image:
+                      image.load()
+                      require(image.width > 0 and image.height > 0, f"Empty image: {engine}/{label}")
+                  shutil.copyfile(src, frames / dest)
+                  approved_names.add(dest)
+          require(len(approved_names) == 10 and {p.name for p in frames.iterdir()} == approved_names,
+                  "Expected exactly ten approved synthetic frames")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"frames={frames}", file=output)
+          PY
+
+      - name: Upload only the ten verified synthetic Storage frames
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: d03-stop-frames-${{ steps.subject.outputs.product }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.verify.outputs.frames }}/*.png
+          if-no-files-found: error
+          retention-days: 5
