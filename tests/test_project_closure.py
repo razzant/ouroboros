@@ -14,6 +14,7 @@ from ouroboros.gateway.router import collect_routes
 from ouroboros.gateway.schema import validate_ingress
 from ouroboros.tools.control import _close_project, _list_projects, get_tools
 from supervisor import message_ingress, terminal_delivery
+from tests._chronicle_pages import read_everything
 
 CLOSED = {"at": "2026-10-01T10:00:00Z", "by": "ouroboros:one", "note": "The work is finished."}
 
@@ -502,7 +503,8 @@ def test_closing_a_project_makes_its_note_the_rooms_page_and_links_its_own_notic
             deliver({"chat_id": room, "text": "closed", "delivery_id": kw.get("closure_delivery", "")})
             return publish(root, store, author, room, text, covers, **kw)
         monkeypatch.setattr(chronicle, "publish_covered_page", landed_first)
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1)
+    # The closing focus read the room it closes: the page's read floor is not this test's subject (its own are below).
+    ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
     note = "Finished: the export works; nothing is left open."
     said = _close_project(ctx, "alpha", note)
     assert said.startswith("OK: project alpha is closed.") and "is its room's page" in said, said
@@ -550,9 +552,94 @@ def test_a_closing_page_keeps_the_lead_mark_of_the_invocation_that_closed_the_pr
                                  "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
     monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
                         lambda _root, _event, **_kw: terminal_delivery.ENQUEUE_QUEUED)
-    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1)
+    ctx = read_everything(ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="one", current_chat_id=1))
     with calls.invocation_scope({"chronicle_lead_rule": rule}):
         said = _close_project(ctx, "alpha", "Finished: the export works. Nothing is left open.")
     assert "is its room's page" in said, said
     [page] = ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
     assert page["metadata"].get("lead_rule") == rule
+
+
+def _alpha_with_open_rows(tmp_path, monkeypatch):
+    """``(the Alpha project's room, its open rows oldest first)``; the closure's notice is queued, never stored."""
+    from ouroboros import memory_inventory as mi
+    from tests import _memory_inventory_shared as shared
+
+    alpha = str(shared.world(tmp_path)["alpha"])
+    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
+                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda _root, _event, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    opened = sorted(mi.open_room_rows(tmp_path, alpha), key=lambda entry: entry[2])
+    assert len(opened) > 1
+    return alpha, opened
+
+
+def test_a_closer_shown_its_projects_open_rows_whole_seals_all_of_them(tmp_path, monkeypatch):
+    """The closing page meets the read floor every page meets. A focus standing in the project's room, whose
+    accepted request carried that room's open rows whole, seals every one of them: the result a close had before."""
+    from ouroboros import memory_reading, memory_view as mv
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_memory_reading_follows_delivery import _ctx as accepted_view
+
+    alpha, opened = _alpha_with_open_rows(tmp_path, monkeypatch)
+    task = {"id": "closer01", "type": "task", "chat_id": int(alpha)}
+    snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="closer01", current_chat_id=int(alpha))
+    ctx.context_fit_plan, ctx.active_context_mode = accepted_view(snapshot).context_fit_plan, "max"
+    memory_reading.note_view(ctx, None, [{"role": "system", "content": mv.render_room(snapshot)}])
+    said = _close_project(ctx, "alpha", "Finished: the export works.")
+    assert said.startswith("OK: project alpha is closed.") and said.endswith(f"sealing {len(opened)} open rows."), said
+    [page] = ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
+    assert set(page["covers"]["rows"]) == {entry[0]["row_sha256"] for entry in opened}
+    assert page["metadata"]["closes_project"] == "alpha" and page["metadata"]["coverage_facts"]["left_open"] == {}
+
+
+def test_a_closer_that_read_nothing_of_the_room_closes_the_project_without_a_page_and_is_told_what_stays_open(
+        tmp_path, monkeypatch):
+    """A close from Main by a focus that read none of the project's open rows: the project is closed all the same,
+    no page is written by status alone, and the reply names how many rows stay open there and their exact reader."""
+    from ouroboros import chat_chain, memory_inventory as mi, memory_view as mv
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.registry import ToolContext
+
+    alpha, opened = _alpha_with_open_rows(tmp_path, monkeypatch)
+    first, last = (chat_chain.format_address(entry[0]) for entry in (opened[0], opened[-1]))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="closer01", current_chat_id=1)
+    said = _close_project(ctx, "alpha", "Finished: the export works.")
+    assert said.startswith("OK: project alpha is closed. Room notice queued.") and "⚠️" not in said, said
+    assert said.endswith(
+        " No page: nothing open in its room was shown to me whole or read."
+        f" {len(opened)} rows stay open there (not shown to this writer whole or read), {first} to {last}: "
+        f"memory_read(room_id='{alpha}', rows=true, from='{first}', to='{last}')."), said
+    assert ChronicleStore(tmp_path).room_records(alpha, kinds=("page",)) == []
+    assert registry.get_project(tmp_path, "alpha")["closed"]["note"] == "Finished: the export works."
+    assert len(mi.open_room_rows(tmp_path, alpha)) == len(opened)  # nothing was sealed
+    # What a later start shows of it (a consequence stated, not decided here): the closed project's room still
+    # stands among my other conversations with its open rows, as any room's do.
+    main = {"id": "main0001", "type": "task", "chat_id": 1, "_is_direct_chat": True}
+    view = mv.capture_memory_view(tmp_path, main, mv.view_spec_for_task(main, tmp_path))
+    assert alpha in {room["room_id"] for group in view.conversations for room in group["rooms"]}
+
+
+def test_a_closer_that_read_part_of_the_room_seals_that_part_and_is_told_the_rest(tmp_path, monkeypatch):
+    from ouroboros import chat_chain
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.registry import ToolContext
+    from tests.test_memory_reading_follows_delivery import read
+
+    alpha, opened = _alpha_with_open_rows(tmp_path, monkeypatch)
+    addresses = [chat_chain.format_address(entry[0]) for entry in opened]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="closer01", current_chat_id=1)
+    read(ctx, call_id="r1", room_id=alpha, rows=True, **{"from": addresses[-1], "to": addresses[-1]})
+    said = _close_project(ctx, "alpha", "Finished: the export works.")
+    [page] = ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
+    assert page["covers"]["rows"] == [opened[-1][0]["row_sha256"]] and page["metadata"]["closes_project"] == "alpha"
+    rest = len(opened) - 1
+    assert said.startswith("OK: project alpha is closed.") and said.endswith(
+        f" The closing note is its room's page {page['id']}, sealing 1 open rows."
+        f" {rest} rows stay open there (not shown to this writer whole or read), {addresses[0]} to {addresses[-2]}: "
+        f"memory_read(room_id='{alpha}', rows=true, from='{addresses[0]}', to='{addresses[-2]}')."), said
+    left = page["metadata"]["coverage_facts"]["left_open"]["not shown to this writer whole or read"]
+    assert (left["count"], left["from"], left["to"]) == (rest, addresses[0], addresses[-2])

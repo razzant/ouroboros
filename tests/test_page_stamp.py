@@ -26,6 +26,7 @@ from ouroboros.terminal_projection import _project_row, part_stamp, stamp_facts
 from ouroboros.tools.chronicle import _chronicle_write, host_stamp, page_covers
 from ouroboros.tools.registry import ToolContext
 from tests._store_shared import result_signature, seed_result, unreadable_result
+from tests._chronicle_pages import read_everything
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 ORIGINAL_KEYS = {"task_id", "status", "outcome", "outcome_phase", "source", "result_ref", "review_verdict"}
@@ -246,7 +247,7 @@ def test_a_failed_task_stays_failed_in_the_stamp_of_a_page_that_says_done(tmp_pa
                      outcome_axes={"objective": {"status": "fail", "source": "acceptance"}}),
     ])
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
-    reply = json.loads(_chronicle_write(ctx, kind="page", text="Done: the migration shipped and works.",
+    reply = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Done: the migration shipped and works.",
                                         covers={"from": addr(rows[0]), "to": addr(rows[2])}))
     assert reply["ok"] and reply["stamp"] == {"failed": 1}
     page = ChronicleStore(tmp_path).get(reply["node_id"])
@@ -308,9 +309,10 @@ def test_the_stamp_body_lives_only_in_terminal_projection_and_host_stamp_delegat
         tree = ast.parse((REPO / relative).read_text(encoding="utf-8"))
         return {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
 
-    tools = (REPO / "ouroboros" / "tools" / "chronicle.py").read_text(encoding="utf-8")
+    tools = (REPO / "ouroboros" / "tools" / "chronicle_coverage.py").read_text(encoding="utf-8")  # ``host_stamp``'s home
     assert {"stamp_facts", "part_stamp", "_stamp_entry", "_result_entry"} <= defined("ouroboros/terminal_projection.py")
-    assert not {"stamp_facts", "part_stamp", "_stamp_entry", "_result_entry"} & defined("ouroboros/tools/chronicle.py")
+    for module in ("ouroboros/tools/chronicle.py", "ouroboros/tools/chronicle_coverage.py"):
+        assert not {"stamp_facts", "part_stamp", "_stamp_entry", "_result_entry"} & defined(module)
     tree = ast.parse(tools)
     host = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "host_stamp")
     lazy = {node.module for node in ast.walk(host) if isinstance(node, ast.ImportFrom)}

@@ -162,7 +162,7 @@ def _subagent_and_update_guard_result(
             "write inside its assigned write root and run shell/services "
             f"there, but may not call first-party tool {name!r}. It cannot "
             "commit the live body, run review gates/runtime/skills lifecycle, grant "
-            "itself tools, or write identity or scratchpad (chronicle pages and parts only "
+            "itself tools, or write identity or scratchpad (chronicle tellings, pages and parts only "
             "as its own drafts); the parent applies isolated patches "
             "or verifies shared external files and is the sole live-body committer."
         ))

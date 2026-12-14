@@ -222,6 +222,8 @@ PROMPT_NON_TOOL_IDENTIFIERS = frozenset({
     "official_update",
     # the host's key on a Safety evidence row whose words stand elsewhere in the bundle, by its owner's constant
     GIVEN_ONCE,
+    # chronicle_write's argument that names what a telling stands in place of
+    "over",
 })
 
 

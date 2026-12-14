@@ -62,15 +62,20 @@ def record_live_exposure(view, response_id):
             exposed_units=list(exposed_context_units(rows, held)), exposure_basis='live_delivered_rows', **inherited)
         return context._last_context_observation
     def publish(observation):
+        """None once another connection was adopted meanwhile (nothing is published or credited); else whether the
+        observation states held notes."""
         if getattr(owner, '_connection_view', view) is not view:
-            return False
+            return None
         publish_context_observation(owner.ctx, observation, view.ctx)
         return _states_held_notes(observation['messages'])
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         observation = calculate()  # synchronous callers have no media loop
-        if publish(observation):
+        stated = publish(observation)
+        if stated is not None and _reads_staged(owner):
+            _credit_reads(owner, held)
+        if stated:
             _credit_held_notes(owner, observation, held)
         return
     previous_job = getattr(owner, '_exposure_job', None)
@@ -78,11 +83,28 @@ def record_live_exposure(view, response_id):
         if previous_job is not None:
             await previous_job
         observation = await asyncio.to_thread(calculate)
-        if publish(observation):
+        stated = publish(observation)
+        if stated is not None and _reads_staged(owner):
+            await asyncio.to_thread(_credit_reads, owner, held)  # digests of the delivered text: off the media loop
+        if stated:
             async with owner._tools_lock:  # the relay's appends hold this lock too
                 if getattr(owner, '_connection_view', view) is view:
                     await asyncio.to_thread(_credit_held_notes, owner, observation, held)
     owner._exposure_job = asyncio.create_task(record())
+
+
+def _reads_staged(owner):
+    from ouroboros.memory_reading import reads_staged
+    return reads_staged(owner.ctx)
+
+
+def _credit_reads(owner, delivered_rows):
+    """What an exposure proves of the call's exact reads (``memory_read``), as an accepted request does for an ordinary
+    round (``memory_reading.note_view``): a staged result these delivered rows hold whole is read, so the call may
+    stand over what it read (its human's words in this call among them). A result still queued is not among the rows;
+    a superseded connection's never reaches here; a result cut short credits only what it held whole."""
+    from ouroboros.memory_reading import note_delivered
+    note_delivered(owner.ctx, delivered_rows)
 
 
 def _states_held_notes(rows):

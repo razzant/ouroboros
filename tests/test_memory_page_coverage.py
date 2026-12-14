@@ -16,6 +16,7 @@ from ouroboros.tools import chronicle
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue
 from tests._bindings import save_bindings
+from tests._chronicle_pages import read_everything
 
 
 def _say(root, index, text, *, chat_id=1, direction="out", **extra):
@@ -204,11 +205,11 @@ def test_task_page_refuses_unavailable_bindings_then_seals_both_rows(tmp_path, m
     with monkeypatch.context() as broken:
         broken.setattr(store_bindings, "_current", busy)
         with pytest.raises(StoreBusy, match="bindings temporarily unavailable"):
-            chronicle._chronicle_write(ctx, **args)
+            chronicle._chronicle_write(read_everything(ctx), **args)
     assert store.room_head(str(room)) == head
     assert store.sealed_row_refs(str(room)) == sealed
 
-    written = json.loads(chronicle._chronicle_write(ctx, **args))
+    written = json.loads(chronicle._chronicle_write(read_everything(ctx), **args))
     assert written["ok"] and written["rows"] == 2
     assert store.get(written["node_id"])["covers"]["rows"] == [cc.source_row_id(opening), cc.source_row_id(work)]
 
@@ -287,7 +288,7 @@ def test_task_reads_and_pages_skip_the_unrelated_prefix_and_keep_sealing_and_the
     written = []
     for covers in ({"from": at, "to": at}, {"task_ids": [task]}, {"task_ids": [task]}):
         decoded.clear()
-        written.append(json.loads(chronicle._chronicle_write(ctx, kind="page", room_id=str(chat),
+        written.append(json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id=str(chat),
                                                              text="The selected work was completed.", covers=covers)))
         assert not any("unrelated prefix" in body for body in decoded), covers
     monkeypatch.undo()
@@ -352,10 +353,10 @@ def test_a_task_page_seals_imported_rows_whatever_time_their_address_shows(tmp_p
     assert {a["row_sha256"] for a, _m, _p in memory_inventory.open_room_rows(tmp_path, "1")} == set(shas)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
     args = {"kind": "page", "room_id": "1", "text": "Both steps of the task.", "covers": {"task_ids": [task]}}
-    written = json.loads(chronicle._chronicle_write(ctx, **args))
+    written = json.loads(chronicle._chronicle_write(read_everything(ctx), **args))
     assert written["ok"] and written["rows"] == 2, written
     assert store.get(written["node_id"])["covers"]["rows"] == shas
-    again = json.loads(chronicle._chronicle_write(ctx, **args))
+    again = json.loads(chronicle._chronicle_write(read_everything(ctx), **args))
     assert again["ok"] is False and again["reason"] == "already_sealed", again
     assert again["conflict_ids"] == [written["node_id"]]
 
@@ -423,7 +424,7 @@ def test_a_text_revised_during_a_task_selection_seals_no_identity_it_lost(tmp_pa
         monkeypatch.setattr(memory_inventory, "_active_frontier", lambda store: {"pos": 1})
 
     def page(covers):
-        return json.loads(chronicle._chronicle_write(ctx, kind="page", room_id="1", text="The step and its caption.",
+        return json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id="1", text="The step and its caption.",
                                                      covers=covers))
 
     if beside == "sealed":
@@ -591,7 +592,7 @@ def test_an_opening_whose_time_is_an_object_is_held_and_ends_the_project(tmp_pat
     end = max(pos for _address, _row, pos in whole)
     assert cc.last_room_position(tmp_path, str(room)) == end
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=room)
-    page = json.loads(chronicle._chronicle_write(ctx, kind="page", room_id=str(room),
+    page = json.loads(chronicle._chronicle_write(read_everything(ctx), kind="page", room_id=str(room),
                                                text="The work and its visible opening.", covers={"task_ids": ["t-keep"]}))
     assert page["ok"], page
     record = ChronicleStore(tmp_path).get(page["node_id"])

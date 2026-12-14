@@ -6,6 +6,7 @@ import pytest
 from ouroboros import memory_floor as mf, memory_forms as forms, memory_view as mv
 from ouroboros import memory_view_work as work
 from tests import _memory_view_synthetic as syn
+from tests._chronicle_pages import read_everything
 
 
 def test_remote_work_ranges_stay_in_their_source_rooms_and_read_those_replies(tmp_path):
@@ -760,7 +761,7 @@ def _relayed_limit(root, *, quoted):
     ds.append(root, "chat", {"chat_id": beta["chat_id"], "direction": "out", "task_id": "recipient",
                              "root_task_id": "recipient", "delegation_role": "root", "ts": "2026-10-01T00:05:00Z",
                              "text": "Working on the batch now. " + "More. " * 60})
-    sealed = json.loads(_chronicle_write(_ctx(root, "root0001"), kind="page", room_id="1",
+    sealed = json.loads(_chronicle_write(read_everything(_ctx(root, "root0001")), kind="page", room_id="1",
                                          text="The owner set a limit for the Beta work. Details in the rows.",
                                          covers={"to": format_address(row_address(owner))}))
     assert sealed["ok"], sealed

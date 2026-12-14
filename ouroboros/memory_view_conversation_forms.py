@@ -494,6 +494,22 @@ def pieces(groups: List[Mapping[str, Any]], gone: Mapping[str, Iterable[str]],
     return parts
 
 
+def drawn_whole(snapshot, gone: Mapping[str, Iterable[str]]) -> Dict[str, List[int]]:
+    """``{room: stream positions}`` of the words of my other conversations a view at the forms ``gone`` draws whole,
+    by the renderer's own account of each row (``render_group``: a ``conversation_row`` in the form ``whole``). A
+    word drawn as its opening or address, counted, folded, or named as delivered again is not among them."""
+    found: Dict[str, List[int]] = {}
+
+    def part(lines, kind="framing", sources=(), form="whole", room_id=None):
+        if kind == "conversation_row" and form == "whole" and room_id is not None:
+            found.setdefault(str(room_id), []).extend(
+                pos for word in sources for pos in (word.get("positions") or (word.get("pos"),)) if isinstance(pos, int))
+        return lines
+
+    pieces(list(snapshot.conversations), gone, lambda _key, draw: draw(), index=source_index(snapshot), part=part)
+    return found
+
+
 def _owing(word) -> bool:
     """An untold word someone of mine was shown or said: my human's, my reply, or a word an act of mine counted as
     read (the capture's ``counted`` fact, never its rank: a row without a recorded speaker ranks with the considered)."""
