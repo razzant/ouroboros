@@ -231,8 +231,8 @@ def counted_connect(target: str, path: Any, *, _deadline: Optional[float] = None
                 store_connections.reserve_sqlite_inode(opened, deadline)
                 conn._store_key = opened
                 _open_identity(path, expected=opened)  # the name may have changed during that wait
-        ms = int(min(native_wait, store_connections.remaining_wait(deadline)) * 1000)
-        if ms != int(kwargs["timeout"] * 1000):
+        if kwargs["timeout"]:
+            ms = int(min(native_wait, store_connections.remaining_wait(deadline)) * 1000)
             conn.execute(f"PRAGMA busy_timeout = {ms}")
         return conn
     except BaseException:
