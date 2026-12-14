@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import logging
 import pathlib
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ouroboros.review_owner_custody import OPENED_SURFACES, durable_outcome
@@ -409,12 +410,22 @@ def _recorded_commit_identity(ctx, surface: str, row: dict, retry_key: str) -> d
     )
 
 
-def recorded_commit_assignment(ctx, surface: str, row: dict):
+def recorded_commit_assignment(ctx, surface: str, row: dict, retry_key=None):
+    """The recorded reader, or the exact live preparation whose original prompt is not durable yet."""
+    from ouroboros.review_live_join import preparing_live_review_assignment
     from ouroboros.review_operation import recorded_review_assignment
     from ouroboros.review_custody import custody_root
 
-    return recorded_review_assignment(custody_root(ctx), **_recorded_commit_identity(
-        ctx, surface, row, str(getattr(ctx, "_current_review_retry_key", "") or "")))
+    if retry_key is None:
+        retry_key = str(getattr(ctx, "_current_review_retry_key", "") or "")
+    identity = _recorded_commit_identity(ctx, surface, row, retry_key)
+    try:
+        return recorded_review_assignment(custody_root(ctx), **identity)
+    except FileNotFoundError:
+        assignment = preparing_live_review_assignment(**identity)
+        if assignment is not None:
+            return assignment
+        raise
 
 
 def recorded_commit_plan(ctx) -> dict:
@@ -483,29 +494,54 @@ def recorded_change_panel(ctx, attempt):
     return ComposedPanel(tuple(seats), True, dict(prior.get("panel") or {}))
 
 
+def _own_pending_continuation(ctx, attempt, identity, slot_id, token, invocation) -> str:
+    """The handoff state of this author's exact projected successor, or no proof. Only UNSENT can
+    carry a first POST; ENTERED gives the rejoin a wait, never an additional send right."""
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
+    from ouroboros.review_continuation import _decision_holder, _last_decision
+    from ouroboros.review_ledger import ledger_root, load_record, seat_open
+    from ouroboros.store import StoreError
+
+    task, surface, op = identity["task_id"], identity["surface"], str(identity["row"].get("operation_id") or "")
+    handoff = invocation.get("handoff")
+    if (handoff not in (HANDOFF_UNSENT, HANDOFF_ENTERED) or not op or
+            (invocation.get("state"), invocation.get("task_id"), invocation.get("surface"),
+             invocation.get("slot_id"), invocation.get("operation_id")) != ("pending", task, surface, slot_id, op)):
+        return ""
+    try:
+        record = load_record(ledger_root(ctx), str(getattr(attempt, "review_record_id", "") or "")) or {}
+    except (OSError, ValueError, StoreError):
+        return ""
+    if record.get("task_id") != task or record.get("surface") not in {"commit_gate", *OPENED_SURFACES}:
+        return ""
+    seat = next((row for row in record["rows"] if row.get("seat_id") == slot_id), None)
+    if not seat or seat.get("operation_id") != op or not seat_open(seat):
+        return ""
+    decision = _last_decision(seat)
+    return handoff if (decision.get("invocation_id") == token and decision.get("surface") == surface
+                       and _decision_holder(record, decision) == task) else ""
+
+
 def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: str) -> dict:
     """Join a live original seat; otherwise collect its recorded source/token."""
     from dataclasses import asdict
     from ouroboros.delegate_custody import invocation_record
-    from ouroboros.delegate_invocation import HANDOFF_UNSENT
-    from ouroboros.review_live_join import preparing_live_review_assignment, recorded_live_review_attempt
-    from ouroboros.review_operation import collect_recorded_review_actor, recorded_review_assignment, recover_review_producer
-    from ouroboros.review_session_custody import lookup_recorded_continuation_start
+    from ouroboros.delegate_invocation import HANDOFF_ENTERED, HANDOFF_UNSENT
+    from ouroboros.review_live_join import recorded_live_review_attempt
+    from ouroboros.review_operation import collect_recorded_review_actor, recover_review_producer
+    from ouroboros.review_session_custody import REVIEW_START_LOOKUP_ONLY, lookup_recorded_continuation_start
     from ouroboros.review_substrate import run_review_request
-    from ouroboros.review_custody import _row_is_pending, custody_root
+    from ouroboros.review_custody import _row_is_pending, custody_root, worker_custodian
+    from ouroboros.review_wave import current_review_wave
 
     row = ((getattr(ctx, "_review_frozen_rows", {}) or {}).get(surface, {}) or {}).get(slot_id, {})
-    if getattr(ctx, "_review_read_only", False) and row and not _row_is_pending(row):
+    read_only = bool(getattr(ctx, "_review_read_only", False))
+    if read_only and row and not _row_is_pending(row):
         return dict(row)
     identity = _recorded_commit_identity(ctx, surface, row, retry_key)
     root, owner = custody_root(ctx), getattr(ctx, "_pending_review_attempt", None)
     try:
-        request, slot = recorded_review_assignment(root, **identity)
-    except FileNotFoundError:
-        assignment = preparing_live_review_assignment(**identity)
-        if assignment is None:
-            return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
-        request, slot = assignment
+        request, slot = recorded_commit_assignment(ctx, surface, row, retry_key)
     except (OSError, ValueError, KeyError, TypeError):
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     try:
@@ -514,41 +550,72 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     if recovered is not None and recovered.operation_state != "in_flight" and recovered.failure_code != "review_continuation_handoff_unknown":
         from ouroboros.review_seat_outcome import publish_seat_execution
-        publish_seat_execution(request, slot, recovered, ctx)
+        publish_seat_execution(request, slot, recovered, ctx, record_id=getattr(owner, "review_record_id", ""))
         return asdict(recovered)
     token = str(row.get("pending_invocation_id") or (row.get("usage") or {}).get("pending_invocation_id")
                 or (row.get("recovery_binding") or {}).get("pending_invocation_id") or "")
     invocation = invocation_record(root, token) if token else None
     live = recorded_live_review_attempt(request, slot, row)
-    continuation = live is None and row.get("operation_id") in getattr(ctx, "_review_continuation_seats", ())
-    foreign = identity["task_id"] != str(getattr(ctx, "task_id", "") or "")
-    if live is None and ((foreign and not continuation) or getattr(ctx, "_review_read_only", False)
+    chosen = row.get("operation_id") in getattr(ctx, "_review_continuation_seats", ())
+    author = str(getattr(ctx, "task_id", "") or "")
+    custodian = worker_custodian(live) if chosen else getattr(live, "detached_custodian", None)
+    if getattr(custodian, "task_id", None) != author:
+        custodian = None
+    if live is None and recovered is not None and recovered.failure_code == REVIEW_START_LOOKUP_ONLY:
+        if invocation and invocation.get("state") == "pending" and not read_only:
+            bound, _miss = lookup_recorded_continuation_start(root, request, slot, row, token)
+            if not bound:
+                return asdict(recovered)  # keep the receipt; a later explicit read can still find that run
+        return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
+    continuation = live is None and chosen
+    foreign = identity["task_id"] != author
+    if live is None and ((foreign and not continuation) or read_only
                          or not invocation or invocation.get("state") != "pending"):
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
+    first_send_only = foreign
+    handoff = (_own_pending_continuation(ctx, owner, identity, slot_id, token, invocation)
+               if live is None and not continuation else "")
+    if handoff == HANDOFF_UNSENT:
+        # Own a first handoff, not a replay: the launch boundary rechecks UNSENT under the existing lock.
+        continuation = first_send_only = True
     if continuation and foreign and invocation.get("handoff") != HANDOFF_UNSENT:
         bound, actor = lookup_recorded_continuation_start(root, request, slot, row, token)
         if not bound:
             return asdict(actor)
     # Local worker join or unresolved start (for cold foreign continuation: only proven HANDOFF_UNSENT or lookup-bound).
     request.reconcile_only = True
-    collector = copy.copy(ctx) if continuation or live is not None else ctx
+    # Every physical collector can outlive this drain, including an unselected same-key replay whose wave leaves.
+    # Only the execution of a seat returned by this call may enter its author's per-call projection.
+    collector = copy.copy(ctx)
+    collector._last_review_slot_executions = {}
     if continuation:
         collector._review_receptive_continuation = True  # This exact pending invocation, not a cold read.
-        collector._review_continuation_first_send_only = foreign
+        collector._review_continuation_first_send_only = first_send_only
         collector.task_metadata = {**dict(getattr(ctx, "task_metadata", {}) or {}),  # original payer's own caps
                                    "root_task_id": invocation.get("root_task_id") or identity["root_task_id"] or identity["task_id"],
                                    "parent_task_id": invocation.get("parent_task_id") or ""}
     if live is not None:
         # Coordinator defaults must not fill original unknowns from today's author.
-        collector._review_live_join_only = True
+        collector._review_live_join_only = live  # observation of this exact producer, even as it leaves _ACTIVE
         collector.task_attempt = request.task_attempt
         collector.task_metadata = {**dict(getattr(ctx, "task_metadata", {}) or {}),
                                    "deadline_at": request.deadline_at,
                                    "root_task_id": request.reconciliation_identity["root_task_id"]}
-    result = run_review_request(request, slots=[slot], drive_root=root, usage_ctx=collector)
+    wave = current_review_wave()
+    with (wave.recorded_continuation_wait(request, custodian)
+          if wave is not None and (custodian is not None or handoff == HANDOFF_ENTERED) else nullcontext()):
+        result = run_review_request(request, slots=[slot], drive_root=root, usage_ctx=collector)
     if getattr(collector, "_review_custody_lost", False):
         ctx._review_custody_lost = True
-    return (result.actors or [{}])[0]
+    actor = (result.actors or [{}])[0]
+    if not actor.get("late_result_pending"):  # this call's answer brings its own execution
+        from ouroboros.reviewer_slot_config import _LAST_EXECUTION_LOCK
+        with _LAST_EXECUTION_LOCK:  # never a late worker's write into this ctx, nor Settings' shared last row
+            kept = (getattr(collector, "_last_review_slot_executions", None) or {}).get(slot.slot_id)
+            if kept:
+                ctx._last_review_slot_executions = {**(getattr(ctx, "_last_review_slot_executions", None) or {}),
+                                                    slot.slot_id: kept}
+    return actor
 
 
 def prepare_recorded_commit_review(ctx, *, target_repo, layer: str,
