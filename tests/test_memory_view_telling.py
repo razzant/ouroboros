@@ -865,11 +865,19 @@ def test_a_revision_shown_whole_in_the_room_alone_is_proved_and_a_shorter_form_o
     # An integrating focus and a whole note of its room: the same proof for an account's source.
     main, _story, main_text = story_of(tmp_path)
     assert "The note, corrected." in main_text and note_fixed in {n["revision"] for n in main.room["notes"]}
-    mind = ctx_for(tmp_path, "mind0001")
-    mind.context_fit_plan, mind.active_context_mode = _ctx(main).context_fit_plan, "max"
-    mind.context_fit_plan.core_sha256 = "core-mind"
-    reading.note_view(mind, None, [{"role": "system", "content": main_text}])
-    read(mind, call_id="note-old", node_id=note, revision=note)
+    def mind_of(task, *forms):
+        made = ctx_for(tmp_path, task)
+        made.context_fit_plan, made.active_context_mode = _ctx(main, forms).context_fit_plan, "max"
+        made.context_fit_plan.core_sha256 = "core-" + task
+        reading.note_view(made, None, [{"role": "system", "content": main_text}])
+        read(made, call_id="note-old-" + task, node_id=note, revision=note)
+        return made
+
+    # The note by its opening only (F8) is not shown whole: its correction stays unread, with its reader.
+    cut = json.loads(_chronicle_write(mind_of("mind0002", ("F8", (note,))), kind="account", text="What the note says now.",
+                                      sources=[{"id": note, "revision": note_fixed}]))
+    assert (cut["ok"], cut["reason"]) == (False, "not_read") and note_fixed in cut["left"]["unread"][0]["reader"], cut
+    mind = mind_of("mind0001")
     account = json.loads(_chronicle_write(mind, kind="account", text="What the note says now.",
                                           sources=[{"id": note, "revision": note_fixed}]))
     assert account["ok"], account
