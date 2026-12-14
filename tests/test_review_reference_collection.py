@@ -1341,5 +1341,6 @@ def test_explicit_continuation_storage_failure_reuses_the_same_reference(tmp_pat
     if outcome_saved:
         assert _handback(text)["rows"][1]["status"] == "responded"
     else:
-        assert "may already have been sent" in text and "same review_reference" in text and "at $0" in text
+        assert "may already have been sent" in text and "same review_reference" in text, text
+        assert "saved verdict costs $0" in text and "incur a charge" in text, text
     assert "no new reviewer was sent" not in text and "TOOL_ARG_ERROR" not in text and "new review" not in text
