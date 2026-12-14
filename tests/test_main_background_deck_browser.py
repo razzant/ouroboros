@@ -518,6 +518,8 @@ _FIRST_PAINT = """async (feed, prior, closing, sample) => {
         if (a.playState !== 'running' || a.startTime === null || Math.abs(a.startTime - first) > 1
             || Math.abs(a.currentTime) > 1 || a.playbackRate !== 1 || timing.duration !== duration || compact(timing.easing) !== ease)
             throw Error('wrong deck clock ' + JSON.stringify([first, a.startTime, a.playState, timing, duration, ease]));
+    }
+    for (const a of group) {
         a.finished.then(() => { finished++; }, () => {});
         a.pause();
         a.currentTime = 0;
@@ -525,10 +527,9 @@ _FIRST_PAINT = """async (feed, prior, closing, sample) => {
     const paused = performance.now();
     await frame();
     const heldMs = performance.now() - paused;
-    for (const a of group) {
-        if (a.playState !== 'paused') throw Error('the glide ended before the first paint');
-        a.play();
-    }
+    const lost = group.some(a => a.playState !== 'paused');
+    for (const a of group) if (a.playState === 'paused') a.play();
+    if (lost) throw Error('the glide ended before the first paint');
     return () => {
         if (finished !== group.length) throw Error('the stack did not finish: ' + finished + '/' + group.length);
         return heldMs;
@@ -550,7 +551,10 @@ def _press_to_open(page, selector, touch):
     _press(page, selector, touch)
 
 
-_CHECK_FLIGHT = "async () => (await window.__flight)()"
+_CHECK_FLIGHT = """async () => {
+    if (!window.__flight) throw Error('the press changed no deck');
+    return (await window.__flight)();
+}"""
 # Screen positions on both sides of a gesture, and painted-frame samples until the feed holds still.
 _TRACK = """async ({ names, act, delayFirstFrame, closing }) => {
     const feed = document.querySelector('#chat-messages');
@@ -631,6 +635,13 @@ _CARRY = """() => {
         watch.clicked = performance.now();
         watch.atClick = held.map((n) => (n.isConnected ? box(n) : null));
         watch.layer = pictures().map((n) => n.dataset.track || '');
+        // The layer goes at completion. The last frame sampled before that can still be far from the front.
+        // Read each actual picture at its native finish, before the group's cleanup removes it.
+        watch.landed = held.map(() => null);
+        held.forEach((n, i) => {
+            const flight = n.getAnimations().find(a => a.constructor.name === 'Animation');
+            flight?.finished.then(() => { if (n.isConnected) watch.landed[i] = box(n).top; }, () => {});
+        });
     }, { once: true });
     const loop = () => {
         if (watch.stop) return;
@@ -938,7 +949,7 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             carry = page.evaluate("() => { const w = window.__carry; w.stop = true; return w; }")
             flips = page.evaluate("() => window.__flips")
             open_ms = page.evaluate("() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-open'))")
-            (evidence / f"{tag}-carried-pictures.json").write_text(json.dumps(dict(carry, flips=flips, open_ms=open_ms)),
+            (evidence / f"{tag}-carried-pictures.json").write_text(json.dumps(dict(carry, flips=flips, open_ms=open_ms, held_ms=held_ms)),
                                                                    encoding="utf-8")
             assert carry["atClick"] and all(carry["atClick"]), ("the pictures were drawn as the opening began", carry)
             for name, held, at_click in zip(carry["names"], carry["held"], carry["atClick"]):
@@ -951,7 +962,8 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                 assert carry["gone"][i] is not None and carry["gone"][i] - carry["clicked"] - held_ms >= 0.6 * open_ms, \
                     (name, "the picture went before the new gesture's clock ran", carry["gone"][i], carry["clicked"])
                 path = [frame["tops"][i] for frame in carry["frames"] if frame["tops"][i] is not None]
-                start, end, front = carry["atClick"][i]["top"], path[-1], carry["frames"][-1]["front"]
+                start, end, front = carry["atClick"][i]["top"], carry["landed"][i], carry["frames"][-1]["front"]
+                assert path and end is not None, (name, "no native finish in the layer", path, end)
                 lo, hi = sorted((start, end))
                 assert abs(end - front) <= 6 and (hi - lo <= 8 or any(lo + 2 < top < hi - 2 for top in path)), \
                     (name, "the picture travels to its front card", start, end, front, path)
