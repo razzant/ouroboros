@@ -593,7 +593,7 @@ def test_catalog_rate_reaches_reservation_wrapup_and_the_sum_of_small_attempts(
     from ouroboros.llm_pricing import openrouter_price_row
     from ouroboros.task_pacing import wrapup_reservation_fits
 
-    fields = {"prompt": "0", "completion": "0", "input_cache_read": "0.00000000002",
+    fields = {"prompt": "0", "completion": "0.000001", "input_cache_read": "0.00000000002",
               "input_cache_write": "0.000001"}
     if hour_rate is not None:
         fields["input_cache_write_1h"] = hour_rate

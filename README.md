@@ -49,7 +49,7 @@ Files named `SHA256SUMS`, `release-evidence.json`, `release-smoke-*.json`, and `
 On macOS 12 the app runs, but its browser tools refuse Chromium: the patched build they pin needs macOS 13 or later, and Ouroboros never falls back to an older Chromium. WebKit stays a separate choice where Playwright supports it.
 
 <p align="center">
-  <img src="assets/install-macos.png" width="760" alt="Ouroboros DMG window with a large arrow from Ouroboros.app to the Applications shortcut and Install CLI.command below">
+  <img src="assets/install-macos.png" width="760" alt="In the open DMG, drag Ouroboros.app onto the Applications shortcut. Install CLI.command is optional.">
 </p>
 
 ### Homebrew on macOS
@@ -466,7 +466,7 @@ Output: `dist/Ouroboros-<VERSION>.dmg`, containing `Ouroboros.app`, an `Applicat
 
 ### Linux (.AppImage and .tar.gz)
 
-The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack**, with the build packages and authenticated `deb-src` indices described in [the Linux packaging notes](packaging/appimage/README.md). Native window qualification is still pending. This is a target, not a minimum-distribution promise: older glibc systems and newer host drivers are not qualified. Existing `--no-ui` selects an external UI host; launching with both `DISPLAY` and `WAYLAND_DISPLAY` unset takes the existing browser/headless path instead of attempting the native backend. A native graphics-library abort is not a recoverable browser fallback.
+The bundled GTK3/WebKitGTK window targets **Ubuntu 22.04 (Jammy) x86_64, glibc 2.35 and its graphics stack** ([Linux packaging notes](packaging/appimage/README.md)). Its qualification is pending; it promises no minimum distribution, and older glibc and newer host drivers are unqualified. `--no-ui` selects an external UI host; with `DISPLAY` and `WAYLAND_DISPLAY` both unset, the app takes the browser/headless path. If WebKit's page renderer ends unexpectedly, Main and Setup explain it and try once to open their proved local server in the browser. Startup Failed, Git Required and the notice when both setup pages are missing show their explanations without opening a browser. The already-running notice is outside this fallback. A graphics abort in the app itself still ends it.
 
 ```bash
 bash scripts/download_python_standalone.sh

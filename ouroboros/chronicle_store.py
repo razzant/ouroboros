@@ -583,6 +583,8 @@ class ChronicleStore(RecordRules):
                     db.close()
                 if store.busy(exc):  # a reader's lock is contention, never a corrupt index to delete
                     raise TimeoutError("chronicle index busy") from exc
+                if isinstance(exc, store.StoreOpenUnavailable):
+                    raise  # no SQLite page was inspected by the failed native open
                 # This is only an index. Preserve the authority and reconstruct it.
                 self.index_path.unlink(missing_ok=True)
                 db = store.counted_connect(str(self.index_path), self.index_path, timeout=wait_sec)

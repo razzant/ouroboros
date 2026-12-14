@@ -102,11 +102,12 @@ def test_replayed_tool_arguments_match_ledger_and_wire(install_http, tmp_path, a
     assert attempt["candidate_raw_sha256"] == hashlib.sha256(_canonical_candidate_bytes(sent)).hexdigest()
 
 
-@pytest.mark.parametrize("resume", ["same", "legacy", "changed_endpoint", "pending_role"])
+@pytest.mark.parametrize("resume", ["same", "legacy", "changed_endpoint", "pending_role", "same_larger_tag"])
 def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(install_http, tmp_path, monkeypatch, resume):
     import copy
     import json
     from hashlib import sha256
+    import httpx
     from ouroboros import config, context_fit as cf, owner_wait, task_pacing, usage_accounting as ua
     from ouroboros import loop_forced_finalization as forced
     from ouroboros.llm import LLMClient
@@ -124,7 +125,9 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
     model = _compatible_target(monkeypatch, TARGET["base_url"])["capability_route"]["model"]
     settings = config.runtime_settings()
     # Exercise two roles sharing one physical Ollama runner.
-    settings.update(OUROBOROS_MODEL_CONTEXT_WINDOWS={"main": 60_000, "light": 80_000}, OUROBOROS_CONTEXT_MODE="max")
+    grows = resume == "same_larger_tag"
+    cap, load = (100_000, 200_000) if grows else (60_000, 80_000)
+    settings.update(OUROBOROS_MODEL_CONTEXT_WINDOWS={"main": cap, "light": load}, OUROBOROS_CONTEXT_MODE="max")
     settings.update(OUROBOROS_MODEL_LIGHT=model, USE_LOCAL_LIGHT=False)
     monkeypatch.setenv("OUROBOROS_MODEL", model)
     monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", model)
@@ -133,9 +136,14 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
     monkeypatch.setattr(config, "DATA_DIR", tmp_path / "capability-evidence")
     server = OllamaHTTP()
-    clock_at_post = []
+    clock_at_post, maximum = [], 65_536 if grows else 131_072
 
     def handle(request):
+        if grows and request.url.path == "/api/show":
+            return httpx.Response(200, json={"model_info": {"qwen35.context_length": maximum}})
+        if grows and request.url.path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": "mock-model:latest", "digest": f"tag-{maximum}",
+                                                         "context_length": server.window}]})
         if request.method == "POST" and request.url.path == "/api/chat":
             wire = json.loads(request.content)
             note, split = send_clock.split_clock_note(wire)
@@ -155,18 +163,20 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
     old.active_model, old.active_use_local, old.active_effort = model, False, "high"
     old.active_context_mode, old.context_fit_plan = "max", plan()
     old.primary_route = {"model": model, "use_local": False, "role": "main"}
-    assert old.context_fit_plan.requested_load_window == 80_000
-    assert old.context_fit_plan.window_record.total.tokens == 60_000
+    assert old.context_fit_plan.requested_load_window == load
+    assert old.context_fit_plan.window_record.total.tokens == min(cap, maximum)
     messages = old.context_fit_plan.messages_for("max") + [{"role": "system", "content": "Runtime notice"}]
     state = json.loads(json.dumps(owner_wait.continuation_state(old, messages, {}, {}, 2, [], set())))
     assert state["load_window_binding"] == {"scope": old.context_fit_plan.window_record.route_fp,
-                                           "role": "main", "load": 80_000, "cap": 60_000}
+                                           "role": "main", "load": load, "cap": cap}
     if resume == "legacy":
         state.pop("load_window_binding")
     if resume == "changed_endpoint":
         settings["OPENAI_COMPATIBLE_BASE_URL"] = "http://127.0.0.1:11436/v1"
     if resume == "pending_role":
         state["route"]["active_role_override"] = "light"
+    if grows:
+        maximum = 131_072
     settings["OUROBOROS_MODEL_CONTEXT_WINDOWS"] = {"main": 110_000, "light": 120_000}
 
     write_task_result(tmp_path, old.task_id, "running", root_task_id=old.task_id, _attempt=1)
@@ -176,8 +186,8 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
     restored.active_model, restored.active_use_local = model, False
     resolver, _ = owner_wait.context_start_route(restored, task, state, "high")
     restored.context_fit_plan = plan(resolver)
-    expected_load = 80_000 if resume in {"same", "pending_role"} else 120_000
-    expected_cap = 60_000 if expected_load == 80_000 else 110_000
+    matching = resume in {"same", "pending_role", "same_larger_tag"}
+    expected_load, expected_cap = (load, cap) if matching else (120_000, 110_000)
     messages = []
     owner_wait.restore_continuation_state(tools, state, messages, {}, {}, set())
     startup = restored.context_fit_plan
@@ -203,7 +213,7 @@ def test_cold_resume_and_admitted_forced_send_keep_the_scoped_ollama_load(instal
         assert forced._call_forced_model_once(ctx, initial_messages=prepared, admitted_request=request) == "391"
         capture = ua.last_physical_attempt_capture()
     [post] = server.posts
-    assert post["options"]["num_ctx"] == expected_load
+    assert post["options"]["num_ctx"] == min(expected_load, maximum)
     assert {"role": "user", "content": "[SYSTEM NOTICE]\nRuntime notice"} in post["messages"]
     assert post["messages"][-1] == {"role": "user", "content": "[Host clock at this request: "
                                   "2030-01-02T03:04:05Z UTC; sender's time zone unknown]"}

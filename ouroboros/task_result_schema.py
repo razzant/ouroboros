@@ -11,8 +11,8 @@ converter, no compat machinery). The bytes move unchanged into
 ``task_results/quarantine/`` and the read reports "no result". Visibility is
 the durable events log ONLY (owner decision 6.3=B: no UI counter, no chat
 notice): ONE ``task_results_quarantined`` event per read/scan batch, never
-one per file. Retention/GC never touches the quarantine namespace; recovery
-is a manual owner action (re-stamp and move the file back).
+one per file. Retention/GC never touches quarantine; for manual recovery,
+see the ``task_results/quarantine/`` entry in ``docs/PERSISTENCE.md``.
 
 Exactly ONE carve-out is admitted (owner 4A), and it lives outside this module
 in ``cancel_intents.migrate_legacy_cancel_latches``: unstamped rows still

@@ -94,6 +94,35 @@ def test_references_and_callers_parse_only_token_matched_sources(project, monkey
     assert cache.read_bytes() == stored  # nor may it overwrite the shared full-source cache
 
 
+@pytest.mark.parametrize("op", ["references", "callers"])
+def test_token_boundary_scan_only_runs_where_decoded_text_can_match(project, monkeypatch, op):
+    repo, ctx = project
+    query = "needle\ufffd"
+    write(repo, "miss.txt", "This file contains no target.\n")
+    write(repo, "partial.txt", f"sub{query} suffix\n")
+    write(repo, "precise.txt", f"exact {query} token\n")
+    (repo / "non_utf8.txt").write_bytes(b"text needle\xff token\n")
+    (repo / "binary.txt").write_bytes(b"text needle\xff\0 token\n")
+    scans, regex_module = [], occ.re
+
+    def compile_pattern(expression):
+        pattern = regex_module.compile(expression)
+
+        def finditer(text):
+            scans.append(text)
+            return pattern.finditer(text)
+
+        return SimpleNamespace(finditer=finditer)
+
+    monkeypatch.setattr(occ, "re", SimpleNamespace(compile=compile_pattern, escape=regex_module.escape))
+    result = _query_code(ctx, op, query=query, offset=0)
+    assert "files: 5 selected, 4 text-scanned, 2 matched" in result, result
+    assert "invalid UTF-8 replaced: 1" in result and "binary: 1" in result
+    assert scans == [f"text {query} token\n", f"sub{query} suffix\n", f"exact {query} token\n"]
+    assert "partial.txt:" not in result
+    assert ("non_utf8.txt:1" in result and "precise.txt:1" in result) == (op == "references")
+
+
 def test_cold_parse_cost_no_longer_starves_callers_under_the_same_deadline(project, monkeypatch):
     repo, ctx = project
     _needle_project(repo)

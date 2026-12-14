@@ -931,9 +931,9 @@ def test_live_pricing_lookup_finishes_before_ledger_lock(data_root, monkeypatch)
     original_locked = ua._locked
 
     @contextlib.contextmanager
-    def tracked_lock(root):
+    def tracked_lock(root, **kwargs):
         nonlocal lock_active
-        with original_locked(root) as txn:  # the money hold yields its store transaction
+        with original_locked(root, **kwargs) as txn:  # the money hold yields its store transaction
             lock_active = True
             try:
                 yield txn

@@ -77,7 +77,8 @@ function fakeServer(routes, values = {}) {
     });
     routes.set('/api/owner/safety-model', async (_url, init = {}) => {
         const body = JSON.parse(init.body);
-        server.checker.push({ settings: body.settings, precondition: body.if_unchanged });
+        server.checker.push({ settings: body.settings, precondition: body.if_unchanged,
+            ...(body.project_retained_main_tier ? { projectRetainedMainTier: true } : {}) });
         return write(body.settings, body.if_unchanged);
     });
     routes.set('/api/mcp/status', async () => response({ sdk_available: true, enabled: server.values.MCP_ENABLED, weights: { map_tokens: 420, schema_tokens_from_task_start: 0 },
@@ -1202,6 +1203,17 @@ test('the fallbacks keep their per-role entries through an order change, a remov
     assert.equal(roleBody(VALUES, entryOf('fallback', { value: 'x/new' }), 3, shown).OUROBOROS_MODEL_FALLBACKS.split(', ').length, 4, 'one past the end is a new fallback');
 });
 
+// A blank past a list's last entry is no entry: a fallback removed with none of its own leaves every per-role map as read,
+// so a map is never written (nor a kept old tier retired, model_slots) by the order alone.
+test('removing an untiered fallback writes no per-role map; a tier moved or removed with its fallback is written', () => {
+    const tiered = { ...VALUES, [MODEL_PROCESSING_PREFERENCES_KEY]: { consciousness: 'economy', fallback: ['economy'] } };
+    const list = fallbackEntries(tiered);
+    assert.deepEqual(fallbackBody(tiered, [list[0], list[1]]), { OUROBOROS_MODEL_FALLBACKS: 'anthropic::claude-a, moonshotai/kimi' });
+    assert.deepEqual(fallbackBody(tiered, [list[1], list[0], list[2]])[MODEL_PROCESSING_PREFERENCES_KEY],
+        { consciousness: 'economy', fallback: ['', 'economy', ''] }, 'moved with its fallback');
+    assert.deepEqual(fallbackBody(tiered, [list[1], list[2]])[MODEL_PROCESSING_PREFERENCES_KEY].fallback, ['', ''], 'removed with it');
+});
+
 const meterUrl = '/api/settings?main_memory_budget=1';
 const meterTokens = (page) => page.server.document()._meta.tokens;
 test('the local Main memory meter states that writes go on past the limit beside its count', async (t) => {
@@ -2212,14 +2224,20 @@ test('empty roles follow Main for ordinary tier and manual window (never Ultrafa
     assert.doesNotMatch(llVal, /1M window|Fast|studio-01/);
 });
 
-/* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile. */
-async function mainPage(t, values = {}, { revision = '', path = 'models/role/main' } = {}) {
+/* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile.
+   `meta`: more of `_meta` as the server words it now (`server.meta`). */
+async function mainPage(t, values = {}, { revision = '', path = 'models/role/main', meta = null } = {}) {
     forgetSettingRows();
     const env = setup(t);
     const server = fakeServer(env.routes, values);
     server.revision = revision;  // the named key's revision, as the server words it now
+    server.meta = meta;
     const read = server.document;
-    if (revision) server.document = () => { const doc = read(); doc._meta.connections = [{ id: 'openai@work', revision: server.revision }]; return doc; };
+    server.document = () => {
+        const doc = read();
+        if (revision) doc._meta.connections = [{ id: 'openai@work', revision: server.revision }];
+        return Object.assign(doc, { _meta: { ...doc._meta, ...structuredClone(server.meta || {}) } });
+    };
     const asked = [];
     const ctx = { readSettings, openSettings: () => true, state: { activePage: 'settings', settingsPath: path },
         ask: async (question) => { asked.push(question); return true; } };
@@ -2256,6 +2274,215 @@ test('two windows: a new Main model saved here never takes a tier set elsewhere 
     const sent = [...other.server.checker, ...other.server.posts].find((post) => 'OUROBOROS_MODEL' in post.settings);
     assert.deepEqual(Object.keys(sent.precondition).sort(), ['OUROBOROS_MODEL', MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, 'USE_LOCAL_MAIN'].sort());
     assert.equal(other.server.values.OUROBOROS_MODEL, 'claudexor::codex=gpt-next');
+});
+
+/* Beside a kept old tier (a document with the retired global tier and no role map of its own: its reader fills that tier
+   in the map Settings reads, `_meta.retained_tier` names the tier and the launch map it fills after) a role's page
+   shows at once the tier the role's route takes, and saves a tier only where the owner picked one, Default too.
+   A new tier choice preserves the old mode on the other applicable roles. */
+const RETAINED_TIER = { tier: 'fast', launch: { main: 'standard' } };
+const retainedLight = (t, light) => mainPage(t, { OUROBOROS_MODEL_LIGHT: light, OUROBOROS_PROCESSING_PREFERENCE: 'fast',
+    [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'standard', ...(light ? { light: 'fast' } : {}) } },
+{ path: 'models/role/light', meta: { retained_tier: RETAINED_TIER } });
+const shownTier = (page) => [page.container.querySelector('[data-model-role-processing]').value,
+    page.container.querySelector('[data-processing-summary]').textContent];
+const pickTier = async (page, tier) => {
+    const select = page.container.querySelector('[data-model-role-processing]');
+    select.value = tier;
+    await select.fire('change', { target: select });
+    await settle();
+};
+const lightPost = (page) => [...page.server.checker, ...page.server.posts].find((post) => 'OUROBOROS_MODEL_LIGHT' in post.settings);
+
+test('Main saves its local switch and tier together, leaving other tiers to the server', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const launch = { main: 'economy', websearch: 'fast', fallback: ['economy'] };
+    const meta = { retained_tier: { tier: 'fast', launch } };
+    const independent = { light: 'fast', consciousness: 'fast' };
+    for (const local of [false, true]) {
+        const page = await mainPage(t, { USE_LOCAL_MAIN: local, USE_LOCAL_LIGHT: true, USE_LOCAL_CONSCIOUSNESS: true,
+            OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_CONSCIOUSNESS: '', OUROBOROS_MODEL_VISION: 'openai::own',
+            [key]: { ...launch, vision: 'fast', ...(!local && independent) } }, { meta });
+        await pickTier(page, 'standard');
+        const box = page.container.querySelector('[data-model-local]');
+        box.checked = !local;
+        await box.fire('change', { target: box });
+        await settle();
+        await page.save();
+        assert.match(page.result(), /^Saved/);
+        assert.deepEqual(page.server.posts, []);
+        const [written] = page.server.checker;
+        assert.equal(page.server.checker.length, 1);
+        assert.equal(written.projectRetainedMainTier, true);
+        assert.deepEqual(written.settings, { USE_LOCAL_MAIN: !local, [key]: { main: 'standard' } });
+        assert.deepEqual(Object.keys(written.precondition).sort(),
+            ['OUROBOROS_MODEL', MODEL_ACCOUNTS_KEY, key, 'USE_LOCAL_MAIN'].sort());
+    }
+});
+
+test('Main changes model and explicitly picks Default in one save, including from launch-only Ultrafast', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    for (const main of ['standard', 'ultrafast']) {
+        const meta = { retained_tier: { tier: 'fast', launch: { main } } };
+        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: 'openai::own-light', [key]: { main, light: 'fast' } }, { meta });
+        await pickTier(page, '');
+        await page.type('gpt-next');
+        await page.save();
+        assert.match(page.result(), /^Saved/);
+        assert.deepEqual(page.server.posts, []);
+        assert.deepEqual(page.server.checker.map(({ settings, projectRetainedMainTier }) => ({ settings, projectRetainedMainTier })),
+            [{ settings: { OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [key]: { main: '' } }, projectRetainedMainTier: true }]);
+    }
+});
+
+test('a lost combined Main save is not confirmed from a read matching only its model and Main tier', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: 'openai::own-light', [key]: { main: 'standard', light: 'fast' } },
+        { meta: { retained_tier: RETAINED_TIER } });
+    const requests = [];
+    page.routes.set('/api/owner/safety-model', async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        // Another client wrote these values, omitting Light's Fast. The combined write did not land.
+        page.elsewhere('OUROBOROS_MODEL', 'claudexor::codex=gpt-next');
+        page.elsewhere(key, { main: '' });
+        page.server.meta = { role_tiers_saved: true };  // even a saved Main-only map cannot confirm the full projection
+        return response({ error: 'reply lost' }, 502);
+    });
+    await pickTier(page, '');
+    await page.type('gpt-next');
+    await page.save();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].project_retained_main_tier, true);
+    assert.deepEqual(requests[0].settings, { OUROBOROS_MODEL: 'claudexor::codex=gpt-next', [key]: { main: '' } });
+    assert.match(page.result(), /^Not confirmed/);
+});
+
+test('choosing the launch tier again still authors the map while the legacy global tier is kept', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', [key]: { main: 'standard' } }, { meta: { retained_tier: RETAINED_TIER } });
+    await pickTier(page, '');
+    await pickTier(page, 'standard');
+    await page.save();
+    assert.match(page.result(), /^Saved/);
+    assert.deepEqual(page.server.checker.map(({ settings }) => settings), [{ [key]: { main: 'standard' } }]);
+});
+
+test('a kept old tier: a lost equal tier save requires positive storage evidence, in any key order', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const launch = { main: 'standard', vision: 'economy' };
+    const retained = { tier: 'fast', launch };
+    for (const mode of ['no write', 'unset elsewhere', 'saved', 'saved different']) {
+        const page = await mainPage(t, { OUROBOROS_MODEL_LIGHT: '', [key]: launch }, { meta: { retained_tier: retained } });
+        const checker = page.routes.get('/api/owner/safety-model');
+        let attempts = 0;
+        page.routes.set('/api/owner/safety-model', async (url, init) => {
+            attempts += 1;
+            if (mode.startsWith('saved')) {
+                await checker(url, init);
+                page.elsewhere(key, { vision: mode === 'saved' ? 'economy' : 'fast', main: 'standard' });
+                page.server.meta = { role_tiers_saved: true };
+            } else if (mode === 'unset elsewhere') {
+                // B's unset retired the old key but did not author a map. GET still displays the launch values.
+                page.server.meta = null;
+            }
+            return response({ error: 'reply lost' }, 502);
+        });
+        await pickTier(page, '');
+        await pickTier(page, 'standard');
+        await page.save();
+        assert.equal(attempts, 1);
+        assert.match(page.result(), mode === 'saved' ? /^Saved/ : /^Not confirmed/, mode);
+    }
+});
+
+test('a kept old tier: a role shows the tier its new route takes before Save, both ways, and its Save writes no tier it only showed', async (t) => {
+    // Light following Main takes Main's Standard; on a model of its own it serves itself, and the old Fast fills it.
+    const typed = await retainedLight(t, '');
+    assert.deepEqual(shownTier(typed), ['', 'Standard (from Models)']);
+    await typed.type('gpt-own');
+    assert.deepEqual(shownTier(typed), ['fast', 'Fast (from Models)'], 'the tier and its price before any Save');
+    await typed.save();
+    const sent = lightPost(typed);
+    assert.equal(sent.settings.OUROBOROS_MODEL_LIGHT, 'claudexor::codex=gpt-own');
+    assert.ok(!(MODEL_PROCESSING_PREFERENCES_KEY in sent.settings), 'the old tier keeps filling it: no map is written');
+    assert.ok(MODEL_PROCESSING_PREFERENCES_KEY in sent.precondition, 'the save stands on the tiers it showed');
+    assert.equal(typed.server.values.OUROBOROS_PROCESSING_PREFERENCE, 'fast');
+    // Cleared, a Light that served itself follows Main again at once, and the Save leaves the tiers as they are.
+    const cleared = await retainedLight(t, 'openai::gpt-own');
+    assert.deepEqual(shownTier(cleared), ['fast', 'Fast (from Models)']);
+    await cleared.type('');
+    assert.deepEqual(shownTier(cleared), ['', 'Standard (from Models)']);
+    await cleared.save();
+    const emptied = lightPost(cleared);
+    assert.equal(emptied.settings.OUROBOROS_MODEL_LIGHT, '');
+    assert.ok(!(MODEL_PROCESSING_PREFERENCES_KEY in emptied.settings));
+    assert.ok(MODEL_PROCESSING_PREFERENCES_KEY in emptied.precondition);
+});
+
+test('a kept old tier: Default picked on a role is written, also where the role\'s own tier was already blank', async (t) => {
+    // Its read showed Main's tier; the typed route showed the old Fast; Default, the role's own blank as read, is a pick.
+    const typed = await retainedLight(t, '');
+    await typed.type('gpt-own');
+    await pickTier(typed, '');
+    assert.deepEqual(shownTier(typed), ['', 'Route default (inherited)']);
+    await typed.save();
+    assert.deepEqual(lightPost(typed).settings[MODEL_PROCESSING_PREFERENCES_KEY], { main: 'standard', light: '' });
+    assert.deepEqual(typed.server.values[MODEL_PROCESSING_PREFERENCES_KEY], { main: 'standard', light: '' });
+    // A role on its own model as read: Default alone is the save, the other roles keeping the tiers they showed.
+    const own = await retainedLight(t, 'openai::gpt-own');
+    await pickTier(own, '');
+    await own.save();
+    assert.deepEqual([...own.server.checker, ...own.server.posts].map((post) => post.settings),
+        [{ [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'standard', light: '' } }]);
+});
+
+test('a kept old tier: a route saved after the tiers changed elsewhere is refused; Main keeps the old tier it showed', async (t) => {
+    const page = await retainedLight(t, '');
+    await page.type('gpt-own');
+    page.server.meta = null;  // another device saved a role tier map: the old tier fills nothing any more
+    page.elsewhere(MODEL_PROCESSING_PREFERENCES_KEY, { main: 'economy' });
+    await page.save();
+    assert.deepEqual([page.server.posts, page.server.checker], [[], []], 'nothing is sent on tiers this page did not show');
+    assert.match(page.result(), /^Not saved\. Processing tiers changed on another device\./);
+    // Main the launch map leaves blank shows the old tier as its own, and a new model saved there stands on it.
+    const main = await mainPage(t, { OUROBOROS_PROCESSING_PREFERENCE: 'fast', [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' } },
+        { meta: { retained_tier: { tier: 'fast', launch: {} } } });
+    assert.equal(shownTier(main)[0], 'fast');
+    await main.type('gpt-next');
+    await main.save();
+    assert.equal(main.server.values.OUROBOROS_MODEL, 'claudexor::codex=gpt-next', 'never "Main\'s processing is Fast now"');
+    const sent = [...main.server.checker, ...main.server.posts].find((post) => 'OUROBOROS_MODEL' in post.settings);
+    assert.ok(!(MODEL_PROCESSING_PREFERENCES_KEY in sent.settings) && MODEL_PROCESSING_PREFERENCES_KEY in sent.precondition);
+});
+
+// Beside a kept old tier the token holds the inputs that fill the map (config.tier_edit_facts), so a
+// route moved elsewhere moves it: here another device gives Light a model of its own, where the old Fast now fills it.
+test('a kept old tier: a cleared Safety that showed Standard through Light is not saved once Light took the old tier elsewhere', async (t) => {
+    const key = MODEL_PROCESSING_PREFERENCES_KEY;
+    const checkerPage = () => mainPage(t, { OUROBOROS_MODEL_SAFETY: 'openai::checker', OUROBOROS_MODEL_LIGHT: '', OUROBOROS_PROCESSING_PREFERENCE: 'fast',
+        [key]: { main: 'standard', safety: 'fast' } }, { path: 'models/role/safety', meta: { retained_tier: RETAINED_TIER } });
+    for (const pickedDefault of [false, true]) {
+        const page = await checkerPage();
+        assert.deepEqual(shownTier(page), ['fast', 'Fast (from Models)']);
+        if (pickedDefault) await pickTier(page, '');  // explicit Default before clearing the model is still a pick
+        await page.type('');
+        assert.deepEqual(shownTier(page), ['', 'Standard (from Models)'], 'following Light, which follows Main');
+        page.elsewhere('OUROBOROS_MODEL_LIGHT', 'openai::own');
+        page.elsewhere(key, { main: 'standard', light: 'fast', safety: 'fast' });
+        await page.save();
+        assert.deepEqual([page.server.posts, page.server.checker], [[], []], 'Safety would take Light\'s Fast, not the Standard shown');
+        assert.match(page.result(), /^Not saved\. Processing tiers changed on another device\./);
+
+        const other = await checkerPage();
+        if (pickedDefault) await pickTier(other, '');
+        await other.type('');
+        other.elsewhere('OUROBOROS_CONTEXT_MODE', 'low');
+        await other.save();
+        assert.match(other.result(), /^Saved/);
+        assert.deepEqual(other.server.checker.map(({ settings }) => settings), [{ OUROBOROS_MODEL_SAFETY: '',
+            ...(pickedDefault ? { [key]: { main: 'standard', safety: '' } } : {}) }]);
+        assert.ok(key in other.server.checker[0].precondition, 'standing on the tiers it showed');
+    }
 });
 
 test('carrying stored Ultrafast to an unlisted model asks before the write', async (t) => {

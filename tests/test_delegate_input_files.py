@@ -217,15 +217,135 @@ def test_an_unrelated_nonregular_lineage_file_refuses_only_the_automatic_inputs(
     drive.mkdir(parents=True)
     (drive / "chosen.md").write_bytes(b"chosen\n")
     os.mkfifo(drive / "stream.fifo")
-    for options in ({}, {"input_files": []}):
+    for options in ({}, {"input_files": None}, {"input_files": []}):
         refused = _start(ctx, **options)
         assert (refused["reason"], refused["definitely_unrun"]) == ("readonly_inputs_unavailable", True), refused
+        assert "not a regular file" in refused["detail"], refused
+        assert "input_files" in refused["detail"], "the way out is named"
     assert engine.requests == []
     selected = _start(ctx, input_files=[{"root": "task_drive", "path": "chosen.md"}])
     assert selected["status"] == "started", selected
     [request] = engine.requests
     manifest = json.loads((pathlib.Path(request["scope"]["root"]) / "inputs.json").read_text(encoding="utf-8"))
     assert [row.get("selected_path") for row in manifest] == ["chosen.md"]
+
+
+def _listening_socket(path):
+    """A live AF_UNIX listener bound at the absolute PATH (short enough for the platform's socket address)."""
+    import socket
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(path))
+        server.listen(1)
+        server.setblocking(False)
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
+def test_a_live_socket_in_a_drive_is_left_out_of_the_automatic_inputs_and_refused_when_selected(monkeypatch):
+    """#4701, real files: a live listener in the parent's task drive holds no bytes, so the read-only child's
+    automatic copy leaves it out (input_files omitted, null or []) and copies the neighbour byte for byte without
+    connecting to it; an explicit selection of it still refuses (``not_a_file``) with nothing sent. In the artifact
+    store the same listener still refuses the automatic copy, naming the selection as the way out."""
+    import socket
+    import stat
+    import sys
+    import tempfile
+
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.contracts.task_constraint import TaskConstraint
+    from ouroboros.headless import task_state_dir
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.registry import ToolContext
+
+    if sys.platform == "win32" or not hasattr(socket, "AF_UNIX"):
+        pytest.skip("POSIX socket-file scenario; it is not run on Windows")
+    # A short root, not tmp_path: macOS caps an absolute socket address near 104 bytes.
+    with tempfile.TemporaryDirectory(prefix="sock-", dir="/tmp") as short:
+        root, engine = _ctx(pathlib.Path(short).resolve(), monkeypatch, folderless=True)
+        data, root_id = root.drive_root, root.task_id
+        parent_id, child_id = "t-p", "t-child"
+        parent_data = task_state_dir(data, parent_id) / "data"
+        child_data = task_state_dir(data, child_id) / "data"
+        child_data.mkdir(parents=True)
+        # Real start admission reads the root's billing binding in the canonical store.
+        write_task_result(data, root_id, "running", root_task_id=root_id, billing_group={
+            "billing_group_id": root_id, "billing_group_limit_usd": 10.0,
+            "billing_group_limit_source": "initial_task_admission", "billing_group_limit_revision": "rev-1"})
+        write_task_result(data, parent_id, "running", root_task_id=root_id, parent_task_id=root_id,
+                          delegation_role="subagent", drive_root=str(parent_data), budget_drive_root=str(data))
+        ctx = ToolContext(repo_dir=root.repo_dir, drive_root=child_data, task_id=child_id,
+                          task_constraint=TaskConstraint(mode="local_readonly_subagent"), task_metadata={
+                              "root_task_id": root_id, "parent_task_id": parent_id, "budget_drive_root": str(data),
+                              "delegation_role": "subagent", "resource_intent": {"kind": "explicit_none"}})
+        drive = parent_data / "task_drives" / parent_id
+        source, text = drive / "notes.md", b"notes beside a listener\n"
+        listener = drive / "sockets" / "tool.sock"
+        listener.parent.mkdir(parents=True)
+        source.write_bytes(text)
+        with _listening_socket(listener) as server:
+            assert stat.S_ISSOCK(os.lstat(listener).st_mode)
+            notes = []
+            for options in ({}, {"input_files": None}, {"input_files": []}):
+                started = _start(ctx, **options)
+                assert started["status"] == "started", (options, started)
+                notes.append(started["note"])
+                scope = pathlib.Path(engine.requests[-1]["scope"]["root"])
+                rows = json.loads((scope / "inputs.json").read_text(encoding="utf-8"))
+                [row] = rows  # only the parent's regular file, no extra source or socket
+                assert (row["root"], row["source"]) == ("task_drive", str(source)), rows
+                assert (scope / row["local"]).read_bytes() == text
+                assert row["sha256"] == row["source_sha256"] == hashlib.sha256(text).hexdigest()
+                assert row["size"] == row["source_size"] == len(text)
+                assert "selected_path" not in row
+            assert f"automatic lineage, 1 file, {len(text)} bytes" in notes[0], "the listener is not counted"
+            refused = _start(ctx, input_files=[{"root": "task_drive", "path": str(listener)}])
+            assert (refused["reason"], refused["definitely_unrun"]) == ("input_files_unavailable", True), refused
+            assert [(row["status"], row["source"]) for row in refused["input_files"]] == [
+                ("not_a_file", str(listener))], refused
+            assert len(engine.requests) == 3 and stat.S_ISSOCK(os.lstat(listener).st_mode)
+            with pytest.raises(BlockingIOError):
+                server.accept()  # no start connected to the listener
+        store = task_artifact_dir_path(parent_data, parent_id)
+        store.mkdir(parents=True, exist_ok=True)
+        artifact_listener = store / "tool.sock"
+        with _listening_socket(artifact_listener):
+            refused = _start(ctx)
+        assert (refused["reason"], refused["definitely_unrun"]) == ("readonly_inputs_unavailable", True), refused
+        assert f"{artifact_listener} is not a regular file" in refused["detail"], refused
+        assert "input_files" in refused["detail"], refused
+        assert len(engine.requests) == 3
+
+
+def test_automatic_inputs_refuse_an_own_drive_entry_with_an_ambiguous_spelling(monkeypatch):
+    """A literal POSIX name is a separate file, even when its dispatch spelling names a socket."""
+    import socket
+    import tempfile
+
+    if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
+        pytest.skip("requires POSIX literal backslashes and AF_UNIX sockets")
+    with tempfile.TemporaryDirectory(prefix="sock-", dir="/tmp") as short:
+        ctx, engine = _ctx(pathlib.Path(short).resolve(), monkeypatch, folderless=True)
+        drive = _drive(ctx)
+        listener = drive / "db" / "tool.sock"
+        listener.parent.mkdir(parents=True)
+        literal_file = drive / r"db\tool.sock"
+        literal_file.write_bytes(b"distinct file bytes\n")
+        (drive / "notes.md").write_bytes(b"safe selected input\n")
+        with _listening_socket(listener) as server:
+            refused = _start(ctx)
+            assert (refused["reason"], refused["definitely_unrun"]) == ("readonly_inputs_unavailable", True), refused
+            assert "addressed exactly" in refused["detail"] and "input_files" in refused["detail"], refused
+            assert engine.requests == []
+            selected = _start(ctx, input_files=[{"root": "task_drive", "path": "notes.md"}])
+            assert selected["status"] == "started" and len(engine.requests) == 1, selected
+            [row] = selected["input_files"]
+            assert pathlib.Path(row["local"]).read_bytes() == b"safe selected input\n"
+            with pytest.raises(BlockingIOError):
+                server.accept()
 
 
 def test_unpreparable_selection_refuses_typed_with_every_entry_before_any_send(tmp_path, monkeypatch):

@@ -16,6 +16,7 @@ import time
 import pytest
 
 from tests import test_batch4_owner_controls_browser as b4
+from tests._owner_controls_model import _TEXT, _reply
 
 direct_server_with_data = b4.direct_server_with_data
 _keep_checkout_across_restart = b4._keep_checkout_across_restart
@@ -59,7 +60,7 @@ class _StopModel:
             message, finish = {"role": "assistant", "content": "", "tool_calls": [{
                 "id": f"call_{marker.lower()}", "type": "function",
                 "function": {"name": "finish_task", "arguments": json.dumps(arguments)}}]}, "tool_calls"
-        b4._reply(handler, payload, message, finish)
+        _reply(handler, payload, message, finish)
 
 
 def test_an_author_stop_offers_the_existing_continue_and_one_press_admits_one_successor(direct_server_with_data,
@@ -69,8 +70,8 @@ def test_an_author_stop_offers_the_existing_continue_and_one_press_admits_one_su
     server = direct_server_with_data
     url, data_dir = server["url"], server["data_dir"]
     evidence = b4._evidence_dir(data_dir, "continue-after-author-stop")
-    monkeypatch.setitem(b4._TEXT, STOPPED, "ECHO-7Q: ship the export endpoint.")
-    monkeypatch.setitem(b4._TEXT, FINISHED, "FOXTROT-7Q: tidy the notes.")
+    monkeypatch.setitem(_TEXT, STOPPED, "ECHO-7Q: ship the export endpoint.")
+    monkeypatch.setitem(_TEXT, FINISHED, "FOXTROT-7Q: tidy the notes.")
     model = _StopModel(monkeypatch)
     server["stop_server"]()
     b4._seed_roots(data_dir, (STOPPED, FINISHED))

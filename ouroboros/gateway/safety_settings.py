@@ -12,6 +12,7 @@ from ouroboros.gateway.owner_settings import (
     settings_document_mutation, unsaved_error, BindingRefused, CommitBoundary, settings_receipt, post_commit_failure_response, settings_roster_error,
 )
 
+from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY
 from ouroboros.remote_placement import COMPUTERS_KEY, normalize_subagent_computers
 
 # Models inherits Light then Main. The same owner transaction can edit that
@@ -87,6 +88,19 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
     settings = body.get("settings") if isinstance(body, dict) else None
     if not isinstance(settings, dict) or not settings or set(settings) - (SAFETY_MODEL_KEYS | {COMPUTERS_KEY}):
         return unsaved_error("'settings' must contain Safety Supervisor model or catalog settings only", 400)
+    project_tier = body.get("project_retained_main_tier", False)
+    if type(project_tier) is not bool:
+        return unsaved_error("'project_retained_main_tier' must be a boolean", 400)
+    if project_tier:
+        from ouroboros.gateway.owner_effort import MAIN_BINDING_KEYS
+
+        tier = settings.get(MODEL_PROCESSING_PREFERENCES_KEY)
+        if not (isinstance(tier, dict) and tier.keys() == {"main"} and isinstance(tier["main"], str)
+                and settings.keys() & {"OUROBOROS_MODEL", "USE_LOCAL_MAIN"}):
+            return unsaved_error("Send Main's route and its selected tier together, with only 'main' in the tier map.", 400)
+        condition = body.get("if_unchanged")
+        if not isinstance(condition, dict) or not all(condition.get(key) for key in MAIN_BINDING_KEYS):
+            return unsaved_error("Reload Settings before saving Main's route and tier.", 409, code="settings_changed_elsewhere")
     if COMPUTERS_KEY in settings:
         if set(settings) != {"OUROBOROS_SUBAGENTS", COMPUTERS_KEY}:
             return unsaved_error("Save an agent's engine together with the Agents roster.", 400)
@@ -116,7 +130,8 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
         # owner's ``recipient_confirmation`` beside ``settings`` (gateway.settings._run_settings_writer); this door may
         # move the checker, so its answer may send Safety's checks there (remote_recipients).
         return _persist(request, settings, "safety_model", {"changed_settings": sorted(settings)},
-                        if_unchanged=body.get("if_unchanged"), allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True)
+                        if_unchanged=body.get("if_unchanged"), allow_empty=body.get(ALLOW_EMPTY_REVIEW_POOL) is True,
+                        project_retained_main_tier=project_tier)
     except BindingRefused:
         raise  # The shared owner guard preserves the Main binding's typed refusal.
     except (TypeError, ValueError) as exc:
@@ -124,7 +139,8 @@ def _api_owner_safety_model_sync(request: Request, body: Any) -> JSONResponse:
 
 
 def _persist(request: Request, changes: dict, action: str, audit: dict, *, response: dict | None = None,
-             if_unchanged: dict | None = None, allow_empty: bool = False) -> JSONResponse:
+             if_unchanged: dict | None = None, allow_empty: bool = False,
+             project_retained_main_tier: bool = False) -> JSONResponse:
     """One Safety owner write; its committed old → new is the shared settings record, and the
     endpoint's own action keeps only what was asked."""
     from ouroboros.config import apply_settings_to_env
@@ -159,7 +175,8 @@ def _persist(request: Request, changes: dict, action: str, audit: dict, *, respo
     try:
         with settings_document_mutation():
             receipt = _owner_update_settings(merge, authored_keys=tuple(changes), allow_safety_lowering=True,
-                                             if_unchanged=if_unchanged, boundary=boundary)
+                                             if_unchanged=if_unchanged, boundary=boundary,
+                                             project_retained_main_tier=project_retained_main_tier)
             record_settings_change(request, receipt)
             boundary.at("environment projection")
             from ouroboros.config import load_settings

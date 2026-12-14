@@ -105,9 +105,14 @@ def test_explicit_new_key_is_not_overwritten_and_is_disk_authored(install, monke
     assert not (cfg.DATA_DIR / "logs/events.jsonl").exists()
 
 
-@pytest.mark.parametrize("forwarded", [None, "off"], ids=["no-variable", "owner-variable"])
+LAUNCH_TIERS = pytest.mark.parametrize("launch_tiers", [None, '{"main": "standard"}'], ids=["no-launch-tiers", "launch-tiers"])
+
+
+@LAUNCH_TIERS  # launch tiers take the guard's effective path: coverage is still judged from the documents
+@pytest.mark.parametrize("forwarded", [None, "off", "light"], ids=["no-variable", "owner-variable", "owner-variable-light"])
 @pytest.mark.parametrize("writer", ["save_settings", "owner_field", "factory_spelled"])
-def test_the_write_that_creates_the_file_saves_the_new_install_levels(install, monkeypatch, writer, forwarded):
+def test_the_write_that_creates_the_file_saves_the_new_install_levels(install, monkeypatch, writer, forwarded,
+                                                                       launch_tiers):
     """Once a file exists an absent owner level reads ``full``, so the first save of anything saves the new install's
     ``light`` beside own life ``full``, and the next starts read what it saved with no upgrade to persist. An
     operator's ``OUROBOROS_SAFETY_MODE`` keeps deciding: the owner key stays out, also when a program names the
@@ -115,6 +120,8 @@ def test_the_write_that_creates_the_file_saves_the_new_install_levels(install, m
     from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
 
     cfg = install
+    if launch_tiers:
+        monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", launch_tiers)
     if forwarded:
         monkeypatch.setenv("OUROBOROS_SAFETY_MODE", forwarded)
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "light")  # own life is saved Full whatever this says
@@ -135,13 +142,16 @@ def test_the_write_that_creates_the_file_saves_the_new_install_levels(install, m
     assert not (cfg.DATA_DIR / "logs/events.jsonl").exists()
 
 
-def test_a_non_owner_save_cannot_move_the_level_a_new_or_keyless_install_reads(install):
+@LAUNCH_TIERS
+def test_a_non_owner_save_cannot_move_the_level_a_new_or_keyless_install_reads(install, monkeypatch, launch_tiers):
     """The level in force is the baseline. On a new install it is ``light``: ``off`` is a refused lowering, ``full``
     an owner-only change of the Supervisor, nothing written, while naming ``light`` lands. A file that omits the level
     reads ``full``, so ``light`` is a refused lowering there."""
     from ouroboros.safety_config import SupervisorOwnerRefusal
 
     cfg = install
+    if launch_tiers:
+        monkeypatch.setenv("OUROBOROS_MODEL_PROCESSING_PREFERENCES", launch_tiers)
     with pytest.raises(PermissionError, match="OUROBOROS_SAFETY_MODE lowering refused"):
         cfg.save_settings({"OUROBOROS_SAFETY_MODE": "off", "TOTAL_BUDGET": 10})
     with pytest.raises(SupervisorOwnerRefusal):

@@ -527,8 +527,9 @@ export const SAFETY_MODEL_KEYS = Object.freeze([
  *  leaves no reviewer saves only with the owner's confirmation, sent beside the settings as the generic save does;
  *  `ifUnchanged` (`{ KEY: token }`) makes the write refuse when one of those keys changed since it was read. */
 export async function saveCheckerSettings(settings, { allowEmptyReviewPool = false, ifUnchanged = null, headers,
-    recipientConfirmation = null } = {}) {
+    recipientConfirmation = null, projectRetainedMainTier = false } = {}) {
     const body = { settings, ...(allowEmptyReviewPool ? { allow_empty_review_pool: true } : {}), ...(ifUnchanged ? { if_unchanged: ifUnchanged } : {}),
+        ...(projectRetainedMainTier ? { project_retained_main_tier: true } : {}),
         // the owner's answer about what Main or a role following it sends to a server engine (recipient_disclosure.js)
         ...(recipientConfirmation ? { recipient_confirmation: recipientConfirmation } : {}) };
     return ownerAnswer(await jsonPost('/api/owner/safety-model', body, { headers }), 'The change');

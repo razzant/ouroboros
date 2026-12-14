@@ -1354,12 +1354,13 @@ def remove_execution_snapshot(
     return True
 
 
-def _task_proven_over(task_id: str, data_dir: Any, live: Any) -> bool:
+def _task_proven_over(task_id: str, data_dir: Any, live: Any, *, lineage_hold=None) -> bool:
     """C10: terminal record, a negative supervisor probe, and no lineage process."""
     from ouroboros import body_candidate
     try:
         return bool(task_id) and live is not None and body_candidate._recorded_terminal(task_id, data_dir) \
-            and live(task_id) is False and not body_candidate.live_lineage_processes(data_dir, task_id)
+            and live(task_id) is False and not (lineage_hold(task_id) if lineage_hold else
+                                               body_candidate.live_lineage_processes(data_dir, task_id))
     except Exception:
         return False  # unreadable or unknown ownership never authorizes GC
 

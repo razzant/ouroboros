@@ -66,17 +66,17 @@ def exact_pause_row(task: Any) -> bool:
 
 
 def conserve_unreadable_pending(task: dict, *, orphaned: bool = False) -> bool:
-    """Live and restored saved work survives a failed result observation under its own hold, and a successor still
-    owed its exact digest under that digest (``orphaned``: restore's lineage rule ends it instead)."""
+    """Keep saved holds and owed archive reads; a new Pause can replace a door without replacing the checkpoint."""
     from ouroboros.project_admission import hold_unreadable_result
     from ouroboros.work_stop import archive_source_state, held_for_release, hold_fact
 
-    # An app-stopped working checkpoint already has a hold. An unreadable result keeps it, and an explicitly held
-    # never-started input, for a later verified Resume, never a failed terminalization; a waiting digest launches
-    # nothing until its archive duty reads the owner, unless the restore identified an orphan.
-    return bool(exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume")
-                or (isinstance(task.get("_working_recovery"), dict) and (hold_fact(task) or {}).get("door") == "app_stop")
-                or (not orphaned and (archive_source_state(task) == "waiting" or (never_started(task) and held_for_release(task)))))
+    recovery = task.get("_working_recovery")
+    source = recovery.get("source_ref") if isinstance(recovery, dict) else None
+    if (exact_pause_row(task) or hold_unreadable_result(task) or task.get("_owner_wait_resume")
+            or (isinstance(recovery, dict) and (hold_fact(task) or {}).get("door") == "app_stop")):
+        return True
+    return not orphaned and (archive_source_state(task) == "waiting" or held_for_release(task)
+                             and (never_started(task) or isinstance(source, dict) and bool(source)))
 
 
 def saved_sleep_hold_reason(result_root: Any, *, owner_restart: bool = False) -> str:

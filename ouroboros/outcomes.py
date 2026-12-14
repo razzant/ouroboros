@@ -278,8 +278,8 @@ def _merge_objective_warning(objective: Dict[str, Any], code: str) -> None:
 
 def result_unexamined(llm_trace: Dict[str, Any]) -> bool:
     """Whether nothing examined this result since it last changed: the turn has reviewable effects and, after the
-    last one that changed it (``_outcome_receipts.result_changes``), no executed check ran (``verify_and_record`` of a
-    run kind, any verdict: its author saw the outcome) and no result review was asked for (a call the ceiling or a
+    last one that changed it (``_outcome_receipts.result_changes``), no check counted (``executed_check``: even a
+    failed check, but not an explicitly unconfirmed run) and no result review was asked for (a call the ceiling or a
     continuation refused at $0 asks for nothing) or bound. A reviewed commit as the last effect passed its change
     review. The finish-door notice and the ``receipt_absent`` record read this one fact (P7; audit 11.11, item 18).
     Typed calls only, never message content (P5)."""
@@ -900,13 +900,13 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                     stack.append((child_value, clone, child_key))
         elif isinstance(value, list):
             clone = list(value)
-            if parent is None:
-                public = clone
-            else:
-                parent[key] = clone
+            parent[key] = clone
             for child_key, child_value in enumerate(clone):
                 if isinstance(child_value, (dict, list)):
                     stack.append((child_value, clone, child_key))
+    if isinstance(stop := public.get("current_stop"), dict) and stop:
+        from ouroboros.work_stop import stop_for_reader
+        public["current_stop"] = stop_for_reader(stop, task={}, reader_id="")
     # ABI-3 projection boundary: the public contract carries NO retired cost alias —
     # a stored legacy row's pair resolves deprecated-wins and leaves it under the honest
     # names only, through the ONE shared normalizer with the write_task_result rewrite

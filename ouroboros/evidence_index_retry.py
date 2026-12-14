@@ -21,7 +21,7 @@ import stat
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from ouroboros import store
+from ouroboros import maintenance_jobs, store
 
 log = logging.getLogger(__name__)
 
@@ -29,8 +29,9 @@ log = logging.getLogger(__name__)
 class IndexRebuildBlocked(store.StoreBusy):
     """A rebuild failed with a cheap, positive retry witness for the maintenance job row."""
 
-    def __init__(self, retry: dict) -> None:
-        super().__init__(f"Evidence index rebuild blocked: {retry['kind']}", reason="contention")
+    def __init__(self, retry: dict, *, refusal: Optional[store.StoreBusy] = None) -> None:
+        super().__init__(f"Evidence index rebuild blocked: {retry['kind']}",
+                         reason=refusal.reason if refusal else "contention", lock_name=refusal.lock_name if refusal else None)
         self.retry = retry
 
 
@@ -409,7 +410,8 @@ def due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: b
         return True
     try:
         records = obligations.members(root, CHILD_INDEX)
-    except store.StoreError:
+    except store.StoreError as exc:
+        maintenance_jobs.observe_refusal(exc)
         return False  # the store answers later; the records stay
 
     def owed(address: str, facts: Dict[str, Any]) -> bool:
@@ -432,6 +434,7 @@ def _missing(drive: pathlib.Path) -> Optional[Dict[str, Any]]:
         with packs.open_index(drive) as conn:
             recorded = dict(conn.execute(FAULT_SQL).fetchall())
     except (OSError, sqlite3.Error, store.StoreError) as exc:
+        maintenance_jobs.observe_refusal(exc)
         return None if packs.index_owed(drive) else {"kind": "fault", "class": type(exc).__name__}
     return recorded_witness(packs.packs_dir(drive), recorded)
 
@@ -444,6 +447,7 @@ def _rebuild(drive: pathlib.Path) -> Tuple[bool, Optional[Dict[str, Any]]]:
     try:
         built = packs.ensure_index(drive) is not None
     except IndexRebuildBlocked as exc:
+        maintenance_jobs.observe_refusal(exc)
         return False, exc.retry
     except store.StoreBusy:
         raise
@@ -459,19 +463,22 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
     under each custody taken without waiting (``_child_drive``) before the first write, and a drive retired in between
     is proven absent: nothing is created where it was. A record retires when its child owes nothing or its address is
     proven to name no own child with packs; one still owed keeps what it waits for. Stop leaves the rest pending."""
-    from ouroboros import evidence_packs as packs, maintenance_jobs, obligations
+    from ouroboros import evidence_packs as packs, obligations
     from ouroboros.confined_files import real_directory
     from ouroboros.task_custody import CustodyBusy
 
     root, rebuilt = pathlib.Path(root), 0
+
     retry = (maintenance_jobs.job(root, NAME) or {}).get("retry")
     if _owes(root, retry, look=True):
         built, retry = _rebuild(root)
         rebuilt += built
         maintenance_jobs.record(root, NAME, retry=retry or None)
+    stopped = False
     for address, facts in obligations.members(root, CHILD_INDEX).items():
         if should_stop():
-            return {"state": "pending", "items": rebuilt}
+            stopped = True
+            break
         try:
             with contextlib.ExitStack() as custody:
                 drive = _child_drive(root, address, custody)
@@ -482,14 +489,17 @@ def run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
                 built, retry = _rebuild(drive) if drive is not None else (False, None)
         except CustodyBusy:
             built, retry = False, {"kind": "fault", "class": "CustodyBusy"}
-        except (OSError, store.StoreBusy):  # unknown, never absence: the record stays as it is
+        except (OSError, store.StoreBusy) as exc:  # unknown, never absence: the record stays as it is
+            maintenance_jobs.observe_refusal(exc)
             log.warning("The retained child %s could not be looked at; its index record stays", address, exc_info=True)
             continue
         rebuilt += built
-        with contextlib.suppress(store.StoreError):  # a refused write leaves the record as it was, for a later look
+        try:
             with store.open_store(root, write=True) as txn:
                 if retry is None:
                     txn.delete_row(CHILD_INDEX, address)
                 else:
                     txn.put_row(CHILD_INDEX, address, {"retry": retry} if retry else {})
-    return {"state": "done", "items": rebuilt}
+        except store.StoreError as exc:  # a refused write leaves the record for a later look
+            maintenance_jobs.observe_refusal(exc)
+    return {"state": "pending" if stopped else "done", "items": rebuilt}

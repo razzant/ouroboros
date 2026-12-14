@@ -1294,6 +1294,7 @@ def test_ended_plan_reply_with_proven_room_publishes_during_current_store_outage
     h, transport = council.h, council.transport
     _end(h)
     publish = late.publish_late_review
+    published = threading.Event()
 
     def during_outage(root, record):
         assert record["room_id"] == "1"  # the real plan organ established it before this fault
@@ -1301,10 +1302,16 @@ def test_ended_plan_reply_with_proven_room_publishes_during_current_store_outage
             def unavailable(*_args, **_kwargs):
                 raise store.StoreBusy("current.sqlite unavailable at publication")
             broken.setattr(store, "open_store", unavailable)
-            return publish(root, record)
+            result = publish(root, record)
+        published.set()
+        return result
 
-    monkeypatch.setattr(late, "publish_late_review", during_outage)
-    transport.release("m/a")
+    # Remove the fault before council teardown releases the other two seats.
+    # Concurrent patches of the same module attribute can restore each other's stub.
+    with monkeypatch.context() as seat:
+        seat.setattr(late, "publish_late_review", during_outage)
+        transport.release("m/a")
+        assert published.wait(20)
     [mark] = _until(lambda: _plan_marks(h.drive))
     assert mark["room_id"] == "1" and "Add the rollback step." in mark["text"]
     assert "Add the rollback step." in _memory_read(_ctx(h.drive, "main1", direct=True), source_ref=mark["target_ref"])

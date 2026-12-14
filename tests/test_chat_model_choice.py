@@ -747,6 +747,30 @@ def test_a_chosen_route_runs_on_auto_and_route_defaults_from_its_first_plan(room
         assert (ctx.task_route_source == "room") is presence
     assert task_model_binding({"task_metadata": {**metadata, "delegation_role": "subagent"}})[0] == "main"
 
+    # The first fit reads the full child record, with delegation_role at the top level.
+    child = {"model": SOL, "delegation_role": "subagent", "metadata": metadata}
+    child_route, _ = _context_route(child)
+    assert (child_route["model_role"], child_route["account_pin"]) == ("main", "acc-main")
+
+
+def test_a_place_following_main_keeps_its_effort_role_and_uses_mains_current_account(room):
+    from ouroboros.agent_dispatch import _initial_effort_for
+    from ouroboros.context_fit import _context_route
+
+    metadata = {"source": "presence", "model_role": "consciousness", "lead": {"source": "main"}}
+    task = {"metadata": metadata, "_presence_turn": True}
+    ctx = _ctx(metadata)
+    route_choice.bind_task_route(ctx, metadata, presence=True)
+    for main, account in ((SOL, "first"), (LUNA, "next")):
+        save_owner({**OWNER, "OUROBOROS_MODEL": main,
+                    "OUROBOROS_MODEL_CONSCIOUSNESS": "claudexor::cursor=other-model-low",
+                    "OUROBOROS_MODEL_ACCOUNTS": {"main": account, "consciousness": "own"},
+                    "OUROBOROS_EFFORT_TASK": "medium", "OUROBOROS_EFFORT_MAX": "high"})
+        route, _ = _context_route(task)
+        assert route_choice.open_route(ctx, None) == (main, False, route_choice.following("main"))
+        assert (route["model"], route["model_role"], route["account_pin"]) == (main, "main", account)
+        assert _initial_effort_for(task, "presence") == "high"
+
 
 def test_a_connected_direct_openai_route_chosen_in_a_room_runs_through_the_openai_connection(room):
     # The picker offers OpenAI only when its key lists models (owner 30.10: connected sources only); once chosen, the

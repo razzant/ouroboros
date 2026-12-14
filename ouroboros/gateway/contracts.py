@@ -862,16 +862,8 @@ class StateResponse(WorkStateFields, ComputersFields):
     served_ui: NotRequired[ServedUiState]  # this generation's main interface; absent on older cores
 
 
-from ouroboros.gateway.client_contracts import SettingsReceipt, SettingsTiming, SettingsRestartState
-
-
-class SettingsNetworkMeta(TypedDict):
-    bind_host: str
-    bind_port: int
-    lan_ip: str
-    reachability: Literal["loopback_only", "lan_reachable", "host_ip_unknown"]
-    recommended_url: str
-    warning: str
+from ouroboros.gateway.client_contracts import (
+    RetainedTier, SettingsNetworkMeta, SettingsReceipt, SettingsTiming, SettingsRestartState)
 
 
 class AvailableSubagentsSettingsMeta(TypedDict, total=False):
@@ -897,6 +889,8 @@ class SettingsMeta(SettingsNetworkMeta, SettingsTiming, total=False):  # `_meta`
     restart_state: SettingsRestartState  # Component application and source uncertainty.
     connections: list[Dict[str, Any]]  # every API connection as the picker shows it, with its opaque ``revision`` (owner_settings): {kind, name, label, builtin, enabled, configured, source, id, display, revision?}
     main_connection_choice: list[str]  # the connections an unauthored Main waits to be chosen among (server_runtime)
+    retained_tier: RetainedTier  # only while a retired global tier is kept: what a role's page fills on its route
+    role_tiers_saved: Literal[True]  # displayed map is on disk, including {}, without a retired global tier beside it
     known_spend_gaps: list[str]  # display labels of groups with unknown prices (pricing.spend_coverage), e.g. model roles, Web search or Agents
     partly_counted_spend: list[Dict[str, str]]  # {name, condition}: counted only under a price condition (the same), e.g. off_peak_usd or usd
 
@@ -1408,7 +1402,7 @@ class LogTailResponse(TypedDict, total=False):
 
 class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding/subagents/preview accepts this same draft and declarations and returns an editable actor list without saving it.
     """Setup draft and choices; subscriptionsConnected requests a live account read, and the server re-proves fresh install."""
-
+    role_tiers_if_unchanged: str  # the bootstrap's tier token: Start refuses 409 tiers_changed_elsewhere once it moved; the role map is then sent only as a choice
     subscriptionsConnected: bool
     skipSubscriptionPresets: bool
     OUROBOROS_SUBAGENTS: Dict[str, Any]

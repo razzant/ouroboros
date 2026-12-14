@@ -21,8 +21,8 @@ instructions, provider wire), never connecting. Output names missing inputs;
 `devtools._context_fit_session.measure_session` measures a retained host. SQLite uses `mode=ro&immutable=1`; ROOT
 writes are forbidden, while content-addressed blobs go to scratch so the measured context keeps the server's pointers.
 A live or unknown PID/lock, or WAL, needs `--snapshot`: no liveness probe, WAL recovered in a private copy. Changing
-inputs, stale indexes and external local skill sources are refused. Live process scanning is unavailable and adds no
-text to the measured input; this estimates a fit, not provider acceptance.
+inputs, stale indexes, unavailable current task bindings and external local skill sources are refused. Live process
+scanning is unavailable and adds no text to the measured input; this estimates a fit, not provider acceptance.
 """
 from __future__ import annotations
 
@@ -336,20 +336,49 @@ def tool_facts(registry, result, *, requested_mode, requested_count):
 def report(root, room, window, reserve, mode='max', snapshot=False, session_provider=None, caller='direct', ratio=1.0,
            dump=None):
     from devtools._context_fit_readonly import readonly_inputs, server_alive, snapshot_root
+    from ouroboros import store, store_bindings
     from ouroboros.test_environment import default_temp_parent
     root = Path(root).resolve(strict=True)
     source_root = root
     if not snapshot and server_alive(root):  # --snapshot measures a private copy and never probes liveness
         raise ValueError('The data root has a live server or uncertain admission; use --snapshot')
     with tempfile.TemporaryDirectory(prefix='context-fit-', dir=default_temp_parent()) as directory:
-        scratch = Path(directory)
+        scratch = Path(directory).resolve()
+        snapshot_pending_files = None
         if snapshot:
             copied = scratch / 'data'
             copied.mkdir()
-            snapshot_root(root, copied)
+            try:
+                snapshot_pending_files = snapshot_root(root, copied)
+            except store.StoreError as exc:
+                raise Unmeasurable(f'The source current task store is unavailable ({type(exc).__name__}); '
+                                   'use a copy with a published current store.') from exc
             root = copied
         with patch.dict(os.environ, {'OUROBOROS_DATA_DIR': str(root), 'OUROBOROS_SETTINGS_PATH': str(root / 'settings.json')}):
-            with readonly_inputs(root, source_root=source_root, scratch_root=scratch / 'observability'):
+            with (readonly_inputs(root, source_root=source_root, scratch_root=scratch / 'observability',
+                                  snapshot_pending_files=snapshot_pending_files),
+                  store_bindings.one_read()):
+                # Pin a successful strict read before display can substitute a stale or empty map.
+                require_readable = store_bindings._require_readable
+
+                def require_complete_bindings(state):
+                    require_readable(state)
+                    if state['import']:
+                        return
+                    # Before boot records 'owed', only the legacy file can tell us an import is due.
+                    try:
+                        absent = store_bindings._no_file(store_bindings.legacy_path(root))
+                    except OSError as exc:
+                        raise store.StoreError('Legacy Project binding input cannot be inspected') from exc
+                    if not absent:
+                        raise store.StoreMigrating('Legacy Project bindings have no import receipt')
+
+                try:
+                    with patch.object(store_bindings, '_require_readable', require_complete_bindings):
+                        store_bindings.projection(root)
+                except (store.StoreError, sqlite3.Error) as exc:
+                    raise Unmeasurable(f'Current task facts or Project bindings are unavailable ({type(exc).__name__}); '
+                                       'use a copy with a published current store and a completed binding import.') from exc
                 from ouroboros import context
                 from ouroboros.memory import Memory
                 from ouroboros.memory_view import view_role

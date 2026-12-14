@@ -154,9 +154,13 @@ def _emit_control_event(ctx: ToolContext, evt: Dict[str, Any]) -> str:
 def emit_child_resume(ctx: ToolContext, event: dict) -> tuple[str, str]:
     """Name one original selection; normal rounds never wait for its answer."""
     import uuid
+    from ouroboros.conversation_lease import task_handoff
+    from ouroboros.task_carrier import reader_dispatch
 
     request_id = uuid.uuid4().hex
     event = {**event, "request_id": request_id}
+    if phase := task_handoff(reader_dispatch(ctx)):
+        event["requester_phase_generation"] = phase
     status = _emit_control_event(ctx, event)
     with _SCHEDULE_EMIT_LOCK:
         requests = getattr(ctx, "_child_resumes_before_sleep", None)
@@ -164,6 +168,22 @@ def emit_child_resume(ctx: ToolContext, event: dict) -> tuple[str, str]:
             requests = ctx._child_resumes_before_sleep = {}
         requests[request_id] = (event, status)
     return request_id, status
+
+
+def child_resume_tree(ctx: ToolContext, drive_root: Path, requester: str) -> str:
+    """The tool's eligible subtree; unproved retry lineage leaves the usual direct-child access."""
+    from ouroboros.cancel_intents import _validated_single_cancel_target
+    from ouroboros.task_results import resolve_ctx_lineage
+
+    lineage = resolve_ctx_lineage(ctx, requester)
+    root = lineage["root_task_id"]
+    if lineage["is_retry_root_attempt"]:
+        try:
+            if requester == _validated_single_cancel_target(drive_root, root):
+                return root
+        except Exception:
+            log.debug("Resume subtree could not be verified for %s", requester, exc_info=True)
+    return requester
 
 
 def drain_pending_events(ctx: ToolContext, submit: Callable[[dict], None]) -> None:

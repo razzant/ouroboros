@@ -1,9 +1,9 @@
 """Current stops and cause-free Q9 selections: pure record construction, plus the one
 reading of a queue row's current control that the census and the mind's task readers share.
 
-The queue owns publication; exact grants keep their existing single-use CAS. A selection survives
-consumption, but carries no reason from the released stop. Technical refusals and writer waits are
-classified separately from decisions.
+The queue owns publication; exact grants keep their single-use CAS. Only an unhanded app-stop choice
+can keep a rollback record, never carried to the worker. A surviving selection classifies no old stop.
+Technical refusals and writer waits are separate from decisions.
 The Resume door's latest answer is kept on the task's own record, bound to the control it
 answered about (``resume_asked``): dated history, never a stop, a refusal point or a door.
 """
@@ -21,6 +21,7 @@ from ouroboros.work_stop_view import PAUSE_DISPLAY_KEYS, refusal_view, stop_view
 log = logging.getLogger(__name__)
 
 SELECTION_KEY = "_resume_selection"
+APP_STOP_LIFETIME_DETAIL = "The execution time limit was reached before the saved helper reached a worker."
 # The accepted selection an application stop interrupted (``declare_stop``), kept in that stop's recovery custody
 # and bound to its source: evidence that the work was resumed, never a dispatch carrier.
 INTERRUPTED_SELECTION = "interrupted_selection"
@@ -213,6 +214,11 @@ def merge_queue_status(current_status: str, queue_status: str, queue_task: dict 
         # A stale snapshot's locator is not the current waiting decision; fall through to the
         # ordinary requeue race, where a running mirror wins unless a typed pause marker holds it.
     if current == STATUS_RUNNING and queued == STATUS_SCHEDULED and not _budget_pause_marker(queue_task):
+        if queue_fresh and current_task and queue_task and queue_task.get("_working_recovery"):
+            held, started = queue_task.get("_attempt"), current_task.get("task_attempt")
+            if (type(held) is int and type(started) is int and 0 < started < held
+                    and current_stop(queue_task).get("door") == "app_stop"):
+                return STATUS_SCHEDULED  # a positively held successor, not the predecessor's running replica
         # A PENDING row parked under a budget-pause marker is not running, whatever a stale mirror
         # says (#1196); an ordinary PENDING row beside a ``running`` mirror is the requeue race.
         return current
@@ -223,6 +229,36 @@ def pause_marker(task: dict) -> dict:
     """A point's refusal alone is not evidence that its execution parked."""
     point = task.get("_budget_pause")
     return {key: value for key, value in point.items() if key != "refusal"} if isinstance(point, dict) else {}
+
+
+def saved_warm_sleep(pause: dict) -> bool:
+    """The retained warm sleep that needs an explicit choice after the application stops."""
+    from ouroboros.budget_pause import RAIL_MODEL_SLEEP
+
+    sleep = pause.get("sleep")
+    return (pause.get("reason") == "sleep" and pause.get("rail") == RAIL_MODEL_SLEEP
+            and pause.get("scope") == "task" and pause.get("exact_continuation") is True
+            and pause.get("auto_resume") is False and isinstance(sleep, dict)
+            and sleep.get("mode") == "warm" and bool(sleep.get("sleep_id")))
+
+
+def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
+    """Only this root's saved child work or retained warm sleep can take the app-stop selection path."""
+    hold = hold_fact(task) or {}
+    if not (task and task.get("id") and task["id"] != root_id and task.get("root_task_id") == root_id
+            and hold.get("root_task_id") == root_id and record_policy(hold)["release"] == "resume"
+            and not task.get("_owner_hold")):
+        return False
+    pause = pause_marker(task)
+    if hold.get("reason") == "saved_work_hold":
+        return hold.get("door") == "app_stop" and not pause
+    return (hold.get("reason") == "saved_sleep_recovery" and hold.get("door") in (None, "app_stop")
+            and saved_warm_sleep(pause) and not continuation_refusal(task))
+
+
+def deadline_yields_to_pause(stop: dict) -> bool:
+    """A pending expiry yields to a Pause or its lifted fence, never to a member still under the fence."""
+    return stop.get("cause") == "pause" or stop.get("reason") == "root_fence_lifted_pending_selection"
 
 
 def current_stop(task: dict | None, fences: dict | None = None) -> dict:
@@ -612,7 +648,7 @@ def task_current_stop(drive_root: Any, snapshot: dict, task_id: str) -> dict:
     (a sleep, earlier writers settling: waits are not stops). Otherwise ``state`` is ``held`` (a stop keeps
     it from running), ``pausing`` (a stop settles it while it still runs) or ``unknown`` (a fact the reading
     needs is unreadable: neither held nor runnable). ``release`` says who may release it: ``mind`` (a
-    Resume request, which still checks money, Stop, time and the root's grant), ``owner`` or ``none``. The
+    Resume request, which still checks money, Stop, time and the root's authority), ``owner`` or ``none``. The
     request door belongs to the reader (``stop_for_reader``). A stop read from a stale queue snapshot says
     so (``queue_freshness``) and offers no door: the row may already have changed. When the root's resume
     basis cannot be read, the stop stands as read and says so (``resume_basis: unreadable``): its identity
@@ -650,15 +686,41 @@ def task_current_stop(drive_root: Any, snapshot: dict, task_id: str) -> dict:
     tree = _tree_basis(drive_root, task)
     from ouroboros.parked_deadline import expired_park
     expired = not live and expired_park(task)  # warm or queued, bound or held: Resume refuses past it
+    fresh = queue_snapshot_observation(snapshot)["fresh"]
+    retry = (_app_stop_reader_dispatch(snapshot, task, tree)
+             if fresh and not live and not expired and not running and stop.get("scope") == "member"
+             and stop.get("cause") == "app_stop" else "")
     return {"state": "pausing" if live else "held",
             "cause": stop.get("cause") or ("refusal" if view.get("refusal") else "unknown"),
             "scope": stop.get("scope") or "member", "code": reason.get("code"), "text": reason.get("text"),
             "release": "owner" if view.get("release") == "owner" else "mind" if view.get("resumable") else "none",
             **({"deadline_expired": True, "release": "none"} if expired else {}),
             **{key: reason[key] for key in ("since", "by") if reason.get(key)},
-            **({} if queue_snapshot_observation(snapshot)["fresh"] else {"queue_freshness": "stale"}),
+            **({} if fresh else {"queue_freshness": "stale"}),
             **({} if tree is not None else {"resume_basis": "unreadable"}),
+            **({"retry_request_dispatch": retry} if retry else {}),
             "identity": _stop_identity(task, stop, tree)}
+
+
+def _app_stop_reader_dispatch(snapshot: dict, task: dict, tree: dict | None) -> str:
+    """An observation key for the live root retry's wait hint; does not authorize a Resume."""
+    actor, root_id = (tree or {}).get("actor_id"), task.get("root_task_id")
+    if not actor or actor == root_id:
+        return ""
+    from ouroboros.conversation_lease import task_handoff
+    from supervisor.worker_owner_wait import child_resume_dispatch_matches
+
+    if not app_stop_child_hold(task, root_id):
+        return ""
+    meta = next((row for row in snapshot.get("running") or () if isinstance(row, dict) and row.get("id") == actor), {})
+    phase = task_handoff(meta.get("task"))
+    if not child_resume_dispatch_matches({**meta, "phase_generation": phase}, phase):
+        return ""
+    return _resume_reader_key(actor, phase)
+
+
+def _resume_reader_key(task_id: str, phase: str) -> str:
+    return hashlib.sha256(f"{task_id}:{phase}".encode()).hexdigest()[:16]
 
 
 def door_holders(task: dict) -> set:
@@ -667,16 +729,23 @@ def door_holders(task: dict) -> set:
     return {str(task.get(key) or "") for key in ("root_task_id", "parent_task_id")} - {"", task_id}
 
 
-def stop_for_reader(stop: dict, task: dict, reader_id: str) -> dict:
+def stop_for_reader(stop: dict, task: dict, reader_id: str, *, reader_dispatch: dict | None = None) -> dict:
     """``current_stop`` as one reader may act on it: a held member stop the mind may release names its
-    request door, ``resume_child_task``, for its ``door_holders`` only. The door is a request: the supervisor
-    grants or refuses it through the owner's Resume seam."""
+    request door, ``resume_child_task``, for its parent/root or the root retry holding its dispatch copy
+    after an app stop. The hint grants nothing; the supervisor rechecks the request."""
     if not isinstance(stop, dict) or not stop:
         return {}
-    if (stop.get("state") == "held" and stop.get("scope") == "member" and stop.get("release") == "mind"
-            and not stop.get("queue_freshness") and str(reader_id or "") in door_holders(task)):
-        return {**stop, "door": "resume_child_task"}
-    return dict(stop)
+    stop = dict(stop)
+    retry_key = stop.pop("retry_request_dispatch", "")
+    if (reader_id and stop.get("state") == "held" and stop.get("scope") == "member" and stop.get("release") == "mind"
+            and not stop.get("queue_freshness")):
+        if str(reader_id or "") in door_holders(task):
+            return {**stop, "door": "resume_child_task"}
+        from ouroboros.conversation_lease import task_handoff
+        if (retry_key and (phase := task_handoff(reader_dispatch)) and reader_dispatch.get("id") == reader_id
+                and retry_key == _resume_reader_key(reader_id, phase)):
+            return {**stop, "door": "resume_child_task"}
+    return stop
 
 
 def release_refusal(stop: dict | None, actor: dict | None) -> dict | None:
@@ -912,9 +981,10 @@ def acceptable_unknown(blockers) -> list:
 
 
 def unsafe_replay_response(observation: dict) -> dict:
-    """Keep the admission error and action; say which of its checks refused this attempt."""
+    """Keep the no-replay action; a positively refused handoff can name its exact cause."""
     basis = observation.get("refusal_basis")
-    return {"ok": False, "error": observation["unsafe_error"], "action": "cancel_or_new_run",
+    error = basis if basis == "lifetime_exhausted" else observation["unsafe_error"]
+    return {"ok": False, "error": error, "action": "cancel_or_new_run",
             **({"refusal_basis": basis} if basis else {})}
 
 
@@ -944,7 +1014,15 @@ def resume_outcome(outcome: dict) -> dict:
                "selection_authority_unavailable": "The current stop or permission to resume could not be verified. Try again later.",
                "update_in_progress": "An update is in progress; press Resume after the restart.",
                "root_still_paused": STOP_TEXT["awaiting_selection"],
-               "root_resume_grant_missing": STOP_TEXT["awaiting_selection"], **RESUME_REFUSAL_WORDS}
+               "root_resume_grant_missing": "The helper is still paused.",
+               "child_resume_request_stale": "This Resume request is no longer current. The helper was not resumed.",
+               **RESUME_REFUSAL_WORDS}
+    if error == outcome.get("refusal_basis") == "lifetime_exhausted":
+        phrases[error] = APP_STOP_LIFETIME_DETAIL
+    if error == "root_resume_grant_missing":
+        phrases[error] += {"resume_root_first": " Use Resume on the main task first.",
+                           "resume_child_directly": " Use Resume on the helper's card if it is available."}.get(
+            outcome.get("action"), "")
     if error in {"billing_authority_unavailable", "billing_authority_unreadable", "control_authority_unreadable"} and (
             cause := authority_wait_text(outcome.get("cause"))):
         phrases[error] = cause

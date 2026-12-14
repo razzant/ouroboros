@@ -180,24 +180,18 @@ def test_bytes_equal_operands_are_the_exact_declared_names(tmp_path, monkeypatch
     (work / a_name).write_bytes(b"payload")
     (work / b_name).write_bytes(b"payload")
 
-    equal, detail = _compare_files_bytes_equal(ctx, [a_name, b_name], work, use_executor=False)
-    assert equal is True and a_name in detail and b_name in detail
+    equal, detail, cause = _compare_files_bytes_equal(ctx, [a_name, b_name], work, use_executor=False)
+    assert equal is True and a_name in detail and b_name in detail and cause is None
 
     seen: list = []
 
-    class _Res:
-        def __init__(self, rc):
-            self.returncode = rc
-            self.stdout = ""
-            self.stderr = ""
-
     def fake_execute(_ctx, cmd, _cwd, _timeout, **_kwargs):
         seen.append(cmd)
-        return _Res(0 if cmd[-2:] == [a_name, b_name] else 2)
+        return workspace_executor.ExecutorResult(0 if cmd[-2:] == [a_name, b_name] else 2, operation_outcome="completed")
 
     monkeypatch.setattr(workspace_executor, "execute", fake_execute)
-    equal2, detail2 = _compare_files_bytes_equal(ctx, [a_name, b_name], work, use_executor=True)
-    assert seen == [["cmp", "--", a_name, b_name]] and equal2 is True and "(executor cmp)" in detail2
+    equal2, detail2, cause = _compare_files_bytes_equal(ctx, [a_name, b_name], work, use_executor=True)
+    assert seen == [["cmp", "--", a_name, b_name]] and equal2 is True and "(executor cmp)" in detail2 and cause is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no spaces-only names")
@@ -235,30 +229,98 @@ def test_probe_flags_deleted_artifact_host(tmp_path):
     assert all(e["check_surface"] == "host" for e in lifecycle)
 
 
-def test_probe_executor_branch_records_present_artifact_as_present(tmp_path, monkeypatch):
-    """capinv-447 D7: the executor probe coerced returncode with `or 1`, so rc=0
-    (artifact EXISTS in-container) still read as 1 — every declared artifact on a
-    healthy executor run was recorded exists_after=false and pushed into
-    artifacts_missing_after, reaching the durable receipt and the acceptance
-    reviewer. rc=0 must mean present; rc!=0 must still mean missing."""
+def test_probe_executor_records_only_confirmed_presence_or_absence(tmp_path, monkeypatch):
     import ouroboros.workspace_executor as workspace_executor
 
-    class _Res:
-        def __init__(self, rc):
-            self.returncode = rc
+    result = workspace_executor.ExecutorResult
+    responses = {
+        "kept.txt": result(0, operation_outcome="completed"),
+        "out.so": result(1, operation_outcome="completed"),
+        "shell-error.txt": result(2, operation_outcome="completed"),
+        "cli-zero.txt": result(0, operation_outcome="unknown"),
+        "cli-one.txt": result(1, operation_outcome="unknown"),
+    }
+    probes = []
 
-    def fake_execute(_ctx, cmd, _cwd, _timeout, **_kwargs):
-        # `test -e "$1"` receives the probed path as the last argv element.
-        return _Res(0 if cmd[-1] == "kept.txt" else 1)
+    def fake_execute(_ctx, cmd, cwd, timeout, *, stop=None):
+        assert stop is None  # ordinary pooled work uses process custody, not a turn reader
+        probes.append((cmd, cwd, timeout))
+        return responses[cmd[-1]]
 
-    monkeypatch.setattr(workspace_executor, "execute", fake_execute)
     ctx, work = _ctx(tmp_path)
-    lifecycle, missing = _probe_artifact_lifecycle(ctx, ["kept.txt", "out.so"], work, use_executor=True)
-    by = {e["path"]: e for e in lifecycle}
-    assert by["kept.txt"]["exists_after"] is True  # was inverted to False before the fix
-    assert by["out.so"]["exists_after"] is False
+    from types import SimpleNamespace
+
+    ctx.model_wait_context = SimpleNamespace(worker_slot_held=True)
+    monkeypatch.setattr("supervisor.owner_stop.in_process_stop_now", lambda _ctx: pytest.fail("pooled Stop poll"))
+    monkeypatch.setattr(workspace_executor, "execute", fake_execute)
+    lifecycle, missing = _probe_artifact_lifecycle(ctx, list(responses), work, use_executor=True)
+    assert lifecycle == [
+        {"path": "kept.txt", "exists_after": True, "check_surface": "executor"},
+        {"path": "out.so", "exists_after": False, "check_surface": "executor"},
+        *({"path": path, "exists_after": None, "check_surface": "unavailable"} for path in list(responses)[2:]),
+    ]
     assert missing == ["out.so"]
-    assert all(e["check_surface"] == "executor" for e in lifecycle)
+    assert probes == [(["sh", "-c", 'test -e "$1"', "_", path], work, 30) for path in responses]
+
+
+@pytest.mark.parametrize("comparison,probes,kept", [
+    pytest.param("timeout", [], [], id="stop-before-first-after-cmp-timeout"),
+    pytest.param("not_started", ["a.bin"], [], id="stop-during-first-after-cmp-refusal"),
+    pytest.param("equal", ["a.bin", "b.bin"], ["a.bin"], id="stop-during-second-after-cmp-success"),
+])
+def test_executor_probe_stop_keeps_primary_and_comparison_receipt(tmp_path, monkeypatch, comparison, probes, kept):
+    import subprocess
+    from types import SimpleNamespace
+
+    from ouroboros.outcomes import read_verification_receipts
+    from ouroboros.tools.shell_process import CommandStopped
+    from ouroboros.tools.verify import _verify_and_record
+    from ouroboros.workspace_executor import ExecutorResult
+
+    ctx, work = _ctx(tmp_path)
+    ctx.model_wait_context = SimpleNamespace(worker_slot_held=False)
+    paths, seen = ["a.bin", "b.bin"], []
+    stopped = False
+
+    def execute(_ctx, cmd, _cwd, timeout, *, stop=None, **_kwargs):
+        nonlocal stopped
+        if cmd[0] == "fixture-check":
+            return ExecutorResult(0, "primary output", operation_outcome="completed")
+        if cmd[0] == "cmp":
+            if comparison == "timeout":
+                stopped = True
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if comparison == "not_started":
+                refusal = FileNotFoundError("fixture cmp")
+                refusal.process_not_started = True
+                raise refusal
+            return ExecutorResult(0, operation_outcome="completed")
+        seen.append(cmd[-1])
+        assert stop is not None and stop() is None
+        if cmd[-1] in kept:
+            return ExecutorResult(0, operation_outcome="completed")
+        stopped = True
+        assert stop() is True
+        stopped = False  # the reader may no longer show the intent; the observed Stop still ends this probe batch
+        raise CommandStopped(cmd, "", "", exit_observed=False)
+
+    monkeypatch.setattr("supervisor.owner_stop.in_process_stop_now", lambda _ctx: True if stopped else None)
+    monkeypatch.setattr("ouroboros.tools.shell._executor_can_run_cwd", lambda *_a, **_k: True)
+    monkeypatch.setattr("ouroboros.workspace_executor.execute", execute)
+    for path in paths:
+        (work / path).write_bytes(b"fixture")
+    result = _verify_and_record(ctx, contract_kind="explicit_command", check=["fixture-check"],
+                                expected_match="bytes_equal", artifact_paths=paths)
+    [receipt] = read_verification_receipts(ctx.drive_root, ctx.task_id)
+    passed = comparison == "equal"
+    assert seen == probes
+    assert "primary output" in result and receipt["returncode"] == 0
+    assert receipt["status"] == ("pass" if passed else "fail") and receipt["matched"] is (True if passed else None)
+    assert receipt.get("comparison_cause") == (None if passed else comparison)
+    assert receipt["artifact_lifecycle"] == [
+        {"path": path, "exists_after": True if path in kept else None,
+         "check_surface": "executor" if path in kept else "unavailable"} for path in paths]
+    assert not {"artifacts_missing_after", "check_unconfirmed", "timed_out", "signal"}.intersection(receipt)
 
 
 def test_probe_traversal_is_unavailable_not_probed(tmp_path):

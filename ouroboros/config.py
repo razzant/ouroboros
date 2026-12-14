@@ -13,7 +13,7 @@ import pathlib
 import re
 import sys
 import time
-from typing import Any, Callable, Optional, Sequence  # noqa: F401
+from typing import Any, Callable, Mapping, Optional, Sequence  # noqa: F401
 
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,
@@ -84,6 +84,7 @@ from ouroboros.review_model_routes import (
 from ouroboros.runtime_limits import (
     ARTIFACT_COMPRESSION_TIMEOUT_SEC, EXTERNAL_PLATFORM_UPDATE_TIMEOUT_SEC, WORKER_SPAWN_GRACE_SEC,  # noqa: F401
     GIT_READ_CAPTURE_TIMEOUT_SEC,  # noqa: F401
+    VERIFICATION_CMP_TIMEOUT_SEC,  # noqa: F401
     WORKER_READY_WINDOW_SEC,  # noqa: F401
     WORKER_READY_MAX_ATTEMPTS, WORKER_READY_CEILING_SEC,  # noqa: F401
     CHILD_RESUME_CONFIRM_WAIT_SEC,  # noqa: F401
@@ -561,21 +562,38 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
             prepared[GITHUB_LOCAL_REVISION] = stored[GITHUB_LOCAL_REVISION]
             if "GITHUB_REPO" not in authored and not stored.get("GITHUB_REPO"):
                 prepared["GITHUB_REPO"] = ""
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, retained_processing_pair
+    tiers, as_read = MODEL_PROCESSING_PREFERENCES_KEY, {}
+    map_chosen = tiers in authored or tiers in unset
+    chat_tier_chosen = "OUROBOROS_MAIN_CHAT_PROCESSING" in authored
+    if isinstance(stored, dict) and PROCESSING_PREFERENCE_KEY in stored:  # as its reader reads it, our mirrors aside
+        with _settings_integrity.settings_read_environ(_settings_integrity.skill_environ()):
+            as_read = settings_of_document(stored, present=True)
+        retained = retained_processing_pair(stored)
+        # A lower writer naming nothing can replace a retained source by changing the map from the read.
+        if not map_chosen and retained and not authored and tiers in prepared:
+            map_chosen = normalize_model_role_options(tiers, prepared[tiers])[1] != as_read[tiers]
+        if map_chosen:
+            prepared.pop(PROCESSING_PREFERENCE_KEY, None)
+        elif retained:  # the map as read (its launch roles, the old tier's fill) is no choice of this write
+            prepared.pop(tiers, None)
+            prepared[PROCESSING_PREFERENCE_KEY] = stored[PROCESSING_PREFERENCE_KEY]
     _guard_context_mode_lowering(prepared, allow_context_lowering=allow_context_lowering)
     _guard_safety_mode_lowering(prepared, allow_safety_lowering=allow_safety_lowering)
     from ouroboros import remote_recipients  # what goes to a server engine needs the owner's answer on this write
     remote_recipients.judge_settings_write(stored if isinstance(stored, dict) else None, prepared, unset=unset, authority=(
         allow_safety_lowering or runtime_mode_at_least(get_runtime_mode(), "cyber_pro")))  # the checker guard's own
-    _guard_safety_configuration(prepared, owner_write=allow_safety_lowering)
+    _guard_safety_configuration(prepared, stored=stored, owner_write=allow_safety_lowering, unset=unset)
     if runtime_mode_at_least(get_runtime_mode(), "cyber_pro") and prepared.get("OUROBOROS_CONTEXT_MODE") == "low":
         # Cyber may author Low. Keep that explicit choice distinct from retired auto-Low.
         prepared["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = "false"
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in prepared:
             prepared[key] = normalize_model_role_options(key, prepared[key])[1]
-    if isinstance(stored, dict) and "OUROBOROS_PROCESSING_PREFERENCE" in stored:
+    if as_read:
         from ouroboros.model_slots import carry_env_slot_processing_migration
-        carry_env_slot_processing_migration(prepared, stored, settings_of_document(stored, present=True))
+        carry_env_slot_processing_migration(prepared, stored, as_read,
+                                           map_chosen=map_chosen, chat_tier_chosen=chat_tier_chosen)
     from ouroboros import remote_placement
     remote_placement.carry_legacy_computers(prepared, stored if isinstance(stored, dict) else None)  # beside the roster
     prepared = strip_masked_secrets(prepared, known_setting_keys=SETTINGS_DEFAULTS)
@@ -583,6 +601,7 @@ def prepare_settings_for_persist(settings: dict, *, authored_keys: Sequence[str]
         judge(prepared)
     from ouroboros.composer_cognition import preserve_project_cognition
     preserve_project_cognition(prepared, SETTINGS_PATH, saved=stored or {},
+                               tier_chosen=map_chosen or (chat_tier_chosen and not prepared.get("OUROBOROS_MAIN_CHAT_PROCESSING")),
                                data_dir=drive_root if drive_root is not None else DATA_DIR)
     return prepared
 
@@ -874,10 +893,13 @@ def normalize_settings_raw(raw: dict) -> dict:
     if _passes != 1 and "OUROBOROS_REVIEW_MAX_CYCLES" not in loaded:
         loaded["OUROBOROS_REVIEW_MAX_CYCLES"] = str(max(0, _passes) + 1)
     loaded.pop("OUROBOROS_REVIEW_ENFORCEMENT", None)  # value-aware notice: upgrade_notices.review_enforcement_notice
-    from ouroboros.model_slots import migrate_retired_processing_preference
+    from ouroboros.model_slots import (PROCESSING_PREFERENCE_KEY, migrate_retired_processing_preference,
+                                       retained_processing_pair)
     from ouroboros.review_pool_migration import apply_at_read_seam
     _retained = apply_at_read_seam(loaded)  # the lanes become reviewer rows BEFORE the purge
     migrate_retired_processing_preference(loaded)  # valid legacy global tier migrates BEFORE the purge
+    if retained_processing_pair(loaded):  # no saved role map: its reader fills after the launch map
+        _retained = (*_retained, PROCESSING_PREFERENCE_KEY)
     dropped = tuple(key for key in RETIRED_SETTING_KEYS if key in loaded and key not in _retained)
     for _retired in dropped:
         loaded.pop(_retired, None)
@@ -952,13 +974,16 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     ``sources_out`` (given) receives each key the read took from that environment with a text naming a value of its
     type (no fallback stood in: ``_coerce_setting_value``), mapped to the value it read, normalized and before the
     deployment policy's overlay, which is a constraint on the operator's choice and never the choice itself."""
-    from ouroboros.model_slots import apply_retired_processing_for_env_slots
+    from ouroboros.model_slots import (PROCESSING_PREFERENCE_KEY, apply_retired_processing_for_env_slots,
+                                       fill_retained_processing, retained_processing_pair)
     from ouroboros.review_pool_migration import apply_at_read_seam, environment_overridable_keys
     from ouroboros.server_runtime import SAVED_MODEL_ROLE_KEYS, authored_model_slots, local_fallback_only, propose_unauthored_model_slots
     loaded = normalize_settings_raw(raw) if isinstance(raw, dict) else {}
     settings = defaults_for_settings_document(present)
     settings.update(loaded)
     settings.pop(GITHUB_LOCAL_REVISION, None)  # metadata of the saved choice, never a control or receipt row
+    legacy = retained_processing_pair(loaded)  # the document's to keep: no reader serves the retired key itself
+    settings.pop(PROCESSING_PREFERENCE_KEY, None)
     env_wins = environment_overridable_keys(raw)  # a seam default for an ABSENT key is not the owner's value
     env_authored, echo = set(), _settings_integrity.projected_proposals(environ := _settings_integrity.read_environ())
     # Without a readable *existing* document, keep the caps in force in the environment, mirrors included.
@@ -988,11 +1013,44 @@ def settings_of_document(raw: Any, *, present: bool = True, sources_out: Optiona
     # Unauthored slots and the never-configured catalog follow the configured access; a local-only Fallback names its lane.
     propose_unauthored_model_slots(settings, authored_model_slots(loaded) | env_authored)
     settings.update(local_fallback_only(loaded, settings))
-    apply_retired_processing_for_env_slots(settings, raw, env_authored)
+    if legacy:  # the old tier where the launch map sets none, on the routes as proposed
+        fill_retained_processing(settings, legacy)
+    else:
+        apply_retired_processing_for_env_slots(settings, raw, env_authored)
     apply_at_read_seam(settings, merged=True)
     if sources_out is not None:
         sources_out.update({key: settings.get(key) for key in sources_out})
     return _deployment_policy.effective_settings(settings)
+
+
+def retained_tier_fact(document: Any) -> dict:
+    """``{"tier", "launch"}``: the retired global tier a document keeps (``model_slots.retained_processing_pair``) and
+    the launch map its reader fills it after, so an editor shows the fill on routes it has not saved; {} without one.
+    Web search, a route no role editor changes, holds its fill in ``launch`` as its own: a tier chosen there keeps it."""
+    from ouroboros.model_slots import PROCESSING_PREFERENCE_KEY, fill_retained_processing, retained_processing_pair
+
+    loaded = normalize_settings_raw(document) if isinstance(document, dict) else {}
+    if not (legacy := retained_processing_pair(loaded)):
+        return {}
+    with _settings_integrity.settings_read_environ(_settings_integrity.skill_environ()):
+        launch = settings_of_document({key: value for key, value in loaded.items() if key != PROCESSING_PREFERENCE_KEY})
+    key = MODEL_PROCESSING_PREFERENCES_KEY
+    fill_retained_processing(filled := dict(launch), legacy)
+    tiers = normalize_model_role_options(key, launch.get(key))[0]
+    if search := normalize_model_role_options(key, filled.get(key))[0].get("websearch"):
+        tiers["websearch"] = search
+    return {"tier": legacy, "launch": tiers}
+
+
+def tier_edit_facts(document: Mapping[str, Any], effective: Mapping[str, Any], *, retained: Optional[dict] = None) -> list:
+    """Settings and Start bind the normalized saved map, the retained tier's pre-fill inputs and the map in force.
+
+    With a saved map the old global key is migration input, not an editable source: a route moving its fill still
+    changes the effective map, but merely cleaning the retired key need not change any fact here.
+    """
+    key = MODEL_PROCESSING_PREFERENCES_KEY
+    return [document.get(key), retained_tier_fact(document) if retained is None else retained,
+            normalize_model_role_options(key, effective.get(key))[0]]
 
 
 def save_settings(

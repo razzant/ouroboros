@@ -167,42 +167,91 @@ def _deadline_launch_claim(stored: dict) -> dict:
                                         "admitted_dispatch", "admitted_dispatch_attempt") if key in stored}
 
 
-def _retain_unsubmitted_deadline(task: dict, before: dict) -> None:
-    """Q + launch_admission caller ONLY, after its claim and before any put.
+def deadline_marker(task: dict) -> Optional[dict]:
+    marker = task.get("_terminalization_retry")
+    return marker if isinstance(marker, dict) and marker.get("trigger") == REASON_DEADLINE else None
+
+
+def _retain_unsubmitted_deadline(task: dict, before: dict, *, unmirrored: bool = False) -> bool:
+    """Under Q, from the launch owner before put or its witness after claim release.
 
     Preserve this working successor's known non-handoff on the existing retry
     marker. Its monotonic possible claim stays intact; another owner or source
     cannot inherit the fact. Unknown remote effects/cost are still unknown.
+    With no RUNNING mirror, the reaper reads back the expected claim. If the
+    write did not answer, only its unchanged predecessor can use the old grant.
+    Lending to an existing deadline owner supplies evidence, not a new decision.
     """
-    import copy
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import execution_owner_record
     from supervisor import workers
 
     q, task_id = _queue(), str(task.get("id") or "")
     root = pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT)
-    stored = load_task_result(root, task_id, strict=True) or {}
     attempt = before["task_attempt"]
-    owner = execution_owner_record(root, task, "pooled")
+    marker = deadline_marker(task)
+    if ((task.get("_terminalization_retry") and marker is None) or before["task_id"] != task_id
+            or not before.get("dispatch_mark") or task.get("_attempt") != attempt
+            or _pending_continuation(task) != "_working_recovery"
+            or task.get("_working_recovery") != before["source"]):
+        return False
     claimed = {**before["claim"], "admitted_dispatch": "possible", "admitted_dispatch_attempt": attempt}
-    mirrored = {**claimed, "status": "running", "task_attempt": attempt, "execution_owner": owner}
-    claim = _deadline_launch_claim(stored)
-    if (task.get("_terminalization_retry") or before["task_id"] != task_id
-            or task.get("_attempt") != attempt or _pending_continuation(task) != "_working_recovery"
-            or task.get("_working_recovery") != before["source"]
-            or claim not in (claimed, mirrored)):
-        return
+    if unmirrored:
+        data_root, claim = before["data_root"], claimed
+    else:
+        data_root = str(root.resolve())
+        stored = load_task_result(root, task_id, strict=True) or {}
+        if before.get("dispatch_mark") != stored.get("admitted_dispatch_mark"):
+            return False
+        claim = _deadline_launch_claim(stored)
+        owner = execution_owner_record(root, task, "pooled")
+        if claim not in (claimed, {**claimed, "status": "running", "task_attempt": attempt, "execution_owner": owner}):
+            return False
+    from supervisor.queue_publication import mark_dirty_locked
+
+    proof = {"task_id": task_id, "task_attempt": attempt, "source": before["source"],
+             "data_root": data_root, "claim": claim, "dispatch_mark": before["dispatch_mark"]}
+    if unmirrored and "prior_mark" in before:
+        proof["prior"] = {**before["claim"], "admitted_dispatch_mark": before["prior_mark"]}
+    if marker is not None:
+        if "unsubmitted_launch" in marker:
+            return marker["unsubmitted_launch"] == proof
+        marker["unsubmitted_launch"] = proof  # its queued job owns this exact marker
+        mark_dirty_locked("pending_deadline_unsubmitted")
+        return True
     retry = workers._make_terminalization_retry_task(
         task, task_id, status="failed", trigger=REASON_DEADLINE,
         reason="The explicit task deadline elapsed before worker dispatch.")
-    retry["_terminalization_retry"]["unsubmitted_launch"] = copy.deepcopy({
-        "task_id": task_id, "task_attempt": attempt, "data_root": str(root.resolve()),
-        "source": before["source"], "claim": claim,
-    })
-    if pending_deadline_expirable(retry):
-        task.update(retry)
+    retry["_terminalization_retry"]["unsubmitted_launch"] = proof
+    from ouroboros.store import acquisition_budget
+
+    # Proof of no put does not select a work item. A new expiry must pass the
+    # same control and continuation checks as any other pending deadline.
+    with acquisition_budget(0):
+        if not pending_deadline_expirable(retry):
+            return False
+    task.update(retry)
+    if unmirrored:  # the next timeout pass submits it after the slot is released
+        mark_dirty_locked("pending_deadline_unsubmitted")
+    else:
         q.persist_queue_snapshot(reason="pending_deadline_unsubmitted")
         _queue_pending_deadline(task)
+    return True
+
+
+def _yield_deadline_to_pause(task: dict, stored: dict) -> None:
+    """Under Q, release a working recovery's uncommitted expiry to a newer park."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
+    from ouroboros.work_stop import current_stop, deadline_yields_to_pause, pause_marker
+    from supervisor.queue_publication import mark_dirty_locked
+
+    if (not stored.get("status") or stored["status"] in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
+            or _pending_continuation(task) != "_working_recovery" or pause_marker(task).get("exact_continuation")):
+        return  # already-written terminal delivery and other custodians keep their marker
+    stop = current_stop(task, {"budget": _queue().BUDGET_ROOT_FENCES})
+    if deadline_yields_to_pause(stop):
+        task.pop("_terminalization_retry")
+        mark_dirty_locked("pending_deadline_yielded_to_pause")
 
 
 def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, why: Optional[list] = None) -> bool:
@@ -265,18 +314,24 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, wh
             if (stored.get("_owner_hold") or stored.get("admission_outcome") == "never_admitted"
                     or stored.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}):
                 return False
-            if unsubmitted is not None and not (
-                    isinstance(unsubmitted, dict) and marker.get("trigger") == REASON_DEADLINE
-                    and selected == "_working_recovery" and unsubmitted.get("task_id") == task_id
-                    and stored.get("task_id") == task_id and type(task.get("_attempt")) is int
-                    and type(unsubmitted.get("task_attempt")) is int
-                    and task["_attempt"] == unsubmitted.get("task_attempt")
-                    and type(stored.get("admitted_dispatch_attempt")) is int
-                    and stored["admitted_dispatch_attempt"] == task["_attempt"]
-                    and unsubmitted.get("data_root") == str(result_root.resolve())
-                    and unsubmitted.get("source") == task[selected]
-                    and unsubmitted.get("claim") == _deadline_launch_claim(stored)):
-                return False
+            matched_launch = False
+            if unsubmitted is not None:
+                if not (isinstance(unsubmitted, dict) and marker.get("trigger") == REASON_DEADLINE
+                        and selected == "_working_recovery" and unsubmitted.get("task_id") == task_id
+                        and stored.get("task_id") == task_id and type(task.get("_attempt")) is int
+                        and type(unsubmitted.get("task_attempt")) is int
+                        and task["_attempt"] == unsubmitted.get("task_attempt")
+                        and unsubmitted.get("data_root") == str(result_root.resolve())
+                        and unsubmitted.get("source") == task[selected]):
+                    return False
+                claim = _deadline_launch_claim(stored)
+                mark = stored.get("admitted_dispatch_mark")
+                matched_launch = (type(stored.get("admitted_dispatch_attempt")) is int
+                                  and stored["admitted_dispatch_attempt"] == task["_attempt"]
+                                  and unsubmitted.get("dispatch_mark", mark) == mark
+                                  and unsubmitted.get("claim") == claim)
+                if not matched_launch and unsubmitted.get("prior") != {**claim, "admitted_dispatch_mark": mark}:
+                    return False
             if selected:
                 from ouroboros.budget_pause import load_budget_pause
                 from ouroboros.owner_wait import restore_owner_wait_allowed
@@ -296,7 +351,7 @@ def pending_deadline_expirable(task: Dict[str, Any], *, strict: bool = False, wh
                 if selected == "_working_recovery" and task[selected].get("pending_rolling_sha256"):
                     return False  # its archive duty still owes this source's decision: no payload read under Q, no launch
                 if selected == "_working_recovery":
-                    return (bool(_working_source(task, result_root)) if unsubmitted is not None
+                    return (bool(_working_source(task, result_root)) if matched_launch
                             else _working_resume_granted(task, result_root, existing=stored))
                 return assisted_resume_authorizes(task, stored)
             from supervisor.schedule_occurrence import _occurrence_of, first_dispatch_unsent, own_receipt
@@ -338,6 +393,8 @@ def _expire_pending_deadlines_locked(workers: Any, now: float) -> float:
     Returns the next instant a queued row's deadline falls due, never later than
     the body's cadence from ``now``.
     """
+    from supervisor.worker_assignment import _LAUNCH_CLAIM, _lend_unsubmitted_deadline
+
     changed, expired = False, []
     next_due = now + BODY_MAINTENANCE_INTERVAL_SEC
     for task in _queue().PENDING:
@@ -353,6 +410,9 @@ def _expire_pending_deadlines_locked(workers: Any, now: float) -> float:
             next_due = min(next_due, deadline)
         if not deadline or now < deadline:
             continue
+        if not task.get(_LAUNCH_CLAIM) and _lend_unsubmitted_deadline(task):
+            expired.append(task)
+            continue  # a lost slot need not be replaced just to settle this deadline
         if not pending_deadline_expirable(task):
             from supervisor.expired_park_close import observe_due_child
             from supervisor.queue_transitions import budget_pause_fact
@@ -418,17 +478,20 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
     A live owner, an active Stop (task or retry root) and an already saved
     terminal result each win; the row stays in custody on any failure.
     """
+    from contextlib import nullcontext
     from ouroboros.cancel_intents import (
         _validated_retry_root_cancel_key, active_intents, cancellation_projection_lock,
     )
     from ouroboros.outcomes import EXECUTION_INFRA_FAILED, terminal_outcome_axes
+    from ouroboros.owner_pause import launch_lock
+    from ouroboros.store import acquisition_budget
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result, write_task_result
     from supervisor import workers
-    from supervisor.worker_assignment import _direct_actor_still_registered
+    from supervisor.worker_assignment import _LAUNCH_CLAIM, _direct_actor_still_registered
 
     q, task_id, marker = _queue(), str(task.get("id") or ""), task.get("_terminalization_retry")
     with q._queue_lock:
-        if not task_id or task_id in q.RUNNING or any(
+        if not task_id or task.get(_LAUNCH_CLAIM) or task_id in q.RUNNING or any(
                 worker.busy_task_id == task_id for worker in workers.WORKERS.values()):
             return False
     if task.get("_is_direct_chat") and _direct_actor_still_registered(task_id):
@@ -436,9 +499,13 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
     try:
         # Do not recreate a held row's lost receipt as fresh scheduled authority.
         if not pending_deadline_expirable(task):
-            existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
-            if existing.get("status") not in _TRULY_TERMINAL_STATUSES:
-                return False
+            with q._queue_lock, acquisition_budget(0):
+                if task.get("_terminalization_retry") is not marker or not any(row is task for row in q.PENDING):
+                    return False
+                existing = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
+                if existing.get("status") not in _TRULY_TERMINAL_STATUSES:
+                    _yield_deadline_to_pause(task, existing)
+                    return False
         # The create-only seeding seam takes Q itself: do it before cancel authority (Q -> cancel order).
         q.ensure_control_task_result(task_id)
         workers._audit_delegate_terminal_custody(task_id, REASON_DEADLINE)
@@ -470,13 +537,17 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
         delivery, salvage = None, ("", "")
         if salvage_root:  # the response-history read and copy run before Q; only the owed registration rides it
             salvage = tuple(salvage_cancelled_output(q.DRIVE_ROOT, drive, task_id)[1:])
-        # Only the terminal write is serialized against Stop; custody and delivery
-        # never make a Q-held cancel wait on this projection.
-        with q._queue_lock, cancellation_projection_lock(q.DRIVE_ROOT):
+        # A new Pause is durable before it latches under Q. Serialize a working
+        # recovery's final decision with that writer, without waiting on the launch lock.
+        launch = (launch_lock(pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT),
+                              str(task.get("root_task_id") or task_id), wait=False)
+                  if _pending_continuation(task) == "_working_recovery" else nullcontext())
+        with q._queue_lock, launch, cancellation_projection_lock(q.DRIVE_ROOT):
             if task.get("_terminalization_retry") is not marker or not any(row is task for row in q.PENDING):
                 return False
             # Custody ran off Q: a live owner may have appeared while it waited.
-            if (task_id in q.RUNNING or any(worker.busy_task_id == task_id for worker in workers.WORKERS.values())
+            if (task.get(_LAUNCH_CLAIM) or task_id in q.RUNNING
+                    or any(worker.busy_task_id == task_id for worker in workers.WORKERS.values())
                     or task.get("_is_direct_chat") and _direct_actor_still_registered(task_id)):
                 return False
             retry_root = _validated_retry_root_cancel_key(q.DRIVE_ROOT, task_id, task_hint=task)
@@ -486,6 +557,7 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
             stored = load_task_result(q.DRIVE_ROOT, task_id, strict=True) or {}
             if stored.get("status") not in _TRULY_TERMINAL_STATUSES:
                 if not pending_deadline_expirable(task):  # Pause/authority can change while custody runs off Q.
+                    _yield_deadline_to_pause(task, stored)
                     return False
                 # Owe the salvage answer BEFORE the terminal row exists (owner Fork 2): a
                 # settle landing between the write and the registration sees the debt and

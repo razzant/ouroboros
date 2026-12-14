@@ -165,7 +165,8 @@ def project_question_pointer(row: Dict[str, Any], block: Any, project: Any,
 
 def _text_sha256(value: Any) -> str:
     normalized = " ".join(str(value or "").split())
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    # Keep old UTF-8 digests and distinguish surrogate code points from literal backslashes.
+    return hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def build_owner_message_ref(*, chat_id: int, client_message_id: str, ts: str, text: str) -> Dict[str, Any]:
@@ -804,7 +805,7 @@ TASK_CAUSE_PHRASES = {
     "terminal_plan_review_open": "The plan review was still open when this answer was delivered",
     "child_results_deferred": "Some sub-task results were deferred instead of being folded into this answer",
     "tool_failure": "A tool this task used failed and nothing recovered it",
-    "receipt_absent": "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran.",
+    "receipt_absent": "No confirmed check run or result review examined the latest result; other checks may have run.",
     "verification_red_unreconciled": "A check did not pass and no later run recorded as the same check passed; this record does not say whether other checks passed after it.",
     "children_undecided": "Some finished sub-task results carry no recorded decision on how this answer used them.",
     "expected_output_ungrounded": "A retired check recorded no tool calls or structured answer; it does not assess the written result.",

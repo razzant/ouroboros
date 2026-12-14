@@ -561,6 +561,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         log.info("Queue snapshot kept (reason=%s): this process has not taken the saved queue into custody", reason)
         _STATE["kept"] = _custody_key()
         return None
+    from ouroboros.project_lease import without_folder_observations
     from supervisor.dispatch_choice import lane_waits
 
     waits = lane_waits() if waits is None else waits  # beside the row (who keeps its lane now), never in its task
@@ -595,7 +596,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
     for task_id, meta in running_items:
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         running_rows.append({"id": task_id, "type": task.get("type"), "priority": task.get("priority"),
-                             **_frozen(_row_facts(meta)), "task": _frozen(task)})
+                             **_frozen(_row_facts(meta)), "task": _frozen(without_folder_observations(task))})
     from ouroboros.server_restart import _AGENT_RESTART_REPLY, agent_restart_snapshot
 
     _STATE["park_activity_captured"].update(_STATE["park_activity"])

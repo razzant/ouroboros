@@ -170,6 +170,9 @@ def test_a5_the_descriptor_is_checked_and_read_through_one_handle(win_state, mon
     def swap_during_check(result):
         def check(_target):
             if not swaps:
+                # Windows can rename this open file to a free name, but cannot overwrite it in place.
+                if os.name == "nt":
+                    path.rename(tmp_path / "original.json")
                 os.replace(planted, path)
                 swaps.append(path)
             return result
@@ -180,6 +183,7 @@ def test_a5_the_descriptor_is_checked_and_read_through_one_handle(win_state, mon
                         raising=False)
     assert peer_win_endpoint.read_descriptor(root, LINK) == _endpoint(port=50101)
     assert swaps == [path]
+    assert json.loads(path.read_text(encoding="utf-8")) == _endpoint(port=50666).to_dict()
 
 
 _HELD = "The process cannot access the file because it is being used by another process"

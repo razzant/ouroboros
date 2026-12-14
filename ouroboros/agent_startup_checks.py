@@ -103,6 +103,9 @@ def task_result_authority_projection(
         for key, value in row.items()
         if key not in _TASK_RESULT_PROCESS_EVIDENCE_FIELDS
     }
+    if isinstance(stop := authority.get("current_stop"), dict) and stop:
+        from ouroboros.work_stop import stop_for_reader
+        authority["current_stop"] = stop_for_reader(stop, task={}, reader_id="")
     from ouroboros.task_finalization import terminal_host_notice_text
 
     notice = terminal_host_notice_text(row)

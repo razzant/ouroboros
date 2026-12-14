@@ -199,6 +199,7 @@ def build_colab_settings(
     if OWNER_CAP_FORMAT_KEY not in document and optional_bound_value(OWNER_CAP_KEY, document.get(OWNER_CAP_KEY)) == 1:
         loaded[OWNER_CAP_KEY] = ""  # Colab's own first-launch 1, read once as blank (migration A)
     settings.update(normalize_effort_document(loaded))
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY
     if github_repo:
         settings["GITHUB_REPO"] = github_repo
     elif "GITHUB_REPO" not in loaded:
@@ -231,7 +232,6 @@ def build_colab_settings(
     # launch's factory catalog (never-configured cell) is minted from the provider it holds credentials for and
     # pinned on Drive by this very write.
     from ouroboros.config import settings_of_document
-    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.review_pool_migration import apply_at_read_seam
     from ouroboros.server_runtime import (
         MODEL_SLOT_KEYS, SAVED_MODEL_ROLE_KEYS, apply_runtime_provider_defaults, propose_unauthored_model_slots,
@@ -242,12 +242,22 @@ def build_colab_settings(
               *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_"))}
     stood_in: Dict[str, Any] = {}
     with settings_read_environ(skill_environ()):
-        settings_of_document(document, present=present, sources_out=stood_in)
+        read = settings_of_document(document, present=present, sources_out=stood_in)
     settings.update({key: value for key, value in stood_in.items() if key in routes})
     following = set(MODEL_SLOT_KEYS) - loaded.keys() - stood_in.keys()
     propose_unauthored_model_slots(settings, set(MODEL_SLOT_KEYS) - following)
     settings, _changed, _changed_keys = apply_runtime_provider_defaults(settings)
+    # The catalog takes the tiers in force; rerunning the notebook does not choose a tier map.
+    tier_key = MODEL_PROCESSING_PREFERENCES_KEY
+    kept = settings.pop(PROCESSING_PREFERENCE_KEY, None)  # the catalog reads the effective map, not the retired key
+    settings[tier_key] = read[tier_key]
     apply_at_read_seam(settings, merged=True)
+    if kept is not None:
+        settings[PROCESSING_PREFERENCE_KEY] = kept
+    if tier_key in loaded:
+        settings[tier_key] = loaded[tier_key]
+    else:
+        settings.pop(tier_key)
     for key in following & {"OUROBOROS_MODEL_LIGHT", "OUROBOROS_MODEL_FALLBACKS"}:
         settings.pop(key, None)
     return settings

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ouroboros.docker_process_observer import proc_observer_function as _docker_proc_observer_function
-from ouroboros.execution_domain import managed_executor_ref
+from ouroboros.execution_domain import _network_none, managed_executor_ref
 from ouroboros.observability import redact_projection
 from ouroboros.platform_layer import (
     IS_WINDOWS,
@@ -304,8 +304,8 @@ def _execute_docker(
     drive_root = _custody_drive_root(drive_root)
     if _panic_requested:
         raise RuntimeError("Emergency Stop has retired executor admission")
-    if executor.network == "none":
-        _assert_docker_network_none(executor.container_name)
+    if executor.network == "none":  # the attached starts' one refusal: unanswered, like a network, starts nothing
+        _network_none(executor)
     pidfile = f"/tmp/ouroboros-exec-{uuid.uuid4().hex}.pid"
     prefix = f"OUROBOROS_PROCESS_ENV_{uuid.uuid4().hex}_"
     aliases = {key: f"{prefix}{index}" for index, key in enumerate(target_env or {})}

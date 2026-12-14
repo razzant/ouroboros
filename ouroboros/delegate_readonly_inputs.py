@@ -61,9 +61,8 @@ class InputSelectionError(ValueError):
 
 
 class InputUnavailable(OSError):
-    """A source its reader may read whose bytes cannot be read now (``read_admission`` answered ``unavailable`` for a
-    reason other than the owner's settled release, a Free still moving or accounting it included): the start refuses
-    typed and may be retried, never a denial that drops it."""
+    """An input cannot be staged at its exact address, or its admitted bytes are unavailable now (including a Free
+    still moving or accounting, not a settled release). Refuse the start rather than treating it as a denied read."""
 
 
 _RELEASED = frozenset({"artifact_released"})  # the owner let these bytes go; a Free still pending may yet keep them
@@ -81,7 +80,6 @@ class ReadonlyInputs(NamedTuple):
     def custody(self) -> Dict[str, Any]:
         """The durable source map on the start's START_REQUESTED row."""
         return {"input_files": self.selected} if self.selected is not None else {}  # an explicit [] is a fact too
-
 
 
 NO_INPUTS = ReadonlyInputs("", "", None, "")
@@ -714,19 +712,19 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
                          "turn's scope is unknown; nothing was retained, staged, registered or sent. Start a "
                          "fresh plan, or continue once the engine names the thread's folder.")
     rows = _retain_selection(ctx, entries, invocation_id) if entries else list(prepared or [])
-    outside = [{**row, "carrier": "outside_scope_path"} for row in (rows if entries else copy_selection(rows, None))
-               ] if container is None or turn else []  # the run keeps its folder and names the retained copies
-    manifest = pathlib.Path(outside[0]["retained"]).parents[3] / "inputs.json" if outside else None
-    beside = thread_folder or getattr(ctx, "workspace_root", "") or (manifest.parent if manifest else "")
-    if outside and (delivered := _work_delivery(ctx, invocation_id, None, outside, beside)) is not None:
-        outside = [{**row, "local": str(delivered / _selected_rel(row))} for row in outside]  # what the work reads
-        manifest = delivered / "inputs.json"
-    note = _selection_note(manifest, outside, inside_scope=False) if outside else ""
-    named = tuple(dict.fromkeys([*(str(row["local"]) for row in outside), *([str(manifest)] if manifest else [])]))
-    if container is None:
-        return ReadonlyInputs("", "\n" + note, outside, note, named)
-    if turn:
-        return ReadonlyInputs(thread_folder, "\n" + note if note else "", outside, note, named)
+    if container is None or turn:  # the run keeps its folder and names the retained copies
+        scope = (thread_folder or "") if container is not None else ""
+        outside = [{**row, "carrier": "outside_scope_path"} for row in (rows if entries else copy_selection(rows, None))]
+        if not outside:
+            return ReadonlyInputs(scope, "\n" if container is None else "", [], "")
+        manifest = pathlib.Path(outside[0]["retained"]).parents[3] / "inputs.json"
+        beside = thread_folder or getattr(ctx, "workspace_root", "") or manifest.parent
+        if (delivered := _work_delivery(ctx, invocation_id, None, outside, beside)) is not None:
+            outside = [{**row, "local": str(delivered / _selected_rel(row))} for row in outside]  # what the work reads
+            manifest = delivered / "inputs.json"
+        named = tuple(dict.fromkeys([*(row["local"] for row in outside), str(manifest)]))
+        note = _selection_note(manifest, outside, inside_scope=False)
+        return ReadonlyInputs(scope, "\n" + note, outside, note, named)
     root = container / invocation_id
     _folder_step(root.mkdir, parents=True, exist_ok=False)
     lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
@@ -735,7 +733,7 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
     if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:  # the scope the engine reads
         receipt = [{**row, "local": str(delivered / pathlib.Path(row["local"]).relative_to(root))} for row in receipt]
         root = delivered
-    note = note or (_selection_note(root / "inputs.json", receipt, inside_scope=True, scope=root) if receipt else "")
+    note = _selection_note(root / "inputs.json", receipt, inside_scope=True, scope=root) if receipt else ""
     return ReadonlyInputs(str(root), (
         "\nREADONLY INPUTS: This invocation has its own scratch scope, not a workspace grant. "
         "inputs.json maps the selected files, or default native lineage sources, to verified local copies. "
@@ -890,14 +888,12 @@ def _owned_container(base: pathlib.Path) -> pathlib.Path:
 
 
 def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
-    """Every permitted lineage file's exact bytes under ROOT, each its own inode (``artifacts.copy_artifact_file``): a
-    clone where the volume makes one, captured whole at one instant, else a bounded stream that refuses a source
-    changing while read. Bytes only: a copy gets ROOT's new-file mode, never the source's mode or times. A task
-    container's own files (``task_source_store.is_reserved_container_rel_path``, at the task-relative address) are never
-    copied, in any runtime mode, nor is a file only such a container holds (a delegated run's capture): ``read_file``
-    and an explicit selection read those. A file a supported ``record_compression`` pass may compress (``in_scope``)
-    streams until already compressed, since an APFS clone keeps its source shared while it lives (before macOS 14, for
-    good); an already compressed record keeps its compression in the clone."""
+    """Verified bytes on a separate inode, with ROOT's new-file mode, not the source's mode or times. A clone is
+    atomic; a bounded stream refuses a changing source (``artifacts.copy_artifact_file``). Reserved task-relative
+    container paths and files held only inside them (run captures) are never copied in any mode: use ``read_file``
+    or an explicit selection. An uncompressed record eligible for ``record_compression`` always streams: APFS
+    clones otherwise keep the source shared while they live (permanently before macOS 14). Cloning an already
+    compressed record keeps its compression."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
     from ouroboros.record_compression import in_scope
@@ -941,13 +937,19 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                         continue
                     binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source),
                                                               allow_virtual=False)
+                    if label == "task_drive" and binding.target_path != source:  # e.g. a literal POSIX backslash
+                        raise InputUnavailable(f"a {label} lineage entry cannot be addressed exactly")
                     try:
                         admit_selected_source(reader, binding)
                     except PermissionError:  # a denial or the owner's release; unavailable bytes refuse the start
                         continue
+                    info = os.lstat(binding.target_path)  # one stat: its type here, its compression below
+                    if label == "task_drive" and stat.S_ISSOCK(info.st_mode):
+                        continue  # a tool's live socket in the drive holds no bytes to copy (#4701)
+                    if not stat.S_ISREG(info.st_mode):  # a FIFO, a device: refused before any copy opens it
+                        raise InputUnavailable(f"{binding.target_path} is not a regular file")
                     local = pathlib.Path("inputs") / label / str(index) / relative
-                    clone = (not preserve_compression or not in_scope(data, binding.target_path)
-                             or is_compressed(os.lstat(binding.target_path)))
+                    clone = not preserve_compression or not in_scope(data, binding.target_path) or is_compressed(info)
                     measured = copy_artifact_file(binding.target_path, root / local, mode=mode,
                                                   clone=clone)  # fenced, verified
                     manifest.append({"root": label, "source": str(source), "local": local.as_posix(),
@@ -994,7 +996,5 @@ def _input_files(base):
     def failed(exc):
         raise exc
     for folder, dirs, files in os.walk(base, followlinks=False, onerror=failed):
-        dirs[:] = sorted(name for name in dirs if name != CONTAINER
-                         and not (pathlib.Path(folder) / name).is_symlink())
-        for name in sorted(files):
-            yield pathlib.Path(folder) / name
+        dirs[:] = sorted(name for name in dirs if name != CONTAINER and not pathlib.Path(folder, name).is_symlink())
+        yield from (pathlib.Path(folder, name) for name in sorted(files))

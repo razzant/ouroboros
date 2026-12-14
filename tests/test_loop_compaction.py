@@ -642,8 +642,10 @@ def test_a_numberless_refusal_inside_the_reply_reservation_holds_its_tellings_an
 
 def test_wake_prediction_then_provider_refusal_keeps_tellings_and_protects_chosen_reads(tmp_path, monkeypatch):
     from dataclasses import asdict
-    from ouroboros import loop, loop_model_call as lmc
+    from ouroboros import capability_evidence as ce, loop, loop_model_call as lmc
 
+    # The refused size is a durable window observation: it stays in this test's store, not the session's (#5163).
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     ctx = _ctx(tmp_path)
     local = lmc._refused_candidate({**asdict(_failed_capture()), "predicted_free_tokens": -1_000,
                                     "predicted_slack_tokens": 2_000})
@@ -671,6 +673,8 @@ def test_wake_prediction_then_provider_refusal_keeps_tellings_and_protects_chose
     msg, _, _ = lmc._recover_context_overflow(ctx, local, 0, prepared=lmc.WAKE_DELIVERY_STEP)
     assert msg == {"content": "fits"} and sends == [900, 800]
     assert steps == [(step, True, False) for step in lmc.REFUSAL_PASSES[0]]
+    rows = ce._read(tmp_path).get("main_windows", {}).get("route-a", {}).get("observations", [])
+    assert [row for row in rows if row.get("refused")]  # the refusal was recorded, and here
 
 
 def test_already_low_overflow_never_emits_max_to_low_toast(tmp_path, monkeypatch):

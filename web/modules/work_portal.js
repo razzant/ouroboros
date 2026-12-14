@@ -28,6 +28,7 @@ import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_ch
 import { boundActivityPreview, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
+import { PAGE_ICONS } from './page_icons.js';
 import { admittedSuccessor, durableStart, roomEpisodeAttempt, workerStart } from './task_episodes.js';
 import { isCardConvertible, noteOrigin, syncBackgroundFoldable } from './task_origin.js';
 import { continueControlSuccessor, READ_EPOCH } from './task_continue.js';
@@ -112,6 +113,28 @@ export function reconcilePortalNotes(feed, scope = feed) {
         if (actions && actions.hidden !== represented) { actions.hidden = represented; changed = true; }
     }
     return changed;
+}
+
+/** A root's Turn into project door in its form: its words, or beside its card's standing subagent map (task_map.js)
+ *  the shared Projects glyph alone, named by those words, which are also its tooltip (ui.css .btn-glyph), so the root's
+ *  commands keep one row beside the fork. A conversion in flight says so in either. */
+export function paintConvertDoor(record) {
+    const btn = record?.turnProjectBtn;
+    if (!btn) return false;
+    const words = record.root?.dataset?.projectCreating === '1' ? liveCardLabel.creatingProject() : liveCardLabel.turnIntoProject();
+    const glyph = /^(fork|team)$/.test(record.root?.dataset?.taskMap || '');
+    if (btn.classList.contains('btn-glyph') === glyph && (glyph ? btn.title === words : btn.textContent === words)) return false;
+    btn.classList.toggle('btn-glyph', glyph);
+    if (glyph) {
+        btn.innerHTML = PAGE_ICONS.projects;
+        btn.setAttribute('aria-label', words);
+        btn.title = words;
+    } else {
+        btn.textContent = words;
+        btn.removeAttribute('aria-label');
+        btn.removeAttribute('title');
+    }
+    return true;
 }
 
 /**
@@ -727,7 +750,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         // The control itself reports the in-flight conversion; Stop stays where it was, because the
         // task keeps running whatever the bind answers.
         const btn = record.turnProjectBtn;
-        if (btn) { btn.disabled = true; btn.textContent = liveCardLabel.creatingProject(); }
+        if (btn) { btn.disabled = true; paintConvertDoor(record); }
         try {
             // The server owns the destination id, reuses a proven title or tries Light once; task controls stay independent.
             const payload = await apiClient.projectFromTask(taskId);
@@ -752,7 +775,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
             const current = record.turnProjectBtn;
             if (!isPortal(record) && current) {
                 current.disabled = false;
-                current.textContent = liveCardLabel.turnIntoProject();
+                paintConvertDoor(record);
             }
         }
     }
@@ -780,13 +803,13 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         btn.className = 'btn btn-sm btn-default ui-hit-area';
         btn.dataset.turnIntoProject = '1';
         btn.disabled = record.root.dataset.projectCreating === '1';
-        btn.textContent = btn.disabled ? liveCardLabel.creatingProject() : liveCardLabel.turnIntoProject();
         btn.addEventListener('click', (event) => {
             event.stopPropagation();
             turnIntoProject(record);
         });
-        actions.prepend(btn);
         record.turnProjectBtn = btn;
+        paintConvertDoor(record);
+        actions.prepend(btn);
         return true;
     }
 

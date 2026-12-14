@@ -738,7 +738,7 @@ def test_gc_preserves_dirty_untracked_ignored_binary_and_committed_work_before_d
     (candidate / "untracked.txt").write_text("loose\n")
     (candidate / "big.bin").write_bytes(binary)
     (candidate / "local-notes").mkdir()
-    (candidate / "local-notes/ignored.md").write_text("ignored but unique\n")
+    (candidate / "local-notes/ignored.md").write_bytes(b"ignored but unique\n")
     (candidate / "ouroboros/gone.py").unlink()
 
     # While its owner has no terminal record the work is simply kept: unknown is not ended.

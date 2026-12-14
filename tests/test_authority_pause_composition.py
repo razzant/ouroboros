@@ -120,7 +120,10 @@ def _park_with_body(tmp_path, monkeypatch, direct):
 @pytest.mark.parametrize("direct", [False, True])
 def test_cold_queue_restore_rebinds_actual_body_and_returns_same_live_session(tmp_path, monkeypatch, direct):
     from ouroboros import delegate_collection as body, delegate_custody_current as current, owner_wait, sleep_custody as sc
+    from pathlib import Path
+
     from ouroboros.project_lease import candidate_is_leasable, lane_holders
+    from ouroboros.workspace_admission import directory_file_id
     from supervisor.sleep_wake import wake_ready_sleepers
 
     env, row = _park_with_body(tmp_path, monkeypatch, direct)
@@ -137,7 +140,10 @@ def test_cold_queue_restore_rebinds_actual_body_and_returns_same_live_session(tm
         assert env.q.resume_budget_paused_task("sleeper")["error"] == "external_runs_unsettled"
         holders = lane_holders(env.workers.RUNNING.values(), env.workers.PENDING)
         folder = env.task["workspace_root"]  # the restored row keeps the folder its custody keeps the lane of
-        assert holders == {("folder", folder): {"sleeper"}}
+        expected = {("folder", folder): {"sleeper"}}
+        if identity := directory_file_id(Path(folder)):
+            expected[("directory", identity)] = {"sleeper"}
+        assert holders == expected
         assert not candidate_is_leasable({"id": "foreign", "project_id": "project", "workspace_root": folder,
                                           "workspace_mode": "external"}, holders)
         env.runtime = body.start_body_runtime(tmp_path, gateway_factory=LiveGateway)

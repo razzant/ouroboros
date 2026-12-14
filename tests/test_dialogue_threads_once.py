@@ -366,6 +366,7 @@ _BODY_DECODERS = {
     "ouroboros/dialogue_store.py::whole_body": "expands",
     "ouroboros/dialogue_store.py::revise_text": "expands: refreshes the identity, returns the row as written",
     "ouroboros/dialogue_store.py::annotation_sources": "stored row, its address only",
+    "ouroboros/main_room_state.py::_non_web_after_seen": "Main revision and feed membership only, no row handed on",
     "ouroboros/place_arrivals.py::project_source": "every Row reader: identity and words; whole_rows hands rows on",
     "ouroboros/place_arrivals.py::heard_replay": "stored row, identity and import marker only",
     "ouroboros/place_arrivals.py::record_heard": "stored row, identity only",

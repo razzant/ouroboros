@@ -189,12 +189,13 @@ still refuses remotely (`remote_directory_unsupported`). Folderless readonly and
 investigation starts stage every permitted lineage file unless a nonempty
 `input_files` selection replaces them (3b), a scheduled origin's whole `task_drive`/`artifact_store` included
 (`tool_access_reads.scheduled_origin`), bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
-taken at one instant, else a bounded stream. An uncompressed record in `record_compression.in_scope` where compression is supported,
-a store file and an immutable or append-only source always stream. Thus non-clone paths still write full copies. One
-unreadable, unavailable (bytes the owner did not release, an address a Free moved but has not settled included, though
-no entry names it now) or nonregular file refuses the start before opening it (`readonly_inputs_unavailable`, naming
-that selection as the way out), as do a Free moving a slot during the walk and a schedule receipt unreadable now. A
-denied or released one is left out.
+taken at one instant, else a full copy by bounded stream. An uncompressed record in `record_compression.in_scope` where
+compression is supported, a store file and an immutable or append-only source always stream. One
+unreadable or unavailable file (including a slot a Free moved without settling), a nonregular entry such as an
+`artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
+(`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
+could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
+raw I/O errors may report only their cause. Denied or released entries and admitted `task_drive` sockets are left out.
 A folder no private copy serves (a data-drive subfolder, an
 ignored starting folder) refuses typed, naming `access='readonly'`. A read-only child
 (an explicit `readonly` lowering, Observe, or a Presence ceiling without a

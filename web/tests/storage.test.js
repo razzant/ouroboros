@@ -498,6 +498,21 @@ test('each place says who removes it and how its last pass or change ended, unkn
     assert.doesNotMatch(placeLine('app_state'), /1,204/, 'each place its own plane, never one total under two places');
 });
 
+test('Storage keeps a retirement error visible while retrying until the job reports recovery', () => {
+    const pending = { id: 'runtime_retirement', state: 'pending', errors: 1, first_error: 'call_wire' };
+    const line = (fact) => renderStorage(response({ count: count(), removers: { app_state: [fact] } }), { now: NOW })
+        .places.split('data-storage-place="app_state"')[1].split('</li>')[0];
+    assert.match(line(pending), /storage-place-remover[^>]*>Retirement: in progress · 1 error</);
+    assert.match(line({ ...pending, errors: 2 }), /Retirement: in progress · 2 errors</);
+    assert.equal((line({ ...pending, released: 2 }).match(/1 error/g) || []).length, 1);
+    const stopped = line({ ...pending, last_error: { class: 'OSError', at: NOW.toISOString() } });
+    assert.match(stopped, /Retirement: stopped by an error \(OSError/);
+    assert.doesNotMatch(stopped, /in progress|1 error/);
+    const recovered = line({ id: pending.id, state: 'done' });
+    assert.match(recovered, /Retirement: done</);
+    assert.doesNotMatch(recovered, /error/);
+});
+
 test('a retirer pass says what it released and what it holds, by typed reason since when; a place of scratch has words', () => {
     const at = '2026-11-05T09:00:00Z';
     const pass = [{ id: 'drive_settlement', state: 'done', at, released: 2, held: 3, held_since: '2026-11-04T09:00:00Z',

@@ -74,7 +74,7 @@
       "name": "a stored warning of the retired tool-count check stays legible beside the receipt caveat",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "warning": "receipt_absent", "warnings": ["receipt_absent", "expected_output_ungrounded"]}}},
       "phase": "warn", "headline": "Done with warnings",
-      "acceptance_clause": "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran · A retired check recorded no tool calls or structured answer; it does not assess the written result."
+      "acceptance_clause": "No confirmed check run or result review examined the latest result; other checks may have run · A retired check recorded no tool calls or structured answer; it does not assess the written result."
     },
     {
       "name": "partial result remains visible beside earlier approval",
@@ -1030,7 +1030,7 @@
       "name": "nothing examined the result is a detail: the headline stays Done and the clause says it",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "receipt_absent", "warnings": ["receipt_absent"]}}},
       "phase": "done", "headline": "Done",
-      "acceptance_clause": "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran."
+      "acceptance_clause": "No confirmed check run or result review examined the latest result; other checks may have run."
     },
     {
       "name": "a red check in a record without its fact is a detail: the headline stays Done and the clause says what the record does not know",
@@ -1055,6 +1055,42 @@
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": null, "signal": "", "matched": null, "expected_match": "substring", "passed_after": 1, "more": 1}}}},
       "phase": "done", "headline": "Done",
       "acceptance_clause": "A recorded check did not pass (no exit code); 1 check passed after it, none recorded as a rerun of it; 1 more failed check has no recorded passing rerun."
+    },
+    {
+      "name": "a check whose wait reached its deadline says it timed out; a later pass of another check clears nothing",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": null, "timed_out": true, "signal": "", "matched": null, "expected_match": "substring", "passed_after": 1, "more": 0}}}},
+      "phase": "done", "headline": "Done",
+      "acceptance_clause": "A recorded check did not pass (timed out); 1 check passed after it, none recorded as a rerun of it."
+    },
+    {
+      "name": "the primary command exited 0, its file comparison timed out and a different check passed later",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": 0, "signal": "", "matched": null, "expected_match": "bytes_equal", "comparison_cause": "timeout", "passed_after": 1, "more": 0}}}},
+      "phase": "done", "headline": "Done",
+      "acceptance_clause": "A recorded check did not pass (exit code 0; file comparison timed out); 1 check passed after it, none recorded as a rerun of it."
+    },
+    {
+      "name": "the primary command exited 0, its file comparison did not start and a different check passed later",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": 0, "signal": "", "matched": null, "expected_match": "bytes_equal", "comparison_cause": "not_started", "passed_after": 1, "more": 0}}}},
+      "phase": "done", "headline": "Done",
+      "acceptance_clause": "A recorded check did not pass (exit code 0; file comparison did not start); 1 check passed after it, none recorded as a rerun of it."
+    },
+    {
+      "name": "a Docker CLI exit was not a backend comparison verdict; an unrelated pass does not settle it",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": 0, "signal": "", "matched": null, "expected_match": "bytes_equal", "comparison_cause": "unconfirmed", "passed_after": 1, "more": 0}}}},
+      "phase": "done", "headline": "Done",
+      "acceptance_clause": "A recorded check did not pass (exit code 0; file comparison outcome not confirmed); 1 check passed after it, none recorded as a rerun of it."
+    },
+    {
+      "name": "a returned launcher did not establish completion of the primary check, including in bytes_equal mode",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": null, "signal": "", "matched": null, "expected_match": "bytes_equal", "check_unconfirmed": true, "passed_after": 1, "more": 0}}}},
+      "phase": "done", "headline": "Done",
+      "acceptance_clause": "A recorded check did not pass (check completion not confirmed); 1 check passed after it, none recorded as a rerun of it."
+    },
+    {
+      "name": "a timeout mark other than the boolean true says nothing: the check recorded no exit code",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "not_evaluated", "source": "none", "warning": "verification_red_unreconciled", "warnings": ["verification_red_unreconciled"], "verification_red": {"kind": "explicit_command", "exit_code": null, "timed_out": "true", "signal": "", "matched": null, "expected_match": "substring", "passed_after": 0, "more": 0}}}},
+      "phase": "done", "headline": "Done",
+      "acceptance_clause": "The last recorded check did not pass (no exit code); no check passed after it."
     },
     {
       "name": "a check killed by a signal, with two other checks still red",
@@ -1491,7 +1527,7 @@
       "acceptance_clause": "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives · The owner asked for the corrected answer before the evening call, the fix is verified by the focused tests and by reading the produced file back, and the reviewers' verdict will be read when it arrives."
     },
     {"name": "the current outcome a late PASS of exactly the delivered answer announces (late_review_marks.current_outcome) reads Done", "record": {"task_id": "task-1", "status": "completed", "reason_code": "final_message", "_result_text_present": false, "quiet_effective": false, "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "review": {"status": "pass", "source": "result_review", "aggregate_signals": ["PASS"]}, "objective": {"status": "pass", "source": "result_review", "review_status": "pass"}}, "outcome_phase": "done"}, "phase": "done", "headline": "Done", "acceptance_clause": "", "exact_clause": true},
-    {"name": "the same late PASS keeps an independent receipt_absent as a detail: Done and its own sentence", "record": {"task_id": "task-1", "status": "completed", "reason_code": "final_message", "_result_text_present": false, "quiet_effective": false, "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "review": {"status": "pass", "source": "result_review", "aggregate_signals": ["PASS"]}, "objective": {"warnings": ["receipt_absent"], "warning": "receipt_absent", "status": "pass", "source": "result_review", "review_status": "pass"}}, "outcome_phase": "done"}, "phase": "done", "headline": "Done", "acceptance_clause": "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran.", "exact_clause": true},
+    {"name": "the same late PASS keeps an independent receipt_absent as a detail: Done and its own sentence", "record": {"task_id": "task-1", "status": "completed", "reason_code": "final_message", "_result_text_present": false, "quiet_effective": false, "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "review": {"status": "pass", "source": "result_review", "aggregate_signals": ["PASS"]}, "objective": {"warnings": ["receipt_absent"], "warning": "receipt_absent", "status": "pass", "source": "result_review", "review_status": "pass"}}, "outcome_phase": "done"}, "phase": "done", "headline": "Done", "acceptance_clause": "No confirmed check run or result review examined the latest result; other checks may have run.", "exact_clause": true},
     {
       "name": "the author's acceptance of an earlier approved version is Done and says which version the reviewers approved",
       "record": {

@@ -1520,7 +1520,7 @@ def place_at_receipt(root: Any, work_id: str, rows: List[Tuple[Any, ...]]) -> Op
     now, outside every focus's turn and seat: each row without an ended frame whose content the run's own START row does
     not attest, framed as the run's starter's (``_place_into_run``). What the engine could not take this time waits
     for the next pass (the starter's round top, or the next receipt). Returns the thread, or ``None`` when the tree
-    holds no session open."""
+    holds no session open or placement could not start. No synchronous substitute runs on the receipt path."""
     from ouroboros.delegate_custody_reconcile import tree_open_runs
 
     try:
@@ -1530,10 +1530,14 @@ def place_at_receipt(root: Any, work_id: str, rows: List[Tuple[Any, ...]]) -> Op
         return None
     if not runs:
         return None
-    thread = threading.Thread(target=_place_runs_at_receipt, args=(root, runs, rows), name="owner-words-placement",
-                              daemon=True)
-    thread.start()
-    return thread
+    try:
+        thread = threading.Thread(target=_place_runs_at_receipt, args=(root, runs, rows), name="owner-words-placement",
+                                  daemon=True)
+        thread.start()
+        return thread
+    except (RuntimeError, OSError, MemoryError):
+        log.warning("owner words at receipt: placement for %s could not start; the drain carries", work_id, exc_info=True)
+        return None
 
 
 def _place_runs_at_receipt(root: Any, runs: List[Any], rows: List[Tuple[Any, ...]]) -> None:

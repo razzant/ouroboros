@@ -19,13 +19,15 @@ from ouroboros.control_actor import observed_control_stop, owner_door_bound, res
 from ouroboros.delegate_recovery import owner_restart_in_progress
 from ouroboros.usage_origin import payer_root
 from ouroboros.work_stop import (
-    SELECTION_KEY, clear_refusal, continuation_refusal, hold_fact, release_refusal, retain_consumed_selection,
+    SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, hold_fact, release_refusal,
+    retain_consumed_selection, saved_warm_sleep,
 )
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
 # Facts of one ``observe_exact_resume`` read: the grant decides on them and records none of them.
-_OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_refusal", "wake_allowance", "verified_source_ref")
+_OBSERVATION_ONLY = ("resume_fence_id", "local_resume_blockers", "start_money_refusal", "wake_allowance",
+                     "verified_source_ref", "app_stop_basis", "app_stop_refusal")
 
 
 def _source_readable(result_root: pathlib.Path, task_id: str, ref: Any) -> bool:
@@ -46,20 +48,27 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     Money, Stop and the explicit choice about an unconfirmed start are decided on this observation by the grant.
     """
     from ouroboros.budget_pause import observe_task_runs, saved_budget_pause
+    from ouroboros.control_actor import child_request_dispatch
     from ouroboros.owner_pause import fence_closed, read_fence
     from ouroboros.sleep_custody import RETAINED_REASONS
     from ouroboros.task_results import load_task_result
     from ouroboros.usage_admission import global_limit_refusals
     from supervisor.continuation_admission import action_writers
+    from supervisor.budget_resume_unstarted import observe_app_stop_resume
+    from supervisor.events_budget import _root_resume_grants, _root_resume_state
 
     tree = str(task.get("root_task_id") or task_id)
     try:
         fence = read_fence(result_root, tree)
+        requester, phase = child_request_dispatch(task_id)
+        source = _root_resume_state(q, tree, result_root) if phase and app_stop_child_hold(task, tree) else None
+        app_stop = source is not None and (not _root_resume_grants(source)[0] or requester not in (
+            tree, task.get("parent_task_id")))
     except Exception:
         return None, {"ok": False, "error": "owner_pause_custody_unreadable"}
-    with contextlib.suppress(Exception):  # off Q, at its payer's reached limit only: the owner's own door reads the
-        # tariff of what this Resume starts on its thread, so the grant under Q decides on the cache and answers
-        global_limit_refusals({"": task}, root=result_root, read="fetch" if owner_door_bound() else "warm")
+    if not app_stop:  # ordinary exact grants decide on the tariff warmed at their payer's reached limit
+        with contextlib.suppress(Exception):
+            global_limit_refusals({"": task}, root=result_root, read="fetch" if owner_door_bound() else "warm")
     reason = str(task["_budget_pause"].get("reason") or "")
     closed = fence_closed(fence)
     owner_paused = closed or reason == "owner"  # the owner's fence can overlay a budget/sleep checkpoint
@@ -67,6 +76,10 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
                                  request_stop=not (owner_paused or reason in RETAINED_REASONS))
     fence_id = str(fence.get("fence_id") or "")
     external["resume_fence_id"] = fence_id
+    if source is not None:
+        external["app_stop_basis"] = source["basis"]
+    if app_stop:
+        external["app_stop_refusal"] = observe_app_stop_resume(q, task, tree, exact=True)
     cp = task["_budget_pause"].get("checkpoint")
     cands = ([(str(cp.get("pause_id") or task["_budget_pause"].get("pause_id") or ""), cp["source_ref"])]
              if isinstance(cp, dict) and cp.get("source_ref") else [])
@@ -912,6 +925,39 @@ def _rollback_exact_resume_record(task, result_root, task_id, root_task_id, row,
             "held": HOLD_REVOCATION_UNWRITTEN, "grant_id": grant_id}
 
 
+def _app_stop_exact_refusal(q, task, row, checkpoint, selected_by, root_state, retained_wait, external):
+    """One addressed dispatch can lift only the ordinary stop of this exact, verified warm sleep."""
+    from ouroboros.cancel_intents import cancel_pending
+    from ouroboros.control_actor import child_request_dispatch
+    from supervisor.events_budget import _current_app_stop_requester, missing_root_resume_grant
+    from supervisor.worker_owner_wait import child_resume_dispatch_matches
+
+    task_id = task["id"]
+    root_id = task.get("root_task_id")
+    requester, phase = child_request_dispatch(task_id)
+    if not (requester == selected_by and phase and app_stop_child_hold(task, root_id) and saved_warm_sleep(row)
+            and isinstance(retained_wait, dict) and retained_wait.get("state") == "retained"
+            and retained_wait.get("reason") == "sleep" and row.get("retained_owner_wait_id")
+            and retained_wait.get("wait_id") == row["retained_owner_wait_id"]
+            and retained_wait.get("task_attempt") == row.get("task_attempt")):
+        return missing_root_resume_grant(q, task, root_id, root_state["basis"]["actor_id"])
+    meta = q.RUNNING.get(requester) or {}
+    if not child_resume_dispatch_matches(meta, phase):
+        return {"ok": False, "error": "child_resume_request_stale"}
+    if ((external or {}).get("app_stop_basis") != root_state["basis"]
+            or not _current_app_stop_requester(q, root_state, requester, root_id)
+            or task["_budget_pause"].get("sleep") != row["sleep"]
+            or any(checkpoint.get(key) != row.get(key) for key in ("pause_id", "pause_generation", "source_ref"))):
+        return {"ok": False, "error": "selection_authority_changed"}
+    try:
+        actor_root = pathlib.Path(payer_root(meta["task"], q.DRIVE_ROOT))
+        if cancel_pending(actor_root, requester, strict=True):
+            return {"ok": False, "error": "cancel_intent_active"}
+    except Exception:
+        return {"ok": False, "error": "cancellation_authority_unavailable"}
+    return external.get("app_stop_refusal", {"ok": False, "error": "selection_authority_changed"})
+
+
 def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected_by: str = "",
                         external: Optional[Dict[str, Any]] = None,
                         sleep_wake: bool = False, batch=None, panic_only: bool = False,
@@ -928,9 +974,7 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
     from ouroboros.model_wait import execution_elapsed_seconds
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result
-    from supervisor.events_budget import (
-        _root_resume_state, _root_resume_grants,
-    )
+    from supervisor.events_budget import _root_resume_state, _root_resume_grants
     from supervisor import queue as q
     from supervisor.state import budget_remaining
 
@@ -969,6 +1013,8 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         return {"ok": False, "error": "sleep_wake_vetoed"}
     if (row and row.get("state") in LIVE_PAUSE_STATES and row.get("source_ref")
             and str(row.get("pause_id") or "") and str(row.get("pause_id") or "") != pause_id):
+        if (external or {}).get("app_stop_basis") is not None:
+            return {"ok": False, "error": "selection_authority_changed"}
         pause = _refresh_exact_pause_marker(q, task, pause, row, task_id, pause_id)
         checkpoint = pause["checkpoint"]
         pause_id = str(row.get("pause_id") or "")
@@ -1015,11 +1061,6 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
          "model_wait_quota_clock": row.get("model_wait_quota_clock") or {}}, paused_at)
     if refusal := resume_clock_refusal(task, executed_sec, now):
         return refusal
-    check_tree = _exact_tree_money_required(pause, row.get("reason"), external)
-    money = (_panic_money_refusal(panic_money, check_tree=check_tree) if panic_only else
-             _global_money_refusal(q, budget_remaining, [task], result_root, read="warm"))  # under Q: observed tariff
-    if money:
-        return money
     # Dispatch revalidates the queue row's lineage, including for older pause records.
     try:
         root_state = _root_resume_state(q, root_task_id, result_root,
@@ -1029,10 +1070,17 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
         return {'ok': False, 'error': 'owner_pause_custody_unreadable'}
     if panic_only and fence_closed(root_state["owner_fence"]):
         return {"ok": False, "error": "selection_owner_held"}
-    if selected_by and not actor and not sleep_wake and not root_grant:
-        return {"ok": False, "error": "root_resume_grant_missing", "root_task_id": root_task_id,
-                "action": "resume_root_first"}
-    if not panic_only and (check_tree or (external or {}).get("wake_allowance")):
+    check_tree = _exact_tree_money_required(pause, row.get("reason"), external)
+    app_stop = selected_by and not actor and not sleep_wake and (not root_grant or selected_by not in (
+        root_task_id, task.get("parent_task_id")))
+    if app_stop:
+        if refusal := _app_stop_exact_refusal(q, task, row, checkpoint, selected_by, root_state,
+                                              result_row.get("owner_wait"), external):
+            return refusal
+    elif money := (_panic_money_refusal(panic_money, check_tree=check_tree) if panic_only else
+                   _global_money_refusal(q, budget_remaining, [task], result_root, read="warm")):
+        return money
+    if not (panic_only or app_stop) and (check_tree or (external or {}).get("wake_allowance")):
         # A technical pause on an unreadable billing authority rereads it strictly here too.
         if refusal := (external["start_money_refusal"] if isinstance(external, dict) and "start_money_refusal" in external
                        else _root_money_refusal(result_root, task, root_task_id)):
@@ -1435,6 +1483,11 @@ def revoke_exact_budget_resume(task: Dict[str, Any], reason: str) -> bool:
         return False
     task["_budget_pause"] = prior_pause
     task.pop("_budget_pause_resume", None)
+    from supervisor.events_budget import app_stop_sleep_selector
+    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY, hold_after_stop
+
+    if app_stop_sleep_selector(task, handoff):  # Revocation is not permission for readiness to wake the child.
+        hold_after_stop(task, result_root, HOLD_SAVED_SLEEP_RECOVERY, existing_result_only=True)
     q.append_jsonl(q.DRIVE_ROOT / "logs" / "events.jsonl",
                    {"ts": utc_now_iso(), "type": "budget_resume_grant_revoked", "task_id": task_id,
                     "reason": str(reason or ""), "grant_id": grant.get("grant_id"),

@@ -512,6 +512,29 @@ def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_c
     assert not _admitted(MEADOW, "main"), "another engine received nothing"
 
 
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_checker_preview_offers_keep_only_when_the_retained_tier_preserves_it(composer, monkeypatch, keep):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    _root, client = composer
+    monkeypatch.setenv(tiers, json.dumps({"main": "standard", **({"safety": "standard"} if keep else {})}))
+    _write(_settings(**{legacy: "fast"}))
+    before = _disk()
+    shown = _main(client, answer={"preview": True})
+    assert shown.status_code == 409 and _disk() == before
+    view = shown.json()["recipients"]
+    assert view["checker"]["keep"] is keep and view["checker"]["send"] is True
+    if not keep:
+        assert "processing tier" in view["checker"]["keep_reason"]
+        refused = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep"})
+        assert refused.status_code == 409 and refused.json()["recipients"] == view and _disk() == before
+    done = _main(client, answer={"fingerprint": view["fingerprint"], "checker": "keep" if keep else "send"})
+    assert done.status_code == 200, done.text
+    assert following_route("safety", read=_disk().get) == (HERE if keep else THERE, False)
+    assert _disk()[legacy] == "fast" and tiers not in _disk()
+    assert _admitted(THERE, "safety", in_check=True) is not keep
+
+
 def _audited(root, action):
     path = root / "logs" / "events.jsonl"
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []

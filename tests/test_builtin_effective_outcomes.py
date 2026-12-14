@@ -627,27 +627,33 @@ def test_multi_review_validation_and_execution_fault_consumers(invoke, monkeypat
 @pytest.mark.parametrize("case", ["unavailable", "disposition"])
 def test_skill_author_finish_branch_outcomes_preserve_review_state(invoke, monkeypatch, case):
     from ouroboros.tools import skill_exec
-    review_state = SimpleNamespace(status="pending" if case == "reference" else "failed", review_profile="",
-                                  findings=[] if case == "reference" else ["retained finding"], raw_actor_records=[],
-                                  raw_result="", reviewed_content_hash="reviewed", content_hash="current")
+    # Earlier feedback stands (a failed review with a finding), so the disposition itself is what is refused. The real
+    # payload hash is read: a replaced skill_loader.compute_content_hash reached only modules first imported under it
+    # (skill_review_runner kept it for the rest of the process, #4489).
+    review_state = SimpleNamespace(status="failed", review_profile="", findings=["retained finding"],
+                                  raw_actor_records=[], raw_result="", reviewed_content_hash="reviewed",
+                                  content_hash="current")
     loaded = SimpleNamespace(skill_dir=invoke.ctx.repo_dir, manifest=SimpleNamespace(entry="", scripts=[], type="skill"))
     binding = SimpleNamespace(state_drive_root=invoke.ctx.drive_root)
+
+    def read_state(*_a, **_k):
+        if case == "unavailable":
+            pytest.fail("an unavailable skill's reviewer state was read before its refusal")
+        return review_state
+
     monkeypatch.setattr("ouroboros.tools.review_helpers.cyber_review_authority", lambda: False)
     monkeypatch.setattr(skill_exec, "load_bound_skill", lambda *a: None if case == "unavailable" else loaded)
-    monkeypatch.setattr("ouroboros.skill_loader.compute_content_hash", lambda *a, **k: "current")
-    monkeypatch.setattr("ouroboros.skill_loader.load_review_state", lambda *a, **k: review_state)
+    monkeypatch.setattr("ouroboros.skill_loader.load_review_state", read_state)
     monkeypatch.setattr("ouroboros.skill_loader.save_review_state", lambda *a, **k: pytest.fail("refusal rewrote reviewer state"))
-    monkeypatch.setattr("ouroboros.skill_review_runner._read_review_job", lambda *a: {})
-    monkeypatch.setattr("ouroboros.skill_review_history.load_history", lambda *a, **k: [])
-    monkeypatch.setattr("ouroboros.skill_review._run_deterministic_preflight", lambda *a, **k: SimpleNamespace(status="failed"))
     def handler(ctx):
         return skill_exec._author_finish_existing_skill_review(ctx, binding, "fixture",
             disposition="invalid" if case == "disposition" else "accepted", rationale="considered feedback")["error"]
     result = invoke(handler)
-    _assert_consumers(result, {"unavailable": "LEGACY_UNAVAILABLE",
-                              "reference": "TOOL_ARG_ERROR", "disposition": "TOOL_ARG_ERROR", "preflight": "TOOL_ERROR"}[case])
+    _assert_consumers(result, {"unavailable": "LEGACY_UNAVAILABLE", "disposition": "TOOL_ARG_ERROR"}[case])
     assert result.text.startswith("SKILL_REVIEW_ERROR:")
-    assert review_state.reviewed_content_hash == "reviewed"
+    assert {"unavailable": "selected skill is unavailable for author finish",
+            "disposition": "AUTHOR_DISPOSITION_INVALID: unknown disposition"}[case] in result.text
+    assert review_state.reviewed_content_hash == "reviewed" and not hasattr(review_state, "author_disposition")
 
 
 @pytest.mark.parametrize("case", ["advisory", "stopped", "stopped_refused"])

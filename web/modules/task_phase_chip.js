@@ -36,6 +36,17 @@ export function updateLiveCardCount(record) {
     const text = bits.join(' · ');
     if (record.countEl.hidden !== hidden) record.countEl.hidden = hidden;
     if (record.countEl.textContent !== text) record.countEl.textContent = text;
+    // Beside a subagent map its number of notes stands after Details (`Details 36`, style.css), the words above its name.
+    const notes = record.items.length >= 2 ? String(record.items.length) : '';
+    let shown = record.toggleEl?.nextElementSibling;
+    if (!shown?.classList.contains('chat-live-notes')) {
+        if (!notes || !record.toggleEl) return;
+        shown = document.createElement('span');
+        shown.className = 'chat-live-notes';
+        shown.setAttribute('aria-hidden', 'true');
+        record.toggleEl.after(shown);
+    }
+    if (shown.textContent !== notes) shown.textContent = notes;
 }
 const CHIP = {
     finalizing: () => tr('task.chip.finalizing', 'Finalizing…'),
@@ -105,9 +116,10 @@ export function outcomeTone(outcome) {
 }
 
 // A chip's look beside its words: `mark` its shape, `tone` its body (the live word crimson, the owner's move amber, an
-// outcome in its tone, anything else neutral), `owner` whether the owner's amber dot replaces the mark.
-function phaseView(phase, text, classes = phase, { mark = 'none', tone = 'neutral', owner = false, waiting = false } = {}) {
-    return { phase, text, className: `chat-live-phase ${classes}`, mark, tone, owner, waiting };
+// outcome in its tone, anything else neutral), `owner` whether the owner's amber dot replaces the mark; `pausing` a Pause
+// still ending its work, which moves as work does (the typed fact the chip keeps for what counts it, paintTaskPhase).
+function phaseView(phase, text, classes = phase, { mark = 'none', tone = 'neutral', owner = false, waiting = false, pausing = false } = {}) {
+    return { phase, text, className: `chat-live-phase ${classes}`, mark, tone, owner, waiting, ...(pausing ? { pausing } : {}) };
 }
 
 // The live word: crimson, in its phase's shape (a model call that works is `LIVE`).
@@ -184,7 +196,8 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
     }
     // The card of a work's current episode says the work's word and its line (work_status.cardWorkView).
     else if (workView && !holdSpeaks) current = { ...phaseView(workView.phase, workView.text, workView.classes, { mark: work?.mark,
-        tone: workView.tone, waiting: workView.waiting }), ...(workView.secondary ? { secondary: workView.secondary } : {}),
+        tone: workView.tone, waiting: workView.waiting, pausing: workView.pausing === true }),
+        ...(workView.secondary ? { secondary: workView.secondary } : {}),
         // The exact call still explains the work's word in the card's details where both say the same word; a held
         // work's latest refused Resume (`note`, already dated and attributed) explains it there too.
         ...(modelPhase?.detail && modelPhase.text === workView.text ? { detail: modelPhase.detail } : {}),
@@ -197,7 +210,8 @@ export function taskActivityPresentation({ phase = 'working', outcome = '', ende
         // A cold sleep wakes by itself: it waits, it is not paused.
         const mark = phase === 'budget_paused' && pauseCause === 'sleep' ? 'still' : CENSUS_MARKS[phase];
         current = withOwner(phaseView(phase === 'budget_paused' ? 'paused' : 'working', pausePhaseLabel(phase, pauseCause),
-            phase === 'budget_paused' ? 'warn' : 'working waiting', { mark, waiting: true }), resumeAction);
+            phase === 'budget_paused' ? 'warn' : 'working waiting', { mark, waiting: true, pausing: phase === 'budget_pausing' }),
+            resumeAction);
         if (beside.length) current.secondary = beside.join(' · ');
     } else if (ownerWait === 'owner_wait') {
         current = phaseView('waiting', CHIP.ownerWait(), 'warn', { mark: 'still', tone: 'owner', owner: true, waiting: true });
@@ -253,9 +267,22 @@ export function censusTaskPhase(activity, detail = null, connected = true, { wai
     });
 }
 
+// While a root's subagent map stands beside its words (fork) or under them (team), its line leaves its team's tails to
+// the map (work_status.js projectedCardView): its telemetry line counts its external runs, and the fork and the Team door
+// name its helpers once the map holds a card for each helper the server counts, at any depth; until then (a helper's
+// first frame not here yet, an earlier episode's) its line keeps the server's count. Read in memory, never from history.
+const mappedRoot = (record) => !record.isSubagent && /^(fork|team)$/.test(record.root?.dataset?.taskMap || '');
+function mappedLine(record, view) {
+    if (typeof view.unmapped !== 'string') return view.beside;
+    const ids = Array.isArray(view.helpers) ? view.helpers : [];
+    const held = new Set([...(record.subagentsEl?.querySelectorAll?.('.chat-live-card.subagent') || [])].map((card) => card.dataset.taskId));
+    return ids.length && ids.every((id) => held.has(id)) ? view.beside : view.unmapped;
+}
+
 function recordPhase(record = {}, terminalPhase = 'done') {
     const finishingChild = record.isSubagent && record.finalizingHold;
-    const view = finishingChild && !record.workView?.finalizing ? null : record.workView;
+    const own = finishingChild && !record.workView?.finalizing ? null : record.workView;
+    const view = own && typeof own.beside === 'string' && mappedRoot(record) ? { ...own, secondary: mappedLine(record, own) } : own;
     if (!record.finished && record.root?.dataset?.portal === '1' && record.parkedPhase === 'unknown'
         && !record.finalizingHold && record.observedOutcome && !record.cancelPendingPolicy) return outcomeView(record.observedOutcome);
     const phase = record.isSubagent ? view?.phase || record.censusPhase || '' : record.censusPhase || 'working';
@@ -280,6 +307,29 @@ function recordPhase(record = {}, terminalPhase = 'done') {
         finishingReviews: Boolean(record.finishingReviews),
         modelActivity: record.modelActivity, workView: view, work: finishingChild && !view ? null : record.workLook,
     });
+}
+
+/** The external runs a root's telemetry line counts beside its standing map (chat_activity.js renderLiveCardMeta, which
+ *  keeps what it said in `runsSaid`): its work's, while its chip says its work's word, by the chip's typed phase (never
+ *  its translated word); a word that confirms no work (the connection lost, Activity unconfirmed: `unknown`), an outcome
+ *  or a Stop on its way counts none. `followRuns` repaints that line when the two part. */
+export function mappedRuns(record) {
+    const view = record?.workView;
+    return mappedRoot(record) && !record.finished && view?.runs && !record.cancelPendingPolicy
+        && record.phaseEl?.dataset?.phase === view.phase ? view.runs : '';
+}
+export function followRuns(record) {
+    if (record && (record.runsSaid || '') !== mappedRuns(record)) record.paintMeta?.();
+}
+
+/** A root's subagent map came or went, or its members did (task_map.js): its chip's line follows (recordPhase), when
+ *  the chip says what its record's view says; a word another path holds (a Stop on its way, a review anchor) keeps its own. */
+export function repaintMappedLine(record) {
+    if (!record?.phaseEl || record.finished || record.phaseEl.hidden || record.isSubagent) return false;
+    const desired = desiredLiveCardPhase(record);
+    const words = record.phaseEl.lastChild;
+    if (record.phaseEl.dataset.phase !== desired.phase || words?.nodeType !== 3 || words.data !== desired.text) return false;
+    return setLiveCardPhase(record, desired.phase, desired.text, desired.className, desired.secondary);
 }
 
 // The private chat record is an adapter, never the shared task-fact contract.
@@ -496,10 +546,15 @@ export function paintTaskPhase(phaseEl, view, secondaryEl = null, isSubagent = f
     const secondaryChanged = paintPhaseSecondary(secondaryEl, secondaryText, phaseEl.hidden);
     const { mark, words } = chipParts(phaseEl);
     const markChanged = paintStatusMark(mark, markView({ mark: view.mark, owner: view.owner, outcome: view.outcome }));
+    // A Pause still ending its work is typed beside its word for what counts it (task_map_facts.js): every paint says it.
+    const transition = view.pausing ? 'pausing' : '';
     const changed = phaseEl.dataset.phase !== activePhase
         || phaseEl.dataset.chipTone !== tone
         || phaseEl.className !== activeClassName
-        || words.data !== activeText;
+        || words.data !== activeText
+        || (phaseEl.dataset.transition || '') !== transition;
+    if (!transition) delete phaseEl.dataset.transition;
+    else if (phaseEl.dataset.transition !== transition) phaseEl.dataset.transition = transition;
     if (phaseEl.dataset.phase !== activePhase) phaseEl.dataset.phase = activePhase;
     if (phaseEl.dataset.chipTone !== tone) phaseEl.dataset.chipTone = tone;
     if (phaseEl.className !== activeClassName) phaseEl.className = activeClassName;
@@ -543,11 +598,13 @@ export function setLiveCardPhase(record, phase = 'working', text = '', className
     const view = recordPhase(record, phase);
     const changed = paintTaskPhase(record.phaseEl, {
         phase, text, className, secondary, ...chipLook(view.phase === phase ? view : plainView(phase)),
+        pausing: Boolean(view.pausing) && view.phase === phase && view.text === text,
     }, phaseSecondaryElement(record), record.isSubagent);
     // The exact phase rides with the chip word it explains, never beside another one; so does a held work's note.
     const detail = view.text !== text ? '' : view.detail ? fmt('Model call: {detail}', { detail: view.detail })
         : view.note || '';
     const detailChanged = paintLiveDetail(record, 'livePhaseDetail', detail);
+    if (!record.isSubagent) followRuns(record);
     return changed || detailChanged;
 }
 
@@ -616,6 +673,7 @@ export function setInertCardPresentation(record, enabled) {
     paintTaskPhase(record.phaseEl, { phase, secondary: view.secondary,
         text: record.phaseEl.textContent || view.text,
         className: record.phaseEl.className || view.className,
+        pausing: record.phaseEl.dataset.transition === 'pausing',
         ...chipLook(view.phase === phase ? view : plainView(phase)) },
         phaseSecondaryElement(record), record.isSubagent);
     if (record.root?.dataset) record.root.dataset.inert = enabled ? '1' : '0';

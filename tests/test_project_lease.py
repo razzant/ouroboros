@@ -149,21 +149,22 @@ def test_a_read_only_helper_neither_keeps_nor_takes_back_its_sleeping_roots_fold
     returning root waits for B before and after it does. A writing helper still keeps its root's lane as before."""
     shared, sleep = "/work/shared", {"reason": "sleep", "sleep": {"any_mail": True}}
     lane = ("folder", shared)
+    acting = lane + ("acting",)
     a, b = _in("pa", "a", shared, _budget_pause=sleep), _in("pb", "b", shared, _budget_pause=sleep)
     back = {**{k: v for k, v in a.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
     writer = _in("pb", "b-writer", shared, role="subagent", root="b")
     reader = _in("pa", "a-reader", shared, role="subagent", root="a", task_constraint={
         "mode": "local_readonly_subagent", "allow_enable": False, "allow_review": False})
     before = lane_holders([_meta(writer)], [back, b, reader])
-    assert before == {lane: {"b"}} and not candidate_is_leasable(back, before), "B keeps F: A's root waits"
+    assert before == {lane: {"b"}, acting: {"b"}} and not candidate_is_leasable(back, before), "B keeps F: A's root waits"
     assert candidate_is_leasable(reader, before), "the reader waits for no folder"
     after = lane_holders([_meta(writer), _meta(reader)], [back, b])
-    assert after == {lane: {"b"}} and not candidate_is_leasable(back, after), "A's running reader keeps A nothing"
+    assert after == {lane: {"b"}, acting: {"b"}} and not candidate_is_leasable(back, after), "A's running reader keeps A nothing"
     assert lane_holders([_meta(reader)], [a]) == {}, "a reader alone keeps its sleeping root nothing"
     assert lane_holders([], [a, reader]) == {}, "nor does a queued one take it back"
     third, a_writer = _in("pc", "c", shared), _in("pa", "a-writer", shared, role="subagent", root="a")
     kept = lane_holders([_meta(a_writer)], [a, third])
-    assert kept == {lane: {"a"}} and not candidate_is_leasable(third, kept), "a writing helper keeps it as before"
+    assert kept == {lane: {"a"}, acting: {"a"}} and not candidate_is_leasable(third, kept), "a live writer keeps the lane"
     assert lane_holders([], [a, a_writer]) == {lane: {"a"}}, "and a queued one takes it back once it is free"
 
 
@@ -340,7 +341,7 @@ def test_the_lane_is_its_trees_while_a_sleeping_root_waits_on_live_members():
     foreign = _in("alpha", "foreign", shared)
     foreign_kid = _in("alpha", "f-kid", shared, role="subagent", root="foreign")
     holders = lane_holders([_meta(kid)], [root, foreign, foreign_kid])
-    assert holders == {lane: {"root"}}, "a running child keeps its sleeping root's lane"
+    assert holders == {lane: {"root"}, acting: {"root"}}, "the in-place writer acts in its sleeping root's lane"
     assert candidate_is_leasable(kid, holders), "its own tree's lane admits it"
     assert not candidate_is_leasable(foreign, holders)
     assert not candidate_is_leasable(foreign_kid, holders), "another tree's child waits too"
@@ -438,6 +439,9 @@ def test_earlier_holders_of_one_folder_never_lock_each_other_and_a_newcomer_wait
     holders = lane_holders(acting, [woken(second), newcomer])
     assert not candidate_is_leasable(woken(second), holders), "the other holder's return waits while the first acts"
     assert not candidate_is_leasable(newcomer, holders)
+    writer = _in("p", "t1-kid", shared, role="subagent", root="t1")
+    holders = lane_holders([_meta(writer), helpers[1]], [first, woken(second)])
+    assert not candidate_is_leasable(woken(second), holders), "a cold hold never outranks a live in-place writer"
 
 
 def test_a_tree_with_only_queued_members_takes_its_folder_back_only_once_it_is_free(monkeypatch):
@@ -462,6 +466,134 @@ def test_a_tree_with_only_queued_members_takes_its_folder_back_only_once_it_is_f
                         if task.get("id") == "t1" else real(task))
     kept = lane_holders([writer], [asleep, newcomer])
     assert kept[lane] == {"x1", "t1"}, "accepted custody keeps what it held"
+
+
+def _volume(monkeypatch, root, insensitive):
+    """Spellings of one unmade folder in ``root`` (as written there, in lower case, in upper case) on a simulated
+    volume (``project_lease.folder_spellings`` reads ``workspace_admission.kept_path``): a case-insensitive one keeps
+    the first spelling for all three; on a case-sensitive one each spelling is a folder of its own."""
+    from ouroboros import workspace_admission
+
+    kept = root / "Shared"
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: kept
+                        if insensitive and str(path).casefold() == str(kept).casefold() else path)
+    return str(kept), str(root / "shared"), str(root / "SHARED")
+
+
+def _spelled(row):
+    """``row`` as the chooser keeps it after its off-Q read (``dispatch_choice._screen``, then ``_decide``)."""
+    from ouroboros.project_lease import keep_spellings, read_spellings
+
+    keep_spellings(row, read_spellings(row))
+    return row
+
+
+@pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
+def test_one_folder_in_two_spellings_is_one_lane_where_its_volume_reads_them_as_one(tmp_path, monkeypatch,
+                                                                                    insensitive):
+    """#5153: two roots and another tree's writing helper record one folder in two spellings. On a case-insensitive
+    volume the folder is one, so the second waits for the first whichever spelling either records, and its wait names
+    the holder's room and its own string; on a case-sensitive one they are two folders and run side by side. A row
+    compares its folder as its volume spells it only once it was read (``read_spellings``, off Q): unread, it compares
+    its string as before, so no blanket case fold ever glues two names."""
+    upper, lower, shout = _volume(monkeypatch, tmp_path, insensitive)
+    for held, other in ((upper, lower), (lower, upper)):
+        writer = _spelled(_in("p", "p1", held))
+        second, helper = _spelled(_in("q", "q1", other)), _spelled(_in("q", "k1", other, role="subagent", root="q9"))
+        holders = lane_holders([_meta(writer)], [second, helper])
+        assert candidate_is_leasable(second, holders) is not insensitive, (held, other)
+        assert candidate_is_leasable(helper, holders) is not insensitive, "so does another tree's writing helper"
+        assert lane_wait(second, holders, folder_projects([writer, second])) == ({
+            "lane": "folder", "task_id": "p1", "project_id": "p", "folder": other} if insensitive else {})
+        assert (second["workspace_root"], lane_folder(second)) == (other, other), "it keeps the string it binds"
+    holders = lane_holders([_meta(_spelled(_in("p", "p1", lower)))], [])
+    assert not candidate_is_leasable(_in("r", "r1", lower), holders), "unread, the holder's own string waits"
+    assert candidate_is_leasable(_in("r", "r2", upper), holders) is not insensitive, "as the volume spells it"
+    assert candidate_is_leasable(_in("r", "r3", shout), holders), "an unread spelling is no evidence"
+
+
+def test_a_queued_tree_never_takes_back_its_folder_while_another_tree_holds_it_in_another_spelling(tmp_path,
+                                                                                                   monkeypatch):
+    """#5153 for a sleeping tree whose members are only queued (``lane_holders``): another tree running in its folder
+    under another spelling holds it, so the sleeper keeps none and its helper waits; with the folder free, the tree
+    takes it back, under both names."""
+    (upper, lower, _shout), sleep = _volume(monkeypatch, tmp_path, True), {"reason": "sleep", "sleep": {}}
+    asleep = _spelled(_in("p", "t1", lower, _budget_pause=sleep))
+    its_kid = _spelled(_in("p", "t1-kid", lower, role="subagent", root="t1"))
+    held = lane_holders([_meta(_spelled(_in("r", "x1", upper)))], [asleep, its_kid])
+    assert held == {("folder", upper): {"x1"}, ("folder", upper, "acting"): {"x1"}}, "the folder is x1's"
+    assert not candidate_is_leasable(its_kid, held)
+    free = lane_holders([], [asleep, its_kid])
+    assert free == {("folder", lower): {"t1"}, ("spelling", upper): {"t1"}}
+    assert candidate_is_leasable(its_kid, free) and not candidate_is_leasable(_spelled(_in("r", "x2", upper)), free)
+
+
+def test_a_rows_spelling_is_its_last_reading_and_never_names_another_folder(tmp_path, monkeypatch):
+    """A row keeps only what its last off-Q read found (``keep_spellings``): a folder its volume spells as written
+    leaves nothing on the row, a restore reads every kept row again (``spell_folders``) instead of trusting an
+    earlier process's reading, and a row whose folder changed (a pending move) is compared by its new string, never by
+    the old folder's spelling (``same_folder``)."""
+    from ouroboros.project_lease import keep_spellings, same_folder, spell_folders
+
+    (upper, lower, _shout), other = _volume(monkeypatch, tmp_path, True), str(tmp_path / "other")
+    row = _spelled(_in("p", "p1", lower))
+    assert row["_folder_spellings"] == {lower: upper} and same_folder(row, lower, upper)
+    assert not same_folder(row, lower, other) and "_folder_spellings" not in _spelled(_in("p", "p2", upper))
+    holders = lane_holders([_meta(_in("q", "q1", upper))], [])
+    assert not candidate_is_leasable(row, holders)
+    assert candidate_is_leasable({**row, "_placement_folder": other}, holders), "its new folder, by its own string"
+    stale = {**_in("p", "p3", other), "_folder_spellings": {other: upper}}  # an earlier process's reading
+    assert not candidate_is_leasable(stale, holders)
+    spell_folders([stale])
+    assert "_folder_spellings" not in stale and candidate_is_leasable(stale, holders), "read again, it is its own"
+    keep_spellings(row, {lower: lower})
+    assert "_folder_spellings" not in row and candidate_is_leasable(row, holders)
+
+
+def test_two_spellings_of_one_real_folder_share_a_lane_only_where_this_volume_reads_them_as_one(tmp_path, monkeypatch):
+    """Use the test volume's actual lookup. Disable kept spelling to exercise stat-based comparison on it."""
+    import os
+
+    from ouroboros import workspace_admission
+    from ouroboros.project_lease import spell_folders
+
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    made, swapped = tmp_path / "Shared", tmp_path / "sHARED"
+    made.mkdir()
+    insensitive = swapped.exists() and os.path.samefile(made, swapped)
+    if not insensitive:
+        swapped.mkdir()  # a case-sensitive volume: a second folder of that name
+    first, second = _in("p", "p1", str(made)), _in("q", "q1", str(swapped))
+    spell_folders([first, second])
+    holders = lane_holders([_meta(first)], [second])
+    assert candidate_is_leasable(second, holders) is not insensitive
+    assert lane_wait(second, holders, folder_projects([first, second])) == ({
+        "lane": "folder", "task_id": "p1", "project_id": "p", "folder": str(swapped)} if insensitive else {})
+
+
+def test_a_restored_waiting_tree_and_both_writer_paths_use_current_file_ids(tmp_path, monkeypatch):
+    from ouroboros import workspace_admission
+    from ouroboros.project_lease import spell_folders
+
+    original, alias, other = map(str, (tmp_path / "Shared", tmp_path / "sHARED", tmp_path / "elsewhere"))
+    identities = {original: (2, 10), alias: (2, 10), other: (3, 10)}  # same inode across devices is not enough
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path: identities.get(str(path)))
+    asleep = _in("p", "p1", original, _budget_pause={"reason": "sleep"})
+    own_kid = _in("p", "p-kid", original, role="subagent", root="p1")
+    direct = _in("q", "q-kid", alias, role="subagent", root="q1")
+    inherited = _in("r", "r-kid", other, role="subagent", root="r1",
+                    metadata={"resource_intent": {"kind": "explicit_resource", "root": alias}})
+    spell_folders([asleep, own_kid, direct, inherited])
+    holders = lane_holders([], [asleep, own_kid])
+    assert candidate_is_leasable(own_kid, holders)
+    assert not candidate_is_leasable(direct, holders)
+    assert not candidate_is_leasable(inherited, holders)
+    assert candidate_is_leasable(_in("s", "s1", other, _folder_file_ids={other: identities[other]}), holders)
+
+    del identities[original]  # a restore must not use the old reading to claim a currently different directory
+    spell_folders([asleep, own_kid])
+    assert candidate_is_leasable(direct, lane_holders([], [asleep, own_kid]))
 
 
 def test_project_chat_id_policy():

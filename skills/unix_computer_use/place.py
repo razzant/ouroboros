@@ -24,7 +24,7 @@ import re
 import time
 from typing import Any
 
-from .mac_input import REFUSES_BEFORE_POSTING, permission_refusal, proved, with_refusal
+from .mac_input import POSTING_METHODS, diagnostic_lines, permission_refusal, proved, time_left, with_refusal
 from .macos_native import parse_info
 
 _UNREAD = object()  # "read the front yourself" marker for _finish
@@ -182,15 +182,17 @@ class PlaceMixin:
         return {"ok": False, "error": f"native helper gave no answer ({(err or out).strip()[:200] or f'exit {rc}'})", "op": op,
                 "no_answer": True}
 
-    def _front_local(self, rows: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    def _front_local(self, rows: list[dict[str, Any]] | None = None, *, until: float | None = None) -> dict[str, Any] | None:
         """Who is in front NOW, read fresh each call: macOS via ``lsappinfo``, X11 via ``xdotool getactivewindow``
         plus the ``wmctrl`` rows (or ``xdotool`` itself when wmctrl is absent); None = unknown."""
         plat = self._plat()
         if plat == "macos" and self._which_tool("lsappinfo"):
-            rc, out, _err = self._try(["lsappinfo", "front"], timeout=5)
+            if not (wait := time_left(until, 5)):
+                return None
+            rc, out, _err = self._try(["lsappinfo", "front"], timeout=wait)
             asn = out.strip()
-            if rc == 0 and asn:
-                rc, out, _err = self._try(["lsappinfo", "info", "-only", "pid", "-only", "bundleid", "-only", "name", asn], timeout=5)
+            if rc == 0 and asn and (wait := time_left(until, 5)):
+                rc, out, _err = self._try(["lsappinfo", "info", "-only", "pid", "-only", "bundleid", "-only", "name", asn], timeout=wait)
                 info = parse_info(out) if rc == 0 else {}
                 if info.get("pid"):
                     return info
@@ -261,7 +263,7 @@ class PlaceMixin:
         return out
 
     @staticmethod
-    def _target_error(app: str, res: dict[str, Any]) -> str:
+    def _target_error(app: str, res: dict[str, Any], *, activation_only: bool = False) -> str:
         reason = str(res.get("reason") or "")
         front = res.get("front") or {}
         where = f" ({front.get('app') or front.get('title')} is in front)" if isinstance(front, dict) and (front.get("app") or front.get("title")) else ""
@@ -282,7 +284,8 @@ class PlaceMixin:
             "not_frontmost_after_activate",
         }):
             detail = res.get("error") or f"System Events was asked to switch apps but the target was not verified{where}"
-            notice = f"{app!r}: {detail}; subsequent targeted input was not sent."
+            suffix = "." if activation_only and res.get("backend") == "ssh_macos" else "; subsequent targeted input was not sent."
+            notice = f"{app!r}: {detail}{suffix}"
             if reason == "not_frontmost_after_activate":
                 return notice + " Ask the owner to select the requested window manually."
             if reason in ("activation_outcome_unknown", "automation_outcome_unknown"):
@@ -311,7 +314,8 @@ class PlaceMixin:
             return f"the running applications could not be listed ({res.get('error')}); nothing was sent"
         return str(res.get("error") or f"{app!r} could not be targeted{where}; nothing was sent")
 
-    def _ctx_from_activation(self, app: str, res: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    def _ctx_from_activation(self, app: str, res: dict[str, Any], *, activation_only: bool = False
+                             ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """An activation result (helper, X11 or remote) -> (refusal, context). ``delivered_to`` is only ever the
         verified front read, never the requested target."""
         if res.get("reason") == "stopped":
@@ -327,7 +331,7 @@ class PlaceMixin:
         ctx: dict[str, Any] = {"target": target, "front_before": res.get("front_before")}
         if not res.get("ok"):
             refusal: dict[str, Any] = {"ok": False, "reason": str(res.get("reason") or "target_unavailable"),
-                                       "error": self._target_error(app, res), "target": target}
+                                       "error": self._target_error(app, res, activation_only=activation_only), "target": target}
             for key in ("candidates", "running", "running_more", "backend"):
                 if res.get(key):
                     refusal[key] = res[key]
@@ -335,6 +339,16 @@ class PlaceMixin:
                 refusal["front"] = res["front"]
             if res.get("reason") == "automation_denied":
                 refusal.update(permission_refusal("automation_system_events"))
+            if res.get("transport_failed"):
+                refusal["transport_failed"] = True
+                if res.get("front_before") is not None:
+                    refusal["front_before"] = res["front_before"]
+                if res.get("returncode") is not None:
+                    refusal["returncode"] = res["returncode"]
+                if not activation_only:
+                    refusal["dispatched"] = False  # only the preflight ran, not the requested input
+                if res.get("activated") is True:
+                    refusal.update(observed_effect=True, activation_done=True)
             return refusal, ctx
         ctx["delivered_to"] = res.get("front")
         if "automation_system_events" in (res.get("permissions_available") or []):
@@ -342,7 +356,8 @@ class PlaceMixin:
         return None, ctx
 
     def _begin(self, app: str, wait_ms: int = 2000, *, raise_policy: str = "allow",
-               connection: tuple[str, dict[str, Any]] | None = None, ask_stop: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+               connection: tuple[str, dict[str, Any]] | None = None, ask_stop: bool = False,
+               activation_only: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Before an input: resolve and bring ``app`` forward (launch-free) and verify it is in front.
 
         Returns ``(refusal, context)``: a refusal sends nothing. With no ``app`` the context only records who
@@ -360,7 +375,7 @@ class PlaceMixin:
             if not app:
                 return None, {}
             res = self._remote_activate_dict(conn, app, int(wait_ms), raise_policy=raise_policy, ask_stop=ask_stop)
-            return self._ctx_from_activation(app, res)
+            return self._ctx_from_activation(app, res, activation_only=activation_only)
         ctx: dict[str, Any] = {}
         if not app:
             ctx["front_before"] = ctx["delivered_to"] = self._front_local()
@@ -399,7 +414,7 @@ class PlaceMixin:
                 res = self._x11_activate(app, int(wait_ms), ask_stop=ask_stop)
         else:
             res = {"ok": False, "reason": "unsupported", "error": f"no application targeting on {plat}/{self._session()}"}
-        return self._ctx_from_activation(app, res)
+        return self._ctx_from_activation(app, res, activation_only=activation_only)
 
     def _recheck(self, ctx: dict[str, Any], *, later: bool = False) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         """Before a later step of one call (a key sequence, ``later``) or a never-policy input's first step: read the
@@ -465,7 +480,8 @@ class PlaceMixin:
             payload["note"] = f"{payload['note']}; {payload.pop('error')}"
         return self._json_text(payload)
 
-    def _finish(self, payload: dict[str, Any], ctx: dict[str, Any], stderr: str = "", *, after: Any = _UNREAD) -> dict[str, Any]:
+    def _finish(self, payload: dict[str, Any], ctx: dict[str, Any], stderr: str = "", *, after: Any = _UNREAD,
+                controls: str | None = None) -> dict[str, Any]:
         """Compose the place facts of an input receipt (any transport) and demote a dispatch the helper itself
         refused (the macOS input or paste chord program warns on stderr, posts nothing and exits 0). ``after`` is the
         post-input front; the local backends read it here, the remote ones pass what their probe printed (None = unread)."""
@@ -491,7 +507,19 @@ class PlaceMixin:
         # fact); None = unknown (the call that carried the input did not answer). Unknown is never read as "not sent".
         dispatched = payload.get("dispatched")
         switched = f"; the switch to {target.get('requested')} ran before it" if payload.get("activation_done") else ""
-        if not payload.get("ok") and not steps_done:
+        method = payload.get("method")
+        label = {"paste": "paste chord", "command_chord": "Command chord"}.get(method)
+        ending = f"the {label} was not sent" if label else "nothing was sent"
+        lines = (diagnostic_lines(stderr if controls is None else controls)
+                 if method in POSTING_METHODS and dispatched is not False and not payload.get("posted") else [])
+        dropped = f"WARNING: Accessibility privileges not enabled (no right to post input events); {ending}" in lines
+        refusal_text = "\n".join(line for line in lines if line.startswith("Unable to get key code for ")
+                                 and line.endswith("; " + ending))
+        unread = not dropped and ("keyboard layout could not be read" in refusal_text or (not label and
+                  f"WARNING: the active keyboard layout could not be read (no layout data); {ending}" in lines))
+        untyped = [] if dropped or unread else re.findall(r"^Unable to get key code for (\S+)", refusal_text, re.M)
+        helper_refused = untyped or dropped or unread
+        if not payload.get("ok") and not steps_done and not helper_refused:
             if isinstance(before, dict) and (not known or not same_place(before, delivered)):
                 payload["front_before"] = before
             if dispatched is False:
@@ -503,7 +531,8 @@ class PlaceMixin:
             if known:
                 payload["front_at_dispatch"] = delivered
             if dispatched is None:
-                payload["note"] = ("the call that carried the input did not answer, so whether it ran and whether anything "
+                copied = "the clipboard write completed; " if payload.get("clipboard_done") else ""
+                payload["note"] = (copied + "the call that carried the input did not answer, so whether it ran and whether anything "
                                    f"reached {where or 'the front application'} is unknown (do not assume it did not)" + switched)
                 return payload
             # The input helper ran and did not report success: whether anything reached the screen is unknown.
@@ -513,7 +542,7 @@ class PlaceMixin:
         payload["delivered_to"] = delivered if known else "unknown"
         if isinstance(before, dict) and known and not same_place(before, delivered):
             payload["front_before"] = before
-        if not payload.get("ok"):
+        if not payload.get("ok") and not helper_refused:
             # Some steps of one call completed before it stopped (``error`` says why); the failing step may have been
             # dispatched (its outcome is unknown) or withheld.
             if dispatched:
@@ -525,25 +554,16 @@ class PlaceMixin:
             payload["note"] = (f"{steps_done} of {payload.get('steps_total')} step(s) completed while {where or 'an unknown application'} "
                                "was in front; " + next_step + "the rest were not sent; this tool observed no UI change")
             return payload
-        dropped = "accessibility" in text.lower() and "not enabled" in text.lower()
-        # An unread layout says so in words of its own (paste_chord.js wraps them in its "Unable to get key code" line):
-        # nothing is known about the keys then, which is not "no key gives it".
-        unread = not dropped and "keyboard layout could not be read" in text
-        untyped = [] if unread else re.findall(r"Unable to get key code for (\S+)", text)
-        if untyped or dropped or unread:
+        if helper_refused:
             payload.pop("observed_effect", None)
             payload["ok"] = False
-            method = payload.get("method")
             # A held Command chord uses the input program for timed release. Its refusal names the same search as a tap.
-            command_plane = method == "command_chord" or (method == "cg_events" and " under Command or Command+Shift); nothing was sent" in text)
+            command_plane = method == "command_chord" or (method == "cg_events" and " under Command or Command+Shift); nothing was sent" in refusal_text)
             what = {"paste": "paste chord", "command_chord": "shortcut"}.get(method, "input")
-            if method in REFUSES_BEFORE_POSTING:
-                # These programs refuse before they make an event: nothing was posted, a known fact.
-                payload["dispatched"] = False
-                if isinstance(payload.get("delivered_to"), dict):
-                    payload["front"] = payload.pop("delivered_to")
-                else:
-                    payload.pop("delivered_to", None)
+            # These programs refuse before they make an event, even if the transport did not finish.
+            payload["dispatched"] = False
+            if isinstance(payload.pop("delivered_to", None), dict):
+                payload["front"] = delivered
             if untyped and method == "paste":
                 error = ("no key of the active keyboard layout gives V under Command, so the paste chord was not sent: "
                          "switch the layout, or use the app's own commands")
@@ -589,7 +609,7 @@ class PlaceMixin:
         if not app:
             return self._json_text({"ok": False, "error": "app is required (a running application's name, bundle id or pid:<n>)"})
         wait_ms = max(200, min(10_000, int(wait_ms or 2000)))
-        refusal, ctx = self._begin(app, wait_ms)
+        refusal, ctx = self._begin(app, wait_ms, activation_only=True)
         if refusal:
             return self._json_text(refusal)
         target = ctx["target"]

@@ -1158,14 +1158,13 @@ def test_a_file_dropped_over_the_band_uploads(files_ui):
         page.close()
 
 
+@pytest.mark.parametrize("files_ui", ["chromium"], indirect=True)
 def test_a_real_file_let_go_on_files_uploads_under_the_windows_file_drags(files_ui, tmp_path):
     """Files keeps its own drop while the window takes file drags for the rooms (window_file_drop.js): the page cancels
     the drag and names its drop effect before the event reaches the window, which then leaves both alone. A drop effect
     of "none" written there would make the engine refuse the drop, which a dispatched event cannot show, so Chromium's
     protocol drags a real file to the list's head (WebKit has no such door): the overlay shows while it is held, no
     room's field lights, and the drop asks for the upload."""
-    if files_ui["engine"] != "chromium":
-        pytest.skip("only Chromium's protocol drives a real file drag")
     dropped = tmp_path / "upload.txt"
     dropped.write_text("upload body", encoding="utf-8")
     page, fixture = _files_at(files_ui, 1280, 800, False)

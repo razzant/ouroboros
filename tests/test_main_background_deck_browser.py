@@ -1214,7 +1214,7 @@ def test_main_map_pick_does_not_open_its_stack_or_fold_the_neighbor(tmp_path):
         frames += [_say(task_id, "Scheduled verification complete.", _at(f"22:{minute}:00"), suggested_name=task_id),
                    _done(task_id, _at(f"22:{minute}:50"), quiet_effective=True)]
     frames.append(("chat", {"chat_id": 1, "role": "user", "ts": _at("22:32"), "text": "Anything else?"}))
-    # The phone cannot caption a team this wide; the ordinary map's overflow is shown in rows of beads.
+    # A settled team this wide waits behind its Team door; its list names every member, one row each.
     for i in range(24):
         child = f"morning-check-{i}"
         frames.append(_say(child, "Check complete.", _at(f"22:31:{i + 1:02d}"), subagent_task_id=child,
@@ -1229,8 +1229,8 @@ def test_main_map_pick_does_not_open_its_stack_or_fold_the_neighbor(tmp_path):
         page.set_default_timeout(5000)
         front = page.locator(FRONT_A)
         expect(front).to_have_attribute("data-deck", "closed")
-        front.locator('button.task-map-team[aria-expanded="false"]').tap()
-        hits = front.locator('.task-map-hit[data-role="run"]:not(.ghost)')
+        front.locator(f'[data-team="{parent}"][aria-expanded="false"]').tap()
+        hits = front.locator('.task-map-roster:not([hidden]) .task-map-member')
         expect(hits.first).to_be_visible()
         second = page.locator(f'{MAIN} > .chat-live-card[data-task-id="late-check"]')
         second.locator('.chat-relay-act').tap()
@@ -1240,31 +1240,33 @@ def test_main_map_pick_does_not_open_its_stack_or_fold_the_neighbor(tmp_path):
         # Record the trusted browser hit, not merely the selector asked of the driver.
         page.evaluate("""() => { window.__mapPress = [];
             for (const type of ['pointerdown', 'click']) document.addEventListener(type, (e) => {
-                const {tagName, className} = e.target;
-                window.__mapPress.push({type, tagName, className, trusted: e.isTrusted, pointer: e.pointerType});
+                const {tagName} = e.target, member = Boolean(e.target.closest?.('.task-map-member'));
+                window.__mapPress.push({type, tagName, member, trusted: e.isTrusted, pointer: e.pointerType});
             }, true);
         }""")
         hits.first.scroll_into_view_if_needed()
         _save_shot(page, tmp_path, "map-before-press")
         hit = hits.first.evaluate("""n => { const r = n.getBoundingClientRect(), x = r.x + r.width / 2, y = r.y + r.height / 2;
-            return {x, y, exact: document.elementFromPoint(x, y) === n}; }""")
+            return {x, y, exact: n.contains(document.elementFromPoint(x, y))}; }""")
         assert hit["exact"], hit
         page.touchscreen.tap(hit["x"], hit["y"])
-        menu = page.locator('.task-map-list:not([data-leaving])')
+        plate = front.locator('.chat-live-card.subagent[data-map-place="plate"]')
         page.evaluate(_SETTLED)
-        trace = {"press": page.evaluate("window.__mapPress"), "menu": menu.is_visible(),
+        trace = {"press": page.evaluate("window.__mapPress"), "plate": plate.is_visible(),
                  "states": [front.get_attribute("data-deck"), second.get_attribute("data-deck")]}
         dest = producer_evidence_dir(tmp_path, "main-background-deck")
         (dest / "map-press.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
         _save_shot(page, tmp_path, "map-after-press")
         assert any(e["type"] == "pointerdown" and e["pointer"] == "touch" and e["trusted"] for e in trace["press"]), trace
-        assert any(e["type"] == "click" and e["className"] == "task-map-hit" and e["trusted"] for e in trace["press"]), trace
-        assert trace["menu"], trace
-        expect(menu.locator('.task-map-row').first).to_be_visible()
+        assert any(e["type"] == "click" and e["member"] and e["trusted"] for e in trace["press"]), trace
+        assert trace["plate"], trace
         assert trace["states"] == ["closed", "open"], trace
 
-        page.keyboard.press("Escape")
-        expect(menu).to_have_count(0)
+        # The map's own Back gives the list back, opening and folding no stack either.
+        front.locator('.task-map-head > [data-back]').tap()
+        expect(hits.first).to_be_visible()
+        expect(plate).to_have_count(0)
+        expect(front).to_have_attribute("data-deck", "closed")
         expect(second).to_have_attribute("data-deck", "open")
         # The timestamp is plain card face, and the explicit capsule still opens the same stack.
         front.locator('.chat-bg-deck-span').tap()

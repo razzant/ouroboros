@@ -11,7 +11,11 @@ from ouroboros.tools import shell
 from ouroboros.tools.process_facts import consume_last_process_facts
 from tests._fake_home_registry import _registry_under_fake_home
 
-
+# The host's limit for each outcome. A body that ends by itself gets ordinary time it never spends; only the
+# hanging body gets a short one, still long enough for the child to start and write its marker before the kill
+# (#4545: at a 1 s limit a loaded host timed out the bodies that end by themselves).
+SELF_ENDING_LIMIT_SEC = 60
+HANG_LIMIT_SEC = 5
 
 
 @pytest.fixture
@@ -69,6 +73,7 @@ def test_long_prose_is_not_a_path_or_an_audit_failure(registry, monkeypatch, too
 @pytest.mark.parametrize("ending,code", [("", "OK"), ("sys.exit(7)\n", "SHELL_EXIT_ERROR"),
                                          ("time.sleep(30)\n", "TOOL_TIMEOUT")])
 def test_secondary_audit_failure_preserves_real_process_outcome(registry, monkeypatch, tool, ending, code):
+    limit = HANG_LIMIT_SEC if code == "TOOL_TIMEOUT" else SELF_ENDING_LIMIT_SEC
     scan_calls = []
 
     def unavailable(_ctx, cmd, *_args, **_kwargs):
@@ -80,9 +85,12 @@ def test_secondary_audit_failure_preserves_real_process_outcome(registry, monkey
         return []
 
     monkeypatch.setattr(shell, "_mentioned_user_file_outputs_without_declaration", unavailable)
-    result = registry.execute_result(tool, _arguments(tool, _body(ending), timeout_sec=1))
+    result = registry.execute_result(tool, _arguments(tool, _body(ending), timeout_sec=limit))
     facts = consume_last_process_facts()
-    assert (registry._ctx.task_drive_root() / "once.txt").read_text(encoding="utf-8") == "once\n"
+    # The body's first line ran exactly once, whatever ended the process: nothing re-ran it after its end.
+    marker = registry._ctx.task_drive_root() / "once.txt"
+    assert marker.is_file(), f"the body never reached its first line within its {limit} s limit: {result.text}"
+    assert marker.read_text(encoding="utf-8") == "once\n", "the body ran more than once"
     assert result.code == code, result.text
     assert "pre_exec_failure" not in facts
     assert facts["duration_ms"] >= 0
