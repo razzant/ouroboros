@@ -68,6 +68,7 @@ _ADDED_OWNERS = {
     "USAGE_DISPLAY_LOCK_TIMEOUT_SEC": runtime_limits,
     # The kill-and-reap bound of one captured local Git read (vcs_read history and identity).
     "GIT_READ_CAPTURE_TIMEOUT_SEC": runtime_limits,
+    "VERIFICATION_CMP_TIMEOUT_SEC": runtime_limits,
     "IMMEDIATE_SETTINGS": settings_scales,
     "RESTART_REQUIRED_SETTINGS": settings_scales,
     # When a saved choice is consumed (the Settings row's timing): one label over the sets above, the route

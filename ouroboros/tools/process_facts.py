@@ -77,6 +77,15 @@ def redact_process_data(value, *, stream=False):
                  # round-trip unchanged in the durable row and the typed result alike: a selected
                  # value equal to one must not rewrite the code (arbitrary text elsewhere masks).
                  "output_source_unavailable", "output_source_call_unavailable"}
+        if value.get("operation_outcome") == "unknown":
+            typed.add("operation_outcome")  # an executor's unknown completion is not process output
+        if value.get("check_surface") == "unavailable":
+            typed.add("check_surface")  # no artifact lifecycle observation was made
+        if "comparison_cause" in value:
+            from ouroboros._outcome_receipts import receipt_comparison_cause
+
+            if receipt_comparison_cause(value):
+                typed.add("comparison_cause")
         return {key: item if key in typed else redact_process_data(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_process_data(item) for item in value]
@@ -147,7 +156,7 @@ _RAW_JSON_LINE_BREAKS = str.maketrans(dict.fromkeys("\x85\u2028\u2029", "\n"))
 
 def receipt_line_safe(text):
     """``text`` with the line breaks ``str.splitlines`` honours but JSON writes raw (U+0085, U+2028, U+2029) folded to
-    ``\\n``: a bounded preview stored in a JSONL receipt keeps its row one line for ``read_receipts``."""
+    ``\\n``: a bounded preview stored in a receipt shows them as ordinary newlines (its row ends at LF alone)."""
     return str(text or "").translate(_RAW_JSON_LINE_BREAKS)
 
 
