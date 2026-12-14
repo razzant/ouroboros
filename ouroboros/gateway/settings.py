@@ -904,13 +904,13 @@ async def api_settings_get(request: Request) -> JSONResponse:
                 raise ValueError
         except ValueError:
             return json_error("'window' must be a non-negative integer", 400)
-        model = str(request.query_params.get("model") or settings.get("OUROBOROS_MODEL") or "")
-        route = _active_main_route(settings, model_override=model,
+        route = _active_main_route(settings, model_override=request.query_params.get("model", ""),
             use_local_override=request.query_params.get("local") == "true")
         try:
             return JSONResponse(await asyncio.to_thread(response_limit_preview, request_drive_root(request), route,
                 account=request.query_params.get("account", ""), settings=settings,
-                role=request.query_params.get("role", "main"), window=window))
+                role=request.query_params.get("role", "main"), window=window,
+                window_from=request.query_params.get("window_from", ""), window_account=request.query_params.get("window_account", "")))
         except ValueError as exc:
             return json_error(str(exc), 400)
     safe = {k: v for k, v in settings.items()}

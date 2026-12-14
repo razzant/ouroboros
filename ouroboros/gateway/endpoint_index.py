@@ -335,7 +335,8 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),
     "GET /api/settings": Shape(
-        "200:SettingsReadResponse|MainMemoryBudgetResponse", query="websearch_preview response_limit_preview main_memory_budget model account local backend",
+        "200:SettingsReadResponse|MainMemoryBudgetResponse|ResponseLimitPreview|WebSearchRoute 400:ErrorResponse",
+        query="websearch_preview response_limit_preview main_memory_budget model account local backend role window window_from window_account",
         note="masked secrets read back as placeholders; sending a placeholder keeps the stored value; main_memory_budget=1 answers the read-only Models meter"),
     "POST /api/settings": Shape(
         "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",

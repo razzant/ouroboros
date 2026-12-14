@@ -23,6 +23,7 @@ import pytest
 from ouroboros.gateway.reply_preparation import reply_preparation
 from ouroboros.task_results import STATUS_COMPLETED, STATUS_RUNNING, write_task_result
 from tests._budget_pause_exact_helpers import _install_queue
+from tests._model_wait_retry import assert_model_wait_retried, retry_model_wait, waiting_model_wait
 
 
 ORIGIN = {"origin_message_ref": {"chat_id": 1, "client_message_id": "m-1", "ts": "2026-10-17T00:00:00+00:00"}}
@@ -438,23 +439,16 @@ def test_a_direct_turn_holds_its_delegated_run_on_its_live_context(world, body, 
 def panel(world, monkeypatch):
     """One real review operation of a root, its seats run by the test."""
     from ouroboros import config, review_operation
-    from ouroboros.model_wait import TaskModelWait
+    from ouroboros.model_wait import ModelWaitInterrupted, TaskModelWait
     from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, ActiveReviewAttempt, _emit_operation
     from ouroboros.review_records import ReviewSlot
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     monkeypatch.setattr(config, "CLAUDEXOR_MODEL_POLL_INTERVAL_SEC", 0.02)
-    released: dict = {}
-
-    def drain(self):
-        for row in self.waits.values():
-            if row.get("state") == "waiting" and released.get(row.get("_slot_id")):
-                row["_action"] = {"action": "retry", "request_id": f"r-{row['_slot_id']}"}
-
-    monkeypatch.setattr(review_operation._OperationWait, "_drain_controls", drain)
+    cancel = threading.Event()
     supervisor = _Supervisor(world)
     request = SimpleNamespace(surface="multi_model_review", retry_key="rk", policy={}, task_attempt=1)
-    state = SimpleNamespace(threads=[], entries={})
+    state = SimpleNamespace(threads={}, entries={})
 
     def build(task_id, chat_id, *, local):
         tool_context = SimpleNamespace(task_id=task_id, task_attempt=1, event_queue=None if local else supervisor,
@@ -489,25 +483,36 @@ def panel(world, monkeypatch):
                         task_id=state.operation.task_id, request=request, entry=entry, slot=slot, phase="finished")
 
     def quota(slot_id):
+        waiter = state.operation.wait
+
         def run():
             with usage_scope(UsageScope(review_slot_id=slot_id)):
-                state.operation.wait.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
-                                          {"model_role": "review", "model": "plain-model"})
+                try:
+                    waiter.wait(None, SimpleNamespace(code="subscription_window_exhausted"),
+                                {"model_role": "review", "model": "plain-model"}, caller_cancel=cancel)
+                except ModelWaitInterrupted as exc:
+                    assert cancel.is_set() and exc.control_reason == "caller_cancelled"
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        state.threads.append(thread)
-        assert _until(lambda: slot_id in state.operation.wait.waiting_slots())
+        state.threads[(waiter.owner_id, slot_id)] = thread
+        assert _until(lambda: waiting_model_wait(waiter, slot_id=slot_id))
+        assert slot_id in waiter.waiting_slots()
 
     def resolve(slot_id):
-        released[slot_id] = True
-        assert _until(lambda: slot_id not in state.operation.wait.waiting_slots())
+        waiter = state.operation.wait
+        wait_id = retry_model_wait(waiter, slot_id=slot_id)
+        thread = state.threads[(waiter.owner_id, slot_id)]
+        thread.join(5)
+        assert not thread.is_alive() and slot_id not in waiter.waiting_slots()
+        assert_model_wait_retried(waiter, wait_id)
 
     panel = SimpleNamespace(build=build, seat=seat, settle=settle, quota=quota, resolve=resolve, state=state,
                             supervisor=supervisor)
     yield panel
-    released.update({slot: True for slot in ("a", "b", "c")})
-    for thread in state.threads:
+    cancel.set()
+    for thread in state.threads.values():
         thread.join(5)
+        assert not thread.is_alive()
     with _ACTIVE_LOCK:
         for entry, _slot in state.entries.values():
             _ACTIVE.pop(entry.key, None)
@@ -915,37 +920,52 @@ def test_real_in_slot_tools_declare_their_wait_and_re_announce_at_return(world):
 
 
 def test_a_resolved_access_wait_re_announces_and_an_interrupted_one_does_not(world, monkeypatch):
-    from ouroboros import review_operation
+    from ouroboros import post_task_checkpoint, review_operation
     from ouroboros.model_wait import ModelWaitInterrupted, TaskModelWait
 
-    write_task_result(world.root, "root-m", STATUS_RUNNING, chat_id=1)
-
-    def drain(self):
-        for row in self.waits.values():
-            if row.get("state") == "waiting":
-                row["_action"] = {"action": "retry", "request_id": "r-1"}
-
-    monkeypatch.setattr(TaskModelWait, "_drain_controls", drain)
-    monkeypatch.setattr(review_operation._OperationWait, "_drain_controls", drain)
     quota = SimpleNamespace(code="subscription_window_exhausted")
     # The author resolved; the author interrupted; a reviewer of the task's panel resolved;
     # an owner that is neither (a post-task owner, no context and no panel) resolved.
     for closed, owner, announced in ((False, "author", True), (True, "author", False), (False, "panel", True),
                                      (False, "other", False)):
+        task_id = f"root-m-{owner}"
+        if owner == "author":
+            _pooled(world, task_id)
+        else:
+            write_task_result(world.root, task_id, STATUS_RUNNING, chat_id=1)
         events = queue_module.Queue()
-        waiter = TaskModelWait(task={"id": "root-m", "chat_id": 1}, drive_root=world.root,
+        waiter = TaskModelWait(task={"id": task_id, "chat_id": 1}, drive_root=world.root,
                                event_queue=events, worker_slot_held=True)
         if owner == "author":
-            waiter.tool_context = SimpleNamespace(event_queue=events, task_id="root-m", current_chat_id=1)
-        if owner == "panel":
-            waiter = review_operation.ReviewOperation(
+            waiter.tool_context = SimpleNamespace(event_queue=events, task_id=task_id, current_chat_id=1)
+        elif owner == "panel":
+            operation = review_operation.ReviewOperation(
                 parent=waiter, request=SimpleNamespace(surface="multi_model_review", retry_key="rk", policy={}),
-                task_id="root-m", result_root=world.root).wait
+                task_id=task_id, result_root=world.root)
+            with review_operation._LOCK:
+                monkeypatch.setitem(review_operation._LIVE, operation.owner_id, operation)
+            waiter = operation.wait
+        else:
+            with post_task_checkpoint.POST_TASK_SYNTHESIS_LOCK:
+                monkeypatch.setitem(post_task_checkpoint.POST_TASK_SYNTHESIS_INFLIGHT,
+                                    (str(world.root.resolve()), task_id), waiter)
         waiter.closed = closed
+        retries, polls = [], []
+
+        def poll():
+            polls.append(True)
+            if len(polls) == 1:
+                retries.append(retry_model_wait(waiter))
+            return "test_wait_limit" if len(polls) > 2 else None
+
         try:
-            waiter.wait(None, quota, {"model_role": "main", "model": "plain-model"})
-        except ModelWaitInterrupted:
-            assert closed
+            waiter.wait(None, quota, {"model_role": "main", "model": "plain-model", "model_poll_control": poll})
+        except ModelWaitInterrupted as exc:
+            assert closed and exc.control_reason == "task_ended" and not retries
+        else:
+            assert not closed
+            [wait_id] = retries
+            assert_model_wait_retried(waiter, wait_id)
         kinds = [event["type"] for event in _supervised(world, events)]
         assert ("typing_start" in kinds) is announced, (owner, kinds)
 

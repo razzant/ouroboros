@@ -78,7 +78,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens (§7); `main_memory_budget=1` (§6.6) |
+| GET | `/api/settings` | effects, tokens (§7); window, Web search and memory previews (CLIENT_CONTRACT §9) |
 | POST | `/api/settings` | origin, conditions, receipt (§7) |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |

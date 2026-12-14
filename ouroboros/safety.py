@@ -966,9 +966,7 @@ def _safety_model_call(
                         model_role=model_role, model_account_override=account, processing_preference=processing,
                         wait_for_resources=(not mode_has_unrestricted_agency(_runtime_mode(ctx))
                                             if wait_for_resources is None else wait_for_resources),
-                        response_format=({"type": "json_object"}
-                                         if LLMClient.supports_response_format(light_model, use_local=use_local)
-                                         else None),
+                        default_response_format={"type": "json_object"},
                         **({"caller_dispatch_deadline_ts": deadline} if deadline is not None else {}),
                     )
             except Exception as e:

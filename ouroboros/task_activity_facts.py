@@ -108,17 +108,18 @@ def merge_activity_display(activity: dict, facts: dict, queue_actor) -> None:
     display = dict(facts.get("display") or {})
     recorded_waits = display.pop("model_waits", {})
     attempt = int(activity.get("task_attempt") or 1)
-    # Live owners and canonical results can land apart. Use only this attempt and the newest recorded revision.
-    waits = {}
-    for source in (recorded_waits, activity.get("model_waits") or {}):
-        for wait_id, wait in source.items():
-            if not isinstance(wait, dict) or wait.get("task_attempt") != attempt:
-                continue
-            revision = wait.get("revision")
-            previous = (waits.get(wait_id) or {}).get("revision")
-            # An unreadable live revision cannot authorize the older result's controls.
-            if type(revision) is not int or type(previous) is not int or revision >= previous:
-                waits[wait_id] = wait
+    waits = {key: row for key, row in (activity.pop("model_waits", None) or {}).items()
+             if isinstance(row, dict) and row.get("task_attempt") == attempt}
+    for wait_id, row in recorded_waits.items():
+        if not isinstance(row, dict) or row.get("task_attempt") != attempt:
+            continue
+        # The decision writer can claim and save without a worker publication. At a tie, use the entire
+        # canonical row of that owner; never lend its controls to someone else's or an unreadable live revision.
+        live = waits.get(wait_id)
+        if live is None or ((row.get("model_wait_owner_id") or "") == (live.get("model_wait_owner_id") or "")
+                            and type(row.get("revision")) is type(live.get("revision")) is int
+                            and row["revision"] >= live["revision"]):
+            waits[wait_id] = row
     activity.update(display)
     if waits:
         activity["model_waits"] = waits

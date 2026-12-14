@@ -138,8 +138,8 @@ test('Empty following roles inherit ordinary tier and user-set window along thei
         modelProcessingPreferences: { main: 'fast' } };
     const assignments = (state) => Object.fromEntries(rows(summaryOf(state).step.html(), 'assignments'));
     const throughMain = assignments(draft);
-    assert.match(throughMain['Safety Supervisor'], /^Uses Light · Codex · gpt-test · Account: fixture-studio · Processing: Fast .* · 200,000 tokens, set by you$/);
-    assert.match(throughMain.Light, /Auto rotation · Processing: Fast \(from Models\) · 200,000 tokens, set by you/,
+    assert.match(throughMain['Safety Supervisor'], /^Uses Light · Codex · gpt-test · Account: fixture-studio · Processing: Fast .* · 200,000 tokens, window setting from Main$/);
+    assert.match(throughMain.Light, /Auto rotation · Processing: Fast \(from Models\) · 200,000 tokens, window setting from Main/,
         'Light keeps Auto rotation while inheriting Main ordinary tier and manual window');
     assert.match(assignments({ ...draft, lightModel: CODEX })['Safety Supervisor'],
         /^Uses Light · Codex · gpt-test · Auto rotation · Processing: Route default \(inherited\)$/, 'an explicit Light cuts off Main');

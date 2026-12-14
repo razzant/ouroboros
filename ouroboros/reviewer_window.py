@@ -200,18 +200,18 @@ def resolve_reviewer_window(
     sharing remote fetches through the cache."""
     model = str(model_id or "")
     try:
-        from ouroboros.capability_evidence import model_account_options, probe, route_fingerprint, with_role_window
+        from ouroboros.capability_evidence import SOURCE_USER_SETTING, model_account_options, probe, route_fingerprint
         from ouroboros.config import DATA_DIR, runtime_settings
         from ouroboros.context_window import resolve_window, route_observation_scope
-        from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+        from ouroboros.llm_routing import resolve_target
         from ouroboros.provider_models import capability_base_url, provider_for_model, review_model_uses_local
+        from ouroboros.response_limits import resolve_role_window
 
+        settings = runtime_settings()
         # A retrieving row never travels the local lane: its target is a harness
         # route, so the local-model predicate has nothing to say about it.
         if use_local is None:
-            use_local = False if session else review_model_uses_local(model)
-        from ouroboros.llm_routing import resolve_target
-        settings = runtime_settings()
+            use_local = not session and review_model_uses_local(model, settings=settings)
         if session:
             target, identity = None, {"provider": SESSION_ROUTE_PROVIDER, "model": model, "base_url": ""}
         elif use_local:
@@ -225,11 +225,9 @@ def resolve_reviewer_window(
         provider, base_url = identity["provider"], identity["base_url"]
         effective_provider = "local" if use_local else provider
         options = model_account_options(
-            model, role=model_role, credential_profile_id=credential_profile_id,
+            model, role=model_role, settings=settings, credential_profile_id=credential_profile_id,
             model_route=model_route,
         ) if effective_provider == "claudexor" else None
-        asserted_window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, model_role, model=model,
-                                                use_local=bool(use_local)))
         route_fp = route_fingerprint(
             provider=effective_provider, base_url=base_url, model=model,
             options=options,
@@ -247,7 +245,8 @@ def resolve_reviewer_window(
                 options=options, target=target,
                 **({"api_key": target.get("api_key", "")} if target is not None else {}),
             )
-        ev = with_role_window(ev, asserted_window)
+        ev, _ = resolve_role_window(ev, model=model, role=model_role, use_local=bool(use_local),
+                                    settings=settings, account_pin=credential_profile_id)
         options = {**(options or {}), **{key: getattr(ev, key) for key in (
             "source_id", "credential_profile_id", "account_fingerprint") if getattr(ev, key, "")}}
         scope = (route_fingerprint(provider=effective_provider, model=model, base_url=base_url,
@@ -263,7 +262,7 @@ def resolve_reviewer_window(
             stale=False if limit else bool(getattr(ev, "stale", False)),
             observed_at=limit.observed_at if limit else str(getattr(ev, "ts", "") or ""),
             model=model,
-            asserted_window_tokens=asserted_window,
+            asserted_window_tokens=ev.window_tokens if getattr(ev, "source", "") == SOURCE_USER_SETTING else 0,
             window_record=record, use_local=use_local,
             capability_route=dict(identity) if not use_local and not session else {},
             model_route={

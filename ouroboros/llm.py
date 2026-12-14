@@ -303,6 +303,7 @@ class LLMClient(
         work_role: str = "",
         *,
         tools_optional: bool = False,
+        default_response_format: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Single LLM call returning (message, usage); no_proxy avoids macOS fork proxy crashes.
 
@@ -311,7 +312,9 @@ class LLMClient(
         routes ignore it; Claudexor refuses any non-``None`` value before creating the
         operation (``unsupported_parameter``). ``supports_response_format`` answers only
         whether a route carries the field, not whether a model accepts every format.
-        Where it is not carried, omit it and ask for JSON in the prompt.
+        ``default_response_format`` is an optional hint for a prompt that can
+        work without it. Choose it on the actual route after waiting, only when
+        there is no explicit format and that route carries the field.
 
         ``default_temperature`` is a host hint, unlike explicit ``temperature``.
         Resolve it on this invocation's effective route after any model wait:
@@ -365,6 +368,8 @@ class LLMClient(
                 target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
                           "chat_conversation_id": chat_conversation_id}
                 temperature = resolve_temperature_hint(target, temperature, default_temperature)
+                if response_format is None and default_response_format is not None and self.supports_response_format(model):
+                    response_format = default_response_format
                 message, usage = self._chat_remote(
                     target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
                     no_proxy=no_proxy,

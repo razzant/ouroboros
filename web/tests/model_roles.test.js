@@ -882,6 +882,66 @@ test('an inherited Safety cap and pending Apply belong to the effective account,
     assert.deepEqual(editor.collect().OUROBOROS_MODEL_ACCOUNTS, { light: 'work' }, 'an inherited read never authors Safety\'s own pin');
 });
 
+for (const account of ['work', '']) test(`account reconnect refreshes only affected role previews (${account || 'Auto'})`, async (t) => {
+    const { apiClient } = await import('../modules/api_client.js');
+    const { Stub, world, settle } = await import('./helpers/settings_dom.js');
+    const { env } = world(t);
+    const host = new Stub(); host.id = 'account-window'; env.document.body.append(host);
+    const model = 'claudexor::codex=gpt-test';
+    let listener, oldGate, nextGate, freeOld, freeNext, version = 1;
+    const profiles = ['work', 'personal'].map(profile_id => ({ profile: { harness_id: 'codex', profile_id, enabled: true },
+        status: { verification: 'passed', last_verified_at: '2026-12-13T10:00:00Z' } }));
+    const store = { reads: { accounts: 'ok' }, snapshot: { profiles: { profiles } }, accountsKnown: true,
+        subscribe: (next) => { listener = next; return () => { listener = null; }; } };
+    const original = [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck], reads = [], writes = [];
+    apiClient.responseLimitPreview = async ({ role, account: pin }) => {
+        const n = pin === 'personal' ? 1 : version;
+        reads.push([role, pin, n]);
+        if (pin !== 'personal') await (n === 1 ? oldGate : nextGate);
+        const options = { source_id: 'codex', credential_profile_id: pin || 'work', account_fingerprint: `identity-${n}` };
+        const fp = `fp-${pin}-${n}`;
+        return { route: { provider: 'claudexor', model, options }, window: { tokens: n === 1 ? 500000 : 300000, source: 'owner_ack' },
+            window_ack: n === 1, window_route: { provider: 'claudexor', model, options, route_fp: fp },
+            response_limit: { route_fp: fp, source: 'owner_ack', max_output_tokens: n === 1 ? 4096 : 2048 } };
+    };
+    apiClient.ownerCapabilityAck = async (body) => { writes.push(body); return { ok: true }; };
+    const editor = createModelRolesEditor({ hostId: host.id, doc: env.document, store,
+        catalogFetch: async () => ({ items: [], model_sources: [{ id: 'codex', credentialHarness: 'codex' }] }) });
+    t.after(() => { freeOld?.(); freeNext?.(); editor.destroy(); host.remove(); [apiClient.responseLimitPreview, apiClient.ownerCapabilityAck] = original; });
+    editor.mount();
+    editor.load({ OUROBOROS_MODEL: model, OUROBOROS_MODEL_LIGHT: '', OUROBOROS_MODEL_ACCOUNTS: { main: 'personal', light: account } },
+        { ...contract, modelSlots: contract.modelSlots.filter(slot => ['main', 'light'].includes(slot.slot)) });
+    await settle();
+    const row = host.querySelector('[data-model-role="light"]'), note = row.querySelector('[data-model-context-note]');
+    const field = row.querySelector('[data-response-limit]'), clear = row.querySelector('[data-window-clear]');
+    assert.match(note.textContent, /Window 500k/);
+    assert.equal(clear.hidden, false);
+    field.value = '8192'; field.validity = { badInput: false };
+    await field.fire('input', { target: field });
+    oldGate = new Promise(resolve => { freeOld = resolve; });
+    await row.querySelector('[data-response-apply]').fire('click');
+    const before = reads.length;
+    version = 2; nextGate = new Promise(resolve => { freeNext = resolve; });
+    profiles[0].status.last_verified_at = '2026-12-13T10:01:00Z';
+    listener(store);
+    await settle();
+    assert.equal(note.textContent, 'Context limit not known for this route.');
+    assert.equal(clear.hidden, true);
+    assert.deepEqual(reads.slice(before), [['light', account, 2]]);
+    listener(store);
+    freeNext();
+    await settle();
+    assert.deepEqual(reads.slice(before), [['light', account, 2]], 'an identical poll does not request a preview');
+    assert.match(note.textContent, /Window 300k/);
+    freeOld();
+    await settle();
+    assert.match(note.textContent, /Window 300k/, 'an earlier answer arriving last cannot repaint the account');
+    assert.equal(clear.hidden, true);
+    assert.equal(row.querySelector('[data-response-limit]'), field);
+    assert.equal(field.value, '8192');
+    assert.deepEqual(writes, [], 'the late Apply cannot confirm the old account or adopt the draft on the new one');
+});
+
 test('image generation has no settings default or chat model role', () => {
     const editor = createModelRolesEditor({ hostId: 'test', doc: () => null });
     editor.load({ OUROBOROS_MODEL: 'openai::model', OUROBOROS_MODEL_IMAGE: 'legacy' }, contract);

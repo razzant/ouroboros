@@ -703,7 +703,8 @@ def test_a_checked_role_save_that_did_not_land_is_told_once_its_wait_settles(wai
     """"Also save this role in Settings" is a separate fact from the task change. While the row
     waits, the card says it inline; once the row leaves because it resolved, one toast tells a
     save that did not land (a failure carrying the applied receipt, an unknown save whose row
-    already resolved, a same-request duplicate). A card closed without resolution says nothing."""
+    already resolved, a same-request duplicate). Finishing while waiting also tells it; merely
+    disposing the view is silent."""
     ui, page = waiting_ui, waiting_ui['page']
     page.evaluate("""() => { window.__toasts = [];
         new MutationObserver((records) => { for (const record of records) for (const node of record.addedNodes)
@@ -803,7 +804,7 @@ def test_a_checked_role_save_that_did_not_land_is_told_once_its_wait_settles(wai
     page.wait_for_timeout(300)
     assert len(toasts()) == 3, 'told once'
 
-    # A card closed without resolution: the change was never applied, so nothing is told.
+    # The task finishes with no resolved row: there is still news about this request's save.
     task = 'closing-task'
 
     def frame(data):
@@ -820,15 +821,44 @@ def test_a_checked_role_save_that_did_not_land_is_told_once_its_wait_settles(wai
     # This wait is closing-task's own: the census (which the frame below reads again) lists it under no other task.
     frame({'type': 'log', 'chat_id': 1, 'data': {'type': 'task_model_wait', 'task_id': task, 'chat_id': 1,
                                                  'ts': '2026-09-06T22:03:01Z', **closing}})
-    answers['closing-wait'] = [lambda body: (202, {
-        'ok': True, 'decision_id': body['decision_id'], 'request_id': body['request_id'], 'state': 'waiting',
-        'duplicate': False, 'applied': False, 'saved': False,
+    answers['closing-wait'] = [lambda body: (503, {
+        'ok': False, 'reason_code': 'model_wait_decision_failed', 'error': 'The Settings write was refused.',
+        'applied': False, 'saved': False,
         'wait': {**copy.deepcopy(closing), 'pending_action': {k: v for k, v in body.items() if k != 'decision_id'}}})]
     closing_view = choose('closing-wait', 'closing-model')
     closing_view.locator('[data-wait-notice]').filter(has_text='Settings were not saved.').wait_for()
     frame({'type': 'log', 'chat_id': 1, 'data': {'type': 'task_done', 'task_id': task, 'status': 'completed',
                                                  'ts': '2026-09-06T22:03:02Z'}})
     closing_view.wait_for(state='detached')
-    page.wait_for_timeout(300)
-    assert len(toasts()) == 3, 'a card closed without resolution tells no Settings outcome'
+    page.wait_for_function('() => window.__toasts.length === 4')
+    assert toasts()[3] == 'Light: model wait ended; it was not saved in Settings.'
+    capture(page, 'role-save-task-ended-before-resolution')
+
+    # Exercise the real model-wait disposer independently of chat's task_done handling.
+    command = {k: v for k, v in ui['controls'][-1].items() if k != 'decision_id'}
+    disposable = {**closing, 'wait_id': 'disposable-wait', 'pending_action': command}
+    answers['disposable-wait'] = [lambda _body: (503, {
+        'ok': False, 'reason_code': 'model_wait_decision_failed', 'error': 'The Settings write was refused.',
+        'applied': False, 'saved': False, 'wait': disposable})]
+    page.evaluate("""async (row) => {
+        const { createModelWaitController } = await import('/static/modules/model_wait.js');
+        const { showToast } = await import('/static/modules/toast.js');
+        const root = document.createElement('section');
+        const timelineEl = document.createElement('div');
+        root.append(timelineEl);
+        document.body.append(root);
+        const controller = createModelWaitController({ getRecord: () => ({root, timelineEl}), notify: showToast });
+        controller.observe('disposable-task', {type: 'task_model_wait', ...row});
+        root.querySelector('[data-wait-repeat]').click();
+        window.disposeWaitingView = () => {
+            controller.destroy();
+            const cleared = !root.querySelector('.model-wait-row');
+            root.remove();
+            return cleared;
+        };
+    }""", disposable)
+    page.locator('[data-wait-id="disposable-wait"] [data-wait-notice]').filter(
+        has_text='Settings were not saved.').wait_for(state='attached')
+    assert page.evaluate('() => window.disposeWaitingView()'), 'the controller actually removed its wait'
+    assert len(toasts()) == 4, 'disposing a still-waiting view does not announce an ending'
     capture(page, 'role-save-closed-without-resolution')

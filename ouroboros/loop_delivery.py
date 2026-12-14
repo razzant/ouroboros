@@ -405,9 +405,9 @@ def _replace_delivery_candidate(
     *,
     control: str,
     model_text: Optional[str] = None,
+    quiet: bool = False,
 ) -> DeliveryCandidate:
-    # The answer's own bytes: its sha256 is the identity selection, result review
-    # and delivery name. Redaction belongs to derived log and UI projections.
+    # Selection, review and delivery hash the answer's own bytes. Redact only in derived logs and UI.
     model_text = full_text if model_text is None else model_text
     previous_candidate = getattr(tools._ctx, "_delivery_candidate", None)
     from ouroboros.loop_messages import acknowledge_acceptance_observation, owner_source_sha256
@@ -423,14 +423,13 @@ def _replace_delivery_candidate(
             # An unchanged repeat under the same (known or UNKNOWN) evidence stays that candidate.
             and _current_delivery_candidate(ctx, llm_trace) is previous_candidate):
         previous_candidate.finalization_control = control
-        retained_author(tools._ctx, previous_candidate.content_sha256, fresh=control == "candidate")
+        retained_author(tools._ctx, previous_candidate, fresh=control == "candidate", quiet=quiet)
         tools._ctx._delivery_control_required = False
         _publish_delivery_candidate(tools, previous_candidate, llm_trace)
         return previous_candidate
     # Retention never waits on the evidence read (#1224): unknown evidence keeps the answer.
     evidence_revision, evidence_fingerprint = _loop()._delivery_evidence_state(tools, ctx, llm_trace)
     content_hash = hashlib.sha256(full_text.encode("utf-8")).hexdigest()
-    retained_author(tools._ctx, content_hash, fresh=control == "candidate")  # only this round's own prose is fresh
     revision = int(getattr(tools._ctx, "_delivery_candidate_revision", 0) or 0) + 1
     tools._ctx._delivery_candidate_revision = revision
     candidate = DeliveryCandidate(
@@ -452,6 +451,7 @@ def _replace_delivery_candidate(
         owner_source_sha256=str(getattr(tools._ctx, "_acceptance_ack_source_sha256", "") or owner_source_sha256(tools._ctx)),
     )
     tools._ctx._delivery_candidate = candidate
+    retained_author(tools._ctx, candidate, fresh=control == "candidate", quiet=quiet)
     tools._ctx._delivery_control_required = False
     from ouroboros.tools.review_result import supersede_result_runs
 
@@ -779,7 +779,8 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         error = "unobserved_tool_results: read the completed results before finishing: " + ", ".join(str(c.get("tool")) for c in unseen)
     tool_ctx._completion_request, tool_ctx._completion_conflict = None, False
     if error:
-        trace.setdefault("completion_refusals", []).append({"reason": error, "request": request})
+        reported = {k: v for k, v in request.items() if k not in {"_answer_route", "_drafted_by"}}
+        trace.setdefault("completion_refusals", []).append({"reason": error, "request": reported})
         offer = offer_refused_answer(tool_ctx, request, text, error, conflict,
                                      source_moved=offer_for_owner_change and not unseen,
                                      subject_refused=applied is False and not unseen)
@@ -1216,7 +1217,7 @@ def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: An
     fresh = control == "fresh" and (explicit or str(content or "").strip() or quiet_held)
     same = kept and isinstance(held, DeliveryCandidate) and held.full_text == str(content or "")
     candidate = held if not fresh or (explicit and held is not None) or same else _replace_delivery_candidate(
-        tools, limit_ctx, llm_trace, str(content or ""), control="candidate")
+        tools, limit_ctx, llm_trace, str(content or ""), control="candidate", quiet=quiet)
     if isinstance(candidate, DeliveryCandidate):
         if fresh:
             from ouroboros.mermaid_repair import pending_locator

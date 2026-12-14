@@ -321,6 +321,18 @@ def _replied(turn, content, finish_reason):  # noqa: F811
     return respond
 
 
+def _written(turn, step, response, model="author/model", *, proven=True):  # noqa: F811
+    """A reply of this call, with its own settled physical metadata (or an incomplete observation)."""
+    def answer():
+        turn.registry._ctx._accumulated_usage["_last_llm_call_meta"] = {
+            "llm_call_id": step, "model": model, "use_local": False,
+            **({"physical_provider": "openrouter", "physical_model": model,
+                "dispatch_account": "api:openrouter#r1", "processing_preference": ""} if proven else {}),
+        }
+        return response() if callable(response) else response
+    return answer
+
+
 def _resume_cold(turn, monkeypatch, parked):  # noqa: F811
     """My human's Resume of the saved exact pause as the supervisor grants it (``tests.test_budget_pause_lineage``):
     the granted row and the worker's handoff; the next ``turn.run`` consumes it through the loop's own restore."""
@@ -1025,23 +1037,138 @@ def test_a_validated_silent_finish_buys_no_repair(wake, monkeypatch):  # noqa: F
 
     write_task_result(wake.root, TASK_ID, "running", root_task_id=TASK_ID)
     world = _World(monkeypatch)
-    text, usage, _trace, _bus = wake.run([wake_finish(_REJECTED, silent=True)])
+    text, usage, _trace, _bus = wake.run([_written(wake, "llm-writer", wake_finish(_REJECTED, silent=True))])
     assert (text, usage.get("wake_silent"), world.checks, world.calls, len(wake.calls)) == (_REJECTED, True, [], [], 1)
 
 
-def test_a_silent_selection_chosen_to_speak_by_its_digest_is_checked_as_first_shown(wake, monkeypatch):  # noqa: F811
-    """One-shot facts return a wake's silent finish once; a finish of the same digest without silence then speaks those
-    words for the first time: their diagram is checked and corrected once, as any first showing."""
+@pytest.mark.parametrize("writer", ["recorded", "unrecorded", "rewritten", "unrecorded_rewrite", "prose_rewrite"])
+def test_a_silent_selection_chosen_to_speak_by_its_digest_is_checked_as_first_shown(wake, monkeypatch, writer):  # noqa: F811
+    """A quiet answer stays untouched until spoken. Selecting it uses its own proven send, never the selector's.
+    Rewriting even identical bytes starts a new offer, and reselecting the already checked offer buys nothing."""
     from tests.test_finish_silent_wake import TASK_ID, call
     from tests.test_finish_silent_wake import finish as wake_finish
 
     write_task_result(wake.root, TASK_ID, "running", root_task_id=TASK_ID)
     world, before = _World(monkeypatch), []
-    text, usage, _trace, _bus = wake.run([
-        call("write_file", {"path": "report.md", "content": "Report"}), wake_finish(_REJECTED, silent=True),
-        lambda: before.append(list(world.checks)) or wake_finish(answer_sha256=sha(_REJECTED))])
+    quiet = wake_finish(_REJECTED, silent=True)
+    script = [call("write_file", {"path": "report.md", "content": "Report"}),
+              _written(wake, "llm-writer", quiet) if writer != "unrecorded" else quiet]
+    step, model = "llm-writer", "author/model"
+    if writer in {"rewritten", "unrecorded_rewrite", "prose_rewrite"}:
+        step, model = "llm-rewriter", "rewriter/model"
+        emission = {"content": _REJECTED} if writer == "prose_rewrite" else quiet
+        script.append(_written(wake, step, emission, model, proven=writer != "unrecorded_rewrite"))
+    if writer != "unrecorded":
+        hold_first_delivery(monkeypatch)  # after the initial one-shot pre-delivery notice
+
+    def choose():
+        before.append((list(world.checks), list(world.calls)))
+        return wake_finish(answer_sha256=sha(_REJECTED))
+
+    script.append(_written(wake, "llm-chooser", choose, "chooser/model"))
+    paid = writer in {"recorded", "rewritten", "prose_rewrite"}
+    rendered = _FIXED if paid else _REJECTED
+    if writer == "recorded":
+        script.append(_written(wake, "llm-replay", wake_finish(answer_sha256=sha(rendered)), "chooser/model"))
+    text, usage, trace, _bus = wake.run(script)
     assert (text, bool(usage.get("wake_silent")), before, world.checks, world.calls, len(wake.calls)) == (
-        _FIXED, False, [[]], [_REJECTED], [[0]], 3)
+        rendered, False, [([], [])], [_REJECTED], [[0]] if paid else [], len(script))
+    assert [(a["step"], a["model"], a["dispatch_account"]) for a in world.authors] == (
+        [(step, model, "api:openrouter#r1")] if paid else [])
+    assert list(_rows(wake.root, TASK_ID)) == (
+        [mermaid_repair.operation_id(TASK_ID, "answer", step, _REJECTED)] if paid else [])
+    assert trace["delivery_candidate"]["content_sha256"] == sha(rendered)
+
+
+@pytest.mark.parametrize("choice", ["kept", "unknown", "new_literal"])
+def test_a_visible_finish_held_for_unobserved_results_buys_only_its_writers_repair(
+        turn, world, monkeypatch, choice):  # noqa: F811
+    """The batch holds the answer before a check or a send. Its digest chooses that emission; identical new words
+    name the new writer. Reselecting the checked offer does not ask again. The binding is checked at the transport
+    boundary in ``test_earlier_words_buy_their_repair_only_on_their_writers_recorded_send_as_it_went``."""
+    starts = []
+    hold_first_delivery(monkeypatch)
+    turn.registry.override_handler("chat_history", lambda _ctx, **_kw: "read result")
+    first = finish(_REJECTED)
+    first["tool_calls"].append(tool_call("chat_history", "read"))
+    fresh = choice == "new_literal"
+    step, model = ("llm-chooser", "chooser/model") if fresh else ("llm-writer", "author/model")
+
+    def choose():
+        starts.append((len(world.checks), len(world.calls)))
+        return finish(_REJECTED) if fresh else finish(answer_sha256=sha(_REJECTED))
+
+    text, _usage, trace = turn.run([
+        _written(turn, "llm-writer", first, proven=choice != "unknown"),
+        _written(turn, "llm-chooser", choose, "chooser/model"),
+        lambda: finish(answer_sha256=turn.registry._ctx._delivery_candidate.content_sha256),
+    ])
+    assert trace["completion_refusals"][0]["reason"].startswith("unobserved_tool_results:")
+    assert (starts, world.checks, len(turn.calls)) == ([(0, 0)], [_REJECTED], 3)
+    paid = choice != "unknown"
+    assert (text, world.calls) == ((_FIXED, [[0]]) if paid else (_REJECTED, []))
+    assert [(a["step"], a["model"], a["dispatch_account"]) for a in world.authors] == (
+        [(step, model, "api:openrouter#r1")] if paid else [])
+    assert list(_rows(turn.root, "author-task")) == (
+        [mermaid_repair.operation_id("author-task", "answer", step, _REJECTED)] if paid else [])
+    assert trace["delivery_candidate"]["content_sha256"] == sha(text)
+
+
+@pytest.mark.parametrize("proven", [True, False])
+def test_a_visible_finish_restored_from_post_batch_uses_its_staged_writer(tmp_path, monkeypatch, proven):
+    """An interrupted worker left an unconsumed literal, not a new response from the restoring process. Without
+    its send evidence (the legacy shape too), check it and keep the source as written, with no new author call."""
+    from types import SimpleNamespace
+
+    from tests.test_completion_selection import _after_worker_death
+
+    world, restored_turn = _World(monkeypatch), SimpleNamespace()
+
+    def prepare(registry):
+        restored_turn.registry = registry
+
+    text, trace, asked, saved = _after_worker_death(tmp_path, monkeypatch, [
+        _written(restored_turn, "llm-writer", finish(_REJECTED), proven=proven)], [], prepare=prepare)
+    request = saved["delivery"]["_completion_request"]
+    assert saved["working"]["boundary"] == "post_batch" and request["answer"] == _REJECTED
+    assert not saved["delivery_candidate"] and ("_answer_route" in request) == proven
+    assert (asked, world.checks, world.calls, text) == ([1], [_REJECTED], [[0]] if proven else [],
+                                                       _FIXED if proven else _REJECTED)
+    assert world.authors == ([request["_answer_route"]] if proven else [])
+    assert list(_rows(tmp_path, "author-task")) == (
+        [mermaid_repair.operation_id("author-task", "answer", "llm-writer", _REJECTED)] if proven else [])
+    assert trace["delivery_candidate"]["content_sha256"] == sha(text)
+
+
+def test_a_quiet_answers_send_survives_a_cold_return_before_its_selection_is_consumed(wake, monkeypatch):  # noqa: F811
+    """The serialized staged literal still names its writer after an interruption, before any candidate adopts it."""
+    from ouroboros import loop
+    from ouroboros.owner_wait import checkpoint_owner_wait
+    from tests.test_finish_silent_wake import TASK_ID, _ProcessDied, _resume_in_new_process
+    from tests.test_finish_silent_wake import finish as wake_finish
+
+    write_task_result(wake.root, TASK_ID, "running", root_task_id=TASK_ID)
+    wake.ctx.task_attempt = 1
+    world, saved, consume = _World(monkeypatch), [], loop.finish_completed_stop
+
+    def park(tools, limit, *_):
+        assert tools._ctx._completion_request.get("wake_silent") and tools._ctx._delivery_candidate is None
+        saved.append(checkpoint_owner_wait(
+            tools._ctx, limit.messages, limit.llm_trace, limit.accumulated_usage, limit.round_idx,
+            limit.tool_schemas, limit.owner_msg_seen))
+        raise _ProcessDied()
+
+    monkeypatch.setattr(loop, "finish_completed_stop", park)
+    with pytest.raises(_ProcessDied):
+        wake.run([_written(wake, "llm-writer", wake_finish(_REJECTED, silent=True))])
+    assert world.checks == world.calls == []
+    monkeypatch.setattr(loop, "finish_completed_stop", consume)
+    _resume_in_new_process(wake, monkeypatch, saved[0])
+    hold_first_delivery(monkeypatch)
+    text, usage, _trace, _bus = wake.run([
+        _written(wake, "llm-selector", wake_finish(answer_sha256=sha(_REJECTED)), "different/model")])
+    assert (text, bool(usage.get("wake_silent")), world.checks, world.calls) == (_FIXED, False, [_REJECTED], [[0]])
+    assert list(_rows(wake.root, TASK_ID)) == [mermaid_repair.operation_id(TASK_ID, "answer", "llm-writer", _REJECTED)]
 
 
 @pytest.mark.parametrize("kind", ["focus", "promoted"])

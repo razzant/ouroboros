@@ -381,22 +381,30 @@ def test_human_required_waits_use_owner_capability_not_blanket_reason_exclusion(
     assert load_task_result(tmp_path, "task")["model_waits"]["wait"]["requires_owner_action"] is False
 
 
-def test_wait_owner_recomputes_human_fact_on_each_control_revision(tmp_path):
+def test_wait_owner_recomputes_human_fact_on_each_control_revision(tmp_path, monkeypatch):
+    from ouroboros.gateway.task_model_wait import _decide
     from ouroboros.model_wait import TaskModelWait
+    from supervisor import queue
+
     project_task(tmp_path)
-    owner = TaskModelWait(task={"id": "task"}, drive_root=tmp_path,
+    task = {"id": "task", "drive_root": str(tmp_path), "_attempt": 2}
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(queue, "RUNNING", {"task": {"task": task, "attempt": 2}})
+    owner = TaskModelWait(task=task, drive_root=tmp_path,
                           event_queue=None, worker_slot_held=True)
-    row = {"wait_id": "wait", "state": "waiting", "reason": "auth_quota",
+    row = {"wait_id": "wait", "task_attempt": 2, "role": "light", "state": "waiting", "reason": "auth_quota",
            "source": "codex", "auto_continue": True}
+    owner.waits["wait"] = row
     owner._publish(row)
-    first = row["revision"]
     assert row["requires_owner_action"] is False
-    row["auto_continue"] = False
-    owner._publish(row, applied_request_id="pause-auto")
-    assert row["requires_owner_action"] is True and row["revision"] > first
-    row["auto_continue"] = True
-    owner._publish(row, applied_request_id="resume-auto")
-    assert row["requires_owner_action"] is False
+    for request_id, automatic in [("pause-auto", False), ("resume-auto", True)]:
+        before = row["revision"]
+        answer = _decide(tmp_path, {"decision_id": "model_wait:task:wait", "revision": before,
+                                    "action": "auto_continue", "request_id": request_id, "auto_continue": automatic})
+        assert answer.status_code == 202 and json.loads(answer.body)["applied"] is False
+        owner._drain_controls()
+        assert row["revision"] > before and row["applied_request_id"] == request_id
+        assert row["auto_continue"] is automatic and row["requires_owner_action"] is not automatic
 
 
 @pytest.mark.parametrize("missing", ["requires_owner_action", "revision"])

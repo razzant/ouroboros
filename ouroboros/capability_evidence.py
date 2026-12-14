@@ -135,6 +135,7 @@ def _parse_ctx_requested(text: str) -> Tuple[int, int, int]:
 
 
 _KNOWN_STATUS = {STATUS_CONFIRMED, STATUS_ASSERTED}
+_ACCOUNT_BINDING_FIELDS = ("source_id", "credential_profile_id", "account_fingerprint")
 
 _CONFIRMED_TTL_SEC = 24 * 3600
 _FAILED_TTL_SEC = 10 * 60
@@ -219,7 +220,7 @@ def _canonical_options(options: Optional[Dict[str, Any]]) -> Tuple[Tuple[str, st
     # Only options that can change the effective window/route are fingerprinted.
     relevant = (
         "beta", "anthropic_beta", "context_1m", "max_tokens", "tenant",
-        "source_id", "credential_profile_id", "account_fingerprint",
+        *_ACCOUNT_BINDING_FIELDS,
     )
     return tuple(sorted((k, str(options[k])) for k in relevant if k in options))
 
@@ -388,8 +389,8 @@ def _store_evidence(drive_root: Any, kind: str, fp: str, value: Dict[str, Any], 
 
     It re-reads the CURRENT file inside the transaction, so no writer in any process saves a
     stale snapshot over another's record; the network read runs OUTSIDE it. An entry the store
-    already holds as it is is not written again, nor over a statement observed later than it
-    (``_later_statement``). Returns whether the entry is stored and never
+    already holds is not written again. Later facts win; subscription probes reduce the window
+    and account binding separately. Returns whether the entry is stored and never
     raises: a write that fails or finds the store busy leaves the previous file as it was,
     including an older record of this key. The measured window counts a write (``evidence_writes``)."""
     from ouroboros.context_timing import counted
@@ -404,7 +405,11 @@ def _store_evidence(drive_root: Any, kind: str, fp: str, value: Dict[str, Any], 
                 return True
             if previous is not ... and held != previous:
                 return False
-            if not _physical_statement(value) and _later_statement(held, value):
+            if kind == "probes" and value.get("provider") == "claudexor":
+                value = _merge_catalog_probe(held, value)
+                if held == value:
+                    return True
+            elif not _physical_statement(value) and _later_statement(held, value):
                 return False
             _drop_expired_probes(data)
             data.setdefault(kind, {})[fp] = value
@@ -416,23 +421,12 @@ def _store_evidence(drive_root: Any, kind: str, fp: str, value: Dict[str, Any], 
 
 
 def _drop_expired_probes(data: Dict[str, Any]) -> None:
-    """Write-side expiry for the ``probes`` namespace (CPL4-C8).
+    """Write-side expiry for ``probes`` (CPL4-C8); other namespaces own their lifetimes, owner acks never expire.
 
-    Failed/unprobeable records are pure retry throttles: past
-    ``_FAILED_TTL_SEC`` the reader ignores them, so the write drops them; one
-    that carries an observation of an account (``_observation``: an unprobeable
-    answer's own, or the one a failed read kept) is also the last observation of
-    its profile's account (``_pinned_record``), so it stays until both its throttle
-    (``ts``) and that observation (its own date) are past: the confirmed records
-    it outranks are usable for ``_CONFIRMED_TTL_SEC`` from their dates.
-    Confirmed records outlive their read TTL as provider-blip evidence
-    (``probe`` deliberately keeps a stale prior CONFIRMED across an outage)
-    and drop only past the unified GC retention — a route unprobed for that
-    long re-establishes evidence from scratch, the documented fail-closed
-    reset. ``owner_acks`` are owner authority and never expire; the other
-    namespaces already filter expired entries on their own write paths.
-    Records with an unparseable timestamp or an unknown status are KEPT
-    (fail-closed: never delete what cannot be read).
+    Negative rows cease throttling at ``_FAILED_TTL_SEC``. A binding lasts ``_CONFIRMED_TTL_SEC`` from its own
+    date, even beside an expired window or a failed read: it can still displace another account behind the pin.
+    Confirmed rows outlive their read TTL as stale outage evidence; after unified GC retention the route must
+    establish evidence anew. An unreadable timestamp or unknown status never authorizes deletion.
     """
     from ouroboros.retention import get_gc_retention_days
 
@@ -448,11 +442,9 @@ def _drop_expired_probes(data: Dict[str, Any]) -> None:
             continue  # unreadable timestamp: fail-closed, keep
         age = _probe_age(record)
         status = str(record.get("status") or "")
-        if status == STATUS_CONFIRMED:
-            if age > confirmed_max_age_sec:
-                probes.pop(fp, None)
-        elif status in (STATUS_FAILED, STATUS_UNPROBEABLE) and age > _FAILED_TTL_SEC and _age_seconds(
-                str((_observation(record) or {}).get("observed_at") or "")) > _CONFIRMED_TTL_SEC:
+        expiry = confirmed_max_age_sec if status == STATUS_CONFIRMED else _FAILED_TTL_SEC
+        if status in (STATUS_CONFIRMED, STATUS_FAILED, STATUS_UNPROBEABLE) and age > expiry and _age_seconds(
+                (_observation(record) or {}).get("observed_at", "")) > _CONFIRMED_TTL_SEC:
             probes.pop(fp, None)
 
 
@@ -995,8 +987,6 @@ def _cached_evidence(record: Dict[str, Any], fp: str, model: str, provider: str,
         account_fingerprint=str(record.get("account_fingerprint") or ""),
         provenance=str(record.get("provenance") or ""),
         route_facts=dict(record.get("route_facts") or {}),
-
-
         window_kind=str(record.get("window_kind") or "total"),
         window_read_id=str(record.get("window_read_id") or ""),
         window_instance_id=str(record.get("window_instance_id") or ""),
@@ -1018,6 +1008,7 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     from ouroboros.context_timing import counted
     from ouroboros.llm import LLMClient
     from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
+    from ouroboros.response_limits import metadata_limit, positive_limit, record_metadata_limit
 
     source, native_model = parse_claudexor_model(model)
     options = dict(options or {})
@@ -1042,15 +1033,9 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
                            headers=headers, options=options)
     matches = [item for item in catalog.get("models", [])
                if isinstance(item, dict) and item.get("id") == native_model]
-    window = max((value for item in matches
-                  for value in (item.get("contextWindow"), item.get("maxContextWindow"))
-                  if isinstance(value, int) and not isinstance(value, bool) and value > 0),
-                 default=0)
     bound = bool(profile and fingerprint and provenance and parse_deadline_ts(observed))
-    if not bound:
-        window = 0
-    from dataclasses import asdict
-    from ouroboros.response_limits import metadata_limit, positive_limit, record_metadata_limit
+    window = max((positive_limit(item.get(key)) for item in matches
+                  for key in ("contextWindow", "maxContextWindow")), default=0) if bound else 0
     output = dict(provider="claudexor", model=model, base_url=base_url, options=options,
                   maximum=max((positive_limit(item.get("maxOutputTokens")) for item in matches), default=0) if bound else 0,
                   source="Claudexor model catalog maxOutputTokens", observed_at=observed)
@@ -1063,6 +1048,17 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
         source_id=source, credential_profile_id=profile,
         account_fingerprint=fingerprint, provenance=provenance, response_limit=asdict(limit),
     )
+
+
+def _retain_catalog_window(evidence: CapabilityEvidence, prior: Any) -> Tuple[CapabilityEvidence, str]:
+    """An incomplete read can bind its account and state output without re-dating its window."""
+    if (not evidence.window_tokens and not evidence.stale and evidence.provenance and isinstance(prior, dict)
+            and prior.get("status") == STATUS_CONFIRMED and type(prior.get("window_tokens")) is int
+            and prior["window_tokens"] > 0 and _age_seconds(str(prior.get("ts") or "")) <= _CONFIRMED_TTL_SEC
+            and all(prior.get(key) and prior[key] == getattr(evidence, key) for key in _ACCOUNT_BINDING_FIELDS)):
+        kept = _cached_evidence(prior, evidence.route_fp, evidence.model, evidence.provider)
+        return replace(kept, response_limit=evidence.response_limit), ""
+    return evidence, "answered"
 
 
 def _openai_compatible_metadata_window(
@@ -1150,6 +1146,7 @@ def _probe_window(
     target: Optional[dict] = None,
     api_key: Optional[str] = None,
     serving_window: Optional[int] = None,
+    catalog_window: Optional[CapabilityEvidence] = None,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
     own metadata read: ``answered``, ``failed`` (the failure of the attempt, also when a prior record is kept), or
@@ -1159,12 +1156,13 @@ def _probe_window(
     call. Remote routes use fresh cache -> provider metadata -> unprobeable.
     Network probing is skipped when allow_fetch=False (hot-path callers)."""
     fp = route_fingerprint(provider=provider, base_url=base_url, model=model, headers=headers, options=options)
+    if catalog_window and not catalog_window.stale and catalog_window.route_fp == fp:
+        prior = (_read(drive_root).get("probes") or {}).get(fp) if not catalog_window.window_tokens else None
+        return _retain_catalog_window(catalog_window, prior)
     data = _read(drive_root)
     account_options = options if isinstance(options, dict) else {}
     subscription = provider == "claudexor" and not use_local
-    account_bound = all(account_options.get(key) for key in (
-        "source_id", "credential_profile_id", "account_fingerprint",
-    ))
+    account_bound = all(account_options.get(key) for key in _ACCOUNT_BINDING_FIELDS)
 
     if use_local or serving_window is not None:
         # The meter brings a physical MetadataWindow from its own bound read. Never publish or re-probe it here.
@@ -1218,23 +1216,20 @@ def _probe_window(
 
     if subscription:
         try:
-            ev, read = _claudexor_metadata_evidence(model, base_url, headers, options,
-                                                    evidence_root=drive_root), "answered"
+            ev = _claudexor_metadata_evidence(model, base_url, headers, options, evidence_root=drive_root)
         except Exception as exc:
             # Prior evidence may survive only on this exact account binding, as it was: the failed attempt is
             # this call's fact, never a new dated row. Catalog/auth failures never authorize a probe or fallback.
             if cached and str(cached.get("status") or "") in _KNOWN_STATUS:
                 return _cached_evidence(cached, fp, model, provider, stale=True,
                                         detail="kept prior account evidence (catalog unavailable)"), "failed"
-            ev, read = CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
-                                          detail=f"model catalog unavailable: {type(exc).__name__}"), "failed"
-            # A failure names no account to its caller and neither erases, creates nor re-dates an observation: the
-            # row keeps the account the row it replaces observed, with that observation's date (``_pinned_record``).
-            kept = _observation(cached) if cached and cached.get("status") != STATUS_CONFIRMED else None
-            _store_evidence(drive_root, "probes", fp, {**ev.to_json(), **({"kept_observation": kept} if kept else {})})
-            return ev, read
+            ev = CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
+                                    detail=f"model catalog unavailable: {type(exc).__name__}")
+            _store_evidence(drive_root, "probes", fp, ev.to_json())
+            return ev, "failed"
         _store_evidence(drive_root, "probes", ev.route_fp, ev.to_json())
-        return ev, read
+        held = (_read(drive_root).get("probes") or {}).get(ev.route_fp) if not ev.window_tokens else None
+        return _retain_catalog_window(ev, held)
 
     if native is not None:
         from ouroboros.llm_ollama import OllamaProgramChanged
@@ -1353,16 +1348,33 @@ def _pool_bound(drive_root: Any, evidence: CapabilityEvidence, route: Dict[str, 
 
 
 def _observation(row: Any) -> Optional[Dict[str, str]]:
-    """The account a probe row observed and when: an answer's own fields and date, or what a failed read kept of the
-    row it replaced (``kept_observation``); a failure's own route and date are never an observation."""
+    """The account's own date, including from legacy ``account:`` and failed rows."""
     if not isinstance(row, dict):
         return None
-    kept = row.get("kept_observation") if row.get("status") == STATUS_FAILED else {
-        **{key: row.get(key) for key in ("source_id", "credential_profile_id", "account_fingerprint")},
-        "observed_at": row.get("ts")}
-    return {key: str((kept or {}).get(key) or "") for key in (
-        "source_id", "credential_profile_id", "account_fingerprint", "observed_at")} if (kept or {}).get(
-        "account_fingerprint") else None
+    kept = row.get("kept_observation")
+    if not isinstance(kept, dict) and row.get("status") != STATUS_FAILED:
+        kept = {**{key: row.get(key) for key in _ACCOUNT_BINDING_FIELDS}, "observed_at": row.get("ts")}
+    return ({key: str(kept.get(key) or "") for key in (*_ACCOUNT_BINDING_FIELDS, "observed_at")}
+            if isinstance(kept, dict) and kept.get("account_fingerprint") else None)
+
+
+def _merge_catalog_probe(held: Any, value: Dict[str, Any]) -> Dict[str, Any]:
+    """Reduce one exact route under the store lock, keeping the binding's and window's own dates.
+
+    Omission can cache an unknown window once the prior number was already expired when the catalog answered.
+    Failure never teaches a number or a binding. Output limits have their own dated rows (``response_limits``)."""
+    if not isinstance(held, dict):
+        return value
+    row, other = (held, value) if _later_statement(held, value) else (value, held)
+    if row.get("status") != STATUS_CONFIRMED and other.get("status") == STATUS_CONFIRMED:
+        stated, partial = (parse_deadline_ts(str(item.get("ts") or "")) for item in (other, row))
+        now = utc_now()
+        if row.get("status") == STATUS_FAILED or (stated is not None and stated <= now and (
+                partial is None or partial > now or (partial - stated).total_seconds() <= _CONFIRMED_TTL_SEC)):
+            row = other
+    seen = min(filter(None, (_observation(value), _observation(held))),
+               key=lambda item: _age_seconds(item["observed_at"]), default=None)
+    return {**row, "kept_observation": seen} if seen and seen != _observation(row) else row
 
 
 def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = "") -> Optional[CapabilityEvidence]:
@@ -1376,26 +1388,23 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
     profile = options.get("credential_profile_id")
     if route.get("provider") != "claudexor" or not profile:
         return None
-    probes = (_read(drive_root).get("probes") or {}).items()
-    rows = [(fp, row) for fp, row in probes if isinstance(row, dict)
-            and row.get("provider") == "claudexor"
-            and row.get("source_id") == options.get("source_id") and row.get("credential_profile_id") == profile
-            and row.get("account_fingerprint") and _age_seconds(str(row.get("ts") or "")) <= _CONFIRMED_TTL_SEC]
-    seen = [seen for seen in (_observation(row) for _fp, row in probes if isinstance(row, dict)
-                              and row.get("provider") == "claudexor") if seen
-            and (seen["source_id"], seen["credential_profile_id"]) == (options.get("source_id"), profile)
-            and _age_seconds(seen["observed_at"]) <= _CONFIRMED_TTL_SEC]
-
-    def age(pair):
-        return _age_seconds(str(pair[1].get("ts") or ""))
-
-    fingerprint = fingerprint or options.get("account_fingerprint") or (min(
-        seen, key=lambda item: _age_seconds(item["observed_at"]))["account_fingerprint"] if seen else "")
-    stated = [pair for pair in rows if pair[1]["account_fingerprint"] == fingerprint and pair[1].get("model") == route.get("model")
-              and pair[1].get("status") == STATUS_CONFIRMED and int(pair[1].get("window_tokens") or 0) > 0]
+    source = options.get("source_id")
+    probes = [(fp, row) for fp, row in (_read(drive_root).get("probes") or {}).items()
+              if isinstance(row, dict) and row.get("provider") == "claudexor"]
+    fingerprint = fingerprint or options.get("account_fingerprint")
+    if not fingerprint:
+        seen = min((obs for _, row in probes if (obs := _observation(row))
+                    and (obs["source_id"], obs["credential_profile_id"]) == (source, profile)),
+                   key=lambda obs: _age_seconds(obs["observed_at"]), default=None)
+        if seen and _age_seconds(seen["observed_at"]) <= _CONFIRMED_TTL_SEC:
+            fingerprint = seen["account_fingerprint"]
+    stated = [(fp, row) for fp, row in probes if fingerprint and row.get("account_fingerprint") == fingerprint
+              and row.get("source_id") == source and row.get("credential_profile_id") == profile
+              and row.get("model") == route.get("model") and row.get("status") == STATUS_CONFIRMED
+              and int(row.get("window_tokens") or 0) > 0 and _age_seconds(str(row.get("ts") or "")) <= _CONFIRMED_TTL_SEC]
     if not stated:
         return None
-    fp, row = min(stated, key=age)
+    fp, row = min(stated, key=lambda pair: _age_seconds(str(pair[1].get("ts") or "")))
     return _cached_evidence(row, fp, str(route.get("model") or ""), "claudexor",
                             detail="recorded capacity of the pinned account (catalog unavailable)")
 
@@ -1404,9 +1413,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
           include_response_limit: bool = True, **route) -> CapabilityEvidence:
     """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
 
-    Declaration precedence, owned here: a role window (``with_role_window``) > the route's acknowledgement > fresh
-    metadata > a failed Auto read's pool minimum (``_pool_bound``) > unknown; discovery dates and cadence are its
-    own. ``context_window.window_authority`` receives the one declaration this returns and the serving read.
+    The route's acknowledgement precedes fresh metadata and a failed Auto read's pool minimum. Role declarations
+    apply in ``response_limits.resolve_role_window``; ``context_window.window_authority`` combines the chosen
+    declaration with serving facts and settled observations.
 
     One catalog read serves both: a read that answered also states the output limit, and a read that failed (live, its
     ten-minute record, or a live failure that kept an exact prior record stale) is named by it, so neither is
@@ -1439,7 +1448,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     if evidence is None or evidence.stale or evidence.source == SOURCE_NONE:  # no usable record of the identity
         route = {**route, "options": ask} if identity else route
         evidence, read = _probe_window(drive_root, target=target, **route)
-    read_failed, stated = read == "failed" or evidence.status == STATUS_FAILED, dict(evidence.response_limit or {})
+    catalog = route.get("catalog_window")
+    stated = dict((catalog if catalog and catalog.route_fp == evidence.route_fp else evidence).response_limit or {})
+    read_failed = read == "failed" or evidence.status == STATUS_FAILED
     if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
         evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
                                       source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,
@@ -1457,10 +1468,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
         evidence.account_window = (evidence.route_fp, evidence.window_tokens, evidence.window_kind, evidence.ts)
     ack = stored_window_ack(_read(drive_root), evidence.route_fp, **{
         key: route[key] for key in ("provider", "base_url", "model", "headers", "options") if key in route})
-    options = {**(route.get("options") or {}), **{key: getattr(evidence, key) for key in (
-        "source_id", "credential_profile_id", "account_fingerprint") if getattr(evidence, key)}}
-    bound = route["provider"] != "claudexor" or all(options.get(key) for key in (
-        "source_id", "credential_profile_id", "account_fingerprint"))
+    options = {**(route.get("options") or {}), **{key: getattr(evidence, key)
+               for key in _ACCOUNT_BINDING_FIELDS if getattr(evidence, key)}}
+    bound = route["provider"] != "claudexor" or all(options.get(key) for key in _ACCOUNT_BINDING_FIELDS)
     if retired_owner_ack(ack):
         evidence.retired_ack = {key: ack.get(key) for key in ("window_tokens", "ts", "note")}
     elif ack and bound:
@@ -1469,8 +1479,7 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             window_kind="total", status=STATUS_ASSERTED, source=SOURCE_OWNER_ACK, stale=False,
             ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}", route_facts=(
                 {**evidence.route_facts, "ack_window": asserted} if evidence.route_facts.get("requested_load") else evidence.route_facts),
-            **{key: str(options.get(key) or "") for key in (
-                "source_id", "credential_profile_id", "account_fingerprint")})
+            **{key: str(options.get(key) or "") for key in _ACCOUNT_BINDING_FIELDS})
     if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
         evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
             **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure

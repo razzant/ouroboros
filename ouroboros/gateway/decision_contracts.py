@@ -83,8 +83,8 @@ class DecisionResponse(TypedDict, total=False):
 
     Model waits distinguish accepted (202, applied false) from the worker's
     applied_request_id. wait carries the current projection and revision;
-    saved says whether the optional permanent role update landed, with null
-    reserved for the existing settings-writer timeout's unknown outcome.
+    saved says whether the optional permanent role update landed; null means
+    an unconfirmed save, including a replay whose earlier Settings outcome is unknown.
     Applied, saved and a refusal or failure stay separate facts: an error after
     the claim still reports the claim's current row and receipt. ``applied:false``
     is no observed application yet, not proof that a pending action cannot apply. The role saves

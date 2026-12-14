@@ -613,7 +613,7 @@ def test_main_role_cannot_be_saved_as_a_route_but_room_follow_main_remains(confi
 def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_mains_role(model_start, tmp_path, monkeypatch):
     """``scope="new"`` is the capsule's own writer: the model new work starts on in Main, and a new room with it.
     Asked to return the system model, it clears that choice, so Main's own binding (pin, window, tier) answers again
-    in Main. A new room then copies the model and ordinary tier once, never the pin or window."""
+    in Main; a room made then starts on Main's model and its ordinary tier, without the pin or window."""
     from ouroboros import config
     from ouroboros.composer_cognition import main_chat_choice, new_room_choice
     from ouroboros.tools.control_models import cited_switch
@@ -643,9 +643,10 @@ def test_words_about_everything_new_reach_the_main_chats_own_writer_and_never_ma
     text = cited_switch(ctx, model="main", owner_words="Please use the other one", scope="new", project_id="")
     assert json.loads(text.splitlines()[0])["model_choice"] == {"kind": "main"}
     assert saved()["OUROBOROS_MAIN_CHAT_MODEL"] == "" and {key: saved()[key] for key in role} == role
-    assert new_room_choice() == {"model_choice": {"kind": "model", "model": "vendor/system", "use_local": False},
-                                 "model_choice_copied": True, "processing_choice": "fast",
-                                 "processing_choice_copied": True}
+    copied_model = {"model_choice": {"kind": "model", "model": "vendor/system", "use_local": False},
+                    "model_choice_copied": True}
+    assert new_room_choice() == {**copied_model, "processing_choice": "fast", "processing_choice_copied": True}
+    assert new_room_choice({**saved(), "OUROBOROS_MODEL_PROCESSING_PREFERENCES": '{"main":"ultrafast"}'}) == copied_model
 
 
 @pytest.mark.parametrize("connection,route", [

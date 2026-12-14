@@ -1,6 +1,7 @@
 """Per-task owner-message mailboxes for running worker tasks."""
 import json
 import logging
+import os
 import pathlib
 import uuid
 from typing import Any, Dict, Iterator, List, Optional
@@ -85,6 +86,7 @@ KIND_MODEL_WAIT = "model_wait"
 # was revoked before anyone drained it is never delivered at all. Its payload IS
 # the revoked msg_id (same convention as finalize_now, whose payload is a reason).
 KIND_CONTROL_REVOKED = "control_revoked"
+_MODEL_CONTROLS = (KIND_MODEL_WAIT, KIND_OWNER_MODEL)
 
 
 def _mailbox_path(drive_root: pathlib.Path, task_id: str) -> pathlib.Path:
@@ -116,6 +118,18 @@ class MailboxWriteUnconfirmed(OSError):
         self.task_id = task_id
 
 
+def _mailbox_tail_unframed(path: pathlib.Path) -> bool:
+    """Check the last byte under the caller's mail lock, without decoding history."""
+    try:
+        with path.open("rb") as handle:
+            if not handle.seek(0, os.SEEK_END):
+                return False
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) != b"\n"
+    except FileNotFoundError:
+        return False
+
+
 def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, entry: Dict[str, Any],
                  admit: Optional[Any] = None, *, raise_on_unconfirmed: bool = False, once: bool = False) -> bool:
     """Append one mailbox row under the task's mail lock (``task_custody.task_mail_lock``,
@@ -127,17 +141,23 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     A False from the append itself is NOT write-free: bytes of a torn row may have landed. They stay
     as they are, and the record boundary keeps the next row from being glued onto them. ``once`` (a reminder
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
-    it, settles a repeat of the same letter (True, nothing appended), decided here under the lock before ``admit``."""
+    it, settles a repeat before ``admit``. For a model wait, a held row cannot settle a repeat while a torn tail
+    withholds the drain: if still admitted, append the same command on a new boundary, never amend the earlier bytes."""
     from ouroboros.task_custody import task_mail_lock
     attention = (entry.get("work_attention") or {}).get("kind")
     once = once or attention in {"deadline_expired", "child_resume_refused"}
     # A late Resume notice retries independently of the admission job whose outcome it describes.
     lock_options = {"timeout_sec": 0} if attention == "child_resume_refused" else {}
     with task_mail_lock(drive_root, task_id, **lock_options) as locked:
-        if locked and (entry.get("provenance") == "place_event" or once) and (_holds(path, entry["msg_id"]) or (
-                once and _holds(_ack_path(drive_root, task_id), entry["msg_id"]))):
-            return True
-        if not locked or (admit is not None and not admit()):
+        if not locked:
+            return False
+        if entry.get("provenance") == "place_event" or once:
+            withheld = entry["kind"] == KIND_MODEL_WAIT and _mailbox_tail_unframed(path)
+            if not withheld and _holds(path, entry["msg_id"]):
+                return True
+            if once and _holds(_ack_path(drive_root, task_id), entry["msg_id"]):
+                return True
+        if admit is not None and not admit():
             return False
         try:
             confirmed = bool(append_jsonl(path, entry, ensure_record_boundary=True))
@@ -156,6 +176,7 @@ def iter_mail_records(path: pathlib.Path) -> Iterator[Dict[str, Any]]:
     try:
         with path.open("rb") as handle:
             for raw_line in handle:
+                terminated = raw_line.endswith(b"\n")
                 raw_line = raw_line[:-2] if raw_line.endswith(b"\r\n") else raw_line.removesuffix(b"\n")
                 line = raw_line.decode("utf-8", errors="replace")
                 if not line.strip():
@@ -164,7 +185,7 @@ def iter_mail_records(path: pathlib.Path) -> Iterator[Dict[str, Any]]:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(row, dict):
+                if isinstance(row, dict) and (terminated or row.get("kind") not in (*_MODEL_CONTROLS, KIND_CONTROL_REVOKED)):
                     yield row
     except FileNotFoundError:
         return
@@ -180,6 +201,55 @@ def _holds(path: pathlib.Path, msg_id: str) -> bool:
     is not proof its append wrote nothing: a torn row of it may lie among the rows skipped here, as the drain skips
     them."""
     return any(row.get("msg_id") == msg_id for row in iter_mail_records(path))
+
+
+def with_model_wait_letter_absence(drive_root, task_id, msg_id, decide):
+    """Give a wait's row transaction proof of absence, excluding appends until that transaction ends.
+
+    Skip an open tail cheaply: it could still become a command or revocation. A malformed line already
+    delimited by LF cannot become either under append. Ordinary history still reports the damage.
+    """
+    from contextlib import ExitStack
+    from ouroboros.task_custody import task_mail_lock
+
+    with ExitStack() as locks:
+        absent = False
+        try:
+            locked = locks.enter_context(task_mail_lock(drive_root, task_id, timeout_sec=0))
+            if locked and not _mailbox_tail_unframed(_mailbox_path(drive_root, task_id)):
+                status = {}
+                entries = drain_owner_entries(drive_root, task_id, include_acknowledged=True,
+                                              kinds={KIND_MODEL_WAIT}, _read_status=status)
+                if status.get("framed_read") and not any(entry["msg_id"] == msg_id for entry in entries):
+                    acked = acknowledged_task_message_ids(drive_root, task_id, _read_status=status)
+                    absent = status["complete"] and msg_id not in acked
+        except (OSError, UnicodeError):
+            pass  # unreadable is not absent
+        return decide(absent)
+
+
+def read_model_wait_letters(drive_root: pathlib.Path, task_id: str, stamp, seen: set, attempt: int) -> tuple:
+    """Decode this attempt's controls; a fresh framed retry survives malformed older lines."""
+    try:
+        path = _mailbox_path(drive_root, task_id)
+        stat = path.stat()
+        current = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        if current == stamp:
+            return [], None
+        status = {}
+        entries = drain_owner_entries(drive_root, task_id, seen, kinds={KIND_MODEL_WAIT}, _read_status=status)
+    except (OSError, UnicodeError):
+        return [], None
+    actions = []
+    for entry in entries:
+        try:
+            action = json.loads(entry["text"])
+        except (ValueError, TypeError):
+            continue
+        if (isinstance(action, dict) and action.get("task_attempt") == attempt
+                and entry["msg_id"] == f"model_wait:{action.get('wait_id')}:{action.get('request_id')}"):
+            actions.append(action)
+    return actions, current if status.get("framed_read") else None
 
 
 def place_event_retained(drive_root: pathlib.Path, task_id: str, msg_id: str) -> bool:
@@ -456,8 +526,8 @@ def write_owner_message(
     finished author's card. ``card_delivery`` names the living-card press
     ``{card_id, request_id, canonical_root}`` its read settles. ``admit``: a check run under the
     mail lock before the append (a carried Presence author's intake), False writes nothing.
-    ``once``: a letter whose id this store already holds (row or acknowledgement) is not written again, and its
-    directory comes only with an admitted append, so a refused letter recreates no folder custody already removed.
+    ``once``: a held row or acknowledgement normally settles a repeat (see ``_append_mail`` for model waits).
+    The directory comes only with an admitted append; refusal does not recreate retired folder custody.
     ``reply_reference``: the door's typed reference to the message these words reply to.
     ``origin_message_ref`` / ``origin_suppressed``: the door's source or known absence, separate from Reply and ``msg_id``.
     """
@@ -807,23 +877,9 @@ def reset_attempt_controls_for_retry(
     Reuse the mailbox's existing append-only revocation protocol so repeated
     retry resets are idempotent and no second delivery mechanism is introduced.
     """
-
-    path = _mailbox_path(drive_root, task_id)
-    if not path.exists():
-        return 0
     try:
-        rows: List[dict] = []
-        revoked: set[str] = set()
-        for line in mailbox_lines(_mail_text(path)):
-            try:
-                row = json.loads(line)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(row, dict):
-                continue
-            if str(row.get("kind") or KIND_OWNER_TEXT) == KIND_CONTROL_REVOKED:
-                revoked.add(str(row.get("text") or ""))
-            rows.append(row)
+        rows = mail_records(_mailbox_path(drive_root, task_id))
+        revoked = {str(row.get("text") or "") for row in rows if row.get("kind") == KIND_CONTROL_REVOKED}
         reset = 0
         for row in rows:
             kind = str(row.get("kind") or KIND_OWNER_TEXT)
@@ -863,19 +919,28 @@ def drain_owner_entries(
     had not drained it yet; the revocation lines themselves are protocol and are
     never returned as content. ``include_acknowledged`` supports exact owner-source
     lookup after transcript delivery; it writes no acknowledgement or mailbox row.
-    ``_read_status`` distinguishes successful emptiness from failed/torn reads
-    for wait-local peeks without changing the normal delivery projection.
+    ``_read_status`` distinguishes complete history, a framed read sufficient for model controls,
+    and a successful scan (even with a torn tail) for memoizing this exact projection.
 
     A selective reader claims only its own kinds. The ordinary conversation
     drain excludes model-wait controls, whose consumer is the still-live call.
     """
-    if _read_status is not None:
-        _read_status["complete"] = False
+    def read_status(complete, *, framed_read=False, scanned=False):
+        if _read_status is not None:
+            _read_status["complete"] = complete
+            if kinds is not None:
+                _read_status.update(framed_read=framed_read, scanned=scanned)
+
+    read_status(False)
     path = _mailbox_path(drive_root, task_id)
     if not path.exists():
-        if _read_status is not None:
-            _read_status["complete"] = True
+        read_status(True, framed_read=True, scanned=True)
         return []
+    try:
+        if kinds and kinds.issubset(_MODEL_CONTROLS) and _mailbox_tail_unframed(path):
+            return []  # no model control is consumable while a revocation may be unfinished
+    except OSError:
+        return []  # an unreadable tail, not a successful absence
     if seen_ids is None:
         seen_ids = set()
     ack_status: Dict[str, bool] = {"complete": True}
@@ -888,14 +953,16 @@ def drain_owner_entries(
         )
     try:
         content = _mail_text(path)
-        complete = ack_status.get("complete", False) and (not content or content.endswith("\n"))
+        framed = not content or content.endswith("\n")
+        scanned = ack_status.get("complete", False)
+        complete = framed_read = framed and scanned
         if not content.strip():
-            if _read_status is not None:
-                _read_status["complete"] = complete
+            read_status(complete, framed_read=framed_read, scanned=scanned)
             return []
         parsed: List[dict] = []
         revoked: set = set()
-        for line in mailbox_lines(content):
+        lines = mailbox_lines(content)
+        for index, line in enumerate(lines):
             try:
                 entry = json.loads(line)
             except Exception:
@@ -907,6 +974,8 @@ def drain_owner_entries(
                 continue
             entry = normalize_mailbox_kind(entry)
             if entry["kind"] == KIND_CONTROL_REVOKED:
+                if not framed and index == len(lines) - 1 and content.endswith(line):
+                    continue  # an unterminated revocation is neither applied nor marked seen
                 revoked.add(str(entry.get("text") or ""))
             parsed.append(entry)
         entries = []
@@ -914,6 +983,8 @@ def drain_owner_entries(
             kind = entry["kind"]
             if (kinds is not None and kind not in kinds) or (kinds is None and kind == KIND_MODEL_WAIT):
                 continue
+            if not framed and kind in _MODEL_CONTROLS:
+                continue  # the unfinished tail could revoke this control; do not mark it seen
             mid = entry.get("msg_id", "")
             if mid and mid in seen_ids:
                 continue
@@ -973,8 +1044,7 @@ def drain_owner_entries(
                     if drained["provenance"] == PROVENANCE_AGENT_NOTE and isinstance(entry.get("agent_note"), dict):
                         drained["agent_note"] = dict(entry["agent_note"])  # its recorded author and row, rendered
                 entries.append(drained)
-        if _read_status is not None:
-            _read_status["complete"] = complete
+        read_status(complete, framed_read=framed_read, scanned=scanned)
         return entries
     except Exception:
         log.debug("Failed to read mailbox for task %s", task_id, exc_info=True)
@@ -1022,6 +1092,22 @@ class OwnerMailboxPeek:
             except OSError:
                 pass  # uncertainty never becomes a remembered empty mailbox
         return bool(entries)
+
+
+def model_wait_finalize_entries(waiter, seen: set) -> List[dict]:
+    """Memoize only the letters, not whether Wrap up is still current; the wait checks that every time."""
+    root = pathlib.Path(waiter.drive_root)
+    try:
+        stamp = OwnerMailboxPeek._fingerprint(root, waiter.task_id, None, seen)
+    except OSError:
+        stamp = None
+    previous = getattr(waiter, "_finalize_mail_read", None)
+    if stamp is not None and previous and previous[0] == stamp:
+        return previous[1]
+    status = {}
+    entries = drain_owner_entries(root, waiter.task_id, seen, kinds={KIND_FINALIZE_NOW}, _read_status=status)
+    waiter._finalize_mail_read = (stamp, entries) if stamp is not None and status.get("scanned") else None
+    return entries
 
 
 def drain_owner_messages(

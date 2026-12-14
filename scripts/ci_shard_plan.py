@@ -6,6 +6,8 @@
 A run prepares its plan once, before its first leg (`.github/actions/shard-plan`, called by the
 `shard-plan` job of ci.yml and of the manual full UI entry); a re-run keeps what its first attempt
 published, so legs of different attempts pack alike. No leg ever reads the history itself.
+The browser lane passes `--fetch` with the same arguments to read that artifact, retrying GETs
+without choosing a new artifact after lookup. Only a validated plan sets the durations environment.
 
 The history is the repository's `ci-durations` artifacts (tests/ci_verdicts.py `collect_durations`),
 read through `gh api` page by page, newest first, only until the plan holds what it wants. Prior only:
@@ -40,6 +42,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -51,7 +54,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:  # -I leaves the checkout off sys.path.
     sys.path.insert(0, str(REPO))
 
-from tests.ci_verdicts import _table_shape_holds, write_json  # noqa: E402  -- stdlib only
+from tests.ci_verdicts import DURATIONS_ENV, _table_shape_holds, write_json  # noqa: E402  -- stdlib only
 
 ARTIFACT, TABLE, PLAN = "ci-durations", "ci-durations.json", "plan.json"
 UI_TABLES = 3
@@ -66,6 +69,69 @@ _UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError, subproc
 def gh(path: str, seconds: float) -> bytes:
     """The body of one `gh api` GET: GitHub's own client, which follows an artifact's storage redirect."""
     return subprocess.run(["gh", "api", path], capture_output=True, check=True, timeout=seconds).stdout
+
+
+def _read_published(path: str) -> bytes:
+    # At most 63 seconds per GET with backoff; the workflow bounds both reads in one three-minute step.
+    for delay in (1, 2, 0):
+        try:
+            return gh(path, 20)
+        except subprocess.TimeoutExpired as error:
+            detail, retry = str(error), True
+        except subprocess.CalledProcessError as error:
+            detail = " ".join((error.stderr or b"").decode(errors="replace").split()) or str(error)
+            status = re.search(r"\bHTTP ([45][0-9]{2})\b", detail)
+            retry = not status or status[1] in {"408", "429"} or status[1].startswith("5")
+        if not (retry and delay):
+            raise ValueError(f"{path}: {detail}")
+        print(f"{path}: {detail}; retrying in {delay}s.", file=sys.stderr)
+        time.sleep(delay)
+
+
+def fetch_published(repo: str, run_id: str, sha: str, *, attempt: str,
+                    read=_read_published) -> tuple[int, bytes, bytes | None]:
+    """(artifact id, plan bytes, table bytes or explicit None) for this run and commit, over ``read(path) -> bytes``."""
+    name = f"shard-plan-{run_id}"
+    listed = json.loads(read(f"repos/{repo}/actions/runs/{run_id}/artifacts?name={name}"))
+    artifacts = listed.get("artifacts") if isinstance(listed, dict) else None
+    if not isinstance(artifacts, list):
+        raise ValueError("invalid shard plan artifact listing")
+    if not artifacts:
+        raise ValueError("this run published no shard plan; its legs cannot agree on one packing")
+    if len(artifacts) != 1:
+        raise ValueError("this run has more than one shard plan artifact")
+    artifact = artifacts[0]
+    if (not isinstance(artifact, dict) or artifact.get("name") != name or artifact.get("expired") is not False
+            or type(artifact.get("id")) is not int or artifact["id"] <= 0):
+        raise ValueError("this run has no usable shard plan artifact")
+    artifact_id = artifact["id"]
+    with zipfile.ZipFile(io.BytesIO(read(f"repos/{repo}/actions/artifacts/{artifact_id}/zip"))) as archive:
+        names = archive.namelist()
+        if names.count(PLAN) != 1:
+            raise ValueError(f"the shard plan artifact must contain exactly one {PLAN}")
+        plan_bytes = archive.read(PLAN)
+        plan = json.loads(plan_bytes.decode("utf-8"))
+        if not isinstance(plan, dict) or type(plan.get("format")) is not int or plan["format"] != 1:
+            raise ValueError("invalid shard plan format")
+        target = plan.get("target")
+        if not isinstance(target, dict) or target.get("run_id") != run_id or target.get("sha") != sha:
+            raise ValueError("the shard plan names another run or commit")
+        original = target.get("run_attempt")
+        if (not isinstance(original, str) or not original.isascii() or not original.isdecimal()
+                or not 0 < int(original) <= int(attempt)):
+            raise ValueError("the shard plan does not name a current or earlier attempt of this run")
+        durations = plan.get("durations", "")
+        if durations is None and TABLE not in names:
+            return artifact_id, plan_bytes, None
+        if durations != TABLE or names.count(TABLE) != 1:
+            raise ValueError("the shard plan's durations declaration does not match the archive")
+        table_bytes = archive.read(TABLE)
+        table = json.loads(table_bytes.decode("utf-8"))
+        if not _table_shape_holds(table) or type(table["format"]) is not int:
+            raise ValueError("invalid durations table shape")
+        if table["source"]["run_id"] != name or table["source"].get("sha") != sha:
+            raise ValueError("the durations table does not belong to this run's frozen plan")
+        return artifact_id, plan_bytes, table_bytes
 
 
 def _when(value) -> datetime:
@@ -201,9 +267,29 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ci_shard_plan.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--fetch", action="store_true", help="read this run's published plan instead of freezing one")
     for flag in ("--repo", "--run-id", "--run-attempt", "--sha"):
         parser.add_argument(flag, required=True)
     args = parser.parse_args(argv)
+    if args.fetch:
+        try:
+            artifact, plan_bytes, table_bytes = fetch_published(args.repo, args.run_id, args.sha, attempt=args.run_attempt)
+            args.out.mkdir(parents=True, exist_ok=True)
+            (args.out / PLAN).write_bytes(plan_bytes)
+            table_path = args.out / TABLE
+            if table_bytes is not None:
+                table_path.write_bytes(table_bytes)
+            if env := os.environ.get("GITHUB_ENV"):
+                with open(env, "a", encoding="utf-8") as handle:
+                    handle.write(f"{DURATIONS_ENV}={table_path.resolve() if table_bytes is not None else ''}\n")
+        except _UNREADABLE as error:
+            detail = " ".join(str(error).split())
+            print(f"::error title=UI browser shard plan::Cannot read this run's frozen plan: {detail}")
+            return 1
+        print(f"Read this run's frozen shard plan (artifact {artifact}).")
+        if table_bytes is None:
+            print("The frozen plan carries no table; the lane keeps the positional split.")
+        return 0
     plan, table = prepare(args.repo, args.run_id, args.sha, attempt=args.run_attempt)
     if table is not None:
         write_json(args.out / TABLE, table)

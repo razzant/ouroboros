@@ -87,6 +87,7 @@ _ROUTE_ENV_NAMES = (
     "OUROBOROS_MODEL_LIGHT",
     "OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC",
     "OUROBOROS_OBSERVABILITY_KEEP_RAW",
+    "OUROBOROS_CONNECTIONS",
     "OUROBOROS_MODEL_ACCOUNTS",
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
@@ -747,6 +748,12 @@ def test_llm_provider_route_matches_golden(subtests):
                 f"route {case['id']} drifted from {case['_file']}:\n"
                 f"observed={json.dumps(observed, indent=2, sort_keys=True)}"
             )
+
+
+def test_openrouter_target_golden_ignores_ambient_connections(monkeypatch):
+    case = next(case for case in _CASES if case["id"] == "target.openrouter_default")
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", '[{"kind":"openrouter","name":"default","enabled":false}]')
+    assert _observe(case["spec"]) == case["expected"]
 
 
 def test_openai_target_golden_ignores_ambient_sdk_account(monkeypatch):
