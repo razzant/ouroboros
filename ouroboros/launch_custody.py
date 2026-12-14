@@ -110,11 +110,13 @@ def unsettled_rows(drive_root: Any, owners: Any, *, gaps: Optional[List[str]] = 
     return found
 
 
-def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody: LaunchCustody) -> List[tuple]:
+def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody: LaunchCustody, *,
+                        read_spared_roots=None) -> List[tuple]:
     """The rows of a selection whose processes may still run. A launch row is judged by its whole recorded reach in ONE
     census for all of them (``process_scope.observe_owned_processes``): an owed or marker-only member keeps it live
     after its leader died, and a reused leader PID is not the launch. What could not be read leaves no launch settled.
-    An older row keeps its leader PID or surviving group."""
+    An older row keeps its leader PID or surviving group. A caller sharing ``read_spared_roots`` may use the
+    result only to retain custody, not as proof of settlement."""
     from ouroboros.platform_layer import pid_is_alive as alive  # the readers' own call-time lookup, as before
     from ouroboros.process_scope import observe_owned_processes
 
@@ -122,7 +124,7 @@ def unsettled_selection(drive_root: Any, entries: List[Dict[str, Any]], custody:
     states: Dict[Any, str] = {}
     if launches:
         states = observe_owned_processes([pc._launch_target(entry, custody.copies.get(id(entry))) for entry in launches],
-                                         spared=pc.spared_daemon_roots(drive_root))
+                                         spared=(read_spared_roots or pc.spared_daemon_roots)(drive_root))
         states = {key: "unknown" if state == "settled" and key in custody.unknown else state
                   for key, state in states.items()}
     found = []

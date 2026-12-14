@@ -131,7 +131,9 @@ def test_running_direct_turn_converts_to_project_and_its_answer_follows(
     evidence = evidence / f"convert-running-{engine}-{theme}-{width}"
     evidence.mkdir(parents=True, exist_ok=True)
     with ToolCallOnlyModel(steps, final_answer=CARD_NAME, gate=gate) as stub:
-        server = start_server(wait_clone, tmp_path / "instance", keyless_settings(stub, OUROBOROS_MAX_WORKERS=1))
+        # The turn holds one call open until the conversion's Light call returns on this same local server.
+        settings = keyless_settings(stub, OUROBOROS_MAX_WORKERS=1, OUROBOROS_MODEL_MAX_CONCURRENCY=2)
+        server = start_server(wait_clone, tmp_path / "instance", settings)
         oracle = ArtifactOracle(server.data_root)
         try:
             with sync_playwright() as pw:
@@ -192,6 +194,7 @@ def test_running_direct_turn_converts_to_project_and_its_answer_follows(
                     # from the answer the turn has not even produced yet.
                     assert str(project.get("name") or "").strip(), project
                     assert ANSWER not in str(project["name"]), project
+                    assert project["name"] == CARD_NAME, project
                     project_chat = int(project["chat_id"])
                     assert project_chat != 1, project
                     # The receipt is one typed word beside the binding: a captured

@@ -412,7 +412,7 @@ def _owner_is_terminal(ctx: Any, task_id: str) -> bool:
     return _recorded_terminal(task_id, _results_root(ctx))
 
 
-def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
+def live_lineage_processes(results_root: Any, task_id: str, *, custody=None, read_spared_roots=None) -> List[int]:
     """Known processes of this candidate's root AND its children that have not settled.
 
     The installation's indexed ownership set is the bounded address, not a disk walk.
@@ -450,7 +450,7 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
                     root, member, materialize_artifacts=False).get("root_task_id") or "")
             return lineage[member] in owners
 
-        custody = read_custody(root, every_drive=True)
+        custody = read_custody(root, every_drive=True) if custody is None else custody
         # The root each owner ``ours`` will ask about states in its own body, in one read (what its effective read
         # answers); ``ours`` reads whole only an owner that states none or is redirected by a retry.
         named = {str(entry.get("owner_task") or entry.get("task_id") or "") for entry in custody.records
@@ -493,12 +493,34 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
                 active.append(pid or -1)  # Docker backend may live despite host_pid=0
         launches = [row for row in custody.rows if _owned_service_row(row) and ours(str(row.get("owner_task") or ""))
                     and custody_record_id(row) not in stamped]
-        active += [(int(row.get("pid") or 0) or -1) if state == "live" else -1
-                   for row, state in (unsettled_selection(root, launches, custody) if launches else ())]
+        if launches:
+            active += [(int(row.get("pid") or 0) or -1) if state == "live" else -1
+                       for row, state in unsettled_selection(root, launches, custody,
+                                                             read_spared_roots=read_spared_roots)]
         return active
     except Exception:
         log.debug("ownership set unavailable for %s", task_id, exc_info=True)
         return [-1]
+
+
+def lineage_hold_probe(root):
+    """A pass may reuse custody and spared roots for holds only; a later negative re-reads both."""
+    from functools import cache
+
+    from ouroboros.launch_custody import read_custody
+    from ouroboros.process_custody import spared_daemon_roots
+
+    custody = None
+    read_spared_roots = cache(spared_daemon_roots)
+
+    def held(task_id):
+        nonlocal custody
+        if custody is None:
+            custody = read_custody(root, every_drive=True)
+            return live_lineage_processes(root, task_id, custody=custody, read_spared_roots=read_spared_roots)
+        return (live_lineage_processes(root, task_id, custody=custody, read_spared_roots=read_spared_roots)
+                or live_lineage_processes(root, task_id))
+    return held
 
 
 def continuation_predecessor(carrier: Any) -> str:

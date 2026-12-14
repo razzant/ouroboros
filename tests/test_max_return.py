@@ -781,9 +781,10 @@ def _account_frame_fields(record):
 def _auto_plan(route, **changes):
     """A Low plan of the Auto route bound to ``route``'s account (``llm_substitution.plan_account``), its window
     confirmed and fresh."""
+    record = changes.get("window_record") or _account_frame(route, model=changes.get("model", AUTO_MODEL))
     return SimpleNamespace(**{"model": AUTO_MODEL, "provider": "claudexor", "account_pin": "", "model_role": "main",
                               "window_witness_bound": True, "stale": False, "status": "confirmed",
-                              "model_route": dict(route), "window_record": _account_frame(route, model=changes.get("model", AUTO_MODEL)),
+                              "model_route": dict(route), "window_record": record, "window_tokens": record.total_equivalent,
                               "route_fp": "plan-route", **changes})
 
 
@@ -865,6 +866,7 @@ def test_an_auto_max_goes_only_with_the_row_of_the_answer_i_saw_in_that_accounts
     for got, on in (((answer, ACCOUNT_B), plan), ((answer, {**ACCOUNT_A, "model": None}), plan),
                     ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_B)), ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, stale=True)),
                     ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, status="estimated")),
+                    ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, window_tokens=0)),
                     ((answer, ACCOUNT_A), _auto_plan({**ACCOUNT_A, "accountFingerprint": "anew"}, account_pin="account-a")),
                     ((answer, ACCOUNT_A), _auto_plan(ACCOUNT_A, model="openai::small")),
                     ((_unformed(elsewhere), elsewhere), _auto_plan(elsewhere, model="claudexor::claude=fictitious")),

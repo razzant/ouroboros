@@ -193,6 +193,7 @@
             "provider_reported_cost_only": true,
             "response_finish_reason": "stop",
             "provider": "openai-compatible",
+            "connection": "default",
             "resolved_model": "openai-compatible/glm-5",
             "cost_final": false,
             "request_wire": {
@@ -382,6 +383,7 @@
             },
             "response_finish_reason": "stop",
             "provider": "cloudru",
+            "connection": "default",
             "resolved_model": "cloudru/GLM-5",
             "cost_estimated": true,
             "cost_final": false,
@@ -538,6 +540,7 @@
             },
             "response_finish_reason": "stop",
             "provider": "minimax",
+            "connection": "default",
             "resolved_model": "minimax/MiniMax-M2",
             "cost_estimated": true,
             "cost_final": false,

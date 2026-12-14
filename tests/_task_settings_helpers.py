@@ -9,6 +9,7 @@ from tests._socket_seal import block_network_except_socketpair
 @pytest.fixture(autouse=True)
 def isolated_runtime(tmp_path, monkeypatch):
     # Env alone does not rebind already imported supervisor writers.
+    from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV
     from supervisor import git_ops, queue, state, workers
 
     root = tmp_path / "app"
@@ -21,7 +22,9 @@ def isolated_runtime(tmp_path, monkeypatch):
         monkeypatch.setattr(config, name, value)
     for key in set(config.SETTINGS_DEFAULTS) | set(config.RETIRED_SETTING_KEYS) | set(config.RETIRED_COMMA_LIST_SETTING_KEYS):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.delenv(config.SETTINGS_INTEGRITY_ENV, raising=False)
+    # The new install inherits neither the values nor the projection records describing them.
+    for key in (config.SETTINGS_INTEGRITY_ENV, PROJECTED_SETTINGS_ENV, PROJECTED_PROPOSALS_ENV):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("OUROBOROS_MODEL_FALLBACK", raising=False)
     monkeypatch.setenv("OUROBOROS_APP_ROOT", str(root))
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))

@@ -122,11 +122,8 @@ def run_media_delivery_smoke(direct_server_with_data):
                 page.locator('.chat-bubble.is-multiple').first.scroll_into_view_if_needed()
                 page.screenshot(path=str(evidence / "structured-media-durable-photos.png"), animations="disabled")
 
-                page.evaluate("""() => {
-                    const messages = document.querySelector('#chat-messages');
-                    messages.scrollTop = messages.scrollHeight;
-                    messages.dispatchEvent(new Event('scroll'));
-                }""")
+                # Resume following after visiting the older gallery. Setting scrollTop alone cannot do that.
+                page.locator('#chat-scroll-bottom').click()
                 page.evaluate("""frame => {
                     const socket = window.__mediaTestSockets
                         ?.find(candidate => candidate.readyState === 1);
@@ -153,9 +150,8 @@ def run_media_delivery_smoke(direct_server_with_data):
                     return photo.complete && messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 6;
                 }""", timeout=10_000)
 
-                # Only a reader's gesture ends following (chat_reading_position.js); a programmatic
-                # scroll alone leaves a later layout free to re-pin the feed. The reader turns back
-                # with the wheel, then the test places them exactly 300 px above the newest message.
+                # The reader turns back with the wheel, then the test places them exactly 300 px
+                # above the newest message.
                 page.evaluate("""() => document.querySelector('#chat-messages').addEventListener(
                     'wheel', () => { window.__turnedBack = true; }, {once: true, passive: true})""")
                 feed = page.locator('#chat-messages').bounding_box()

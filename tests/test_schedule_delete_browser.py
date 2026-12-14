@@ -85,10 +85,15 @@ def test_schedule_delete_withdraws_rows_that_stay_visible_and_restorable(direct_
                         page.get_by_role("dialog").get_by_role("button", name="Delete", exact=True).click()
                     result = removed.value.json()
                     assert result["status"] == "withdrawn" and result["schedule"] is not None, result
-                    # Without work in flight the withdrawn row moves to history and can come back.
+                    # Focus follows the withdrawn row into history, opening that group.
+                    history = section.locator("[data-activity-history]")
+                    expect(history.locator(f'[data-act="schedule-delete"][data-id="{clean_id}"]')).to_be_focused()
+                    expect(removable).to_be_visible()
+                    history.locator(":scope > summary").click()
                     expect(removable).to_be_hidden()
-                    section.locator("[data-activity-history] > summary").click()
-                    expect(section.locator("[data-activity-history]")).to_contain_text("withdrawn · restorable")
+                    expect(retained).to_be_visible()
+                    history.locator(":scope > summary").click()
+                    expect(history).to_contain_text("withdrawn · restorable")
                     restore = section.locator(f'[data-act="schedule-toggle"][data-id="{clean_id}"][data-action="restore"]')
                     with page.expect_response(lambda response: response.url.endswith(f"/api/schedules/{clean_id}/action")
                                               and response.request.method == "POST") as restored:

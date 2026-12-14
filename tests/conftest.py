@@ -1454,6 +1454,16 @@ def _os_environ_isolation():
     yield from restored_os_environ()
 
 
+@pytest.fixture
+def monkeypatch(_os_environ_isolation, monkeypatch):
+    """Run pytest's own undo before restoring the whole environment.
+
+    A direct write followed by a patched delete records the written value for undo.
+    The outer snapshot must be in place even for the first autouse user of monkeypatch.
+    """
+    return monkeypatch
+
+
 @pytest.fixture(autouse=True)
 def _reset_executing_source_baseline_between_tests(monkeypatch):
     """``preflight_receipts`` pins the executing source once per process: a ``server`` import or a
@@ -2036,9 +2046,9 @@ def _isolate_direct_activities(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _memory_views_are_captured_in_the_test_process(monkeypatch):
-    """A test that calls ``worker_main`` in this process makes it a pool worker (``memory_view_job.JOBS_SINCE``) for
-    good: every test starts as no worker, unstopped and bound to no turn, and one that wants a job sets its own."""
+def _isolate_in_process_worker_state(monkeypatch):
+    """A test that calls ``worker_main`` in this process binds its memory view, chat bus and peer wake queue.
+    Leave no worker job, stop, turn or output queue for the next test."""
     job = sys.modules.get("ouroboros.memory_view_job")
     if job is not None:
         for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("LAST_JOB", {})):
@@ -2048,3 +2058,9 @@ def _memory_views_are_captured_in_the_test_process(monkeypatch):
     if job is not None:  # imported, and perhaps made a worker, by this very test
         job.JOBS_SINCE, job._stopped, job._turn_owner = None, False, ""
         job.LAST_JOB.clear()
+    # worker_main binds the same output queue for chat and peer wakes. Its process normally exits
+    # with it. Here a later test on this worker must never send to that abandoned queue.
+    if lane := sys.modules.get("supervisor.worker_chat_lane"):
+        lane.bind_worker_bus(None)
+    if peer := sys.modules.get("ouroboros.peer_channel_queue"):
+        peer.bind_worker_event_queue(None)

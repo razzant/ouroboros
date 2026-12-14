@@ -13,7 +13,7 @@ import pathlib
 import re
 import sys
 import time
-from typing import Any, Callable, Optional, Sequence  # noqa: F401
+from typing import Any, Callable, Mapping, Optional, Sequence  # noqa: F401
 
 from ouroboros.context_mode_compat import (
     VALID_CONTEXT_MODES, normalize_and_persist_context_mode_compat, normalize_context_mode, owner_declared_low,

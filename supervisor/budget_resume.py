@@ -19,7 +19,8 @@ from ouroboros.control_actor import observed_control_stop, owner_door_bound, res
 from ouroboros.delegate_recovery import owner_restart_in_progress
 from ouroboros.usage_origin import payer_root
 from ouroboros.work_stop import (
-    SELECTION_KEY, clear_refusal, continuation_refusal, hold_fact, release_refusal, retain_consumed_selection,
+    SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, hold_fact, release_refusal,
+    retain_consumed_selection, saved_warm_sleep,
 )
 from ouroboros.utils import utc_now_iso
 
@@ -54,13 +55,13 @@ def observe_exact_resume(q, task, task_id, result_root, *, gaps):
     from ouroboros.usage_admission import global_limit_refusals
     from supervisor.continuation_admission import action_writers
     from supervisor.budget_resume_unstarted import observe_app_stop_resume
-    from supervisor.events_budget import _app_stop_child_hold, _root_resume_grants, _root_resume_state
+    from supervisor.events_budget import _root_resume_grants, _root_resume_state
 
     tree = str(task.get("root_task_id") or task_id)
     try:
         fence = read_fence(result_root, tree)
         requester, phase = child_request_dispatch(task_id)
-        source = _root_resume_state(q, tree, result_root) if phase and _app_stop_child_hold(task, tree) else None
+        source = _root_resume_state(q, tree, result_root) if phase and app_stop_child_hold(task, tree) else None
         app_stop = source is not None and (not _root_resume_grants(source)[0] or requester not in (
             tree, task.get("parent_task_id")))
     except Exception:
@@ -928,14 +929,13 @@ def _app_stop_exact_refusal(q, task, row, checkpoint, selected_by, root_state, r
     """One addressed dispatch can lift only the ordinary stop of this exact, verified warm sleep."""
     from ouroboros.cancel_intents import cancel_pending
     from ouroboros.control_actor import child_request_dispatch
-    from supervisor.events_budget import (_app_stop_child_hold, _current_app_stop_requester, _saved_warm_sleep,
-                                          missing_root_resume_grant)
+    from supervisor.events_budget import _current_app_stop_requester, missing_root_resume_grant
     from supervisor.worker_owner_wait import child_resume_dispatch_matches
 
     task_id = task["id"]
     root_id = task.get("root_task_id")
     requester, phase = child_request_dispatch(task_id)
-    if not (requester == selected_by and phase and _app_stop_child_hold(task, root_id) and _saved_warm_sleep(row)
+    if not (requester == selected_by and phase and app_stop_child_hold(task, root_id) and saved_warm_sleep(row)
             and isinstance(retained_wait, dict) and retained_wait.get("state") == "retained"
             and retained_wait.get("reason") == "sleep" and row.get("retained_owner_wait_id")
             and retained_wait.get("wait_id") == row["retained_owner_wait_id"]
