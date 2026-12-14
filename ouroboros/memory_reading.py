@@ -234,14 +234,15 @@ def _tool_texts(messages: Sequence[Mapping[str, Any]], calls: Iterable[str]) -> 
             and str(m.get("tool_call_id") or "") in wanted}
 
 
-def _proved(record: Dict[str, Any], ident: str, revision: str, lead: bool = True) -> None:
+def _proved(record: Dict[str, Any], ident: str, revision: str, lead: Optional[bool] = True) -> None:
     """``ident`` was shown whole or read at ``revision``. ``lead``: a bare id stands at it from now on
-    (``revisions``); else only when the record holds none. Whichever of the two does not lead stays beside it
-    (``proved``, a list an id, written only when they differ), so no proof is lost to the order they came in."""
+    (``revisions``); False: only when the record holds none; None: never (a room's own entry, which set no such
+    revision before and sets none now). A revision that does not lead stays beside the one that does (``proved``,
+    a list an id of revisions that did not lead when they came), so no proof is lost to the order they came in."""
     held = record["revisions"].get(ident)
-    if lead or held is None:
+    if lead or (held is None and lead is not None):
         record["revisions"][ident], revision = revision, held
-    if revision and revision != record["revisions"][ident]:
+    if revision and revision != record["revisions"].get(ident):
         others = record.setdefault("proved", {}).setdefault(ident, [])
         if revision not in others:
             others.append(revision)
@@ -334,12 +335,16 @@ def _arrivals(ctx: Any) -> Tuple[List[str], List[str]]:
     return [str(row["source_event_id"]) for row in [event, *covered] if row.get("source_event_id")], keys
 
 
+def _room_whole(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[Mapping[str, Any]]:
+    """The room's own entries the view drew whole: its unsealed notes, its retold sections and its pages."""
+    room = snapshot.room if isinstance(snapshot.room, dict) else {}
+    notes = [] if gone.get("F8a") else [n for n in room.get("notes") or () if n["id"] not in gone.get("F8", ())]
+    return [*notes, *(r for r in [*room.get("legacy", ()), *room.get("under_parts", ())]
+                      if r["id"] not in gone.get("F4", ()) and not r.get("standing"))]
+
+
 def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str]:
     """Record ids the view drew whole: unsealed notes, retold sections and pages of the room, story records."""
-    room = snapshot.room if isinstance(snapshot.room, dict) else {}
-    notes = [] if gone.get("F8a") else [n["id"] for n in room.get("notes") or () if n["id"] not in gone.get("F8", ())]
-    retold = [r["id"] for r in [*room.get("legacy", ()), *room.get("under_parts", ())]
-              if r["id"] not in gone.get("F4", ()) and not r.get("standing")]
     shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())}, set(gone.get("F3", ()))
     # A start that draws its older pages as one count (F5a) still draws whole every entry it did not shorten: each
     # selected account, each page and part outside F5 and F5l (``memory_view``'s story renderer).
@@ -349,7 +354,7 @@ def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str
              and not r.get("told_by")  # told through an account: its words are absent
              and not (r.get("kind") == "legacy" and (str(r.get("room_id")) in counted_rooms
                                                      or r.get("gap") or not r.get("text")))]
-    return [*notes, *retold, *story]
+    return [*(r["id"] for r in _room_whole(snapshot, gone)), *story]
 
 
 def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, Any]]:
@@ -432,18 +437,21 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 # stands at; whatever was drawn whole is proved either way (``_proved``).
                 shown = {r["id"]: r["revision"] for r in snapshot.story if r.get("id") in drawn and r.get("revision")}
                 if noted and record.get("story_view") != noted:
-                    record["story_view"], record["story_shown"], settled = noted, sorted(shown), ()
+                    record["story_view"], record["story_shown"], settled = noted, sorted(shown), frozenset()
                 elif noted:
-                    settled = record.get("story_shown")
-                    if settled is None:  # a record saved before this list: what it holds stays as it was read
-                        settled = record["story_shown"] = sorted(record["revisions"])
+                    if record.get("story_shown") is None:  # saved before this list: what it holds stays as it was read
+                        record["story_shown"] = sorted(record["revisions"])
+                    settled = frozenset(record["story_shown"])
+                    record["story_shown"] += [ident for ident in shown if ident not in settled]
                 else:
-                    settled = shown
+                    settled = frozenset(shown)
                 for ident, revision in shown.items():
-                    lead = ident not in settled
-                    _proved(record, ident, revision, lead=lead)
-                    if lead and noted and ident not in record["story_shown"]:
-                        record["story_shown"].append(ident)
+                    _proved(record, ident, revision, lead=ident not in settled)
+                # The room's own entries (a nanny's room page, an unsealed note) drawn whole are shown at their
+                # revision too: proved for a write that names it, and no more than that, as before.
+                for entry in _room_whole(snapshot, gone):
+                    if entry.get("revision") and entry["id"] not in shown:
+                        _proved(record, entry["id"], entry["revision"], lead=None)
                 # The gists likewise, once a capture in one set of forms (a wider form of the same capture can
                 # carry whole a gist a narrower one cut); a plan that carries no identity is credited this round.
                 # Crediting again only merges: a later position, a union of replies.

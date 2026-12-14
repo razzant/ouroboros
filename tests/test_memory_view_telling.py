@@ -816,6 +816,67 @@ def test_every_revision_shown_whole_or_read_can_be_named_and_a_later_one_cannot(
     assert (refused["ok"], refused["reason"]) == (False, "not_read")
 
 
+def test_a_revision_shown_whole_in_the_room_alone_is_proved_and_a_shorter_form_of_it_is_not(tmp_path):
+    """A nanny has no story: its room's page stands on its room page, whole, with its signed correction. It then reads
+    the page's original by name, to compare, and offers a telling over the correction it was shown: taken, frozen at
+    the correction. The same page drawn by its address proves nothing, and a correction signed after the view is
+    unread. An unsealed note of the room, corrected before the view, is proved the same way for an account's source.
+    A bare id stands where it stood before: at the revision read by name."""
+    from ouroboros import memory_reading as reading
+    from tests.test_chronicle_telling import CHILD
+    from tests.test_memory_reading_follows_delivery import _ctx, read
+    from tests.test_memory_view_day0 import _role
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "The room's page.")
+    fixed = store.correct(page, "The room's page, corrected.", shared.MIND).record["id"]
+    note = store.publish([{"kind": "note", "room_id": "1", "text": "A note of the room.", "task_id": "other001",
+                           "author": {**shared.MIND, "task_id": "other001"}}]).record["id"]
+    note_fixed = store.correct(note, "The note, corrected.", shared.MIND).record["id"]
+    snapshot, story, text = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert story == "" and not snapshot.story  # nothing of this is shown through a story
+    assert "The room's page, corrected." in text and "The note, corrected." in text
+    assert {page: fixed} == {r["id"]: r["revision"] for r in snapshot.room["under_parts"]}
+
+    def nanny(task, *forms):
+        ctx = ctx_for(tmp_path, task, meta=CHILD)
+        ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot, forms).context_fit_plan, "max"
+        ctx.context_fit_plan.core_sha256 = "core-" + task
+        reading.note_view(ctx, None, [{"role": "system", "content": text}])
+        read(ctx, call_id="old-" + task, node_id=page, revision=page)  # the original, by name
+        return ctx, lambda: tell(ctx, text=f"Over the corrected page, by {task}.", over=[{"id": page, "revision": fixed}])
+
+    ctx, offer = nanny("nan00001")
+    told = offer()
+    assert told["ok"] and store.get(told["node_id"])["over"]["tellings"][0]["revision"] == fixed, told
+    record = reading.record_of(ctx)
+    assert record["revisions"][page] == page and fixed in record["proved"][page]  # the default is the read; both proved
+    assert store.decide(told["node_id"], False, shared.MIND, "for the next").ok
+    # The other direction: the page by its address is not shown whole, so the correction stays unread.
+    _short, short_offer = nanny("nan00002", ("F4", (page,)))
+    refused = short_offer()
+    assert (refused["ok"], refused["reason"]) == (False, "not_read") and fixed in refused["left"]["unread"][0]["reader"]
+    # A correction signed after the view, shown by neither path, is unread for the focus that saw the earlier one.
+    later = store.correct(page, "The room's page, corrected again.", shared.MIND, expected_revision=fixed).record["id"]
+    unseen = tell(ctx, text="Over what nobody showed me.", over=[{"id": page, "revision": later}])
+    assert (unseen["ok"], unseen["reason"]) == (False, "not_read") and later in unseen["left"]["unread"][0]["reader"]
+    # An integrating focus and a whole note of its room: the same proof for an account's source.
+    main, _story, main_text = story_of(tmp_path)
+    assert "The note, corrected." in main_text and note_fixed in {n["revision"] for n in main.room["notes"]}
+    mind = ctx_for(tmp_path, "mind0001")
+    mind.context_fit_plan, mind.active_context_mode = _ctx(main).context_fit_plan, "max"
+    mind.context_fit_plan.core_sha256 = "core-mind"
+    reading.note_view(mind, None, [{"role": "system", "content": main_text}])
+    read(mind, call_id="note-old", node_id=note, revision=note)
+    account = json.loads(_chronicle_write(mind, kind="account", text="What the note says now.",
+                                          sources=[{"id": note, "revision": note_fixed}]))
+    assert account["ok"], account
+    bare = json.loads(_chronicle_write(mind, kind="account", text="What the note said.", sources=[note]))
+    assert bare["ok"] and store.get(bare["node_id"])["sources"][0]["revision"] == note, bare
+
+
 def test_a_tellings_words_are_never_a_works_gist(tmp_path):
     """``record["gists"]`` is filled from a finished work's own summary on its own row. A telling that retells that
     work, the summary's very words included, credits no gist: its reader has read the telling, not the work."""
