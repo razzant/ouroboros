@@ -935,9 +935,13 @@ def _close_project(ctx: ToolContext, project_id: str, note: str, reopen: bool = 
 def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: str, notice: str) -> str:
     """S2: closing a project writes its room's last page from the closing note, over the room's open rows, as
     ``chronicle_write(kind='page', covers={'to': …})`` writes one (``tools.chronicle.publish_covered_page``), naming
-    the delivery of the closure's System notice (``notice``, posted after it). Nothing open writes none; a page the
-    store refuses, or memory not yet active, leaves the closure standing and says why."""
+    the delivery of the closure's System notice (``notice``, posted after it). The page meets the read floor every
+    page meets: it seals the open rows the closing focus was shown whole or read and names the rest with their exact
+    reader; a focus that read none of them writes no page and is told how many rows stay open and how to read them.
+    Nothing open writes none; a page the store refuses, or memory not yet active, says why. The closure stands in
+    every case: it is saved before this runs."""
     from ouroboros import chat_chain, memory_inventory
+    from ouroboros.memory_coverage import NotShown
     from ouroboros.tool_call_log import chronicle_lead_metadata
     from ouroboros.tools.chronicle import _activated, _NotActivated, _signed_author, publish_covered_page
 
@@ -950,9 +954,11 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         if author is None:
             return f" No page: a {role} drafts no project's last page."
         newest = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
-        result, covers, _facts, _stamp, _rows = publish_covered_page(
+        result, covers, facts, _stamp, _rows = publish_covered_page(
             root, _activated(root), author, room, note, {"to": newest}, closes_project=str(project["id"]), closure_delivery=notice,
-            **chronicle_lead_metadata())
+            reader=ctx, **chronicle_lead_metadata())
+    except NotShown as exc:  # the closing focus read nothing open there: no page by status alone
+        return f" No page: nothing open in its room was shown to me whole or read.{_left_open(exc.left)}"
     except _NotActivated:
         return " No page: my memory is not active yet; the closure stands."
     except Exception as exc:  # a store refusal path or an unreadable room never undoes the closure
@@ -960,7 +966,17 @@ def _closing_page(ctx: ToolContext, root: Any, project: Dict[str, Any], note: st
         return f" Its page was not written ({type(exc).__name__}: {exc}); the closure stands."
     if not result.ok:
         return f" Its page was not written ({result.reason}); the closure stands."
-    return f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+    return (f" The closing note is its room's page {result.record['id']}, sealing {covers['count']} open rows."
+            + _left_open(facts.get("left_open") or {}))
+
+
+def _left_open(left: Dict[str, Any]) -> str:
+    """What a closing page left open in its room, as the page's own coverage names it (``memory_coverage.bound``):
+    by reason, the count, the first and last address and the exact readers; '' when nothing was left."""
+    said = [f" {item['count']} rows stay open there ({reason}), {item['from']} to {item['to']}: {'; '.join(item['readers'])}."
+            for reason, item in left.items() if isinstance(item, dict) and item.get("count")]
+    notes = [ids for ids in left.values() if isinstance(ids, list) and ids]
+    return "".join(said) + "".join(f" Notes left unsealed: {', '.join(ids)}." for ids in notes)
 
 
 def _manage_project_folder(ctx: ToolContext, project_id: str, action: str = "view", path: str = "",

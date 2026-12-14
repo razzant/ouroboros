@@ -14,6 +14,11 @@ One predicate for every reader (BIBLE P1, "the unread is named"):
   - exact reads (``memory_read(rows=true)``, ``memory_read(node_id=…)``) whose result this request carried whole:
     a read is staged when its tool runs and credited only once an accepted request delivered it, row by row as the
     delivered text holds each row whole; a row or record too long for one page counts once its windows reach its end.
+    A record is read at one revision (the one named, else the one current at the read): its windows join only within
+    that revision, and the record keeps which revision was read (``revisions``), as it does for a story record the
+    view drew whole;
+  - the finished works whose own gist the request carried whole (``gists``): the gist is that work's telling of its
+    rows, so a later telling may stand over those rows through it (``memory_coverage``), never as rows read.
   The record lives in the work's usage, so it survives a park, a pause and a resume with the work's saved state.
 - **The stamp.** A work's finish carries ``read_spans`` (``stamp``: its own room's spans, its exact reads of other
   rooms, the events and thread messages, my human's rows by digest); a work under this rule starts with an empty
@@ -31,6 +36,7 @@ import bisect
 import hashlib
 import logging
 import threading
+from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 STAMP = "read_spans"
@@ -128,15 +134,17 @@ def record_of(ctx: Any, usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     if not isinstance(record, dict):
         record = holder[RECORD] = {}
     for key, empty in (("rooms", {}), ("events", []), ("messages", []), ("nodes", []), ("windows", {}),
-                       ("pending", [])):
+                       ("pending", []), ("revisions", {}), ("gists", {})):
         record.setdefault(key, empty)
     return record
 
 
 def _add(record: Dict[str, Any], room: Any = None, *, spans=(), read=(), shas=(), events=(), messages=(),
-         nodes=()) -> None:
+         nodes=(), drawn=()) -> None:
     if room is not None:
         entry = record["rooms"].setdefault(str(room), {})
+        if drawn:  # words of another conversation the view drew whole: shown for a write, never a considering span
+            entry["drawn"] = merged([*entry.get("drawn", ()), *drawn])
         entry["spans"] = merged([*entry.get("spans", ()), *spans])
         entry["read"] = merged([*entry.get("read", ()), *read])
         entry["shas"] = sorted({*entry.get("shas", ()), *(str(s) for s in shas if s)})
@@ -174,10 +182,11 @@ def note_read(ctx: Any, room: Any, entries: Sequence[Tuple[Any, Any, int, str]],
         record_of(ctx)["pending"].append(staged)
 
 
-def note_node(ctx: Any, node_id: Any, text: str, start: int) -> None:
-    """An exact read of one record returned ``text`` from character ``start``: staged until an accepted request
-    delivers it whole. Its continuation is the result's window line (``result_window``: the first line ``chars a–b of
-    n; next_start=N`` or ``…; complete``), never a word of the body."""
+def note_node(ctx: Any, node_id: Any, text: str, start: int, revision: Any = "") -> None:
+    """An exact read of one record returned ``text`` from character ``start``, as of ``revision`` (the one the read
+    named, else the record's current one then): staged until an accepted request delivers it whole. Its continuation
+    is the result's window line (``result_window``: the first line ``chars a–b of n; next_start=N`` or
+    ``…; complete``), never a word of the body."""
     import re
     from ouroboros.tool_call_log import current_tool_call_id
 
@@ -187,7 +196,22 @@ def note_node(ctx: Any, node_id: Any, text: str, start: int) -> None:
     found = found if found and found.group(1) else None
     with _LOCK:
         record_of(ctx)["pending"].append({"call": current_tool_call_id(), "node": str(node_id), "text": _staged(text),
-                                          "begin": int(start or 0), "next": int(found.group(1)) if found else None})
+                                          "begin": int(start or 0), "next": int(found.group(1)) if found else None,
+                                          "revision": str(revision or "")})
+
+
+def note_listed(ctx: Any, entries: Iterable[Tuple[Any, str, Any]]) -> None:
+    """A room's read (``memory_read(room_id=…)``) returned these records whole, each ``(id, its text as printed, the
+    revision printed)``: staged as an exact read of each from its first character to its end, credited when an
+    accepted request delivers that text whole. The stub of a record too large for the page is not among them."""
+    from ouroboros.tool_call_log import current_tool_call_id
+
+    if ctx is None:
+        return
+    with _LOCK:
+        record_of(ctx)["pending"].extend(
+            {"call": current_tool_call_id(), "node": str(ident), "text": _staged(text), "begin": 0, "next": None,
+             "revision": str(revision or "")} for ident, text, revision in entries if ident and text)
 
 
 def _delivered(content: str, staged: Mapping[str, Any]) -> bool:
@@ -210,6 +234,26 @@ def _tool_texts(messages: Sequence[Mapping[str, Any]], calls: Iterable[str]) -> 
             and str(m.get("tool_call_id") or "") in wanted}
 
 
+def _proved(record: Dict[str, Any], ident: str, revision: str, lead: Optional[bool] = True) -> None:
+    """``ident`` was shown whole or read at ``revision``. ``lead``: a bare id stands at it from now on
+    (``revisions``); False: only when the record holds none; None: never (a room's own entry, which set no such
+    revision before and sets none now). A revision that does not lead stays beside the one that does (``proved``,
+    a list an id of revisions that did not lead when they came), so no proof is lost to the order they came in."""
+    held = record["revisions"].get(ident)
+    if lead or (held is None and lead is not None):
+        record["revisions"][ident], revision = revision, held
+    if revision and revision != record["revisions"].get(ident):
+        others = record.setdefault("proved", {}).setdefault(ident, [])
+        if revision not in others:
+            others.append(revision)
+
+
+def read_revision(record: Mapping[str, Any], ident: Any, versions: Sequence[str]) -> Optional[str]:
+    """The latest of a record's ``versions`` (oldest first) this work was shown whole or read; None when none of them."""
+    known = {(record.get("revisions") or {}).get(ident), *((record.get("proved") or {}).get(ident) or ())}
+    return next((version for version in reversed(versions) if version in known), None)
+
+
 def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> None:
     """Credit each staged read this request carried: only the rows and records its delivered text held whole."""
     if not record["pending"]:
@@ -221,7 +265,10 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
             left.append(staged)  # not delivered yet: a later accepted request may carry it
             continue
         if staged.get("node") and _delivered(content, staged["text"]):
-            got = record["windows"].setdefault("node:" + staged["node"], {"got": [], "end": None})
+            # Two pages of one record read at two revisions are two partial reads, never one whole one.
+            revision = str(staged.get("revision") or "")
+            window = "node:" + staged["node"] + ("@" + revision if revision else "")
+            got = record["windows"].setdefault(window, {"got": [], "end": None})
             if staged.get("next") is None:
                 got["end"] = staged.get("begin", 0)  # the window that reached the record's end
             else:
@@ -229,7 +276,11 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
             end = got["end"]
             if end is not None and (end == 0 or got["got"] and got["got"][0][0] == 0 and got["got"][0][1] >= end - 1):
                 _add(record, nodes=[staged["node"]])
-                record["windows"].pop("node:" + staged["node"], None)
+                if revision:
+                    _proved(record, staged["node"], revision)
+                if revision and staged["node"] not in record.get("story_shown", (staged["node"],)):
+                    record["story_shown"].append(staged["node"])  # read since the capture: its older form is not newer
+                record["windows"].pop(window, None)
         if staged.get("node"):
             continue
         whole = [pos for pos, _sha, text in staged["rows"] if _delivered(content, text)]
@@ -248,6 +299,29 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
     record["pending"] = left
 
 
+def reads_staged(ctx: Any) -> bool:
+    """Whether this work holds an exact read no delivery has credited yet. A look only: it takes no lock and creates
+    no record, so a live call's media loop may ask it."""
+    holder = getattr(ctx, "_accumulated_usage", None)
+    if not isinstance(holder, dict):
+        holder = getattr(ctx, "_reading_holder", None)
+    record = holder.get(RECORD) if isinstance(holder, dict) else None
+    return isinstance(record, dict) and bool(record.get("pending"))
+
+
+def note_delivered(ctx: Any, rows: Sequence[Mapping[str, Any]]) -> None:
+    """A proof of delivery that is not an accepted request of the text loop: the rows a live call's adopted
+    connection held when a usable answer of it ended (``live_context_view.record_live_exposure``). The staged reads
+    those rows carry are credited exactly as a request's are (``_promote``): a result not among them stays staged,
+    and one cut short credits only the rows and records it held whole. Nothing a view drew is credited here: these
+    rows do not prove which form of the call's start view its connection carried. A failure credits nothing."""
+    with _LOCK:
+        try:
+            _promote(record_of(ctx), rows)
+        except Exception:
+            log.warning("reading record unavailable; this delivery's reads count nothing", exc_info=True)
+
+
 def _arrivals(ctx: Any) -> Tuple[List[str], List[str]]:
     """``(event ids, message keys)``: the waking event and the place arrivals an answered send covered
     (``reply_anchor``'s covered set), and the waking event's thread snapshot messages."""
@@ -261,17 +335,60 @@ def _arrivals(ctx: Any) -> Tuple[List[str], List[str]]:
     return [str(row["source_event_id"]) for row in [event, *covered] if row.get("source_event_id")], keys
 
 
+def _room_whole(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[Mapping[str, Any]]:
+    """The room's own entries the view drew whole: its unsealed notes, its retold sections and its pages."""
+    room = snapshot.room if isinstance(snapshot.room, dict) else {}
+    notes = [] if gone.get("F8a") else [n for n in room.get("notes") or () if n["id"] not in gone.get("F8", ())]
+    return [*notes, *(r for r in [*room.get("legacy", ()), *room.get("under_parts", ())]
+                      if r["id"] not in gone.get("F4", ()) and not r.get("standing"))]
+
+
 def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str]:
     """Record ids the view drew whole: unsealed notes, retold sections and pages of the room, story records."""
-    room = snapshot.room if isinstance(snapshot.room, dict) else {}
-    notes = [] if gone.get("F8a") else [n["id"] for n in room.get("notes") or () if n["id"] not in gone.get("F8", ())]
-    retold = [r["id"] for r in [*room.get("legacy", ()), *room.get("under_parts", ())]
-              if r["id"] not in gone.get("F4", ()) and not r.get("standing")]
     shortened, counted_rooms = {*gone.get("F5", ()), *gone.get("F5l", ())}, set(gone.get("F3", ()))
-    story = [] if gone.get("F5a") else [r["id"] for r in snapshot.story if r.get("id") and r["id"] not in shortened
-                                        and not r.get("told_by")  # told through an account: its words are absent
-                                        and not (r.get("kind") == "legacy" and str(r.get("room_id")) in counted_rooms)]
-    return [*notes, *retold, *story]
+    # A start that draws its older pages as one count (F5a) still draws whole every entry it did not shorten: each
+    # selected account, each page and part outside F5 and F5l (``memory_view``'s story renderer).
+    # A retold record is whole only where the story's renderer prints its words (``memory_view_legacy.retold_record``):
+    # a gap, and a section whose words the capture did not keep, stand as one pointer line and are not read.
+    story = [r["id"] for r in snapshot.story if r.get("id") and r["id"] not in shortened
+             and not r.get("told_by")  # told through an account: its words are absent
+             and not (r.get("kind") == "legacy" and (str(r.get("room_id")) in counted_rooms
+                                                     or r.get("gap") or not r.get("text")))]
+    return [*(r["id"] for r in _room_whole(snapshot, gone)), *story]
+
+
+def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, Any]]:
+    """The finished works whose own gist this request carried whole: ``«summary»``, as every form of the view draws
+    a gist (a task's line, a work's line), stands whole in the request's host-built text, white space aside. A work
+    drawn as a bare line, or whose gist was cut to its first sentence, is not among them; of several works with one
+    and the same summary, none is unless the text holds a copy for each. Per work: the position of
+    its gist's row (a later row of the work is no part of what that gist tells) and, by room, the positions of my
+    replies the gist is established for (``memory_view_work.bind``)."""
+    from ouroboros.loop_messages import _extract_plain_text_from_content
+
+    found: Dict[str, Dict[str, Any]] = {}
+    rooms = [snapshot.room] if isinstance(snapshot.room, dict) else []
+    rooms += [room for group in snapshot.conversations or () for room in group.get("rooms") or ()]
+    for room in rooms:
+        for task in room.get("lane2", room.get("tasks", ())) or ():
+            if isinstance(task.get("gist"), Mapping) and task.get("task"):
+                found.setdefault(str(task["task"]), {"gist": task["gist"], "replies": {}})
+        for word in room.get("lane1", room.get("words", ())) or ():
+            gist, work = word.get("gist"), str(word.get("work_id") or word.get("task_id") or "")
+            if isinstance(gist, Mapping) and work and not work.startswith("relay:"):
+                entry = found.setdefault(work, {"gist": gist, "replies": {}})
+                if gist.get("established") and isinstance(word.get("pos"), int):
+                    entry["replies"].setdefault(str(room.get("room_id")), []).append(word["pos"])
+    if not found:
+        return {}
+    sent = " ".join(" ".join(_extract_plain_text_from_content(m.get("content")) for m in messages or ()
+                             if isinstance(m, Mapping) and m.get("role") in ("system", "user")).split())
+    # The text names no work. Works whose summaries are the same words are told apart only by how many copies
+    # the request holds: a copy for each credits each, fewer credit none of them (which one it was is not known).
+    drawn = {work: "«" + " ".join(str(entry["gist"].get("summary") or "").split()) + "»" for work, entry in found.items()}
+    sharing = Counter(drawn.values())
+    return {work: {"pos": entry["gist"]["pos"], "replies": entry["replies"]} for work, entry in found.items()
+            if isinstance(entry["gist"].get("pos"), int) and sent.count(drawn[work]) >= sharing[drawn[work]]}
 
 
 def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Optional[Sequence[Any]] = None) -> None:
@@ -292,15 +409,76 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
             if snapshot is not None and snapshot.active:  # the waking thread and covered arrivals are the request's
                 events, keys = _arrivals(ctx)  # own rows, whichever start it went with and whether or not lanes are
                 _add(record, events=events, messages=keys)
-            # A start sent again after a sleep was credited when its own capture was in this plan; the new one is not shown.
-            if snapshot is not None and snapshot.active and own_view(plan) is plan:
+            # A start sent again after a sleep was credited when its own capture was in this plan; the new one is not
+            # shown, so nothing of it is credited. It is the capture this work holds from here on, though, taken
+            # before any read the work now makes: the record names it with nothing settled, so such a read is kept
+            # against its older form when it is first drawn (``story_shown`` below).
+            noted = getattr(plan, "core_sha256", None)
+            if snapshot is not None and snapshot.active and own_view(plan) is not plan:
+                if noted and record.get("story_view") != noted:
+                    record["story_view"], record["story_shown"] = noted, []
+            elif snapshot is not None and snapshot.active:
                 gone = dict(kept_level(snapshot, plan.projection(getattr(ctx, "active_context_mode", "") or "max")
                                        .memory_facts).addressed)
                 room = snapshot.room if isinstance(snapshot.room, dict) else {}
                 for source in (snapshot.owner_words_sources or {}).get("rows") or ():
                     if source.get("row_sha256") and source.get("room_id") is not None:
                         _add(record, source["room_id"], shas=[source["row_sha256"]])
-                _add(record, nodes=_drawn_records(snapshot, gone))
+                drawn = set(_drawn_records(snapshot, gone))
+                _add(record, nodes=drawn)
+                # Once a captured view, not once a round. The capture is named by the plan's own identity (``noted``:
+                # the hash of its whole core, the view included).
+                # The revisions the capture drew: a start's view is sent again every round, and a record this focus
+                # read since at a later revision keeps that read. A capture met for the first time (its identity is
+                # kept with the record, so a resumed work holds it) sets what it drew. The same capture again sets
+                # only a record it draws whole for the first time (another route's wider form of it) and this focus
+                # has not read exactly since (``story_shown``: what this capture has settled). A plan that names
+                # no capture only fills in a record that holds no revision yet. That is the revision a bare id
+                # stands at; whatever was drawn whole is proved either way (``_proved``).
+                shown = {r["id"]: r["revision"] for r in snapshot.story if r.get("id") in drawn and r.get("revision")}
+                if noted and record.get("story_view") != noted:
+                    record["story_view"], record["story_shown"], settled = noted, sorted(shown), frozenset()
+                elif noted:
+                    if record.get("story_shown") is None:  # saved before this list: what it holds stays as it was read
+                        record["story_shown"] = sorted(record["revisions"])
+                    settled = frozenset(record["story_shown"])
+                    record["story_shown"] += [ident for ident in shown if ident not in settled]
+                else:
+                    settled = frozenset(shown)
+                for ident, revision in shown.items():
+                    _proved(record, ident, revision, lead=ident not in settled)
+                # The room's own entries (a nanny's room page, an unsealed note) drawn whole are shown at their
+                # revision too: proved for a write that names it, and no more than that, as before.
+                for entry in _room_whole(snapshot, gone):
+                    if entry.get("revision") and entry["id"] not in shown:
+                        _proved(record, entry["id"], entry["revision"], lead=None)
+                # The gists likewise, once a capture in one set of forms (a wider form of the same capture can
+                # carry whole a gist a narrower one cut); a plan that carries no identity is credited this round.
+                # Crediting again only merges: a later position, a union of replies.
+                level = (noted, tuple(sorted((step, tuple(ids)) for step, ids in gone.items())))
+                if not noted or getattr(ctx, "_gists_noted", None) != level:
+                    for work, gist in _sent_gists(snapshot, messages or ()).items():
+                        kept = record["gists"].setdefault(work, {"pos": gist["pos"], "replies": {}})
+                        kept["pos"] = max(int(kept["pos"]), gist["pos"])
+                        for room_id, positions in gist["replies"].items():
+                            kept["replies"][room_id] = sorted({*kept["replies"].get(room_id, ()), *positions})
+                    try:
+                        ctx._gists_noted = level
+                    except AttributeError:  # a context that keeps no attribute is searched again next round
+                        pass
+                # The words of my other conversations this level drew whole are shown to this focus, as its own
+                # room's are: a write may stand over them (``memory_coverage._shown_row``). They are kept apart
+                # from ``spans``, which alone the finish stamp carries, so what an act considers does not change.
+                if snapshot.spec.other_conversations and snapshot.conversations and (
+                        not noted or getattr(ctx, "_drawn_noted", None) != level):
+                    from ouroboros.memory_view_conversation_forms import drawn_whole
+
+                    for other, positions in drawn_whole(snapshot, gone).items():
+                        _add(record, other, drawn=[[pos, pos] for pos in positions])
+                    try:
+                        ctx._drawn_noted = level
+                    except AttributeError:
+                        pass
                 if snapshot.spec.room_lanes and room.get("room_id"):
                     here = str(room["room_id"])
                     order = [pos for item in room.get("lane1") or ()

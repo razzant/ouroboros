@@ -31,9 +31,18 @@ UNMARKED = ("written without a verified lead mark: the host could not verify tha
 
 
 def unmarked_fact(record: Mapping[str, Any]) -> List[str]:
-    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``); else none."""
+    """A page's, part's or note's fact line when it carries no ``metadata.lead_rule`` (``chronicle_lead``), and a
+    telling's that can stand as its first sentence: one within a single conversation, and a helper's draft whatever
+    its scope (``memory_view_telling.kept_whole``: mine across conversations has no shorter form). Else none."""
     meta = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
-    return [UNMARKED] if record.get("kind") in ("page", "part", "note") and "lead_rule" not in meta else []
+    if "lead_rule" in meta:
+        return []
+    if record.get("kind") == "telling":
+        from ouroboros.memory_view_telling import scope_of
+
+        helper = (record.get("author") or {}).get("kind") == "helper"
+        return [UNMARKED] if helper or scope_of(record) == "conversation" else []
+    return [UNMARKED] if record.get("kind") in ("page", "part", "note") else []
 
 
 def fold_receipt(saved: Optional[Mapping[str, Any]], build: Callable[[], List[str]],
@@ -119,8 +128,11 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
     works = {str(row.get("root_task_id") or row.get("task_id")) for _a, row, _p in rows
              if row.get("root_task_id") or row.get("task_id")}
     read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
+    gist = covers.get("through_gist") or {}
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
+            *([f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+               + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())] if gist.get("count") else []),
             _own_size(record, "row", read)]
 
 
@@ -137,6 +149,70 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
                 f"{sum(lead or 0 for lead in leads):,} tokens" + (f", {unread} size not read" if unread else "")
                 + f"; {sum(lead is None for lead in leads)} of {len(leads)}{' read' * bool(unread)} carry no lead mark"
                 if leads else "size not read")]
+
+
+OFFERED = ("This offer takes nothing until the integrating mind accepts it: it seals no row and holds no record, and my "
+           "story and every record read as they did. Its room's head moved with it and a wake is told of it; "
+           "memory_read(node_id=…) reads it.")
+
+
+def telling_sizes(store: Any, rows: Iterable[Any], refs: Iterable[Tuple[str, Optional[str]]], *, root: Any) -> Dict[str, int]:
+    """The words a telling stands over, in tokens, as the write read them: its rows' own words (``_row_words``) and
+    its records' (``_read``, each at the revision taken); ``unsized`` counts those whose size could not be read."""
+    sizes = [_row_words(row, root=root) for _address, row, _pos in rows]
+    sizes += [tokens for _room, tokens, _lead in _read(store, refs).values()]
+    return {"over_tokens": sum(size for size in sizes if size is not None), "unsized": sum(size is None for size in sizes)}
+
+
+def _left_lines(left: Mapping[str, Any]) -> List[str]:
+    """What a telling left where it stood, by reason: counts, first and last address, the holder, the exact reader."""
+    lines = []
+    for reason, label in (("unread", "not shown to me whole nor read"), ("held", "held by another acting record"),
+                          ("running", "running work"), ("not_acting", "not acting"), ("empty", "named nothing")):
+        for item in left.get(reason) or ():
+            what = (f"{item['kind']} {item['id']}" if item.get("id") else
+                    f"{_n(item['count'], item.get('unit', 'row'))} of room {item['room']}" if item.get("count") else
+                    f"selector {item.get('selector')}")
+            span = f", {item['from']} to {item['to']}" if item.get("from") else ""
+            more = "".join(f"; {key}: {item[key]}" for key in ("holder", "why", "reader") if item.get(key))
+            lines.append(f"left where it stood ({label}): {what}{span}{more}")
+    return lines
+
+
+def telling_lines(record: Mapping[str, Any]) -> List[str]:
+    """A telling, from its committed record alone (``over``, ``cite``, ``metadata.coverage_facts``), so a repeat of the
+    write prints the same receipt: what it stands over by room, the works taken through their gist, what it left
+    and why with the exact readers, the facts about my human's words under it, and its own words beside the words it
+    stands over. Facts only: no verdict and no advice. An offer says first that it takes nothing yet."""
+    over, facts = record["over"], (record.get("metadata") or {}).get("coverage_facts") or {}
+    rows = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in over["rooms"].items()}
+    notes = sum(str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs)
+    held = Counter(str(ref.get("room_id")) for ref in over["tellings"])
+    offer = bool((record.get("metadata") or {}).get("candidate"))
+    lines = [f"an offer, not yet a telling that acts: put its id {record['id']} in my report; the integrating mind takes "
+             "it by a decision (accepted=true) or by naming it in accept of its own telling"] if offer else []
+    lines.append(f"this {'offer names' if offer else 'telling stands over'} rows by room: "
+                 f"{by_room({room: n for room, n in rows.items() if n})}; {_n(notes, 'note')}; "
+                 f"{_n(sum(held.values()), 'record')} by room: {by_room(held)}"
+                 + (f"; it cites {_n(len(record['cite']), 'record')} that keep their place" if record.get("cite") else ""))
+    gist = over.get("through_gist") or {}
+    if gist.get("count"):
+        lines.append(f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+                     + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())
+                     + "; a work's rows: memory_read(room_id=…, rows=true, task_id=…)")
+    lines += _left_lines(over.get("left") or {})
+    if facts:
+        waiting = facts.get("last_human") or ()
+        lines.append(f"my human's rows among the rows taken: {facts.get('human_rows', 0)}, {facts.get('human_rows_quoted', 0)} "
+                     f"quoted here; human quotes kept on the records taken: {facts.get('record_human_quotes', 0)}, "
+                     f"{facts.get('record_human_quotes_carried', 0)} carried here; marks whose target is under it: "
+                     f"{facts.get('marks', 0)} (they stay in view)"
+                     + (f"; rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}"
+                        if waiting else ""))
+        unsized = facts.get("unsized", 0)
+        lines.append(_own_size(record) + f"; the words it stands over: {facts.get('over_tokens', 0):,} tokens"
+                     + (f", {unsized} size not read" if unsized else ""))
+    return lines
 
 
 def account_lines(store: Any, record: Mapping[str, Any]) -> List[str]:
@@ -210,11 +286,21 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     if decision.get("accepted"):
         return [f"accepted: {head} is accepted"]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
-    notes = len([ref for ref in covers.get("rows") or () if str(ref).startswith("note:")])
-    rows = len(covers.get("rows") or ()) - notes
+    over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
+    # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.
+    refs = [ref for held in (over.get("rooms") or {}).values() for ref in held] if over else list(covers.get("rows") or ())
+    notes = len([ref for ref in refs if str(ref).startswith("note:")])
+    rows = len(refs) - notes
     members = len(covers.get("member_ids") or ())
+    records = len(over.get("tellings") or ())
     released = (f"its {_n(members, 'member')} {'is' if members == 1 else 'are'} released" if kind == "part" else
+                f"as an offer it took none of the {_n(rows, 'row')}, {_n(notes, 'note')} and {_n(records, 'record')} it named"
+                if prior == "candidate" and kind == "telling" else
                 f"as a candidate it sealed none of its {_n(rows, 'row')}" if prior == "candidate" else
-                f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released")
+                f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released"
+                # Released, never "stands again": a record freed here may stand under another holder, be withdrawn
+                # itself, or be an account no selection shows.
+                + (f", and the {_n(records, 'record')} it stood over {'is' if records == 1 else 'are'} released from it "
+                   f"(another holder, or that record's own withdrawal, may still keep it from the top)" if records else ""))
     status = "rejected" if prior in ("draft", "candidate") else "withdrawn"
     return [f"{status}: {head} is {status}; {released}"]
