@@ -32,6 +32,13 @@ def fits_load(request, loaded):
     return size + int(request.max_completion_tokens or 0) <= loaded
 
 
+def explicit_load_window(requested, maximum):
+    """The explicit load the native sender can ask for; Auto sends no override, an unstated maximum cannot size one."""
+    if not requested:
+        return 0
+    return min(requested, maximum) if maximum else None
+
+
 def native_target_key(target):
     """Only an account-bound physical target may reuse a native protocol or load receipt."""
     from ouroboros.context_window import bound_target_scope
@@ -62,10 +69,9 @@ def local_chat_model(shown, model):
     server: one with a file of its own (``server_window.ollama_chat_model``, the readiness check's facts: no cloud
     proxy, an architecture, ``completion``), asked by no explicit cloud reference, which Ollama forwards to its cloud
     for ``show`` and ``chat`` alike (its own ``:cloud`` and ``:<tag>-cloud`` tags)."""
-    from ouroboros.server_window import ollama_chat_model
+    from ouroboros.server_window import ollama_chat_model, ollama_cloud_tag
 
-    tag = str(model or "").rpartition(":")[2] if ":" in str(model or "") else ""
-    return ollama_chat_model(shown) and tag != "cloud" and not tag.endswith("-cloud")
+    return ollama_chat_model(shown) and not ollama_cloud_tag(model)
 
 
 def _show_capabilities(shown):

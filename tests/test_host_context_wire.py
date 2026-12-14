@@ -10,7 +10,7 @@ from ouroboros.llm_attempt import _physical_candidate
 from ouroboros.llm_claudexor import ModelTurnState, _request
 from ouroboros.llm_messages import _MessageShapingMixin, project_wire_messages
 from ouroboros.loop_messages import CONTEXT_FACTS_HEADER, CONTEXT_FACTS_NAME
-from tests.test_main_authored_context import call, main_loop as _main_loop
+from tests._main_loop import call, main_loop as _main_loop
 
 main_loop = _main_loop
 

@@ -1543,6 +1543,13 @@ def get_manager() -> MCPManager:
         return _manager
 
 
+def adopted_server_records() -> Optional[Dict[str, Any]]:
+    """Read the current manager's records without creating or reconfiguring it."""
+    with _manager_lock:
+        manager = _manager
+    return manager.server_records() if manager is not None else None
+
+
 def reset_manager_for_tests() -> None:
     """Drop the module-level singleton for tests."""
     global _manager

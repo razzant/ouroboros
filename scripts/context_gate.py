@@ -55,6 +55,7 @@ TESTS = (
     "tests/test_gemini_live_window_refusal.py",
     "tests/test_live_window_observations.py",
     "tests/test_context_start_bound.py",
+    "tests/test_context_start_advice.py",
     "tests/test_context_minimum_view_unfit.py",
     "tests/test_context_retry_facts.py",
     "tests/test_context_view_tool.py",

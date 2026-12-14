@@ -13,7 +13,6 @@ import contextvars
 import json
 import logging
 import math
-import pathlib
 import threading
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -27,7 +26,7 @@ from ouroboros.context_measurement import (
     effort_lengthens_request as effort_lengthens_request, estimate_context_prompt_tokens as estimate_context_prompt_tokens,
     messages_carry_native_images as messages_carry_native_images, payload_prompt_rows as payload_prompt_rows,
     tool_schema_tokens as tool_schema_tokens, FIRST_CONTACT_START as FIRST_CONTACT_START, _custom_ladder,
-    _frame_choices as _frame_choices, resolved_api_surface, cold_start_witness, start_density, own_count as own_count,
+    _frame_choices as _frame_choices, resolved_api_surface, route_calibration_ratio as _route_calibration_ratio, own_count as own_count,
     StartToolPrice, start_schema_observer, counterfactual_start_shape as counterfactual_start_shape,
     UncapturedStartToolShape as UncapturedStartToolShape,
     BOOK_NOTE_KEY, rebind_request_sizes, _physical_context_for_fit as _physical_context_for_fit,
@@ -520,26 +519,6 @@ def seal_task_transcript(messages: List[Dict[str, Any]], min_prefix_tokens: int 
         boundary["cache_control"] = {"type": "ephemeral"}
 
 
-def _route_calibration_ratio(
-    drive_root: Optional[pathlib.Path],
-    route_fp: str,
-    model: str,
-    estimate_tokens: Optional[int] = None,
-    *, view_kind: str = "", local: Any = None, sample: Any = None, effort: str = "",
-) -> float:
-    """Fresh comparable-input exact-route/model witness, never an orphan maximum. ``None`` reads the canonical host
-    evidence root (one observation store); ``local``: a start's request forms, whose request a cold local route's
-    instance counts first, for this start alone (``cold_start_witness``); ``sample``: that count, read at ``effort``."""
-    try:
-        from ouroboros.capability_evidence import canonical_evidence_root
-        root = drive_root if drive_root is not None else canonical_evidence_root()
-        sample = cold_start_witness(root, route_fp, model, view_kind, local, estimate_tokens) or sample
-        return float(start_density(root, route_fp, model, view_kind, estimate_tokens, sample, effort)[0])
-    except Exception:
-        log.debug("Fresh route token calibration unavailable", exc_info=True)
-        return 1.0
-
-
 def _context_route(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Resolve the same effective settings and account identity on success or failure."""
     from ouroboros.capability_evidence import model_account_options
@@ -731,14 +710,15 @@ def _failed_route_evidence(task: Dict[str, Any]) -> Tuple[Dict[str, Any], Any]:
     return route, evidence
 
 
-def main_output_reserve_tokens(*, use_local: bool, evidence=None) -> int:
-    """Predict the existing send cap without changing its physical allowance."""
+def main_output_reserve_tokens(*, use_local: bool, evidence=None, serving_window=None) -> int:
+    """Predict the existing send cap; a trial may supply its changed serving buffer without another read."""
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
 
     requested = MAIN_LOOP_MAX_TOKENS
     if use_local:
         from ouroboros.llm_local import local_context_limits
-        requested = local_context_limits(requested)[1]
+        window = None if serving_window is None else {"confirmed": True, "context_window": serving_window}
+        requested = local_context_limits(requested, window)[1]
     from ouroboros.response_limits import ResponseLimit
     return ResponseLimit(**(getattr(evidence, "response_limit", {}) or {})).ceiling(requested)
 
@@ -1403,7 +1383,7 @@ def build_context_fit_plan(
                                        _custom_ladder(provider, reasoning_effort, api), key[3:],
                                        sends_local_copy(provider, base_url), provider == "local"))
 
-    def project(state, user_content_json, **options):
+    def project(state, user_content_json, *, priced=index_priced, **options):  # a retry's trial keeps no price (None)
         provider, base_url = str(state.route.get("provider") or ""), str(state.route.get("base_url") or "")
         try:
             return _view_projections(core, governance, user_content_json,
@@ -1411,16 +1391,17 @@ def build_context_fit_plan(
                 known_window=state.known_window, output_reserve=state.output_reserve, window_record=state.window_record,
                 working_reserve_tokens=state.working_reserve, provider=provider, reasoning_effort=reasoning_effort,
                 sized=state.sized, tool_frames=state.tool_frames, base_url=base_url, api_surface=state.api_surface, nano_base=nano_base, current_messages=current_messages,
-                ratio=state.ratio, work_room_levels=levels, priced_index_forms=index_priced,
+                ratio=state.ratio, work_room_levels=levels, priced_index_forms=priced,
                 ordinary_start=ordinary_start,
                 cold_parts=getattr(forms, "cold_parts", None) if own_count(
                     getattr(forms, "cold_sample", None), str(state.evidence.route_fp or ""), reasoning_effort) else None,
-                **observe, **options)
+                **(observe | options))
         except MinimumViewUnfit as unfit:  # the refusal names its serving program and window in effect
             from ouroboros.context_view_facts import refusal_route
+            unfit.alternate_start_input = user_content_json != core.user_content_json
             raise refusal_route(unfit, state.route, replace(state.window_record, reserve=unfit.response_reserve_tokens))
 
-    def walk(state):
+    def walk(state, final=True):
         from ouroboros.context_input_selection import fit_start_input
         from ouroboros.local_index_form import StartIndexForms
 
@@ -1430,21 +1411,42 @@ def build_context_fit_plan(
             instance=getattr(state.window_record.total, "instance_id", ""), reasoning_effort=reasoning_effort,
             model_role=forms.model_role)
         whole_prices = new_prices()
+        whole_refusal = None
+
         def fit(text, **options):
             # The exact minimum is walked inside its full-count slot. Reuse the whole input's batch there;
             # a different assignment (the pointer) needs its own prices, not an estimate borrowed from it.
-            return project(state, text, index_forms=whole_prices if text == core.user_content_json else new_prices(), **options)
+            nonlocal whole_refusal
+            whole = text == core.user_content_json
+            try:
+                return project(state, text, index_forms=whole_prices if whole else new_prices(), **options)
+            except MinimumViewUnfit as refused:
+                if whole and whole_refusal is None:
+                    whole_refusal = refused  # the unchanged input Retry will offer first, not the later pointer's price
+                raise
 
         local = (forms, state.window_record.usable) if state.route.get("provider") == "local" else None
-        return fit_start_input(env, task, core.user_content_json, preferred, fit, local=local,
-                               probe_prices=None if state.tool_frames else whole_prices, accepted_prices=index_priced)
+        forms.observe_exact_view = bool(local and (getattr(state.window_record.total, "instance_id", "")
+            or getattr(state.evidence, "server_window", {}).get("instance_id")))
+        try:
+            return fit_start_input(env, task, core.user_content_json, preferred, fit, local=local,
+                                   probe_prices=None if state.tool_frames else whole_prices, accepted_prices=index_priced)
+        except MinimumViewUnfit as unfit:
+            if final and ordinary_start and whole_refusal is not None and not core.development_required:
+                from ouroboros.context_start_advice import advise
+                advise(unfit, state, forms, max(1, (state.sized[2] + memory_chars + 3) // 4), view_kind, tool_schemas,
+                       StartToolPrice.observed(state.route, state.api_surface, state.priced, observer, schema_reads),
+                       lambda trial, **options: project(trial, core.user_content_json, priced=None, **options),
+                       whole_refusal=whole_refusal, task=task, env=env, registry=tool_registry, local_reply=partial(
+                           main_output_reserve_tokens, use_local=True, evidence=state.evidence))
+            raise
 
     early = isinstance(route_resolver, RouteQuestion)  # it times its own wait (``fit.route_wait``) and read
     state = frame(*answer(lambda: route_resolver(task, allow_fetch=True) if early else timed(
         "fit.route", route_resolver, task, allow_fetch=True)))
     refused = None
     try:
-        contents, initial_mode, delivered = walk(state)
+        contents, initial_mode, delivered = walk(state, not (early and route_resolver.early))
     except MinimumViewUnfit as unfit:  # the early answer's window cannot hold the core: the usual point decides
         if not (early and route_resolver.early):
             raise

@@ -494,15 +494,52 @@ def ollama_server_ready(target: dict, client: Any, *, unnamed_on_absence: bool =
     return ollama_chat_model(response.json() if response.status_code == 200 else None)
 
 
+def ollama_cloud_tag(model: Optional[str]) -> bool:
+    """An exact resolved tag that Ollama forwards for both show and chat."""
+    _, separator, tag = str(model or "").rpartition(":")
+    return bool(separator and (tag == "cloud" or tag.endswith("-cloud")))
+
+
+def ollama_proxy_evidence(shown: Any) -> Optional[bool]:
+    """A nonblank remote host/model is evidence of a proxy; malformed markers cannot establish locality either."""
+    if not isinstance(shown, dict):
+        return None
+    marks = shown.get("remote_model"), shown.get("remote_host")
+    if any(isinstance(mark, str) and mark.strip() for mark in marks):
+        return True
+    return None if any(marks) else False
+
+
 def ollama_chat_model(shown: Any) -> bool:
     """Whether Ollama's own ``/api/show`` answer is about a chat model of this server: no cloud proxy
     (``remote_host``/``remote_model``), the architecture its own file states (``model_info``) and ``completion``."""
-    if not isinstance(shown, dict) or shown.get("remote_model") or shown.get("remote_host"):
+    if ollama_proxy_evidence(shown) is not False:
         return False
     architecture = _dig(shown, ("model_info", "general.architecture"))
     capabilities = shown.get("capabilities")
     return bool(isinstance(architecture, str) and architecture.strip()
                 and isinstance(capabilities, list) and "completion" in capabilities)
+
+
+def ollama_window_advice_facts(target: dict) -> tuple[bool, Optional[int]]:
+    """Conditional local advice is possible unless the native route proves cloud execution.
+
+    Numeric advice needs a local /show statement that is fresh and agrees with any digest already read.
+    This projection never probes or changes the refusal's captured target.
+    """
+    from ouroboros.capability_evidence import _CONFIRMED_TTL_SEC, _age_seconds
+
+    record = target.get("ollama_record") or {}
+    if record.get("protocol") != "ollama" or ollama_cloud_tag(target.get("resolved_model")):
+        return False, None
+    digest = target.get("ollama_sizing_digest")
+    if ((digest and digest != record.get("digest"))
+            or _age_seconds(str(record.get("shown_at") or "")) >= _CONFIRMED_TTL_SEC):
+        return True, None  # Locality is unknown; only conditional guidance survives.
+    if record.get("cloud_proxy") is True:
+        return False, None
+    maximum = record.get("maximum")
+    return True, maximum if record.get("local_model") is True and type(maximum) is int and maximum > 0 else None
 
 
 def ollama_window_request(provider, model, base_url, *, api_key, headers, target, allow_fetch=True, force=False, probes=None):

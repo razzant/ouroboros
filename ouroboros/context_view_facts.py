@@ -705,11 +705,18 @@ def required_book_row(record, cause):
 
 
 def refusal_route(unfit, route, record):
-    """Stamp on a start's refusal (``context_fit.MinimumViewUnfit``, raised by the fit or the early bound) what its
-    notices name of the route: the serving program (``agent_dispatch``'s guidance) and the window in effect with its
-    source, basis and date (``window_projection``; ``realtime_setup.capacity_notice`` credits it). Returns ``unfit``."""
+    """Stamp the route and window (source, basis and date) on a ``MinimumViewUnfit`` from the fit or early bound.
+    ``realtime_setup.capacity_notice`` credits that same window. Return ``unfit``."""
+    from ouroboros.server_window import ollama_window_advice_facts
+
     unfit.route_model = str(route.get("model") or "")
-    unfit.server_program = ((route.get("_resolved_target") or {}).get("ollama_record") or {}).get("protocol")
+    unfit.ollama_may_run_locally, unfit.ollama_maximum = ollama_window_advice_facts(route.get("_resolved_target") or {})
+    unfit.uses_builtin_model = bool(route.get("use_local"))
+    unfit.builtin_role_window_matches = (
+        unfit.uses_builtin_model and record.total is not None and record.total.source == "local_health"
+        and any(limit.source == "user_setting" and limit.kind == "total" and limit.tokens == record.total.tokens
+                for limit in record.declared))
+    unfit.ollama_load = record.load
     unfit.window = window_projection(record, book_bound=unfit.book_bound)
     return unfit
 

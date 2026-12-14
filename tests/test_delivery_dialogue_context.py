@@ -16,7 +16,7 @@ from ouroboros.tools.owner_delivery import (
 )
 from ouroboros.working_checkpoint import close_unanswered_calls
 from tests.test_context_reclaim_materializer import _request
-from tests.test_main_authored_context import call, main_loop as _main_loop
+from tests._main_loop import call, main_loop as _main_loop
 
 main_loop = _main_loop
 

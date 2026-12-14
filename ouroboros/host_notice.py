@@ -52,6 +52,14 @@ STEPS: Dict[str, str] = {
     "larger_window": ("Choose a model with a larger window and send the request again: in the app, the model button under "
                       "the message box sets it for this chat, and Settings › Models sets the default for chats that "
                       "follow Main."),
+    "retry_main_window": ("If this chat follows Main and the model supports that size, set Context window in "
+                          "Settings › Models › Main, then send the request again. If the model cannot support that size, "
+                          "choose one with a larger window."),
+    "retry_local_context": ("If the local model supports that size, set Context length in Settings › Models › Local model "
+                            "and restart it, then send the request again. Otherwise, choose a model with a larger window."),
+    "retry_ollama_window": ("If this chat follows Main and the model supports that size, set Context window in Settings › "
+                            "Models › Main and send the request again; Ollama may reload the model and use more memory. "
+                            "Otherwise, choose a model with a larger window."),
     "required_book": ("Choose a route with a larger window, change the Context mode, or start a new task without this "
                       "requirement."),
     "restore_kept_changes": "Put your local changes back with the Git command that comes with this message.",
