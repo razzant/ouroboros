@@ -159,7 +159,7 @@ aggregate does not copy the whole ledger. Explicit `snapshot=true` makes a check
 disposable copy, with no fallback after failure. One `timeout_sec` budget covers
 acquisition (including cold preparation), copy, check and SQL; expiry names its
 phase, while corruption/I/O and unowned interrupts remain failures. The optional
-`remaining_sec` narrows nested admission waits without changing other callers.
+`remaining_sec` also narrows the inode wait after a name lock, never refilling it.
 The parent owns scratch and passes the whole request by file. It bounds startup
 separately; after expiry it allows 0.5 s while a source may be held, 2 s after
 release for the typed answer, then reaps noninterruptible work and removes scratch.

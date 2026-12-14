@@ -894,26 +894,26 @@ def _commit(conn: sqlite3.Connection) -> None:
         raise UsageAccountingError(f"usage store commit failed: {exc}") from exc
 
 
-def _remaining_wait(seconds, remaining_sec):
-    """A caller-owned deadline narrows admission; ordinary waits keep their contract."""
-    return min(seconds, remaining_sec()) if remaining_sec is not None else seconds
+def _acquisition_deadline(seconds, remaining_sec, deadline=None):
+    """Sample the caller's remaining time without refilling an existing deadline."""
+    local = _core.acquisition_deadline(min(seconds, remaining_sec()) if remaining_sec is not None else seconds)
+    return local if deadline is None else min(local, deadline)
 
 
 def _lease(stack, path, tier, seconds, remaining_sec, deadline=None):
-    wait = _remaining_wait(seconds, remaining_sec)
-    if deadline is not None or tier == TIER_NAME:
-        local = _core.acquisition_deadline(wait)
-        deadline = local if deadline is None else min(local, deadline)
-        wait = remaining_wait(deadline)
+    if deadline is not None or tier == TIER_NAME or remaining_sec is not None:
+        deadline = _acquisition_deadline(seconds, remaining_sec, deadline)
     if tier == TIER_NAME:
-        stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name, timeout_sec=wait, stale_sec=90.0))
+        stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name, timeout_sec=remaining_wait(deadline), stale_sec=90.0))
+        deadline = _acquisition_deadline(seconds, remaining_sec, deadline)
+    wait = seconds if deadline is None else remaining_wait(deadline)
     if path.name == STORE_REL.name:
-        conn = _store_io(stack.enter_context, _core.connection(path, tier, opener=_connect, _deadline=deadline,
-                         wait_sec=wait), before_transaction=True)
+        lease = _core.connection(path, tier, opener=_connect, _deadline=deadline, wait_sec=wait)
+        conn = _store_io(stack.enter_context, lease, before_transaction=True)
     else:  # retired copies must be closed before abandonment can rename them back
         conn = stack.enter_context(contextlib.closing(_connect(path, tier, _deadline=deadline, wait_sec=wait)))
-    if tier == TIER_ENFORCED and (deadline is not None or remaining_sec is not None):
-        _core.narrow_busy_timeout(conn, _remaining_wait(remaining_wait(deadline) if deadline is not None else wait, remaining_sec))
+    if tier == TIER_ENFORCED and deadline is not None:
+        _core.narrow_busy_timeout(conn, remaining_wait(_acquisition_deadline(seconds, remaining_sec, deadline)))
     return conn
 
 
@@ -930,7 +930,7 @@ def _tier_for_hold(root, wait_sec, migrate, remaining_sec):
     cached = _READY.get(str(path))
     if cached is not None and identity is not None and cached[0] == identity:
         return cached[1], None  # a warm lease gets its ordinary per-use allowance
-    deadline = _core.acquisition_deadline(_remaining_wait(wait_sec, remaining_sec))
+    deadline = _acquisition_deadline(wait_sec, remaining_sec)
     if cached is not None:
         forget(root, before_transaction=True)
     lock = _process_lock(path)
