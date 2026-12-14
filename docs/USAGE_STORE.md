@@ -204,9 +204,19 @@ late copyback or quarantine restore projects without another receipt.
 `review_price.py` prices one review by one reviewer row from the same rows:
 `review_seat_costs` groups the review category's attempts by
 `(review_wave_id, review_slot_id)` through the `(category, ts_last)` index,
-summing every physical attempt of a seat in one wave. Its `models` list names only
-attempts whose send was witnessed (dispatched, settled or unresolved): only a
-reservation released before its send, or proven unsent, never ran, so its model
+summing every physical attempt of a seat in one wave (a new `review_change` panel
+purchase is its record id, a system report its inherited or minted wave id; a
+legacy `review:` retry key, which may join a round's repeats, is not priced).
+The panel result shows the purchase's `wave_cost` beside this call's `cost`.
+A pure join is free. A continuation counts the starts it first handed off;
+a re-post with an uncertain outcome leaves the amount unknown. For a delegated
+answer the call observes Light dispatch and proven release separately from the
+engine start: the parser's verdict method is no send receipt. Amounts missing
+from the seat records leave a subtotal with `unknown` set.
+
+The `models` list names only attempts whose send was witnessed (dispatched,
+settled or unresolved): only a reservation released before its send, or proven
+unsent, never ran, so its model
 cannot be charged the seat's money; an abandoned or unknown outcome does not prove
 no send. A wave is measured by
 its bills, not by what the catalog knew before the send: every attempt was

@@ -30,7 +30,7 @@ from ouroboros.preflight_probe import (  # the gate's plugin in the candidate ru
 # assembled, as the first consumer of the shared budget): content-keyed on the
 # candidate's web/tests/*.test.js — see ouroboros/preflight_node.py. Imported
 # by name so tests/operators can stub `preflight_runner.run_node_tests`.
-from ouroboros.preflight_node import run_node_tests
+from ouroboros.preflight_node import node_scope_error, run_node_tests
 from ouroboros.test_environment import gate_root
 
 
@@ -1373,12 +1373,13 @@ def _run_hermetic_pytest(
         started = time.monotonic()
         unproven_teardown = "the node lane did not return, so its teardown is unconfirmed"
         with launching(evidence):
-            node_result = run_node_tests(worktree, temp_root, timeout, max_output)
+            node_result = run_node_tests(worktree, temp_root, timeout, max_output, getattr(selection, "node_tests", None))
         evidence["execution"] = (node_result or {}).get("execution", "not_run")
         unproven_teardown = (node_result or {}).get("reap_error") or ""
         if node_result is not None:
             _record_lane(evidence, "node", node_result, returncode=node_result.get("returncode"), containment_error=unproven_teardown)
-        if node_error := (node_result or {}).get("error"):
+        owed = None if subject is None else subject.workload[4][1] if subject.workload[4] else ()  # web tests bound
+        if node_error := (node_result or {}).get("error") or node_scope_error(node_result, owed):
             evidence["block_cause"] = "node"
             return _with_retention_notice(node_error, unproven_teardown, worktree, max_output)
         carried = [node_result["node"]] if (node_result or {}).get("node") else []  # the passes run the lane's Node
@@ -1464,13 +1465,12 @@ def _run_hermetic_pytest(
             if blocked := packages.drift():
                 return blocked
             ctx._preflight_tests_passed = True
-            # Missing node-lane execution cannot mint a complete proof. The
-            # normal producer returns rc=0 only after its containment check.
-            if (subject and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
-                                               selection=selection)
-                    and (not subject.workload[4] or (node_result or {}).get("returncode") == 0)):
+            # The Node lane proved exactly the web tests the subject owes (``node_scope_error`` above), or none.
+            if subject and packages.unchanged(subject, worktree, timeout=timeout, pytest_args=pytest_args,
+                                              selection=selection):
                 ctx._preflight_test_proof = subject
-                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, timings)
+                receipt.publish(ctx, temp_root, worktree, agent_python, empty_passes, phase, timings,
+                                (node_result or {}).get("ran") or ())
                 log_preflight_test_proof(ctx, subject, reused=False, phase=phase, passes=timings, receipt=receipt.disclosure(),
                                          empty_lanes=empty_passes)
             if selection and ctx._preflight_test_proof is None:

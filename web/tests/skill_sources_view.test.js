@@ -286,6 +286,27 @@ test('the first-start question names a count only from each hub row\'s own read 
             `${items('ouroboros-community').length} skills shared by other people`]);
         await later();
         await asked;
+        // Counts that differ (the fixture lists four in each): the official hub's four never stand for the community's
+        // list, which read empty says 0 and still reading says no number. A fresh view asks each, as at a first start.
+        const official = items('ouroboros');
+        assert.equal(official.length, 4);
+        for (const [community, about] of [
+            [{ id: 'ouroboros-community', state: 'ready', last_read_at: health('ouroboros-community').last_read_at }, '0 skills shared by other people'],
+            [{ id: 'ouroboros-community', state: 'reading' }, 'Skills shared by other people'],
+        ]) {
+            const read = { ...CATALOG, sources: [health('ouroboros'), community], items: official };
+            const fresh = createSkillSources({ pane: mount, host: { sources: async () => SOURCES, sourceSnapshot: () => ({ rows: SOURCES }),
+                catalog: async () => read, installedSkills: () => [] } });
+            try {
+                asked = fresh.confirmFirstStart();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                assert.deepEqual(abouts(), ['4 skills marked Official by the maintainer', about], community.state);
+                await later();
+                await asked;
+            } finally {
+                fresh.destroy();
+            }
+        }
     } finally {
         view.destroy();
     }

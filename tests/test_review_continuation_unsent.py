@@ -732,6 +732,81 @@ def test_an_identical_reissue_after_a_crash_after_the_choice_sends_that_choice_n
     assert len(load_state(a.data).attempts) == attempts  # no new attempt row, no second wave
     seat = _seat(a, record_id)
     assert seat["status"] == "responded" and len(seat["continuations"]) == 1
+    from ouroboros.review_price import retained_bill
+
+    # #3418: it sent that successor, so it pays the successor's share, never the stopped one's nor a rejoin's blind $0.
+    share = retained_bill(load_record(ledger_root(a.ctx), record_id), {seat["operation_id"]})
+    assert again["cost"] == share != {"usd": 0.0, "unknown": False}, again
+
+
+@pytest.mark.parametrize("failure", ["write-after-merge", "read-without-stat", "persistent-read"])
+def test_a_rejoin_with_an_unwritable_record_keeps_its_prior_purchase(stopped_wave, monkeypatch, failure):
+    """A failed read must not turn a rejoin into a first write; a failed save still returns its merged evidence. A read
+    that still fails when the answer goes back returns it with its known cost, but no delivery receipt for that
+    record."""
+    import pathlib
+
+    from ouroboros import review_ledger
+    from ouroboros.tools import review_change
+    from ouroboros.tools.tool_result import _TOOL_RESULT_ATTR
+
+    a = stopped_wave
+    first = _wave(a)
+    record_id = first["record_id"]
+    stopped = _seat(a, record_id)["operation_id"]
+
+    def unpriced(record):
+        record["rows"] = [{**row, "usd": None} if row["seat_id"] == "second" else row for row in record["rows"]]
+        return record
+
+    review_ledger.revise_record(ledger_root(a.ctx), record_id, unpriced)
+    decision = _recorded_then_crashed(a, monkeypatch, first)
+    path = review_ledger.record_path(ledger_root(a.ctx), record_id)
+    before = path.read_bytes()
+    revise = review_change.revise_record
+    read_text, stat = pathlib.Path.read_text, pathlib.Path.stat
+
+    def disk_full(*args, **kwargs):
+        raise OSError("No space left")
+
+    def read_denied(target, *args, **kwargs):
+        if target == path:
+            raise PermissionError("Record read denied")
+        return read_text(target, *args, **kwargs)
+
+    def stat_missing(target, *args, **kwargs):
+        if target == path:
+            raise FileNotFoundError(str(path))
+        return stat(target, *args, **kwargs)
+
+    def revise_during_outage(drive, revised_id, settle):
+        if failure == "persistent-read":  # from the settling write on, through the delivery's own read
+            monkeypatch.setattr(pathlib.Path, "read_text", read_denied)
+            return revise(drive, revised_id, settle)
+        with monkeypatch.context() as outage:
+            if failure == "write-after-merge":
+                outage.setattr(review_ledger, "write_text_atomic", disk_full)
+            else:
+                outage.setattr(pathlib.Path, "read_text", read_denied)
+                outage.setattr(pathlib.Path, "stat", stat_missing)
+            return revise(drive, revised_id, settle)
+
+    monkeypatch.setattr(review_change, "revise_record", revise_during_outage)
+    monkeypatch.setattr(a.ctx, _TOOL_RESULT_ATTR, None, raising=False)  # where this call publishes its receipt
+    again = _wave(a)
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)  # the outage ends only after the call returned
+    assert (again["record_id"], again["durable"]) == (record_id, False), again
+    assert [key for _body, key in a.engine.posts][1:] == [decision["invocation_id"]]
+    assert any(reason.startswith("review_ledger_unwritten") for reason in again["degraded_reasons"]), again
+    assert again["cost"] == {"usd": 0.5, "unknown": False}, again
+    assert again["wave_cost"]["unknown"] is True, again
+    assert path.read_bytes() == before
+    published = getattr(a.ctx, _TOOL_RESULT_ATTR)
+    receipt = published.meta.get("review_delivery") if published is not None else None
+    assert (receipt or {}).get("record_id") == (None if failure == "persistent-read" else record_id), receipt
+    if failure == "write-after-merge":
+        seat = next(row for row in again["rows"] if row["seat_id"] == "second")
+        assert [operation["operation_id"] for operation in seat["prior_operations"]] == [stopped], seat
 
 
 def test_a_commit_offers_its_stopped_seat_and_the_landing_after_the_explicit_choice_runs_its_own_gate(

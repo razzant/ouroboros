@@ -1351,16 +1351,13 @@ def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
     assert exhibit_handback(records["rl-replayed"])["tests_exhibit"]["tests_this_call"] == "not run in this call"
 
 
-@pytest.mark.parametrize("observed, runs", [(5, "unknown"), ("not a list", "unknown"), ([
-    {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 0, "command": "x"}], 1)])
-def test_a_stored_exhibit_whose_observations_are_not_a_list_keeps_the_reference(candidate, monkeypatch, observed, runs):
-    """A settled record whose frozen ``observed`` is not a list reads back by reference and in the wave feedback
-    with its reference, status and reason and an unknown count of runs; a list is summarized as always."""
+def _stored_exhibit_handbacks(candidate, monkeypatch, frozen):
+    """The author's ``tests_exhibit`` of a settled record holding ``frozen``: read back by reference
+    (``commit_readback_text``), then in a commit call's own handback (``_recorded_review``) that skipped its tests."""
     from types import SimpleNamespace
 
     from ouroboros import review_ledger, review_waiting
 
-    frozen = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed": observed}
     record = {"record_id": "rl-stored", "task_id": candidate.task_id, "surface": "change", "state": "settled",
               "rows": [], "preflight_execution": frozen}
     monkeypatch.setattr(review_ledger, "load_record", lambda _root, _record_id: record)
@@ -1373,14 +1370,58 @@ def test_a_stored_exhibit_whose_observations_are_not_a_list_keeps_the_reference(
                               pre_review_fingerprint="f")
     text = commit_gate.commit_readback_text(candidate, attempt, record, {}, {"state": "settled", "rows": []}, "Read")
     payload = json.loads(text[text.index("{"):])
+    assert payload["review_reference"]["review_record_id"] == "rl-stored"
+    candidate._commit_tests_this_call = "skipped by the author"
+    return payload["tests_exhibit"], commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"]
+
+
+@pytest.mark.parametrize("observed, runs", [(5, "unknown"), ("not a list", "unknown"), ([
+    {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 0, "command": "x"}], 1)])
+def test_a_stored_exhibit_whose_observations_are_not_a_list_keeps_the_reference(candidate, monkeypatch, observed, runs):
+    """A settled record whose frozen ``observed`` is not a list reads back by reference and in the wave feedback
+    with its reference, status and reason and an unknown count of runs; a list is summarized as always."""
+    frozen = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed": observed}
+    read, handed = _stored_exhibit_handbacks(candidate, monkeypatch, frozen)
     summary = {"status": "not_run", "reason": "skipped by the author (skip_tests)", "observed_runs": runs,
                "observed": [] if runs == "unknown" else [
                    {"source": "host_test_run", "relation": "same_bytes", "outcome": "exited", "exit": 0}]}
-    assert payload["review_reference"]["review_record_id"] == "rl-stored"
-    assert payload["tests_exhibit"] == {**summary, "tests_this_call": "not run in this call"}
-    candidate._commit_tests_this_call = "skipped by the author"
-    assert commit_gate._recorded_review(candidate, "rl-stored")["tests_exhibit"] == {
-        **summary, "tests_this_call": "skipped by the author"}
+    assert read == {**summary, "tests_this_call": "not run in this call"}
+    assert handed == {**summary, "tests_this_call": "skipped by the author"}
+
+
+_PASSED_GATE = {"status": "passed", "authenticity": "unsigned", "evidence": "executed", "lanes": ["node", "pytest"],
+                "tested": {"head": "a" * 40, "tree": "b" * 40, "index_tree": "c" * 40}}
+
+
+@pytest.mark.parametrize("frozen, covered", [
+    ({"tier": "selected", "rule": "floor, direct importers and widening", "files": ["tests/test_a.py"],
+      "omitted_files": 812, "node_lane": {"web_test_files": 6, "scope": "floor"}},
+     {"tier": "selected", "node_lane": {"scope": "floor", "web_test_files": 6}}),
+    ({"tier": "full", "node_lane": {"web_test_files": 214, "scope": "every"}},
+     {"tier": "full", "node_lane": {"scope": "every", "web_test_files": 214}}),
+    ({"tier": "selected", "lanes": ["pytest"], "node_lane": {"web_test_files": 0, "scope": "none"}},
+     {"tier": "selected", "node_lane": {"scope": "none", "web_test_files": 0}}),
+    ({"tier": "full"}, {"tier": "full", "node_lane": "unrecorded"}),
+    ({}, {"tier": "unrecorded", "node_lane": "unrecorded"}),
+], ids=["selected-floor", "full-every", "no-web-tests", "before-node-scope", "before-tier"])
+def test_a_passed_exhibit_hands_the_author_the_tier_and_node_scope_its_seats_were_shown(candidate, monkeypatch, frozen,
+                                                                                          covered):
+    """Handback and readback preserve the frozen tier and Node scope.
+    Missing facts stay unrecorded in the author's summary and the seats' text."""
+    from ouroboros.preflight_receipts import execution_section
+
+    exhibit = {**_PASSED_GATE, **frozen}
+    read, handed = _stored_exhibit_handbacks(candidate, monkeypatch, exhibit)
+    for summary in (read, handed):
+        assert summary["status"] == "passed" and {key: summary[key] for key in covered} == covered, summary
+    rendered = execution_section(exhibit)
+    gate = next(line for line in rendered.splitlines() if "hermetic test gate" in line)
+    node = next(line for line in rendered.splitlines() if "Node lane" in line)
+    if covered["tier"] == "unrecorded":
+        assert "not recorded" in gate and "full" not in gate
+    else:
+        assert covered["tier"] in gate
+    assert ("not recorded" in node) == (covered["node_lane"] == "unrecorded")
 
 
 def test_extra_tests_of_a_wrong_type_is_an_argument_error_and_a_list_keeps_its_order(candidate):

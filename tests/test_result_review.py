@@ -2002,6 +2002,7 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
     trace, shown = {"tool_calls": []}, []
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
     assert "still running" in shown[-1] and "pending_review=finish and a rationale" in shown[-1]
+    assert "Light" in shown[-1] and "may cost" in shown[-1] and "at $0" not in shown[-1]
     assert '"seat_id": "t1"' not in shown[-1], "the seats that answered were not handed back by that hold"
     from ouroboros.helper_receipt import service_gaps
     assert f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}" in shown[-1], \
@@ -2013,6 +2014,7 @@ def test_a_reasoned_pending_finish_warns_until_a_late_pass_of_its_exact_subject_
         if decision == "first":  # t1 and s1 answered and t2 still runs: their answers reach the author first
             assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is True
             assert "unresolved seats: 1" in shown[-1] and all(f'"seat_id": "{seat}"' in shown[-1] for seat in ("t1", "s1"))
+            assert "Light" in shown[-1] and "may cost" in shown[-1] and "again at $0" not in shown[-1]
             assert f"Reviewer seat t2: {service_gaps('scratch_unavailable')[0]}" in shown[-1]
             assert '"seat_id": "t2"' not in shown[-1] and ctx._acceptance_pending_review_choice == "" and len(sends) == 3
     assert rr.result_review_at_delivery(ctx, "FINAL ANSWER: 2", trace, shown.append) is False, "finished beside it"

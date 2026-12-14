@@ -1054,6 +1054,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
     from ouroboros.review_continuation import PREFIX, record_with_continuation_candidates
+    from ouroboros.review_pause import commit_collection_terms
     from ouroboros.tools.review_collection import offered_now, shown_field
 
     root = pathlib.Path(ctx.drive_root)
@@ -1067,7 +1068,6 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
         continuable = True
     except ValueError:
         continuable = False
-    collect = "Re-issue the same unchanged commit call to collect this paid wave at $0 (no second dispatch), "
     choice = ("Inspect it, then revise and review again, stop, or explicitly continue with the same commit tool "
               "passing review_reference and author_disposition {disposition: accepted|rejected|partial|deferred, "
               "rationale: ..., subagent_check optional}; continuation re-checks the current bytes, buys no reviewer "
@@ -1075,11 +1075,11 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
               "it is not a seat and does not create PASS. ")
     if row is None:
         choice = "The attempt row is unreadable, so no continuation reference exists; retry or stop. "
-    elif pending:
-        choice = collect + ("or explicitly continue now with review_reference and author_disposition "
-                            "(subagent_check optional, not a seat, not a PASS); the pending "
-                            "review stays recorded and is no PASS. " if continuable
-                            else "or stop; informed continuation needs received feedback. ")
+    elif pending:  # the re-issue may first send an unsent start or pay a Light reading: no $0 promise for the call
+        choice = commit_collection_terms("the same unchanged commit call") + (
+            " Or explicitly continue now with review_reference and author_disposition (subagent_check optional, "
+            "not a seat, not a PASS); the pending review stays recorded and is no PASS. " if continuable
+            else " Or stop; informed continuation needs received feedback. ")
     left = (getattr(ctx, "_left_review_wait", None) or {}) if pending or watch_left_commit_review(ctx) else {}
     if left.get("surface") == "commit" and left.get("retry_key") == getattr(ctx, "_current_review_retry_key", ""):
         from ouroboros.review_waiting import left_wake_message
@@ -1093,9 +1093,9 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
         try:
             ctx._staging_left = git_mod._settle_own_staging(ctx, retain=False, collected_wave=True)
         except StagingHandbackUnavailable as exc:
-            return {"status": "blocked", "message": (f"⚠️ {exc}. No index entry was undone. The saved review is "
-                    "unchanged; retry the collection at $0 once the attempt is writable.\n"
-                    + json.dumps({"review_reference": reference}, default=str))}
+            return {"status": "blocked", "message": (f"⚠️ {exc}. No index entry was undone. The saved review is unchanged; "
+                    "once the attempt is writable: " + commit_collection_terms("commit_reviewed with the review_reference below")
+                    + "\n" + json.dumps({"review_reference": reference}, default=str))}
     record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
     offers = offered_now(ctx, root, row, record) if record else {}
     choice += COMMIT_SEAT_CHOICE + " " if offers.get("continuable_seats") else ""
@@ -1293,7 +1293,7 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
         note = ""
     text = (f"{lead}: {_read_only_why(ctx, attempt, record, staged)}, so nothing was staged, committed, tagged or "
             f"pushed, {sent}, and the files and index are unchanged. "
-            + (f"{gap} " if gap else "Review outcomes are pending: the same review_reference collects them at $0. " if pending else "")
+            + (f"{gap} " if gap else "Review outcomes are pending on the same wave; keep this review_reference. " if pending else "")
             + _landing_advice(note) + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     return publish_delivery(ctx, text, record, rendered_rows=payload["rows"])
 
@@ -1310,15 +1310,15 @@ def _landing_advice(note: str) -> str:
 
 def unavailable_commit_source(ctx, exc, *, possibly_sent=False):
     """Storage failure, not a reference mismatch; only the collection's transport phase can have sent."""
+    from ouroboros.review_pause import commit_collection_terms
     from ouroboros.review_state_records import ReviewStateLockError
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
-
     code = "REVIEW_STATE_BUSY" if isinstance(exc, ReviewStateLockError) else "REVIEW_SOURCE_UNAVAILABLE"
     dispatch = ("A selected continuation may already have been sent under its recorded key."
                 if possibly_sent else "This call submitted no reviewer request.")
     return _publish_tool_result(ctx, ToolResult(status="unavailable", code="LEGACY_UNAVAILABLE", text=(
-        f"⚠️ {code}: {exc}. Nothing was staged or committed. {dispatch} "
-        "Retry collection with the same review_reference, without author_disposition or continue_seats, at $0.")))
+        f"⚠️ {code}: {exc}. Nothing was staged or committed. {dispatch} " + commit_collection_terms(
+            "the commit call with the same review_reference, without author_disposition or continue_seats,"))))
 
 
 def prepare_author_commit_request(ctx: ToolContext, review_reference: Any, author_disposition: Any, review_rebuttal: str,

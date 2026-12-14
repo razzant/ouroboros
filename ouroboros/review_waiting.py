@@ -157,14 +157,16 @@ def bind_panel(ctx, panel):
 
 
 def bind_roster(ctx, rows):
-    """Freeze the selected copies to their wave/operation/slot before workers start."""
+    """Freeze the selected copies to their wave/operation/slot before workers start. The wave is the one their sends
+    bill (``review_records.resolve_review_wave``): the purchase a wave's usage scope names, else the paid-cycle key."""
     from ouroboros.review_pause import _RECEPTIVE
+    from ouroboros.usage_accounting import current_usage_scope
 
     state = getattr(ctx, "_review_wait_selection", None) or {}
     chosen = state.get("selection") or {}
     selected = set(chosen.get("reviewer_slots") or ())
-    chosen["reviewers"] = [{"wave_id": str(getattr(ctx, "_current_review_retry_key", "") or ""),
-                            "operation_id": row["operation_id"], "slot_id": row["slot_id"]}
+    wave = getattr(current_usage_scope(), "review_wave_id", "") or getattr(ctx, "_current_review_retry_key", "")
+    chosen["reviewers"] = [{"wave_id": str(wave or ""), "operation_id": row["operation_id"], "slot_id": row["slot_id"]}
                            for row in rows if row.get("slot_id") in selected and row.get("operation_id")
                            and not (row.get("review_plan") or {}).get("additional")]
     if _RECEPTIVE.get() is not None:
@@ -301,8 +303,34 @@ def wake_on_schema():
                            "wake_at": {"type": "string", "description": "Absolute ISO-8601 time with timezone."}}}
 
 
+class ReviewRecordUnreadable(Exception):
+    """``revise_readable`` failed before its mutation ran: the record could not be read, its ledger lock taken or its
+    id admitted. Nothing was written and no listener was checked."""
+
+
+def revise_readable(drive, record_id, mutate):
+    """``review_ledger.revise_record`` telling a failure before ``mutate`` ran apart (#3418): ``None`` when the record
+    is absent, ``ReviewRecordUnreadable`` when it could not be read or locked, so nothing was written. A failure once
+    ``mutate`` ran, its own included, propagates unchanged: the write may already be durable."""
+    from ouroboros.review_ledger import revise_record
+
+    ran = []
+
+    def mutating(record):
+        ran.append(record_id)
+        return mutate(record)
+    try:
+        return revise_record(drive, record_id, mutating)
+    except (OSError, ValueError) as exc:
+        if ran:
+            raise
+        raise ReviewRecordUnreadable(f"{type(exc).__name__}: {exc}") from exc
+
+
 def save_wait(ctx, record_id, state):
-    from ouroboros.review_ledger import RecordUnchanged, ledger_root, revise_record
+    """Merge this listener's wait into its record. ``None``: nothing saved (no such record, or another listener's);
+    ``ReviewRecordUnreadable``: the record could not be read or locked, so nothing was written (``revise_readable``)."""
+    from ouroboros.review_ledger import RecordUnchanged, ledger_root
 
     own = str(getattr(ctx, "task_id", "") or "")
     accepted = False
@@ -335,7 +363,7 @@ def save_wait(ctx, record_id, state):
         record["waiting"] = merged
         return record
 
-    record = revise_record(ledger_root(ctx), record_id, merge)
+    record = revise_readable(ledger_root(ctx), record_id, merge)
     if not accepted or not record:
         return None
     if (record.get("waiting") or {}).get("duty_id"):

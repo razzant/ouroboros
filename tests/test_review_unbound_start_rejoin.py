@@ -106,13 +106,13 @@ def _leave(a):
     return _payload(first["result"])["review_reference"]
 
 
-def _reissue(a, reference):
+def _reissue(a, reference, **arguments):
     again = {}
 
     def collect():
         from ouroboros.tools.review_change import _handle_review_change
         with _parent(a):
-            again["result"] = _handle_review_change(a.ctx, review_reference=reference)
+            again["result"] = _handle_review_change(a.ctx, review_reference=reference, **arguments)
     return _produce(a, collect), again
 
 
@@ -135,6 +135,9 @@ def test_a_lost_start_reply_stays_owed_until_its_living_author_binds_the_accepte
     assert seat["operation_state"] != "custody_lost"
     assert not any(AUTHOR_ENDED in str(row.get("reported_cause") or "") for row in record["rows"])
     assert notice["text"].startswith("[Review custody]") and "review_reference" in notice["text"], notice["text"]
+    # #3418: the free read is read=true; the bare reference may send the start its seat carried, as it does below.
+    assert "read=true" in notice["text"] and "may first send a start" in notice["text"], notice["text"]
+    assert "no second dispatch" not in notice["text"], notice["text"]
 
     engine.daemon_down.clear()
     _read_mail(a)
@@ -147,6 +150,59 @@ def test_a_lost_start_reply_stays_owed_until_its_living_author_binds_the_accepte
     bound = custody.invocation_record(a.data, token)
     assert (bound["state"], bound["run_id"]) == ("started", engine.runs[token][1]), "the original run is bound"
     assert SESSION_ANSWER in str(_session_row(a).get("raw_text") or ""), "the original run's late answer collects"
+    # #3418: that POST may have begun the paid run, so the collection's own price stays unknown, never a known $0.
+    assert collected["cost"] == {"usd": 0.0, "unknown": True}, collected
+
+
+@pytest.mark.parametrize("paid, read, write_error", [
+    (False, False, False), (False, True, False), (True, False, False),
+    pytest.param(False, False, True, id="paid-write-failed"),
+])
+def test_a_collection_that_sends_a_carried_start_pays_its_own_row_once_before_that_post(
+        lost_reply, monkeypatch, paid, read, write_error):
+    """#3418: collection can be first to send a carried start. It stamps the original reservation
+    before the same-key POST; a failed stamp forbids that POST. A read sends nothing and an already
+    paid reservation needs no second stamp."""
+    from ouroboros import review_state
+
+    a, engine = lost_reply
+    reference = _leave(a)
+    a.reviewer.release()
+    a.release.set()
+    until(lambda: _notices(a, "change"))
+    token, before = _session_row(a)["pending_invocation_id"], len(load_state(a.data).attempts)
+    original = load_state(a.data).attempts[-1]
+    assert original.review_record_id == reference["record_id"] and original.paid
+    if not paid:
+        def unpaid(state):
+            state.attempts[-1].paid = False
+        review_state.update_state(a.data, unpaid)
+    failed_writes = []
+    if write_error:
+        def refuse(root, **coordinates):
+            failed_writes.append((root, coordinates))
+            raise OSError("injected paid stamp write failure")
+        monkeypatch.setattr(review_state, "mark_review_attempt_paid", refuse)
+    start, paid_at_post = engine.start_run, []
+
+    def observed(gateway, request, *, idempotency_key=""):
+        paid_at_post.append(load_state(a.data).attempts[-1].paid)
+        return start(gateway, request, idempotency_key=idempotency_key)
+    engine.start_run = observed
+    engine.daemon_down.clear()
+    _read_mail(a)
+    collector, again = _reissue(a, reference, **({"read": True} if read else {}))
+    _join(collector)
+    assert _payload(again["result"])["record_id"] == original.review_record_id
+    posts = not (read or write_error)
+    assert token and [key for key, _body in engine.posts] == [token] * (2 if posts else 1), again["result"]
+    assert paid_at_post == ([True] if posts else []), "the row is paid before the collection's own POST"
+    if write_error:
+        assert failed_writes == [(a.data, dict(repo_key=original.repo_key, tool_name=original.tool_name,
+            task_id=original.task_id, attempt=original.attempt, review_retry_key=original.review_retry_key))]
+    attempts = load_state(a.data).attempts
+    assert len(attempts) == before and attempts[-1].review_record_id == original.review_record_id
+    assert attempts[-1].paid is (paid or posts), "only a successful stamp can mark the original reservation paid"
 
 
 def test_an_ended_author_settles_the_same_unbound_start_as_unknown_under_that_true_cause(lost_reply):
