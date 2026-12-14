@@ -1030,13 +1030,20 @@ def test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_i
                 box.dataset.wheelControl = '';
                 box.style.cssText = 'height:140px;overflow:auto;flex:none;align-self:stretch';
                 box.innerHTML = '<div style="height:600px">control</div>';
-                box.addEventListener('wheel', event => event.preventDefault(), {passive: false});
+                box.addEventListener('wheel', event => {
+                    event.preventDefault();
+                    box.dataset.cancelled = String(event.defaultPrevented);
+                }, {passive: false});
                 const first = document.querySelector(feedSelector + ' .chat-live-card');
                 first.parentElement.insertBefore(box, first);
                 box.scrollTop = 200;
             }""", feed)
-            check('swallowing control', _wheel_over(page, feed, page.locator(f'{feed} [data-wheel-control]'), dy,
-                                                    scroller=True), 0)
+            # Insertion can still move the feed by the height of the new row. Aim only after the reader's
+            # place has settled, then prove that this one wheel actually reached the control.
+            control = page.locator(f'{feed} [data-wheel-control]')
+            page.evaluate(_SETTLED_TOPS, [feed, False, None])
+            check('swallowing control', _wheel_over(page, feed, control, dy, scroller=True), 0)
+            assert control.get_attribute('data-cancelled') == 'true'
 
             # Main's live card: its heading and its actions row (a run that can be stopped).
             page = browser.new_page(viewport={'width': 1280, 'height': 850})
