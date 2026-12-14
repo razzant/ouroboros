@@ -10,7 +10,7 @@ bytes (safe for ``storage_free`` previews). Also: the bounded adopt-first recove
 from __future__ import annotations
 
 import contextlib, errno, hashlib, json, logging, os, pathlib, re, sqlite3, stat, subprocess, tempfile, time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 from ouroboros import utils
 
@@ -47,7 +47,7 @@ _SAFE_GIT_FLAGS = (
 )
 
 
-def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
+def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, read: Any = None) -> Dict[str, str]:
     """Plain Git over a finished copy: no system or global config, no prompt, no optional lock, nothing fetched over
     the network (a partial clone's missing object holds the copy), no replace object. The repository is named
     explicitly (``GIT_DIR`` = the copy's ``.git``, a folder or a linked worktree's gitfile), so Git discovers nothing:
@@ -63,7 +63,7 @@ def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) ->
         env["GIT_CEILING_DIRECTORIES"] = str(area.parent)
     git_dir = str(git["git_dir"]) if git and git.get("git_dir") else str(area / ".git")
     env.update(GIT_DIR=git_dir, GIT_WORK_TREE=str(area))
-    listed = _git(area, "config", "-z", "--name-only", "--get-regexp", r"^filter\.", env=env, check=False).stdout
+    listed = (read or _git)(area, "config", "-z", "--name-only", "--get-regexp", r"^filter\.", env=env, check=False).stdout
     count = int(env.get("GIT_CONFIG_COUNT") or "0")
     for name in sorted({key.rsplit(".", 1)[0] for key in os.fsdecode(listed).split("\0") if key}):
         for setting, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
@@ -74,50 +74,106 @@ def _capture_env(area: pathlib.Path, git: Optional[Mapping[str, Any]] = None) ->
 
 
 def _git(area: pathlib.Path, *args: str, env: Dict[str, str], check: bool = True,
-         input_bytes: bytes = b"") -> subprocess.CompletedProcess:
+         input_bytes: bytes = b"", run: Any = None) -> subprocess.CompletedProcess:
     """``git -C <copy>`` with the command-line overrides of ``_SAFE_GIT_FLAGS`` (no hook, fsmonitor, textconv, external
     diff or signature runs; another owner's copy is not refused), in the copy's domain, bounded at 300 s."""
     from ouroboros import subagent_worktrees as sw, work_domain
 
     return sw._git_env(area, *_SAFE_GIT_FLAGS, *args, env=env, check=check, input_bytes=input_bytes,
-                       run=lambda cmd, **kw: work_domain.run(cmd, timeout=300, **kw))
+                       run=lambda cmd, **kw: (run or work_domain.run)(cmd, timeout=300, **kw))
 
 
-def _index_path(area: pathlib.Path, env: Dict[str, str]) -> pathlib.Path:
-    located = pathlib.Path(os.fsdecode(_git(area, "rev-parse", "--git-path", "index", env=env).stdout.strip()))
+def _index_path(area: pathlib.Path, env: Dict[str, str], *, read: Any = None) -> pathlib.Path:
+    located = pathlib.Path(os.fsdecode((read or _git)(area, "rev-parse", "--git-path", "index", env=env).stdout.strip()))
     return located if located.is_absolute() else area / located
 
 
+class IndexControl(NamedTuple):
+    """Free's checkpoints between filesystem stages and its observer of work-domain file commands."""
+
+    checkpoint: Callable[[], None]
+    run_work: Callable[..., subprocess.CompletedProcess]
+
+
 @contextlib.contextmanager
-def _private_index(area: pathlib.Path, env: Dict[str, str]):
+def _private_scratch(area, prefix, *, control=None):
+    """Clean the current private directory; log holds, never schedule removal by path alone."""
+    from ouroboros import work_domain
+    from ouroboros.work_domain_commands import command_owner
+
+    owner = control or command_owner()
+    domain = {"run_work": control.run_work} if control else {}
+    private = work_domain.private_dir(area, prefix, **domain)
+    unresolved = None
+    try:
+        yield private
+    except BaseException as exc:
+        if work_domain.exit_unconfirmed(exc) or getattr(exc, "unconfirmed", False):
+            unresolved = exc
+        raise
+    finally:
+        if unresolved is not None:
+            result = getattr(unresolved, "result", None)
+            cli = getattr(result, "cli_settled", getattr(unresolved, "local_exit_observed", None))
+            backend = getattr(result, "backend_settled", None)
+            log.warning("Retained temporary workspace %s: exit unconfirmed (CLI=%s, backend=%s)", private, cli, backend)
+        else:
+            cleanup = "not attempted"
+            try:
+                if owner and work_domain.is_work(private):
+                    owner.checkpoint()  # mapped cleanup is itself a command, not a Stop finalizer
+                cleanup = "failed"
+                work_domain.remove_tree(private, **domain)
+            except BaseException as exc:
+                cleanup = ("unconfirmed" if work_domain.exit_unconfirmed(exc) or getattr(exc, "unconfirmed", False)
+                           else "interrupted" if cleanup == "failed" and not isinstance(exc, Exception) else cleanup)
+                log.warning("Temporary workspace cleanup %s: %s (%s)", cleanup, private, type(exc).__name__)
+                if not isinstance(exc, Exception):
+                    raise
+
+
+@contextlib.contextmanager
+def _private_index(area: pathlib.Path, env: Dict[str, str], *, read: Any = None, control: Optional[IndexControl] = None):
     """``env`` reading a private copy of the copy's index, its ``assume-unchanged`` and present ``skip-worktree``
     entries unhidden (``git_observation.unhide_live_entries``): an edit they hide is seen, and the copy's own index
     is never written. A copy without an index reads its HEAD tree."""
     from ouroboros import git_observation, work_domain
+    from ouroboros.work_domain_commands import command_owner
 
-    real_index = _index_path(area, env)
-    private = work_domain.private_dir(area, "obo-residual-index-")
-    index_env = {**env, "GIT_INDEX_FILE": str(private / "index")}
-    try:
-        if work_domain.is_file(real_index):
-            work_domain.copy_file(real_index, private / "index")  # with its time: see unhide_live_entries
+    read = read or _git
+    owner = control or command_owner()
+    checkpoint = owner.checkpoint if owner else lambda: None
+    domain = {"run_work": control.run_work} if control else {}
+    real_index = _index_path(area, env, read=read)
+    checkpoint()
+
+    def present(rel: str) -> bool:
+        checkpoint()
+        return work_domain.lexists(area / rel, **domain)
+
+    with _private_scratch(area, "obo-residual-index-", control=control) as private:
+        index_env = {**env, "GIT_INDEX_FILE": str(private / "index")}
+        checkpoint()
+        has_index = work_domain.is_file(real_index, **domain)
+        checkpoint()
+        if has_index:
+            work_domain.copy_file(real_index, private / "index", **domain)  # with its time: see unhide_live_entries
         else:
-            _git(area, "read-tree", "HEAD", env=index_env, check=False)  # an unborn HEAD leaves it empty
+            read(area, "read-tree", "HEAD", env=index_env, check=False)  # an unborn HEAD leaves it empty
         git_observation.unhide_live_entries(
-            lambda *args, stdin=b"": _git(area, *args, env=index_env, input_bytes=stdin).stdout,
-            lambda rel: work_domain.lexists(area / rel),
+            lambda *args, stdin=b"": read(area, *args, env=index_env, input_bytes=stdin).stdout,
+            present,
         )
         yield index_env
-    finally:
-        work_domain.discard(private)
+    checkpoint()
 
 
-def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str]) -> List[str]:
+def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str], *, read: Any = None) -> List[str]:
     """Return tracked ``160000`` gitlink paths holding files, symlinks, special entries, or non-empty dirs.
     A link by its own lstat (a Windows junction too) is held without being listed."""
     from ouroboros.delegate_named_evidence import _linked_stat
 
-    ls_s = _git(path, "ls-files", "-s", "-z", env=op_env).stdout
+    ls_s = (read or _git)(path, "ls-files", "-s", "-z", env=op_env).stdout
     found: List[str] = []
     for chunk in ls_s.split(b"\0"):
         if not chunk.startswith(b"160000 ") or b"\t" not in chunk:
@@ -143,20 +199,23 @@ def find_changed_gitlinks(path: pathlib.Path, op_env: Dict[str, str]) -> List[st
     return found
 
 
-def safe_checkout_work(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+def safe_checkout_work(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, run: Any = None,
+                       index_control: Optional[IndexControl] = None) -> Dict[str, Any]:
     """The one inventory of a finished copy (plain copy, body candidate, review seat): changed tracked paths,
     untracked and ignored files, its tip and the gitlinks holding content, read without host or copy hooks,
-    fsmonitor or prompt. A directory Git could not list raises."""
-    env = _capture_env(path, git)
-    head = _git(path, "rev-parse", "--verify", "-q", "HEAD^{commit}", env=env, check=False)
-    with _private_index(path, env) as op_env:
+    fsmonitor or prompt. A directory Git could not list raises. ``run`` and ``index_control`` let Free own
+    Git waits and scratch-index stages respectively."""
+    read = _git_reader(run)
+    env = _capture_env(path, git, read=read)
+    head = read(path, "rev-parse", "--verify", "-q", "HEAD^{commit}", env=env, check=False)
+    with _private_index(path, env, read=read, control=index_control) as op_env:
         listing_env = {**op_env, "LC_ALL": "C", "LANGUAGE": "C",
                        **{key: "0" for key in os.environ if key.startswith("GIT_TRACE")}}
-        status_run = _git(path, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
+        status_run = read(path, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames",
                           "--ignore-submodules=all", env=listing_env)
-        inv_run = _git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=listing_env)
+        inv_run = read(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z", env=listing_env)
         status, inv = status_run.stdout, inv_run.stdout
-        held_gitlinks = find_changed_gitlinks(path, op_env)
+        held_gitlinks = find_changed_gitlinks(path, op_env, read=read)
     # Git exits zero for a directory it cannot open. Its diagnostic locale is pinned, so a partial inventory keeps
     # the copy, named by that folder ("warning: could not open directory '<folder>/': <reason>"), while unrelated
     # warnings do not.
@@ -186,15 +245,22 @@ def _parse_staged_diverging(path: pathlib.Path, raw: bytes) -> List[str]:
     return out
 
 
-def safe_staged_diverging_paths(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> List[str]:
-    with _private_index(path, _capture_env(path, git)) as op_env:
-        raw = _git(path, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=all",
+def _git_reader(run: Any):
+    return _git if run is None else lambda area, *args, **kwargs: _git(area, *args, run=run, **kwargs)
+
+
+def safe_staged_diverging_paths(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, run: Any = None,
+                               index_control: Optional[IndexControl] = None) -> List[str]:
+    read = _git_reader(run)
+    with _private_index(path, _capture_env(path, git, read=read), read=read, control=index_control) as op_env:
+        raw = read(path, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=all",
                    env=op_env).stdout
     return _parse_staged_diverging(path, raw)
 
 
-def safe_index_path(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> pathlib.Path:
-    return _index_path(path, _capture_env(path, git))
+def safe_index_path(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None, *, run: Any = None) -> pathlib.Path:
+    read = _git_reader(run)
+    return _index_path(path, _capture_env(path, git, read=read), read=read)
 
 
 def safe_git_diffs(path: pathlib.Path, *, git: Optional[Mapping[str, Any]] = None) -> Tuple[bytes, bytes, bytes]:
@@ -235,32 +301,25 @@ def capture_git_commits(
         and _git(path, "merge-base", "--is-ancestor", commit_base, "HEAD", env=op_env, check=False).returncode == 0
     )
     bundle_args = [f"^{commit_base}", "HEAD"] if is_anc else ["HEAD"]
-    private = work_domain.private_dir(path, "obo-residual-bundle-")
     try:
-        tmp_bundle = private / "commits.bundle"
-        b_res = _git(path, "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env, check=False)
-        if b_res.returncode != 0:
-            raise ResidualCaptureRefused("commits_unprotected", f"bundle create failed for {rev_spec}")
-        _git(path, "bundle", "verify", str(tmp_bundle), env=op_env)
-        heads = _git(path, "bundle", "list-heads", str(tmp_bundle), env=op_env).stdout.decode("utf-8", "replace")
-        if not any(line.split() == [tip, "HEAD"] for line in heads.splitlines()):
-            raise ResidualCaptureRefused("commits_unprotected", f"bundle missing expected HEAD tip {tip}")
-        if work_domain.is_work(path):
+        with _private_scratch(path, "obo-residual-bundle-") as private:
+            tmp_bundle = private / "commits.bundle"
+            b_res = _git(path, "bundle", "create", str(tmp_bundle), *bundle_args, env=op_env, check=False)
+            if b_res.returncode != 0:
+                raise ResidualCaptureRefused("commits_unprotected", f"bundle create failed for {rev_spec}")
+            _git(path, "bundle", "verify", str(tmp_bundle), env=op_env)
+            heads = _git(path, "bundle", "list-heads", str(tmp_bundle), env=op_env).stdout.decode("utf-8", "replace")
+            if not any(line.split() == [tip, "HEAD"] for line in heads.splitlines()):
+                raise ResidualCaptureRefused("commits_unprotected", f"bundle missing expected HEAD tip {tip}")
             if work_domain.lstat(tmp_bundle).st_size > _MAX_COMMIT_CAPTURE_BYTES:
                 raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
             bundle_bytes = work_domain.read_bytes(tmp_bundle, limit=_MAX_COMMIT_CAPTURE_BYTES + 1)
             if len(bundle_bytes) > _MAX_COMMIT_CAPTURE_BYTES:
                 raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
-        else:
-            if tmp_bundle.stat().st_size > _MAX_COMMIT_CAPTURE_BYTES:
-                raise ResidualCaptureRefused("commits_unprotected", f"bundle exceeds size bound ({rev_spec})")
-            bundle_bytes = tmp_bundle.read_bytes()
     except ResidualCaptureRefused:
         raise
     except Exception as exc:
         raise ResidualCaptureRefused("commits_unprotected", f"could not create verified bundle for {rev_spec}: {exc}") from exc
-    finally:
-        work_domain.discard(private)
     if not bundle_bytes:
         raise ResidualCaptureRefused("commits_unprotected", f"empty bundle for {rev_spec}")
     return commits_bytes, bundle_bytes
@@ -362,18 +421,19 @@ def is_nested_repository_entry(workspace_root: pathlib.Path, rel_path: str) -> b
     return entry.name == "HEAD" and (entry.parent / "objects").is_dir() and (entry.parent / "refs").is_dir()
 
 
-def _branch_may_hold_commits(row: Dict[str, Any], base: str) -> bool:
+def _branch_may_hold_commits(row: Dict[str, Any], base: str, *, run: Any = None) -> bool:
     from ouroboros import subagent_worktrees as sw
 
     branch = str(row.get("branch") or "")
     if not branch:
         return False
     repo = pathlib.Path(str(row.get("git_dir") or row.get("repo_dir") or "."))
+    options = {"run": lambda argv, **kw: run(argv, timeout=300, **kw)} if run is not None else {}
     try:
-        code = sw._git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode
+        code = sw._git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False, **options).returncode
         if code:
             return code != 1
-        return not base or sw._git(repo, "rev-list", "--count", f"refs/heads/{branch}", "--not", base).stdout.strip() != "0"
+        return not base or sw._git(repo, "rev-list", "--count", f"refs/heads/{branch}", "--not", base, **options).stdout.strip() != "0"
     except Exception:
         return True
 
@@ -489,7 +549,8 @@ def capture_workspace_to_container(
     return {"manifest": m_rel, "receipt": receipt_rel, "captured_count": len(entries), "released_ignored": len(ignored), **({"bundle": bundle_rel} if bundle_rel else {})}
 
 
-def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False) -> Dict[str, Any]:
+def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, prepare: bool = False, run: Any = None,
+                       index_control: Optional[IndexControl] = None) -> Dict[str, Any]:
     """Judge plain copy cleanup/auto-capture; ``prepare=False`` writes zero persistent task bytes (safe for previews)."""
     from ouroboros.headless import current_workspace_manifest
     from ouroboros.subagent_worktrees import _data_dir
@@ -497,13 +558,13 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
 
     path, base = pathlib.Path(str(row.get("path") or "")), str(row.get("base_sha") or "")
     if not path.is_dir():
-        return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base), "reason": "checkout_missing"}
+        return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base, run=run), "reason": "checkout_missing"}
     keep: Dict[str, Any] = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
     try:
-        work = keep["work"] = safe_checkout_work(path)  # a held copy's inventory, for its discard offer (``discard_offer``)
+        work = keep["work"] = safe_checkout_work(path, run=run, index_control=index_control)  # also read by the discard offer
         if not work.get("tip"):
             return keep
-        kb = _branch_may_hold_commits(row, base)
+        kb = _branch_may_hold_commits(row, base, run=run)
         resolved_data = _data_dir(data_dir)
         result: Dict[str, Any] = {}
         capture_failed = False
@@ -557,8 +618,8 @@ def _body_tag(row: Dict[str, Any]) -> str:
 
 
 def capture_body_candidate_residual(data_dir: Any, row: Dict[str, Any]) -> bool:
-    """Capture a body candidate's changed tracked files and every non-ignored untracked file (those the patch rules
-    exclude included) byte-exact into its task's container, with the receipt of the Git-ignored entries it releases."""
+    """Publish tracked changes, non-ignored untracked files and the ignored receipt to the task's container.
+    The first removal owns this slot under its copy lock; a retiring copy must not replace it with remnants."""
     path = pathlib.Path(str(row.get("path") or ""))
     try:
         work = safe_checkout_work(path)
@@ -637,7 +698,8 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
 
 
 def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root: pathlib.Path,
-                  work: Optional[Dict[str, Any]] = None, walk: bool = True) -> Dict[str, Any]:
+                  work: Optional[Dict[str, Any]] = None, walk: bool = True, *, run: Any = None,
+                  index_control: Optional[IndexControl] = None) -> Dict[str, Any]:
     """Free-page discard offer for held copies (zero persistent task writes; matching ``storage_free_view`` keys). A
     folder in the inventory (a repository Git does not enter, a folder now standing where a tracked file was) is
     counted once, with all it holds: ``nested`` names it with those bytes once walked whole, None while not walked
@@ -646,13 +708,13 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     (``plain_copy_verdict``); the discard itself reads it afresh, so a copy that changed since answers a different
     signature, and walks the folders again (``discard_unsaved_copy``)."""
     from ouroboros.storage import size_paths
+    from ouroboros.work_domain_commands import checkpoint
 
     path = pathlib.Path(str(row.get("path") or ""))
     if refusal := _discard_refusal(row, path, data_dir, live, root):
         return {"refusal": refusal}
-    keep_branch, commits_alone = False, False
     try:
-        work = work or safe_checkout_work(path)
+        work = work or safe_checkout_work(path, run=run, index_control=index_control)
         nested = [rel for rel in work["ignored"] if is_nested_repository_entry(path, rel)]
         if any(not (path / rel).is_dir() for rel in nested):
             return {"refusal": "nested_repository"}
@@ -660,10 +722,10 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
         # One spelling per path, for what is shown and counted only (the signature reads the inventory as listed): a
         # repository standing where a tracked file was deleted is listed as both ``name`` and ``name/``.
         unsaved = {rel.rstrip("/") for rel in (
-            *work["tracked"], *work["untracked"], *nested, *safe_staged_diverging_paths(path))}
-        keep_branch = _branch_may_hold_commits(row, base)
-        commits_alone = bool(not base or work["tip"] != base)
-        if not unsaved and not commits_alone:
+            *work["tracked"], *work["untracked"], *nested,
+            *safe_staged_diverging_paths(path, run=run, index_control=index_control))}
+        keep_branch = _branch_may_hold_commits(row, base, run=run)
+        if not unsaved and base and work["tip"] == base:
             return {"refusal": "nothing_unsaved"}
         sizes: Dict[str, Optional[int]] = {}
         folders: Dict[str, Optional[int]] = {}
@@ -687,11 +749,12 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
                     if identity in counted:
                         continue
                     counted.add(identity)
-                whole = size_paths([str(path / rel)])[0] if walk else {}
+                whole = size_paths([str(path / rel)], checkpoint=(
+                    index_control.checkpoint if index_control else checkpoint))[0] if walk else {}
                 folders[rel] = sizes[rel] = None if whole.get("unreadable") else whole.get("bytes")
             else:
                 sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
-        index = safe_index_path(path)
+        index = safe_index_path(path, run=run)
         sig = hashlib.sha256(json.dumps([work["tip"], _stat_of(path), _stat_of(index), [
             (rel, _stat_of(path / rel)) for rel in sorted({*work["tracked"], *work["untracked"], *work["ignored"]}, key=os.fsencode)
         ]], ensure_ascii=True).encode()).hexdigest()

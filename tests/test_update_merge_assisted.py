@@ -1151,7 +1151,8 @@ def test_restart_smoke_timeout_kills_process_tree(monkeypatch):
 
     result = update_merge._run_update_smoke(["python"], timeout_sec=0.01)
 
-    assert result["returncode"] == 124
+    assert (result["ok"], result["returncode"]) == (False, 124)
+    assert result["stderr"].endswith("process tree exit confirmed")
     assert killed == [proc]
     assert proc not in shell._active_subprocesses
 

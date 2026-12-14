@@ -748,7 +748,7 @@ HTTP_SHAPES: dict[str, Shape] = {
                                             note="counts the ready plan's sizes, nothing else; a complete count is its next revision"),
     "POST /api/storage/free": Shape("202:StorageResponse", "StorageFreeRequest",
                                     note="frees exactly the previewed items, the named groups, or the manual discards with accept_loss at free.version; started/reason say whether it ran"),
-    "POST /api/storage/free/cancel": Shape("202:StorageResponse", "StorageFreeCancelRequest", note="stops the listing, the count (the plan stays) or the run free.operation names; what was freed stays freed"),
+    "POST /api/storage/free/cancel": Shape("202:StorageResponse", "StorageFreeCancelRequest", note="requests Stop of free.operation; free.stop reports intent and outcome; what was freed stays freed"),
     "GET /api/storage/free/items": Shape("200:StorageFreeItemsResponse 400,409:ErrorResponse", query="plan view cursor limit version",
                                          note="one page of the held plan; version moved: 409 view_changed, restart from cursor 0"),
     "GET /api/services/kept": Shape("200:KeptServicesResponse",

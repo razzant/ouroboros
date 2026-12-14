@@ -557,7 +557,7 @@ def test_prepared_git_stdin_closes_on_failure_without_retry(monkeypatch, tmp_pat
             return b"", b""  # the tail read after the kill
 
         def wait(self, timeout):
-            assert timeout == 10 and not sources[0].closed
+            assert 0 <= timeout <= 10 and not sources[0].closed  # the witness retry and drain share this allowance
             raise subprocess.TimeoutExpired(["git"], timeout)
 
     child = Child()

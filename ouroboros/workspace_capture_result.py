@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ouroboros.confined_files import confined_directory, lexical_relative, physical_path, root_spellings
 from ouroboros.headless_status import ARTIFACT_READY_STATUSES
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT
 
 
 def _address(row):
@@ -19,7 +20,7 @@ def _address(row):
 
 
 _CAPTURE_FILES = {"workspace_patch_manifest", "workspace_patch", "workspace_file_outputs_manifest",
-                  "workspace_file_outputs", "workspace_registered_output"}
+                  "workspace_file_outputs", "workspace_registered_output", UNAPPLIED_FILE_ARTIFACT}
 
 # The fixed Git writer predating ready_{with,no}_changes always published both
 # files, including SHA-256(empty). Copy-back can subsequently measure its manifest.
@@ -258,6 +259,8 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
     A failed read may leave verified manifest facts for a rejection. Only a successful return
     identifies a usable text patch (None for file-only or clean captures).
     """
+    from ouroboros.workspace_file_outputs import unapplied_file_artifacts
+
     publication = result["workspace_capture"]
     status, files, pointer = publication["status"], publication["files"], publication["manifest"]
     bundle, rows, faults = _bundle_files(result)
@@ -355,6 +358,12 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
             if address == pointer or address in dependencies:
                 raise ValueError(f"duplicate capture dependency {address!r}")
             dependencies[address] = (item["sha256"], item["size"])
+    applicable = bool(dependencies or manifest.get("file_output_changes"))
+    for item in unapplied_file_artifacts(manifest):
+        address = str(folder / item["name"])
+        if address in dependencies:
+            raise ValueError(f"duplicate capture dependency {address!r}")
+        dependencies[address] = (item["sha256"], item["size"])
     if files.keys() != {pointer, *dependencies}:
         raise ValueError("current capture files disagree with the manifest: " +
                          ", ".join(sorted(files.keys() ^ {pointer, *dependencies})))
@@ -362,7 +371,7 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
 
     if status == "ready" and patch and not old_ready:
         raise ValueError("capture reports no text changes but declares a patch")
-    if status == "ready_no_changes" and (dependencies or manifest.get("file_output_changes")):
+    if status == "ready_no_changes" and applicable:
         raise ValueError("capture reports no changes but declares changed files")
     if status == "ready_with_changes" and not (patch or manifest.get("file_output_changes")):
         raise ValueError("capture with changes contains neither a patch nor file changes")
@@ -380,7 +389,7 @@ def checked_capture(result, read_manifest, verify_file, view, *, registered_addr
 def local_capture(root, task_id, result, manifest_path, *, store_row):
     """Read the published generation, or the fixed-name manifest of a legacy unversioned result."""
     from ouroboros.artifacts import stream_artifact_file
-    from ouroboros.workspace_file_outputs import file_output_changes
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_unapplied_file_artifacts
 
     view = {}
     file_locations = None
@@ -445,6 +454,7 @@ def local_capture(root, task_id, result, manifest_path, *, store_row):
                     raise
             elif view.get("patch_size") or view.get("status") == "ready_with_changes" and not view.get("file_output_changes"):
                 raise ValueError("workspace patch is missing")
+            verify_unapplied_file_artifacts(view, folder)
         try:
             file_rows = file_output_changes(view, folder, locations=file_locations)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:

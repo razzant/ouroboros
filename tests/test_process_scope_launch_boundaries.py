@@ -178,7 +178,7 @@ def test_an_error_after_popen_is_not_relabelled_as_no_process(tmp_path, monkeypa
     fake_tree_read(monkeypatch, child, remains=False)
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: child)
     monkeypatch.setattr(skill_exec, "Popen", lambda *args, **kwargs: child)
-    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc: None)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc, **_kw: None)
     monkeypatch.setattr(we, "_register_process", lambda *args, **kwargs: None)
     with _bound(tmp_path, "after-spawn"), pytest.raises(OSError) as caught:
         _launch(kind, tmp_path, on_spawn=fail)

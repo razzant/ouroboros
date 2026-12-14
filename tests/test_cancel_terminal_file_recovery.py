@@ -13,6 +13,7 @@ from tests._store_shared import read_result, result_signature
 def split(qenv, monkeypatch):  # noqa: F811 -- imported pytest fixture
     task_id = "cancel-files"
     child = headless.prepare_task_drive(qenv.drive, task_id, "empty")
+    write_task_result(qenv.drive, "parent", "completed")
     task = {"id": task_id, "type": "task", "chat_id": 5, "_attempt": 1,
             "drive_root": str(child), "delegation_role": "subagent", "parent_task_id": "parent"}
     state = {"alive": True, "kills": 0}

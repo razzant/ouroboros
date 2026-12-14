@@ -31,6 +31,7 @@ from ouroboros.configured_subagents import SESSION_ACCESS_PROFILES
 from ouroboros.tools.tool_result import ToolResult
 from ouroboros.tools.registry import ToolContext, active_repo_dir_for
 from ouroboros.utils import resolve_path_allow_missing
+from ouroboros.workspace_patch_rules import saved_file_paths as _saved_file_paths, unapplied_file_rows
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ouroboros.subagents import DelegatedRunShape
@@ -661,7 +662,7 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
         "patch_size": manifest.get("patch_size"),
         "diffstat": str(manifest.get("diffstat") or ""),
         "file_outputs": list(manifest.get("file_outputs") or []),
-        "file_output_count": len(manifest.get("file_output_changes") or []),
+        "file_output_count": len(_saved_file_paths(manifest)) if status == "failed" else len(manifest.get("file_output_changes") or []),
         "note": (
             "NOT APPLIED: the run edited its private copy only. Nothing reaches the shared "
             "tree until you explicitly call integrate_delegated_patch(run_id=...) with "
@@ -686,6 +687,9 @@ def _capture_block(entry: _RunCustody, cap_dir: pathlib.Path, manifest: Dict[str
     elif getattr(entry, "patch_disposed", "") == custody.NO_CHANGES:
         block["disposition"] = custody.NO_CHANGES
         block["note"] = NO_CHANGES_NOTE
+    if next(unapplied_file_rows(manifest), None):
+        block["has_unapplied_file_outputs"] = True
+        block["note"] += " Backslash-named files stay out of apply; manifest_read names their recovery records."
     current_head = str(manifest.get("current_head") or "")
     if current_head and entry.baseline_sha and current_head != entry.baseline_sha:
         # Single-writer snapshot: a moved HEAD can only mean the run itself committed.
@@ -846,13 +850,14 @@ def _legacy_recapture_gap(drive: Any, entry: _RunCustody, record: Dict[str, Any]
     too). Nothing is written over them."""
     import tempfile
     from ouroboros.delegate_continuation import copy_generation_hold
-    from ouroboros.workspace_file_outputs import file_output_changes, verify_retained_outputs
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_retained_outputs, verify_unapplied_file_artifacts
     from ouroboros.workspace_patch_rules import legacy_manifest_mismatch
 
     if hold := copy_generation_hold(drive, entry, record):
         return f"an older copy's capture is published only from this run's own prepared result or copy, and {hold}", ""
     try:  # ValueError: a retained file result differs from what its record names
         verify_retained_outputs(file_output_changes(manifest, cap_dir))
+        verify_unapplied_file_artifacts(manifest, cap_dir)
         with tempfile.TemporaryDirectory(prefix="ouroboros-legacy-capture-") as scratch:
             again = _legacy_copy_capture(entry, record, pathlib.Path(scratch), scratch_dir=cap_dir)
     except ValueError as exc:
@@ -1021,7 +1026,7 @@ def capture_terminal_patch_for_drive(drive: Any, entry: _RunCustody, *, gateway=
             return finish(_capture_block(entry, cap_dir, saved), record=True)
     if not work_domain.exists(exec_root) and not _restored_from_pin(entry, snapshot):
         # A legacy capture saves file outputs before its diff: a later failure keeps them (#1651).
-        kept = len(saved.get("file_output_changes") or []) if saved.get("status") == "failed" else 0
+        kept = len(_saved_file_paths(saved)) if saved.get("status") == "failed" else 0
         return {
             **(_capture_block(entry, cap_dir, saved) if kept else {}),
             "status": "missing",
@@ -1197,7 +1202,7 @@ def result_loss(drive: Any, entry: _RunCustody) -> Tuple[Dict[str, Any], str]:
     from ouroboros import work_domain
     from ouroboros.delegate_directory import is_directory_run
     from ouroboros.subagent_worktrees import _RESULT_REF_PREFIX, _git, _records, _safe_name
-    from ouroboros.workspace_file_outputs import file_output_changes
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_unapplied_file_artifacts
 
     if entry.authority_source == "skill_payload" or is_directory_run(entry) or not entry.execution_root:
         return {}, "a skill-payload or engine-directory result keeps its own reject contract"
@@ -1228,7 +1233,8 @@ def result_loss(drive: Any, entry: _RunCustody) -> Tuple[Dict[str, Any], str]:
                                   and "authority_drift" not in saved):
         return kept(f"its saved capture {manifest} (status {str(saved.get('status') or '')!r}) may hold a result")
     try:  # what a failed legacy capture saved before its diff failed stays; only the rest can be lost
-        files = file_output_changes(saved, manifest.parent) if saved else []
+        file_output_changes(saved or {}, manifest.parent)
+        verify_unapplied_file_artifacts(saved or {}, manifest.parent)
     except Exception as exc:
         return unread(f"the file changes its failed capture {manifest} saved", exc)
     try:
@@ -1245,6 +1251,7 @@ def result_loss(drive: Any, entry: _RunCustody) -> Tuple[Dict[str, Any], str]:
     if record and (record.get("result_sha") or (recorded_path and (
             work_domain.exists(recorded_path) if work_domain.is_work(recorded_path) else os.path.lexists(recorded_path)))):
         return kept(f"its copy record still names result {record.get('result_sha') or record.get('path')}")
+    files = _saved_file_paths(saved or {})
     lost = {"execution_root": entry.execution_root, "saved_capture": "failed" if saved else "none",
             **({"saved_files": len(files)} if files else {}), "copy_record": "without_result" if record else "absent"}
     repo = pathlib.Path(str((record or {}).get("git_dir") or entry.target_root or ""))
@@ -1273,7 +1280,7 @@ def _saved_words(drive: Any, entry: _RunCustody, count: int) -> str:
     """The file changes a failed legacy capture saved before its diff, named from its manifest."""
     manifest = custody.delegated_capture_dir(drive, entry.task_id, custody.capture_key(entry)) / "workspace_patch.json"
     try:
-        names = [str(row["path"]) for row in json.loads(manifest.read_text(encoding="utf-8"))["file_output_changes"]]
+        names = _saved_file_paths(json.loads(manifest.read_bytes()))
     except Exception:  # the count stands without its names
         names = []
     shown = f" ({', '.join(names[:5])}{f' and {len(names) - 5} more' if names[5:] else ''})" if names else ""

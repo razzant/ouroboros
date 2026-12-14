@@ -352,14 +352,15 @@ def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_
     """A result's pins in a mapped repository are read only as the work domain, bounded at 120 s and polling Free's
     Stop: its refusal, an unconfirmed end, its timeout, Stop there, or a domain that cannot be read gives no size
     (unknown, never zero) and never a supervised Git read on the service; Stop before the read starts nothing."""
-    from ouroboros import process_custody, storage_free
+    from ouroboros import storage_free
+    from ouroboros.tools import shell_process
     from ouroboros.tools.shell_process import CommandStopped
 
     _managed(env, monkeypatch)
     repo = _work_repo(env.work / "app", {"a.txt": "a\n"})
     row = {"snapshot_id": "s", "baseline_ref": "refs/heads/master", "git_dir": str(repo / ".git")}
-    service, asked = [], []
-    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *args, **kwargs: service.append(args))
+    asked = []
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: pytest.fail("ran Git outside work domain"))
     owner = storage_free.FreeSpace(live=lambda _task: False)
 
     def refusing(error):
@@ -373,10 +374,10 @@ def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_
 
     for error in (work_domain.WorkDomainRefused("refused"), work_domain.WorkDomainUnsettled("unconfirmed"),
                   subprocess.TimeoutExpired("git", 120)):
-        monkeypatch.setattr(work_domain, "run", refusing(error))
+        monkeypatch.setattr(work_domain, "run_in_work", refusing(error))
         assert owner._pins_size(env.root, row) is None
-    mapped = work_domain.work_spelling(row["git_dir"])
-    assert mapped and all(kwargs["timeout"] == 120 and kwargs["stop"] == owner._closed and kwargs["cwd"] == mapped for kwargs in asked)
+    assert all(kwargs["timeout_sec"] == 120 and kwargs["stop"] == owner._closed and kwargs["cwd"] == str(repo / ".git")
+               for kwargs in asked)
 
     def unreadable(_path):
         raise OSError("policy unreadable")
@@ -384,12 +385,32 @@ def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_
     with monkeypatch.context() as patch:
         patch.setattr(work_domain, "work_spelling", unreadable)
         assert owner._pins_size(env.root, row) is None and len(asked) == 3, "an unknown domain runs Git nowhere"
-    monkeypatch.setattr(work_domain, "run", refusing(CommandStopped))
+    monkeypatch.setattr(work_domain, "run_in_work", refusing(CommandStopped))
     with pytest.raises(storage_free._Stopped):
         owner._pins_size(env.root, row)
     with pytest.raises(storage_free._Stopped):
         owner._pins_size(env.root, row)  # after Stop: nothing starts
-    assert service == [] and len(asked) == 4
+    assert len(asked) == 4
+
+
+@pytest.mark.parametrize("at_entry", [True, False], ids=["before-preparation", "after-adoption"])
+def test_a_mapped_command_stopped_before_popen_starts_neither_side(monkeypatch, at_entry):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from ouroboros import execution_domain, tool_custody
+    from ouroboros.tools import shell_process
+
+    facts = []
+    launch = SimpleNamespace(require_cli=lambda: facts.append("prepared"), adopt=lambda: facts.append("adopted"),
+                             abandon=lambda: facts.append("abandoned"))
+    monkeypatch.setattr(execution_domain, "attached_launch", lambda *_a: launch)
+    monkeypatch.setattr(tool_custody, "external_handoff", lambda _kind: lambda: facts.append("no-start"))
+    monkeypatch.setattr(shell_process, "tracked_start", nullcontext)
+    monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: pytest.fail("started after Stop"))
+    with pytest.raises(shell_process.CommandAdmissionClosed):
+        work_domain.run_in_work(["fixture-command"], stop=lambda: at_entry or "adopted" in facts)
+    assert facts == ([] if at_entry else ["prepared", "adopted", "no-start", "abandoned"])
 
 
 @posix_host
@@ -433,6 +454,29 @@ def test_work_outputs_return_as_checked_bytes_and_a_planted_link_returns_nothing
     assert again == [] and second["path"] == record["path"] and second["source_path"] == str(out / "model.bin")
     assert pathlib.Path(second["path"]).read_bytes() == b"retrained\n"  # one artifact, versioned, not a new copy
     assert attached(docker, "tar -c") and not docker.records()
+
+
+@posix_host
+def test_workspace_recovery_uses_literal_names_under_the_work_mapping(env, monkeypatch):
+    from hashlib import sha256
+
+    from ouroboros.workspace_file_outputs import retain_unapplied_file, verify_unapplied_file_artifacts
+
+    _managed(env, monkeypatch)
+    checkout = env.work / "copy"
+    (checkout / "a").mkdir(parents=True)
+    raw = b"literal\\name\x00bytes"
+    (checkout / r"a\b").write_bytes(raw)
+    (checkout / "a/b").write_bytes(b"different bytes at the portable name")
+    artifacts = env.root / "store"
+    artifacts.mkdir()
+    with service_effects_on(env.work, allowed_opens=(str(env.work),)) as effects:
+        row = retain_unapplied_file(checkout, r"a\b", artifacts, present=True)
+    assert not effects, effects
+    record = row["unapplied_postimage"]
+    assert row["path"] == r"a\b" and record["sha256"] == sha256(raw).hexdigest()
+    assert (artifacts / record["name"]).read_bytes() == raw
+    verify_unapplied_file_artifacts({"untracked_excluded": [row]}, artifacts)
 
 
 _PROBE = ("import sys\nfrom ouroboros import work_domain\ntry:\n    print(work_domain.managed())\n"

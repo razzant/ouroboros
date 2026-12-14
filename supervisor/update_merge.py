@@ -23,6 +23,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -817,8 +818,9 @@ def enqueue_assisted_resolution_task(tx: Dict[str, Any]) -> str:
 
 
 def _run_update_smoke(cmd: List[str], timeout_sec: float = 120.0) -> Dict[str, Any]:
-    from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
-    from ouroboros.tools.shell_process import contained_popen, retire_tracked, tracked_start
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
+    from ouroboros.tools.shell_process import _kill_process_group, contained_popen, retire_tracked, tracked_start
 
     with tracked_start() as publish:
         proc = publish(contained_popen(
@@ -829,29 +831,23 @@ def _run_update_smoke(cmd: List[str], timeout_sec: float = 120.0) -> Dict[str, A
             text=True,
             **subprocess_new_group_kwargs(),
         ))
+    stop_by = None
     try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        stop_by = time.monotonic() + 10
+        _kill_process_group(proc, deadline=stop_by)
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_sec)
-        except subprocess.TimeoutExpired:
-            kill_process_tree(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=10)
-            except Exception:
-                stdout, stderr = "", ""
-            return {
-                "ok": False,
-                "stdout": stdout or "",
-                "stderr": f"update smoke exceeded {timeout_sec:.0f}s and was terminated",
-                "returncode": 124,
-            }
-        return {
-            "ok": proc.returncode == 0,
-            "stdout": stdout or "",
-            "stderr": stderr or "",
-            "returncode": proc.returncode,
-        }
+            stdout, _ = proc.communicate(timeout=seconds_left(stop_by))
+        except Exception:
+            stdout = ""
     finally:
-        retire_tracked(proc)  # a running root, or a dead root's live or unknown tree, stays named
+        settled = retire_tracked(proc, deadline=stop_by)
+    if stop_by is not None:
+        exit_fact = "process tree exit confirmed" if settled else "process tree exit unconfirmed"
+        return {"ok": False, "stdout": stdout or "", "stderr": f"update smoke exceeded {timeout_sec:.0f}s; {exit_fact}",
+                "returncode": 124}
+    return {"ok": proc.returncode == 0, "stdout": stdout or "", "stderr": stderr or "", "returncode": proc.returncode}
 
 
 def update_restart_smoke() -> Dict[str, Any]:

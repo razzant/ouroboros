@@ -55,13 +55,12 @@ from ouroboros.tools.shell_audit import (
     _allowed_output_roots,  # noqa: F401
 )
 from ouroboros.tools.shell_audit import REGISTER_OUTPUT_ADVICE, undeclared_outputs_meta, undeclared_outputs_note  # used here, not re-exported
-from ouroboros.tools.process_facts import describe_returncode as _describe_returncode
+from ouroboros.tools.process_facts import _format_process_output, describe_returncode as _describe_returncode
 from ouroboros.tools.shell_process import (  # noqa: F401
     _RUN_SHELL_DEFAULT_TIMEOUT_SEC,
     CommandStopped,
     _active_subprocesses,
     _executor_can_run_cwd,
-    _format_process_output,
     _kill_process_group,
     _resolve_effective_timeout,
     _shell_env_for_cwd,
@@ -136,8 +135,6 @@ from ouroboros.tools.process_facts import (  # noqa: E402
     SETTINGS_FILE_FIELD, SETTINGS_FILE_TOOL_SCHEMA, process_environment_tool, record_runtime_selection,
     selected_process_environment, wrap_script_result, script_refusal_with_source,
     publish_process_facts as _publish_process_facts,  # noqa: F401 — historical private spelling for call sites and tests
-)
-from ouroboros.tools.shell_process import (  # noqa: E402
     _publish_finished_process_facts,
     _publish_unfinished_process_facts,
 )
@@ -524,7 +521,8 @@ def _run_shell_impl(
     except (CommandStopped, subprocess.TimeoutExpired) as ended:
         stopped = isinstance(ended, CommandStopped)
         _publish_unfinished_process_facts(ctx, _command_start_ts, timed_out=not stopped,
-                                          killed=stopped and ended.exit_observed, memory_oom=getattr(ended, "memory_oom", None))
+                                          killed=stopped and ended.exit_observed, memory_oom=getattr(ended, "memory_oom", None),
+                                          kill_requested=getattr(ended, "kill_requested", None))
         # Timeout- or Stop-created scratch still needs its exclusion fingerprint.
         _record_scratch_fingerprints(ctx, scratch_abs)
         return unfinished_command_result(ctx, ended, timeout_sec, kwargs.get("_tool"), root=binding.root, cwd=work_dir)

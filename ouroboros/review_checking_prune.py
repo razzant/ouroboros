@@ -297,7 +297,7 @@ def _marker_text(entry: pathlib.Path) -> Optional[str]:
         return None
 
 
-def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judged: Optional[str]) -> str:
+def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judged: Optional[str], *, before_remove=None) -> str:
     """The removal under the keep gate of the checkout's task, read as ``_checkout_hold`` reads it. ``judged``: the
     marker as the hold judged it; one rewritten since (a released read-only checkout put back for its continuation
     under the same gate, ``review_subject.restore_released_subject``) is a new checkout, kept for the next pass."""
@@ -309,14 +309,15 @@ def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judg
     with gate(data_root, task_id, timeout_sec=0) as why:
         if not why and _marker_text(entry) != judged:
             why = "rebuilt_since_judged"
-        return f"{entry.name}: {why}" if why else _remove_checkout(entry)
+        return f"{entry.name}: {why}" if why else _remove_checkout(entry, before_remove=before_remove)
 
 
-def _remove_checkout(entry: pathlib.Path) -> str:
+def _remove_checkout(entry: pathlib.Path, *, before_remove=None) -> str:
     """Remove this checkout after Git unregisters it or its registration is already gone. One with no ``.git`` whose
     marker does not say its preparation ended stays: Git shows nothing that could prove its writer ended."""
     from ouroboros.subagent_worktrees import _force_rmtree
     from ouroboros.tools.review_subject import _git_bytes, _git_run, _materialization_left, _preparation_left
+    from ouroboros.work_domain_commands import checkpoint
     from ouroboros.worktree_removal import remove_worktree_registration
 
     if left := _materialization_left(entry):
@@ -334,6 +335,9 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
             def git(args, _timeout):
+                if before_remove is not None and args[:2] == ["worktree", "remove"]:
+                    checkpoint()
+                    before_remove()
                 result = _git_run(common, ["--git-dir", str(common), *args])
                 return result.returncode, os.fsdecode(result.stdout or b""), os.fsdecode(result.stderr or b"")
 
@@ -341,6 +345,9 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                 return f"{entry.name}: Git worktree removal failed: {why}"
     elif left := _preparation_left(entry):
         return f"{entry.name}: no .git, and {left}"
+    checkpoint()
+    if before_remove is not None:
+        before_remove()
     _force_rmtree(entry)
     if entry.exists() or entry.is_symlink():
         return f"{entry.name}: the checkout survived its removal"
@@ -454,7 +461,7 @@ def retire_seat_home(data_root: Any, home: pathlib.Path, live: Callable[[str], A
 
 
 def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: Optional[list] = None,
-                            *, causes: Optional[dict] = None) -> list:
+                            *, causes: Optional[dict] = None, stop: Optional[Callable[[], bool]] = None) -> list:
     """For the owner's Storage -> Free: ``(checkout, verdict)`` per isolated review checkout, ``offer``
     when no task owns it (made before the marker, named by no recorded round) or the background pass
     would retire it now, else ``owner_keep``, ``in_use`` or ``unreadable``. Pure, like ``finished_seat_homes``."""
@@ -470,7 +477,9 @@ def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: O
             causes.update((entry, "review_state_unreadable") for entry in entries)
         return [(entry, "unreadable") for entry in entries]
     sources = set()
-    for home, verdict, _task in finished_seat_homes(data_root, live, lambda: False) if homes is None else homes:
+    for home, verdict, _task in finished_seat_homes(data_root, live, stop or (lambda: False)) if homes is None else homes:
+        if stop is not None and stop():
+            return []  # a cancelled preview never publishes
         try:
             root = json.loads((home / "checking.json").read_text(encoding="utf-8")).get("source", {}).get("root")
         except (OSError, ValueError, AttributeError):
@@ -479,6 +488,8 @@ def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: O
             sources.add(pathlib.Path(str(root)).resolve(strict=False))
     found = []
     for entry in entries:
+        if stop is not None and stop():
+            return []
         try:  # an active round first: its marker may name no task yet
             hold = "review_custody_active" if entry.name in rounds[0] else _checkout_hold(
                 data_root, entry, rounds=rounds, sources=sources, live=live, cutoff=float("inf"))
@@ -494,15 +505,21 @@ def orphan_review_checkouts(data_root: Any, live: Callable[[str], Any], homes: O
 
 
 def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], Any],
-                            stop: Callable[[], bool]) -> Dict[pathlib.Path, str]:
+                            stop: Callable[[], bool], *, outcome: Optional[Dict[pathlib.Path, str]] = None) -> Dict[pathlib.Path, str]:
     """Remove the listed checkouts ``chosen`` still offered, re-judged once under the pass lock: each
-    attempted one's reason for staying, ``""`` once removed (a stop leaves the rest unattempted)."""
+    attempted one's reason for staying, ``""`` once removed. The caller's outcome survives an interrupted command."""
+    outcome = {} if outcome is None else outcome
     if not _PASS_LOCK.acquire(blocking=False):
-        return {entry: "busy" for entry in chosen}
+        outcome.update(dict.fromkeys(chosen, "busy"))
+        return outcome
     try:
         causes: dict = {}
-        judged = {entry: _marker_text(entry) for entry in chosen}  # before the judgment the removal re-checks
-        verdicts, outcome = dict(orphan_review_checkouts(data_root, live, causes=causes)), {}
+        judged = {}
+        for entry in chosen:  # before the judgment the removal re-checks
+            if stop():
+                return outcome
+            judged[entry] = _marker_text(entry)
+        verdicts = dict(orphan_review_checkouts(data_root, live, causes=causes, stop=stop))
         rounds: Optional[tuple] = None
         for entry in chosen:
             if stop():
@@ -516,8 +533,15 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
             if verdict == "offer" and not rounds:
                 outcome[entry] = "review_state_unreadable"
                 continue
-            outcome[entry] = causes.get(entry, verdict) if verdict != "offer" else "other" if _remove_unless_kept(
-                data_root, entry, rounds, judged[entry]) else ""
+            if verdict != "offer":
+                outcome[entry] = causes.get(entry, verdict)
+                continue
+            try:
+                outcome[entry] = "other" if _remove_unless_kept(
+                    data_root, entry, rounds, judged[entry], before_remove=lambda: outcome.__setitem__(entry, "other")) else ""
+            finally:
+                if not _checking_area_present(entry):
+                    outcome[entry] = ""
         return outcome
     finally:
         _PASS_LOCK.release()

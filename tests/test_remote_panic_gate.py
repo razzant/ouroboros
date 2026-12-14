@@ -116,13 +116,16 @@ def test_unreadable_custody_is_unknown_once_a_remote_engine_was_reached_and_neve
     """The gate's one cheap fact: without the tunnel home no remote engine was ever reached here, so custody is not
     read at all (a store that cannot be read holds nothing remote); once one was, a read that fails keeps the gate
     open (unknown is never none)."""
-    def unreadable(*_args, **_kwargs):
+    reads = []
+
+    def unreadable(root):
+        reads.append(root)
         raise OSError("custody store unreadable")
 
-    monkeypatch.setattr(current, "open_held_runs", unreadable)
-    assert not remote_engines_named(local_only)
+    monkeypatch.setattr(current, "open_held_and_pending", unreadable)
+    assert not remote_engines_named(local_only) and not reads
     local_only.joinpath(*remote_stops.TUNNEL_HOME, "removed").mkdir(parents=True)
-    assert remote_engines_named(local_only)
+    assert remote_engines_named(local_only) and reads == [local_only]
 
 
 def test_the_remote_engines_view_keeps_a_removed_connections_owed_stop_in_sight(removed, monkeypatch):

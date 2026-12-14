@@ -7,8 +7,10 @@ completed result, and the owed answer is registered before the intent settles.
 
 from __future__ import annotations
 import json
+import os
 import subprocess
 import sys
+import threading
 import types
 import pytest
 from ouroboros import cancel_intents as ci
@@ -41,6 +43,7 @@ def test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost(qenv, monkeypat
 
     task_id = "e2e-cancel"
     task, child_drive, proc = _live_split_drive_task(qenv, task_id)
+    write_task_result(qenv.drive, "parent-e2e", STATUS_COMPLETED)
     write_task_result(qenv.drive, task_id, STATUS_RUNNING, result="working",
                       parent_task_id="parent-e2e", root_task_id="parent-e2e",
                       delegation_role="subagent")
@@ -86,6 +89,62 @@ def test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost(qenv, monkeypat
 
     retry_child_task_refs(qenv.drive, child_drive, task_id)
     assert settled_off_loop(qenv.drive, task_id, child_drive), "background retention releases the cancelled drive"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native task marker and detached POSIX session")
+def test_cancel_keeps_a_split_drive_until_its_detached_marked_process_exits(qenv, monkeypatch):
+    from ouroboros import process_scope, task_custody
+    from tests._launch_stop_shared import _marker_child
+
+    task_id = "cancel-detached-marker"
+    _task, drive, worker = _live_split_drive_task(qenv, task_id)
+    write_task_result(qenv.drive, "parent-e2e", STATUS_COMPLETED)
+    write_task_result(qenv.drive, task_id, STATUS_RUNNING, parent_task_id="parent-e2e",
+                      root_task_id="parent-e2e", delegation_role="subagent", child_drive_root=str(drive))
+    write_task_result(drive, task_id, STATUS_RUNNING)
+    (drive / "still-in-use").write_bytes(b"own data")
+    monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_kw: None)
+
+    cleanup_claimed, release = threading.Event(), threading.Event()
+    original = process_scope.end_scope
+    children = []
+    try:
+        detached = _marker_child(qenv.drive, task_id)
+        children.append(detached)
+        unrelated = _marker_child(qenv.drive, "independent-neighbor")
+        children.append(unrelated)
+        marker = process_scope.task_scope_record(qenv.drive, task_id)["marker"]
+        assert os.getpgid(detached.pid) == detached.pid != worker.pid
+
+        def settle_scope(**kwargs):
+            if marker in kwargs.get("markers", ()):
+                cleanup_claimed.set()
+                assert release.wait(15)
+            return original(**kwargs)
+
+        monkeypatch.setattr(process_scope, "end_scope", settle_scope)
+        ci.request_cancel(qenv.drive, task_id, reason="end test task")
+        assert qenv.tl.cancel_task_custody(task_id) == qenv.tl.CANCEL_CANCELLED
+        assert not worker.is_alive() and cleanup_claimed.wait(10)
+        assert detached.poll() is None and unrelated.poll() is None
+        outcome = task_custody.settle_child_drive(qenv.drive, task_id, drive, live=lambda _: False)
+        assert outcome["reason"] == "task_process_exit_unconfirmed" and (drive / "still-in-use").is_file()
+
+        release.set()
+        process_scope.wait_for_cleanups()
+        detached.wait(timeout=10)
+        scope = load_task_result(qenv.drive, task_id)["process_scope"]
+        assert detached.pid in scope["ended"] and scope["settled"]
+        assert unrelated.poll() is None, "an independent process with another task marker is not a target"
+        assert settled_off_loop(qenv.drive, task_id, drive)
+    finally:
+        release.set()
+        for child in children:  # exact test-owned process handles, never a host sweep
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=10)
+        process_scope.wait_for_cleanups()
+
 
 def test_e2e_child_finishing_before_the_kill_keeps_its_completed_result(qenv, monkeypatch):
     """The race the incident erased: the child wrote its COMPLETED result on the
@@ -177,11 +236,7 @@ def test_kill_path_registers_the_owed_answer_before_the_intent_settles(qenv, mon
     )
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="the os.kill(pid, 0) liveness probe is not non-mutating on Windows "
-    "(TerminateProcess); the outcomes-level pin still covers the contract there",
-)
+@pytest.mark.skipif(os.name == "nt", reason="POSIX worker tree and inherited pipe witness")
 def test_e2e_cancel_of_inflight_run_command_child_never_reads_as_tool_failure(
     qenv, monkeypatch, tmp_path,
 ):
@@ -194,61 +249,42 @@ def test_e2e_cancel_of_inflight_run_command_child_never_reads_as_tool_failure(
     reading; while it stays green, the narrow active-cancel-intent classifier
     filter of Q2-2=A remains deliberately unimplemented.
     """
-    import os
     import time
 
     from ouroboros.outcomes import normalize_outcome_axes
 
     task_id = "e2e-cancel-tree"
-    pid_file = tmp_path / "child.pid"
-    # A worker double whose REAL process spawns a REAL long-lived grandchild
-    # (the in-flight run_command stand-in) and parks — a two-level tree.
+    ready = tmp_path / "child.ready"
+    # Only the grandchild writes readiness. It holds the worker's stdout until exit and inherits a
+    # private stdin lease: closing our end after a failure frees the child, without addressing any PID.
     tree = _LiveProc.__new__(_LiveProc)
-    tree._proc = subprocess.Popen([
-        sys.executable, "-c",
-        "import subprocess, sys, time\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
-        "open(sys.argv[1], 'w').write(str(child.pid))\n"
-        "time.sleep(120)",
-        str(pid_file),
-    ])
-    tree.pid = tree._proc.pid
-    _LiveProc._SPAWNED.append(tree._proc)
-    deadline = time.time() + 10
-    child_pid_text = ""
-    while time.time() < deadline:
-        # Opening the fixture file precedes publishing its PID bytes.
-        child_pid_text = pid_file.read_text(encoding="utf-8") if pid_file.exists() else ""
-        if child_pid_text:
-            break
-        time.sleep(0.05)
-    child_pid = int(child_pid_text)
-
-    worker = types.SimpleNamespace(wid=0, proc=tree, busy_task_id=task_id, reaping=False)
-    qenv.workers.WORKERS[0] = worker
-    qenv.q.RUNNING[task_id] = {"task": {"id": task_id, "chat_id": 1}, "worker_id": 0}
-    write_task_result(qenv.drive, task_id, STATUS_RUNNING, result="working")
-    monkeypatch.setattr(
-        qenv.q, "_emit_cancel_task_done",
-        lambda *a, **kw: None,
-    )
-    ci.request_cancel(qenv.drive, task_id, reason="operator stop")
-
+    child = ("import pathlib, select, sys; pathlib.Path(sys.argv[1]).touch(); "
+             "select.select([sys.stdin], [], [], 120); print('grandchild exited without cancellation', flush=True)")
+    reader, lease = os.pipe()
+    parent = None
     try:
+        with os.fdopen(reader, "rb", buffering=0) as inherited:
+            parent = tree._proc = subprocess.Popen([
+                sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[1:])",
+                sys.executable, "-c", child, str(ready),
+            ], stdin=inherited, stdout=subprocess.PIPE)
+        tree.pid = parent.pid
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert time.monotonic() < deadline and parent.poll() is None, "grandchild did not start"
+            time.sleep(0.02)
+        assert parent.poll() is None and time.monotonic() < deadline
+        qenv.workers.WORKERS[0] = types.SimpleNamespace(wid=0, proc=tree, busy_task_id=task_id, reaping=False)
+        qenv.q.RUNNING[task_id] = {"task": {"id": task_id, "chat_id": 1}, "worker_id": 0}
+        write_task_result(qenv.drive, task_id, STATUS_RUNNING, result="working")
+        monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *a, **kw: None)
+        ci.request_cancel(qenv.drive, task_id, reason="operator stop")
         outcome = qenv.tl.cancel_task_custody(task_id)
 
         assert outcome == qenv.tl.CANCEL_CANCELLED
         assert not tree.is_alive(), "custody must kill the live worker"
-        child_deadline = time.time() + 5
-        child_alive = True
-        while time.time() < child_deadline:
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                child_alive = False
-                break
-            time.sleep(0.1)
-        assert not child_alive, "the in-flight run_command child must die with the worker"
+        out, _ = parent.communicate(timeout=5)  # EOF while the lease is held: killing only the worker cannot pass
+        assert out == b"", "the grandchild escaped cancellation and ended on its own"
 
         stored = load_task_result(qenv.drive, task_id)
         assert stored["status"] == STATUS_CANCELLED
@@ -257,8 +293,8 @@ def test_e2e_cancel_of_inflight_run_command_child_never_reads_as_tool_failure(
         assert "tool_failure" not in json.dumps(stored)
         assert ci.active_intent(qenv.drive, task_id) is None
     finally:
-        for pid in (child_pid, tree.pid):
-            try:
-                os.kill(pid, 9)
-            except (ProcessLookupError, PermissionError):
-                pass
+        os.close(lease)
+        if parent is not None:
+            if parent.poll() is None:
+                parent.kill()  # the test's own waitable child, not a number read from a file
+            parent.communicate(timeout=10)

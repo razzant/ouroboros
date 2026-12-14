@@ -22,7 +22,7 @@ from ouroboros.post_task_checkpoint import (
     canonical_keeps_replica_ending, project_replica_task_result_fields, replica_attempt_matches,
 )
 from ouroboros.delegate_named_evidence import published_workspace_evidence
-from ouroboros.workspace_file_outputs import _directory_direct_artifacts
+from ouroboros.workspace_file_outputs import UNAPPLIED_FILE_ARTIFACT, _directory_direct_artifacts
 from ouroboros.task_results import (
     STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, validate_task_id, write_task_result,
 )
@@ -138,7 +138,7 @@ def prepare_task_drive(parent_drive_root: pathlib.Path, task_id: str, memory_mod
         },
         trailing_newline=True,
     )
-    from ouroboros.task_custody import record_drive_arrival
+    from ouroboros.drive_pruning import record_drive_arrival
 
     record_drive_arrival(parent, parent / HEADLESS_TASKS_DIR, task_id)  # the settlement lap looks at it alone
     return child
@@ -687,6 +687,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
     # A settled row's repeat rewrites in place only a capture never versioned (its manifest at the base); any other over
     # a published one is a version, so no published address is rewritten (#3248).
     in_place = (existing.get("status") in _FINAL_STATUSES and _artifact_state(existing) in ARTIFACT_TERMINAL_STATUSES
+                and not any(row.get("kind") == UNAPPLIED_FILE_ARTIFACT for row in existing.get("artifacts") or [])
                 and all(pathlib.Path(str(row.get("path"))).parent.resolve() == artifact_base.resolve()
                         for row in existing.get("artifacts") or [] if row.get("kind") == "workspace_patch_manifest"))
     artifact_dir = artifact_base if in_place and not native else _capture_version_dir(artifact_base, existing)
@@ -836,7 +837,7 @@ def _finalize_task_artifacts_locked(parent_drive_root: pathlib.Path, task: Dict[
 
 
 _CAPTURE_KINDS = {"workspace_patch", "workspace_patch_manifest", "workspace_file_outputs_manifest", "workspace_file_outputs",
-                  "named_evidence_manifest", "workspace_registered_output"}
+                  "named_evidence_manifest", "workspace_registered_output", UNAPPLIED_FILE_ARTIFACT}
 
 
 def current_workspace_manifest(root: pathlib.Path, task_id: str, result: Dict[str, Any]) -> pathlib.Path:

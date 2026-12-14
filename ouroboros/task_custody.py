@@ -3,9 +3,9 @@
 ONE coordinator decides whether a child execution drive may be deleted:
 ``settle_child_drive``. The drive prune (off the loop thread) and admission
 rollback call it; nothing else removes a task's drive. A drive goes only when,
-for EVERY task occupying it (its owner and, say, a timeout retry that kept the
-original drive), the caller's supervisor probe proves no live owner (unknown
-retains), the DURABLE canonical row is settled with post-work closed, child
+for EVERY occupant (a retry can share the drive), the supervisor proves no live
+owner, ``drive_use`` clears the related work and process custody (except for
+never-started rollback), the canonical row is settled with post-work closed, child
 copy-back was adopted or is blocked by cancellation, no ref promotion is
 pending, and every obligation the drive still holds is in canonical custody:
 
@@ -47,9 +47,10 @@ after the locks are taken, before receipts, inputs and files move and at the row
 commit, and every write owner asks it right before each copy, placement or unlink
 (``publication_fence``): a close observed there starts no further effect. Phase B
 runs under the caller's ``guard`` (the queue lock that admission and assignment hold).
-The SQLite census and closing handles precede it; their store stamp and the file
-census are checked before the move. Fresh custody and mail locks protect the row,
-mailbox and Continue's loan rechecks (``review_state_custody.source_lending_hold``). Nothing
+The fresh family proof, SQLite census and closing handles precede it. The census
+must still attest the same execution-store evidence after its checkpoint. Custody
+and mail locks protect the occupant and Continue's loans; frontier locks and an
+addressed store barrier protect the family through the rename. Nothing
 under the queue lock copies or hashes, so Phase A is not atomic with queue admission:
 an owner admitted after its probe can meet the settled attempt's create-only canonical
 files, while the attempt basis refuses the row write and Phase B's probe keeps the
@@ -89,7 +90,9 @@ from ouroboros.task_results import load_task_result, validate_task_id, write_tas
 from ouroboros.utils import utc_now_iso
 from ouroboros.owner_mailbox import _mailbox_path, _MAILBOX_DIR as _OWNER_MAILBOX_DIR
 from ouroboros.question_answers import mail_store_key, mail_stores, settle_quiz_mailbox_receipts
-from ouroboros.store import StoreBusy, StoreError, WalIndexRefused, prepare_store_move, store_path
+from ouroboros.store import (
+    StoreBusy, StoreError, WalIndexRefused, acquisition_budget, open_store, prepare_store_move, store_path,
+)
 
 log = logging.getLogger(__name__)
 
@@ -102,7 +105,6 @@ from ouroboros.maintenance_retirement import (  # noqa: F401
     _STAGING_DIR, _TRASH_DIR, custody_trash_entries, custody_trash_scan, remove_custody_trash,
     sweep_custody_leftovers,
 )
-DRIVE_ARRIVALS = "drive_arrivals"  # meta: published drive arrivals (a count); set: the arrivals no lap has looked at yet
 # The addressed words a sender is owed; controls (hurry, finalize_now, ...) are not mail.
 UNREAD_MAIL_KINDS = frozenset({"owner_text", "task_message", "quiz_answer", "quiz_closed", "card_input", "relay_entry"})
 OWNER_MAIL_KINDS = frozenset({"owner_text", "quiz_answer", "quiz_closed", "card_input"})  # what the owner authored
@@ -824,6 +826,18 @@ def _occupants(drive: pathlib.Path, task_id: str, *, stored: Optional[List[str]]
     return sorted(ids)
 
 
+def drive_use_observation(probe, drive: pathlib.Path, task_id: str):
+    """Observe the drive with its actual occupants, including physical retries sharing it."""
+    from ouroboros.drive_use import Use
+
+    try:
+        return probe.observe(drive, _occupants(drive, task_id))
+    except _Retained as exc:
+        return Use(reason=str(exc))
+    except StoreBusy:
+        return Use(reason="store_busy")
+
+
 def _verified(path: pathlib.Path, expected: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The measured identity of a regular canonical file matching EXPECTED (sha/size when
     it names them), else None."""
@@ -1128,6 +1142,11 @@ def _input_closure(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, c
     return {key: snapshot[key] for key in _INPUT_FIELDS if snapshot.get(key) != current.get(key)}, inputs
 
 
+def _rollback_without_launch(row: Dict[str, Any]) -> bool:
+    return (not row.get("started_at") and row.get("task_attempt") is None
+            and row.get("admitted_dispatch_attempt") is None and row.get("admitted_dispatch") in (None, "", "none"))
+
+
 def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, live: LiveProbe,
                       staging: pathlib.Path, admission_rollback: bool, stop=None,
                       adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1138,16 +1157,23 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
 
     _require_not_live([task_id], live)
     try:
-        current = load_task_result(canonical, task_id, strict=True) or {}
+        if admission_rollback:
+            current, stamp = load_task_result(canonical, task_id, strict=True, signed=True)
+        else:
+            current, stamp = load_task_result(canonical, task_id, strict=True), None
+        current = current or {}
         child = load_task_result(drive, task_id, strict=True) or {}
     except (OSError, ValueError, StoreError) as exc:
         raise _Retained("task_result_unreadable") from exc
     status = str(current.get("status") or "")
     if isinstance(current.get("owner_keep"), dict):
         raise _Retained("owner_keep")
-    if admission_rollback and not child and not current.get("started_at") \
-            and status not in {"running", "interrupted"}:
+    token = current.get("_admission_refusal_token")
+    refused = (status == "failed" and current.get("admission_outcome") == "never_admitted"
+               and isinstance(token, str) and bool(token.strip()) and stamp is not None)
+    if admission_rollback and not child and _rollback_without_launch(current) and (refused or status in {"", "scheduled"}):
         return {"task_id": task_id, "current": current, "plan": [], "rollback": True, "live": live,
+                "refusal_stamp": stamp if refused else None, "refusal_token": token if refused else None,
                 "basis": attempt_basis(current), "revision": custody_revision(current)}
     if status not in _SETTLED:
         raise _Retained("canonical_not_settled")  # only the DURABLE row settles; a projection is not custody
@@ -1271,7 +1297,9 @@ def _recheck_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Di
     if not complete:
         raise _Retained("unread_mailbox_unreadable")
     if prepared.get("rollback"):
-        if rows or current.get("started_at"):  # child result checked with the stamped SQLite census
+        if (rows or not _rollback_without_launch(current) or prepared["refusal_stamp"] is not None and (
+                current.get("admission_outcome") != "never_admitted"
+                or current.get("_admission_refusal_token") != prepared["refusal_token"])):
             raise _Retained("admission_rollback_evidence")
         return
     if (_owner_mail_fields(current, capture_owner_mail(canonical, task_id))
@@ -1333,74 +1361,6 @@ def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path,
         identity(_mailbox_path(drive, task_id)), str(__version__)], default=str))
 
 
-def layout_basis(parent: pathlib.Path, base: pathlib.Path, days: int) -> Dict[str, Any]:
-    """What can give a layout's lap work again, cheaply: the layout directory's identity (a drive
-    added or removed moves its mtime), the published drive arrivals (``DRIVE_ARRIVALS``: when the
-    directory moved together with them, the pass looks only at the drives published,
-    ``arrived_drives``; a directory moved without one is a change nobody published, walked whole),
-    the store's terminal-write counter (a task closing, or a closed task written again: the receipts
-    a retained verdict waits on ride row writes; when it moved, the pass looks only at the rows
-    written since, ``task_store.terminal_writes_since``), the server generation (one full lap per
-    boot), the retention setting and the release that judged the last lap. A drive younger than
-    retention is not here: its instant is kept beside the basis."""
-    from ouroboros import __version__
-    from ouroboros.maintenance_retirement import STARTUP
-    from ouroboros.store import TERMINAL_WRITES, open_store
-
-    try:
-        info = base.lstat()
-        directory: Any = [info.st_ino, info.st_mtime_ns]
-    except OSError as exc:
-        directory = type(exc).__name__
-    with open_store(parent, write=False) as txn:
-        terminal, startup, arrivals = txn.meta(TERMINAL_WRITES), txn.meta(STARTUP), txn.meta(DRIVE_ARRIVALS)
-    return json.loads(json.dumps({"directory": directory, "terminal": terminal, "startup": startup,
-                                  "arrivals": arrivals, "days": int(days), "release": str(__version__)}, default=str))
-
-
-def record_drive_arrival(canonical: pathlib.Path, base: pathlib.Path, task_id: str) -> bool:
-    """A drive creator's publication once its drive exists under the layout directory BASE: the
-    layout's next lap looks at this drive alone instead of walking the layout (``layout_basis``,
-    ``drive_pruning._prune_drives``). Best-effort, never the creator's failure and never its wait: a store
-    that is absent (a root nothing imported yet), busy, migrating, retired or foreign takes no row,
-    and the layout directory's moved mtime makes the next lap walk whole, as every lap did before the
-    publication existed. The write spends no acquisition budget: a missed publication costs one whole
-    walk, a wait would cost every task creation up to the store's. Returns whether it landed."""
-    from ouroboros.store import acquisition_budget, open_store, probe
-
-    tid = validate_task_id(task_id)
-    try:
-        if probe(canonical)[0] != "present":
-            return False
-        with acquisition_budget(0), open_store(canonical, write=True) as txn:
-            txn.set_meta(DRIVE_ARRIVALS, int(txn.meta(DRIVE_ARRIVALS) or 0) + 1)
-            txn.put_row(DRIVE_ARRIVALS, f"{base.name}/{tid}", {"layout": base.name, "task_id": tid})
-        return True
-    except (StoreError, OSError):  # StoreForeign (install_identity) is a StoreError
-        log.debug("the arrival of drive %s under %s was not published", tid, base.name, exc_info=True)
-        return False
-
-
-def arrived_drives(parent: pathlib.Path, base: pathlib.Path) -> List[str]:
-    """The drives published as arrived under BASE that no lap has looked at yet (``DRIVE_ARRIVALS`` rows,
-    O(drives created since the last lap); the lap that looks at them forgets them, ``forget_arrivals``).
-    Read after ``layout_basis``: a publication landing between the two reads is looked at now, and the
-    next lap, seeing its count alone moved, finds nothing left to look at."""
-    from ouroboros.store import open_store
-
-    with open_store(parent, write=False) as txn:
-        rows = txn.set_rows(DRIVE_ARRIVALS)
-    return sorted({str(facts["task_id"]) for facts in rows.values()
-                   if facts.get("layout") == base.name and facts.get("task_id")})
-
-
-def forget_arrivals(txn: Any, base_name: str, task_ids: List[str]) -> None:
-    """The lap looked at these published arrivals of the layout named BASE_NAME: their rows go, in the
-    transaction that records the lap's facts."""
-    for task_id in task_ids:
-        txn.delete_row(DRIVE_ARRIVALS, f"{base_name}/{task_id}")
-
-
 def rested_verdict(rested: Optional[Dict[str, Any]], parent: pathlib.Path, task_id: str, task_dir: pathlib.Path,
                    drive: pathlib.Path) -> Optional[Dict[str, Any]]:
     """A retained drive's durable verdict while nothing it was read from changed (``settlement_basis``):
@@ -1420,8 +1380,10 @@ def record_rest(rested: Optional[Dict[str, Any]], layout: str, parent: pathlib.P
     """Keep a retained drive's verdict; a removed, transiently retained or failed one owes another look."""
     if rested is None:
         return
+    from ouroboros.drive_use import HOLDS
+
     reason = str(outcome.get("reason") or "")
-    if outcome["status"] == "removed" or reason in TRANSIENT_RETENTIONS or reason.startswith("custody_error"):
+    if outcome["status"] == "removed" or reason in TRANSIENT_RETENTIONS or reason in HOLDS or reason.startswith("custody_error"):
         rested.pop(task_id, None)
     else:
         rested[task_id] = {"layout": layout, "reason": reason, "basis": settlement_basis(parent, task_id, task_dir, drive)}
@@ -1430,20 +1392,25 @@ def record_rest(rested: Optional[Dict[str, Any]], layout: str, parent: pathlib.P
 def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: Optional[LiveProbe],
                        guard: Optional[Guard] = None, stop: Optional[Callable[[], bool]] = None,
                        admission_rollback: bool = False, report: Optional[Dict[str, Any]] = None,
-                       owed: Any = None, adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       owed: Any = None, adopt_budget: Optional[Dict[str, Any]] = None,
+                       use: Any = None, related_cutoff: Optional[float] = None) -> Dict[str, Any]:
     """The one decision to delete one of TASK's own execution drives; see the module docstring.
 
     ``live(task_id)`` is the caller's supervisor probe (True live, False proven not live, None unknown); without one
     nothing is deleted. ``guard()`` is the supervisor's ownership interlock (its queue lock, yielding False once the
-    generation closed): the final census, probe and move happen inside it. ``stop()`` closes a maintenance generation
-    between phases. ``admission_rollback`` additionally lets a never-started task's drive go without a settled row.
+    generation closed): file census, addressed rechecks and rename under it; database prep and process reads off it.
+    ``stop()`` closes a maintenance generation between phases. ``admission_rollback`` excepts one never-started occupant.
     Returns ``{"status": "removed" | "retained", "reason", "published"}``. A prune ``report`` also gets a kept drive,
     the moved entry (``trash``) and step seconds (``under_q_sec``, ``move_phases_sec``, in the
     ``headless_task_drive_prune`` event, not the job row). ``owed``: the pass's one read
     of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
+    ``use`` is the pass's selection cache; ``related_cutoff`` still applies to the family's fresh end time.
     """
     canonical = pathlib.Path(canonical_root).resolve(strict=False)
     tid = validate_task_id(task_id)
+    from ouroboros.drive_use import (
+        DriveUse, PROCESS_PENDING, PROCESS_UNKNOWN, RELATED_ACTIVE, Use, execution_scope_witness, process_sources_changed,
+    )
     from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
 
     drive = pathlib.Path(drive).resolve(strict=False)
@@ -1475,13 +1442,23 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 canonical, drive) or ("kept_service_capture_owed" if owed_output_hold(canonical, base, owed=owed) else "")):
             raise _Retained(hold)
         occupants = _occupants(drive, tid)
-        prepared = [_prepare_occupant(canonical, drive, occupant, live=live, staging=staging,
-                                      admission_rollback=admission_rollback and occupant == tid, stop=closed,
-                                      adopt_budget=adopt_budget)
-                    for occupant in occupants]
+        selection = use or DriveUse(canonical, live, before_publish=True, stop=closed)
+
+        def prepare(occupant, *, rollback=False):
+            return _prepare_occupant(canonical, drive, occupant, live=live, staging=staging,
+                                     admission_rollback=rollback, stop=closed, adopt_budget=adopt_budget)
+
+        prepared = [prepare(tid, rollback=True)] if admission_rollback and occupants == [tid] else []
+        rollback = tid if prepared and prepared[0].get("rollback") else ""
+        if not rollback and (hold := selection.observe(drive, occupants).reason):
+            if hold == RELATED_ACTIVE:
+                _require_not_live(occupants, live)  # name a live occupant as such, not as its relative
+            raise _Retained(hold)
+        if not prepared:
+            prepared = [prepare(occupant) for occupant in occupants]
         if closed():
             raise _Retained("generation_closed")
-        _require_not_live([item["task_id"] for item in prepared], live)
+        _require_not_live(occupants, live)
         from ouroboros.tools.services import drive_service_logs_current, preserve_drive_service_logs
         with publication_fence(closed):
             logs = preserve_drive_service_logs(canonical, drive, occupants)
@@ -1496,19 +1473,24 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 outcome["published"] += _secure_occupant(canonical, drive, item, closed)
         if hold := "generation_closed" if closed() else source_lending_hold(canonical, drive):
             raise _Retained(hold)  # read again after Phase A's long work: Phase B only compares the copy records with it
-        # Phase A may have published custody onto the canonical row. Prepare the
-        # supervisor's signed ownership read AFTER that publication, outside its
-        # queue lock; Phase B still rejects any subsequent change or new owner.
-        _require_not_live([item["task_id"] for item in prepared], live)
-        # A late owner row only Phase A's publication custodied was not in the row the
-        # pre-secure settlement read (``_prepare_occupant``): settle again from the row
-        # as published, still at this not-live boundary, so a drive is never removed
-        # owing the receipt of words its turn left unanswered.
+        # Phase A may have secured a late owner row. Close its unanswered words before
+        # preparing any of the observations the move will carry into Q.
         for item in prepared:
             if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
                 raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
-
-        rollback = tid if any(item.get("rollback") for item in prepared) else ""
+        refusal = prepared[0].get("refusal_stamp") if rollback else None
+        probe = selection.for_move() if not rollback or refusal is not None else None
+        if probe is None:
+            proof = Use()
+        elif refusal is not None:
+            proof = probe.observe_refusal(drive, tid, refusal)
+        else:
+            proof = probe.observe(drive, occupants)
+        if proof.reason:
+            raise _Retained(proof.reason)
+        if related_cutoff is not None and proof.related and proof.ended > related_cutoff:
+            raise _Retained("canonical_changed")  # the next selection records the new retention instant
+        _require_not_live(occupants, live)  # latest single-use reads for the Phase B supervisor probe
         with contextlib.ExitStack() as phase_b:
             if closed():
                 raise _Retained("generation_closed")
@@ -1517,11 +1499,27 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 trash.parent.mkdir(parents=True, exist_ok=True)
             database = store_path(drive)
             census = partial(_store_occupants, drive, rollback_for=rollback)
-            stamp, stored, recheck_store = phase_b.enter_context(prepare_store_move(base, database, census, measure=measured))
+
+            def checked_census():
+                stored = census()
+                if probe is not None:
+                    try:
+                        witness = execution_scope_witness(drive, occupants)
+                    except StoreBusy:
+                        raise
+                    except (OSError, ValueError, TypeError, AttributeError, KeyError, StoreError) as exc:
+                        raise _Retained(PROCESS_UNKNOWN) from exc
+                    if witness != proof.execution_store:
+                        raise _Retained(PROCESS_PENDING)
+                return stored
+
+            stamp, stored, recheck_store = phase_b.enter_context(
+                prepare_store_move(base, database, checked_census, measure=measured))
             with measured("interlock_wait"):
                 allowed = phase_b.enter_context(guard() if guard is not None else contextlib.nullcontext(True))
             phase_b.callback(lambda: under_q.append(time.monotonic()))  # its last step ends as the guard is left
             under_q.append(time.monotonic())
+            phase_b.enter_context(acquisition_budget(0))
             if not allowed:
                 raise _Retained("generation_closed")
             # A store absent during preparation must still prove empty (legacy import and
@@ -1531,15 +1529,15 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             if hold := ("review_environment_held" if review_scratch_held(canonical, drive) else
                         "kept_service_capture_owed" if owed_output_hold(canonical, base) else ""):
                 raise _Retained(hold)
-            _require_not_live([item["task_id"] for item in prepared], live)
+            _require_not_live(occupants, live)
             under_q.append(time.monotonic())
             with contextlib.ExitStack() as stack:
-                for item in prepared:
-                    if not stack.enter_context(task_custody_lock(canonical, item["task_id"],
-                                                                 timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):
+                for member in sorted(set(occupants) | proof.frontier):
+                    timeout = _INTERLOCK_LOCK_TIMEOUT_SEC if member in occupants else 0
+                    if not stack.enter_context(task_custody_lock(canonical, member, timeout_sec=timeout)):
                         raise _Retained("custody_busy")
-                    if not stack.enter_context(task_mail_lock(canonical, item["task_id"],
-                                                              timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):
+                for occupant in occupants:
+                    if not stack.enter_context(task_mail_lock(canonical, occupant, timeout_sec=_INTERLOCK_LOCK_TIMEOUT_SEC)):
                         raise _Retained("mailbox_busy")
                 if hold := ("generation_closed" if closed() else source_lending_hold(canonical, drive, forget=True)):
                     raise _Retained(hold)  # closed while the locks were awaited, or lent by a Continue under its owner's lock: no move
@@ -1549,9 +1547,15 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 with measured("service_logs_recheck"):
                     if not drive_service_logs_current(drive, occupants, logs):
                         raise _Retained("service_logs_uncustodied")
+                if probe is not None:
+                    txn = stack.enter_context(open_store(canonical, write=True, wait_sec=0, barrier=True))
+                    if hold := probe.recheck(proof, txn):
+                        raise _Retained(hold)
                 with measured("store_stamp_recheck"):
                     if recheck_store() != stamp or (_identity(base), _identity(drive)) != drive_identity:
                         raise _Retained("drive_occupant_changed")
+                    if hold := process_sources_changed(proof.scopes):
+                        raise _Retained(hold)
                 if closed():
                     raise _Retained("generation_closed")
                 with measured("rename"):

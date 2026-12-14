@@ -9,21 +9,11 @@ from ouroboros import budget_pause, maintenance, maintenance_jobs, owner_pause, 
 from ouroboros.task_results import write_task_result
 from ouroboros.task_store import patch_document
 from tests._cases import case_folders
+from tests._store_shared import seed_old_task as _old_task
 
 
 def _task(txn, tid, **fields):
     txn.store_task({"task_id": tid, "status": "running", "_schema_version": 1, **fields})
-
-
-def _old_task(txn, tid, **fields):
-    document = {"task_id": tid, "status": "running", "_schema_version": 1, **fields}
-    columns = {key: value for key, value in store.typed_columns(document).items() if key not in hot.TASK_COLUMNS}
-    columns["root_task_id"] = document.get("root_task_id")
-    columns["write_seq"] = (txn.row(tid, "write_seq") or 0) + 1
-    txn.conn.execute("INSERT OR REPLACE INTO task_bodies VALUES (?,?)", (tid, store.encode_document(document)))
-    names = ("task_id", *columns)
-    txn.conn.execute(f"INSERT OR REPLACE INTO tasks ({','.join(names)}) VALUES ({','.join('?' * len(names))})",
-                     (tid, *columns.values()))
 
 
 def test_control_writers_publish_both_body_and_columns_or_neither(tmp_path, monkeypatch):

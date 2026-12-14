@@ -1,7 +1,7 @@
 """A tracked child's whole tree, not its root alone: what Panic and Stop now end and what a stop may call settled.
 
-Every tracked child is contained by measured identity. POSIX records, at publication, the group its new session
-leads (``shell_process._record_group``). Windows bears it into its own Job (``shell_process.contained_popen``):
+Every tracked child is contained by measured identity. On POSIX the birth records a retained session leader
+before publication; on Windows ``shell_process.contained_popen`` starts it in its own Job:
 created suspended, assigned to a Job that refuses breakaway, then resumed. MSYS2 ``spawn.cc``
 (``child_info_spawn::worker``) adds CREATE_BREAKAWAY_FROM_JOB whenever the immediate Job permits breakaway, and
 its exec ends the Windows process that started the next program, so a parent-chain walk (``taskkill /T``) cannot
@@ -29,17 +29,12 @@ from ouroboros import platform_layer
 from ouroboros.platform_layer import subprocess_new_group_kwargs
 from ouroboros.tools import shell_process
 from tests._shared import wait_test_child_stop
+from tests._tracked_process_fixtures import fake_tree_read as fake_tree_read  # historical fixture importers
 
 POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="a real sh tree and process groups; Windows has fakes below")
 # A retained POSIX leader handle (``_ouroboros_group_held``) exists only where contained_popen builds _RetainedPopen;
 # its group calls need os.killpg and os.WNOHANG, which Windows' os lacks. Windows children are Jobs: the cases below.
 POSIX_HANDLE = pytest.mark.skipif(os.name == "nt", reason="a retained POSIX leader handle; Windows tracked children are Jobs")
-
-
-def fake_tree_read(monkeypatch, proc, *, remains):
-    """A unit double's explicit containment measurement, independent of poll()."""
-    read = shell_process._tree_remains
-    monkeypatch.setattr(shell_process, "_tree_remains", lambda child, **kw: remains if child is proc else read(child, **kw))
 
 
 def _retire_stopped(proc):

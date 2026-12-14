@@ -55,7 +55,23 @@ test('at rest the flow is empty and the door stands alone; every phase up to Don
     assert.match(listing, /Checking for files to remove\. Nothing is removed\./);
     assert.match(listing, /data-free-stop[^>]*>Stop</);
     assert.doesNotMatch(listing, /type="checkbox"|data-free-go|data-free-measure/, 'no list of technical groups while it lists');
-    assert.doesNotMatch(listing, /·|bytes|so far/, 'the listing names objects and counts nothing: no running size, never zero');
+    assert.doesNotMatch(listing, /·|bytes|so far/, 'a listing without a known count invents no progress figures');
+});
+
+test('the current listing shows a real stage; only its own Stop holds the progress line', () => {
+    const current = { stage: 'working_copies', operation: 'current', plan: null, pool: null, done: 4, total: 24 };
+    const old = { operation: 'earlier', phase: 'listing', state: 'requested' };
+    assert.match(trayHtml(free('listing', { ...current, stop: old }), read()), /Checking worktrees · 4 of 24/);
+    const pending = trayHtml(free('listing', { ...current, stop: { ...old, operation: 'current' } }), read());
+    assert.match(pending, /Stopping the check[\s\S]*data-free-stop[^>]+aria-disabled="true"/);
+    assert.doesNotMatch(pending, /data-free-go|Check stopped/);
+    const unresolved = free('idle', { ...current, operation: null, stop: { ...old, operation: 'current', state: 'exit_unconfirmed' } });
+    const warning = /<p [^>]*data-tone="warn"[^>]*>The check may still be running after Stop\. Check again before removing anything\.<\/p>/;
+    assert.match(trayHtml(unresolved, read()), warning);
+    assert.doesNotMatch(trayHtml(unresolved, read()), /Stopping the check|Check stopped/);
+    const stopped = trayHtml({ ...unresolved, stop: { ...unresolved.stop, state: 'stopped' } }, read());
+    assert.match(stopped, /Check stopped/);
+    assert.doesNotMatch(stopped, /data-tone="warn"|The check may still be running/);
 });
 
 test('ready names the exact composition and its observed size, one Remove last, the details folded', () => {
@@ -335,6 +351,26 @@ test('what a screen reader hears of a result names a pending deletion without th
     assert.equal(spoken({ removed: 1587, deleting: 0 }), 'Removed 1,587 items.');
 });
 
+test('a run whose Stop could not confirm a read\'s exit says so first, beside what is gone and what stays, never as a clean stop', () => {
+    const stop = { operation: 'run-1', phase: 'running', state: 'exit_unconfirmed' };
+    const halted = free('stopped', { stop, groups: both(), run: run({ stopped: true, removed: 2, not_started: 7, deleting: 2, kept: [] }) });
+    const said = resultSentences(halted);
+    const warning = 'A cleanup command may still be running after Stop. Check what was removed before trying again.';
+    assert.deepEqual(said.problems, [warning]);
+    assert.equal(said.lead, 'Removed 2 items before Stop. 2 are still being deleted. 7 were not started and stay as they were.');
+    assert.equal(said.spoken, 'Removal ended; some items are still being deleted. 7 were not started and stay as they were.');
+    const html = trayHtml(halted, read());
+    assert.ok(html.indexOf('data-tone="warn"') < html.indexOf('Removed 2 items before Stop.'), 'the unconfirmed exit comes first');
+    assert.doesNotMatch(html, /then stopped|Nothing was removed/, 'neither a clean stop nor a listing\'s sentence for a run that removed items');
+    // Stop accepted after the last item: the run is done, what it removed stands, the exit is still said.
+    const after = resultSentences(free('done', { stop, run: run({ removed: 3, deleting: 0, kept: [] }) }));
+    assert.deepEqual([after.problems, after.lead], [[warning], 'Removed 3 items.']);
+    const unknown = resultSentences(free('stopped', { stop, run: run({ stopped: true, removed: 0, deleting: 0, kept: [] }) }));
+    assert.match(unknown.lead, /^No removals confirmed\./);
+    const clean = resultSentences(free('stopped', { stop: { ...stop, state: 'stopped' }, run: run({ stopped: true, removed: 2, not_started: 0, deleting: 0, kept: [] }) }));
+    assert.deepEqual([clean.problems, clean.lead], [[], 'Removed 2 items, then stopped.'], 'a confirmed Stop reads as before');
+});
+
 const LATER = 'When the count ends or is stopped, a new list can be checked.';
 
 test('a lost answer or a changed list beside a running count says what happened and leaves only its Stop, on every screen', () => {
@@ -503,6 +539,8 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'artifact_source_missing', 'canonical_changed', 'drive_occupant_changed', 'canonical_not_settled', 'post_work_open',
     'artifacts_not_terminal', 'child_drive_mismatch', 'task_live', 'liveness_unknown', 'owner_processes_live', 'owner_not_terminal',
     'task_not_terminal', 'parent_not_terminal', 'parent_decision_pending', 'parent_unreadable', 'not_proven_over',
+    'related_work_active', 'related_work_unreadable', 'continuation_pending', 'task_process_exit_unconfirmed',
+    'task_process_custody_unreadable', 'populated_gitlink',
     'custody_held', 'owner_paused', 'review_custody_active',
     'seat_checking', 'operation_live', 'review_environment_held', 'copy_source_in_use', 'copy_records_unreadable', 'copy_records_changed',
     'custody_busy', 'mailbox_busy', 'store_busy', 'record_busy',

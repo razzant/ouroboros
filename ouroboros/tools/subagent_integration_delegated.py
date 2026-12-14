@@ -26,7 +26,7 @@ from ouroboros.delegate_named_evidence import (
 from ouroboros.runtime_mode_policy import protected_paths_in
 from ouroboros.workspace_copies import protected_apply_refusal, protected_write_admitted
 from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
-from ouroboros.workspace_patch_rules import declared_capture_paths, format_patch_exclusions
+from ouroboros.workspace_patch_rules import declared_capture_paths, format_patch_exclusions, unapplied_file_rows
 from ouroboros.tools.patch_staging import (
     index_entries, sparse_absent, stage_applied, staged_postimage, staging_receipt, undo_applied,
 )
@@ -101,11 +101,12 @@ def _capture_failed_refusal(rid: str, cap_status: str, note: str, step: str = ""
 
 
 def _apply_acts_on(manifest: Dict[str, Any], baseline_sha: str) -> bool:
-    """A capture an apply would act on: changed files, or an empty result over a moved HEAD whose
-    commits the apply's release of the copy and its pins would discard (the projection's head_moved)."""
+    """A capture an apply would act on: applicable changes, or a copy with commits or separately saved files that
+    must be shown before the call disposes of it."""
     status, head = manifest.get("status"), str(manifest.get("current_head") or "")
     return status == ARTIFACT_STATUS_READY_WITH_CHANGES or (
-        status == ARTIFACT_STATUS_READY_NO_CHANGES and bool(head and baseline_sha) and head != baseline_sha)
+        status == ARTIFACT_STATUS_READY_NO_CHANGES
+        and (any(unapplied_file_rows(manifest)) or bool(head and baseline_sha and head != baseline_sha)))
 
 
 def prepared_capture_inspection(rid: str, decision: str, applies_changes: bool,
@@ -470,6 +471,7 @@ def _settle_writer_capture(drive: Any, entry: Any, block: Dict[str, Any], named:
     if not record or "file_baseline" in record or "untracked_baseline" in record:
         return block  # a copy made before this update keeps its checkout until disposition, as before
     if (block.get("status") == ARTIFACT_STATUS_READY_NO_CHANGES and not block.get("head_moved")
+            and not block.get("has_unapplied_file_outputs")
             and not block.get("file_outputs") and not block.get("returned_outputs") and not (named or {}).get("files")):
         recorded, note = _dispose_delegated(drive, entry, entry.snapshot_id, "the run changed nothing",
                                             custody.NO_CHANGES, True, disposed_by=entry.task_id, defer_cleanup=defer_cleanup)
@@ -520,6 +522,14 @@ def retain_investigation_evidence(drive: Any, entry: Any, block: Dict[str, Any],
         return {**shown, "note": "Investigation evidence: files under .review-evidence/ could not all be retained "
                                  f"({named['status']}), so the private copy {entry.execution_root} is kept and nothing "
                                  "named is lost. Nothing was applied."}
+    if block.get("has_unapplied_file_outputs"):
+        from ouroboros.workspace_file_outputs import verify_unapplied_file_artifacts
+
+        path = pathlib.Path(block["manifest_artifact"])
+        try:
+            verify_unapplied_file_artifacts(json.loads(path.read_bytes()), path.parent)
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            return {**shown, "note": f"Investigation recovery artifacts did not verify: {exc}. The private copy is kept."}
     receipt: Dict[str, Any] = {}
     if directory:
         from ouroboros.delegate_folder_results import before_discard
@@ -993,9 +1003,10 @@ def _integrate_git_capture(ctx, entry, decision, reason, manifest, cap_dir, orph
     snapshot_key = entry.snapshot_id or rid
     patch_path = cap_dir / "workspace.patch"
     orphan_note = f"(orphan of terminal task {orphan_of}) " if orphan_of else ""
-    from ouroboros.workspace_file_outputs import file_output_changes
+    from ouroboros.workspace_file_outputs import file_output_changes, verify_unapplied_file_artifacts
     try:
         file_changes = file_output_changes(manifest, cap_dir)
+        verify_unapplied_file_artifacts(manifest, cap_dir)
     except Exception as exc:
         return _capture_failed_refusal(rid, str(manifest.get("status") or ""), str(exc))
     touched = declared_capture_paths(manifest)

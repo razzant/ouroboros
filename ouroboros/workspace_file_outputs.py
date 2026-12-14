@@ -1,7 +1,7 @@
 """Verified file results beside workspace.patch; temporary preparation owns no state."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -17,8 +17,12 @@ from ouroboros import work_domain
 
 
 def _path(root, relative):
+    from ouroboros.confined_files import relative_parts
+    from ouroboros.platform_layer import IS_WINDOWS
+
     rel = PurePosixPath(relative)
-    if not relative or rel.is_absolute() or ".." in rel.parts or "\\" in relative:
+    if not relative or rel.is_absolute() or ".." in rel.parts or "\\" in relative or (
+            IS_WINDOWS and not relative_parts(relative)):
         raise ValueError(f"invalid file-result path: {relative!r}")
     path = Path(root) / relative
     try:  # a work target by its spelling (its links are the work domain's to resolve), any other resolved as before
@@ -46,6 +50,92 @@ def _side(path):
         raise ValueError(f"file-result path is not a file or symlink: {path}")
     return {"kind": "file", **(work_domain.measure(path) if work else stream_artifact_file(path)),
             "mode": stat.S_IMODE(mode)}
+
+
+UNAPPLIED_FILE_ARTIFACT = "workspace_unapplied_file"
+_BACKSLASH_REASON = "backslash in file-result path; not applied"
+
+
+def _unapplied_name(relative, digest):
+    key = sha256(relative.encode("utf-8", "surrogateescape") + b"\0" + bytes.fromhex(digest)).hexdigest()
+    return f"unapplied-{key}.bin"
+
+
+def _backslash_postimage(root, relative, artifact_dir=None):
+    """Read a literal source name, never a target. Only opaque names reach the artifact store."""
+    from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
+    from ouroboros.confined_files import confined_directory, native_name
+    from ouroboros.utils import file_identity
+
+    parts = relative.split("/")
+    if not all(map(native_name, parts)):
+        raise ValueError(f"invalid file-result source path: {relative!r}")
+    leaf = parts[-1]
+    try:
+        with ExitStack() as stack:
+            if spelling := work_domain.work_spelling(Path(root) / relative):
+                held, leaf = stack.enter_context(work_domain._confined_parent(spelling))
+            else:
+                held = stack.enter_context(confined_directory(root, parts[:-1]))
+            seen = os.stat(leaf, dir_fd=held.handle, follow_symlinks=False)
+            mode = stat.S_IMODE(seen.st_mode)
+            if stat.S_ISLNK(seen.st_mode):
+                link = os.readlink(leaf, dir_fd=held.handle)
+                if file_identity(os.stat(leaf, dir_fd=held.handle, follow_symlinks=False)) != file_identity(seen):
+                    raise OSError("file-result link changed while reading")
+                raw = os.fsencode(link)
+                return {"kind": "symlink", "link_target": link, "mode": mode,
+                        "size": len(raw), "sha256": sha256(raw).hexdigest()}
+            handle, opened = held.open_for_read(leaf)
+            with handle as source:
+                if file_identity(opened) != file_identity(seen):
+                    raise OSError("file-result source changed before reading")
+                measured = stream_artifact_file(source)
+                side = {"kind": "file", "mode": stat.S_IMODE(opened.st_mode), **measured}
+                if artifact_dir is not None:
+                    side["name"] = _unapplied_name(relative, side["sha256"])
+                    copy_artifact_file(source, artifact_dir / side["name"], expected=measured, mode=0o600)
+                if file_identity(os.stat(leaf, dir_fd=held.handle, follow_symlinks=False)) != file_identity(opened):
+                    raise OSError("file-result source changed while reading")
+                return side
+    except FileNotFoundError:
+        if artifact_dir is not None:
+            # The caller knows whether it observed a deletion or expected bytes.
+            raise
+        return None
+
+
+def retain_unapplied_file(root, relative, artifact_dir, *, present):
+    """Bind the omitted path to a recovery-only postimage. An expected file that vanished fails capture."""
+    try:
+        side = _backslash_postimage(root, relative, artifact_dir) if present else None
+    except (OSError, ValueError) as exc:
+        raise OSError(f"could not retain file result {relative!r}: {exc}") from exc
+    return {"path": relative, "reason": _BACKSLASH_REASON, "unapplied_postimage": side}
+
+
+def unapplied_file_artifacts(manifest):
+    """The opaque members named by the exclusion rows, never paths for staging or apply."""
+    from ouroboros.workspace_patch_rules import unapplied_file_rows
+
+    for row in unapplied_file_rows(manifest):
+        relative, side = row["path"], row["unapplied_postimage"]
+        _validate_side(side)
+        if side and side["kind"] == "file":
+            name = side.get("name")
+            if name != _unapplied_name(relative, side["sha256"]):
+                raise ValueError(f"invalid recovery artifact for {relative!r}")
+            yield {"kind": UNAPPLIED_FILE_ARTIFACT, "name": name, "size": side["size"], "sha256": side["sha256"]}
+
+
+def verify_unapplied_file_artifacts(manifest, artifact_dir):
+    """Verify the recovery bytes before an unversioned consumer can release the copy."""
+    from ouroboros.artifacts import stream_artifact_file
+    from ouroboros.confined_files import confined_directory
+
+    for artifact in unapplied_file_artifacts(manifest):
+        with confined_directory(artifact_dir) as held, held.open_for_read(artifact["name"])[0] as source:
+            stream_artifact_file(source, expected=artifact)
 
 
 def _git_side(root, base_ref, relative):
@@ -143,7 +233,8 @@ def changed_file_inputs(root, file_baseline, *, base_ref=None, received=()):
         copied = relative in file_baseline
         before = file_baseline[relative] if copied else _git_side(root, base_ref, relative)
         _validate_side(before)
-        if not _matches(_side(_path(root, relative)), before, exact_mode=copied):
+        after = _backslash_postimage(root, relative) if "\\" in relative else _side(_path(root, relative))
+        if not _matches(after, before, exact_mode=copied):
             changed.append(relative)
     return changed
 

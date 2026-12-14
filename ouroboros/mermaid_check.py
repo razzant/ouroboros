@@ -146,6 +146,7 @@ def run(request: dict, *, timeout_sec: float = _TIMEOUT_SEC) -> Optional[dict]:
     """The runner's answer to one request (``check.mjs`` documents both), or None when the check could not run (also
     when the open ``Session``'s deadline left it no time)."""
     from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
     from ouroboros.tools.shell_process import (CommandAdmissionClosed, _kill_process_group, contained_popen,
                                                retire_tracked, tracked_start)
     session = _SESSION.get()
@@ -162,17 +163,19 @@ def run(request: dict, *, timeout_sec: float = _TIMEOUT_SEC) -> Optional[dict]:
                 proc = publish(contained_popen(
                     subprocess.Popen, argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     env=env, **merge_hidden_kwargs(subprocess_new_group_kwargs())))
+            stop_by = None
             try:  # the folder outlives the child: it is removed only after the child has ended
                 out, err = proc.communicate(json.dumps(request).encode("utf-8"), timeout=timeout_sec)
             except subprocess.TimeoutExpired:
-                _kill_process_group(proc)
+                stop_by = time.monotonic() + 5
+                _kill_process_group(proc, deadline=stop_by)
                 try:
-                    proc.communicate(timeout=5)
+                    proc.communicate(timeout=seconds_left(stop_by))
                 except Exception:
                     pass
-                raise MermaidUnavailable(f"no answer within {timeout_sec:.0f}s; the check was stopped")
+                raise MermaidUnavailable(f"no answer within {timeout_sec:.0f}s")
             finally:
-                retire_tracked(proc)
+                retire_tracked(proc, deadline=stop_by)
         try:
             answer = json.loads(out.decode("utf-8"))
         except ValueError:
