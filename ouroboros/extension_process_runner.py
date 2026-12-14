@@ -564,9 +564,10 @@ def _child_process(
     }
     kwargs.update(subprocess_new_group_kwargs())
     kwargs = merge_hidden_kwargs(kwargs)
-    from ouroboros.tool_custody import external_handoff
+    from ouroboros.tool_custody import external_handoff, start_unborn
     confirmed = lambda: None
     proc = after_spawn = None
+    attempted = False
     try:
         # Staging can fail after writing private bytes (for example, a full disk).
         # The existing pre-spawn cleanup owns that partial file too.
@@ -574,13 +575,17 @@ def _child_process(
         from ouroboros.owner_pause import operation_start
         confirmed = external_handoff("extension_process")
         with tracked_start() as publish, operation_start():
+            attempted = True
             proc = contained_popen(subprocess.Popen, cmd, **kwargs)  # noqa: S603 - argv is host-constructed
             publish(proc)
     except BaseException as exc:
         if proc is not None:
             after_spawn = exc  # its publication or start gate failed: raised in the marked span below
         else:
-            confirmed()
+            if not attempted or start_unborn(exc, subprocess.Popen):
+                confirmed()  # refused before its Popen, or that Popen's proof nothing was born
+            elif getattr(exc, "process_not_started", None) is False:
+                _mark_child_spawned(exc)  # its creation boundary's word that it was born: owed and dispatched
             try:
                 input_path.unlink(missing_ok=True)
             except OSError:

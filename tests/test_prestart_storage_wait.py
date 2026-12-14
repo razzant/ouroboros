@@ -91,6 +91,10 @@ def lane(tmp_path, monkeypatch):
 
         put_nowait = put
 
+        def delivery_outstanding(self, delivery_id):
+            """Carrier words, keyed (task, handoff), are in ``world.events`` once put; other sends stay unobserved."""
+            return False if isinstance(delivery_id, tuple) else None
+
     bus = Bus()
     monkeypatch.setattr(queue_observation, "_sleep", sleep)
     monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: world.clock[0]))
@@ -177,7 +181,8 @@ def lane(tmp_path, monkeypatch):
 
         meta = workers.RUNNING["S"]
         job = {"worker": spare, "worker_id": spare.wid, "task_id": "S", "task": meta["task"], "attempt": 1,
-               "meta": meta, "exitcode": exitcode, "drive_root": str(root), "skip_respawn": True}
+               "meta": meta, "phase_generation": meta["phase_generation"],  # the handoff that died
+               "exitcode": exitcode, "drive_root": str(root), "skip_respawn": True}
         alive, spare.busy_task_id = spare.proc.is_alive, "S"  # the dead carrier's slot still names its task
         spare.proc.is_alive, spare.proc.exitcode = (lambda: False), exitcode
         start = len(world.events)

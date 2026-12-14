@@ -3,8 +3,7 @@
 A successful capture releases the cached retirement hold; a repeated start of a running launch changes nothing about
 its declaration; an owed declaration costs its readers only what is owed; a session scratch holding its outputs waits
 for the capture, whichever pass reaches it; a declaration or directory that cannot be read stops the retirement reading
-it, deleting nothing; a local launch is one row under the id its declaration names, on every platform (the Windows
-branch here is controlled: the platform flags are set, the processes are this host's)."""
+it, deleting nothing; a local launch is one row under the id its declaration names, including on native Windows."""
 import json
 import os
 import sys
@@ -309,53 +308,72 @@ def test_capturing_first_lets_the_same_scratch_release_at_once(tmp_path, monkeyp
     assert Path(registered_task_artifact(data, "task-1", "report.txt")["path"]).read_bytes() == REPORT
 
 
-def test_a_local_launch_is_one_row_under_its_declaration_id_on_the_windows_branch(tmp_path, monkeypatch):
-    """Controlled, not native: the platform flags say Windows while this host's real process and ledger stand in. The
-    durable marker still names one launch: one row, the id the declaration names, both custody records stopped."""
+def test_a_local_launch_is_one_row_under_its_declaration_id_and_stops_by_that_id(tmp_path, monkeypatch):
+    """The real start, Activity and Stop agree on one id, from two custody records on POSIX or one Job on Windows."""
+    from ouroboros.owned_shutdown import owned_records
+
     monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
     ctx, workspace = _executor_ctx(tmp_path, task_id="producer")
     (tmp_path / "system").mkdir(exist_ok=True)
     drive = tmp_path / "data"
-    go = tmp_path / "go"
-    started = json.loads(services._start_service(ctx, name="windowsy", cmd=[sys.executable, str(_writer(tmp_path)), str(go)],
-                                                 cwd=str(workspace), outputs=["report.txt"], keep_alive=True, readiness=READY))
-    assert started["executor"]["type"] == "local", started
-    record = workspace_executor._SERVICES["producer:windowsy"]
-    assert record.scope_marker and record.durable_record_path.exists()
-    pid = int(started["backend_pid"])
+    cmd = [sys.executable, "-c", f"import pathlib,time; pathlib.Path('report.txt').write_bytes({REPORT!r}); "
+                                 "print('READY', flush=True); time.sleep(60)"]
+    try:
+        started = json.loads(services._start_service(ctx, name="writer", cmd=cmd, cwd=str(workspace),
+                                                    outputs=["report.txt"], keep_alive=True, readiness=READY))
+        assert started["executor"]["type"] == "local" and started["ready"], started
+        record = workspace_executor._SERVICES[started["service_id"]]
+        proc, path = record.local_proc, record.durable_record_path
+        launch_id = started["launch_id"]
+        (service,) = _kept_view(drive)["services"]
+        assert service["launch_id"] == launch_id and launch_id.startswith("launch-")
+        assert (service["backend"], service["state"], service["pid"]) == ("local_executor", "running", proc.pid)
+        declaration = declaration_path(drive, "producer", launch_id)
+        assert declaration.is_file() and proc.poll() is None
+        if sys.platform == "win32":
+            from ouroboros.platform_process_target import held_launch
+
+            assert path is None and held_launch(launch_id) is proc and proc._launch_job.members() > 0
+            assert [(entry["kind"], entry["record_id"]) for entry in owned_records(drive)] == [("supervised", launch_id)]
+        else:
+            assert path is not None and path.is_file()
+            assert workspace_executor._recorded_launch(workspace_executor._load_process_record(path))
+        receipt = stop_kept_service(drive, launch_id, reason="stop by Activity id", actor="owner:test")
+        assert receipt["launch_id"] == launch_id and receipt["outcome"] == "stopped" and receipt["ok"], receipt
+        assert proc.poll() is not None, "Stop must prove exit before returning; this child has no request to exit itself"
+        assert _kept_view(drive)["services"] == [] and not declaration.exists()
+        assert Path(registered_task_artifact(drive, "producer", "report.txt")["path"]).read_bytes() == REPORT
+        if sys.platform == "win32":
+            assert proc._launch_job.settled
+        else:
+            assert not path.exists(), "the POSIX executor record was retired too"
+    finally:
+        services._stop_service(ctx, name="writer")
+
+
+def test_windows_activity_stop_keeps_legacy_launch_without_job_proof(tmp_path, monkeypatch):
+    """A legacy executor-only record still lists its launch, but a Stop must not treat its PID as a Job."""
+    launch_id, pid = "launch-" + "d" * 32, 2**31 - 1  # no OS process represents this fixture
     monkeypatch.setattr(workspace_executor, "IS_WINDOWS", True)
     monkeypatch.setattr(process_custody, "IS_WINDOWS", True)
-    # Windows keeps no zombie: a terminated process reads as exited at once, without anyone reaping it. POSIX keeps
-    # this unreaped child as one, which the stop counts as ended while the Windows branch's fresh read after it
-    # (``launch_custody.unsettled_selection``: ``pid_is_alive``) still sees it. A reaper thread racing that read loses
-    # on a busy host (#3495), so every presence read of this child reaps it first: a live child is untouched.
-    real_gone = platform_layer.pid_provably_gone
+    monkeypatch.setattr(workspace_executor, "_process_command_sha256", lambda _: "")
 
-    def gone_as_on_windows(candidate):
-        if int(candidate) == pid:
-            record.local_proc.poll()
-        return real_gone(candidate)
+    def cannot_signal(*_args, **_kwargs):
+        pytest.fail("a durable service row without a Job grants no native signal")
 
-    monkeypatch.setattr(platform_layer, "pid_provably_gone", gone_as_on_windows)
-    try:
-        assert not workspace_executor._recorded_launch(workspace_executor._load_process_record(record.durable_record_path))
-        view = _kept_view(drive)
-        (service,) = view["services"]  # never a second row under the executor record's service-<hex> id
-        launch_id = service["launch_id"]
-        assert launch_id.startswith("launch-") and service["backend"] == "local_executor", service
-        assert declaration_path(drive, "producer", launch_id).exists(), "the declaration names the same launch"
-        receipt = stop_kept_service(drive, launch_id, reason="windows branch stop", actor="owner:test")
-        assert receipt["outcome"] == "stopped", receipt
-        assert not record.durable_record_path.exists(), "the executor record's stop still ran"
-        from ouroboros.platform_layer import pid_is_alive
-
-        assert not pid_is_alive(pid), "its process ended"
-    finally:
-        monkeypatch.setattr(platform_layer, "pid_provably_gone", real_gone)
-        monkeypatch.setattr(workspace_executor, "IS_WINDOWS", False)
-        monkeypatch.setattr(process_custody, "IS_WINDOWS", False)
-        services._stop_service(ctx, name="windowsy")
-        _end(pid, "")
+    monkeypatch.setattr(workspace_executor, "_kill_host_pid", cannot_signal)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", cannot_signal)
+    monkeypatch.setattr(platform_layer, "kill_process_group_id", cannot_signal)
+    path = workspace_executor._register_process(tmp_path, {
+        "record_type": "service", "executor_type": "local", "service_id": "producer:legacy", "task_id": "producer",
+        "name": "legacy", "host_pid": pid, "keep_alive": True, "scope_marker": "OURO_LAUNCH_SCOPE_" + "d" * 32,
+    })
+    (service,) = _kept_view(tmp_path)["services"]
+    assert service["launch_id"] == launch_id and service["state"] == "unknown"
+    receipt = stop_kept_service(tmp_path, launch_id, reason="no Job here", actor="owner:test")
+    assert receipt["outcome"] == "not_confirmed" and not receipt["ok"], receipt
+    assert receipt["outputs"]["state"] == "not_attempted"
+    assert path.exists() and [row["launch_id"] for row in _kept_view(tmp_path)["services"]] == [launch_id]
 
 
 def test_unreadable_owed_declaration_does_not_release_its_producers_scratch(tmp_path, monkeypatch):

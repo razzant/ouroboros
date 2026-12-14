@@ -22,6 +22,42 @@ from supervisor import worker_process
 from tests._shared import stop_socket_sharer, wait_test_child_stop
 
 
+pytestmark = pytest.mark.usefixtures("isolated_worker_job_registries")
+
+
+def _join_fixture_backstop(proc):
+    backstop = getattr(proc, "_ouroboros_stop_backstop", None)
+    # Let this worker's real request finish before pytest restores its isolated Job registries.
+    # Safe_test and the suite timeout own a stuck test; restoring the latch beneath a live timer is unsafe.
+    if backstop is not None and backstop.ident is not None:
+        backstop.join()
+
+
+def _close_fixture_worker(proc):
+    """Release only this spawn's exact handles; a Job's unconfirmed end is still a failure."""
+    _join_fixture_backstop(proc)
+    try:
+        job = vars(proc).get("_ouroboros_worker_job")
+        if job is not None and not job.settled:
+            from ouroboros import platform_process_target as jobs
+
+            handle = job._handle  # this fixture created it; never reopen a process by number
+            try:
+                job.request()
+                assert job.settle(5), "the test's worker Job exit was unconfirmed"
+            finally:
+                if not job.settled:
+                    job._close()  # failed proof: still release this fixture's own Job and member handles
+                if jobs._PANIC:  # settle/_close leaves this native handle to process exit in a real Panic
+                    assert not (error := platform.close_job(handle)), error
+    finally:
+        if proc.is_alive():
+            proc.kill()
+        proc.join(timeout=5)
+        worker_process.close_worker_stop_channel(proc)
+        assert proc._ouroboros_stop_socket.fileno() == -1 and not proc.is_alive()
+        proc.close()
+
 
 def _faulted_entry(mode, incoming, outgoing, repo_dir, drive_root, session_id, stop_socket, transport_no_proxy=None):
     from ouroboros import process_custody, utils
@@ -170,6 +206,10 @@ def _assert_frozen_child_stop(verdict, diagnose, **context):
     assert stopped, trace
 
 
+_KEPT_WHILE = ("import os, sys, time\ndeadline = time.monotonic() + 60\n"
+               "while os.path.exists(sys.argv[1]) and time.monotonic() < deadline:\n    time.sleep(.05)")
+
+
 def _ordinary_close_entry(wid, incoming, outgoing, repo_dir, drive_root, session_id, stop_socket,
                           transport_no_proxy=None):
     import subprocess
@@ -178,8 +218,10 @@ def _ordinary_close_entry(wid, incoming, outgoing, repo_dir, drive_root, session
     from ouroboros import claudexor_daemon, process_custody
 
     platform.create_new_session()
-    daemon = claudexor_daemon.OwnedClaudexorDaemon()
-    daemon._proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+    daemon = claudexor_daemon.OwnedClaudexorDaemon()  # its own child in its own group: only Panic's callback ends it
+    keep = pathlib.Path(drive_root) / "ordinary-child.keep"  # it runs while this file exists, never past a minute
+    keep.touch()
+    daemon._proc = subprocess.Popen([sys.executable, "-c", _KEPT_WHILE, str(keep)],
                                     **platform.subprocess_new_group_kwargs())
     process_custody.start_parent_lifeline(stop_socket=stop_socket,
                                         before_exit=lambda: daemon.panic_stop(request_only=True), poll_sec=.05)
@@ -208,16 +250,13 @@ def test_native_worker_stop_does_not_require_lifeline_or_callback(tmp_path, monk
         assert not proc.is_alive(), receipt
         assert time.monotonic() - start < 3
         if mode in {"startup_log", "no_lifeline", "suspended"}:
+            _join_fixture_backstop(proc)  # the native process can signal before its requester writes the receipt
             assert receipt["native_request"]["requested"]
             if os.name != "nt":
                 assert proc.exitcode == -signal.SIGKILL
     finally:
         try:
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=5)
-            worker_process.close_worker_stop_channel(proc)
-            assert proc._ouroboros_stop_socket.fileno() == -1
+            _close_fixture_worker(proc)
         finally:  # a failed cleanup assertion must not leak the queues or the socket sharer
             for queue in (incoming, outgoing):
                 queue.close()
@@ -277,19 +316,19 @@ def test_supported_command_is_stopped_even_when_another_owner_fails(tmp_path, mo
                                 if trace_parent is not None else {"platform": "windows"}),
             mode=mode, receipt=receipt, worker_exit=proc.exitcode, published=seen)
     finally:
-        if proc.is_alive():
-            proc.kill()
-            proc.join(timeout=5)
-        child_pid = seen.get("pid", 0)  # the marker's own pid, even when its ACK never came
-        if child_pid and platform.pid_is_alive(child_pid) and not pid_is_zombie(child_pid):
-            platform.force_kill_pid(child_pid)  # only the continuously observed fixture child
-        worker_process.close_worker_stop_channel(proc)
-        if trace_parent is not None:
-            trace_parent.close()
-        for queue in (incoming, outgoing):
-            queue.close()
-            queue.cancel_join_thread()
-        stop_socket_sharer()
+        try:
+            _close_fixture_worker(proc)
+        finally:
+            if trace_parent is not None:
+                trace_parent.close()
+                # POSIX's command is in its own group; Windows ends it through the owned Job above.
+                child_pid = seen.get("pid", 0)
+                if child_pid and platform.pid_is_alive(child_pid) and not pid_is_zombie(child_pid):
+                    platform.force_kill_pid(child_pid)  # existing continuously observed POSIX fixture child
+            for queue in (incoming, outgoing):
+                queue.close()
+                queue.cancel_join_thread()
+            stop_socket_sharer()
 
 
 def test_child_death_during_diagnostics_cannot_pass_the_frozen_verdict(capsys):
@@ -460,6 +499,13 @@ def test_hung_server_owner_callback_cannot_skip_native_worker_request(tmp_path, 
 
 
 def test_ordinary_stop_channel_retirement_does_not_panic_owned_daemon(tmp_path, monkeypatch):
+    """An ordinary close of the stop channel is not Panic: the worker exits and the child it started in its own group
+    (where a POSIX worker's owned engine runs) lives on. A gated Windows worker's own Job holds every child it started,
+    that one too, so its slot retires only once the pool's stop of that Job has settled it (``stop_worker_job``, then
+    ``join_worker``). The owned engine there is its server's (``worker_starts``): a stand-in this server started,
+    outside that Job, outlives the Job's settlement and the slot's retirement. Each ends through its own handle."""
+    import subprocess
+
     from supervisor import worker_pool_lifecycle, workers
 
     monkeypatch.setattr(worker_process, "worker_main", _ordinary_close_entry)
@@ -469,33 +515,46 @@ def test_ordinary_stop_channel_retirement_does_not_panic_owned_daemon(tmp_path, 
     proc = worker_process.spawn_worker_process(ctx, 0, incoming, outgoing, tmp_path, tmp_path)
     slot = SimpleNamespace(proc=proc, in_q=incoming)
     monkeypatch.setattr(workers, "WORKERS", {0: slot})
-    daemon_pid, daemon_birth = 0, ""
+    child, child_birth, served = 0, "", None
     try:
-        daemon_pid = outgoing.get(timeout=20)
-        daemon_birth = platform.process_start_time(daemon_pid)  # pinned while its owner still runs
-        assert daemon_birth
+        served = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                  **platform.subprocess_new_group_kwargs())  # the server's own: in no worker's Job
+        child = outgoing.get(timeout=20)
+        child_birth = platform.process_start_time(child)  # pinned while its owner still runs: read, never signalled
+        assert child_birth
         worker_process.close_worker_stop_channel(proc)  # EOF is not the explicit Panic byte
         proc.join(timeout=3)
         assert not proc.is_alive()
-        assert platform.pid_is_alive(daemon_pid) and not pid_is_zombie(daemon_pid)
+        assert platform.pid_is_alive(child) and not pid_is_zombie(child), "an ordinary close runs no Panic callback"
+        if (job := vars(proc).get("_ouroboros_worker_job")) is not None:
+            assert not worker_pool_lifecycle.retire_worker(0, slot)
+            assert worker_pool_lifecycle.stop_worker_job(proc)
+            worker_pool_lifecycle.join_worker(proc, 5)
+            assert job.settled and not platform.pid_is_alive(child), "the worker's own child ends with its Job"
+            assert served.poll() is None, "the server's own process outlives the worker's Job"
         assert worker_pool_lifecycle.retire_worker(0, slot)
         assert proc._ouroboros_stop_socket.fileno() == -1 and not workers.WORKERS
+        assert served.poll() is None, "and that slot's retirement"
     finally:
         try:
             if proc.is_alive():
                 proc.kill()
                 proc.join(timeout=5)
-            if (daemon_birth and platform.pid_is_alive(daemon_pid) and not pid_is_zombie(daemon_pid)
-                    and platform.process_start_time(daemon_pid) == daemon_birth):
-                platform.force_kill_pid(daemon_pid)  # the fixture's own daemon: its PID AND its birth
-                deadline = time.monotonic() + 3
-                while (platform.pid_is_alive(daemon_pid) and not pid_is_zombie(daemon_pid)
-                       and time.monotonic() < deadline):
-                    time.sleep(.01)
-                assert not platform.pid_is_alive(daemon_pid) or pid_is_zombie(daemon_pid)
+            (tmp_path / "ordinary-child.keep").unlink(missing_ok=True)  # the worker's child then ends by itself
+            if served is not None:  # the server's stand-in, through its own handle
+                served.kill()
+                served.wait(timeout=5)
+            deadline = time.monotonic() + 3
+            while (child_birth and platform.pid_is_alive(child) and not pid_is_zombie(child)
+                   and platform.process_start_time(child) == child_birth and time.monotonic() < deadline):
+                time.sleep(.01)
+            assert not (child_birth and platform.pid_is_alive(child) and not pid_is_zombie(child)
+                        and platform.process_start_time(child) == child_birth), "the worker's child ended"
         finally:  # a failed death proof must not leak the stop channel, queues or socket sharer
-            worker_process.close_worker_stop_channel(proc)
-            for queue in (incoming, outgoing):
-                queue.close()
-                queue.cancel_join_thread()
-            stop_socket_sharer()
+            try:
+                _close_fixture_worker(proc)
+            finally:
+                for queue in (incoming, outgoing):
+                    queue.close()
+                    queue.cancel_join_thread()
+                stop_socket_sharer()

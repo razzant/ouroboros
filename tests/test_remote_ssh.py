@@ -54,7 +54,7 @@ def test_old_work_reaches_no_other_principal_whatever_its_store(monkeypatch):
                              close=lambda: closed.append(True))
     monkeypatch.setattr(remote_engines, "engine_connection",
                         lambda name, **kw: {"name": name, "ssh_host": "u@h", "engine_home": "/e"})
-    monkeypatch.setattr(remote_engines, "gateway", lambda name, **kw: client)
+    monkeypatch.setattr(remote_engines, "_gateway", lambda row, **kw: client)
     with pytest.raises(ClaudexorUnavailable) as refused:
         remote_engines.bound_gateway(REF)
     assert refused.value.code == "remote_engine_changed" and closed == [True]
@@ -96,7 +96,8 @@ def _gateways(monkeypatch, answers):
     return made
 
 
-def test_only_an_attaching_handshake_renews_and_its_retry_shares_one_deadline(monkeypatch):
+@pytest.mark.parametrize("budget", [{"end": 110.0}, {"timeout_sec": 10.0}], ids=["absolute", "legacy"])
+def test_only_an_attaching_handshake_renews_and_its_retry_shares_one_deadline(monkeypatch, budget):
     clock, renewals = [100.0], []
     monkeypatch.setattr(remote_ssh, "time", SimpleNamespace(monotonic=lambda: clock[0]))
 
@@ -107,14 +108,15 @@ def test_only_an_attaching_handshake_renews_and_its_retry_shares_one_deadline(mo
 
     monkeypatch.setattr(remote_ssh, "renew_forward", renew)
     made = _gateways(monkeypatch, {1: _left()})
-    assert remote_ssh.handshaken(ROW, GEN, 10, True) is made[1] and renewals == [(GEN, 110.0)]
+    assert remote_ssh.handshaken(ROW, GEN, renew=True, **budget) is made[1] and renewals == [(GEN, 110.0)]
     assert [gateway.asked for gateway in made] == [[{"timeout_sec": 10.0}], [{"timeout_sec": 6.0}]] and made[0].closed
-    clock[0] = 100.0
-    monkeypatch.setattr(remote_ssh, "renew_forward", lambda row, failed, end: clock.__setitem__(0, end + 1) or RENEWED)
-    made = _gateways(monkeypatch, {1: _left()})
-    with pytest.raises(ClaudexorUnavailable) as expired:
-        remote_ssh.handshaken(ROW, GEN, 10, True)
-    assert expired.value.code == "poll_wall_timeout" and made[1].asked == [] and all(g.closed for g in made)
+    for renewal in (None, RENEWED):
+        clock[0] = 100.0
+        monkeypatch.setattr(remote_ssh, "renew_forward", lambda row, failed, end: clock.__setitem__(0, end + 1) or renewal)
+        made = _gateways(monkeypatch, {1: _left()})
+        with pytest.raises(ClaudexorUnavailable) as expired:
+            remote_ssh.handshaken(ROW, GEN, renew=True, **budget)
+        assert expired.value.code == "poll_wall_timeout" and len(made) == 1 and made[0].closed
     monkeypatch.setattr(remote_ssh, "renew_forward", lambda *args: pytest.fail("no renewal was due"))
     for failure, renew_flag in ((_left(), False), (_left(reason="observation_read_timeout"), True),
                                 (_left("http_500", 500, ""), True), (_left("protocol_incompatible", 0, ""), True)):
@@ -136,6 +138,63 @@ def test_a_gateway_lets_every_attaching_caller_renew_bounded_or_not_and_never_a_
     with pytest.raises(ClaudexorUnavailable) as kept:
         remote_engines.gateway("vps", new_work=False, attach=False)
     assert kept.value.code == "daemon_unreachable" and len(renewals) == 2
+
+
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("case", ["renew", "spent-in-attach", "late-handshake", "unbounded", "infinite"])
+def test_gateway_shares_one_deadline_across_cold_attach_handshake_and_renewal(monkeypatch, bound, case):
+    from ouroboros.llm_claudexor import metadata_gateway
+
+    clock, tunnels, renewals = [100.0], [], []
+    monkeypatch.setattr(remote_ssh, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def connection(*args, **kwargs):
+        clock[0] += 0.25
+        return dict(ROW)
+
+    def tunnel(name, *, deadline, binding, **kwargs):
+        tunnels.append((deadline, binding))
+        clock[0] += 4 if case == "spent-in-attach" else 0.75
+        return dict(GEN)
+
+    def renew(row, failed, end):
+        renewals.append(end)
+        clock[0] += 1
+        return dict(RENEWED)
+
+    monkeypatch.setattr(remote_engines, "engine_connection", connection)
+    monkeypatch.setattr(remote_engines, "tunnel", tunnel)
+    monkeypatch.setattr(remote_engines, "admit_new_work", lambda *a, **kw: None)
+    monkeypatch.setattr(remote_ssh, "renew_forward", renew)
+    made = _gateways(monkeypatch, {} if case == "late-handshake" else {1: _left()})
+    fake = remote_engines.RemoteEngineGateway
+
+    def handshake(self, **kwargs):
+        self.asked.append(kwargs["timeout_sec"])
+        if case == "late-handshake":
+            clock[0] = 104.0  # even a successful but late physical answer returns no client
+        elif self.tunnel["port"] == 1:
+            raise _left()
+        self.engine_ref = dict(REF)
+
+    monkeypatch.setattr(fake, "handshake", handshake)
+    timeout = {"unbounded": None, "infinite": float("inf")}.get(case, 3.0)
+    call = (lambda: remote_engines.bound_gateway(REF, timeout_sec=timeout)) if bound else (
+        lambda: metadata_gateway("vps", timeout_sec=timeout))
+    end = None if case in {"unbounded", "infinite"} else 103.0
+    if case in {"spent-in-attach", "late-handshake"}:
+        with pytest.raises(ClaudexorUnavailable) as refused:
+            call()
+        assert refused.value.code == "poll_wall_timeout" and not renewals
+        if case == "late-handshake":
+            assert len(made) == 1 and made[0].closed and made[0].asked == [2.0]
+        else:
+            assert not made
+    else:
+        assert call() is made[1] and made[0].closed
+        assert renewals == [end]
+        assert [client.asked for client in made] == ([[None], [None]] if end is None else [[2.0], [1.0]])
+    assert tunnels == [(end, (ROW["ssh_host"], ROW["engine_home"]))]
 
 
 def _session(root, monkeypatch, *, port=9001, token="new-token", principal="", store="s1", refuse=(),
@@ -198,8 +257,9 @@ def test_a_forward_is_renewed_only_when_the_live_session_reads_a_rotated_descrip
     assert remote_ssh.renew_forward(ROW, before) is None and asked == [] and live["vps"] == before
     live, asked, folder = _session(tmp_path / "rotated", monkeypatch)
     assert remote_ssh.renew_forward(ROW, {**GEN, "port": 3}) == live["vps"] and asked == []  # another generation
-    assert remote_ssh.renew_forward(ROW, dict(live["vps"]), end=remote_ssh.time.monotonic() - 1) is None
-    assert asked == []  # a spent deadline asks nothing
+    before = dict(live["vps"])
+    assert remote_ssh.renew_forward(ROW, before, end=remote_ssh.time.monotonic() - 1) is None
+    assert asked == [] and live["vps"] == before and sorted(p.name for p in folder.iterdir()) == ["token"]
     renewed = remote_ssh.renew_forward(ROW, dict(live["vps"]))
     assert asked == [("forward", NEW), ("cancel", OLD)] and renewed == live["vps"]
     assert (renewed["port"], renewed["remote_port"], renewed["renewed_at"] != "") == (5, 9001, True)

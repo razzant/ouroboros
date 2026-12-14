@@ -460,7 +460,7 @@ def _project_park(root, task, marker, row, grant_id, unsettled, point):
             changed = mismatch
             raise BudgetPauseSuperseded("park superseded")
         current_limit = current.get("resource_limit") or {}
-        if hold := hold_fact(task):
+        if hold := hold_fact(task) or marker.get("refusal"):
             limit = {"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
                      "resume_policy": "explicit_selection_same_seam", **hold}
             if current.get("status") == STATUS_SCHEDULED and current_limit == limit:
@@ -625,14 +625,14 @@ def _park_event(task, marker, row, ticket, confirmed, superseded):
         "task_type": task.get("type"), "pause_source": ticket["source"], "park_grant_id": ticket["grant_id"],
         "park_state": STATE_PAUSED if confirmed else STATE_PAUSING,
         **({"pause_reason": str(row["reason"])} if row.get("reason") in {"owner", "authority", "sleep"} else {}),
-        **{key: value for key, value in marker.items() if key != "checkpoint"},
+        **{key: value for key, value in marker.items() if key not in ("checkpoint", "refusal")},
         "pause_id": marker["checkpoint"]["pause_id"],
         "external_runs": [{k: run.get(k) for k in ("run_id", "state", "stop_outcome")}
                           for run in ((row.get("external_runs") or {}).get("runs") or []) if isinstance(run, dict)],
     }
     if superseded:
         event.update(type="budget_pause_park_superseded", park_state=superseded)
-    elif hold := hold_fact(task):
+    elif hold := hold_fact(task) or marker.get("refusal"):
         event.update(status="budget_hold", auto_resume=False,
                      hold_reason=hold.get("reason"), resume_policy="explicit_selection_same_seam")
     event["event_id"] = f"{_prior_event_id(event, ticket['grant_id'])}:{ticket['source']}"

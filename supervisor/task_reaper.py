@@ -109,25 +109,31 @@ def reaper_loop() -> None:
                 with _queue_lock:
                     if not job.pop("_replaying", None):
                         _deferred_reap_jobs.append(job)
-                log.warning("Reaper custody pending for task %s, worker %s: %s", job.get("task_id"), job.get("worker_id"), exc,
-                            exc_info=not isinstance(exc, TerminalFileRecoveryPending))
+                (log.debug if getattr(exc, "quiet", False) else log.warning)(
+                    "Reaper custody pending for task %s, worker %s: %s", job.get("task_id"), job.get("worker_id"), exc,
+                    exc_info=not isinstance(exc, TerminalFileRecoveryPending))
                 continue
             log.error("Reaper failed for task %s", (job or {}).get("task_id"), exc_info=True)
             # Self-heal: an escape BEFORE the guarded teardown (top-of-function imports/extraction)
             # must not strand the slot at reaping=True (the crash detector skips reaping slots, so it
-            # stays unrecoverable until restart). Clear reaping as step 5 does; never respawn: an early
-            # escape may have left the original worker alive.
+            # stays unrecoverable until restart). Clear reaping as step 5 does, and the task a timeout's
+            # slot still names; never respawn: an early escape may have left the original worker alive.
+            # A gated Job still unproven (``settling``) keeps that slot and its task, as a wedge does.
             try:
                 from supervisor import workers as _w_mod
                 from supervisor.queue import _queue_lock as _ql
+                from supervisor.worker_pool_lifecycle import settling
 
                 _wid_raw = (job or {}).get("worker_id")
                 if _wid_raw is not None:
                     with _ql:
                         _w = _w_mod.WORKERS.get(int(_wid_raw))
-                        expected = (job or {}).get("worker")
-                        if _w is not None and (expected is None or _w is expected):
+                        expected, row = (job or {}).get("worker"), (job or {}).get("meta")
+                        bound = isinstance(row, dict) and getattr(_w, "detached_row", None) is row
+                        if _w is not None and (expected is None or _w is expected) and not (bound and settling(_w)):
                             _w.reaping = False
+                            if bound:
+                                _w.busy_task_id, _w.detached_row = None, None
             except Exception:
                 log.debug("Reaper: self-heal reaping-clear failed", exc_info=True)
         finally:
@@ -333,35 +339,35 @@ def _kill_and_confirm_worker_dead(proc: Any, worker_id: int, task_id: str) -> bo
     dead. The Variant-A invariant gates the terminal write on the original being dead, so a
     final hard kill is attempted if the first did not confirm death, and an is_alive() that raises is
     treated as still-alive (fail-closed) — the caller then holds the slot (``_hold_wedged_worker``)."""
-    try:
-        from supervisor.worker_pool_lifecycle import kill_worker_tree
+    from supervisor.worker_pool_lifecycle import join_worker, kill_worker_tree, stop_worker_job, worker_exited
 
+    try:
         # Spare deliberately-kept services so a timeout kill leaves verifier-facing services alive;
         # they reparent to init and the custody reaper governs them (daemon roots are always spared).
         if proc is not None:
             if getattr(proc, "pid", None):
-                kill_worker_tree(proc.pid, keep_services=True)
+                stop_worker_job(proc) or kill_worker_tree(proc.pid, keep_services=True)
             elif proc.is_alive():
                 proc.terminate()
-            proc.join(timeout=5)
-            if proc.is_alive() and getattr(proc, "pid", None):
-                kill_worker_tree(proc.pid, keep_services=True)
-                proc.join(timeout=2)
+            join_worker(proc, 5)
+            if not worker_exited(proc) and getattr(proc, "pid", None):
+                stop_worker_job(proc) or kill_worker_tree(proc.pid, keep_services=True)
+                join_worker(proc, 2)
     except Exception:
         log.warning("Reaper: failed to terminate worker %d for task %s", worker_id, task_id, exc_info=True)
 
     if proc is None:
         return True
     try:
-        if not proc.is_alive():
+        if worker_exited(proc):
             return True
     except Exception:
         return False  # cannot confirm -> fail closed (treat as still alive)
     try:
         if getattr(proc, "pid", None):
-            kill_worker_tree(proc.pid, keep_services=True)
-        proc.join(timeout=2)
-        return not proc.is_alive()
+            stop_worker_job(proc) or kill_worker_tree(proc.pid, keep_services=True)
+        join_worker(proc, 2)
+        return worker_exited(proc)
     except Exception:
         log.debug("Reaper: final hard-kill of worker %d failed for %s", worker_id, task_id, exc_info=True)
         return False
@@ -668,32 +674,43 @@ def _respawn_after_reap(
 
 
 def _timeout_job_is_current(job: dict, q: Any, workers: Any) -> bool:
-    """An old timeout may recover its files, never control a replacement execution."""
+    """The detached row is still this timeout's: same installation, its id neither queued again nor running as
+    another attempt, and its captured slot, while still installed, busy with nothing else. Whoever retired that slot
+    meanwhile (a stop of any platform, a warm return, a replacement) saw no row: the timeout settles it once its
+    captured process is confirmed gone (``_kill_and_confirm_worker_dead``), never a later occupant's."""
     with q._queue_lock:
         worker = job.get("worker")
-        current = workers.WORKERS.get(job.get("worker_id"))
         live = q.RUNNING.get(job["task_id"])
-        return (
-            str(q.DRIVE_ROOT) == job["drive_root"] and current is worker
-            and (worker is None or (worker.proc is job.get("proc")
-                 and worker.busy_task_id in (None, "", job["task_id"])))
-            and (live is None or (live is job.get("meta")
-                 and int(live.get("attempt") or 1) == int(job.get("attempt") or 1)))
-            and not any(str(t.get("id")) == job["task_id"] for t in q.PENDING)
-        )
+        if str(q.DRIVE_ROOT) != job["drive_root"] or any(str(t.get("id")) == job["task_id"] for t in q.PENDING):
+            return False
+        if (worker is not None and workers.WORKERS.get(job.get("worker_id")) is worker
+                and (worker.proc is not job.get("proc") or worker.busy_task_id not in (None, "", job["task_id"]))):
+            return False
+        return live is None or (live is job.get("meta") and int(live.get("attempt") or 1) == int(job.get("attempt") or 1))
+
+
+def _release_timeout_slot(job: dict, q: Any) -> None:
+    """Its captured process proven ended, the slot gives up the task and the row this timeout left it
+    (``Worker.detached_row``); another binding of that slot is not this timeout's."""
+    slot, row = job.get("worker"), job.get("meta")
+    with q._queue_lock:
+        if isinstance(row, dict) and getattr(slot, "detached_row", None) is row:
+            slot.busy_task_id, slot.detached_row = None, None
 
 
 def _recover_replaced_timeout_files(job: dict, q: Any, workers: Any) -> None:
     """File-only recovery for a dead original, with no authority over a new task/slot."""
     from ouroboros.headless import prepare_terminal_task_files
+    from supervisor.worker_pool_lifecycle import worker_exited
 
     proc, task_id, task = job.get("proc"), job["task_id"], job["task"]
+    if proc is not None and not worker_exited(proc):
+        return  # A replacement is not proof the original (its whole Job, when gated) stopped writing.
+    _release_timeout_slot(job, q)
     with q._queue_lock:
         same_root = str(q.DRIVE_ROOT) == job["drive_root"]
         if same_root and (task_id in q.RUNNING or any(str(t.get("id")) == task_id for t in q.PENDING)):
             return  # The same logical id belongs to another attempt now.
-    if proc is not None and proc.is_alive():
-        return  # A replacement is not proof the original stopped writing.
     if not same_root:
         prepare_terminal_task_files(pathlib.Path(job["drive_root"]), task)
         return  # Publication belongs to that installation's own event consumer.
@@ -738,7 +755,15 @@ def reap_timed_out_task(job: Dict[str, Any]) -> None:
     deadline_reached = bool(job.get("deadline_reached"))
     ceiling_reached = bool(job.get("ceiling_reached"))
     incident_toast_once = str(job.get("incident_toast_once") or f"{task_id}:{terminal_reason}:{attempt}")
-    confirmed = _kill_and_confirm_worker_dead(proc, worker_id, task_id)
+    from supervisor.worker_pool_lifecycle import worker_exited
+
+    try:  # an exited process is never signalled again: its PID may already be another process's
+        exited = proc is None or worker_exited(proc)
+    except Exception:
+        exited = False  # unknown: the confirming kill decides, failing closed
+    confirmed = exited or _kill_and_confirm_worker_dead(proc, worker_id, task_id)
+    if confirmed:
+        _release_timeout_slot(job, _q)
     if not _timeout_job_is_current(job, _q, workers_mod):
         _recover_replaced_timeout_files(job, _q, workers_mod)
         return

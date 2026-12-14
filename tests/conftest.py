@@ -976,6 +976,8 @@ def _launcher_no_real_network(request):
     if not launcher_unit_module(request.node.path.name):
         yield
         return
+    # These tests can stub process exit but run the Panic request. It must not see an earlier test's Jobs.
+    request.getfixturevalue("isolated_worker_job_registries")
     with deny_real_network() as attempts:
         yield
     assert not attempts, f"Launcher test tried real network I/O, even if caught: {attempts}"
@@ -998,11 +1000,12 @@ def _isolate_restart_generation(monkeypatch, request):
         launcher_bootstrap,
         launcher_server_reaper,
         peer_ssh,
+        platform_process_target,
         project_lease,
         server_control,
         store_checkpoint,
     )
-    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment
+    from supervisor import dispatch_choice, pool_admission, queue, schedule_occurrence, worker_assignment, worker_process
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
@@ -1011,6 +1014,9 @@ def _isolate_restart_generation(monkeypatch, request):
     monkeypatch.setattr(server_control, "_PANIC_ROOTS", {})  # so are the data folders it resolved for it
     monkeypatch.setattr(installation_stop, "_HELD", {})  # so is the input its boot restore held work by
     monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
+    monkeypatch.setattr(platform_process_target, "_PANIC", [])
+    monkeypatch.setattr(platform_process_target, "_ENTERED", [])
+    monkeypatch.setattr(worker_process, "_JOB_REFUSED", [])
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())
     if (launcher := sys.modules.get("launcher")) is not None:
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
@@ -1043,6 +1049,20 @@ def _isolate_restart_generation(monkeypatch, request):
         if not kept and os.path.realpath(key) == os.path.realpath(_PYTEST_DATA_DIR):
             publication.done.wait(5)
             shared.unlink(missing_ok=True)
+
+
+@pytest.fixture
+def isolated_worker_job_registries(monkeypatch):
+    """Isolate owning registries only for tests with their own handle cleanup or an inert ABI.
+
+    A native fixture joins its own backstop and settles/closes only its own handles before this is restored.
+    Never visit the registry to stop processes here: it may hold doubles as well as real Jobs.
+    """
+    from ouroboros import platform_process_target as jobs
+
+    monkeypatch.setattr(jobs, "_KEPT", [])
+    monkeypatch.setattr(jobs, "_UNSETTLED", {})
+    monkeypatch.setattr(jobs, "_LAUNCHES", {})
 
 
 @pytest.fixture(autouse=True)

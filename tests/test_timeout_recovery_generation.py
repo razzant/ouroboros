@@ -8,6 +8,7 @@ import pytest
 from ouroboros import headless
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import events, task_reaper, worker_pool_lifecycle
+from tests.test_launcher_handoff_stop import native_guard as native_guard
 from tests.test_phase1_orchestration import _FakeProc, _patch_queue
 
 
@@ -48,9 +49,10 @@ def timed_out(tmp_path, monkeypatch):
     write_task_result(tmp_path, "old-task", "running")
     write_task_result(child, "old-task", "completed", result="Saved old answer", artifact_status="ready")
     q.enforce_task_timeouts()
-    assert jobs.qsize() == 1 and old.reaping and old.busy_task_id is None
+    assert jobs.qsize() == 1 and old.reaping
     job = jobs.queue[0]
     assert job["worker"] is old and job["drive_root"] == str(tmp_path) and job["attempt"] == 1
+    assert old.busy_task_id == "old-task" and old.detached_row is job["meta"]  # its task, until the reap's proof
     ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=q.RUNNING, WORKERS=workers.WORKERS,
                           bridge=SimpleNamespace(push_log=pushed.append),
                           send_with_budget=lambda *_a, **_kw: None,
@@ -71,6 +73,7 @@ def test_deferred_timeout_recovers_files_without_replacing_a_new_busy_worker(tim
         fault.setattr(headless, "copy_child_task_result", lambda *_a: (_ for _ in ()).throw(OSError("disk refused")))
         pump_once()
     assert task_reaper._deferred_reap_jobs == [t.job] and t.frames == [] and t.spawned == []
+    assert t.old.busy_task_id is None and t.old.detached_row is None  # its end proven before the files waited
     if replacement:
         newer = SimpleNamespace(wid=7, busy_task_id="new-task", reaping=False,
                                 proc=SimpleNamespace(is_alive=lambda: True))
@@ -116,16 +119,26 @@ def test_changed_root_recovers_only_the_original_files(timed_out, monkeypatch):
     assert t.spawned == [] and t.frames == [] and t.workers.WORKERS[7] is newer
 
 
-def test_generation_change_during_join_cannot_control_replacement(timed_out):
+def test_generation_change_during_join_cannot_control_replacement(native_guard, timed_out):
     t = timed_out
     newer = SimpleNamespace(wid=7, busy_task_id="new-task", reaping=False,
                             proc=SimpleNamespace(is_alive=lambda: True))
-    def joined(**_kwargs):
+    calls = []
+
+    def joined(timeout=None):
+        calls.append("join")
+        t.old.proc.is_alive = lambda: False
         t.workers.WORKERS[7] = newer
+
+    # A pid-less double: the real reap must request termination and wait for
+    # this join, not take the already-dead fast path.
+    t.old.proc.is_alive = lambda: True
+    t.old.proc.terminate = lambda: calls.append("terminate")
     t.old.proc.join = joined
     pump_once()
     for frame in t.frames:
         events.dispatch_event(frame, t.ctx)
+    assert calls == ["terminate", "join"] and t.workers.WORKERS[7] is newer
     assert t.spawned == [] and newer.busy_task_id == "new-task" and not newer.reaping
     assert load_task_result(t.root, "old-task")["result"] == "Saved old answer"
 
@@ -140,10 +153,10 @@ def test_captured_timeout_job_closes_only_its_dead_local_invocation(timed_out, m
     from supervisor import task_reaper
 
     t = timed_out
-    # The REAL timeout producer already captured t.job, removed RUNNING and
-    # cleared the slot's busy id. The retained fake Process is positively dead.
+    # The REAL timeout producer already captured t.job and removed RUNNING; the slot carries its task and row
+    # until the reap proves the end. The retained fake Process is positively dead.
     assert t.job["meta"]["task"]["id"] == "old-task"
-    assert "old-task" not in t.q.RUNNING and t.old.busy_task_id is None
+    assert "old-task" not in t.q.RUNNING and t.old.busy_task_id == "old-task" and t.old.detached_row is t.job["meta"]
     t.old.proc.pid, t.old.proc.exitcode = 880001, -9
     t.old.process_birth = "owned-worker-birth"
     claim = {"tool": "local-tool", "state": "claimed", "task_id": "old-task",

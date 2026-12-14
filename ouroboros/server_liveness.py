@@ -336,7 +336,7 @@ _RELEASE_FAILURES_SEEN: set = set()
 
 
 def _release_delivery(event_q: Any, evt: Any) -> None:
-    """The consumer's receipt for one dequeued send: fail-soft, logged once per failure class.
+    """The consumer's receipt for one served envelope: fail-soft, logged once per failure class.
 
     A bus without the membership (a plain queue in a test, an older proxy) or a
     broken manager connection must not turn a handled event into a loop error;
@@ -344,10 +344,10 @@ def _release_delivery(event_q: Any, evt: Any) -> None:
     receipt releases the send's derived answer key (``outstanding_answers_task``),
     so the membership an unanswered-words settlement reads covers queued and
     handled exactly as long as the handler could still be writing the row."""
-    from supervisor.event_observation import outstanding_answers_task
+    from supervisor.event_observation import outstanding_answers_task, outstanding_delivery_id, worker_word_key
 
-    delivery_id = str(evt.get("delivery_id") or "") if isinstance(evt, dict) else ""
-    task_id = outstanding_answers_task(evt) if isinstance(evt, dict) else ""
+    delivery_id = outstanding_delivery_id(evt) or worker_word_key(evt)
+    task_id = outstanding_answers_task(evt)
     try:
         if delivery_id:
             event_q.release_delivery(delivery_id)

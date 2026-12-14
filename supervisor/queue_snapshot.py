@@ -302,7 +302,7 @@ def _owe_remote_stops(root) -> None:
 
 def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stale: bool, certified: bool = True,
                              direct_caught: "list[str]" = (), handoffs: Optional[dict] = None, door=None,
-                             strict: bool = False, read_archive: bool = True) -> tuple:
+                             strict: bool = False, read_archive: bool = True, deferred_held: Optional[list] = None) -> tuple:
     """Restore saved attempts under the door that stopped them. The direct roster names
     non-pooled turns. Their result or indexed envelope supplies chat, lane, origin and attempt.
     Only a matching saved source lets a direct turn join the parked RUNNING rows (#1196).
@@ -410,8 +410,9 @@ def _retain_snapshot_pending(snapshot_pending: list, running_rows: list, *, stal
     before_park = {str(row["task"].get("id") or ""): pause_ids(row["task"]) for row in running_rows
                    if isinstance(row, dict) and isinstance(row.get("task"), dict)}
     parked = _park_pausing_running_rows(list(running_rows) + direct_rows + direct_saved, snapshot_pending,
-        sleep_hold_reason=sleep_hold_reason, strict=strict, read_archive=read_archive)
+        sleep_hold_reason=sleep_hold_reason, strict=strict, read_archive=read_archive, deferred_held=deferred_held)
     taken = {str(task.get("id") or "") for task in list(snapshot_pending) + direct_wait_handoffs + parked}
+    taken.update(str(row["task"]["id"]) for row in deferred_held or ())
     # Interrupted work whose state was saved returns (or waits) under its own id
     # instead of the shutdown fence's cancellation (#1563).
     recovered = recover_saved_running(
@@ -610,7 +611,7 @@ def _raise_parked_root_fences(retained: list, unseen: "set[str]" = frozenset(),
     else the marker's."""
     if not retained:
         return
-    from supervisor.events_budget import _set_root_budget_pause_locked
+    from supervisor.events_budget import _set_root_budget_pause_locked, zero_dispatch_evidence
     from ouroboros.owner_pause import REASON_OWNER, fence_closed, read_fence
 
     with _queue()._queue_lock:
@@ -637,7 +638,8 @@ def _raise_parked_root_fences(retained: list, unseen: "set[str]" = frozenset(),
                         latch_root, pause, prior_root=(prior_roots or {}).get(latch_root, {}))["fence_id"]
                 elif current:
                     marker["fence_id"] = current["fence_id"]
-                elif marker.get("reason") == REASON_OWNER or task_id in unseen:
+                elif (marker.get("reason") == REASON_OWNER or task_id in unseen
+                      or zero_dispatch_evidence(parked, marker, int(parked.get("_attempt") or 1))):
                     if marker.get("reason") == REASON_OWNER:
                         log.warning("Owner fence of %s unknown at restore; %s keeps its saved latch", root_id, task_id)
                     marker["fence_id"] = _set_root_budget_pause_locked(latch_root, marker)["fence_id"]
@@ -744,9 +746,23 @@ def _append_held_pending_row(task: dict) -> None:
     _queue().sort_pending()
 
 
+def _park_held_zero_dispatch(task: dict, attempt: int, pause: dict, result_root: pathlib.Path) -> Optional[dict]:
+    """Observe a held zero-dispatch park, never its event or a new grant. The caller owns a busy read."""
+    from supervisor.events_budget import zero_dispatch_evidence
+    from supervisor.worker_health import held_pause_stopped
+
+    if not zero_dispatch_evidence(task, pause, attempt) or held_pause_stopped(
+            _queue().DRIVE_ROOT, result_root, str(task["id"])):
+        return None
+    prestart = pause.get("before_task_start") is True
+    marker = {**pause, "status": "paused_before_dispatch"} if pause.get("scope") == "root" else dict(pause)
+    return {**task, "_budget_pause": marker, "_attempt": attempt,
+            **({"_execution_handoff_sec": pause["execution_consumed_sec"]} if prestart else {})}
+
+
 def _park_pausing_running_rows(running_rows: list, snapshot_pending: list, *,
                               sleep_hold_reason: str = "saved_sleep_recovery", strict: bool = False,
-                              read_archive: bool = True) -> list:
+                              read_archive: bool = True, deferred_held: Optional[list] = None) -> list:
     """A worker can save its continuation before the park event reaches the queue. Park
     that running attempt through the normal retention predicate. The restore barrier then
     confirms its exact id for Resume. An unused grant is revoked first and a failed revocation
@@ -756,11 +772,14 @@ def _park_pausing_running_rows(running_rows: list, snapshot_pending: list, *,
     pause whose working state its archive cannot answer now (or, with ``read_archive`` False, is not
     read here) is that known attempt, retained as a settling row (``settling_row``). Either way its clock is this
     restore's observation of the dead attempts, taken before any archive read: a slow read adds no execution."""
-    from ouroboros.store import StoreBusy
+    from ouroboros.cancel_intents import CancelIntentProjectionCorrupt
+    from ouroboros.store import StoreBusy, acquisition_budget
+    from supervisor.events_budget import record_zero_dispatch_park
     from supervisor.restart_retention import PAUSE_REQUEST_ONLY, park_saved_pause, pause_retention, settling_row
 
     pending_ids = {str(row.get("id") or "") for row in snapshot_pending if isinstance(row, dict)}
     parked: list = []
+    held_parked: list = []
     observed = time.time()
     for row in running_rows if isinstance(running_rows, list) else []:
         if not isinstance(row, dict) or not isinstance(row.get("task"), dict):
@@ -797,8 +816,20 @@ def _park_pausing_running_rows(running_rows: list, snapshot_pending: list, *,
             log.warning("Could not complete interrupted pause of %s from saved work", task_id, exc_info=True)
         parked_task = park_saved_pause(task, attempt, result_root, pause_source="restart_during_pausing",
                                        sleep_hold_reason=sleep_hold_reason, strict=strict)
+        if parked_task is None and not retention and isinstance(row.get("held_park"), dict):
+            try:
+                with acquisition_budget(0):
+                    parked_task = _park_held_zero_dispatch(task, attempt, row["held_park"], result_root)
+            except (OSError, StoreBusy, CancelIntentProjectionCorrupt):
+                if deferred_held is None:
+                    raise  # the publication retry still owns these rows; None would give them to the fence
+                deferred_held.append(row)
+            if parked_task is not None:
+                held_parked.append(parked_task)
         if parked_task is not None:
             parked.append(parked_task)
+    for task in held_parked:  # no held card was written if an observation aborted this pass
+        record_zero_dispatch_park(_queue().DRIVE_ROOT, str(task["id"]), task["_budget_pause"])
     if parked:
         _queue().append_jsonl(
             _queue().DRIVE_ROOT / "logs" / "supervisor.jsonl",
@@ -988,7 +1019,7 @@ def _saved_envelope_rows(pending, running):
 def retry_pausing_envelopes(q):
     """Complete the original boot decision before another publication replaces its snapshot. A busy read of a
     saved pause leaves the whole decision to the next publication: read as no pause, it would cancel that work.
-    No archive is read here: a request-only pause it finds joins PENDING as a settling row (``settling_row``)."""
+    A held park reads only its saved row. No archive is read: request-only pauses join PENDING as settling rows."""
     retry = q.PRIOR_DIRECT_ROOTS.get("retry_pausing_envelopes")
     if retry is None:
         return True
@@ -1001,7 +1032,10 @@ def retry_pausing_envelopes(q):
         _RESTORING[key] = threading.get_ident()
         pending, running = list(q.PENDING), [{"id": tid} for tid in q.RUNNING]
     try:
-        rows = _saved_envelope_rows(pending, running)
+        held = {row["id"]: row for row in retry.get("held_parks", ())}
+        rows = [held[tid] for tid in _absent_direct_ids(held, pending, running)] if held else []
+        if not retry.get("held_only"):
+            rows += _saved_envelope_rows(pending, running + rows)
         if rows:
             retained, unseen, _, prior = _retain_snapshot_pending([], rows, stale=True, door=retry["door"], strict=True,
                                                                   read_archive=False)
@@ -1137,9 +1171,15 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
         if unread and not direct_caught and not envelopes:
             hold_input(_queue().DRIVE_ROOT, held)
             return 0
+        deferred_held: list = []
         snapshot_pending, unseen_pauses, consumed_rows, prior_roots = _retain_snapshot_pending(  # #1183 handoffs
             snapshot_pending, running_rows, stale=stale, certified=ts_unix is not None, direct_caught=direct_caught,
-            handoffs=(handoffs := {}), door=door)
+            handoffs=(handoffs := {}), door=door, deferred_held=deferred_held)
+        if deferred_held:
+            owed = _queue().PRIOR_DIRECT_ROOTS.setdefault("retry_pausing_envelopes", {
+                "door": door or "app_stop", "held_only": True})
+            owed["held_parks"] = deferred_held
+            log.warning("Boot will retry %d held parks before replacing the snapshot", len(deferred_held))
         # This boot decided the returns; a later stop can never reuse the transaction.
         consume_return_transaction(_queue().DRIVE_ROOT, fresh_return_transaction(_queue().DRIVE_ROOT))
         fenced_running = _fence_snapshot_running_rows(
@@ -1148,7 +1188,8 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
             # A stale row whose grant was consumed names work that ran on: the
             # ordinary fence, never a re-armed pause (revoke_exact_budget_resume).
             + [{"id": task_id} for task_id in consumed_rows],
-            restored_ids={str(task.get("id") or "") for task in snapshot_pending},
+            restored_ids=({str(task.get("id") or "") for task in snapshot_pending}
+                          | {str(row["task"]["id"]) for row in deferred_held}),
         )
         if terminalized is not None:
             terminalized.extend(fenced_running)
@@ -1184,7 +1225,8 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
     """Admit retained work against the boot fences and current result and cancel custody, whenever its envelope arrives."""
     from ouroboros.budget_pause import RESTORE_REFUSAL_RECORD_UNREADABLE
     from ouroboros.work_stop import continuation_refusal
-    from supervisor.events_budget import HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED, hold_restored_budget_pause
+    from supervisor.events_budget import (HOLD_RESTORE_REFUSED_PREFIX, HOLD_ROOT_ACCEPTANCE_FENCED,
+                                          hold_restored_budget_pause, zero_dispatch_evidence)
     from supervisor.restart_retention import conserve_unreadable_pending
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED, STATUS_CANCELLED,
@@ -1266,8 +1308,10 @@ def _restore_retained(snapshot_pending, pending_by_id, fenced_running, fences, u
                     acceptance_held.append(task_id)
                     log.warning("Snapshot restore retained paused row %s under a hold: its "
                                 "result authority is unreadable", task.get("id"), exc_info=True)
-                if conserve_unreadable_pending(task, orphaned=bool(str(task.get("parent_task_id") or "")) and _descends_from(
-                        task, interrupted | lineage_unknown, pending_by_id)):
+                pause = task.get("_budget_pause")
+                if (isinstance(pause, dict) and zero_dispatch_evidence(task, pause, int(task.get("_attempt") or 1))
+                    or conserve_unreadable_pending(task, orphaned=bool(str(task.get("parent_task_id") or "")) and _descends_from(
+                        task, interrupted | lineage_unknown, pending_by_id))):
                     # A receipt read failure cannot select a terminal policy for conserved
                     # work: its pause, its Project hold, or accepted Project work held here,
                     # or a successor owed its digest whose lineage is neither interrupted nor unknown.

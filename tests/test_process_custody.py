@@ -43,6 +43,9 @@ _SPAWN_ALLOWLIST = {
     "ouroboros/launcher_windows_runtime.py",
     "ouroboros/process_custody.py",       # the chokepoint itself
     "ouroboros/platform_layer.py",        # primitives (hidden_run helpers)
+    # The platform layer's leaf: in the server, spawn_supervised's own Popen for a kept service, born in the
+    # generation's kept-services Job and its own (kept_popen); spawn_supervised writes its custody record.
+    "ouroboros/platform_process_target.py",
     # ProcessContainer.spawn IS the custody for the hermetic gate's short-lived
     # pytest root: membership is env-token/Job-Object-held and reaped at teardown,
     # so routing it through spawn_supervised would double-custody a bounded child.
@@ -182,8 +185,10 @@ _DOORS = {
 }
 _FATES = {"survives", "lifeline", "waited", "exits", "next start", "outside"}
 _START_CALLS = {"spawn_supervised", "record_process", "spawn_maintenance_job", "tracked_start", "contained_popen",
-                "Popen", "create_subprocess_exec", "create_subprocess_shell", "open_process", "posix_spawn"}
+                "Popen", "create_subprocess_exec", "create_subprocess_shell", "open_process", "posix_spawn",
+                "CreateProcessW"}
 _LAUNCH_FUNCTIONS = {"ouroboros/process_custody.py::spawn_supervised",  # the shared launches: their callers start
+                     "ouroboros/platform_process_target.py::_create_process_in_jobs",  # spawn_supervised's kept Popen
                      "ouroboros/startup_historical_audit.py::spawn_maintenance_job"}
 _PROCESS_KINDS = {
     "ouroboros/claudexor_daemon.py::OwnedClaudexorDaemon._spawn": "engine",
@@ -205,6 +210,7 @@ _PROCESS_KINDS = {
     "supervisor/workers.py::get_event_q": "event bus",
     "ouroboros/tools/services.py::_start_service": "task service",
     "ouroboros/workspace_executor.py::start_service": "task service",
+    "ouroboros/worker_starts.py::_kept_birth": "task service",  # a gated worker's kept service, started by its server
     "ouroboros/workspace_executor.py::_handed_off_popen": "executor process",
     "ouroboros/tools/shell_process.py::execute_local_gated.spawn": "executor process",  # the memory-gated start
     "ouroboros/query_data_sql.py::run_sql": "data query",
@@ -317,7 +323,7 @@ _STOPPERS = {
         "quit": ("teardown: kill_workers",),
         "restart": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid",
                     "owner restart: ctx.kill_workers"),
-        "panic": ("panic: kill_worker_tree",),
+        "panic": ("panic: kill_worker_tree", "panic: panic_stop_worker_jobs"),  # a dead root's Job too
         "fault": ("teardown: kill_workers", "cleanup: kill_workers", "cleanup: force_kill_pid"),
     },
     "event bus": {
@@ -327,9 +333,9 @@ _STOPPERS = {
         "fault": ("teardown: _shutdown_supervisor_event_bus", "cleanup: force_kill_pid"),
     },
     "task service": {
-        "quit": ("teardown: stop_owned_work", "owned stop: kill_all_services"),
+        "quit": ("teardown: stop_owned_work", "owned stop: kill_all_services", "owned stop: stop_kept_job"),
         "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work"),
-        "panic": ("panic: kill_all_services", "panic: panic_stop_kept",
+        "panic": ("panic: kill_all_services", "panic: panic_stop_kept", "panic: panic_stop_worker_jobs",
                   "worker exit: ouroboros.tools.services.kill_all_services"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
@@ -380,9 +386,14 @@ _STOPPERS = {
                   "worker exit: ouroboros.tools.shell_process.kill_all_tracked_subprocesses"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
-    "remote SSH master": {"quit": ("survives: daemon scope; its retire (Disconnect, a removed row) or Panic ends it",),
-                          "restart": ("survives: as at Quit; a next body without remote engines retires it first",),
-                          "fault": ("survives: as at Quit",), "panic": ("panic: panic_scope_census", "panic: _remote_panic_step")},
+    "remote SSH master": {
+        "quit": ("lifeline: under a Windows launcher the server generation's Job ends the tunnel",
+                 "survives: daemon scope outside that Job; Disconnect, retirement or Panic can end it"),
+        "restart": ("lifeline: as at Quit, no Windows launcher Job breakaway",
+                    "survives: otherwise the compatible generation may reuse it; an incompatible one requests retirement"),
+        "fault": ("lifeline: as at Quit under a Windows launcher", "survives: otherwise as at Quit"),
+        "panic": ("panic: panic_scope_census", "panic: _remote_panic_step"),
+    },
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),
@@ -663,6 +674,7 @@ def test_reaper_kills_stale_session_entry(tmp_path, monkeypatch):
 
 
 def test_spawn_supervised_kills_child_when_custody_record_fails(tmp_path, monkeypatch):
+    """A start in its starter's own group (no session of its own) is ended by its tree; a session's start below."""
     killed = []
 
     class FakeProc:
@@ -691,9 +703,122 @@ def test_spawn_supervised_kills_child_when_custody_record_fails(tmp_path, monkey
             drive_root=tmp_path,
             purpose="service:test",
             scope="task",
+            new_process_group=False,
         )
 
     assert killed == [proc] and proc.poll() == -9
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("case", ["tree-ends", "wrapper-exited", "escaped-survives", "census-failed", "unmeasured",
+                                  "witness-lost", "already-reaped", "status-busy", "own-group",
+                                  "installation-marker", "task-marker", "unmarked"])
+def test_a_failed_registration_ends_its_session_by_measured_identity_while_its_leader_is_unreaped(
+        tmp_path, monkeypatch, case):
+    """A start in its own session (``start_new_session``, as the call actually passed it) whose custody record failed.
+    Under Popen's own wait lock its leader is observed, never reaped (``observe_child_exit``, WNOHANG), so its pid and
+    its group's number are still its own; then one pass by measured identity (``process_scope.end_owned_processes``,
+    KILL at once) from the leader's birth read now reaches what the live leader started in any group, its group and
+    its launch marker. SSH's installation marker and a task marker give no authority to sweep their members;
+    like an unmarked session, those starts keep their own measured tree. The pass confirms only when it ended the
+    live leader and everything else it reached, then reaps the leader. If the wrapper exited first and left its
+    children to another parent, their end stays unknown, as with survivors. With no table or no birth the group alone
+    gets the native kill, under that witness and only while the leader still leads it, and stays unknown. While another poll
+    holds that lock, or once the witness is lost (another waiter reaped it, or this Popen already did), nothing is
+    read or signalled. A caller that kept the start in its own group (``start_new_session=False``) keeps the tree
+    stop. Every native seam and the pass itself are recorders: a portable run shares its host, where these pids and
+    group numbers are other processes', so no real signal is sent here; a real tree's end belongs to a disposable
+    host."""
+    import threading
+
+    from ouroboros import platform_layer, process_census, process_scope
+
+    events, born = [], "Mon Dec 14 10:00:00 2026"
+    shared_or_unmarked = {"installation-marker": process_census.INSTALL_SCOPE_PREFIX + "a" * 32,
+                          "task-marker": process_census.TASK_SCOPE_PREFIX + "b" * 32, "unmarked": ""}
+    marker = shared_or_unmarked.get(case, process_census.LAUNCH_SCOPE_PREFIX + "c" * 32)
+    tree_ends = case == "tree-ends" or case in shared_or_unmarked
+
+    class Leader:
+        pid = 4321
+
+        def __init__(self):
+            self.returncode = 0 if case == "already-reaped" else None
+            self._waitpid_lock = threading.Lock()
+            if case == "status-busy":
+                self._waitpid_lock.acquire()  # another poll of this Popen owns its status right now
+
+        def poll(self):
+            events.append("poll")  # a poll reaps an exited leader and frees its pid and its group's number
+            return self.returncode
+
+        def wait(self, timeout=None):
+            events.append("reap")
+            self.returncode = 0
+            return self.returncode
+
+    def observe(pid, options):
+        events.append(("observe", pid, options))
+        if case == "witness-lost":
+            raise ChildProcessError
+        return (pid, 0) if case == "wrapper-exited" else (0, 0)
+
+    def birth(pid):
+        assert proc._waitpid_lock.locked(), "the leader's birth is read while it is unreaped"
+        events.append(("birth", pid))
+        return "" if case == "unmeasured" else born
+
+    judged = {"wrapper-exited": {"ended": [5555], "already_gone": [4321]},
+              "escaped-survives": {"ended": [4321, 5555], "survivors": [{"pid": 6666, "birth": born}]},
+              "census-failed": {"census_failed": True}}.get(case, {})
+    if tree_ends:
+        judged["ended"] = [4321, 5555, 6666]  # 6666: a child the leader moved to another group
+
+    def end_pass(targets, **options):
+        assert proc._waitpid_lock.locked(), "the pass runs while its leader is unreaped"
+        events.append(("pass", list(targets), options))
+        outcome = {"ended": [], "already_gone": [], "survivors": [], "unverified": [], "census_failed": False, **judged}
+        outcome["exit_confirmed"] = not (outcome["census_failed"] or outcome["survivors"] or outcome["unverified"])
+        return {0: outcome}
+
+    def group_of(pid, **_options):
+        assert proc._waitpid_lock.locked(), "its group is read while its leader is unreaped"
+        events.append(("group", pid))
+        return pid if case == "census-failed" else 0  # unmeasured here: its group cannot be shown either
+
+    proc = Leader()
+    monkeypatch.setattr(process_custody.subprocess, "Popen", lambda *_a, **_k: proc)
+    monkeypatch.setattr(process_custody, "record_process",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("ledger full")))
+    monkeypatch.setattr(process_custody, "kill_process_tree", lambda value: events.append("tree"))
+    monkeypatch.setattr(process_custody, "process_group_id", group_of)
+    monkeypatch.setattr(process_custody, "kill_process_group_id", lambda pgid, **_k: events.append(("killpg", pgid)))
+    monkeypatch.setattr(platform_layer, "kill_process_group_id", lambda pgid, **_k: events.append(("native", pgid)))
+    monkeypatch.setattr(platform_layer, "observe_child_exit", observe)
+    monkeypatch.setattr(process_census, "birth_text", birth)
+    monkeypatch.setattr(process_scope, "end_owned_processes", end_pass)
+    own_group = {"start_new_session": False} if case == "own-group" else {}
+
+    with pytest.raises(RuntimeError, match="durable custody") as raised:
+        spawn_supervised([sys.executable, "-c", "pass"], drive_root=tmp_path, purpose="service:test", scope="task",
+                         scope_marker=marker, **own_group)
+
+    confirmed = "not confirmed" not in str(raised.value)
+    assert proc._waitpid_lock.locked() is (case == "status-busy"), "the stop releases only the lock it took"
+    if case == "own-group":
+        assert events == ["poll", "tree", "reap"] and confirmed
+        return
+    witness = [] if case in ("already-reaped", "status-busy") else [("observe", 4321, os.WNOHANG)]
+    if case in ("witness-lost", "already-reaped", "status-busy"):
+        assert events == witness and not confirmed, "without the witness nothing is read, signalled or reaped"
+        return
+    target = {"key": 0, "pid": 4321, "birth": born, "markers": [] if case in shared_or_unmarked else [marker]}
+    measured = [("birth", 4321)] + [("pass", [target], {"graceful": False})] * (case != "unmeasured")
+    if tree_ends:
+        assert events == [*witness, *measured, "reap"] and confirmed
+    else:  # never waited for, never a walk by PID: what the pass could not prove stays owed
+        group = {"census-failed": [("group", 4321), ("killpg", 4321)], "unmeasured": [("group", 4321)]}.get(case, [])
+        assert events == [*witness, *measured, *group, "poll"] and not confirmed
 
 
 @_POSIX_ONLY

@@ -19,7 +19,7 @@ with these facts kept under its own mutex and nothing else:
   lease. The consumer finishes dispatch before checking timeouts. A later
   enqueue is ordinary concurrent activity, not a claim about the earlier
   snapshot.
-* **Outstanding deliveries.** A ``send_message`` carrying a ``delivery_id`` is
+* **Outstanding deliveries.** A keyed send or a carrier's park/end word is
   outstanding from its put until the consumer releases it after the handler
   returned or raised (``ouroboros/server_liveness.py``). The replay duty asks
   this membership before it enqueues a copy (``put_unless_outstanding``), so a
@@ -101,13 +101,22 @@ def answers_delivery_key(task_id: str) -> str:
     return f"answers:{task_id}"
 
 
+def worker_word_key(event: Any) -> tuple[str, str] | None:
+    """A park/end issued by one physical handoff, not a host ticket or a Resume observation."""
+    if (isinstance(event, dict) and event.get("type") in ("budget_pause", "task_done")
+            and event.get("phase") != "consumed" and event.get("_held_worker_word") is None
+            and event.get("task_id") and event.get("phase_generation")):
+        return str(event["task_id"]), str(event["phase_generation"])
+    return None
+
+
 class ObservedEventQueue(queue.Queue):
     """The manager's ordinary FIFO with two lanes and two indexes, not another bus."""
 
     def _init(self, maxsize: int) -> None:
         self._lanes: dict[str, deque] = {CONTROL_LANE: deque(), TELEMETRY_LANE: deque()}
         self._pending: Counter[str] = Counter()
-        self._outstanding: Counter[str] = Counter()
+        self._outstanding: Counter[str | tuple[str, str]] = Counter()
 
     def _qsize(self) -> int:
         return sum(len(lane) for lane in self._lanes.values())
@@ -123,6 +132,8 @@ class ObservedEventQueue(queue.Queue):
             self._outstanding[delivery_id] += 1
         if task_id := outstanding_answers_task(item):
             self._outstanding[answers_delivery_key(task_id)] += 1  # released by the consumer's same per-event receipt
+        if word := worker_word_key(item):
+            self._outstanding[word] += 1
 
     def _take(self) -> tuple:
         lane = self._lanes[CONTROL_LANE] or self._lanes[TELEMETRY_LANE]
@@ -180,18 +191,17 @@ class ObservedEventQueue(queue.Queue):
             return {name: {"depth": len(lane), "oldest_age_sec": round(now - lane[0][2], 1) if lane else None}
                     for name, lane in self._lanes.items()}
 
-    def release_delivery(self, delivery_id: str) -> None:
-        """The consumer's receipt: one queued send of this id left the handler."""
-        delivery_id = str(delivery_id or "")
+    def release_delivery(self, delivery_id: str | tuple[str, str]) -> None:
+        """The consumer's receipt: one keyed event left the handler; unserved tails keep membership."""
         with self.mutex:
             if self._outstanding[delivery_id] > 1:
                 self._outstanding[delivery_id] -= 1
             else:
                 self._outstanding.pop(delivery_id, None)
 
-    def delivery_outstanding(self, delivery_id: str) -> bool:
+    def delivery_outstanding(self, delivery_id: str | tuple[str, str]) -> bool:
         with self.mutex:
-            return bool(self._outstanding.get(str(delivery_id or "")))
+            return bool(self._outstanding.get(delivery_id))
 
     def answers_delivery_outstanding(self, task_id: str) -> bool:
         """Is one of TASK's own answer-bearing sends queued or being handled? (``answers_delivery_key``.)"""
@@ -249,15 +259,15 @@ def pending_idle_observations(event_queue: Any) -> set[str] | None:
         return None
 
 
-def delivery_outstanding(event_queue: Any, delivery_id: str) -> bool | None:
-    """Is a send of this id queued or being handled? ``None`` = unobservable.
+def delivery_outstanding(event_queue: Any, delivery_id: str | tuple[str, str]) -> bool | None:
+    """Is this send or carrier word queued or being handled? ``None`` = unobservable.
 
     Mirrors ``pending_idle_observations``: a bus without the membership method
     or a broken proxy answers unknown, and the caller treats unknown as "maybe
     still queued" (no copy, no attempt counted), never as absence.
     """
     try:
-        outstanding = event_queue.delivery_outstanding(str(delivery_id or ""))
+        outstanding = event_queue.delivery_outstanding(delivery_id)
         if not isinstance(outstanding, bool):
             raise ValueError("invalid supervisor delivery observation")
         return outstanding

@@ -43,10 +43,13 @@ import pathlib
 import subprocess
 import threading
 import time
+import uuid
+from collections import deque
 from typing import Iterable, List, Optional, Set, Tuple
 
 # Module-object access (not from-imports): tests monkeypatch these names on platform_layer.
 from ouroboros import platform_layer as _pl
+from ouroboros.platform_process_target import ENDED_JOBS_ENV, SERVER_JOB_ENV
 from ouroboros.process_containment import (
     ENV_ASSIGNMENT_PRESENT,
     pid_environment_assignment_state,
@@ -191,6 +194,17 @@ POSIX_STARTERS = "not confirmed: POSIX workers leave their server's session and 
 SERVER_GAP = "the captured server's exit is unconfirmed"
 
 
+def _joined_since(first, now) -> str:
+    """Why a drained generation Job's accounting leaves its drain unconfirmed, or "": the total of processes ever in
+    it is still what its first hold read (none joined since) and it counts none active. ``first``/``now``:
+    ``(total, active)``; an unread one proves nothing."""
+    if not (first and now):
+        return "the generation Job's process count was unreadable"
+    if now[0] != first[0]:
+        return "a process joined the generation Job after its first census"
+    return "" if now[1] == 0 else "the generation Job still counts an active process"
+
+
 class QuitEngineStop:
     """Quit's last stop: this installation's own Claudexor engine, before the PID lock goes.
 
@@ -227,7 +241,20 @@ class QuitEngineStop:
         self._lock = threading.Lock()
         self._gaps: List[str] = []
         self._held: dict = {}  # the published generation's Job members, from before its first terminate to its retire
+        self._unheld = False  # that generation's pre-hold missed a member: its retirement proves nothing
+        self._counts: Optional[tuple] = None  # its Job's (total, active) processes at its first hold; () unread
+        self._named = ""  # the name ``server_env`` gave the generation being started
+        self._ended: deque = deque(maxlen=16)  # names of the generation Jobs a retirement proved empty
         self._outcome: Optional[str] = None
+
+    def server_env(self) -> dict:
+        """Windows: a server's start names its Job (a fresh name) and the earlier ones proven empty, so it can settle
+        what a dead predecessor kept running there (``launch_custody._generation_ended``). One lifecycle thread starts
+        a generation only after retiring the last, so a retirement consumes its own generation's name."""
+        if not self.windows:
+            return {}
+        self._named = uuid.uuid4().hex
+        return {SERVER_JOB_ENV: self._named, ENDED_JOBS_ENV: " ".join(self._ended)}
 
     def force(self, job, *, terminate=None) -> None:
         """A forced stop's terminate of the published generation's Windows Job, under the launcher's publication lock:
@@ -237,15 +264,19 @@ class QuitEngineStop:
             self._hold(job)
             (terminate or _pl.terminate_job)(job)
 
-    def retire(self, job, *, terminate=None, close=None, panic: bool = False) -> None:
+    def retire(self, job, *, terminate=None, close=None, panic: bool = False) -> bool:
         """A retired generation's Windows Job, under the launcher's publication lock: terminate it, confirm every
         member exited, then close it, so neither a later Quit nor one waiting on this lock stops the engine beside
         a starter still terminating. Its members are held from before the first terminate (this one or ``force``'s),
         each until its process signals (``platform_layer.job_members_running``), never on an exit code or an empty
-        list alone. A generation that exited by Panic is only terminated and closed, its held members released:
-        Panic's exit never waits here. Never raises; an unconfirmed drain stays a gap Quit discloses."""
+        list alone; then the Job's accounting, read at that first hold, must count no process joined since and none
+        active (``platform_layer.job_process_counts``, read again while unread inside the drain's deadline): one born
+        after a read and delisted before the next is on no list. A generation that exited by Panic is only terminated
+        and closed, its held members released: Panic's exit never waits or reads here. Never raises; an unconfirmed
+        drain stays a gap Quit discloses. True only for a drain so proven, without Panic: its name goes to the next
+        start (``server_env``)."""
         if job is None:
-            return
+            return False
         problem = ""
         try:
             if not panic:
@@ -255,6 +286,12 @@ class QuitEngineStop:
             while not (panic or problem) and _pl.job_members_running(job, self._held) is not False:
                 if time.monotonic() >= deadline:
                     problem = "a generation Job member did not confirm its exit"
+                time.sleep(0.05)
+            while not (panic or problem):  # every member held signalled: none joined since the first hold, none active
+                counts = _pl.job_process_counts(job)  # unread, it loses nothing held: read again until the deadline
+                if counts or not self._counts or time.monotonic() >= deadline:
+                    problem = _joined_since(self._counts, counts)
+                    break
                 time.sleep(0.05)
         except Exception as exc:
             problem = f"generation Job unreadable ({type(exc).__name__})"
@@ -266,15 +303,25 @@ class QuitEngineStop:
             closed = f"generation Job close failed ({type(exc).__name__})"
         for gap in (problem, closed):
             self._disclose(gap)
+        proven, named = not (panic or problem or self._unheld), self._named
+        self._unheld, self._named, self._counts = False, "", None
+        if proven and named:
+            self._ended.append(named)
+        return proven
 
     def _hold(self, job) -> None:
-        """Before a terminate, every member the Job lists now is held; one that cannot be held stays a gap, whatever
-        the others' state (``job_members_running`` answers None). Holding proves the end of what a read listed, not of
-        a process born after one read and delisted before the next."""
+        """Before the first terminate, read accounting then hold every listed member. Keep that evidence (including
+        any gap): later reads retry against the same handles and total without taking another pre-terminate census."""
+        if self._counts is not None:
+            return
+        self._counts = ()  # the first count stays unread even if its call raises
         try:
+            self._counts = _pl.job_process_counts(job) or ()
             if _pl.job_members_running(job, self._held) is None:
+                self._unheld = True
                 self._disclose("a generation Job member was unreadable before its terminate")
         except Exception as exc:
+            self._unheld = True
             self._disclose(f"generation Job unreadable before its terminate ({type(exc).__name__})")
 
     def _disclose(self, gap: str) -> None:

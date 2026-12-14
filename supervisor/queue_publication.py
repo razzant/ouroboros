@@ -91,6 +91,9 @@ _DISPATCH_NAME = "queue_dispatch.json"
 #: here later is watched by construction (RV_MAIN M6).
 _ROW_FACTS = ("attempt", "worker_id", "owner_wait", "started_at", "model_wait_quota_clock",
               "sleep_parked_at", "budget_paused_sec", "soft_sent")
+#: A held zero-dispatch park keeps only these facts (legacy ``held_park`` for owner Pause); boot never replays the word.
+_HELD_PARK_FACTS = ("before_task_start", "task_attempt", "replay_safe", "physical_calls", "execution_consumed_sec",
+                    "scope", "root_task_id", "reason", "cause", "auto_resume", "fence_id", "status", "resume_policy")
 #: Task facts a worker reports without a queue transition; every other task fact changes with a mark.
 _REPORTED_TASK_FACTS = ("model_waits", "focus")
 
@@ -499,15 +502,19 @@ def _frozen(value: Any) -> Any:
 def _row_facts(meta: Dict[str, Any]) -> Dict[str, Any]:
     """The published facts of one RUNNING row besides its task, as the capture writes them.
 
-    A dated silence episode rides the row as a fact for its readers; ordinary progress
-    rotates nothing.
+    A dated silence episode rides the row as a fact for its readers, a held zero-dispatch pause as its facts for a
+    restore (``_HELD_PARK_FACTS``); ordinary progress rotates nothing.
     """
+    from supervisor.worker_health import held_zero_dispatch_pause
+
     facts = {key: meta.get(key) for key in _ROW_FACTS}
     facts.update(started_at=float(meta.get("started_at") or 0.0),
                  budget_paused_sec=float(meta.get("budget_paused_sec") or 0.0), soft_sent=bool(meta.get("soft_sent")))
     silence = meta.get("silence_attention")
     if silence:
         facts["silence_attention"] = silence
+    if (limit := held_zero_dispatch_pause(meta)) is not None:
+        facts["held_park"] = {key: limit.get(key) for key in _HELD_PARK_FACTS}
     return facts
 
 
@@ -553,8 +560,11 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
     census = _census(pool) if census is None else census
     _STATE["capture_seq"] += 1
     pending_items = list(_queue().PENDING)
-    running_items = [(task_id, meta if isinstance(meta, dict) else {}) for task_id, meta in _queue().RUNNING.items()]
-    acceptance_fences = [_frozen(row) for row in _queue().ACCEPTANCE_FENCES.values()]
+    running = _queue().RUNNING
+    running_items = [(task_id, meta if isinstance(meta, dict) else {}) for task_id, meta in running.items()]
+    from supervisor.worker_health import snapshot_acceptance_owner
+
+    acceptance_fences = [_frozen(snapshot_acceptance_owner(row, running)) for row in _queue().ACCEPTANCE_FENCES.values()]
     budget_root_fences = [_frozen(row) for row in _queue().BUDGET_ROOT_FENCES.values()]
     if _keeps_saved_queue(_queue().QUEUE_SNAPSHOT_PATH, pending_items, running_items,
                           acceptance_fences, budget_root_fences, receipts=True):

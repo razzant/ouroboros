@@ -184,9 +184,11 @@ def test_a_new_pid_cannot_reuse_the_old_token(host, tmp_path, monkeypatch, consu
 
 
 def _dying_before_consumption(monkeypatch, reap_queue):
-    """The resumed worker dies before consuming its grant; health hands its job to the reaper."""
-    from tests.test_worker_crash_retry import _make_worker
+    """The resumed worker dies before consuming its grant; health hands its job to the reaper, whose death door
+    reads the dispatched attempt's bus off Q (``create=False``)."""
+    from tests._worker_recovery_helpers import _make_worker, _pool_events
 
+    _pool_events(workers, monkeypatch)
     worker = _make_worker(busy_task_id='held', exitcode=1)
     worker.proc.pid = 2222
     workers.WORKERS[0] = worker

@@ -26,6 +26,24 @@ if sys.platform == "win32":
             ("hEvent", ctypes.wintypes.HANDLE),
         ]
 
+    class _StartupInfo(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.wintypes.DWORD),
+            *((name, ctypes.c_void_p) for name in ("lpReserved", "lpDesktop", "lpTitle")),
+            *((name, ctypes.wintypes.DWORD) for name in (
+                "dwX", "dwY", "dwXSize", "dwYSize", "dwXCountChars", "dwYCountChars", "dwFillAttribute", "dwFlags")),
+            ("wShowWindow", ctypes.wintypes.WORD), ("cbReserved2", ctypes.wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            *((name, ctypes.wintypes.HANDLE) for name in ("hStdInput", "hStdOutput", "hStdError")),
+        ]
+
+    class _StartupInfoEx(ctypes.Structure):
+        _fields_ = [("StartupInfo", _StartupInfo), ("lpAttributeList", ctypes.c_void_p)]
+
+    class _ProcessInformation(ctypes.Structure):
+        _fields_ = [("hProcess", ctypes.wintypes.HANDLE), ("hThread", ctypes.wintypes.HANDLE),
+                    ("dwProcessId", ctypes.wintypes.DWORD), ("dwThreadId", ctypes.wintypes.DWORD)]
+
     # One complete ABI table for process presence, locks, Job ownership and console attachment.
     for _api_name, _result_type, _argument_types in (
         ("CreateJobObjectW", ctypes.wintypes.HANDLE, (ctypes.wintypes.LPVOID, ctypes.wintypes.LPCWSTR)),
@@ -36,11 +54,24 @@ if sys.platform == "win32":
         ("GetProcessTimes", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE, *(ctypes.POINTER(ctypes.wintypes.FILETIME),) * 4)),
         ("GetProcessId", ctypes.wintypes.DWORD, (ctypes.wintypes.HANDLE,)),
         ("GetCurrentProcess", ctypes.wintypes.HANDLE, ()),
+        ("GetTickCount64", ctypes.c_uint64, ()),
         ("IsProcessInJob", ctypes.wintypes.BOOL,
          (ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE, ctypes.POINTER(ctypes.wintypes.BOOL))),
         ("QueryInformationJobObject", ctypes.wintypes.BOOL,
          (ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.wintypes.LPVOID, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.wintypes.DWORD))),
         ("AssignProcessToJobObject", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE)),
+        ("InitializeProcThreadAttributeList", ctypes.wintypes.BOOL,
+         (ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t))),
+        ("UpdateProcThreadAttribute", ctypes.wintypes.BOOL,
+         (ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+          ctypes.c_void_p, ctypes.c_void_p)),
+        ("DeleteProcThreadAttributeList", None, (ctypes.c_void_p,)),
+        ("CreateProcessW", ctypes.wintypes.BOOL,
+         (ctypes.wintypes.LPCWSTR, ctypes.wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, ctypes.wintypes.BOOL,
+          ctypes.wintypes.DWORD, ctypes.c_void_p, ctypes.wintypes.LPCWSTR,
+          ctypes.POINTER(_StartupInfoEx), ctypes.POINTER(_ProcessInformation))),
+        ("CompareStringOrdinal", ctypes.c_int,
+         (ctypes.wintypes.LPCWSTR, ctypes.c_int, ctypes.wintypes.LPCWSTR, ctypes.c_int, ctypes.wintypes.BOOL)),
         ("TerminateJobObject", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE, ctypes.wintypes.UINT)),
         ("WaitForSingleObject", ctypes.wintypes.DWORD, (ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD)),
         ("CloseHandle", ctypes.wintypes.BOOL, (ctypes.wintypes.HANDLE,)),
@@ -114,6 +145,13 @@ if sys.platform == "win32":
     _PROCESS_TERMINATE = 0x0001
     _PROCESS_SUSPEND_RESUME = 0x0800
     _CREATE_SUSPENDED = 0x4
+
+    class _JobAccounting(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int64) for name in (
+            "TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime"
+        )] + [(name, ctypes.wintypes.DWORD) for name in (
+            "TotalPageFaultCount", "TotalProcesses", "ActiveProcesses", "TotalTerminatedProcesses"
+        )]
 
     class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
         _fields_ = [

@@ -16,6 +16,10 @@ import functools
 import logging
 import pathlib
 import time
+import uuid
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from ouroboros.host_notice import notice
@@ -138,12 +142,290 @@ def _emit_task_done_terminal(
         return False
 
 
+HELD_WORDS = "_held_words"  # process-local custody on the exact RUNNING row
+HELD_WORD_TICKET = "_held_worker_word"  # transport hint, not a second copy of the word
+RELEASE_OWED = "_release_owed"  # a terminal's side effects already ran; only row release remains
+
+
+@dataclass
+class _HeldWords:
+    carrier: Any
+    attempt: int
+    words: deque = field(default_factory=deque)
+    ticket: str = ""
+    receiving: dict | None = None
+
+
+class _ReceivedWord(dict):
+    """Process-local delivery: losing the owning row must not turn it into a fresh worker event."""
+
+
+class WordUnread(RuntimeError):
+    """A word's receiver could not read what it acts on and took no effect: a held word waits for its next ticket."""
+
+
+class WordStopped(RuntimeError):
+    """Stop or a terminal arrived during park preparation, before park effects."""
+
+
+def _row_attempt(meta: dict) -> int:
+    return int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1)
+
+
+def held_word_carrier(meta: Any, evt: dict) -> Any:
+    """Under Q: the issuing carrier of the frame now being handled, even after slot reuse."""
+    held = meta.get(HELD_WORDS) if isinstance(meta, dict) else None
+    return held.carrier if held and held.attempt == _row_attempt(meta) and held.receiving is evt else None
+
+
+def held_zero_dispatch_pause(meta: Any) -> Optional[dict]:
+    """Under Q: a held head's proven zero-dispatch pause. Presence needs its own saved record."""
+    from supervisor.events_budget import zero_dispatch_evidence
+
+    held = meta.get(HELD_WORDS) if isinstance(meta, dict) else None
+    if not held or not held.words or held.attempt != _row_attempt(meta):
+        return None
+    task, word = meta.get("task") or {}, held.words[0]
+    limit = word.get("resource_limit") if word.get("type") == "budget_pause" else None
+    if task.get("_presence_turn") or not isinstance(limit, dict):
+        return None
+    limit = {"task_attempt": held.attempt, **limit}
+    return limit if zero_dispatch_evidence(task, limit, held.attempt) else None
+
+
+def zero_dispatch_ids(running: dict, pending: list) -> set:
+    """One Q census: a receiver that just parked the row still excludes it from Restart's own Stop."""
+    from supervisor.events_budget import zero_dispatch_evidence
+
+    with _queue_lock:
+        kept = {task_id for task_id, meta in running.items() if held_zero_dispatch_pause(meta)}
+        for task in pending:
+            attempt, pause = int(task.get("_attempt") or 1), task.get("_budget_pause")
+            if isinstance(pause, dict) and zero_dispatch_evidence(task, {"task_attempt": attempt, **pause}, attempt):
+                kept.add(str(task.get("id") or ""))
+        return kept
+
+
+def snapshot_acceptance_owner(fence: dict, running: dict) -> dict:
+    """Preserve a held exact park's old owner on the snapshot copy only. Boot still needs the saved pause itself."""
+    from supervisor.events_budget import acceptance_park_owner, bind_paused_continuation
+
+    task_id = fence.get("task_id")
+    meta = running.get(task_id) or {}
+    held = meta.get(HELD_WORDS)
+    if not held or not held.words or held.attempt != _row_attempt(meta):
+        return fence
+    limit = held.words[0].get("resource_limit") or {}
+    checkpoint = limit.get("checkpoint") or {}
+    if (not limit.get("exact_continuation") or limit.get("root_task_id") != fence.get("root_task_id")
+            or checkpoint.get("task_attempt") != held.attempt or checkpoint.get("pause_generation") is None
+            or not checkpoint.get("pause_id") or not checkpoint.get("source_ref")):
+        return fence
+    owner = acceptance_park_owner(fence, None, task_id, held.attempt, ended_carrier=held.carrier)
+    saved = dict(fence)
+    bind_paused_continuation(saved, task_id, owner, checkpoint)
+    return saved
+
+
+def hold_late_words(ctx: Any, evt: dict, *, owed: Optional[dict] = None) -> bool:
+    """Under Q: park a settling carrier's word on its own row, or take one no row receives: an earlier physical
+    handoff's (``phase_generation``), or one whose row a timeout detached while the slot still ending it carries that
+    end. A delivered word has its receiver unless a door ends its carrier again, unproven (``_end_unproven``): before
+    any effect it waits for its next ticket (``WordUnread``); at its final release (``owed``) only that release
+    waits, owed (``RELEASE_OWED``), right behind it."""
+    from supervisor.worker_pool_lifecycle import settling
+
+    task_id = str(evt.get("task_id") or "")
+    meta = ctx.RUNNING.get(task_id)
+    if isinstance(evt, _ReceivedWord):
+        if held_word_carrier(meta, evt) is None:
+            return True  # already receiving, or superseded while off Q
+        held = meta[HELD_WORDS]
+        if not _end_unproven(held, meta, task_id):
+            return False
+        if owed is None or evt.get(RELEASE_OWED):
+            raise WordUnread(f"the carrier of {task_id} is ended again, unproven")
+        held.words.insert(1, {**evt, RELEASE_OWED: owed})
+        return True
+    generation = evt.get("phase_generation")
+    if generation and (not isinstance(meta, dict) or generation != meta.get("phase_generation")):
+        return True  # a physical word never falls through to a standalone or newer row
+    if not isinstance(meta, dict):  # its saved terminal wins once that slot's reaper proves the end
+        slot = getattr(ctx, "WORKERS", {}).get(evt.get("worker_id"))
+        return bool(task_id) and not evt.get(RELEASE_OWED) and slot is not None \
+            and slot.busy_task_id == task_id and settling(slot)
+    wid = meta.get("worker_id")
+    slot = getattr(ctx, "WORKERS", {}).get(wid)
+    held = meta.get(HELD_WORDS)
+    if held is None and (slot is None or slot.busy_task_id != task_id or not (
+            settling(slot) or generation and slot.reaping and not slot.proc.is_alive())):
+        return False
+    attempt = _row_attempt(meta)
+    stamp = evt.get("task_attempt", evt.get("_files_prepared_attempt"))
+    if evt.get("worker_id") not in (None, wid) or stamp not in (None, attempt):
+        return True  # the current slot must not take a different attempt's word
+    if held is None:
+        meta[HELD_WORDS] = held = _HeldWords(slot, attempt)
+    if held.attempt == attempt:
+        held.words.append(dict(evt))
+    return True
+
+
+def detached_held_row(running: dict, task_id: str) -> dict | None:
+    """Under Q: the row still carrying words (or Stop debt) after its carrier's proved exit."""
+    meta = running.get(task_id)
+    held = meta.get(HELD_WORDS) if isinstance(meta, dict) else None
+    if held and held.attempt == _row_attempt(meta) and not _carrier_keeps_word(held, meta, task_id):
+        return meta
+    return None
+
+
+def offer_detached_terminal(running: dict, task_id: str, status: str, *, expected_row: dict) -> None:
+    """A Stop or skipped park found the actual terminal. Offer only the detached row's owed publication."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
+    if status not in _TRULY_TERMINAL_STATUSES:
+        return
+    with _queue_lock:
+        meta = detached_held_row(running, task_id)
+        if meta is not expected_row:
+            return
+        held = meta[HELD_WORDS]
+        if (not meta.get("_terminal_file_recovery")
+                and not any(word.get("type") == "task_done" for word in held.words)):
+            held.words.append({"type": "task_done", "task_id": task_id, "status": status, "worker_id": meta.get("worker_id")})
+
+
+def _carrier_keeps_word(held: _HeldWords, meta: dict, task_id: str) -> bool:
+    slot = _pool().WORKERS.get(meta.get("worker_id"))
+    return slot is held.carrier and slot.busy_task_id == task_id
+
+
+def _end_unproven(held: _HeldWords, meta: dict, task_id: str) -> bool:
+    """Under Q: the words' carrier still keeps their row's slot while a door ends it, unproven (``settling``), or
+    it died unproven. Neither a ticket nor the retained carrier proves its end; a failed kill gives a live one back."""
+    from supervisor.worker_pool_lifecycle import settling
+
+    return _carrier_keeps_word(held, meta, task_id) and (settling(held.carrier) or not held.carrier.proc.is_alive())
+
+
+def held_pause_stopped(canonical: pathlib.Path, root: pathlib.Path, task_id: str) -> bool:
+    """Boot parks only if a held Pause has neither Stop nor terminal authority above it."""
+    stopped, terminal = _held_pause_authority(canonical, root, task_id)
+    return stopped or bool(terminal)
+
+
+def _held_pause_authority(canonical: pathlib.Path, root: pathlib.Path, task_id: str) -> tuple[bool, str]:
+    """Strict, read-only authority: an open Stop is not the task's end."""
+    from ouroboros.cancel_intents import has_active_intent
+    from ouroboros.task_results import STATUS_CANCEL_REQUESTED, _TRULY_TERMINAL_STATUSES, load_task_result
+
+    stopped = has_active_intent(canonical, task_id, strict=True) or (
+        root != canonical and has_active_intent(root, task_id, strict=True))
+    status = str((load_task_result(canonical, task_id, strict=True) or {}).get("status") or "")
+    return stopped or status == STATUS_CANCEL_REQUESTED, status if status in _TRULY_TERMINAL_STATUSES else ""
+
+
+def check_held_pause(drive_root: Any, task: dict, task_id: str) -> None:
+    """Outside Q: the Stop/terminal read can defer a held word only before its first effect."""
+    from ouroboros.cancel_intents import CancelIntentProjectionCorrupt
+    from ouroboros.store import StoreBusy, acquisition_budget
+
+    canonical = pathlib.Path(drive_root)
+    root = pathlib.Path(task.get("budget_drive_root") or canonical)
+    try:
+        with acquisition_budget(0):
+            stopped, terminal = _held_pause_authority(canonical, root, task_id)
+    except (OSError, StoreBusy, CancelIntentProjectionCorrupt) as exc:
+        raise WordUnread(f"held pause authority of {task_id} unread") from exc
+    if stopped or terminal:
+        raise WordStopped(terminal)
+
+
+@contextmanager
+def receive_held_word(ctx: Any, event: dict):
+    """Resolve a one-use ticket to its current row before any handler effects, retaining the word through the call.
+    A word its receiver could not read before any effect (``WordUnread``) waits for the next ticket; a Pause a Stop
+    owns is discarded, not its row. Stop's write or the actual terminal retires the detached row."""
+    task_id, ticket = str(event.get("task_id") or ""), event[HELD_WORD_TICKET]
+    word = None
+    with _queue_lock:
+        meta = ctx.RUNNING.get(task_id) if task_id else None
+        held = meta.get(HELD_WORDS) if isinstance(meta, dict) else None
+        if (ticket and held and held.words and held.ticket == ticket and held.receiving is None
+                and held.attempt == _row_attempt(meta) and held.words[0].get("type") == event.get("type")):
+            if _end_unproven(held, meta, task_id):
+                held.ticket = ""  # ended again since its ticket: the word waits for that end's proof
+            else:
+                held.receiving = word = _ReceivedWord(held.words[0])
+    stopped, terminal = False, ""
+    unread = False
+    try:
+        if word is not None and word["type"] == "budget_pause":
+            check_held_pause(ctx.DRIVE_ROOT, meta.get("task") or {}, task_id)
+    except WordStopped as exc:
+        stopped, terminal = True, str(exc)
+    except WordUnread:
+        unread = True
+    try:
+        yield None if unread or stopped else word
+    except WordStopped as exc:
+        stopped, terminal = True, str(exc)
+    except WordUnread:  # raised before its receiver's first effect: never a replay after one
+        unread = True
+    if unread:
+        with _queue_lock:
+            if held.receiving is word:
+                held.ticket, held.receiving = "", None
+        log.debug("Held word of %s unread by its receiver; will observe again", task_id)
+        return
+    if word is not None:
+        # The receiver parked/released the row, or let a different owner take it (Stop, terminal files).
+        # A raising handler leaves the held evidence, but is never delivered again after possible effects.
+        with _queue_lock:
+            held.words.popleft()
+            held.ticket, held.receiving = "", None
+            detached = ctx.RUNNING.get(task_id) is meta and not _carrier_keeps_word(held, meta, task_id)
+            if terminal and detached:
+                offer_detached_terminal(ctx.RUNNING, task_id, terminal, expected_row=meta)
+            file_recovery = meta.get("_terminal_file_recovery") if detached else None
+            if not held.words and isinstance(file_recovery, dict):
+                file_recovery["ended_carrier"] = held.carrier  # the existing terminal owner can proceed
+            elif not held.words and stopped and detached:
+                return  # the claimed Stop still has a row to settle
+            if not held.words and meta.get(HELD_WORDS) is held:
+                meta.pop(HELD_WORDS)
+
+
+def _resend_settled_words() -> None:
+    """Only a head ticket crosses the bounded event bus; the row keeps its evidence until the receiver acts."""
+    due = []
+    with _queue_lock:
+        for task_id, meta in _pool().RUNNING.items():
+            held = meta.get(HELD_WORDS) if isinstance(meta, dict) else None
+            if not held or not held.words or held.ticket or held.attempt != _row_attempt(meta):
+                continue
+            if _end_unproven(held, meta, task_id):
+                continue  # still ended by a door that has not proven it
+            held.ticket = uuid.uuid4().hex
+            due.append((held, {"type": held.words[0]["type"], "task_id": task_id, HELD_WORD_TICKET: held.ticket}))
+    for held, event in due:
+        try:
+            _pool().get_event_q().put(event)
+        except Exception:
+            with _queue_lock:
+                if held.ticket == event[HELD_WORD_TICKET] and held.receiving is None:
+                    held.ticket = ""  # any copy of this failed put is now stale
+            log.warning("A settled worker's held word stays for the next tick", exc_info=True)
+
+
 def ensure_workers_healthy() -> None:
     """Reserve dead slots; the existing reaper owns file work and recovery."""
     from supervisor import queue
     from supervisor.task_reaper import retry_terminal_file_recoveries
 
     retry_terminal_file_recoveries()
+    _resend_settled_words()
     if _pool().disable_exhausted_worker_pool():
         return
     if (time.time() - _pool()._LAST_SPAWN_TIME) < _pool()._SPAWN_GRACE_SEC:
@@ -176,13 +458,12 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
 
     jobs = []
     for wid, w in list(_pool().WORKERS.items()):
+        if getattr(w, "reaping", False) or w.proc.is_alive():
+            continue
+        # Captured before this tick's drain: a row its own word moves meanwhile (a Pause, a task_done, file
+        # recovery) still leaves this dead slot, and its Job, to the death door (``_dead_job_is_current``).
         meta = _pool().RUNNING.get(w.busy_task_id) if w.busy_task_id else None
-        if getattr(w, "reaping", False) or (
-            isinstance(meta, dict) and isinstance(meta.get("_terminal_file_recovery"), dict)
-        ):
-            continue
-        if w.proc.is_alive():
-            continue
+        finished = isinstance(meta, dict) and isinstance(meta.get("_terminal_file_recovery"), dict)
         w.reaping = True
         task = dict(meta.get("task") or {}) if isinstance(meta, dict) else {}
         attempt = int((meta or {}).get("attempt") or task.get("_attempt") or 1)
@@ -198,7 +479,7 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
                 "attempt": (meta or {}).get("attempt"),
                 "signal": -exitcode if isinstance(exitcode, int) and exitcode < 0 else None,
             })
-        if task and project and not recorded:
+        if task and project and not recorded and not finished:
             _pool().append_jsonl(_pool().DRIVE_ROOT / "logs" / "supervisor.jsonl", {
                 "ts": _pool().utc_now_iso(), "type": "worker_crash_task_dump", "worker_id": wid,
                 "task": task, "started_at": meta.get("started_at"),
@@ -208,6 +489,7 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
             "kind": "confirmed_dead_worker", "worker_id": wid, "worker": w,
             "task_id": str(w.busy_task_id or ""), "meta": meta, "task": task,
             "attempt": attempt, "exitcode": exitcode, "drive_root": str(_pool().DRIVE_ROOT),
+            "phase_generation": (meta or {}).get("phase_generation"),
             "observed_dead_at": time.time(),
         })
     for index, job in enumerate(jobs):
@@ -224,23 +506,60 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
     return [], False
 
 
-def _dead_job_is_current(job: dict) -> bool:
-    """Called under queue lock; a slot id alone never identifies a generation."""
+def _dead_job_is_current(job: dict) -> bool | None:
+    """Called under queue lock; a slot id alone never identifies a generation. False: the slot is no longer this
+    dead process's (replaced, alive, held by a pool stop's ``stop_held``, busy with another task), and nothing here
+    acts. None: the slot is, the captured row is not (its own word moved it, file recovery holds it, another
+    attempt has the id): only the slot is left, its Job still ended before it is replaced, so ``reaping`` never
+    strands it. True: both are."""
+    from supervisor.worker_pool_lifecycle import stop_held
+
     w, task_id, meta = job["worker"], job["task_id"], job["meta"]
+    busy = str(w.busy_task_id or "")
     if (str(_pool().DRIVE_ROOT) != job["drive_root"]
-            or _pool().WORKERS.get(job["worker_id"]) is not w
-            or str(w.busy_task_id or "") != task_id or w.proc.is_alive()):
+            or _pool().WORKERS.get(job["worker_id"]) is not w or stop_held(w)
+            or busy not in ("", task_id) or w.proc.is_alive()):
         return False
     current = _pool().RUNNING.get(task_id) if task_id else None
-    if current is not meta:
-        return False
+    if busy != task_id or current is not meta:
+        return None
     if isinstance(meta, dict):
         task = meta.get("task") or {}
-        return (not isinstance(meta.get("_terminal_file_recovery"), dict)
-                and meta.get("worker_id", job["worker_id"]) == job["worker_id"]
-                and int(meta.get("attempt") or task.get("_attempt") or 1) == job["attempt"]
-                and int(task.get("_attempt") or 1) == int(job["task"].get("_attempt") or 1))
+        return True if (not isinstance(meta.get("_terminal_file_recovery"), dict)
+                        and meta.get("worker_id", job["worker_id"]) == job["worker_id"]
+                        and meta.get("phase_generation") == job.get("phase_generation")
+                        and int(meta.get("attempt") or task.get("_attempt") or 1) == job["attempt"]
+                        and int(task.get("_attempt") or 1) == int(job["task"].get("_attempt") or 1)) else None
     return True
+
+
+def _await_dead_job(job: dict) -> None:
+    """Root death only opens the death door: the dead worker's whole Job ends before its slot or row moves. Each
+    health replay reads the Job once (``join_worker``); it is asked to end on the 1st, 2nd, 4th, 8th... replay, a
+    member nothing can read keeps it open for good, so after ~30s that hold is disclosed once and later replays
+    stay quiet. The slot stays this door's, ``reaping``, and Panic keeps its own claim on the Job."""
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from supervisor.worker_pool_lifecycle import join_worker, stop_worker_job, worker_exited
+
+    proc = job["worker"].proc
+    if vars(proc).get("_ouroboros_worker_job") is None or worker_exited(proc):  # no Job: the root's end is the end
+        return
+    replay = job["_settle_replays"] = int(job.get("_settle_replays") or 0) + 1
+    if replay & (replay - 1) == 0:
+        stop_worker_job(proc)
+    join_worker(proc, 0)
+    if worker_exited(proc):
+        return
+    if not job.get("_unsettled_disclosed") and time.time() - float(job.get("observed_dead_at") or 0) >= 30:
+        job["_unsettled_disclosed"] = True
+        log.warning("Worker %s died but its Job has not settled; its slot and task %s stay held until it does or "
+                    "a Restart ends it", job["worker_id"], job["task_id"] or "-")
+        _pool().append_jsonl(_pool().DRIVE_ROOT / "logs" / "supervisor.jsonl", {
+            "ts": _pool().utc_now_iso(), "type": "worker_job_unsettled", "worker_id": job["worker_id"],
+            "pid": getattr(proc, "pid", None), "task_id": job["task_id"], "replays": replay})
+    pending = TerminalFileRecoveryPending("the dead worker's Job has not settled yet")
+    pending.quiet = replay > 1
+    raise pending
 
 
 def recover_confirmed_dead_worker(job: dict) -> None:
@@ -260,11 +579,33 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     from supervisor.task_reaper import (
         _finish_self_finalized_task, _respawn_after_reap, TerminalFileRecoveryPending,
     )
-
     with _queue_lock:
-        if not _dead_job_is_current(job):
+        if (captured := _dead_job_is_current(job)) is False:
             return
-    w, task_id, task = job["worker"], job["task_id"], job["task"]
+    _await_dead_job(job)
+    w = job["worker"]
+    word_outstanding = False
+    if captured and job.get("task_id") and job.get("phase_generation"):
+        from supervisor.event_observation import delivery_outstanding
+
+        try:  # native teardown is already over; no IPC or wait under Q
+            bus = _pool().get_event_q(create=False)
+        except Exception as exc:
+            raise TerminalFileRecoveryPending("dead worker's event bus is unavailable") from exc
+        word_outstanding = delivery_outstanding(bus, (job["task_id"], job["phase_generation"]))
+    with _queue_lock:  # the end is proven: words its carrier sent meanwhile decide its row (health re-sends them)
+        if (exact := _dead_job_is_current(job)) is False:
+            return
+        if exact and word_outstanding is not False:
+            pending = TerminalFileRecoveryPending("dead worker's park/end delivery is outstanding or unobservable")
+            pending.quiet = word_outstanding is True
+            raise pending
+        row = _pool().RUNNING.get(str(w.busy_task_id or "")) if w.busy_task_id else None
+        words = isinstance(row, dict) and bool(row.get(HELD_WORDS))
+        if words and row[HELD_WORDS].carrier is w and row[HELD_WORDS].attempt == _row_attempt(row):
+            _retire_dead_model_consumers(job)
+            w.busy_task_id = None  # free the ended slot, not the row that still owns its word
+    task_id, task = (job["task_id"], job["task"]) if exact and not words else ("", {})
     root = pathlib.Path(job["drive_root"])
     retry_prepared = "_prepared_scheduled_crash_retry" in job
     if not retry_prepared:
@@ -297,11 +638,13 @@ def recover_confirmed_dead_worker(job: dict) -> None:
                  and str(current.get("status") or "") in _TRULY_TERMINAL_STATUSES
                  and terminal_task_files_ready(root, task, current))
         with _queue_lock:
-            if not _dead_job_is_current(job):
+            if (exact := _dead_job_is_current(job)) is False:
                 return
-            if not retry_prepared:
+            if exact and not retry_prepared:
                 _retire_dead_model_consumers(job)
-        if ready:
+        if exact is None:
+            pass  # its own task_done withdrew the row meanwhile: only the slot is left
+        elif ready:
             _finish_self_finalized_task(
                 queue, _pool(), task, task_id, str(task.get("type") or ""),
                 str(current["status"]), current, terminal_task_metadata(task.get("metadata")),
@@ -336,10 +679,12 @@ def owe_worker_exit(worker: Any, root: Any = None) -> None:
     attempt the process served, so an idle retirement leaves nothing behind.
     ``root`` names a task's own budget store when it is not the pool's.
     """
+    from supervisor.worker_pool_lifecycle import worker_exited
+
     proc = getattr(worker, "proc", None)
     pid = int(getattr(proc, "pid", 0) or 0)
     try:
-        if not pid or proc.exitcode is None or proc.is_alive():
+        if not pid or proc.exitcode is None or not worker_exited(proc):  # a gated worker's Job settled too
             return
     except Exception:
         return  # an unreadable Process proves nothing
@@ -926,7 +1271,7 @@ def _submit_terminal_file_recovery(ctx: Any, task_id: str, meta: dict, state: di
     with q._queue_lock:
         if (ctx.RUNNING.get(task_id) is not meta
                 or meta.get("_terminal_file_recovery") is not state
-                or state["in_flight"] or state["event_sent"]):
+                or meta.get(HELD_WORDS) or state["in_flight"] or state["event_sent"]):
             return
         state["in_flight"] = True
     try:
@@ -953,6 +1298,9 @@ def enqueue_terminal_file_recovery(ctx: Any, evt: dict, task: dict) -> bool:
         meta = ctx.RUNNING.get(task_id)
         if not isinstance(meta, dict):
             return False
+        carrier = held_word_carrier(meta, evt)
+        if isinstance(evt, _ReceivedWord) and carrier is None:
+            return False  # do not lodge its file recovery on a replacement row
         attempt = int(meta.get("attempt") or task.get("_attempt") or 1)
         stamp = evt.get("_files_prepared_attempt")
         if stamp is not None and stamp != attempt:
@@ -961,6 +1309,8 @@ def enqueue_terminal_file_recovery(ctx: Any, evt: dict, task: dict) -> bool:
         if isinstance(state, dict):
             if state["attempt"] != attempt:
                 return False
+            if carrier is not None:
+                state["ended_carrier"] = carrier
             # A returned frame reached drain but its CURRENT publication was
             # unreadable. Leave the next retry to health, not this event loop.
             if stamp is not None:
@@ -968,6 +1318,8 @@ def enqueue_terminal_file_recovery(ctx: Any, evt: dict, task: dict) -> bool:
             return True
         state = {"attempt": attempt, "event": dict(evt), "task": dict(task),
                  "in_flight": False, "event_sent": False}
+        if carrier is not None:
+            state["ended_carrier"] = carrier
         meta["_terminal_file_recovery"] = state
     _reaper()._submit_terminal_file_recovery(ctx, task_id, meta, state)
     return True
@@ -990,6 +1342,7 @@ def _recover_terminal_files(job: dict) -> None:
     from ouroboros.headless import prepare_terminal_task_files, terminal_task_files_ready
     from ouroboros.task_results import load_task_result
     from supervisor import queue as q
+    from supervisor.worker_pool_lifecycle import settling
 
     ctx, task_id, meta, state = (job[key] for key in ("ctx", "task_id", "meta", "state"))
     worker_id = meta.get("worker_id")
@@ -997,7 +1350,12 @@ def _recover_terminal_files(job: dict) -> None:
         if (ctx.RUNNING.get(task_id) is not meta
                 or meta.get("_terminal_file_recovery") is not state):
             return
-        worker = ctx.WORKERS.get(worker_id)
+        worker = ctx.WORKERS.get(worker_id)  # the row's current carrier: a receipt's ``ended_carrier`` proves no end
+        if worker is not None and worker.busy_task_id != task_id:
+            worker = None  # a settled word can outlive its slot; another task's carrier is not this one's
+        if meta.get(HELD_WORDS) or settling(worker):
+            state["in_flight"] = False
+            return
     try:
         prepared = prepare_terminal_task_files(ctx.DRIVE_ROOT, state["task"])
         current = load_task_result(ctx.DRIVE_ROOT, task_id) or {}
@@ -1008,9 +1366,9 @@ def _recover_terminal_files(job: dict) -> None:
             # outage is retryable file custody, never a second model attempt.
             log.warning("Cannot publish terminal files for %s: %s", task_id, prepared.get("error") or "publication incomplete")
             return
-        with q._queue_lock:
+        with q._queue_lock:  # a carrier that began settling meanwhile waits like one found settling above
             if (ctx.RUNNING.get(task_id) is not meta
-                    or meta.get("_terminal_file_recovery") is not state):
+                    or meta.get("_terminal_file_recovery") is not state or meta.get(HELD_WORDS) or settling(worker)):
                 return
             event = {**state["event"], "_files_prepared_attempt": state["attempt"]}
             if event.get("worker_id") is None and worker_id is not None:
@@ -1021,6 +1379,10 @@ def _recover_terminal_files(job: dict) -> None:
             # on drain. An I/O failure above does not fabricate such a result.
             state["event_sent"] = True
             state["terminal_source_present"] = source_present
+            if (ended_carrier := state.get("ended_carrier")) is not None:
+                # Returning prepared files may not turn a held terminal into an unbound bus frame.
+                meta[HELD_WORDS] = _HeldWords(ended_carrier, state["attempt"], deque([event]))
+                return  # the same ticket lane returns it to its exact row
         try:
             _pool().get_event_q().put(event)
         except Exception:

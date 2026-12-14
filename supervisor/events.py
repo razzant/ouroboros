@@ -34,6 +34,7 @@ from ouroboros.subagent_messages import subagent_message_meta  # noqa: F401
 from ouroboros.physical_attempt_context import attempt_view, fold_attempt
 from supervisor.cognitive_operations import EVENT_HANDLERS as _CEH, _handle_cognitive_operation  # noqa: F401
 from supervisor.task_model_wait import EVENT_HANDLERS as _MWH
+from supervisor.worker_health import HELD_WORD_TICKET, receive_held_word
 from supervisor.task_dispatch import (  # noqa: F401 -- facade name tests import
     build_scheduled_task_payload as _build_scheduled_task_payload,
 )
@@ -523,7 +524,12 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any) -> None:
         return
 
     try:
-        handler(evt, ctx)
+        if HELD_WORD_TICKET in evt:
+            with receive_held_word(ctx, evt) as word:
+                if word is not None:
+                    handler(word, ctx)
+        else:
+            handler(evt, ctx)
     except Exception as e:
         # Surface the failure with a full traceback. Previously this only wrote a
         # repr(e) to supervisor.jsonl, so a crashing handler (e.g. an ImportError

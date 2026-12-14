@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import pathlib
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros.config import (
@@ -168,7 +169,9 @@ def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
     """Wait around one image call while keeping inference in a tracked child."""
     from ouroboros.provider_models import provider_for_model
     from ouroboros.deadline_utils import dispatch_window_end_ts, dispatch_window_remaining_sec
+    from ouroboros.model_wait import dispatch_deadline_remaining_sec
     from ouroboros.tools.vision_process import run_vision_child
+    from ouroboros.worker_starts import server_starts
 
     subscription = provider_for_model(kwargs.get("model", ""), use_local=bool(kwargs.get("use_local"))) == "claudexor"
     provider_timeout = float(kwargs.get("timeout") or get_vision_caption_timeout_sec())
@@ -177,10 +180,14 @@ def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
     reserve = 2 * NESTED_SETTLEMENT_MARGIN_SEC + float(kwargs.pop("_finalization_reserve", 0) or 0)
     end = dispatch_window_end_ts(deadline_at=kwargs.pop("_deadline_at", None),
                                  deadline_ts=kwargs.pop("_deadline_ts", None), reserve_sec=reserve)
+    gated = subscription and server_starts()
+    started = time.monotonic() if gated else None
     remaining = None if end is None else dispatch_window_remaining_sec(deadline_ts=end)
     # A subscription call waits on its task's clocks only; ``None`` = none exists, and the
     # child then has no timeout (its control watcher still ends it on Stop).
     operation_timeout = _vision_execution_window() if subscription else provider_timeout
+    if gated and (inherited := dispatch_deadline_remaining_sec()) is not None:
+        operation_timeout = inherited if operation_timeout is None else min(operation_timeout, inherited)
     if remaining is not None:
         operation_timeout = remaining if operation_timeout is None else min(operation_timeout, remaining)
     if operation_timeout is not None and operation_timeout <= 0:
@@ -189,6 +196,9 @@ def _vision_query_with_timeout(client: Any, *, model_role: str = "vision",
         # ``vision_query``'s send window: the child's sends re-check it after its start-up, image preparation and
         # recording, reserve already taken.
         kwargs["caller_dispatch_deadline_ts"] = end
+    if started is not None and operation_timeout is not None:
+        # Server and child share this host's monotonic clock; prepare against the earlier bound just once.
+        kwargs["operation_deadline"] = started + operation_timeout
     child_timeout = None if operation_timeout is None else operation_timeout + NESTED_SETTLEMENT_MARGIN_SEC
     return run_vision_child(child_timeout=child_timeout, subscription=subscription,
                             model_role=model_role, processing_preference=processing_preference, **kwargs)

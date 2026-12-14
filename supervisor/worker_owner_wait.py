@@ -36,7 +36,8 @@ from ouroboros.owner_wait import set_owner_wait
 from ouroboros.store import acquisition_budget
 from supervisor.queue import _queue_lock
 from supervisor.worker_pool_lifecycle import (
-    _serialized_worker_lifecycle, is_worker_slot, retire_or_replace_worker, retire_quiescent_worker,
+    _serialized_worker_lifecycle, is_worker_slot, join_worker, retire_or_replace_worker, retire_quiescent_worker,
+    stop_worker_job,
 )
 
 log = logging.getLogger(__name__)
@@ -430,11 +431,13 @@ def grant_warm_returns() -> None:
         if (not pool.WORKERS or pool._WORKER_POOL_DISABLED_REASON
                 or all(getattr(w, "active_capacity", True) for w in pool.WORKERS.values())):
             return  # no slot is parked: nothing waits to return
-        left = [w for w in pool.WORKERS.values()
-                if not getattr(w, "active_capacity", True) and w.busy_task_id is None]
+        left = [w for w in pool.WORKERS.values()  # a reaping slot is its reaper's (a timeout, a death): never here
+                if not getattr(w, "active_capacity", True) and w.busy_task_id is None and not getattr(w, "reaping", False)]
     for worker in left:
         if not worker.proc.is_alive():
             try:
+                if stop_worker_job(worker.proc):  # a gated worker's whole Job ends first; unsettled, the next tick
+                    join_worker(worker.proc, 0)
                 retire_or_replace_worker(worker.wid, worker)
             except Exception:
                 log.warning("Dead parked worker %s stays for the next tick", worker.wid, exc_info=True)

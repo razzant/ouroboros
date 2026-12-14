@@ -324,6 +324,56 @@ def fold_consumed_resume(meta: Any, drive_root: Any, evt: Optional[Dict[str, Any
     return _apply_consumed_resume(meta, row, evt)
 
 
+def _carrier_word(evt: Dict[str, Any]) -> bool:
+    """A word a carrier returned: stamped with its slot (0 and a host's negative slot are ids too), or a moved Presence
+    turn's (it parks only from its row). Such a word whose row is gone belongs to an attempt that already ended (a
+    timeout or a stop took it), never to a standalone direct turn (#1196): it parks nothing."""
+    record = evt.get("task") if isinstance(evt.get("task"), dict) else {}
+    return evt.get("worker_id") is not None or bool(evt.get("phase_generation") or record.get("_presence_turn"))
+
+
+def prestart_evidence(task: Dict[str, Any], pause: Dict[str, Any], attempt: int) -> bool:
+    """A pre-start owner Pause's positive no-body evidence for this fresh attempt (live and restored)."""
+    import math
+    from ouroboros.owner_wait import fresh_input
+
+    spent = pause.get("execution_consumed_sec")
+    return not (attempt != 1 or pause.get("replay_safe") is not True or type(pause.get("physical_calls")) is not int
+                or pause["physical_calls"] != 0
+                or pause.get("task_attempt") != attempt
+                or not pause.get("fence_id") or pause.get("cause") != "owner_pause"
+                or type(spent) not in (int, float) or not math.isfinite(spent) or spent < 0
+                or not fresh_input(task))
+
+
+def zero_dispatch_evidence(task: dict, pause: dict, attempt: int) -> bool:
+    """The replay-safe budget rail is not the owner's no-body Pause or a durable exact pause."""
+    from ouroboros.task_carrier import conversation_origin
+
+    if pause.get("before_task_start") is True:
+        return prestart_evidence(task, pause, attempt)
+    return (pause.get("task_attempt") == attempt and pause.get("status") == "paused_before_dispatch"
+            and pause.get("replay_safe") is True and type(pause.get("physical_calls")) is int
+            and pause["physical_calls"] == 0 and pause.get("auto_resume") is False
+            and not pause.get("exact_continuation") and not conversation_origin(task))
+
+
+def record_zero_dispatch_park(drive_root: Any, task_id: str, pause: Dict[str, Any]) -> None:
+    """The durable card of a replay-safe zero-dispatch park (the handler's, and a restore's of a held pre-start
+    Pause); a failed write is logged, never raised."""
+    from ouroboros.pause_notices import notice_fields
+
+    prestart, episode_id = bool(pause.get("before_task_start")), uuid.uuid4().hex
+    try:
+        write_task_result(drive_root, task_id, STATUS_SCHEDULED, _field_projector=lambda current, incoming: {
+            **incoming, **notice_fields(current, drive_root, task_id, episode_id, "owner" if prestart else "budget")},
+            reason_code="owner_pause" if prestart else "budget_exhausted", resource_limit=pause,
+            result=("Task paused before its body started; explicit resume or cancel required." if prestart else
+                    "Task paused before its first model dispatch; explicit resume or cancel required."))
+    except Exception:
+        log.warning("Failed to persist budget pause for %s", task_id, exc_info=True)
+
+
 def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
     """An unstarted task can replay. An exact pause has already run and its worker saved
     the continuation before unwinding. The durable row supplies its identity and source."""
@@ -351,7 +401,14 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
             if ctx.RUNNING.get(task_id) is meta:
                 _apply_consumed_resume(meta, observed, evt)
         return
+    from supervisor.queue import _queue_lock
+    from supervisor.worker_health import WordStopped, held_word_carrier, hold_late_words
+
     task_id = str(evt.get("task_id") or "")
+    with _queue_lock:  # a settling carrier's Pause waits, unpublished, for the door that proves its end
+        if hold_late_words(ctx, evt):
+            return
+        ended_carrier = held_word_carrier(ctx.RUNNING.get(task_id), evt)
     pause = evt.get("resource_limit") if isinstance(evt.get("resource_limit"), dict) else {}
     if pause.get("exact_continuation") and isinstance(pause.get("checkpoint"), dict):
         from ouroboros.budget_pause import BudgetPauseSuperseded
@@ -365,8 +422,13 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
     prestart = bool(pause.get("before_task_start"))
     with _parking_lock() as revoked:
         meta = ctx.RUNNING.get(task_id)
+        if (ended_carrier is not None and held_word_carrier(meta, evt) is not ended_carrier) or hold_late_words(ctx, evt):
+            return  # a stop moved the row, or claimed its slot since the first look
         task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else None
         direct = task is None and prestart and evt.get("_is_direct_chat")
+        if direct and _carrier_word(evt):
+            log.info("A carrier's late Pause names no running attempt; it parks nothing: %s", task_id)
+            return
         if direct and isinstance(evt.get("task"), dict) and evt["task"].get("id") == task_id:
             task = evt["task"]
         if task is None:
@@ -374,22 +436,17 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
         if prestart:
             from ouroboros.cancel_intents import active_intent
             if active_intent(task.get("budget_drive_root") or ctx.DRIVE_ROOT, task_id):
+                if ended_carrier is not None:
+                    raise WordStopped("")
                 return  # the accepted Stop owns settlement, never a later Pause event
-            import math
-            from ouroboros.owner_wait import governing_continuation
-            spent = pause.get("execution_consumed_sec")
             attempt = int((meta or {}).get("attempt") or task.get("_attempt") or 1)
-            if (attempt != 1 or pause.get("task_attempt") != attempt or evt.get("task_attempt") != attempt
-                    or not pause.get("fence_id") or pause.get("cause") != "owner_pause"
-                    or type(spent) not in (int, float) or not math.isfinite(spent) or spent < 0
-                    or governing_continuation(task) or task.get("original_task_id") or task.get("timeout_retry_from")):
+            if evt.get("task_attempt") != attempt or not prestart_evidence(task, pause, attempt):
                 raise ValueError("pre-start Pause requires this fresh attempt's no-body evidence")
         if str(pause.get("scope") or "") == "root":
             root_row = _set_root_budget_pause_locked(
                 str(pause.get("root_task_id") or evt.get("root_task_id") or ""), pause, revoked=revoked)
             pause = {**pause, **root_row, "status": "paused_before_dispatch",
                      "replay_safe": True, "physical_calls": 0}
-        ctx.RUNNING.pop(task_id, None)
         resumed_task = dict(task)
         if task.get("_presence_turn"):  # a Presence turn parks as its own built record, never the lane seed (#2566)
             from ouroboros.presence_carrier import park_record
@@ -401,28 +458,15 @@ def _handle_budget_pause(evt: Dict[str, Any], ctx: Any) -> None:
         if direct:
             resumed_task.setdefault("priority", 1)
             resumed_task.setdefault("queued_at", utc_now_iso())
+        ctx.RUNNING.pop(task_id, None)
         if not any(str(item.get("id") or "") == task_id for item in ctx.PENDING):
             ctx.PENDING.append(resumed_task)
             ctx.sort_pending()
         worker_id = evt.get("worker_id")
-        if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
-            ctx.WORKERS[worker_id].busy_task_id = None
-    from ouroboros.pause_notices import notice_fields
-    episode_id = uuid.uuid4().hex
-    try:
-        write_task_result(
-            ctx.DRIVE_ROOT,
-            task_id,
-            STATUS_SCHEDULED,
-            _field_projector=lambda current, incoming: {
-                **incoming, **notice_fields(current, ctx.DRIVE_ROOT, task_id, episode_id, "owner" if prestart else "budget")},
-            reason_code="owner_pause" if prestart else "budget_exhausted",
-            resource_limit=pause,
-            result=("Task paused before its body started; explicit resume or cancel required." if prestart else
-                    "Task paused before its first model dispatch; explicit resume or cancel required."),
-        )
-    except Exception:
-        log.warning("Failed to persist budget pause for %s", task_id, exc_info=True)
+        slot = ctx.WORKERS.get(worker_id)
+        if slot is not None and (ended_carrier is None or slot is ended_carrier) and slot.busy_task_id == task_id:
+            slot.busy_task_id = None
+    record_zero_dispatch_park(ctx.DRIVE_ROOT, task_id, pause)
     event = {
         "ts": evt.get("ts", utc_now_iso()),
         "type": "budget_scope_paused",
@@ -460,17 +504,18 @@ class OwnerFenceUnknown(RuntimeError):
 
 
 def acceptance_park_owner(fence: Dict[str, Any], worker: Any, task_id: str, attempt: int, *,
-                          direct_turn: bool = False) -> Optional[Dict[str, Any]]:
+                          direct_turn: bool = False, ended_carrier: Any = None) -> Optional[Dict[str, Any]]:
     """Q held: whom an exact park binds its attempt's acceptance fence to, or None. Only the physical owner of
     this attempt can carry its paused continuation. The inline conversation executor owns its fence in this
     process, like a direct chat turn."""
     from ouroboros.task_carrier import INLINE_EXECUTORS
 
-    owner = fence.get("pooled_owner")
+    owner, worker = fence.get("pooled_owner"), ended_carrier if ended_carrier is not None else worker
     inline = worker is not None and getattr(worker, "executor", "worker") in INLINE_EXECUTORS
     parked = ({"direct_owner": {"task_attempt": attempt}}
               if (direct_turn or inline) and "pooled_owner" not in fence else None)
-    if (not direct_turn and worker is not None and isinstance(owner, dict) and worker.busy_task_id == task_id
+    if (not direct_turn and worker is not None and isinstance(owner, dict)
+            and (ended_carrier is not None or worker.busy_task_id == task_id)
             and type(owner.get("pid")) is int and owner["pid"] == worker.proc.pid
             and type(owner.get("task_attempt")) is int and owner["task_attempt"] == attempt):
         parked = {"pooled_owner": dict(owner)}
@@ -515,8 +560,10 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
         BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, budget_pause_row, exact_pause_marker,
     )
     from ouroboros.model_detach import detached_fields, is_detach
+    from ouroboros.store import StoreBusy
     from supervisor import queue as queue_mod
     from supervisor.queue import _queue_lock
+    from supervisor.worker_health import WordUnread, check_held_pause, held_word_carrier, hold_late_words
 
     evt = evt or {}
     sort_pending = getattr(ctx, "sort_pending", None) or queue_mod.sort_pending
@@ -532,13 +579,19 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
         direct_turn = False
         if task is None and evt.get("_is_direct_chat") and isinstance(evt.get("task"), dict) \
                 and str(evt["task"].get("id") or "") == task_id:
+            if _carrier_word(evt):
+                raise BudgetPauseSuperseded(f"a carrier's late park names no running attempt: {task_id}")
             task = dict(evt["task"])
             meta = {"task": task, "attempt": int(task.get("_attempt") or 1), "worker_id": None}
             direct_turn = True
         if task is None:
             raise RuntimeError(f"budget-paused task is not running: {task_id}")
+        ended_carrier = held_word_carrier(meta, evt)
     result_root = pathlib.Path(task.get("budget_drive_root") or ctx.DRIVE_ROOT)
-    row = budget_pause_row(result_root, task_id)
+    try:
+        row = budget_pause_row(result_root, task_id)
+    except (OSError, StoreBusy) as exc:  # before any park effect: a held word is offered again
+        raise WordUnread(f"pause row of {task_id} unread") from exc
     attempt = int(meta.get("attempt") or task.get("_attempt") or 1)
     if (row.get("pause_id") != pause_id or row.get("state") not in {STATE_PAUSING, STATE_PAUSED}
             or int(row.get("task_attempt") or 0) != attempt or not row.get("source_ref")):
@@ -551,7 +604,8 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
     paused_task = dict(task)
     if task.get("_presence_turn"):
         from ouroboros.presence_carrier import park_record
-        paused_task = park_record(task, result_root, evt.get("task"))
+        paused_task = park_record({**task, "_budget_pause": marker}, result_root, evt.get("task"), project_hold=False)
+        marker = paused_task["_budget_pause"]  # the missing record's refusal lives on this exact pause point
     owner_fence = (_owner_park_fence_id(result_root, marker["root_task_id"])
                    if marker["scope"] == "root" and row.get("reason") == "owner" else "")
     if owner_fence is None and defer_unknown_owner_fence:
@@ -563,10 +617,15 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
     deferred = source == "worker_event" and not task.get("_presence_turn") and writer_alive()
     ticket = ParkTicket(source=source, grant_id=str((row.get("grant") or {}).get("grant_id") or ""),
                         ts=evt.get("ts") or utc_now_iso())
+    if ended_carrier is not None:
+        check_held_pause(ctx.DRIVE_ROOT, task, task_id)
     with synchronous_park(ticket, enabled=not deferred):
         with _parking_lock() as revoked:
-            if ctx.RUNNING.get(task_id) is not (None if direct_turn else meta):
+            if (ctx.RUNNING.get(task_id) is not (None if direct_turn else meta)
+                    or ended_carrier is not None and held_word_carrier(meta, evt) is not ended_carrier):
                 raise BudgetPauseSuperseded(f"parking attempt changed: {task_id}")
+            if not direct_turn and evt and hold_late_words(ctx, evt):  # before any park side effect
+                return marker
             pending = next((item for item in ctx.PENDING if item.get("id") == task_id), None)
             if pending is not None:
                 current = (pending.get("_budget_pause") or {}).get("checkpoint") or {}
@@ -576,13 +635,12 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
             fence = queue_mod.ACCEPTANCE_FENCES.get(marker["root_task_id"]) or {}
             lane_turn = bool(task.get("_is_direct_chat")) or bool(evt.get("_is_direct_chat"))
             parked = acceptance_park_owner(fence, ctx.WORKERS.get(meta.get("worker_id")), task_id, attempt,
-                                           direct_turn=direct_turn)
+                                           direct_turn=direct_turn, ended_carrier=ended_carrier)
             bind_paused_continuation(fence, task_id, parked, row)
             latch_root_park_locked(marker, owner_fence, revoked=revoked)
             if not direct_turn and isinstance(meta, dict) and isinstance(meta.get("task"), dict):
                 from ouroboros.owner_model import preserve_carrier
                 paused_task.update(preserve_carrier(meta["task"], paused_task))
-            ctx.RUNNING.pop(task_id, None)
             paused_task["_budget_pause"] = marker
             paused_task["_park_confirmation"] = ticket
             # The worker recorded detachment on the durable pause, after it received its task.
@@ -597,15 +655,17 @@ def install_exact_budget_pause(ctx: Any, task_id: str, checkpoint: Dict[str, Any
                 paused_task.setdefault("queued_at", utc_now_iso())
                 paused_task["_attempt"] = attempt  # the attempt this pause row was just checked against
                 paused_task["_is_direct_chat"] = True
+            if (pending is None and not direct_turn and row.get("reason") == "sleep" and not is_detach(row.get("sleep"))
+                    and (paused_task.get("_budget_pause_resume") or {}).get("pause_id") != pause_id):
+                paused_task.pop("_budget_pause_resume", None)
+            ctx.RUNNING.pop(task_id, None)
             if pending is None:
-                if (not direct_turn and row.get("reason") == "sleep" and not is_detach(row.get("sleep"))
-                        and (paused_task.get("_budget_pause_resume") or {}).get("pause_id") != pause_id):
-                    paused_task.pop("_budget_pause_resume", None)
                 ctx.PENDING.append(paused_task)
                 sort_pending()
             worker_id = evt.get("worker_id") if evt else meta.get("worker_id")
-            if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
-                ctx.WORKERS[worker_id].busy_task_id = None
+            slot = ctx.WORKERS.get(worker_id)
+            if slot is not None and (ended_carrier is None or slot is ended_carrier) and slot.busy_task_id == task_id:
+                slot.busy_task_id = None
             mark_dirty_locked("budget_pause_exact_continuation")
         if not deferred:
             finish_exact_park(ctx, paused_task, marker, ticket,

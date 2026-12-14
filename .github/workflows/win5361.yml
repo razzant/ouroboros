@@ -1,0 +1,564 @@
+# Temporary keyless qualification for #5361. The integrator removes this file and the smoke script
+# from the product commit. A separate qualification merge has the intended target as parent 1 and
+# the original contribution as parent 2. Only the fixed JSON projection leaves the hosted runner.
+name: win5361 qualification
+
+on:
+  push:
+    branches: ['qualification/win5361-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win5361-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/heads/qualification/win5361-') && github.event.deleted == false
+    runs-on: windows-latest
+    timeout-minutes: 200
+    steps:
+      - name: Require disposable Windows
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw 'Qualification requires a GitHub-hosted Windows runner.'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.10.11'
+          architecture: x64
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: '0.13.13'
+          enable-cache: false
+
+      - name: Run contained qualification with private diagnostics
+        id: qualify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $code = @'
+          import ast
+          from collections import Counter
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import traceback
+          import xml.etree.ElementTree as ET
+
+          WS = Path(os.environ['GITHUB_WORKSPACE']).resolve()
+          TMP = Path(os.environ['RUNNER_TEMP']).resolve()
+          Q = TMP / 'w5361'
+          PUBLIC = TMP / 'win5361-qualification.json'
+          SMOKE = 'tests/windows_worker_job_installation_smoke.py'
+          BASE = 'f0e87e5ba86ab28b1c59c3f7a99516d0f92c4ebe'
+          TIP = '553d37c1a223e8cca7dbaa8db8c015e0677da2eb'
+          VERSIONS = {'310': '3.10.11', '312': '3.12.15'}
+          PYTEST_ARGS = ['-o', 'addopts=', '-o', 'junit_family=xunit2', '-o', 'xfail_strict=true',
+                         '-p', 'no:cacheprovider', '--tb=short', '--timeout=900']
+          NATIVE_FIRST = (
+              'tests/test_launcher_quit_engine.py::test_a_real_panic_during_a_quit_stop_requests_the_ledgered_engine_at_once',
+              'tests/test_kept_service_release.py::test_a_local_launch_is_one_row_under_its_declaration_id_and_stops_by_that_id',
+          )
+          NATIVE = {
+              'launcher_quit_engine': [
+                  f'test_windows_retirement_returns_only_after_its_real_job_members_are_gone[{p}]'
+                  for p in ('False', 'True')] + [
+                  f'test_windows_engine_leaves_its_generation_job_through_a_silent_job_but_not_a_refusing_one[{p}]'
+                  for p in ('venv-redirector', 'silent-job')],
+              'tracked_tree_containment': [
+                  f'test_windows_a_child_without_its_own_job_still_runs_and_its_tree_stays_unknown[{f}-{w}]'
+                  for f in ('no Job', 'assignment refused') for w in ('server', 'gated-worker')] + [
+                  'test_a_tracked_childs_job_refuses_breakaway_which_msys2_reads_before_its_spawns'],
+              'worker_emergency_exit': [f'test_native_worker_stop_does_not_require_lifeline_or_callback[{m}]'
+                                        for m in ('startup_log', 'no_lifeline', 'callback_hangs')] + [
+                  'test_ordinary_stop_channel_retirement_does_not_panic_owned_daemon'],
+              'kept_service_release': ['test_windows_activity_stop_keeps_legacy_launch_without_job_proof'],
+              'workspace_executor_services': [
+                  f'test_windows_executor_cleanup_finds_child_drive_records_without_pid_stop[{case}]'
+                  for case in ('panic-settle', 'waited-cleanup')],
+              'workspace_executor_cleanup': ['test_windows_executor_cleanup_does_not_signal_unverified_hashless_record'],
+          }
+          PORTABLE = {
+              'worker_crash_retry': [f'test_a_dead_gated_workers_job_ends_before_its_task_or_slot_is_recovered[{p}]'
+                                     for p in ('task_done-withdrew-the-row', 'row-kept')] + [
+                  'test_a_dead_carriers_turn_retries_on_its_lane_never_through_pending',
+                  *(f'test_a_refused_exact_continuation_load_parks_the_same_id_again[{why}-{role}]'
+                    for why in ('grant_not_live', 'source_removed') for role in ('pooled_canonical', 'headless_child'))],
+              'restart_retention': ['test_panic_adds_no_prerequisite_before_the_kill'],
+              'owned_shutdown': ['test_kill_workers_joins_outside_the_queue_lock'],
+              'process_custody': ['test_spawn_sites_are_custodied_or_allowlisted',
+                                  'test_every_process_kind_names_who_stops_it_at_each_door'],
+              'resume_handover': ['test_acknowledged_return_of_a_root_with_a_closed_consumed_fence_waits_for_resume'],
+              'conversation_lane_traps': ['test_a_spawned_or_forkserver_carrier_keeps_the_servers_proxy_policy[spawn]',
+                                          'test_a_told_child_checks_its_base_then_warms_before_its_worker_ready'],
+              'conversation_lane_pool': [
+                  f'test_a_refused_worker_job_starts_no_carrier_and_names_the_degraded_executors_reason[{p}]'
+                  for p in ('control', 'job-refused')],
+              'conversation_lane_degraded': [
+                  'test_a_physical_fact_runs_the_turn_inline_and_discloses_it[job_refused]'],
+              'conversation_lane_admission': ['test_a_dead_carriers_retry_whose_barrier_failed_waits_unstarted_for_its_row'],
+              'conversation_lane_laws': [
+                  'test_a_dead_carrier_takes_its_fact_along_and_the_retry_reads_again_what_its_attempt_had_read'],
+              'remote_ssh': [f'test_only_an_attaching_handshake_renews_and_its_retry_shares_one_deadline[{p}]'
+                             for p in ('absolute', 'legacy')] + [
+                  'test_a_gateway_lets_every_attaching_caller_renew_bounded_or_not_and_never_a_non_attaching_one',
+                  *(f'test_gateway_shares_one_deadline_across_cold_attach_handshake_and_renewal[{case}-{bound}]'
+                    for case in ('renew', 'spent-in-attach', 'late-handshake', 'unbounded', 'infinite')
+                    for bound in ('False', 'True'))],
+              'memory_view_job': ['test_a_pool_workers_context_build_holds_the_jobs_view',
+                                  'test_a_job_ends_once_its_workers_end_of_the_pipe_is_gone_and_lives_while_it_is_held'],
+          }
+          SIZE = {
+              'smoke': ['test_no_oversized_modules', 'test_size_ratchet_manifest_matches_live_tree',
+                        'test_size_ratchet_transition_against_explicit_base', 'test_no_extremely_oversized_functions'],
+              'repo_health_smoke': ['test_checked_in_manifest_generator_check_is_exact'],
+              'reference_book_budgets': ['test_a_change_does_not_grow_the_body_map',
+                                         'test_every_book_chapter_fits_one_default_read',
+                                         'test_a_change_does_not_grow_bible_or_the_prompts',
+                                         'test_a_change_does_not_grow_first_request_low_max',
+                                         'test_a_change_does_not_grow_first_request_nano',
+                                         'test_first_request_ratchet_is_symmetric_across_git_and_archive_and_includes_connections'],
+          }
+          # These are proof anchors, not every optional diagnostic the producer may add. The final
+          # raw summary must also say every check it declares passed, including exact cleanup.
+          SURVIVAL = {'everything_of_worker_ended_at_release', 'lock_free_at_release', 'kept_alive_at_release',
+                      'generation_stop_ends_kept'}
+          OUTER = {'raw_grandchild_in_outer_job'}
+          CONTROL = OUTER | {'control_grandchild_alive_at_release', 'control_lock_held_at_release'}
+          CASES = {
+              ('witness', 'production'): {'early_exit_is_ended_by_its_boundary', 'late_exit_is_not_ended_at_its_boundary',
+                                          'late_exit_is_seen_later', 'reused_number_is_unknown', 'unreadable_wait_is_unknown'},
+              ('crash', 'production'): SURVIVAL | OUTER | {'grandchild_in_worker_job', 'chromium_works_with_sandbox',
+                  'chromium_in_worker_job', 'memory_view_child_in_worker_job', 'memory_view_child_exited',
+                  'fixture_task_ran', 'kept_service_workspace_bound'},
+              ('crash', 'permissive'): CONTROL | {'permissive_flags_set', 'grandchild_left_worker_job',
+                                               'grandchild_still_contained', 'control_worker_job_settled'},
+              ('crash', 'base'): CONTROL | {'base_worker_has_no_job', 'raw_grandchild_outlives_root_alone'},
+              ('panic', 'production'): OUTER | {'panic_asked_the_exact_job', 'worker_and_raw_grandchild_ended',
+                                        'lock_free_after_panic', 'worker_job_settles_after_panic'},
+              ('retire', 'production'): SURVIVAL | OUTER | {'worker_left_its_loop',
+                  'fixture_task_ran', 'kept_service_workspace_bound',
+                  'wrapper_and_child_share_exact_launch_and_generation_jobs', 'wrapper_exits_before_one_kept_stop',
+                  'single_kept_stop_spares_other_after_wrapper_exit'},
+              ('birth', 'production'): {'kept_service_workspace_bound', 'worker_died_before_ledger_publication', 'service_alive_while_unanswered',
+                                        'update_blocks_unpublished_kept_start', 'update_fence_proves_kept_ended_or_refuses'},
+              ('install', 'production'): {'A_cold_worker_engine_request', 'A_owner_stop_accepted', 'A_task_cancelled',
+                  'A_as_required_at_boundary', 'B_as_required_at_boundary', 'R_as_required_at_boundary',
+                  'R_engine_same_and_answering', 'R_restart_went_through_each_seam_once',
+                  'K_as_required_at_boundary', 'K_kept_ended_at_native_retire', 'K_engine_same_and_answering',
+                  'K_kept_writer_ledgered_before_crash', 'K_successor_L_exact_membership',
+                  'K_successor_writer_fence_passed', 'K_kept_launch_no_longer_owes_writer_proof',
+                  'Q_as_required_at_boundary',
+                  'P_as_required_at_boundary', 'Q_launcher_quit_cleanly', 'P_panic_flag_written',
+                  'P_engine_live_on_second_generation', 'stock_ports_unoccupied', 'P_stock_ports_still_unoccupied',
+                  *(f'{label}_bystanders_unaffected' for label in 'ABRKQP'),
+                  *(f'{label}_L_exact_membership' for label in 'ABRKQP'),
+                  *(f'{label}_ended_when_retire_returned' for label in 'BRK')},
+          }
+          SMOKE_RUNS = {f'py{tag}-{case}-{variant}': (tag, case, variant)
+                        for tag in VERSIONS for case, variant in CASES if case != 'install' or tag == '312'}
+          NAMES = ('native310', 'native312', 'portable310', 'portable312', 'size', 'structure')
+          REPORT = {'identity': None, 'steps': {name: 'not_run' for name in ('shape', 'shipped', 'env', *NAMES)},
+                    'suites': {name: {'ok': False, 'code': 'not_run'} for name in NAMES},
+                    'smokes': {name: {'ok': False, 'code': 'not_run'} for name in SMOKE_RUNS}, 'setup': {}}
+          SAFE_CLASSES = {'AssertionError', 'AttributeError', 'CalledProcessError', 'FileExistsError', 'FileNotFoundError',
+                          'ImportError', 'JSONDecodeError', 'KeyError', 'ModuleNotFoundError', 'OSError', 'ParseError',
+                          'PermissionError', 'RuntimeError', 'TimeoutError', 'TimeoutExpired', 'TypeError', 'ValueError'}
+          OBSERVED = {'alive', 'ended', 'unknown', 'absent', 'refused', 'first_write', 'in', 'out', 'free', 'held'}
+          OBSERVATIONS = {'grandchild_in_some_job', 'grandchild_in_worker_job', 'release_grandchild',
+                          'release_bash', 'release_kept', 'lock_at_release', 'service_at_fence', 'fence_answer'}
+          COUNT_KEYS = {'generations', 'chromium_processes', 'worker_job_members', 'members_gone_before_hold',
+                        'members_unproven', 'release_not_ended', 'A_answer_status', 'R_answer_status',
+                        'P_answer_status', 'Q_launcher_exit', 'P_launcher_exit', 'alive_at_cleanup'}
+          STAGES = {'start', 'witness', 'crash', 'task', 'release', 'panic', 'retire', 'birth', 'fence', 'K_fence',
+                    'install', 'engine_fetch', 'bystanders', 'launcher-1', 'launcher-2', 'P_panic',
+                    *(f'{label}_door' for label in 'ABRKQ')}
+          SOURCE = {}
+          PY = {}
+
+          def record():
+              suite = REPORT['suites']
+              ok = REPORT['verdict'] = {name: all(suite[n]['ok'] for n in NAMES[:4])
+                                            and all(row['ok'] for row in REPORT['smokes'].values())
+                                        if name == 'windows_behaviour' else suite[name]['ok']
+                                        for name in ('windows_behaviour', 'size', 'structure')}
+              PUBLIC.write_text(json.dumps(REPORT, indent=1), encoding='utf-8')
+              return ok
+
+          def read_json(path):
+              if path.stat().st_size > 16 * 1024 * 1024:
+                  raise ValueError('oversize proof')
+              return json.loads(path.read_text(encoding='utf-8'))
+
+          def error_projection(text):
+              # Only tracked repository source filenames; never raw traceback lines, messages, or parameter IDs.
+              found = []
+              for m in re.finditer(r'File "([^"\r\n]+\.py)", line (\d{1,6})|(?:^|\n)\s*((?:tests|scripts)/[\w/.-]+\.py):(\d{1,6}):', text):
+                  file, line = (m[1], m[2]) if m[1] else (m[3], m[4])
+                  p = Path(file)
+                  for root in (WS, Q / 'base'):
+                      name = p.relative_to(root).as_posix() if p.is_absolute() and p.is_relative_to(root) else file
+                      if name in SOURCE and (location := f'{SOURCE[name]}:{line}') not in found:
+                          found.append(location)
+              classes = [m for m in re.findall(r'(?:^|\n)\s*(?:E\s+)?([A-Za-z]+(?:Error|Exception|Expired))(?=[:\n]|$)', text)
+                         if m in SAFE_CLASSES]
+              return {'error_class': classes[-1] if classes else 'unclassified', 'error_at': found[-8:]}
+
+          def failure(exc):
+              # This is the workflow controller's own exception, never write its arbitrary string publicly.
+              with (Q / 'controller.log').open('a', encoding='utf-8') as log:
+                  traceback.print_exception(type(exc), exc, exc.__traceback__, file=log)
+              name = type(exc).__name__
+              return {'ok': False, 'code': 'controller_error', 'error_class': name if name in SAFE_CLASSES else 'unclassified',
+                      'error_at': [f'qualification-driver:{traceback.extract_tb(exc.__traceback__)[-1].lineno}']}
+
+          def private(name, argv, *, cwd=WS, env=None, timeout=None):
+              with (Q / f'{name}.log').open('xb') as log:
+                  return subprocess.run(list(map(str, argv)), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode
+
+          def setup(name, argv, **options):
+              try:
+                  code = private(name, argv, **options)
+              except (OSError, subprocess.TimeoutExpired) as exc:
+                  REPORT['setup'][name] = failure(exc)
+                  raise
+              row = REPORT['setup'][name] = {'returncode': code, 'ok': code == 0}
+              if code:
+                  row.update(error_projection((Q / f'{name}.log').read_text(encoding='utf-8', errors='replace')[-16384:]))
+                  raise RuntimeError('setup returned nonzero')
+              record()
+
+          def setup_python():
+              env = {k: v for k, v in os.environ.items() if not k.startswith(('UV_', 'PIP_', 'PYTHON'))
+                     and not k.endswith(('_TOKEN', '_KEY', '_PASSWORD', '_SECRET', '_CREDENTIALS'))
+                     and k not in {'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY'}}
+              env.update(UV_NO_CACHE='1', UV_PYTHON_DOWNLOADS='never', PIP_NO_CACHE_DIR='1', PYTHONDONTWRITEBYTECODE='1',
+                         PLAYWRIGHT_BROWSERS_PATH=str(Q / 'chromium'))
+              shipped = Q / 'shipped' / 'python.exe'
+              setup('shipped_download', ['pwsh', '-NoLogo', '-NoProfile', '-NonInteractive', '-File',
+                  WS / 'scripts/download_python_standalone.ps1', '-Dest', shipped.parent, '-InterpreterOnly'], cwd=Q,
+                  env=env, timeout=900)
+              setup('shipped_probe', [shipped, '-I', '-S', '-c',
+                  "import sys; assert sys.platform == 'win32' and sys.version.split()[0] == '3.12.15'"], cwd=Q, env=env)
+              REPORT['steps']['shipped'] = 'success'
+              REPORT['steps']['env'] = 'in_progress'
+              # uv.lock: same Windows wheel family on both interpreters, with a Python-specific Pillow line.
+              probe = '''import importlib.metadata as md, importlib.util, os, sys, sysconfig
+          from pathlib import Path
+          version, base, workspace = sys.argv[1:]
+          assert sys.platform == 'win32' and sys.implementation.name == 'cpython' and sys.maxsize > 2**32
+          assert sys.version.split()[0] == version and sys.prefix != sys.base_prefix
+          assert Path(sys._base_executable).resolve() == Path(base).resolve()
+          assert Path(sys.executable).resolve() != Path(base).resolve(), 'requires the venv redirector'
+          for name in ('ouroboros', 'supervisor', 'server', 'launcher', 'tests', 'scripts'):
+              assert importlib.util.find_spec(name) is None, name
+          for item in Path(sysconfig.get_paths()['purelib']).iterdir():
+              assert not item.name.casefold().startswith('__editable__')
+              if item.suffix == '.pth':
+                  assert workspace.casefold().replace(chr(92), '/') not in item.read_text(encoding='utf-8').casefold().replace(chr(92), '/')
+          pins = {'playwright': '1.65.3', 'pytest': '9.1.1', 'pytest-timeout': '2.4.0', 'pytest-xdist': '3.8.0', 'psutil': '7.2.2',
+                  'pillow': '12.3.0' if version.startswith('3.10.') else '13.0.0'}
+          assert all(md.version(name) == expected for name, expected in pins.items())
+          '''
+              for tag, base_python in (('310', Path(sys.executable)), ('312', shipped)):
+                  venv = Q / f'v{tag}'
+                  setup(f'sync{tag}', ['uv', 'sync', '--locked', '--extra', 'browser', '--group', 'dev',
+                                       '--no-install-project', '--python', base_python],
+                        env={**env, 'UV_PROJECT_ENVIRONMENT': str(venv)}, timeout=900)
+                  PY[tag] = venv / 'Scripts' / 'python.exe'
+                  setup(f'probe{tag}', [PY[tag], '-I', '-c', probe, VERSIONS[tag], base_python, WS], cwd=Q, env=env)
+              # Use the product's checksum-verified binary, not Playwright's unrelated browser revision.
+              chrome = '''import os, sys
+          sys.path.insert(0, os.getcwd())
+          from ouroboros.chromium_runtime import browsers_root, host_pin, installed_executable, main
+          assert main(['install']) == 0
+          root = browsers_root(os.environ['PLAYWRIGHT_BROWSERS_PATH'])
+          path = installed_executable(root, host_pin())
+          assert path is not None and path.is_file() and path.resolve().is_relative_to(root.resolve())
+          '''
+              REPORT['setup']['chromium'] = contained('chromium', '310', 900, ['-I', '-B', '-c', chrome], env)
+              assert REPORT['setup']['chromium']['ok'], 'Chromium preparation unconfirmed'
+              return env
+
+          def git(*args):
+              with (Q / 'git.log').open('ab') as log:
+                  return subprocess.check_output(['git', '-C', str(WS), *args], stderr=log)
+
+          def shape():
+              e = read_json(Path(os.environ['GITHUB_EVENT_PATH']))
+              repo = os.environ['GITHUB_REPOSITORY']
+              ref, head = os.environ['GITHUB_REF'], os.environ['GITHUB_SHA']
+              assert repo == e['repository']['full_name'] == 'razzant/ouroboros'
+              assert os.environ['GITHUB_ACTIONS'] == 'true' and os.environ['GITHUB_EVENT_NAME'] == 'push'
+              assert sys.platform == 'win32' and os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'
+              assert ref.startswith('refs/heads/qualification/win5361-') and e['ref'] == ref
+              assert e['deleted'] is False and e['after'] == head
+              parents = git('rev-list', '--parents', '-n', '1', 'HEAD').decode('ascii').split()
+              tree = git('rev-parse', 'HEAD^{tree}').decode('ascii').strip()
+              assert parents == [head, BASE, TIP] and re.fullmatch(r'[0-9a-f]{40}', head) and re.fullmatch(r'[0-9a-f]{40}', tree)
+              assert not git('status', '--porcelain')
+              overlays = {'.github/workflows/win5361.yml', SMOKE}
+              tracks = lambda rev: set(git('ls-tree', '-r', '--name-only', '-z', rev).decode('utf-8').split('\0'))
+              paths = tracks('HEAD')
+              assert overlays <= paths and not overlays & (tracks(BASE) | tracks(TIP))
+              SOURCE.update({name: name for name in paths if re.fullmatch(r'[A-Za-z0-9_./-]+\.py', name)})
+              return {'head': head, 'base_head_parent_1': BASE, 'tip_head_parent_2': TIP, 'tree': tree,
+                      'overlay_in_tip': False, 'overlay_only_on_head': True,
+                      **{f'paths_changed_vs_{k}': git('diff', '--name-only', '-z', sha, 'HEAD').count(b'\0')
+                         for k, sha in (('base', BASE), ('tip', TIP))}}
+
+          def contained(name, tag, timeout, args, env):
+              out = Q / f'{name}-evidence'
+              command = [str(PY[tag]), *map(str, args)]
+              code = private(name, [PY[tag], '-I', '-B', '-S', 'scripts/safe_test.py', '--temp-parent', Q / 'st',
+                                    '--evidence-dir', out, '--timeout', timeout, '--', *command], env=env)
+              records = list(out.glob('run-*'))
+              row = {'returncode': code, 'receipt': 'missing_or_ambiguous', 'ok': False}
+              if len(records) == 1:
+                  try:
+                      data = read_json(records[0] / 'result.json')
+                      owner = read_json(records[0] / 'owner.json')
+                      clean = {k: data[k] == '' for k in ('containment_error', 'launch_error', 'source_gap', 'stopped',
+                                    'interrupt_escalation', 'evidence_fallback', 'evidence_error')}
+                      cleanup = data['cleanup']
+                      identity = (data['command'] == owner['command'] == command and data['scratch'] == owner['scratch']
+                                  and Path(data['scratch']).parent == Q / 'st')
+                      row['receipt'] = ('complete' if all(clean.values()) and identity and data['execution'] == 'executed'
+                                        and type(data['returncode']) is int and data['returncode'] == code
+                                        and isinstance(cleanup['released'], list) and isinstance(cleanup['retained'], list)
+                                        and data['kept'] == [] and data['retention_reason'] == ''
+                                        and data['containment_tokens'] == []
+                                        else 'unconfirmed')
+                      # A retained empty/undeclared file is not a failed Job reap or an identified live process.
+                      row['scratch_retained'] = bool(cleanup['retained'])
+                      row['receipt_gaps'] = [k for k, ok in clean.items() if not ok]
+                  except (OSError, ValueError, TypeError, KeyError):
+                      row['receipt'] = 'unreadable'
+              row['ok'] = row['receipt'] == 'complete' and code == 0
+              if not row['ok']:
+                  with (Q / f'{name}.log').open('rb') as log:
+                      log.seek(max(0, log.seek(0, 2) - 65536))
+                      row.update(error_projection(log.read().decode('utf-8', errors='replace')))
+              return row
+
+          def module(name):
+              return f'tests/test_{name}.py'
+
+          def functions(path):
+              declarations = [n for n in ast.parse((WS / path).read_text(encoding='utf-8')).body
+                              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+              return {node for n in declarations for node in (
+                  {f'{path}::{n.name}::{m.name}' for m in n.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and m.name.startswith('test_')} if isinstance(n, ast.ClassDef) and n.name.startswith('Test') else
+                  {f'{path}::{n.name}'} if not isinstance(n, ast.ClassDef) and n.name.startswith('test_') else set())}
+
+          def pair(nodeid):
+              # JUnit xunit2's class/name encoding: only the structural prefix uses :: separators.
+              plain, bracket, params = nodeid.partition('[')
+              file, *chain = plain.split('::')
+              assert file.endswith('.py') and chain
+              return '.'.join([file[:-3].replace('/', '.'), *chain[:-1]]), chain[-1] + bracket + params
+
+          # Capture the exact selected nodes in the very invocation that writes this private JUnit.
+          COLLECT = '''import json, os, sys
+          from pathlib import Path
+          target, size_base, *args = sys.argv[1:]
+          if size_base:
+              # safe_test scrubs inherited policy variables. Restore only the pinned size controls here.
+              os.environ['OURO_SIZE_RATCHET_BASE_REF'] = size_base
+              os.environ['OURO_BOOK_GROWTH_MODE'] = 'block'
+              os.environ.pop('GITHUB_EVENT_NAME', None)
+          sys.path.insert(0, os.getcwd())
+          import pytest
+          class Inventory:
+              def pytest_collection_finish(self, session):
+                  Path(target).write_text(json.dumps([item.nodeid for item in session.items]), encoding='utf-8')
+          raise SystemExit(pytest.main(args, plugins=[Inventory()]))
+          '''
+
+          def suite(name, tag, exact, whole, env):
+              xml, ids = Q / f'{name}.xml', Q / f'{name}.json'
+              first = NATIVE_FIRST if name.startswith('native') else ()
+              exact_ids = set(first) | {f'{module(key)}::{test}' for key, tests in exact.items() for test in tests}
+              files = [module(key) for key in whole]
+              whole_ids = set().union(*(functions(path) for path in files))
+              assert all(functions(path) for path in files)
+              assert all(node.partition('[')[0] in functions(node.split('::', 1)[0]) for node in exact_ids)
+              opts = ['-m', 'size_ratchet'] if name == 'size' else []
+              launch = contained(name, tag, 2400 if name in ('size', 'structure') else 3600,
+                  ['-I', '-B', '-c', COLLECT, ids, BASE if opts else '', *PYTEST_ARGS, *opts,
+                   f'--junitxml={xml}', *first, *files, *sorted(exact_ids - set(first))], env)
+              row = {**launch, 'ok': False, 'code': 'missing_suite_proof'}
+              if not xml.is_file() or not ids.is_file():
+                  return row
+              nodes = read_json(ids)
+              selected = Counter(map(pair, nodes))
+              required = Counter(map(pair, exact_ids))
+              root = ET.parse(xml).getroot()
+              counts, actual, diagnostics = Counter(), Counter(), []
+              executed = []
+              for tc in root.iter('testcase'):
+                  key = tc.attrib['classname'], tc.attrib['name']
+                  outcomes = [child for child in tc if child.tag in ('error', 'failure', 'skipped')]
+                  executed.append(key)
+                  actual[key] += 1
+                  counts[outcomes[0].tag if outcomes else 'passed'] += 1
+                  if outcomes and len(diagnostics) < 8:
+                      diagnostics.append(error_projection(outcomes[0].get('message', '') + '\n' + (outcomes[0].text or '')))
+              missing_functions = whole_ids - {node.partition('[')[0] for node in nodes}
+              duplicates = sum(m - 1 for m in actual.values()) + sum(m - 1 for m in selected.values())
+              ordered = not first or (tuple(nodes[:len(first)]) == first
+                                      and executed[:len(first)] == list(map(pair, first)))
+              ok = (launch['ok'] and bool(selected) and actual == selected and not duplicates and not missing_functions
+                    and not required - actual and counts['passed'] == actual.total() and ordered
+                    and (name != 'size' or (actual == required and actual.total() == 11)))
+              return {**row, 'ok': ok, 'code': 'passed' if ok else 'unqualified_suite', 'diagnostics': diagnostics,
+                      'tests': actual.total(), 'collected': selected.total(), 'passed': counts['passed'],
+                      'failed': counts['failure'], 'errors': counts['error'], 'skipped': counts['skipped'],
+                      'duplicates': duplicates, 'required_missing': (required - actual).total(),
+                      'whole_file_tests_missing': len(missing_functions), 'missing_from_junit': (selected - actual).total(),
+                      'unexpected_in_junit': (actual - selected).total(),
+                      **({'required_order_observed': ordered} if first else {})}
+
+          def smoke(name, tag, case, variant, env, bash):
+              repo = Q / 'base' if variant == 'base' else WS
+              destination = Q / name
+              launch = contained(name, tag, 4200 if case == 'install' else 900,
+                  ['-I', '-B', WS / SMOKE, '--case', case, '--variant', variant, '--repo', repo,
+                   '--git-bash', bash, '--evidence-dir', destination], env)
+              row = {**launch, 'case': case, 'variant': variant, 'python': VERSIONS[tag], 'ok': False}
+              if not (destination / 'summary.json').is_file():
+                  return {**row, 'code': 'missing_smoke_proof'}
+              raw = read_json(destination / 'summary.json')
+              must = CASES[(case, variant)] | {'cleanup_confirmed'}
+              if case != 'witness':
+                  must |= {'imports_from_selected_tree', 'git_bash_present'}
+              checks = raw['checks']
+              seen = [v for v in checks.values() if type(v) is bool]
+              ok = (launch['ok'] and raw['case'] == case and raw['variant'] == variant and raw['python'] == VERSIONS[tag]
+                    and raw['verdict'] == 'PASSED' and raw['reason'] == '' and len(seen) == len(checks) and all(seen)
+                    and all(checks.get(key) is True for key in must))
+              summary = {**row, 'ok': ok, 'code': 'passed' if ok else 'unqualified_smoke',
+                         'checks': {key: checks[key] for key in sorted(must) if type(checks.get(key)) is bool},
+                         'required_missing': sorted(must - checks.keys()), 'checks_total': len(checks),
+                         'checks_passed': seen.count(True), 'checks_failed': seen.count(False),
+                         'verdict': raw['verdict'] if raw['verdict'] in ('PASSED', 'FAILED', 'REFUSED', 'INCOMPLETE') else 'unknown',
+                         'stage': raw['stage'] if raw['stage'] in STAGES else 'withheld',
+                         'counts': {key: n for key, n in raw['counts'].items() if key in COUNT_KEYS and type(n) is int},
+                         'observed': {key: v for key, v in raw['observed'].items() if key in OBSERVATIONS and v in OBSERVED}}
+              if raw['reason'] in must:
+                  summary['failed_contract_check'] = raw['reason']
+              if not ok:
+                  witness = destination / 'private' / 'witness.json'
+                  if witness.is_file():
+                      details = read_json(witness).get('private', {})
+                      text = details.get('error', '')
+                      if isinstance(text, str) and text:
+                          summary.update(error_projection(text))
+              return summary
+
+          def measure(name, table, fn, *args):
+              try:
+                  table[name] = fn(name, *args)
+              except Exception as exc:
+                  table[name] = failure(exc)
+              REPORT['steps'][name] = 'success' if table[name]['ok'] else 'failure'
+              record()
+              # A failing assertion may leave complete, settled evidence. An unconfirmed job may
+              # have left processes in this same installation; don't start another test beside it.
+              assert table[name].get('receipt') == 'complete', 'unconfirmed safe_test invocation'
+
+          def main():
+              (Q / 'st').mkdir(parents=True, exist_ok=False)
+              phase = 'shape'
+              try:
+                  REPORT['identity'] = shape()
+                  REPORT['steps'][phase] = 'success'
+                  record()
+                  phase = 'shipped'
+                  env = setup_python()
+                  phase = 'env'
+                  base = Q / 'base'
+                  base.mkdir()
+                  archive = Q / 'base.tar'
+                  git('archive', '--format=tar', f'--output={archive}', BASE)
+                  setup('base_export', ['tar.exe', '-xf', archive, '-C', base], cwd=Q, env=env, timeout=180)
+                  assert (base / 'supervisor/worker_health.py').is_file()
+                  git_exe = Path(shutil.which('git.exe')).resolve()
+                  bash = git_exe.parent.parent / 'usr/bin/bash.exe'
+                  assert bash.is_file()
+                  REPORT['steps'][phase] = 'success'
+                  REPORT['python'] = VERSIONS
+                  for tag in VERSIONS:
+                      witness = f'py{tag}-witness-production'
+                      measure(witness, REPORT['smokes'], smoke, *SMOKE_RUNS[witness], env, bash)
+                  for tag in VERSIONS:
+                      measure(f'native{tag}', REPORT['suites'], suite, tag, NATIVE, ('windows_worker_job',), env)
+                      measure(f'portable{tag}', REPORT['suites'], suite, tag, PORTABLE,
+                              ('worker_starts', 'worker_job_seam', 'worker_stop_hold',
+                               'timeout_recovery_generation', 'server_control_panic_daemon'), env)
+                  assert git('rev-parse', 'HEAD^1').decode('ascii').strip() == BASE
+                  measure('size', REPORT['suites'], suite, '310', SIZE, (), env)
+                  measure('structure', REPORT['suites'], suite, '310', {},
+                          ('domain_manifest', 'domain_report', 'architecture_facts', 'generated_inventories',
+                           'platform_guard', 'docs_sync', 'worker_process_extraction'), env)
+                  for name, args in SMOKE_RUNS.items():
+                      tag, case, _ = args
+                      if case == 'witness':
+                          continue
+                      if case == 'install' and not all(row['ok'] for n, row in REPORT['smokes'].items() if n != name):
+                          # Native installation has the most side effects. Qualify the fixture's probes
+                          # and worker witnesses first; a bad earlier leg doesn't turn into a partial green.
+                          REPORT['smokes'][name]['code'] = 'withheld_after_failed_smoke'
+                          continue
+                      if REPORT['smokes'][f'py{tag}-witness-production']['ok']:
+                          measure(name, REPORT['smokes'], smoke, *args, env, bash)
+                      else:
+                          REPORT['smokes'][name]['code'] = 'withheld_after_failed_witness'
+              except Exception as exc:
+                  if REPORT['steps']['env'] == 'in_progress':
+                      REPORT['steps']['env'] = 'failure'
+                  if REPORT['steps'][phase] == 'not_run':
+                      REPORT['steps'][phase] = 'failure'
+                  REPORT['aborted'] = failure(exc)
+              ok = record()
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+                  f.write('```json\n' + json.dumps(ok) + '\n```\n')
+              return 0 if all(ok.values()) and 'aborted' not in REPORT else 1
+
+          raise SystemExit(main())
+          '@
+          try {
+            $driver = Join-Path $env:RUNNER_TEMP 'win5361-qualification.py'
+            $code | Set-Content -LiteralPath $driver -Encoding utf8NoBOM
+            & python.exe -I -S $driver *> (Join-Path $env:RUNNER_TEMP 'win5361-controller.log')
+            exit $LASTEXITCODE
+          } catch {
+            Write-Host '::error::Qualification controller could not start. No Windows verdict.'
+            exit 1
+          }
+
+      - name: Upload whitelisted evidence
+        if: ${{ !cancelled() && steps.qualify.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: win5361-public
+          path: ${{ runner.temp }}/win5361-qualification.json
+          if-no-files-found: error
+          retention-days: 14
