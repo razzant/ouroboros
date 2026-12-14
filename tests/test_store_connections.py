@@ -1,5 +1,6 @@
 """Persistent SQLite connections: cost, lifetime, durability and old-body compatibility."""
 import contextlib
+import errno
 import json
 import multiprocessing
 import os
@@ -21,6 +22,210 @@ def release_connections():
     store.close_connections()
     yield
     store.close_connections()
+
+
+@pytest.mark.parametrize("reader", ["display", "receipt"])
+def test_cold_money_display_shares_its_wait_with_metadata(tmp_path, monkeypatch, reader):
+    from ouroboros import platform_layer, swarm_receipt_sources
+
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _: True)
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    usage_store.migrate_from_journal(tmp_path)
+    usage_store.forget(tmp_path)  # neither a ready tier nor a reused connection at first entry
+    now, lock_grants, metadata, read_grants = [100.0], [], [], []
+    clock = types.SimpleNamespace(monotonic=lambda: now[0])
+    for module in (store, store_connections):
+        monkeypatch.setattr(module, "time", clock)
+    native = sqlite3.connect
+    lock = store.process_lock(tmp_path / usage_store.STORE_REL)
+
+    class ObservedLock:
+        def acquire(self, *, timeout):
+            lock_grants.append(timeout)
+            now[0] += 0.125  # half the allowance at cold tier acquisition
+            return lock.acquire(timeout=0)
+
+        def release(self):
+            lock.release()
+
+    class Observed(store._StoreConnection):
+        def execute(self, sql, *args):
+            if sql.startswith("SELECT key, value FROM meta WHERE key IN"):
+                metadata.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+                now[0] += 0.0625  # another quarter in the first read
+            elif sql == "SELECT 1 FROM meta LIMIT 1":
+                read_grants.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+            return super().execute(sql, *args)
+
+    def connect(*args, **kwargs):
+        return native(*args, **{**kwargs, "factory": Observed})
+
+    monkeypatch.setattr(usage_store, "_process_lock", lambda _: ObservedLock())
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    for _ in range(2):
+        if reader == "display":
+            with usage_store.read(tmp_path, allow_stale=True) as txn:
+                assert txn.meta("import")["status"] == "completed"
+        else:
+            assert swarm_receipt_sources._usage(tmp_path, "probe", []) == ([], "complete")
+    assert lock_grants == [0.25] and metadata == [125] and read_grants == [62, 250]
+
+
+@pytest.mark.parametrize("guard", ["budget", "admission"])
+def test_cold_deciding_money_read_respects_outer_zero(tmp_path, monkeypatch, guard):
+    from ouroboros import settings_setup_contract, usage_admission
+
+    usage_store.migrate_from_journal(tmp_path)
+    usage_store.forget(tmp_path)
+    monkeypatch.setattr(settings_setup_contract, "resolve_total_budget_usd", lambda: 1.0)
+    lock_grants = []
+
+    class BusyLock:
+        def acquire(self, *, timeout):
+            lock_grants.append(timeout)
+            return False
+
+    def busy_ms(txn, _reached):
+        return txn.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+
+    with store.acquisition_budget(0) if guard == "budget" else store.admission_acquisition():
+        with monkeypatch.context() as patch:
+            patch.setattr(usage_store, "_process_lock", lambda _: BusyLock())
+            with pytest.raises(usage_store.UsageLockUnavailable) as caught:
+                usage_admission._deciding_read(tmp_path, busy_ms, wait=1.0)
+            assert caught.value.reason == "contention" and caught.value.rollback_confirmed is True
+        assert lock_grants == [0.0]
+        assert usage_admission._deciding_read(tmp_path, busy_ms, wait=1.0) == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native raw-close waits are POSIX only")
+@pytest.mark.parametrize("kind", ["current", "dialogue", "usage", "packs"])
+def test_name_protocol_lease_has_only_the_wait_left_after_the_sidecar(tmp_path, monkeypatch, kind):
+    from ouroboros import dialogue_store, evidence_packs, platform_layer
+
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _: False)
+    if kind == "current":
+        publish(tmp_path, tier=store.TIER_NAME)
+        path, name = store.store_path(tmp_path), store.LOCK_NAME
+        begin = lambda: store.open_store(tmp_path, write=False, wait_sec=2.0)  # noqa: E731
+    elif kind == "dialogue":
+        dialogue_store.create(tmp_path, tier=store.TIER_NAME)
+        path, name = dialogue_store.path(tmp_path), dialogue_store.LOCK_NAME
+        begin = lambda: dialogue_store.transaction(tmp_path, write=False, wait_sec=2.0)  # noqa: E731
+    elif kind == "usage":
+        with usage_store.read(tmp_path):
+            pass  # warm only the tier; the transaction's lease below opens cold
+        path, name = tmp_path / usage_store.STORE_REL, usage_store.LOCK_REL.name
+        begin = lambda: usage_store.hold(tmp_path, write=False, timeout_sec=2.0)  # noqa: E731
+    else:
+        evidence_packs.ensure_index(tmp_path)
+        path, name = evidence_packs.packs_dir(tmp_path) / evidence_packs.INDEX_NAME, evidence_packs.INDEX_LOCK_NAME
+        begin = lambda: evidence_packs.open_index(tmp_path, wait_sec=2.0)  # noqa: E731
+    store.close_connections(path)
+    info = path.stat()
+    now, grants = [100.0], []
+    clock = types.SimpleNamespace(monotonic=lambda: now[0])
+    for module in (store, store_connections):
+        monkeypatch.setattr(module, "time", clock)
+    lock, reserve = platform_layer.acquire_exclusive_file_lock, store_connections.reserve_sqlite_inode
+
+    def spent_sidecar(path, *args, **kwargs):
+        fd = lock(path, *args, **kwargs)
+        if fd is not None and path.name == name:
+            now[0] += 1.5
+        return fd
+
+    def observe(key, deadline):
+        if key == (info.st_dev, info.st_ino):
+            grants.append(store_connections.remaining_wait(deadline))
+        reserve(key, deadline)
+
+    monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", spent_sidecar)
+    monkeypatch.setattr(store_connections, "reserve_sqlite_inode", observe)
+    with begin() as opened:
+        conn = opened.conn if kind in {"current", "usage"} else opened
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+    assert grants == ([0.5, 0.5] if kind == "packs" else [0.5])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native inode check is POSIX only")
+@pytest.mark.parametrize(("after_connect", "code"), [(False, errno.ENOTDIR), (True, errno.EACCES), (True, errno.ELOOP)])
+@pytest.mark.parametrize("kind", ["current", "usage"])
+def test_native_stat_refusal_stays_a_typed_unavailable_store(tmp_path, monkeypatch, kind, after_connect, code):
+    from ouroboros import platform_layer
+
+    tmp_path = tmp_path / "locked-directory"  # the old string test for contention must not match this path
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _: True)
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    if kind == "current":
+        path = publish(tmp_path)
+        begin, error_type = store.open_store, store.StoreError
+    else:
+        with usage_store.read(tmp_path):
+            pass
+        path = tmp_path / usage_store.STORE_REL
+        begin, error_type = usage_store.hold, usage_store.UsageAccountingError
+    store.close_connections(path)
+    native, stat = sqlite3.connect, os.stat
+    did_open, refused = [], []
+
+    def connect(*args, **kwargs):
+        conn = native(*args, **kwargs)
+        did_open.append(conn)
+        return conn
+
+    def fail_at_native_open(name, *args, **kwargs):
+        caller = sys._getframe(1)
+        if (name in (path, str(path)) and bool(did_open) == after_connect
+                and (caller.f_code.co_name in {"counted_connect", "_open_identity"}
+                     or (caller.f_back and caller.f_back.f_code.co_name == "_opening_identity"))):
+            refused.append(1)
+            raise OSError(code, "locked-directory name is uninspectable", str(path))
+        return stat(name, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(os, "stat", fail_at_native_open)
+    with pytest.raises(error_type, match=errno.errorcode[code]) as caught:
+        with begin(tmp_path, write=False):
+            pytest.fail("uninspectable file was admitted")
+    assert refused == [1] and not isinstance(caught.value, (
+        store.StoreBusy, store.StoreLost, usage_store.UsageLockUnavailable, usage_store.UsageLedgerCorrupt))
+    if after_connect:
+        [conn] = did_open
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+    else:
+        assert not did_open
+
+
+def test_pack_index_writer_retains_commit_wait_after_its_name_wait(tmp_path, monkeypatch):
+    from ouroboros import evidence_packs, platform_layer
+
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda _: True)
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    evidence_packs.ensure_index(tmp_path)
+    clock, grants = [100.0], []
+    for module in (store, store_connections):
+        monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    lock, native = platform_layer.acquire_exclusive_file_lock, sqlite3.connect
+
+    def took_lock(path, *args, **kwargs):
+        fd = lock(path, *args, **kwargs)
+        if fd is not None and path.name == evidence_packs.INDEX_LOCK_NAME:
+            clock[0] += 1.5
+        return fd
+
+    class Observed(store._StoreConnection):
+        def execute(self, sql, *args):
+            if sql in {"BEGIN IMMEDIATE", "COMMIT"}:
+                grants.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(platform_layer, "acquire_exclusive_file_lock", took_lock)
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: native(*args, **{**kwargs, "factory": Observed}))
+    with evidence_packs.open_index(tmp_path, write=True, wait_sec=2.0) as conn:
+        conn.execute("INSERT INTO meta VALUES ('test-note', 'visible')")
+    assert grants == [500, 2000]
 
 
 @pytest.mark.parametrize(("tier", "money"), [
@@ -369,15 +574,133 @@ def test_connection_reuse_keeps_revision_barrier_and_rollback_semantics(tmp_path
 
 def test_reused_connection_obeys_each_acquisition_budget(tmp_path):
     publish(tmp_path)
+    # The first pooled lease spends part of its allowance opening the connection.
+    with store.open_store(tmp_path, write=False) as txn:
+        conn = txn.conn
     for budget, expected in ((None, 10000), (0, 0), (0.125, 125), (None, 10000)):
         with store.acquisition_budget(budget) if budget is not None else contextlib.nullcontext():
             with store.open_store(tmp_path, write=False) as txn:
+                assert txn.conn is conn
                 assert txn.conn.execute("PRAGMA busy_timeout").fetchone()[0] == expected
     with store.admission_acquisition():
         with store.open_store(tmp_path, write=False) as txn:
+            assert txn.conn is conn
             assert txn.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
     with store.open_store(tmp_path, write=False) as txn:
+        assert txn.conn is conn
         assert txn.conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX inode reservations")
+@pytest.mark.parametrize("kind", ["current", "usage", "second_raw_batch"])
+def test_cold_lease_spends_close_and_sql_contention_from_one_allowance(tmp_path, monkeypatch, kind):
+    """Real raw close and SQLite write lock; move only the observed allowance clock, not the threads."""
+    from ouroboros import platform_layer
+
+    monkeypatch.setattr(platform_layer, "kernel_file_locks_enforced", lambda *_a, **_k: True)
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    if kind == "usage":
+        with usage_store.hold(tmp_path):
+            pass  # warm the tier facts, not the reader thread's handle
+        path = tmp_path / usage_store.STORE_REL
+        lease = lambda: usage_store.hold(tmp_path, timeout_sec=20, remaining_sec=lambda: 60)  # noqa: E731
+        busy_type = usage_store.UsageLockUnavailable
+    else:
+        path = publish(tmp_path)
+        lease = lambda: store.open_store(tmp_path, write=True, wait_sec=20)  # noqa: E731
+        busy_type = store.StoreBusy
+    store.close_connections(path)
+    raw = store.open_for_read(path)
+    key = raw._key
+    closing, release, waiting = (threading.Event() for _ in range(3))
+    now, order, failures, typed = [100.0], [], [], []
+    clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep)
+    guard, real_connect = store_connections._INODE_GUARD, sqlite3.connect
+    wait = guard.wait
+
+    class RecordClose:
+        def __init__(self, handle, first):
+            self.handle, self.first = handle, first
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def close(self):
+            if self.first:
+                closing.set()
+                if not release.wait(10):
+                    failures.append("raw close was not released")
+            self.handle.close()
+            order.append("first" if self.first else "second")
+
+    def observe_wait(timeout=None):
+        if threading.current_thread() is reader:
+            waiting.set()
+        return wait(timeout)
+
+    class ObserveSql(store._StoreConnection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA synchronous = FULL":
+                assert super().execute("PRAGMA busy_timeout").fetchone()[0] == 125
+            if sql == "BEGIN IMMEDIATE":
+                assert super().execute("PRAGMA busy_timeout").fetchone()[0] == 125
+                with contextlib.closing(real_connect(path, isolation_level=None, timeout=0)) as blocker:
+                    blocker.execute("BEGIN IMMEDIATE")
+                    return super().execute(sql, *args, **kwargs)  # real typed contention
+            return super().execute(sql, *args, **kwargs)
+
+    def observe_open(target, *args, **kwargs):
+        if threading.current_thread() is reader and str(target).startswith(path.as_uri() + "?"):
+            assert order == ["first"], order
+            assert kwargs["timeout"] == 0.25
+            order.append("open")
+            conn = real_connect(target, *args, **kwargs)
+            now[0] += 0.125  # native open spends part of the same grant before configuration
+            return conn
+        return real_connect(target, *args, **kwargs)
+
+    def acquire():
+        try:
+            with pytest.raises(busy_type) as caught:
+                with lease():
+                    pytest.fail("entered while SQLite held the write lock")
+            typed.append(caught.value)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            waiting.set()
+
+    entry = store._INODES[key]
+    entry.files[0] = RecordClose(entry.files[0], first=True)
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(store_connections, "time", clock)
+    monkeypatch.setattr(guard, "wait", observe_wait)
+    monkeypatch.setattr(store, "_StoreConnection", ObserveSql)
+    monkeypatch.setattr(sqlite3, "connect", observe_open)
+    closer = threading.Thread(target=raw.close, daemon=True)
+    reader = threading.Thread(target=acquire, daemon=True)
+    closer.start()
+    try:
+        assert closing.wait(10)
+        reader.start()
+        assert waiting.wait(10) and not failures
+        if kind == "second_raw_batch":
+            alias = path.with_name("alias.sqlite")
+            alias.symlink_to(path)
+            with store.open_for_read(alias):
+                entry.files[0] = RecordClose(entry.files[0], first=False)
+        now[0] += 19.75
+    finally:
+        release.set()
+        closer.join(10)
+        if reader.ident is not None:
+            reader.join(10)
+    assert not (reader.is_alive() or closer.is_alive()) and not failures
+    assert order == (["first", "open", "second"] if kind == "second_raw_batch" else ["first", "open"])
+    assert key not in store._INODES
+    [error] = typed
+    assert error.reason == "contention" and error.rollback_confirmed is True
+    assert error.__cause__.store_busy_timeout_sec == 0.125
 
 
 def test_idle_reader_sees_a_later_independent_commit(tmp_path):
@@ -532,6 +855,35 @@ def test_an_explicit_wal_selection_never_waits_past_its_budget(tmp_path, monkeyp
         reader.close()
 
 
+def test_wal_retry_uses_time_left_after_open_configuration(tmp_path, monkeypatch):
+    monkeypatch.setattr(store, "_journal_mode", lambda *_: "PERSIST")
+    path = publish(tmp_path)
+    now, grants = [100.0], []
+
+    class Probe(store._StoreConnection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA synchronous = FULL":
+                now[0] += 1.75
+            if sql == "PRAGMA journal_mode = WAL":
+                grants.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+                if len(grants) == 1:
+                    now[0] += 0.125
+                    raise sqlite3.OperationalError("database is locked")
+            return super().execute(sql, *args, **kwargs)
+
+    def advance(seconds):
+        now[0] += seconds
+
+    clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=advance)
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(store_connections, "time", clock)
+    monkeypatch.setattr(store, "_StoreConnection", Probe)
+    with contextlib.closing(store.connect(path, store.TIER_ENFORCED, wait_sec=2.0, journal_mode="WAL")) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == grants[-1]
+    assert len(grants) == 2 and grants[0] == 250 and 0 < grants[1] <= 115, grants
+
+
 def test_leaving_wal_with_another_wal_connection_open_still_refuses_at_once(tmp_path, monkeypatch):
     """Only the switch INTO WAL waits. Leaving WAL needs every other WAL connection gone, and each keeps its
     shared lock for its life, so a lifecycle request for PERSIST on a WAL store (an older SQLite, an unknown
@@ -625,7 +977,8 @@ def test_handoff_refusal_reports_the_transaction_not_the_reopen(tmp_path, monkey
         closer.start()
         assert closing.wait(10)
         try:
-            return real_prepare(target, tier, **kwargs)
+            with store.acquisition_budget(0):
+                return real_prepare(target, tier, **kwargs)
         except sqlite3.OperationalError as exc:
             failed_reopen.append(exc)
             raise
@@ -803,10 +1156,37 @@ def test_replaced_file_drops_the_old_cached_connection(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
-def test_fork_closes_parent_cache_and_child_opens_its_own_connection(tmp_path):
+def test_fork_closes_parent_cache_and_child_opens_its_own_connection(tmp_path, monkeypatch):
     publish(tmp_path)
     with store.open_store(tmp_path, write=False) as txn:
         inherited = txn.conn
+    # A raw close on a different inode has no cached lease for the fork seam to drain.
+    raw = store.open_for_read(publish(tmp_path / "raw"))
+    entry = store._INODES[raw._key]
+    handle = entry.files[0]
+    closing, release, waited = (threading.Event() for _ in range(3))
+
+    class PausedClose:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+
+        def close(self):
+            closing.set()
+            release.wait(20)
+            handle.close()
+
+    guard = getattr(store, "_INODE_GUARD", None) or store_connections._INODE_GUARD
+    wait = guard.wait
+
+    def observe_wait(timeout=None):
+        # Release only when the actual pre-fork hook reaches the inode fence.
+        if threading.current_thread() is threading.main_thread() and not release.is_set():
+            waited.set()
+            release.set()
+        return wait(timeout)
+
+    entry.files[0] = PausedClose()
+    monkeypatch.setattr(guard, "wait", observe_wait)
     ctx = multiprocessing.get_context("fork")
     receiving, sending = ctx.Pipe(duplex=False)
     def child():
@@ -822,9 +1202,13 @@ def test_fork_closes_parent_cache_and_child_opens_its_own_connection(tmp_path):
         finally:
             sending.close()
     process = ctx.Process(target=child)
-    process.start()
-    sending.close()
+    closer = threading.Thread(target=raw.close, daemon=True)
+    closer.start()
     try:
+        assert closing.wait(10)
+        process.start()
+        sending.close()
+        assert waited.is_set() and handle.closed
         assert receiving.poll(10)
         pid, failure = receiving.recv()
         process.join(10)
@@ -834,7 +1218,10 @@ def test_fork_closes_parent_cache_and_child_opens_its_own_connection(tmp_path):
         with store.open_store(tmp_path, write=False) as txn:
             assert txn.conn is not inherited and txn.meta("child") == pid
     finally:
-        if process.is_alive():
+        release.set()
+        closer.join(10)
+        sending.close()
+        if process.pid is not None and process.is_alive():
             process.kill()
             process.join(5)
         receiving.close()

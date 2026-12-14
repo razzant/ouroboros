@@ -116,6 +116,41 @@ def rows(root):
     return ledger_rows(root)
 
 
+@pytest.mark.parametrize("stage", ["reserve", "dispatch"])
+def test_money_contention_yields_to_presend_owner_before_retry(root, monkeypatch, stage):
+    from ouroboros import _usage_wait, queue_observation, store
+
+    usage_store.migrate_from_journal(root)
+    opens, sleeps = [], []
+    with owner(root), contextlib.ExitStack() as holder:
+        pending = ua.reserve_attempt(request(root)) if stage == "dispatch" else None
+        holder.enter_context(held_lock(root))
+        original = ua._locked
+
+        @contextlib.contextmanager
+        def observed(*args, **kwargs):
+            assert not opens or sleeps, "the accounting probe retried before the outside owner could wait"
+            opens.append(1)
+            with original(*args, **kwargs) as txn:
+                yield txn
+
+        def outside_sleep(seconds):
+            assert store.bounded_wait(1.0) == 1.0  # the acquisition context has unwound
+            sleeps.append(seconds)
+            holder.close()  # the real writer unlocks before the next probe, without a timer
+
+        monkeypatch.setattr(ua, "_locked", observed)
+        monkeypatch.setattr(queue_observation, "_sleep", outside_sleep)
+        if pending is None:
+            pending = ua.reserve_attempt(request(root))
+        else:
+            ua.mark_dispatched(pending)  # a ledger claim, never a provider call
+
+    assert opens == [1, 1] and sleeps == [_usage_wait.ACQUISITION_SLICE_SEC]
+    assert [(row["attempt_id"], row["state"]) for row in rows(root)] == [
+        (pending.attempt_id, "reserved" if stage == "reserve" else "dispatched")]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(root, monkeypatch, cancel):
     from ouroboros import _usage_wait
@@ -824,7 +859,9 @@ def test_last_poll_name_release_race_recontends_and_sends_once(root, monkeypatch
     def acquire(*args, **kwargs):
         waits.append(1)
         if len(waits) == 1:
-            raise ledger.UsageLockUnavailable("observed last-poll race", reason=facts["reason"])
+            error = ledger.UsageLockUnavailable("observed last-poll race", reason=facts["reason"])
+            error.rollback_confirmed = True  # this _locked double failed before entering the transaction
+            raise error
         with original(*args, **kwargs) as beat:
             yield beat
     monkeypatch.setattr(ua, "_locked", acquire)

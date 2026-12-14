@@ -195,12 +195,13 @@ def store_checkpoint_if_absent(
 
     A streamed file is hashed once here and read once more to chunk it; the write's own transaction reuses an
     identical active container row without reading it back (one container open per write).
-    A container that refuses the write (a full volume, an I/O error, a read-only folder) raises ``OSError``, as a loose
-    file write does, unless these exact bytes are already held (loose, a container row or a legacy pack, verified
-    through ``evidence_packs.handle_bytes``): then the save is satisfied.
+    As for a refused loose write, a native I/O failure (including unavailable stat during the SQLite open) can
+    satisfy the save only if these exact bytes are already held (loose, a container row or a legacy pack, verified
+    through ``evidence_packs.handle_bytes``). A SQLite transaction error is not such a readback opportunity.
     """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
+    from ouroboros.store import StoreOpenUnavailable
 
     if file_path is not None:
         hasher, in_size = hashlib.sha256(), 0
@@ -223,13 +224,14 @@ def store_checkpoint_if_absent(
         else:
             tss.put_source(drive_root, task_id, rel_path, b"" if data is None else data, category=CHECKPOINT_CATEGORY,
                            source_id=source_id)
-    except sqlite3.Error as exc:
-        raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
-    except OSError:
-        with contextlib.suppress(Exception):
-            raw = packs.handle_bytes(drive_root, task_id, rel_path)
-            if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
-                return
+    except (OSError, sqlite3.Error) as exc:
+        if isinstance(exc, (OSError, StoreOpenUnavailable)):
+            with contextlib.suppress(Exception):
+                raw = packs.handle_bytes(drive_root, task_id, rel_path)
+                if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+                    return
+        if isinstance(exc, sqlite3.Error):
+            raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
         raise
 
 
