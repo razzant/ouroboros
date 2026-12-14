@@ -505,11 +505,18 @@ def search_container_sources(
     files_searched = 0
     truncated = file_capped = deadline_hit = False
     root = pathlib.Path(search_root)
-    for db_path in _container_targets(root, deadline=deadline):
+    targets = _container_targets(root, deadline=deadline)
+    # Discovery itself may have exhausted the budget without finding a target.
+    if deadline is not None and time.monotonic() > deadline:
+        return matches, truncated, file_capped, True, files_searched
+    for db_path in targets:
         if deadline is not None and time.monotonic() > deadline:
             deadline_hit = True
             break
-        if files_searched >= MAX_SEARCH_FILES_SCANNED or len(matches) >= max_results:
+        if files_searched >= MAX_SEARCH_FILES_SCANNED:
+            file_capped = True
+            break
+        if len(matches) >= max_results:
             break
         task_dir = db_path.parent.parent
         try:
@@ -618,8 +625,15 @@ def _search_pack_archives(
     from ouroboros import evidence_packs as packs
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, matches_include
 
-    for root, task_id, exact_name in _pack_search_targets(search_root, deadline=deadline):
+    targets = _pack_search_targets(search_root, deadline=deadline)
+    if deadline is not None and time.monotonic() > deadline:
+        return False, False, True, files_searched
+    for root, task_id, exact_name in targets:
+        if deadline is not None and time.monotonic() > deadline:
+            return False, False, True, files_searched
         pack_map = _packed_checkpoint_names(root, task_id)
+        if deadline is not None and time.monotonic() > deadline:
+            return False, False, True, files_searched
         names = [exact_name] if exact_name and exact_name in pack_map else (sorted(pack_map) if exact_name is None else [])
         for name in names:
             if deadline is not None and time.monotonic() > deadline:
@@ -713,7 +727,7 @@ def merge_virtual_search(
     from ouroboros.code_search_rg import RgSearchResult
 
     if rg_result.truncated or len(rg_result.matches) >= max_results:
-        return rg_result
+        return rg_result._replace(truncated=True)  # no result budget remains for virtual sources
     remaining = max(0, max_results - len(rg_result.matches))
     v_matches, v_trunc, v_capped, v_dead, v_files = search_virtual_sources(
         logical_root or search_root, query, regex=regex, include=include, max_results=remaining, path_allowed=path_allowed,
@@ -721,8 +735,9 @@ def merge_virtual_search(
     )
     v_matches = _physical_matches(v_matches, logical_root, search_root)
     selected = (rg_result.files_selected or 0) + v_files if rg_result.files_selected is not None or v_files else None
-    return RgSearchResult([*rg_result.matches, *v_matches], rg_result.truncated or v_trunc, rg_result.file_capped or v_capped,
-                          rg_result.deadline_hit or v_dead, selected, python_regex_files=v_files if regex else 0)
+    return RgSearchResult([*rg_result.matches, *v_matches], v_trunc, rg_result.file_capped,
+                          rg_result.deadline_hit or v_dead, selected, python_regex_files=v_files if regex else 0,
+                          virtual_file_capped=v_capped)
 
 
 def append_fallback_virtual_matches(
