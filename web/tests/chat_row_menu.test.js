@@ -10,6 +10,7 @@ import { createChatReplies } from '../modules/chat_reply.js';
 import { createTextBubbles } from '../modules/chat_text_bubble.js';
 import { createMessageActions } from '../modules/message_actions.js';
 import { cardControls, emptyWorkState } from '../modules/work_status.js';
+import { paintConvertDoor } from '../modules/work_portal.js';
 import { installDomDouble } from './dom_double.js';
 import { fluentIcon } from '../modules/page_icons.js';
 
@@ -814,28 +815,39 @@ test('a phone swipe and the actual row menu quote the same exact System row or c
     } finally { f.close(); }
 });
 
-test('a member, a group or a coordinator\'s Team door on a root\'s map is no row by any gesture; the root\'s own token and door and the map\'s empty place are its card, an earlier episode\'s are not', (t) => {
+test('a member, the way back and a team\'s list on a root\'s map are no row by any gesture, nor a lead\'s Team door; the root\'s own token and door and the map\'s empty place at home are its card, an earlier episode\'s are not', (t) => {
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
     const f = fixture({ phone: true });
     try {
         const { card } = workCard(f);
-        const mark = (className, kind) => f.el('button', { className, dataset: kind ? { kind } : {} }, f.el('span'));  // task_map.js
-        // A root's map stands first in its container for child cards (task_map.js container/mount).
-        const drawMap = (rootId, into) => {
-            const token = mark('task-map-node', 'root');
-            const others = [mark('task-map-node', 'leaf'), mark('task-map-hit', 'hit'), mark('task-map-more', 'more'), mark('task-map-pip')];
-            const layer = f.el('div', { className: 'task-map-els' }, token, ...others);
-            // Its Team door lists the team the map shows: a coordinator's (`team`) or the root's own (`root`).
-            const doors = [mark('task-map-door', 'team'), mark('task-map-door', 'root')];
-            into.append(f.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: rootId } },
-                f.el('div', { className: 'task-map' }, f.el('div', { className: 'task-map-counts' }, ...doors), layer)));
-            return { token, others, layer, doors };
+        const button = (className, kind, data = {}) => f.el('button', { className, dataset: { kind, ...data } }, f.el('span'));
+        // task_map.js mount: the map stands in its root's card, its fork, its way back up and its team's list
+        // (task_map_roster.js) inside; its `data-kind` says home (`root`) or away from it (`nav`).
+        const drawMap = (rootId, into, door = null) => {
+            const hub = button('task-map-hub', 'root');
+            const rows = ['a', 'b'].map((id) => button('task-map-row', 'member', { member: `${rootId}-${id}` }));
+            const fork = f.el('div', { className: 'task-map-fork' }, hub, f.el('div', { className: 'task-map-rows' }, ...rows));
+            const head = [button('ui-back', 'back', { back: '' }), button('task-map-up', 'nav', { root: '' }), button('task-map-up', 'nav', { parent: '' })];
+            const list = [button('ui-back', 'back', { back: '' }), button('task-map-jump', 'jump', { last: '' }),
+                button('task-map-all', 'all', { all: '' }), button('task-map-member', 'member', { member: `${rootId}-a` })];
+            const roster = f.el('div', { className: 'task-map-roster' }, ...list.slice(0, 3), f.el('div', { className: 'task-map-list' }, list[3]));
+            const map = f.el('div', { className: 'task-map', dataset: { mapFor: rootId, kind: 'root' } },
+                f.el('div', { className: 'task-map-bar' }, ...(door ? [door] : [])),
+                f.el('div', { className: 'task-map-page' }, f.el('div', { className: 'task-map-head' }, ...head), fork), roster);
+            into.append(map);
+            return { map, hub, rows, fork, head, list, door };
         };
-        const { token, others, layer, doors } = drawMap('t-1', card);
-        // An earlier Continue episode keeps its own map in its successor's card (task_episodes.js disclose).
+        // The root's own team's door is first among its card's commands (task_map.js teamDoor).
+        const door = button('btn btn-default btn-sm task-map-door', 'root', { team: 't-1' });
+        card.querySelector('.chat-live-actions').prepend(door);
+        const own = drawMap('t-1', card);
+        // An earlier Continue episode keeps its own map, its door in the map's bar, in its successor's card
+        // (task_episodes.js disclose).
         const history = f.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 't-0' } });
+        const box = f.el('div', { className: 'chat-subagents', dataset: { subagentsFor: 't-0' } });
+        history.append(box);
         card.append(f.el('div', { className: 'chat-live-episode-history' }, history));
-        const earlier = drawMap('t-0', history);
+        const earlier = drawMap('t-0', box, button('btn btn-default btn-sm task-map-door', 'root', { team: 't-0' }));
         const fingers = (x) => [{ identifier: 1, clientX: x, clientY: 220 }];
         const menu = () => {
             const open = f.openMenu();
@@ -844,7 +856,7 @@ test('a member, a group or a coordinator\'s Team door on a root\'s map is no row
         };
         const gestures = {
             button(node) { node.emit('contextmenu', { clientX: 5, clientY: 5 }); return menu(); },
-            key(node) {  // a token holds the focus, the map's empty place never does
+            key(node) {  // a control holds the focus, the map's empty place never does
                 const focused = node.closest('button');
                 focused?.focus();
                 focused?.emit('keydown', { key: 'F10', shiftKey: true });
@@ -868,14 +880,31 @@ test('a member, a group or a coordinator\'s Team door on a root\'s map is no row
             t.mock.timers.tick(1000);
             return did;
         }).map(([name]) => name);
-        for (const node of others) assert.deepEqual(answered(node.children[0]), [], node.className);
-        assert.deepEqual(answered(token.children[0]), ['button', 'key', 'hold', 'swipe']);
-        assert.deepEqual(answered(layer), ['button', 'hold', 'swipe']);
-        // A coordinator's Team door lists that member's team, no row of the root's card; the root's own door is its card.
-        assert.deepEqual(doors.map((door) => answered(door.children[0])), [[], ['button', 'key', 'hold', 'swipe']]);
-        // That episode's root is not the card's: no gesture on its map opens or quotes the current work.
-        for (const node of [earlier.token, ...earlier.others, ...earlier.doors]) assert.deepEqual(answered(node.children[0]), [], `earlier ${node.className}`);
-        assert.deepEqual(answered(earlier.layer), [], 'an earlier episode\'s empty map place');
+        const press = (node) => answered(node.tagName === 'BUTTON' ? node.children[0] : node);
+        const ALL = ['button', 'key', 'hold', 'swipe'], PLACE = ['button', 'hold', 'swipe'];
+        // At home: the root's token, its door and the map's empty place are its card; a member only picks.
+        assert.deepEqual(press(own.hub), ALL);
+        assert.deepEqual(press(door), ALL);
+        assert.deepEqual([own.map, own.fork].map(press), [PLACE, PLACE]);
+        for (const node of [...own.rows, ...own.head, ...own.list]) assert.deepEqual(press(node), [], node.className);
+        // A lead's fork read: its door lists that lead's team, no row of the root's card.
+        door.dataset.kind = 'team';
+        assert.deepEqual(press(door), []);
+        // Away from home (a member read, a list open) the whole map is the reader's way: its centre, its way back up,
+        // the list and the empty place answer no gesture; the root's own door is its card again once it counts the tree.
+        own.map.dataset.kind = 'nav';
+        for (const kind of ['hub', 'member']) {
+            own.hub.dataset.kind = kind;
+            assert.deepEqual(press(own.hub), [], kind);
+        }
+        for (const node of [own.map, own.fork, ...own.head, ...own.list]) assert.deepEqual(press(node), [], node.className);
+        door.dataset.kind = 'root';
+        assert.deepEqual(press(door), ALL);
+        // That episode's root is not the card's: no gesture on its map or its door opens or quotes the current work.
+        for (const node of [earlier.hub, earlier.door, ...earlier.rows, ...earlier.head, ...earlier.list]) {
+            assert.deepEqual(press(node), [], `earlier ${node.className}`);
+        }
+        assert.deepEqual([earlier.map, earlier.fork].map(press), [[], []], 'an earlier episode\'s empty map place');
     } finally { f.close(); }
 });
 
@@ -1111,6 +1140,20 @@ test('the row menu mirrors Turn into project exactly when the card offers it, an
         assert.ok(f.items().includes('turn-into-project'), 'Turn into project appears in card row menu');
         menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'turn-into-project').click();
         assert.deepEqual(pressed.splice(0), ['convert'], 'row menu activates the same Turn into project button');
+
+        // Beside its card's standing subagent map the door is the Projects glyph alone, named by its words: the menu
+        // says those words and presses the same door.
+        card.dataset.taskMap = 'fork';
+        assert.equal(paintConvertDoor(record), true);
+        assert.equal(convertBtn.textContent, '', 'the glyph door has no words of its own');
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        const glyph = menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'turn-into-project');
+        assert.equal(glyph.textContent, 'Turn into project');
+        glyph.click();
+        assert.deepEqual(pressed.splice(0), ['convert'], 'its item presses the glyph door');
+        delete card.dataset.taskMap;
+        paintConvertDoor(record);
+        assert.equal(convertBtn.textContent, 'Turn into project', 'a fold or a solo card says its words again');
 
         convertBtn.remove();
         record.turnProjectBtn = null;

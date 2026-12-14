@@ -585,7 +585,7 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
                 and not stored.get("_owner_hold")
                 and (source is None or not final_answer_registered(outbox, task_id)))
 
-    return SimpleNamespace(project=project, verify=verify)
+    return SimpleNamespace(project=project, verify=verify, dispatch_mark=mark)
 
 
 def commit_dispatch_marks(task: dict, projections: list) -> Optional[bool]:
@@ -705,14 +705,24 @@ def _working_attempt_unstarted(task: dict, stored: dict, source: dict) -> bool:
     return not _working_attempt_refusal(task, stored, source)
 
 
-def working_resume_refusal(task: dict, drive_root: Any, *, existing: Optional[dict] = None) -> str:
-    """Which proof is missing for this attempt, or empty when both checks passed."""
+def working_resume_refusal(task: dict, drive_root: Any, *, existing: Optional[dict] = None,
+                           explain_handoff: bool = False) -> str:
+    """Which proof is missing, or empty if safe; explain_handoff refines a denial without changing safety."""
     source = _working_source(task, drive_root)
     if not source:
         return "saved_work_unverified"
     stored = existing if existing is not None else load_task_result(
         pathlib.Path(task.get("budget_drive_root") or drive_root), str(task.get("id") or ""), strict=True) or {}
-    return _working_attempt_refusal(task, stored, source)
+    refusal = _working_attempt_refusal(task, stored, source)
+    if explain_handoff and refusal == "dispatch_unconfirmed":
+        hold = task.get("_budget_pause_hold") or {}
+        proof = hold.get("_lifetime_before_put_mark")
+        if (hold.get("door") == "app_stop" and proof and stored.get("admitted_dispatch_mark") == proof
+                and stored.get("admitted_dispatch_attempt") == task["_attempt"]
+                and ("task_attempt" not in stored
+                     or type(ran := stored["task_attempt"]) is int and ran < task["_attempt"])):
+            return "lifetime_exhausted"  # reason only: the same mark still forbids a second put
+    return refusal
 
 
 def _working_resume_granted(task: dict, drive_root: Any, *, existing: Optional[dict] = None) -> bool:

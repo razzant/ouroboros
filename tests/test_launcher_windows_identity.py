@@ -1,12 +1,16 @@
 """Exercise the packaged-desktop seam without loading WinForms or touching the OS shell."""
 
+import hashlib
+import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+from importlib.machinery import ModuleSpec
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -306,6 +310,200 @@ class Hook(list):
     def __iadd__(self, callback):
         self.append(callback)
         return self
+
+
+def test_webview2_assembly_pin_matches_the_windows_builds_locked_desktop_dependency():
+    from packaging.requirements import Requirement
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+
+    version = windows._WEBVIEW2_PYWEBVIEW_VERSION
+    with (ROOT / "pyproject.toml").open("rb") as file:
+        extras = tomllib.load(file)["project"]["optional-dependencies"]
+    for name in ("desktop", "all"):
+        assert [spec for spec in map(Requirement, extras[name]) if spec.name == "pywebview"] == [
+            Requirement(f"pywebview=={version}")]
+    with (ROOT / "uv.lock").open("rb") as file:
+        packages = tomllib.load(file)["package"]
+    assert [p["version"] for p in packages if p["name"] == "pywebview"] == [version]
+
+
+@pytest.mark.parametrize("case", [
+    "edge_default", "edge_zone4", "edge_keyword", "qt_fallback", "qt_available", "explicit_mshtml", "explicit_cef",
+    "unmarked", "shadow", "other_interpreter", "other_version", "frozen",
+    "wrong_source", "wrong_seed", "seed_junction", "cloud_file", "compact_file", "redirected_parent",
+    "marked_seed", "clr_refuses", "clr_wrong_location",
+])
+def test_packaged_source_webview2_selects_only_the_verified_managed_pair(tmp_path, monkeypatch, caplog, case):
+    from ouroboros import platform_layer
+    from ouroboros.launcher_bootstrap import BUNDLE_MANIFEST_NAME
+
+    root = tmp_path.resolve() / "Actual Apps" / "Portable Ouroboros"
+    lay_install(root, registered=False)
+    seed = root / "_internal"
+    manifest = seed / BUNDLE_MANIFEST_NAME
+    manifest.touch()
+    monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
+    interpreters = platform_layer.embedded_python_candidates(seed)
+    python = interpreters[0]
+    package = python.parent / "Lib" / "site-packages" / "webview"
+    (package / "lib").mkdir(parents=True)
+    python.touch()
+    (seed / "webview" / "lib").mkdir(parents=True)
+    for name in ("__init__.py", "util.py"):
+        (package / name).touch()
+    release = "0" if case == "other_version" else windows._WEBVIEW2_PYWEBVIEW_VERSION
+    dist_info = package.parent / f"pywebview-{release}.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: pywebview\nVersion: {release}\n", encoding="utf-8")
+    pins, copies = {}, {}
+    streams = {}
+    for index, name in enumerate(windows._WEBVIEW2_ASSEMBLIES):
+        duplicate, original = package / "lib" / name, seed / "webview" / "lib" / name
+        data = name.encode()
+        duplicate.write_bytes(data + (b" changed" if case == "wrong_source" else b""))
+        wrong_alternate = case in {"wrong_seed", "qt_available", "unmarked", "shadow"}
+        original.write_bytes(data + (b" changed" if wrong_alternate else b""))
+        pins[name], copies[name] = hashlib.sha256(data).hexdigest(), original
+        if case not in {"unmarked", "edge_zone4"}:
+            streams[f"{duplicate}:Zone.Identifier"] = b"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=archive.zip\r\n"
+        if case == "edge_zone4" and index == 1:
+            streams[f"{duplicate}:Zone.Identifier"] = b"[ZoneTransfer]\r\nZoneId=4\r\n"
+        if case == "marked_seed" and index == 1:
+            streams[f"{original}:Zone.Identifier"] = b"[ZoneTransfer]\r\nZoneId=3\r\n"
+
+    # Fake only the NTFS open; exercise the product's actual stream name, byte parser and absent-file path.
+    def open_stream(path, mode):
+        assert mode == "rb"
+        if path not in streams:
+            raise FileNotFoundError(path)
+        return io.BytesIO(streams[path])
+
+    monkeypatch.setattr(windows, "open", open_stream, raising=False)
+    if case in {"seed_junction", "cloud_file", "compact_file"}:
+        lstat = Path.lstat
+        path, tag = {
+            "seed_junction": (seed / "webview" / "lib", 0xA0000003),
+            "cloud_file": (next(iter(copies.values())), 0x9000001A),
+            "compact_file": (next(iter(copies.values())), 0x80000017),
+        }[case]
+
+        def reparse(candidate):
+            info = lstat(candidate)
+            if candidate == path:
+                return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                                       st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT, st_reparse_tag=tag)
+            return info
+
+        monkeypatch.setattr(Path, "lstat", reparse)
+
+    alias_root = root
+    if case == "redirected_parent":
+        alias = tmp_path / "Redirected Apps"
+        if sys.platform == "win32":
+            result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(root.parent)],
+                                    capture_output=True, timeout=10)
+            assert result.returncode == 0, result.stdout + result.stderr
+        else:
+            alias.symlink_to(root.parent, target_is_directory=True)
+        alias_root = alias / root.name
+
+    def named(path):
+        return alias_root / path.relative_to(root)
+
+    webview, util = ModuleType("webview"), ModuleType("webview.util")
+    origin = root / "userbase" / "webview" / "__init__.py" if case == "shadow" else named(package / "__init__.py")
+    webview.__spec__ = ModuleSpec("webview", loader=None, origin=str(origin), is_package=True)
+    util.__file__ = str(named(package / "util.py"))
+    stock = util.interop_dll_path = lambda name: str(named(package / "lib" / name))
+    edge = ModuleType("webview.platforms.edgechromium")
+    mshtml = ModuleType("webview.platforms.mshtml")
+    resolved, requested, loads, attempts, shown = {}, [], [], [], []
+    native = "win-x64"
+
+    def initialize(forced_gui=None):  # boundaries in pywebview 5.4 guilib.py -> platforms/winforms.py
+        requested.append(forced_gui)
+        selected = forced_gui or os.environ.get("PYWEBVIEW_GUI") or ("qt" if "KDE_FULL_SESSION" in os.environ else None)
+        if selected == "qt":
+            attempts.append("qt")
+            if case == "qt_available":
+                return "qt"
+        attempts.append("winforms")
+        if selected == "cef":
+            return "cef"
+        if selected == "mshtml":
+            mshtml.interop_dll_path = util.interop_dll_path
+            assert mshtml.interop_dll_path("WebBrowserInterop.dll") == stock("WebBrowserInterop.dll")
+            return mshtml
+        edge.interop_dll_path = util.interop_dll_path  # pywebview binds the function by value on import
+        resolved.update((name, edge.interop_dll_path(name)) for name in (*copies, native))
+        return edge
+
+    webview.initialize = initialize
+
+    def load(path):
+        loads.append(path)
+        if case == "clr_refuses":
+            raise OSError("CLR refused the assembly")
+        location = package / "lib" / Path(path).name if case == "clr_wrong_location" else Path(path)
+        return SimpleNamespace(Location=str(named(location)))
+
+    monkeypatch.setattr(windows, "_WEBVIEW2_ASSEMBLIES", pins)
+    monkeypatch.setattr(windows, "IS_WINDOWS", True)
+    monkeypatch.setattr(sys, "frozen", case == "frozen", raising=False)
+    monkeypatch.setattr(sys, "executable", str(root / "python.exe" if case == "other_interpreter" else python))
+    monkeypatch.setitem(sys.modules, "webview", webview)
+    monkeypatch.setitem(sys.modules, "webview.util", util)
+    monkeypatch.setitem(sys.modules, edge.__name__, edge)
+    monkeypatch.setitem(sys.modules, mshtml.__name__, mshtml)
+    monkeypatch.setitem(sys.modules, "clr", SimpleNamespace(AddReference=load))
+    monkeypatch.setattr(windows, "_show_windows_message", lambda *args: shown.append(args))
+    monkeypatch.delenv("PYWEBVIEW_GUI", raising=False)
+    monkeypatch.delenv("KDE_FULL_SESSION", raising=False)
+    if case in {"edge_keyword", "qt_available"}:
+        monkeypatch.setenv("KDE_FULL_SESSION", "true")
+    elif case == "qt_fallback":
+        monkeypatch.setenv("PYWEBVIEW_GUI", "qt")
+    elif case in {"explicit_mshtml", "explicit_cef"}:
+        monkeypatch.setenv("PYWEBVIEW_GUI", case.removeprefix("explicit_"))
+    previous_path = os.environ.get("PATH")
+
+    assert windows.prepare_windows_source_webview(named(manifest), list(map(named, interpreters)),
+                                                  "Check launcher.log for details.") == (True, "")
+    assert not requested and not loads and os.environ.get("PATH") == previous_path
+    assert util.interop_dll_path is stock  # no global override between preflight and startup
+    if case in {"edge_default", "edge_zone4", "edge_keyword", "qt_fallback", "cloud_file", "compact_file", "redirected_parent"}:
+        forced = "edgechromium" if case == "edge_keyword" else None
+        with caplog.at_level("INFO", logger="launcher.windows"):
+            assert webview.initialize(forced_gui=forced) is edge
+        assert requested == [forced]
+        assert attempts == (["qt", "winforms"] if case == "qt_fallback" else ["winforms"])
+        assert loads == list(map(str, copies.values()))
+        locations = ", ".join(str(named(path)) for path in copies.values())
+        assert f"Loaded packaged WebView2 assemblies: {locations}" in caplog.text
+        assert resolved == {**{name: str(path) for name, path in copies.items()}, native: stock(native)}
+        assert webview.initialize is initialize and util.interop_dll_path is edge.interop_dll_path is stock
+    elif case in {"wrong_source", "wrong_seed", "seed_junction", "marked_seed", "clr_refuses", "clr_wrong_location"}:
+        with pytest.raises(RuntimeError, match="The packaged WebView2 runtime could not be loaded"):
+            webview.initialize()
+        assert shown == [("Ouroboros — Startup Failed", "Ouroboros couldn't open its window.\n\n"
+                          "Try launching from a fresh Windows download.\n\nCheck launcher.log for details.")]
+        assert "Windows UI runtime initialization failed: OSError:" in caplog.text
+        if case == "clr_refuses":
+            assert "CLR refused the assembly" in caplog.text
+        assert util.interop_dll_path is stock
+        if not case.startswith("clr_"):
+            assert loads == []  # neither DLL loads when either member of the pair is unverified
+    elif case in {"qt_available", "explicit_cef", "explicit_mshtml"}:
+        assert webview.initialize() == {"qt_available": "qt", "explicit_cef": "cef", "explicit_mshtml": mshtml}[case]
+        assert not loads and not shown and util.interop_dll_path is stock
+        if case == "explicit_mshtml":
+            assert mshtml.interop_dll_path is stock
+    else:
+        assert not loads and not shown and webview.initialize is initialize
 
 
 @pytest.mark.parametrize("phase", ["before_show", "already_created", "already_disposed", "load_refused"])

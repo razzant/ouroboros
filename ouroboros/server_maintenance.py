@@ -517,8 +517,8 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
             if _stop_requested(stop_event):
                 return
             try:
-                run()
-                _step_recovered(step)
+                if run() is not False:  # the cursor's planned store handoff neither fails nor recovers
+                    _step_recovered(step)
             except Exception:
                 _step_failed(step, "Periodic custody step %s failed")
         # The working copies', old engine programs' and finished tasks' scratch retirers, after the delegated
@@ -977,19 +977,25 @@ def _prune_review_checkouts(*, stop_event: Any = None) -> None:
         _retirer_threw("review_checkout_prune", "Review checkout prune failed", exc)
 
 
-def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> None:
+def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> bool:
     """Cursor-driven pass: runs settled OUTSIDE a generation's reconcile outcomes (terminal-boundary
     settlements, earlier generations) never reappear in the orphan sweep, so their stored evidence
     would stay stale forever. Bounded to newly appended custody rows per tick; reads the same
     live-owner source as both custody surfaces (a still-billing owner defers the heal). Its first run is
     the first periodic pass, after the boot's D1a backfill (``_startup_custody_sweep``) kept its own
     ``boot_backfill`` attribution.
-    A failure reaches the periodic step's guard (a named row and its streak)."""
+    A failure reaches the periodic step's guard (a named row and its streak); a planned store handoff
+    (migration, retirement) returns False, neither failure nor recovery."""
     from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+    from ouroboros.store import StoreMigrating, StoreRetired
 
-    refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids)
+    try:
+        refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids, propagate_handoff=True)
+    except (StoreMigrating, StoreRetired):
+        return False
     if refreshed:
         log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
+    return True
 
 
 def _startup_custody_sweep() -> None:

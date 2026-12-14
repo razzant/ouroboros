@@ -264,6 +264,15 @@ def test_windows_starts_the_successor_quoted_after_the_lock_then_leaves(hand_ove
     assert kwargs["close_fds"] is True and kwargs["env"][MARK] == "1" and kwargs["env"]["PATH"] == os.environ["PATH"]
 
 
+def test_windows_warm_source_handoff_keeps_the_original_seed_and_marker(hand_over):
+    seed = context(hand_over.tmp_path).bundle_dir
+    with pytest.raises(Exited):
+        hand_over(["--seed-bundle", str(seed)], windows=True, frozen=False)
+    _, args, kwargs = next(call for call in hand_over.calls if isinstance(call, tuple) and call[0] == "popen")
+    assert args[-2:] == ["--seed-bundle", str(seed)] and args.count("--seed-bundle") == 1
+    assert kwargs["env"][MARK] == "1" and kwargs["env"]["PATH"] == os.environ["PATH"]
+
+
 @pytest.mark.parametrize(("windows", "argv", "owned"), [
     (True, ["--launch-intent", "owner"], True), (True, ["--launch-intent", "owner"], False),
     (True, ["--no-ui"], True), (False, ["--launch-intent", "owner"], True)])

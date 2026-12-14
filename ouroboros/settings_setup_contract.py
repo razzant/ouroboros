@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from hashlib import sha256
+from typing import Any, Dict, Mapping, Optional, Tuple
 
-from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES
+from ouroboros.config import SETTINGS_DEFAULTS, VALID_RUNTIME_MODES, retained_tier_fact, tier_edit_facts
 from ouroboros.local_model_launch import local_model_settings
 from ouroboros.review_run_isolation import run_cap_from_env
 from ouroboros.provider_models import (
@@ -306,6 +308,9 @@ ONBOARDING_COMPLETED_KEY = "OUROBOROS_ONBOARDING_COMPLETED_AT"
 # still ask about its own save when the answer is lost. The same write carries it.
 ONBOARDING_ATTEMPT_KEY = "OUROBOROS_ONBOARDING_ATTEMPT_ID"
 ATTEMPT_ID_FIELD = "attempt_id"
+# The token of the tier source and effective role map setup read; a draft that sends it posts that map only
+# as the owner's choice, and Start refuses it once the saved tiers moved (``gateway/onboarding._tiers_refusal``).
+TIERS_READ_FIELD = "role_tiers_if_unchanged"
 # The setup's Consciousness switch (owner decision 2026-11-20): the optional completion field, and the completion fact
 # that carries "on" into the first state a mint creates (``state_initialization.first_state``). It counts only while
 # that first state is still to come; afterwards the state's flag alone decides and the fact is history.
@@ -488,6 +493,13 @@ def completion_facts(data: dict, attempt_id: str, *, first_state_pending: bool) 
                if first_state_pending and isinstance(choice, bool) else {})}
 
 
+def setup_tier_read_token(settings: Mapping[str, Any], document: Mapping[str, Any],
+                          *, retained: Optional[dict] = None) -> str:
+    """Bind setup's tier source and effective map from the same read, without binding unrelated settings."""
+    return sha256(json.dumps(tier_edit_facts(document, settings, retained=retained), sort_keys=True,
+                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+
+
 def build_initial_setup_state(settings: dict, host_mode: str = "desktop", document: Optional[dict] = None) -> dict:
     profile = derive_provider_profile(settings)
     defaults = model_defaults_for_profile(profile)
@@ -554,6 +566,10 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     state["modelAccounts"] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, settings.get(MODEL_ACCOUNTS_KEY))[0]
     state["modelContextWindows"] = normalize_model_role_options(MODEL_CONTEXT_WINDOWS_KEY, settings.get(MODEL_CONTEXT_WINDOWS_KEY))[0]
     state["modelProcessingPreferences"] = normalize_model_role_options(MODEL_PROCESSING_PREFERENCES_KEY, settings.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
+    if retained := retained_tier_fact(document):  # the map above holds its fill; the wizard redraws it on new routes
+        state["retainedTier"] = retained
+    if document is not None:
+        state[TIERS_READ_FIELD] = setup_tier_read_token(settings, document, retained=retained)
     # A loaded settings document carries every slot (defaults-merged), so a blank one
     # is a saved "inherit Main" and shows as saved; only a slot the document lacks
     # takes the profile default. A fresh install's wizard proposes its defaults itself.
@@ -794,6 +810,8 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
     prepared = dict(current_settings)
     if "OUROBOROS_CONNECTIONS" in data:
         prepared["OUROBOROS_CONNECTIONS"] = connections
+    if not isinstance(data.get(TIERS_READ_FIELD, ""), str):
+        return {}, "Reload setup: its processing tiers were read without a token."
     for key in (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY):
         if key in data:
             try:

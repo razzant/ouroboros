@@ -356,6 +356,11 @@ def _row_deferred(detail, reason="review_state_busy"):
         "a retained, writable attempt row can reconcile without a fresh review.")}
 
 
+def _selected_continuation_operations(continuation):
+    """Only this call's explicit choices, not every continued seat the wave ever held."""
+    return frozenset(row["operation_id"] for row in (continuation or {}).get("continued", ()) if row["operation_id"])
+
+
 def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, read_only=False, skill_lifecycle=False):
     """Join one recorded wave's original operations at $0 onto its record and attempt row; ``read_only`` projects and
     dispatches nothing. Already-settled records are read after reconciling any deferred attempt row (#2779)."""
@@ -365,6 +370,7 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     from ouroboros.review_ledger import ledger_root, load_record, open_additional_seats
     from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.review_state_records import ReviewStateLockError
+    from ouroboros.review_wave import review_wave_scope, start_observed
     from ouroboros.store import StoreError
     from ouroboros.tools.review_change import review_result
     from ouroboros.tools.review_change_custody import (
@@ -415,14 +421,15 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     collector._review_detached_operations = []
     collector._review_reconcile_only = True
     collector._review_read_only = bool(read_only)
-    collector._review_continuation_seats = {row["operation_id"] for row in (continuation or {}).get("continued", ())}
+    collector._review_continuation_seats = _selected_continuation_operations(continuation)
+    collector._review_wait_selection = copy.deepcopy(ctx._review_wait_selection)
     prepare_frozen_review_reconciliation(collector, attempt)
     panel = recorded_change_panel(collector, attempt)
-    seats = []
-    with review_pause.receptive_author(review_pause.receptive_binding(ctx)):
-        collector._review_wait_selection = copy.deepcopy(ctx._review_wait_selection)
-        from ouroboros.review_wave import start_observed
-
+    seats, unfrozen = [], ""
+    binding = review_pause.receptive_binding(ctx, state=ctx._review_wait_selection)
+    if binding is not None:
+        binding, unfrozen = review_pause.recorded_rejoin_binding(collector, binding)
+    with review_pause.receptive_author(binding), review_wave_scope() as wave, wave.continuation_observation():
         if continue_seats is not None:
             ctx._commit_collection_operations = collector._review_continuation_seats
         # One observed thread per seat: an interrupted collector leaves without joining a live seat.
@@ -469,6 +476,13 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
         latest = None  # this call already has a durable canonical readback
     result = review_result(latest or settled, reused=not continuation)
     result["rows"] = with_open_gaps(result["rows"], seats)  # after settlement and watch: their inputs stay the seats
+    unbound = [f"{s['slot_id']} ({s['failure_code']}): {s.get('error') or ''}" for s in seats if not read_only
+               and s.get("operation_state") == "in_flight" and s.get("failure_code")
+               and not (s.get("usage") or {}).get("delegated_run_id")]
+    if unbound:  # no bound run is not proof of no send
+        result["collection_gap"] = "Review start not confirmed for " + "; ".join(unbound)
+    if unfrozen and unfrozen not in result["degraded_reasons"]:
+        result["degraded_reasons"].append(unfrozen)
     if "settlement" in handoff and result["state"] == "pending":
         result["settlement"] = handoff["settlement"]
     result.update(offered_now(ctx, root, attempt, latest or settled) if result["continuable_seats"] else {})
@@ -980,7 +994,7 @@ def recorded_round_choice(ctx, retry_key):
         return None
     if repaired is None:
         return None
-    _record, attempt, ctx._review_continuation = repaired
+    _record, attempt, _facts = repaired
     return attempt if _attempt_has_active_review_custody(attempt) else None
 
 
@@ -1013,11 +1027,12 @@ def bind_commit_collection(ctx, fingerprint, retry_key):
     from ouroboros.review_ledger import ledger_root, load_record
 
     try:  # the exact subject is bound: only now may a chosen stopped seat continue (tests still run before Git)
-        record, attempt, ctx._review_continuation = continue_or_repair(
+        record, attempt, continuation = continue_or_repair(
             ctx, ctx.drive_root, source, load_record(ledger_root(ctx), source.review_record_id) or {},
             getattr(ctx, "_collect_commit_continue_seats", None))
     except ValueError as exc:  # a typed refusal (or a recorded choice nothing sent yet), or an unreadable record
         return _continuation_block(exc), retry_key
+    ctx._review_continuation_seats = _selected_continuation_operations(continuation)
     ctx._collect_commit_source = ctx._pending_review_attempt = attempt
     ctx._current_review_attempt_number, ctx._current_review_record_id = attempt.attempt, attempt.review_record_id
     ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})

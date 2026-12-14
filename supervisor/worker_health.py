@@ -227,10 +227,14 @@ def _ensure_workers_healthy_locked(queue: Any) -> tuple[List[int], bool]:
 def _dead_job_is_current(job: dict) -> bool:
     """Called under queue lock; a slot id alone never identifies a generation."""
     w, task_id, meta = job["worker"], job["task_id"], job["meta"]
+    busy = str(w.busy_task_id or "")
+    released_launch = not busy and meta is None and getattr(w, "released_launch_task_id", None) == task_id
     if (str(_pool().DRIVE_ROOT) != job["drive_root"]
             or _pool().WORKERS.get(job["worker_id"]) is not w
-            or str(w.busy_task_id or "") != task_id or w.proc.is_alive()):
+            or (busy != task_id and not released_launch) or w.proc.is_alive()):
         return False
+    if released_launch:
+        return True  # only the captured dead slot; the task may already be running elsewhere
     current = _pool().RUNNING.get(task_id) if task_id else None
     if current is not meta:
         return False
@@ -264,7 +268,9 @@ def recover_confirmed_dead_worker(job: dict) -> None:
     with _queue_lock:
         if not _dead_job_is_current(job):
             return
-    w, task_id, task = job["worker"], job["task_id"], job["task"]
+        w = job["worker"]
+        task_id = job["task_id"] if w.busy_task_id else ""  # a released reservation was never a Presence carrier
+    task = job["task"]
     root = pathlib.Path(job["drive_root"])
     retry_prepared = "_prepared_scheduled_crash_retry" in job
     if not retry_prepared:

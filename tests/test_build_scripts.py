@@ -1393,7 +1393,8 @@ def test_launcher_retains_cross_platform_runtime_hooks():
     assert "find_embedded_python" in launcher_source
     assert "embedded_python_candidates" in _pkg_read("ouroboros/launcher_bootstrap.py")
     assert "_prepare_windows_webview_runtime" in launcher_source
-    assert "git_install_hint()" in launcher_source
+    assert "show_git_required(" in launcher_source
+    assert "git_install_hint()" in _pkg_read("ouroboros/launcher_startup_failure.py")
     assert "create_kill_on_close_job" in launcher_source
     assert "kill_runtime_orphans(_data_root()" in launcher_source  # the folder pinned at admission (#5015)
     reaper = _pkg_read("ouroboros/launcher_server_reaper.py")

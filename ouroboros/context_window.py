@@ -54,9 +54,12 @@ class WindowRecord:
     floor: Optional[int] = None  # the reply floor ``admitted`` charges an unproven total; None: the whole reserve
     # The native Ollama load this record's scope is asked for (0: Auto); None for every other scope. A record made
     # for another scope never inherits it, so only this scope's plan is read under its runner's current statement.
-    load: Optional[int] = None
+    load: Optional[int] = None  # requested intent; next_load is the manifest-clipped planning size, not a read of /ps
     account_window: Optional[tuple[str, int, str, str]] = None  # catalog proof as read, never re-keyed with the frame
     unguessed: InitVar[Optional[tuple]] = None  # what stands without a guess (``window_authority``): not a stored field
+    next_load: int = 0
+    load_baseline: tuple[int, str] = (0, "")  # frontier and receipt when the selected manifest sized the plan
+    load_cap: Optional[WindowLimit] = None  # owner declaration before clipping to the native load
 
     def __post_init__(self, unguessed):
         object.__setattr__(self, "unguessed", unguessed)
@@ -622,20 +625,16 @@ def _frontier_statement(record) -> Optional[WindowLimit]:
 
 
 def load_order(plan, root=None) -> Optional[int]:
-    """The order of the statement a native load's plan is read under now (``window_read_sequence`` of its scope).
-
-    One owner from the runner's reading to a plan's use: ``llm_ollama_policy.record_window`` publishes a statement
-    under this order, an answer or a refusal carries the order it was dispatched under, and what it accepted or
-    refused counts only while that order is the scope's current one (``record_observation``, ``resolve_window``,
-    ``context_anchor``). None for every other plan (``WindowRecord.load``): nothing of its conversation is bound
-    to a load."""
+    """Bind native acceptances and refusals to the load this plan can use, zero on no eligible manual proof."""
     from ouroboros import capability_evidence as ce
+    from ouroboros.llm_ollama_policy import plan_statement
 
     record = getattr(plan, "window_record", None)
     if record is None or record.load is None or not record.route_fp or not getattr(plan, "window_witness_bound", True):
         return None
-    stored = ce._read(root or ce.canonical_evidence_root()).get("main_windows", {}).get(record.route_fp) or {}
-    return window_read_sequence(stored)
+    data = ce._read(root or ce.canonical_evidence_root())
+    current, order, _ = plan_statement(data, record.route_fp, record.load, record.next_load, record.load_baseline)
+    return (current.sequence if current else 0) if record.load else order[0]
 
 
 def _number_read(record, limit, fp):
@@ -779,18 +778,22 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
 
     root = root or ce.canonical_evidence_root()
     fp = observation_scope(evidence) if observation_fp is None else observation_fp
-    stored = (ce._read(root).get("main_windows", {}).get(fp) or {}) if bound and fp else {}
-    rows = stored.get("observations", [])
+    data = ce._read(root) if bound and fp else {}
+    rows = (data.get("main_windows", {}).get(fp) or {}).get("observations", [])
     captured = getattr(evidence, "window_record", None)
+    facts = getattr(evidence, "route_facts", {}) or {}
     if captured is not None:
         load = captured.load if captured.route_fp == fp else None
+    elif load is None:
+        load = facts.get("requested_load")
+    next_load = (getattr(captured, "next_load", 0) if captured else facts.get("next_load", 0)) if load else 0
+    load_baseline, load_cap = (0, ""), None
     account = getattr(captured if captured is not None else evidence, "account_window", None)
     limits = ({limit.kind: limit for limit in captured.declared}
               if captured is not None and ce.is_known(evidence, require_fresh=True) else {})
     if captured is None and ce.is_known(evidence, require_fresh=True):
         kind = str(getattr(evidence, "window_kind", "total") or "total")
         source = str(getattr(evidence, "source", None) or getattr(evidence, "evidence_source", "metadata"))
-        facts = getattr(evidence, "route_facts", {}) or {}
         # On a native load the runner states its own buffer, so a role's window is that role's cap, not a claim
         # about the server: no accepted input raises it, whatever the runner's own number is (the same one too).
         raiseable = facts.get("acceptance_can_raise", not facts) and not (load is not None and source == ce.SOURCE_USER_SETTING)
@@ -805,17 +808,11 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
     def serving(limit):
         return physical_statement({"source": limit.source, "provider": getattr(evidence, "provider", "")})
 
-    if captured is not None and load is not None and bound and fp:
-        # A native load's plan lives across reloads. Its runner's statement is the one its scope holds now
-        # (``llm_ollama_policy.record_window``: what a send or a probe published last), or none once that was
-        # retired or aged out; never the one the plan was built under, and no fit asks the runner. The role's own
-        # declaration stays (it is not the runner's), and what an earlier statement accepted or refused is not
-        # evidence of this one.
-        contradiction = _frontier_statement(stored)
-        limits = {kind: limit for kind, limit in limits.items() if not serving(limit)}
-        if contradiction and not limits:
-            limits = {contradiction.kind: contradiction}
-        rows = [row for row in rows if contradiction and row.get("sequence", 0) > contradiction.sequence]
+    if load is not None and bound and fp:
+        from ouroboros.llm_ollama_policy import plan_load
+        limits, contradiction, rows, load_baseline, load_cap = plan_load(data, fp, load, next_load, limits, captured, facts)
+        if load and not contradiction:
+            accepted_input_tokens = 0  # the old physical load does not floor this planned request
     accepted = max((row.get("accepted", 0) for row in rows), default=0)
     accepted_at = next((row["ts"] for row in rows if accepted and row.get("accepted") == accepted), "")
     accepted = max(accepted, int(accepted_input_tokens or 0))
@@ -871,7 +868,8 @@ def resolve_window(evidence, reserve: int, *, root=None, bound: bool = True, obs
                         else captured.output if captured else None,
                         floor=floor, unguessed=unguessed,
                         reserve=reserve, accepted=accepted, declared=declared, accepted_at=accepted_at,
-                        contradicted_by=contradiction, load=load, account_window=account,
+                        contradicted_by=contradiction, load=load, next_load=next_load, account_window=account,
+                        load_baseline=load_baseline, load_cap=load_cap,
                         retired_ack=getattr(evidence, "retired_ack", {}) or (captured.retired_ack if captured else {}))
 
 
@@ -984,7 +982,9 @@ def native_load_window_binding(plan):
     load = getattr(plan, "requested_load_window", None)
     if load is None or not getattr(record, "route_fp", ""):
         return {}
-    cap = next((v.tokens for v in record.declared if v.source == SOURCE_USER_SETTING), 0)
+    cap = record.load_cap
+    cap = (cap.tokens if cap and cap.source == SOURCE_USER_SETTING else 0) if load else next(
+        (v.tokens for v in record.declared if v.source == SOURCE_USER_SETTING), 0)
     return {"scope": record.route_fp, "role": plan.model_role, "load": load, "cap": cap}
 
 

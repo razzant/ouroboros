@@ -159,13 +159,14 @@ aggregate does not copy the whole ledger. Explicit `snapshot=true` makes a check
 disposable copy, with no fallback after failure. One `timeout_sec` budget covers
 acquisition (including cold preparation), copy, check and SQL; expiry names its
 phase, while corruption/I/O and unowned interrupts remain failures. The optional
-`remaining_sec` narrows nested admission waits without changing other callers.
+`remaining_sec` also narrows the inode wait after a name lock, never refilling it.
 The parent owns scratch and passes the whole request by file. It bounds startup
 separately; after expiry it allows 0.5 s while a source may be held, 2 s after
 release for the typed answer, then reaps noninterruptible work and removes scratch.
 
-Money and displays share rows; `allow_stale` bounds display waits, then reports
-unavailable. `read_usage_records` serves audit/export only;
+Money and displays share rows. For a published store, `allow_stale` shares its
+250 ms lock allowance across cold readiness, the metadata read and transaction
+entry, then reports contention as unavailable. `read_usage_records` serves audit/export only;
 `test_bulk_readers_are_called_only_by_the_audit_and_the_export` in
 `tests/test_usage_store.py` pins its call sites. Consciousness selects
 roots by `(category, ts_last)` and window rows by `(root, ts_last)`, never lifetime
@@ -283,13 +284,16 @@ file. `store.py` supplies connection, tier, identity and transaction mechanics.
 A busy usage lease entry confirms non-entry (`UsageLockUnavailable`). A handoff
 refusal after COMMIT never confirms rollback; failed writes keep their error.
 
-Each thread lazily leases cached handles (`store_connections`); open sets
-durability pragmas. Acquisition and commit keep their budgets; return rolls
-back any remaining transaction. Eviction and retiering reserve the target
-before closing off-lock. Moves refuse active or closing handles; ordinary
-thread cleanup leaves an in-flight close to its owner. POSIX raw descriptors
-close off-lock while excluding same-inode SQLite opens. Fork waits outside
-transactions for both kinds of close.
+Per-thread leases (`store_connections`) open with full durability and roll back
+on return. On a published store, a cold usage hold shares one allowance across
+readiness (process lock and metadata), any name sidecar, inode close, setup and
+transaction entry. Warm leases get their own requested allowance. Name-tier
+SQLite waits zero; enforced writers keep a separate COMMIT allowance.
+A native stat refusal other than ENOENT is unavailable, not lock contention or damage.
+These bounds do not interrupt filesystem syscalls. Eviction and retiering reserve before closing
+off-lock. Moves refuse active or closing handles; cleanup leaves closes to
+their owner. POSIX opens reserve the inode before waiting for raw closes,
+so later batches cannot overtake them. Fork outside transactions waits for both closes.
 Export/retire closes all idle handles and leaves DELETE mode
 after checkpointing, before a rename; an active lease refuses handoff with the
 usual busy outcome. Any switch that retains a store while changing to an older
@@ -303,10 +307,11 @@ Caller-owned raw connections must also close before rename on every platform.
 At normal interpreter exit the pool closes before Python clears the inode registry
 and its locks; thread exit closes that thread's connections earlier.
 
-- `enforced`: SQLite's own file locks. `usage_store.hold` is the acquisition
-  primitive the existing waits slice (`_usage_wait`): sends retry it in short
-  slices that honour Stop and deadlines; maintenance waits the money-lock
-  timeout; a COMMIT waits for readers to drain.
+- `enforced`: SQLite's own file locks. Pre-send reservation and the local
+  dispatch claim probe `usage_store.hold` without waiting; `_usage_wait.retry_presend`
+  paces proven contention after rollback and release. A direct turn rechecks its bound after sleep;
+  expiry in the final local submission wait proves no handoff and permits release of the claim.
+  Maintenance keeps its own wait and ordinary COMMIT can drain readers; the claim commits without waiting.
 - `name` (the probe's name tier: Drive, FUSE, NFS without kernel locks):
   SQLite opens with `unix-none`/`win32-none` (no locking of its own) and EVERY
   access, reads included, runs inside the existing name-protocol money lock

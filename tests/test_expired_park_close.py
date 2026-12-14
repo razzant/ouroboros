@@ -205,6 +205,27 @@ def test_a_parents_close_is_durable_before_its_ack_and_the_watchdog_finishes_a_l
     assert not ci.active_intent(env.root, CHILD, include_close=True)
 
 
+def test_mail_receipt_does_not_change_an_expired_parks_close(env, monkeypatch):
+    from supervisor import expired_park_close as epc, task_lifecycle
+
+    task = _helper(env)
+    offer = _offer(env, task)
+    notice_key = "_app_stop_resume_notice"
+    task[notice_key] = {"recipient": ROOT, "episode": "this-is-mail-not-a-park"}
+    assert _offer(env, task) == offer
+    requested = epc.request_close(env.q, CHILD, offer["close_expired"])
+    assert requested["ok"]
+    capture = task_lifecycle._finish_captured_pending
+
+    def settle_mail_then_capture(*args, **kwargs):
+        task.pop(notice_key)
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(task_lifecycle, "_finish_captured_pending", settle_mail_then_capture)
+    assert env.q.drive_cancel_intent_scope(CHILD) == "cancelled"
+    assert load_task_result(env.root, CHILD)["status"] == "cancelled"
+
+
 def test_a_parents_close_of_a_park_that_changed_is_withdrawn_and_the_parent_is_told(env, monkeypatch):
     from ouroboros.owner_mailbox import drain_owner_entries
     from ouroboros.tools import control, join_ledger

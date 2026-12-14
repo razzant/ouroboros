@@ -107,7 +107,8 @@ def test_a_cold_roots_writing_child_runs_and_a_foreign_root_in_its_folder_waits(
     cold_park(tmp_path, monkeypatch, workers, queue, "root", tasks=["kid"])
     assert list(workers.RUNNING) == ["kid"] and workers.PENDING[-1]["_budget_pause"]["reason"] == "sleep"
     lane = ("folder", _folder(tmp_path))
-    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {lane: {"root"}}, "the tree keeps its lane"
+    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {
+        lane: {"root"}, lane + ("acting",): {"root"}}, "the running in-place writer acts for its tree"
     assert _launch(tmp_path, "kid", "root"), "the sleeping root fences no launch of its child"
     with pytest.raises(OwnerPauseRefused, match="model_sleep"):
         _launch(tmp_path, "root", "root")  # its own sleep still fences the sleeper's own late launch
@@ -227,7 +228,7 @@ def test_the_owners_pause_of_the_tree_still_holds_a_sleeping_roots_members(tmp_p
 
 
 def test_a_restart_keeps_a_cold_roots_lane_and_its_live_children(tmp_path, monkeypatch):
-    from ouroboros.project_lease import lane_holders
+    from ouroboros.project_lease import folder_file_ids, lane_holders
     from ouroboros.projects_registry import create_project, project_admission_view
     from supervisor.events_budget import budget_hold_fact
     from tests.worker_pool_support import affirm_ready
@@ -257,7 +258,9 @@ def test_a_restart_keeps_a_cold_roots_lane_and_its_live_children(tmp_path, monke
     assert rows["root"]["_budget_pause"]["reason"] == "sleep" and budget_hold_fact(rows["root"]) is None
     # Unacknowledged queued work waits for an explicit Resume (the restart's own rule, untouched here);
     # the sleeping root's tree keeps its lane across the restart all the same.
-    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {("folder", _folder(tmp_path)): {"root"}}
+    folder = _folder(tmp_path)
+    alias = {("directory", identity): {"root"} for identity in folder_file_ids([folder]).values()}
+    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {("folder", folder): {"root"}, **alias}
     for task_id in ("kid", "foreign"):
         assert queue.resume_budget_paused_task(task_id)["ok"], task_id
     assert _eligible(queue, workers, rows["kid"]) and _launch(tmp_path, "kid", "root")

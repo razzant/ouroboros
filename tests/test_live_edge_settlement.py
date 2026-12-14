@@ -483,7 +483,7 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
     from dataclasses import replace
     from ouroboros import tool_result_delivery
     from ouroboros.live_context_view import _call_tool_row, fallback_call_tool_results, project_call_tool_results
-    from tests.test_tool_result_delivery import _row
+    from tests._tool_result_delivery_shared import result_row as _row
     host = host_world.host
     host.model = replace(host.model, facts=replace(host.model.facts, conversation_window_tokens=50000,
                                                  working_reserve_tokens=10000, basis="provider"))
@@ -504,6 +504,92 @@ def test_a_chosen_read_stays_whole_and_an_unaddressable_range_is_never_the_only_
     sent = fallback_call_tool_results(host, rows, [*host.schemas, {"type": "function", "function": {"name": "read_file"}}]) or rows
     assert out == [chosen, unasked] and chosen["result"] in sent[0]["content"]
     assert (unasked["result"] in sent[1]["content"]) is not source_saved
+
+
+@pytest.mark.parametrize("access", ["granted", "save-failed", "artifact-denied", "short-read"])
+def test_serving_fallback_offers_only_a_recoverable_typed_file_range(
+        host_world, monkeypatch, access):
+    """A plain typed file read can fall back to a saved range without changing the canonical result."""
+    from dataclasses import replace
+
+    from ouroboros import artifacts, tool_result_delivery
+    from ouroboros.live_context_view import _call_tool_row, fallback_call_tool_results, project_call_tool_results
+    from ouroboros.tools.core_file_tools import display_source_segments
+    from tests._tool_result_delivery_shared import read_ceiling, result_row
+
+    host = host_world.host
+    host.model = replace(host.model, facts=replace(
+        host.model.facts, conversation_window_tokens=50_000,
+        working_reserve_tokens=10_000, basis="provider"))
+    host.state["serving_policy"] = True
+    host._held_input = 49_900
+    host._history_at_receipt = host._history_estimate()
+    host._serving_history_at_receipt = host._serving_history_estimate()
+
+    middle = "NANO-S3-LIVE-MIDDLE-é"
+    path = host.ctx.active_repo_dir() / "nano-s3-live-scene.txt"
+    path.write_bytes(("ordinary café line " * 4 + "\r\n").encode() * 200
+                     + (middle + "\r\n").encode()
+                     + ("ordinary café line " * 4 + "\r\n").encode() * 200)
+    args = {"root": "active_workspace", "path": path.name}
+    typed = host.tools.execute_result("read_file", args)
+    full = typed.text
+    read_view = typed.meta["read_view"]
+    assert typed.status == "ok" and read_view["opened_root"] == "active_workspace"
+    assert read_view["target"] == str(path.resolve()) and middle in full
+
+    roots = ("active_workspace",) if access == "artifact-denied" else ("active_workspace", "artifact_store")
+    bindings = (("max_chars", 71),) if access == "short-read" else ()
+    monkeypatch.setattr(host.ctx, "task_contract",
+                        {"capability_ceiling": read_ceiling(bindings=bindings, roots=roots)})
+    if access == "save-failed":
+        monkeypatch.setattr(tool_result_delivery, "persist_result_source", lambda *a, **k: {})
+
+    chosen = result_row("asked", "read_file", "EXACT CHOSEN READ " * 350,
+                        args={"path": "selected", "max_lines": 256})
+    page = result_row("unasked", "read_file", full, args=args, typed=typed)
+    results = [chosen, page]
+
+    def full_fit(rows, tools):
+        return {"measurement_density": 1., "measurement_basis": "provider", "response_reserve_tokens": 10_000,
+                "target_total_tokens": 50_000, "capacity_total_tokens": 50_000, "estimated_input_tokens": 49_900}
+
+    out = project_call_tool_results(host, host.ctx, results, host.messages, host.schemas, full_fit, {})
+    assert out == results and out[1]["result"] == full and "result_partial" not in out[1]
+    rows = [_call_tool_row(r, r) for r in out]
+    host.messages.extend(rows)
+    without_reader = [s for s in host.schemas if s["function"]["name"] != "read_file"]
+    reader = next(s for s in host.tools.schemas() if s["function"]["name"] == "read_file")
+    assert fallback_call_tool_results(host, rows, without_reader) is None
+    sent = fallback_call_tool_results(host, rows, [*without_reader, reader])
+    assert host.messages[-2:] == rows and rows[1]["content"] == full
+
+    if access != "granted":
+        assert sent is None  # without the exact omitted span, serve the only complete version
+        return
+
+    assert sent is not None and sent[0] == rows[0]
+    wire = sent[1]["content"]
+    assert wire.startswith(tool_result_delivery.PAGE_CUT_NOTICE)
+    assert middle not in wire
+    view, ref = (
+        json.loads(next(line[len(marker):] for line in wire.splitlines() if line.startswith(marker)))
+        for marker in (tool_result_delivery.RESULT_VIEW_MARKER, tool_result_delivery.FULL_SOURCE_MARKER)
+    )
+    (lo, hi), = view["omitted_ranges"]
+    assert view["complete_chars"] == len(full) and middle in full[lo:hi]
+    assert view["complete_sha256"] == ref["sha256"]
+    assert artifacts.read_actor_source_bytes(
+        host.ctx.drive_root, artifacts.task_id_for_artifacts(host.ctx), ref) == full.encode()
+
+    assert ref["read"]["arguments"]["path"] == view["read_omitted"]["path"] == ref["path"]
+    omitted = dict(view["read_omitted"])
+    recovered = host.tools.execute_result(omitted.pop("tool"), omitted)
+    extent = host.ctx.last_read_view
+    assert recovered.status == "ok"
+    assert (extent["source_start_char"], extent["source_end_char"]) == (lo, hi)
+    segments = display_source_segments(extent, recovered.text)
+    assert segments and "".join(recovered.text[a:b] for a, b, _ in segments) == full[lo:hi]
 
 
 @pytest.mark.parametrize("engine", ["openai", "gemini", "grok"])

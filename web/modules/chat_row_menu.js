@@ -33,13 +33,14 @@ const RELEASE_MS = 260;  // the lift's way back (style.css), after which the row
 const MOVE_TOLERANCE_PX = 10;
 const ROW = '.chat-bubble, .chat-live-card[data-task-id], .chat-live-line, [data-work-reply-row]';
 const BARE_LINE = '.chat-live-line:not([data-work-reply-row])';  // a timeline line the host gave no row address
-// A member drawn on a root's map (task_map.js), or a group of them, is no row: no gesture there is about the root's
-// card, a press only picks; nor is a coordinator's Team door, which lists that member's team. The root's own token, its
-// own team's door and the map's empty place stay that card's. A map belongs to the root its container is for: an
-// earlier Continue episode's map rides in its successor's card (task_episodes.js) and is none of that card's rows.
-const MAP_PICK = '.task-map-els > :not([data-kind="root"]), .task-map-door:not([data-kind="root"])';
+// A member on a root's map (task_map.js), its way back up and its team's list are no row: no gesture there is about the
+// root's card, a press only picks or goes back; nor is a lead's Team door, which lists that member's team. The root's own
+// token, its own team's door and the map's empty place at home stay that card's; away from home (a member read, a list
+// open) the whole map is the reader's way. A map belongs to the root it is for: an earlier Continue episode's map rides
+// in its successor's card (task_episodes.js) and is none of that card's rows.
+const MAP_PICK = '.task-map:not([data-kind="root"]), .task-map [data-kind]:not([data-kind="root"]), [data-team]:not([data-kind="root"])';
 const mapOtherThan = (node, row) => {
-    const owner = node.closest('.task-map')?.parentElement?.dataset.subagentsFor;
+    const owner = node.closest('.task-map')?.dataset.mapFor;
     return Boolean(owner) && owner !== row.dataset.taskId;
 };
 const NATIVE = 'a[href], input, textarea, select, [contenteditable="true"], video, audio';
@@ -111,7 +112,9 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
             () => copyTextWithToast(words.filter(Boolean).join('\n')), true]);
         const { turnProjectBtn: convert, resumeRunBtn: resume, cancelRunBtn: stop } = record;
         const targetNow = cardControlGuard(record, readControls);
-        if (shown(convert)) items.push(['turn-into-project', convert.textContent, () => convert.click(), true,
+        // Beside a subagent map the door is its glyph alone, named by its words (work_portal.js paintConvertDoor).
+        const convertWords = convert && (convert.textContent.trim() || convert.getAttribute('aria-label') || '');
+        if (shown(convert)) items.push(['turn-into-project', convertWords, () => convert.click(), true,
             () => shown(convert)]);
         if (shown(resume)) items.push(['resume', tr('task.control.resume', 'Resume'), () => resume.click(), true,
             () => shown(resume) && targetNow(ACTION_RESUME)]);

@@ -38,6 +38,8 @@ _RAW_SCRIPT_RUNNER = """/bin/sh -c 'script=$(cat); exec "${SHELL:-/bin/sh}" -c "
 # The skill's own POSIX commands: sh reads the whole script and evaluates it itself (no exec, so no argument length
 # limit), with stdin closed for the commands in it. tcsh and other non-POSIX account shells never parse them.
 _SH_SCRIPT_RUNNER = """/bin/sh -c 'script=$(cat); eval "$script" </dev/null'"""
+_SSH_CONNECT_SEC = 8
+_SSH_TYPE_MARGIN_SEC = _SSH_CONNECT_SEC + 3  # connect plus the wrapper's front reads and reply; not an RTT guarantee
 
 
 def _fits_command_line(argv: list[str], windows: bool = os.name == "nt") -> bool:
@@ -157,8 +159,8 @@ _SSH_ACTIVATE = ("B=$({read}); osascript -e 'tell application \"System Events\" 
                  "[ \"$F\" = \"{pid}\" ] && break; sleep 0.1; i=$((i+1)); done; "
                  "A=$({read}); echo; echo \"__FRONT_BEFORE__$B\"; echo \"__FRONT_AFTER__$A\"; exit $RC")
 # The Mac's inventory: the listing's own exit code is kept (a pipeline's last command would mask it).
-_SSH_INVENTORY = "lsappinfo list; RC=$?; echo; echo __FRONT__; {read}; exit $RC"
-_MARKER_LINE = re.compile(r"^__(FRONT_BEFORE|FRONT_AFTER|TARGET_LOST|FRONT_UNREAD|CLIPBOARD_WRITTEN)__.*$\n?", re.M)
+_SSH_INVENTORY = "lsappinfo list; RC=$?; echo; echo __FRONT__; {read}; echo; exit $RC"
+_MARKER_LINE = re.compile(r"^__(FRONT_BEFORE|FRONT_AFTER|TARGET_LOST|FRONT_UNREAD|CLIPBOARD_WRITTEN|CLIPBOARD_FAILED)__.*$\n?", re.M)
 
 # The paste chord (#2589): Command + the key that gives "v" under Command in the active layout, exactly the Command
 # flag; the measurement and the words its refusals use are in paste_chord.js. One program: locally run from its file,
@@ -184,7 +186,8 @@ def ssh_paste_command(text: str) -> str:
     session's locale, which ssh forwards only when both ends agree to (measured: with none, "Привет" was pasted as
     "–ü—Ä–∏–≤–µ—Ç" under an ok receipt)."""
     chord = shlex.join(["osascript", "-l", "JavaScript", "-e", _PASTE_CHORD_JS.read_text(encoding="utf-8")])
-    return f"printf %s {shlex.quote(text)} | LC_ALL={PBCOPY_LOCALE} pbcopy && echo __CLIPBOARD_WRITTEN__ && {chord}"
+    return (f"if printf %s {shlex.quote(text)} | LC_ALL={PBCOPY_LOCALE} pbcopy; "
+            f"then echo __CLIPBOARD_WRITTEN__ && {chord}; else C=$?; echo __CLIPBOARD_FAILED__; (exit \"$C\"); fi")
 
 
 def parse_markers(text: str, parse: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
@@ -203,15 +206,6 @@ def parse_markers(text: str, parse: Any) -> tuple[dict[str, Any] | None, dict[st
     return found["BEFORE"], found["AFTER"], stop
 
 
-def split_ssh_inventory(out: str) -> tuple[str, str]:
-    """(listing, front text) of an SSH inventory read: the marker is matched at the start of a line (the last one), so
-    an application name that contains it is data."""
-    marks = list(re.finditer(r"^__FRONT__", out, re.M))
-    if not marks:
-        return out, ""
-    return out[:marks[-1].start()], out[marks[-1].end():]
-
-
 def _info_or_none(raw: str) -> dict[str, Any] | None:
     info = parse_info(raw)
     return info if info.get("pid") else None
@@ -219,6 +213,10 @@ def _info_or_none(raw: str) -> dict[str, Any] | None:
 
 def strip_markers(text: str) -> str:
     return _MARKER_LINE.sub("", text or "").strip()
+
+
+def _input_diagnostics(stream: str) -> str:
+    return strip_markers(re.sub(r"^" + mac_input.SSH_RESULT, "", stream, flags=re.M))
 
 
 def _clean_listing_text(text: str) -> str:
@@ -302,8 +300,7 @@ class RemoteBackends:
             ops, err = mac_input.ops_for_pyautogui(code)
             if err:
                 return {"ok": False, "backend": backend, "error": err, "code": code}
-            ssh_command = shlex.join(mac_input.argv(ops, remote=True, budget_ms=max(1000, timeout * 1000 - 3000),
-                                                     until=mac_input.typing_until(ops, timeout)))
+            ssh_command = shlex.join(mac_input.argv(ops, remote=True, budget_ms=max(1000, timeout * 1000 - 3000)))
             note = {**(note or {}), "method": mac_input.method_of(ops)} if input_effect else note
         if input_effect and ctx is None:
             refusal, ctx = self._begin(target, raise_policy=raise_policy, connection=("remote", conn))
@@ -315,6 +312,7 @@ class RemoteBackends:
         activated = bool((ctx.get("target") or {}).get("activated"))
         if ask_stop and input_effect and (stopped := self._stop_refusal(ctx, first=not later, after=None)):
             return {**stopped, "backend": backend}  # the host's Stop, read last before the remote input; the guest's front unread
+        controls = None
         try:
             if backend == "osworld_http":
                 if input_effect:
@@ -341,45 +339,35 @@ class RemoteBackends:
                         payload.update({"reason": "completion_unknown", "transport_failed": True})
                 stderr = ""
             elif backend == "ssh_macos":
-                remote, timeout = mac_input.fit_shell(ssh_command, timeout)  # the call's time left after the switch
+                remote, wait = mac_input.fit_shell(ssh_command, timeout, margin_ms=_SSH_TYPE_MARGIN_SEC * 1000)
+                if not wait:
+                    return self._finish({"backend": backend, **mac_input.typing_expired(ctx.get("target"))}, ctx, after=None)
+                precheck = _SSH_PRECHECK.format(pid=int(expect["pid"])) if expect.get("pid") else ""
                 if input_effect:
-                    precheck = _SSH_PRECHECK.format(pid=int(expect["pid"])) if expect.get("pid") else ""
                     remote = _SSH_INPUT_WRAPPER.format(read=_SSH_FRONT_READ, precheck=precheck, command=remote)
-                rc, stdout, stderr = self._ssh_run(conn, remote, timeout=timeout)
-                before, after, stop = parse_markers(stdout, _info_or_none)
-                if stop:
-                    return self._stopped(ctx, shared, before, backend, stop, later=later)
-                # The wrapper prints `__FRONT_BEFORE__` first and `__FRONT_AFTER__` after the input: the latter, or exit 0
-                # after the former, is completion and `rc` the input's; a cut reply leaves the outcome unknown. Exit 0 with
-                # no marker on either stream (a forced command may send them to stderr) means sh ran no script: nothing sent.
-                marked = f"{stdout}\n{stderr}"
-                started = bool(re.search(r"^__FRONT_BEFORE__", marked, re.M))
-                completed = (rc == 0 and started or bool(re.search(r"^__FRONT_AFTER__", marked, re.M))) if input_effect else True
-                payload = {"ok": rc == 0 and completed, "backend": backend, "returncode": rc, "output": strip_markers(stdout),
-                           "dispatched": True if completed else None,
-                           **(mac_input.answer_fields(strip_markers(stdout), stderr) if completed else {})}
-                if not completed and rc == 0:
-                    payload.update(mac_input.SCRIPT_NOT_RUN)
-                elif not completed:
-                    payload.update({"transport_failed": True, "reason": "ssh_failed",
-                                    "error": f"ssh ended without the wrapper's completion marker ({stderr.strip() or f'exit {rc}'}); "
-                                             + ("the input stage had started when the reply was cut short" if started
-                                                else "nothing of the wrapper's output came back")})
-                elif rc != 0:
-                    payload["error"] = stderr.strip() or strip_markers(stdout) or f"exit {rc}"
-                if note and "clipboard_replaced" in note:
-                    # The clipboard stage reports itself. A received marker is a fact whatever came after; no marker
-                    # from a completed wrapper means the `&&` chain stopped at the write (the chord never ran); no
-                    # marker from a cut-short reply is an unknown stage, not a failed one.
-                    if re.search(r"^__CLIPBOARD_WRITTEN__$", stdout, re.M):
-                        payload["clipboard_replaced"] = True
-                    elif completed:
-                        payload["clipboard_replaced"] = False
-                        if rc != 0:
-                            payload.update({"dispatched": False, "reason": "clipboard_failed",
-                                            "error": f"the clipboard write failed on the remote Mac ({payload.get('error')}); nothing was pasted"})
-                    else:
-                        note = {k: v for k, v in note.items() if k != "clipboard_replaced"}  # an unknown stage makes no claim
+                    rc, stdout, stderr, timeout_error = self._ssh_observe(conn, remote, timeout=wait)
+                else:
+                    rc, stdout, stderr = self._ssh_run(conn, remote, timeout=wait)
+                payload = {"ok": rc == 0, "backend": backend, **({"returncode": rc} if rc is not None else {})}
+                if input_effect:
+                    # A forced command can redirect the wrapper to stderr while the client prints its own banner.
+                    out_lines, err_lines = mac_input.complete_lines(stdout), mac_input.complete_lines(stderr)
+                    controls = out_lines + err_lines
+                    before, after, stop = parse_markers(controls, _info_or_none)
+                    cut = mac_input.ssh_transport_lost(rc)
+                    if stop:
+                        return {**payload, **self._stopped(ctx, shared, before, backend, stop, later=later),
+                                "dispatched": False, **({"transport_failed": True} if cut else {})}
+                    started = bool(re.search(r"^__FRONT_BEFORE__", controls, re.M))
+                    completed = not cut and bool(re.search(r"^__FRONT_AFTER__", controls, re.M))
+                    payload["output"], stderr = _input_diagnostics(stdout), _input_diagnostics(stderr)
+                    payload.update(mac_input.ssh_input_receipt(rc, out_lines, err_lines, started=started, completed=completed,
+                                                               method=(note or {}).get("method", ""),
+                                                               diagnostic=timeout_error or stderr or payload["output"]))
+                else:
+                    payload["output"] = strip_markers(stdout)
+                    if rc != 0:
+                        payload["error"] = stderr.strip() or payload["output"] or f"exit {rc}"
             else:
                 return {"ok": False, "error": f"unsupported remote backend {backend!r}"}
         except Exception as exc:  # noqa: BLE001 - the transport failed; an earlier observed switch is still a fact
@@ -388,8 +376,8 @@ class RemoteBackends:
             if input_effect:
                 failed.update({"dispatched": None,
                                "note": "the remote call did not answer: whether the input ran is unknown (do not assume it did not)"})
-                if note:  # what was attempted (the method); a clipboard stage with no answer makes no claim
-                    failed.update({k: v for k, v in note.items() if k != "clipboard_replaced" and k not in failed})
+                if note:
+                    failed.update({k: v for k, v in note.items() if k not in failed})
             if ctx.get("target"):
                 failed["target"] = ctx["target"]
             if ctx.get("front_before") is not None:
@@ -419,7 +407,8 @@ class RemoteBackends:
                 payload["clipboard_done"] = True
         ctx["delivered_to"] = before
         ctx.setdefault("front_before", before)
-        payload = mac_input.posted_effect(self._finish(mac_input.posted_effect(payload), ctx, stderr, after=after))
+        payload = self._finish(payload, ctx, stderr, after=after, controls=controls)
+        payload = mac_input.posted_effect(payload, controls if controls is not None else stderr)
         shared["front_last"] = ctx.get("front_last")  # the call's last front read, for a sequence's aggregate
         return payload
 
@@ -441,8 +430,6 @@ class RemoteBackends:
             out["observed_effect"] = True
             out["activation_done"] = True
         return out
-
-    # --- remote place readers ------------------------------------------------------------------
 
     def _guest_windows(self, conn: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str]:
         """OSWorld guest: (wmctrl rows, front window, error). One /execute call."""
@@ -525,16 +512,9 @@ class RemoteBackends:
             _b, after, _stop = parse_markers(text, lambda raw: parse_x11_front(raw, rows))
             return self._activation_result(backend, target, before, after, "wmctrl -i -a", ok, err, waited, same=x11_same)
         if backend == "ssh_macos":
-            rc, out, err = self._ssh_run(conn, _SSH_INVENTORY.format(read=_SSH_FRONT_READ), timeout=20)
-            if rc != 0:
-                return {"ok": False, "backend": backend, "reason": "apps_unread",
-                        "error": f"the remote Mac's applications could not be listed ({err.strip() or strip_markers(out) or f'exit {rc}'})"}
-            listing, front_text = split_ssh_inventory(out)
-            apps = parse_list(listing)
-            if not apps:
-                return {"ok": False, "backend": backend, "reason": "apps_unread",
-                        "error": "lsappinfo list named no application on the remote Mac"}
-            before = _info_or_none(front_text)
+            apps, before, refusal = self._ssh_inventory(conn)
+            if refusal:
+                return refusal
             matches = resolve(app, apps)
             if not matches:
                 return {"ok": False, "backend": backend, "reason": "not_running", "running": [a["app"] for a in apps][:40]}
@@ -553,11 +533,17 @@ class RemoteBackends:
             if ask_stop and (stopped := self._stop_before_activation(app, before, target)):
                 return {**stopped, "backend": backend}
             t0 = time.monotonic()
-            rc, out, err = self._ssh_run(conn, script, timeout=max(20, wait_ms // 1000 + 15))
+            rc, out, err, timeout_error = self._ssh_observe(conn, script, timeout=max(20, wait_ms // 1000 + 15))
             waited = int((time.monotonic() - t0) * 1000)
-            _b, after, _stop = parse_markers(out, _info_or_none)
-            return self._activation_result(backend, target, before, after, "system_events", rc == 0,
-                                           (err.strip() or strip_markers(out) or f"exit {rc}")[:300], waited)
+            cut = mac_input.ssh_transport_lost(rc)
+            actual_before, after, _stop = parse_markers(mac_input.complete_lines(out) + mac_input.complete_lines(err), _info_or_none)
+            result = self._activation_result(backend, target, actual_before or (None if cut else before), after, "system_events", rc == 0,
+                                             (timeout_error or strip_markers(err) or strip_markers(out) or f"exit {rc}")[:300], waited)
+            if cut:
+                result.update(ok=False, reason="activation_outcome_unknown", activated=result["activated"] or None,
+                              transport_failed=True, error=f"SSH did not confirm the switch helper's completion ({timeout_error or f'exit {rc}'})",
+                              **({"returncode": rc} if rc is not None else {}))
+            return result
         return {"ok": False, "reason": "unsupported", "error": f"unsupported remote backend {backend!r}"}
 
     @staticmethod
@@ -577,6 +563,23 @@ class RemoteBackends:
             else:
                 out["reason"] = "not_frontmost_after_activate"
         return out
+
+    def _ssh_inventory(self, conn):
+        """One framed listing for activation and window_list. A marker inside an app's name is data."""
+        rc, out, err, lost = self._ssh_observe(conn, _SSH_INVENTORY.format(read=_SSH_FRONT_READ), timeout=20)
+        cut = mac_input.ssh_transport_lost(rc)
+        front = None
+        for stream in (out, err):
+            if cut:
+                stream = mac_input.complete_lines(stream)
+            if marks := list(re.finditer(r"^__FRONT__", stream, re.M)):
+                front = front or _info_or_none(stream[marks[-1].end():])
+                if rc == 0 and (apps := parse_list(stream[:marks[-1].start()])):
+                    return apps, _info_or_none(stream[marks[-1].end():]), None
+        detail = "no applications reported" if rc == 0 else lost or err.strip()[:300] or f"exit {rc}"
+        return [], front, {"ok": False, "backend": "ssh_macos", "reason": "apps_unread",
+                           "error": f"lsappinfo list could not be read ({detail})",
+                           **({"transport_failed": True} if cut else {}), **({"front": front} if front else {})}
 
     def _remote_window_list(self, conn: dict[str, Any], query: str, limit: int) -> str:
         backend = str(conn.get("backend") or "").lower()
@@ -598,16 +601,9 @@ class RemoteBackends:
                 payload["warning"] = err
             return self._json_text(payload)
         if backend == "ssh_macos":
-            rc, out, err = self._ssh_run(conn, _SSH_INVENTORY.format(read=_SSH_FRONT_READ), timeout=20)
-            if rc != 0:
-                return self._json_text({"ok": False, "backend": backend, "reason": "apps_unread",
-                                        "error": f"lsappinfo list failed on the remote Mac ({err.strip() or strip_markers(out) or f'exit {rc}'})"})
-            listing, front_text = split_ssh_inventory(out)
-            front = _info_or_none(front_text)
-            apps = parse_list(listing)
-            if not apps:
-                return self._json_text({"ok": False, "backend": backend, "reason": "apps_unread",
-                                        "error": "lsappinfo list named no application on the remote Mac"})
+            apps, front, refusal = self._ssh_inventory(conn)
+            if refusal:
+                return self._json_text(refusal)
             rows = [{"app": a["app"], "pid": a["pid"], "app_id": a["app_id"], **({"frontmost": a["pid"] == front["pid"]} if front else {})}
                     for a in apps]
             if query:
@@ -820,19 +816,27 @@ class RemoteBackends:
         src = f"{dest}:{remote_path}"
         return ["-P", str(port), src] if port != 22 else [src]
 
-    def _ssh_run(self, conn: dict[str, Any], command: str, *, timeout: int = 30, raw: bool = False) -> tuple[int, str, str]:
+    def _ssh_run(self, conn: dict[str, Any], command: str, *, timeout: float = 30, raw: bool = False) -> tuple[int, str, str]:
         """One remote command through the user's ssh. The skill's own POSIX commands always go on ssh's stdin (``-T``,
         as UTF-8 bytes: a text pipe on Windows would turn LF into CRLF) to /bin/sh, whatever the account's shell (tcsh
         cannot run them, even short ones). A ``raw`` remote_exec script goes as ssh's argument, to the account's own
         shell, while the host's command line can carry it, else on stdin, read first and then run by the account's
         own shell, not as a login, with its stdin closed so that a command in it cannot swallow the rest."""
-        dest = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", *self._ssh_destination(conn)]
+        dest = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={_SSH_CONNECT_SEC}", *self._ssh_destination(conn)]
         if raw and _fits_command_line([*dest, command]):
             return self._run_cmd([*dest, command], timeout=timeout)
         remote = _RAW_SCRIPT_RUNNER if raw else _SH_SCRIPT_RUNNER
         proc = subprocess.run(["ssh", "-T", *dest[1:], remote], input=command.encode("utf-8"), capture_output=True, timeout=timeout)
         out, err = (part.decode("utf-8", "replace") if isinstance(part, bytes) else str(part or "") for part in (proc.stdout, proc.stderr))
         return int(proc.returncode), out, err
+
+    def _ssh_observe(self, conn, command, *, timeout):
+        """Input and its preflight keep complete lines even if SSH stops answering; raw commands do not use this reader."""
+        try:
+            rc, out, err = self._ssh_run(conn, command, timeout=timeout)
+            return rc, out, err, ""
+        except subprocess.TimeoutExpired as exc:
+            return None, mac_input.complete_lines(exc.stdout), mac_input.complete_lines(exc.stderr), f"TimeoutExpired after {exc.timeout}s"
 
     def _ssh_macos_screenshot(self, conn: dict[str, Any], *, max_width: int, max_height: int,
                               connection_name: str = "") -> str:
@@ -888,42 +892,36 @@ class RemoteBackends:
         return self._json_text({"ok": ok, "connection": name, "backend": "ssh_macos", "output": stdout, "error": stderr, "hint": hint})
 
 
-    def _remote_type_text(self, conn: dict[str, Any], text: str, interval_ms: int = 0, target: str = "", via: str = "",
-                          raise_policy: str = "allow") -> str:
+    def _remote_type_text(self, conn: dict[str, Any], text: str, interval_ms: int, target: str, via: str, *,
+                          raise_policy: str, began: float) -> str:
         """type_text on a remote backend (OSWorld clipboard routing measured on the bench; SSH Mac types or pastes)."""
-        began = mac_input.deadline_in(0)  # the host's deadline counts from here, the switch below included
-        text = str(text or "")
+        if conn.get("disabled"):
+            return self._disabled_connection_error("remote", conn)
+        backend = str(conn.get("backend") or "").lower()
+        if backend == "ssh_macos":
+            if via == "paste":
+                if refused := mac_input.ssh_paste_refusal(text):
+                    return self._json_text(refused)
+                command, timeout, note = ssh_paste_command(text), 60, {"method": "paste", "chars": len(text)}
+            else:
+                timeout = max(60, mac_input.type_seconds(text, interval_ms, transport_sec=_SSH_TYPE_MARGIN_SEC))
+                ops = [{"op": "type", "text": text, "interval_ms": max(0, int(interval_ms or 0))}]
+                command = shlex.join(mac_input.argv(ops, remote=True, budget_ms=(timeout - _SSH_TYPE_MARGIN_SEC) * 1000,
+                                                     until=began + mac_input.TYPE_WINDOW_SEC))
+                note = {"method": "unicode_events"}
+            return self._json_text(self._remote_input(conn, note["method"], note=note, timeout=timeout, target=target,
+                                                      ssh_command=command, raise_policy=raise_policy))
         interval = max(0, int(interval_ms or 0)) / 1000.0
         typewrite_code = f"pyautogui.typewrite({text!r}, interval={interval!r})"
-        backend = str(conn.get("backend") or "").lower()
-        if backend == "ssh_macos" and via == "paste":
-            # The clipboard of the remote Mac is replaced (said in the receipt); the text travels as one quoted argument
-            # and the paste chord is the local one (PASTE_CHORD_ARGV), so nothing is installed on the Mac for it.
-            command = ssh_paste_command(text)
-            return self._json_text(self._remote_input(conn, "paste", note={"method": "paste", "clipboard_replaced": True, "chars": len(text)},
-                                                      timeout=60, target=target, ssh_command=command, raise_policy=raise_policy))
         ctx: dict[str, Any] | None = None
         if target:
             # One switch for the whole call: a typewrite fallback reuses it instead of bringing the app forward again.
             refusal, ctx = self._begin(target, raise_policy=raise_policy, connection=("remote", conn))
             if refusal:
                 return self._json_text(refusal)
-        # typewrite silently drops non-ASCII, so paste it via the in-VM clipboard
-        # (base64-safe), like official OSWorld agents; ssh_macos types Unicode key events.
-        #
-        # ASCII is NOT automatically safe either: pyautogui types shift-symbols by
-        # pressing the unshifted key with SHIFT held, and on the guest's keymap that
-        # mis-resolves for the angle brackets. Measured byte-for-byte in the
-        # v6.81.1 OSWorld run (task gimp/62f7fd55): the agent typed
-        # `<?xml version="1.0"...` and the file on disk read `>?xml version="1.0"...`
-        # — every `<` arrived as `>` (hexdump `3e` where `3c` was sent), silently
-        # corrupting any XML/HTML/shell-redirect the agent types. Route those through
-        # the same clipboard path instead of trusting the keystroke translation.
-        # Multi-line and long payloads also go via clipboard: typewrite presses
-        # Enter for each "\n" (submitting forms / running partial shell lines)
-        # and long keystroke streams drop characters under load. Forensics on
-        # the v6.81.1 run counted lost paragraph breaks and leading spaces in
-        # retyped documents as concrete task failures.
+        # OSWorld typewrite silently drops non-ASCII, misresolves shifted ASCII on the guest's keymap (v6.81.1,
+        # task gimp/62f7fd55: "<?xml" became ">?xml"), hits Enter on newlines, and loses characters in long streams
+        # under load. Send those through the in-VM clipboard as UTF-8, like the official OSWorld agents.
         if backend == "osworld_http" and (via == "paste" or any(ord(ch) > 127 for ch in text)
                                           or "<" in text or ">" in text
                                           or "\n" in text or len(text) > 200):
@@ -964,8 +962,7 @@ class RemoteBackends:
                 conn, typewrite_code, note={"method": "typewrite", "clipboard_fallback": True}, timeout=60, target=target, ctx=ctx,
                 raise_policy=raise_policy,
             )
-        timeout = mac_input.left_of(began, max(60, mac_input.type_seconds(text, interval_ms))) if backend == "ssh_macos" else 60
-        return self._remote_pyautogui(conn, typewrite_code, note={"method": "typewrite"}, timeout=timeout, target=target,
+        return self._remote_pyautogui(conn, typewrite_code, note={"method": "typewrite"}, timeout=60, target=target,
                                       ctx=ctx, raise_policy=raise_policy)
 
     def remote_exec(self, *, command: str, timeout: int = 60) -> str:

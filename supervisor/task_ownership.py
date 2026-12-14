@@ -4,7 +4,9 @@ A pass reads each body once, signed by the store in the same transaction. A reus
 re-checks that signature — UNCHANGED, CHANGED or BUSY — without waiting under the
 queue RLock: a changed or unreadable row means unknown ownership, never permission
 to mutate, and a busy store is neither a change nor proof of sameness. Locked
-callers supply the reads they prepared before acquiring the lock.
+callers supply the reads they prepared before acquiring the lock. A diagnostic
+caller can check the exact store error on a fresh preparation even when the
+ownership predicate conservatively reports a holder.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ class TaskOwnershipRead:
         self.rows = {}
         self.stamps = {}
         self.errors = {}
+        self.store_error = None  # a fault observed by this preparation, not a liveness verdict
 
     def _stamp(self, task_id):
         from ouroboros.task_store import signature
@@ -35,6 +38,7 @@ class TaskOwnershipRead:
         return signature(self.root, task_id)
 
     def load(self, task_id):
+        from ouroboros.store import StoreError
         from ouroboros.task_results import load_task_result
         from supervisor import queue
 
@@ -59,6 +63,8 @@ class TaskOwnershipRead:
                 read_fence(self.root, task_id)  # Preserve missing/quarantined fence authority.
         except Exception as exc:
             self.errors[task_id] = exc
+            if self.store_error is None and isinstance(exc, StoreError):
+                self.store_error = exc
             raise
         self.stamps[task_id] = stamp
         return self.rows[task_id]
@@ -75,15 +81,19 @@ class TaskOwnershipRead:
         """UNCHANGED, CHANGED or BUSY for prepared rows. Under the queue lock the signature
         probe never waits (``acquisition_budget(0)``): a busy store is unknown."""
         from contextlib import nullcontext
-        from ouroboros.store import StoreBusy, acquisition_budget
+        from ouroboros.store import StoreBusy, StoreError, acquisition_budget
         from supervisor import queue
 
         budget = acquisition_budget(0) if queue._queue_lock._is_owned() else nullcontext()
         try:
             with budget:
                 return UNCHANGED if all(self.stamps[tid] == self._stamp(tid) for tid in task_ids) else CHANGED
-        except StoreBusy:
-            return BUSY
+        except StoreError as exc:
+            if self.store_error is None:
+                self.store_error = exc
+            if isinstance(exc, StoreBusy):
+                return BUSY
+            raise
 
     def unchanged(self, task_ids):
         """True only for a proven-unchanged set; busy or changed cannot authorize a mutation."""

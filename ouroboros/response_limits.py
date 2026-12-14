@@ -619,7 +619,7 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         reserve = ResponseLimit(**response).ceiling(reserve)
     scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings, target=target)
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
-                            bound=provider != "claudexor" or bool(account))
+                            bound=provider != "claudexor" or bool(account), load=(target or {}).get("requested_load_window"))
     window_route.pop("use_local", None)
     window_ack = ce.stored_window_ack(data, evidence.route_fp, **window_route)
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},

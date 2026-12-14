@@ -1089,6 +1089,8 @@ def test_start_agent_never_overwrites_an_operator_env_host(monkeypatch, tmp_path
         return types.SimpleNamespace(pid=4242, stdout=io.BytesIO(b""), kill=lambda: None)
 
     monkeypatch.setattr(launcher, "_hidden_popen", _capture_popen)
+    # POSIX start on every host: pid 4242 is no child of this test, so no Windows Job may adopt or resume it.
+    monkeypatch.setattr(launcher, "IS_WINDOWS", False)
     monkeypatch.setattr(launcher, "_write_server_process_record", lambda *a, **k: None)
     monkeypatch.setattr(launcher, "DATA_DIR", tmp_path)
     monkeypatch.setattr(

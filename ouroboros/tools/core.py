@@ -942,7 +942,7 @@ from ouroboros.code_search_rg import (  # noqa: E402
     _search_wall_clock_sec,
     is_search_skippable as _is_search_skippable,  # noqa: F401 — re-exported for tests/call sites
     search_skip_reason as _search_skip_reason, matches_include,
-    MATCH_WINDOW_CHARS, match_window, search_text,
+    MATCH_WINDOW_CHARS, format_file_cap_note, match_window, search_text,
 )
 
 
@@ -1196,9 +1196,9 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 break
         if truncated or files_capped or deadline_hit:
             break
-    # So the saved sources' three facts are the answer's.
+    virtual_file_capped = False
     if not work and not truncated and not files_capped and not deadline_hit:
-        vf, truncated, files_capped, deadline_hit = append_fallback_virtual_matches(
+        vf, truncated, virtual_file_capped, deadline_hit = append_fallback_virtual_matches(
             matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
             regex=bool(regex), include=include, max_results=max_results,
             path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops,
@@ -1222,14 +1222,14 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         key: count for key, count in search_drops.items()
         if key != "protected_artifact"
     })
+    cap_note = format_file_cap_note(loose=files_capped, virtual=virtual_file_capped)
     if not matches:
         suffix = f" {protected_omitted} protected artifact file(s) omitted." if protected_omitted else ""
-        cap_note = f" Scan stopped after {_MAX_SEARCH_FILES_SCANNED} files — narrow the path or glob." if files_capped else ""
         return f"No matches found for {'regex' if regex else 'literal'} `{query}` in {display_search_path} ({files_searched} files searched).{suffix}{other_dropped_note}{cap_note}{deadline_note}"
 
     header = f"Found {len(matches)} match{'es' if len(matches) != 1 else ''} in {display_search_path} ({files_searched} files searched)"
-    if files_capped:
-        header += f" — scan stopped at {_MAX_SEARCH_FILES_SCANNED} files (narrow the path or glob)"
+    if cap_note:
+        header += " —" + cap_note.rstrip(".")
     if truncated:
         header += f" — truncated at {max_results} results"
     if deadline_hit:

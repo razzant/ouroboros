@@ -548,6 +548,8 @@ def test_a_re_review_after_an_edit_is_change_focused_in_every_mode_and_judges_th
     """3A: the brief says what changed since the last verdict — added, modified and removed files with a unified
     diff from the retained earlier copy — to every seat asked, a seat that did not see the first wave too; the verdict
     is on the whole skill."""
+    from ouroboros.tools.review_checklist import load_checklist_section
+
     h = briefing
     (h.skill_dir / "docs.txt").write_text("first notes\n", encoding="utf-8")
     first = _review(h, reviewers=["t1"], reason="small payload")
@@ -558,8 +560,12 @@ def test_a_re_review_after_an_edit_is_change_focused_in_every_mode_and_judges_th
     h.briefs.clear()
     second = _review(h)  # the whole pool
     assert second.status == "clean" and second.record_id != first.record_id and second.content_hash != first.content_hash
+    rubric = load_checklist_section("Skill Review Checklist").strip()
+    assert rubric
     for seat in ("t1", "t2", "s1"):
         brief = h.briefs[seat]
+        instructions, marker, _ = brief.partition("\n# THE SUBJECT\n")
+        assert marker and rubric in instructions, seat
         assert f"## Changed since the previous review {first.content_hash[:12]} (clean)" in brief, seat
         assert "- added: scripts/util.py" in brief and "- modified: scripts/hello.py" in brief and "- removed: docs.txt" in brief
         assert "### diff scripts/hello.py" in brief and "+print('hello from skill, revised')" in brief

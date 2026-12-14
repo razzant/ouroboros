@@ -143,10 +143,11 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
                 setOpen(run, !open);
                 return;
             }
-            // The drawn map owns its canvas, including non-button picks; its repaint may detach the click target.
+            // The drawn map owns its presses, including its curves and the gaps between its rows; its repaint may detach
+            // the click target.
             if (run.length > 1 && !open
                 && !event.target?.closest?.('button, a, .chat-quote, .chat-live-doors, .chat-message-actions')
-                && !event.composedPath().some((el) => el.classList?.contains('task-map-canvas'))
+                && !event.composedPath().some((el) => el.classList?.contains('task-map'))
                 && !String(globalThis.document?.getSelection?.() || '')) {
                 setOpen(run, true);
             }
@@ -1045,8 +1046,9 @@ export function createRelayDecks({ feed, chatId = 0, onDomWrite = (write) => wri
         const layers = shellLayers(), layer = layers?.get(layers.top());
         if (layer?.el?.contains(event.target)) return;
         if (feed.contains(event.target)) hold();
+        // A drawn map (its rows, its list, its way back) and a Team door only navigate: their presses fold no group.
         const members = !heads.size
-            || event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, ${JUMPS}`) ? []
+            || event.target.closest?.(`.project-panel-backdrop, .nav-drawer-backdrop, .chat-find, .chat-quote--composer, .task-map, [data-team], ${JUMPS}`) ? []
             : openGroups().filter((head) => !holds(head, event.target) && !head.__deckRun.some(protects))
                 .flatMap((head) => head.__deckRun);
         if (members.length || caught) press = { id: event.pointerId, x: event.clientX, y: event.clientY, members, row: feedRow(event.target) };

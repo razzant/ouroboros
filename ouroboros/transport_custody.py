@@ -527,6 +527,7 @@ class LegacyResumeSend:
     task_id: str
     round_id: str
     auth_reissue: bool = True
+    prefer_alternating: bool = False  # explicit ordinary Resume only; no change to the claim or its recovery
 
     def __call__(self, reservation: Any) -> None:
         claim_legacy_resume_send(self.record, self.task_id, self.round_id, reservation)

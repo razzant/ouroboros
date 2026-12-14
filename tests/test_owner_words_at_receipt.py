@@ -124,6 +124,53 @@ def _said(messages):
     return "\n".join(str(message["content"]) for message in messages)
 
 
+@pytest.mark.parametrize("door", ["relay", "room"])
+@pytest.mark.parametrize("failure", ["construct", "start"])
+def test_receipt_survives_session_thread_refusal_and_the_starters_drain_catches_up(tmp_path, monkeypatch, door, failure):
+    from types import SimpleNamespace
+
+    from ouroboros import delegate_interactions as interactions, owner_relay
+
+    row, address = _tree(tmp_path)
+    stub = _install(monkeypatch, _Stub(result={"outcome": "delivered", "reason": ""},
+                                       harnesses=[_row(), _row("deaf-route", live_input="none")]))
+    attempts = []
+
+    def refuse(*_args, **_kwargs):
+        attempts.append(failure)
+        if failure == "construct":
+            raise OSError("thread resources unavailable")
+
+        def start():
+            raise RuntimeError("can't start new thread")
+
+        return SimpleNamespace(start=start)
+
+    monkeypatch.setattr(interactions, "threading", SimpleNamespace(Thread=refuse))
+    if door == "relay":
+        delivery, fresh = owner_relay.write_relay(tmp_path, "t-root", relay_id="relay-in-room",
+                                                 note="Please use this note.", chat_id=1, teller_task_id="teller",
+                                                 quotes=[owner_relay.owner_quote(tmp_path, row)])
+        assert fresh
+        owner_relay.publish_relay(tmp_path, "t-root", delivery, None)
+        [saved] = dialogue_store.rows_by_client_id(tmp_path, delivery["msg_id"])
+        assert saved.row["text"] == "Please use this note."
+        member_id = f"relay:carry:{address}:t-nanny"
+    else:
+        # The first failure cannot stop a second room reader's copy or its own independent placement attempt.
+        write_task_result(tmp_path, "t-other", "running", delegation_role="root", root_task_id="t-other")
+        owner_relay.carry_room_context(tmp_path, 1, "m-1", [{"task_id": "t-root"}, {"task_id": "t-other"}],
+                                      "recipient", source_ref=owner_relay.owner_row_source(row)[0])
+        assert _mail(tmp_path, "t-other")[f"relay:carry-context:{address}:t-other"]["host_carried"] == {"went_to": "recipient"}
+        member_id = f"relay:carry-context:{address}:t-nanny"
+    assert attempts == [failure] * (2 if door == "room" else 1) and not stub.posts
+    assert member_id in _mail(tmp_path, "t-nanny"), "mailbox delivery stands without the optional placement thread"
+    nanny, messages = _nanny(tmp_path), [{"role": "user", "content": "your assignment"}]
+    _round_top(nanny, messages)
+    _round_top(nanny, messages)
+    assert [(run, ref, text) for run, _key, ref, text in _posts(stub)] == [("run-live", address, row["text"])]
+
+
 def test_the_host_carries_at_receipt_with_no_turn_and_the_catch_up_sends_nothing_twice(tmp_path, monkeypatch):
     """No worker, no seat and no turn of the root or the nanny, both asleep (their drain and round top are tripwires
     here): the row reaches the mail of every live member, the grandchild scheduled but not started included, which

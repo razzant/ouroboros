@@ -29,10 +29,10 @@ from ouroboros.gateway.owner_settings import (
     MANAGED_BY_DEPLOYMENT,
     CommitBoundary,
     SettingsDocumentBusy,
-    SettingsPreconditionFailed, settings_write_refusal,
+    SettingsPreconditionFailed, settings_write_refusal, read_retained_tiers,
     OWNER_SETTING_WRITERS,
     settings_receipt, settings_read_view, settings_in_place_of, setting_tokens, settings_unset_keys,
-    connection_revisions, settings_roster_error, persisted_settings, settings_writer_fields,
+    connection_revisions, settings_roster_error, persisted_settings, settings_writer_fields, without_unset,
     _CONTEXT_MODE_KEYS,
     _owner_audit,
     _owner_read_settings_raw,
@@ -960,7 +960,17 @@ async def api_settings_get(request: Request) -> JSONResponse:
     )
     meta["effects"] = {key: setting_effect(key) for key in (*settings, LOCAL_FALLBACK_ONLY_KEY)}  # a Fallback Save may write it
     token_keys = tuple(key for key in settings if not (coverage_unknown and key in SUPERVISOR_AXES))
-    meta["tokens"] = setting_tokens(document, token_keys, raw=snapshot.get("raw"))
+    from ouroboros.config import retained_tier_fact
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
+                                       normalize_model_role_options)
+
+    raw, retained = snapshot.get("raw"), retained_tier_fact(document)
+    meta["tokens"] = setting_tokens(document, token_keys, raw=raw, retained=retained)
+    if retained:
+        meta["retained_tier"] = retained  # editor fills it on the draft's route
+    if (raw is not None and raw.get(tiers) not in (None, "") and PROCESSING_PREFERENCE_KEY not in raw
+            and normalize_model_role_options(tiers, raw[tiers])[1] == settings.get(tiers)):
+        meta["role_tiers_saved"] = True  # the displayed map, not a launch, migrated or policy-projected substitute
     meta["setup_contract"] = build_setup_contract("web")
     from ouroboros.configured_subagents import (
         configured_subagents_dict,
@@ -1394,7 +1404,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             unset = tuple(key for key in unset if key != "GITHUB_REPO")
         elif "GITHUB_REPO" in body and not str(body["GITHUB_REPO"] or "").strip():
             body.pop("GITHUB_REPO")  # incidental blank in a mixed save
-        without = settings_in_place_of({k: v for k, v in document.items() if k not in unset}) if unset else {}
+        without = settings_in_place_of(without_unset(document, unset)) if unset else {}
         restored = {key: without[key] for key in unset}
         shown, judged = _judged_as_saved(old_effective_settings, body, document, restored)
         if (remote_error := placement_save_error(body, old_settings, restored=judged))[0]:
@@ -1435,12 +1445,12 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
         # below, but never hot-applied to this process/env.
         current["OUROBOROS_RUNTIME_MODE"] = current_runtime_mode
         # Trim opaque path text so configured/empty state is deterministic.
-        current["OUROBOROS_SKILLS_REPO_PATH"] = str(
-            current.get("OUROBOROS_SKILLS_REPO_PATH") or ""
-        ).strip()
-        unauthored = repropose_unedited_slots(current, document, body, shown) | repropose_unedited_catalog(current, document, body, shown)
+        current["OUROBOROS_SKILLS_REPO_PATH"] = str(current.get("OUROBOROS_SKILLS_REPO_PATH") or "").strip()
+        unauthored = repropose_unedited_slots(current, document, body, shown)
         current, provider_defaults_changed, provider_default_keys = apply_runtime_provider_defaults(current)
         fallback = _local_fallback_choice(current, document, body, shown, unset)  # the chain in force; what lands beside
+        read_retained_tiers(current, document, unauthored=unauthored, chosen="OUROBOROS_MODEL_PROCESSING_PREFERENCES" in (*body, *unset))
+        unauthored |= repropose_unedited_catalog(current, document, body, shown)
         from ouroboros.safety_config import SUPERVISOR_AXES, safety_configuration_requires_owner
         if not runtime_mode_at_least(current_runtime_mode, "cyber_pro") and safety_configuration_requires_owner(document, {k: v for k, v in current.items() if k not in unauthored}, before=old_effective_settings, after=current):
             raise PermissionError("The resolved Safety Supervisor is owner-controlled; use /api/owner/safety-model.")
@@ -1474,7 +1484,7 @@ def _api_settings_post_locked(request: Request, body: Any, *, retry: bool = True
             return network_error
         authored_keys = tuple(key for key in ("OUROBOROS_SAFETY_MODE",) if key in all_changed)
         # Author requested choices, including a blank, even when the effective value already matches.
-        authored_keys += tuple(key for key in body if key in SAVED_CHOICE_SETTINGS and (key != "GITHUB_REPO" or code_local))
+        authored_keys += tuple(key for key in body if (key in SAVED_CHOICE_SETTINGS or key == "OUROBOROS_MODEL_PROCESSING_PREFERENCES") and (key != "GITHUB_REPO" or code_local))
         if runtime_mode_at_least(current_runtime_mode, "cyber_pro") and "OUROBOROS_CONTEXT_MODE" in body:
             authored_keys += tuple(_CONTEXT_MODE_KEYS)
         if code_local:

@@ -8,6 +8,7 @@ import { createChatInstance } from '../modules/chat.js';
 import { noteToolCall, toolEvidenceView } from '../modules/chat_activity.js';
 import { summarizeChatLiveEvent, summarizeLogEvent } from '../modules/log_events.js';
 import { replayedEvidenceTs } from '../modules/chat_render_batch.js';
+import { applyPayload, CODE_PREFIX, flushMisses, setMissTransport } from '../modules/i18n.js';
 import { checkFailureCause, checkFailureView, checkProcessSentence } from '../modules/verification_presentation.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 
@@ -130,8 +131,25 @@ test('the first sentence says what the process did before the criterion', () => 
     assert.equal(checkProcessSentence({ exit_code: 0 }, {}), 'The check ran successfully (exit 0); its comparison reached no verdict, so the criterion is not confirmed.');
     assert.equal(checkProcessSentence({ exit_code: 2 }), 'The check ran and exited with code 2.');
     assert.equal(checkProcessSentence({ exit_code: -9, signal: 'SIGKILL' }), 'The check process was killed by SIGKILL.');
-    assert.equal(checkProcessSentence({ timed_out: true }), 'The host stopped the check at its time limit; no comparison ran.');
+    assert.equal(checkProcessSentence({ timed_out: true }), 'The check ran out of time; nothing was compared.');
     assert.equal(checkProcessSentence({}), '', 'no process facts, no claim');
+});
+
+test('a timeout never reads as a stop, not even through a pin of the code that said so', () => {
+    // The earlier sentence said the host stopped the check; a timeout does not prove its exit. An owner's or an
+    // import's pin of that code outlives any reword of its English, so the sentence asks for a code of its own.
+    const oldPin = { [CODE_PREFIX + 'task.check.process_timed_out']: { text: 'Хост остановил проверку по лимиту времени.', provenance: 'owner' } };
+    const reported = [];
+    setMissTransport((payload) => { reported.push(...payload.items.map((item) => item.key)); return null; });
+    try {
+        applyPayload({ language: 'ru', english: false, entries: oldPin });
+        assert.equal(checkProcessSentence({ timed_out: true }), 'The check ran out of time; nothing was compared.', 'the old pin is never read');
+        flushMisses();
+        assert.deepEqual(reported, [CODE_PREFIX + 'task.check.process_time_ran_out'], 'the translator is asked for the new code');
+        applyPayload({ language: 'ru', english: false, entries: { ...oldPin,
+            [CODE_PREFIX + 'task.check.process_time_ran_out']: { text: 'Время проверки вышло; сравнения не было.', provenance: 'imported' } } });
+        assert.equal(checkProcessSentence({ timed_out: true }), 'Время проверки вышло; сравнения не было.');
+    } finally { applyPayload({ language: '', english: true, entries: {} }); setMissTransport(() => null); }
 });
 
 test('only a failed verdict on a completed call draws a row', () => {
@@ -211,12 +229,62 @@ test('expand shows the check, criterion and the call preview', () => {
 const carrier = (observations, extra = {}) => ({ ...done, role: 'system', system_type: 'task_summary', text: 'Done',
     ts: TS, chat_id: 1, tool_calls: observations.filter((o) => o.fact === 'settled').length, tool_errors: 0,
     tool_evidence: { observations }, ...extra });
-const replayed = (id, fact) => {
+const replayed = (id, fact, extra = {}) => {
     const base = { key: KEY(id), tool: 'verify_and_record', receipt: false, live: false };
     return [{ ...base, fact: 'started', status: 'unknown', hostError: false },
         { ...base, fact: 'settled', status: 'ok', hostError: false, verification: fact, ts: TS, exit_code: 0,
-            ...(fact.status === 'fail' ? { result_preview: preview } : {}) }];
+            ...(fact.status === 'fail' ? { result_preview: preview } : {}), ...extra }];
 };
+
+test('typed primary and comparison gaps agree live and on replay after an unrelated pass', async () => {
+    const cases = [
+        ['bytes_equal', { comparison_cause: 'timeout' }, 'file comparison timed out'],
+        ['bytes_equal', { comparison_cause: 'not_started' }, 'file comparison did not start'],
+        ['bytes_equal', { comparison_cause: 'unconfirmed' }, 'file comparison outcome not confirmed'],
+        ['bytes_equal', { check_unconfirmed: true }, 'check completion not confirmed'],
+        ['substring', { check_unconfirmed: true }, 'check completion not confirmed'],
+    ];
+    for (const [expected_match, evidence, cause] of cases) {
+        const primary = evidence.check_unconfirmed === true;
+        const extra = primary ? { exit_code: undefined, result_preview: 'The executor did not confirm that the check finished.' } : {};
+        const fact = verdict({ expected_match, matched: undefined, ...evidence, detail: 'Separate diagnostic' });
+        const b = verdict({ status: 'pass', matched: true, check: 'check-other', criterion_id: 'C2' });
+        const objective = {
+            status: 'not_evaluated', source: 'none', warning: 'verification_red_unreconciled',
+            verification_red: { kind: fact.contract_kind, matched: null, expected_match: fact.expected_match,
+                ...evidence, exit_code: primary ? null : 0, signal: '', passed_after: 1, more: 0, check: fact.check },
+        };
+        const f = fixture([carrier([...replayed('a', fact, extra), ...replayed('b', b)], {
+            outcome_axes: { ...done.outcome_axes, objective },
+        })]);
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            f.open();
+            const headline = `Check did not pass: ${cause}`;
+            assert.ok(f.titles().includes(headline));
+            const explanation = `A recorded check did not pass (${primary ? '' : 'exit code 0; '}${cause}); 1 check passed after it, none recorded as a rerun of it`;
+            assert.ok(f.text().includes(explanation));
+            const live = settledFrames('a', fact, extra);
+            for (const frame of [...live, ...settledFrames('b', b)]) f.log(frame);
+            assert.equal(f.titles().filter(t => t === headline).length, 1);
+            assert.equal(f.checks().length, 1);
+            assert.ok(f.text().includes(explanation), 'duplicate live frames do not change the stored reason');
+            const sentence = primary ? 'The executor did not confirm that the check finished; nothing was compared.'
+                : `The check ran successfully (exit 0); ${cause}.`;
+            const view = checkFailureView(live[1], KEY('a'));
+            assert.equal(view.headline, headline);
+            assert.ok(view.fullBody.startsWith(sentence));
+            assert.ok(f.checks()[0].innerHTML.includes(sentence));
+            for (const [evt, reason] of [[{ timed_out: true }, 'timed out'], [{ signal: 'SIGKILL' }, 'killed by SIGKILL'],
+                [{ exit_code: 4 }, 'exit code 4'], [{}, primary ? cause : 'no exit code']]) assert.equal(checkFailureCause(evt, fact), reason);
+            if (primary) {
+                const legacy = { ...fact, check_unconfirmed: 'true' };
+                assert.equal(checkProcessSentence({}, legacy), '');
+                assert.notEqual(checkFailureCause({}, legacy), cause);
+            }
+        } finally { f.close(); }
+    }
+});
 
 for (const [status, title] of [['git_error', 'Git refused the operation'], ['review_blocked', 'Review blocked the operation']]) {
     test(`a handled ${status} stays one call with its recorded refusal, live and on reload`, async () => {

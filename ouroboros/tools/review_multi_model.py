@@ -451,7 +451,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      native_retrieval=row_retrieves[idx] and row_routes[idx] is ReviewRouteKind.API_CHAT)
         for idx, m in enumerate(models)
     ]
-    with review_wave_scope(CONCURRENCY_LIMIT):
+    with review_wave_scope(CONCURRENCY_LIMIT) as wave, wave.continuation_observation():
         results = await asyncio.gather(*tasks)
 
     review_results = []

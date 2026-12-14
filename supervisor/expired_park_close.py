@@ -24,6 +24,7 @@ from ouroboros.task_results import load_task_result
 from ouroboros.task_status import SETTLED_STATUSES
 from ouroboros.work_stop import parked_stop_view, queue_control
 from supervisor.cancel_publication import CANCEL_ALREADY_SETTLED, CANCEL_CANCELLED, CANCEL_FAILED, CANCEL_NOT_FOUND
+from supervisor.queue_snapshot import without_app_stop_resume_notice
 
 log = logging.getLogger(__name__)
 CHANGED = "expired_park_changed"
@@ -32,6 +33,11 @@ NOTICE = "_expired_park_notice"  # the reminder's own mark on the row; no part o
 _reminders_in_flight: set[tuple[str, str]] = set()
 WITHHELD_RECHECK_SEC = 120.0  # a withheld park's reminder re-reads it at most this often (its row's NOTICE)
 _UNSURE_OWNER = frozenset({"store_busy", "liveness_unknown", "review_unconfirmed", "presence_unconfirmed"})
+
+
+def _park_row(row):
+    """Mail receipt changes are not park changes; the control and its exact bound limit still are."""
+    return {key: value for key, value in without_app_stop_resume_notice(row).items() if key != NOTICE}
 
 
 def observe_due_child(q, row):
@@ -229,7 +235,7 @@ def _observation(q, task_id, *, late=False, nested=False, owned=None, memo=None,
         row = {**stored, "id": task_id}
         view = parked_stop_view(q.DRIVE_ROOT, row, task_id, fences.get(task_id) or {})
         return row, parked_binding(q.DRIVE_ROOT, row, view, late_phase=True), stored
-    row.pop(NOTICE, None)
+    row = _park_row(row)
     if (stored.get("status") in SETTLED_STATUSES or row.get("parent_task_id") != stored.get("parent_task_id")
             or not same_episode(stored, row)
             or str(stored.get("root_task_id") or task_id) != str(row.get("root_task_id") or task_id)):
@@ -591,7 +597,7 @@ def _close_one(q, binding, claim, group, *, token="", limit=None):
     bound = limit if limit is not None else spec.get("group_limit")
     with q._queue_lock:
         original = next((item for item in q.PENDING if item.get("id") == task_id), None)
-    if original is None or {k: v for k, v in original.items() if k != NOTICE} != row:
+    if original is None or _park_row(original) != row:
         return _withdraw(q, task_id, claim)
 
     def kept():
@@ -599,7 +605,7 @@ def _close_one(q, binding, claim, group, *, token="", limit=None):
         from supervisor import workers
 
         queued = [item for item in q.PENDING if item.get("id") == task_id]
-        return (len(queued) == 1 and queued[0] is original and {k: v for k, v in original.items() if k != NOTICE} == row
+        return (len(queued) == 1 and queued[0] is original and _park_row(original) == row
                 and task_id not in q.RUNNING and not any(w.busy_task_id == task_id for w in workers.WORKERS.values()))
 
     reaper: dict = {}

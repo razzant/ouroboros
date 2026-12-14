@@ -203,9 +203,11 @@ def _install_paid_dispatch_stamp(
 
     ctx._review_reserved_roster = None
     ctx._review_reserved_operations = {}
-    reserved_attempt_number = 0
-    reserved_retry_key = ""
-    reserved_repo_key = ""
+    # A rejoin reserves nothing: the row it collects is bound now, never read from a later call on this ctx (#5017).
+    rejoin = bool(getattr(ctx, "_review_reconcile_only", False) and getattr(ctx, "_current_review_retry_key", ""))
+    reserved_attempt_number = int(getattr(ctx, "_current_review_attempt_number", 0) or 0) if rejoin else 0
+    reserved_retry_key = str(ctx._current_review_retry_key) if rejoin else ""
+    reserved_repo_key = make_repo_key(pathlib.Path(ctx.repo_dir)) if rejoin else ""
     reserved_tool_name = _current_review_tool_name(ctx)
     reserved_task_id = str(getattr(ctx, "task_id", "") or "")
     drive = pathlib.Path(ctx.drive_root)
@@ -290,11 +292,11 @@ def _install_paid_dispatch_stamp(
         reserved_repo_key = make_repo_key(pathlib.Path(ctx.repo_dir))
 
     def _write() -> None:
-        if reserved_attempt_number:  # the reserved row: only the paid fact, whenever the first send happens
+        if reserved_attempt_number:  # the reserved or rejoined row: only the paid fact, whenever the first send happens
             mark_review_attempt_paid(drive, repo_key=reserved_repo_key, tool_name=reserved_tool_name,
                                      task_id=reserved_task_id, attempt=reserved_attempt_number,
                                      review_retry_key=reserved_retry_key)
-        else:  # a rejoin's own send: the attempt it collects
+        else:  # nothing reserved or rejoined: this call's own row
             _record(paid=True)
         note_paid_code_wave(ctx, drive, repo_key=reserved_repo_key, tool_name=reserved_tool_name,
                             task_id=reserved_task_id, attempt=reserved_attempt_number)

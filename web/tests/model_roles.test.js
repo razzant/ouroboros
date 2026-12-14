@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { MAIN_FOLLOW_NOTE, composeModelSource, createModelRolesEditor, inheritTargetOf, modelContextNote,
     modelSourceGroups, parseModelSource, sourceChoice, sourceFromChoice } from '../modules/model_roles.js';
 import { configuredApiProviders, routeChoiceGroups } from '../modules/route_editor_primitives.js';
+import { markChosenTiers, modelRoleRows as roleRows, resolveModelRoleAssignments, retainedTierOf, roleBody, setupTiers,
+    tierMapKey } from '../modules/model_role_values.js';
 import { settingsTitle } from '../modules/settings_home.js';
 import { toneOf } from './helpers/button_html.js';
 
@@ -134,6 +136,117 @@ test('a proposal lands only in the named slots and keeps every other row as draf
     assert.equal(after.OUROBOROS_MODEL_FALLBACKS, before.OUROBOROS_MODEL_FALLBACKS, 'the fallback list being built stays');
     assert.equal(editor.adoptProposal({}), false, 'nothing named changes nothing');
     editor.destroy();
+});
+
+// Beside a kept old tier (setup's `retainedTier`, Settings' `_meta.retained_tier`) every role shows the launch map's
+// tier, then the old one on Main and on a role that serves itself, at once and as its reader fills it after a Save
+// (model_role_values.retainedTierOf). The roles without a new tier choice keep the old tier where it applied.
+const TIERS = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES';
+const keptTier = (chosen = []) => ({ tier: 'fast', chosen });
+const draftOf = (light, tiers = { main: 'standard' }, more = {}) => ({ OUROBOROS_MODEL: 'openai::main', OUROBOROS_MODEL_LIGHT: light,
+    OUROBOROS_MODEL_FALLBACKS: '', [TIERS]: tiers, ...more });
+
+test('a kept old tier fills Main and a role that serves itself at once, never a role picked since or a Fallback', () => {
+    const tierOf = (draft, slot, chosen = []) => {
+        const rows = markChosenTiers(roleRows(draft, contract.modelSlots), keptTier(chosen));
+        return retainedTierOf(rows.find((row) => row.slot.slot === slot), rows, keptTier(chosen));
+    };
+    assert.equal(tierOf(draftOf('', {}), 'main'), 'fast', 'a Main the launch map leaves blank takes it');
+    assert.equal(tierOf(draftOf(''), 'main'), '', 'the launch map comes first');
+    assert.equal(tierOf(draftOf(''), 'light'), '', 'a Light following Main takes Main\'s');
+    assert.equal(tierOf(draftOf('openai::own'), 'light'), 'fast', 'on its own model, before any preview answers');
+    assert.equal(tierOf(draftOf('openai::own', { main: 'standard', light: '' }), 'light', ['light']), '', 'Default picked there stays');
+    assert.equal(tierOf(draftOf('', {}, { OUROBOROS_MODEL_FALLBACKS: 'openai::spare' }), 'fallback'), '');
+    // Summary reads the draft the same way, so it shows the tier Start keeps.
+    const light = (draft, chosen = []) => resolveModelRoleAssignments(draft, contract.modelSlots, null, keptTier(chosen))
+        .find((role) => role.slot === 'light');
+    assert.equal(light(draftOf('openai::own')).inheritedProcessing, 'fast');
+    assert.equal(light(draftOf('')).inheritedProcessing, 'standard');
+    assert.equal(light(draftOf('openai::own', { main: 'standard', light: '' }), ['light']).inheritedProcessing, '');
+});
+
+// A checker a deployment manages (setup contract `managed`) keeps its policy's entry: a map holding another one there is
+// refused (deployment_policy._keep_raw_entry), so no reader of the kept old tier puts it there.
+test('a kept old tier never fills a checker a deployment manages: not in Summary, Start or a Settings Save', () => {
+    const managed = contract.modelSlots.map((slot) => (slot.slot === 'safety' ? { ...slot, managed: true } : slot));
+    const draft = draftOf('', { main: 'standard' }, { OUROBOROS_MODEL_SAFETY: 'openai::checker' });
+    const shown = (slots) => resolveModelRoleAssignments(draft, slots, null, keptTier()).find((role) => role.slot === 'safety');
+    assert.equal(shown(contract.modelSlots).inheritedProcessing, 'fast', 'a checker on a model the owner set serves itself');
+    assert.equal(shown(managed).inheritedProcessing, '', 'a managed one shows no tier its policy does not hold');
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const start = (slots) => setupTiers(draft, slots, null, { token: 'tiers-read', base: tierMapKey(retained.launch), retained, chosen: ['main'] })[TIERS];
+    assert.deepEqual(start(contract.modelSlots), { main: 'standard', safety: 'fast' });
+    assert.deepEqual(start(managed), { main: 'standard' });
+    // Settings: Main's pick from the read whose contract marks the checker.
+    const main = contract.modelSlots.find((slot) => slot.slot === 'main');
+    const pick = { slot: main, value: 'openai::main', account: '', context: 0, processing: 'economy', local: false, tierChosen: true };
+    const save = (slots) => roleBody({ ...draft, _meta: { retained_tier: retained, setup_contract: { modelSlots: slots } } }, pick)[TIERS];
+    assert.deepEqual(save(contract.modelSlots), { main: 'economy', safety: 'fast' });
+    assert.deepEqual(save(managed), { main: 'economy' });
+});
+
+test('setup sends a tier map only once the owner chose one, always beside the read its roles were drawn from', () => {
+    const token = 'tiers-read', base = tierMapKey({ main: 'standard', light: 'fast' });
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    const send = (draft, chosen = [], kept = null) => setupTiers(draft, contract.modelSlots, null, { token, base, retained: kept, chosen });
+    // The blanks added fallbacks pad the list with, in any order, are no choice: the map stays out, the read goes.
+    const padded = draftOf('openai::own', { light: 'fast', main: 'standard', vision: '', fallback: ['', ''] });
+    const { [TIERS]: _padding, ...rest } = padded;
+    assert.deepEqual(send(padded), { ...rest, role_tiers_if_unchanged: token });
+    // A tier a fallback carries, moved or removed with it, is one.
+    const carried = tierMapKey({ main: 'standard', light: 'fast', fallback: ['fast', ''] });
+    assert.notEqual(carried, tierMapKey({ main: 'standard', light: 'fast', fallback: ['', 'fast'] }));
+    assert.notEqual(carried, base);
+    assert.deepEqual(send(draftOf('openai::own', { main: 'standard', light: 'fast', fallback: ['fast'] }))[TIERS].fallback, ['fast']);
+    // A pick, Default too, sends the map even where it equals the read. Beside a kept old tier the roles it fills
+    // hold it in that map, so they keep it once the old tier retires.
+    const mainPicked = send(draftOf('openai::own'), ['main'], retained);
+    assert.deepEqual([mainPicked[TIERS], mainPicked.role_tiers_if_unchanged], [{ main: 'standard', light: 'fast' }, token]);
+    assert.deepEqual(send(draftOf('openai::own', { main: 'standard', light: '' }), ['light'], retained)[TIERS], { main: 'standard', light: '' });
+    // A bootstrap without the read (an older core): the draft goes as drafted.
+    assert.deepEqual(setupTiers(padded, contract.modelSlots, null, { token: undefined, base }), padded);
+});
+
+test('a role\'s Save writes the tier map for a pick, Default too, and never for a tier it only shows', () => {
+    const fresh = draftOf('openai::own', { main: 'standard', light: 'fast' });  // the reader's map: the old tier filled
+    const light = contract.modelSlots.find((slot) => slot.slot === 'light');
+    const entry = (changes = {}) => ({ slot: light, value: 'openai::own', account: '', context: 0, processing: '', local: false, ...changes });
+    assert.deepEqual(roleBody(fresh, entry({ tierChosen: true }))[TIERS], { main: 'standard', light: '' });
+    const unfilled = { ...fresh, [TIERS]: { main: 'standard' } };
+    assert.deepEqual(roleBody(unfilled, entry({ tierChosen: true }))[TIERS], { main: 'standard', light: '' },
+        'Default picked where the read holds no tier of the role');
+    assert.ok(!(TIERS in roleBody(unfilled, entry())), 'a tier only shown writes no map');
+});
+
+test('a role over a kept old tier shows the tier its route takes before Save, both ways; a pick there, Default too, is the owner\'s', async (t) => {
+    const retained = { tier: 'fast', launch: { main: 'standard' } };
+    // Settings' read: the reader's map with the old tier filled in, and the kept tier beside it.
+    const read = (light) => ({ OUROBOROS_MODEL: 'zai::example', OUROBOROS_MODEL_LIGHT: light,
+        [TIERS]: { main: 'standard', ...(light ? { light: 'fast' } : {}) }, _meta: { retained_tier: retained } });
+    const typing = async (page, text) => {
+        const model = page.host.querySelector('[data-model-role-model]');
+        model.disabled = true; model.value = text; await model.fire('input', { target: model }); await page.settle();
+    };
+    const shown = (page) => [page.editor.entry().tier, page.select().value];
+    const summary = (page) => page.host.querySelector('[data-processing-summary]').textContent;
+    const blank = await rolePage(t, 'light', read(''));
+    assert.deepEqual(blank.editor.retainedTier(), retained);
+    assert.deepEqual(shown(blank), ['', '']);
+    assert.match(summary(blank), /Standard/);
+    await typing(blank, 'own');  // its own model: the old Fast there, with that tier's price, before any Save
+    assert.deepEqual(shown(blank), ['fast', 'fast']);
+    assert.match(summary(blank), /Fast/);
+    assert.deepEqual([blank.editor.entry().processing, blank.editor.entry().tierChosen], ['', false], 'shown, not chosen');
+    assert.deepEqual(blank.editor.collect()[TIERS], { main: 'standard' }, 'the draft holds no tier the owner did not pick');
+    await blank.tier('');  // Default where the old tier showed and the role holds none of its own: a pick all the same
+    assert.deepEqual([...shown(blank), blank.editor.entry().tierChosen], ['', '', true]);
+    assert.match(summary(blank), /Route default/);
+    const own = await rolePage(t, 'light', read('zai::own'));
+    assert.deepEqual(shown(own), ['fast', 'fast']);
+    await typing(own, '');  // cleared: it follows Main's Standard at once
+    assert.deepEqual(shown(own), ['', '']);
+    assert.match(summary(own), /Standard/);
+    assert.equal(own.editor.entry().tierChosen, false);
 });
 
 // The consumer half of #3833: on the mounted whole-list editor, a proposal for Main and Light repaints only those
@@ -1123,6 +1236,19 @@ test('a Standard-only endpoint list does not erase the OpenRouter workspace over
     lightPage.editor.adoptCatalog({ items: [{ id: settings.OUROBOROS_MODEL, value: settings.OUROBOROS_MODEL, provider_id: 'openrouter',
         processing_transport: ['standard', 'fast', 'economy', 'ultrafast'] }] });
     assert.equal(lightPage.field().hidden, true, 'inheriting explicit Standard already requests the same mode');
+});
+
+// A kept old Standard is the tier a Save keeps on Main (model_roles `tierOf`), as a saved one is: Default there omits it
+// and takes OpenRouter's own default, so the choice stays in view.
+test('a kept old Standard on a Standard-only OpenRouter route stays a choice between it and Default', async (t) => {
+    const settings = { OUROBOROS_MODEL: 'vendor/example', [TIERS]: { main: 'standard' }, _meta: { retained_tier: { tier: 'standard', launch: {} } } };
+    const page = await rolePage(t, 'main', settings, { detail: () => ({ state: 'ok', complete: true, modes: new Set(['standard']), endpoints: [] }) });
+    page.editor.adoptCatalog({ items: [{ id: settings.OUROBOROS_MODEL, value: settings.OUROBOROS_MODEL, provider_id: 'openrouter',
+        processing_transport: ['standard', 'fast', 'economy', 'ultrafast'] }] });
+    assert.equal(page.field().hidden, false, 'never hidden as a redundant Standard');
+    assert.deepEqual([page.select().value, page.options().map(([tier]) => tier)], ['standard', ['', 'standard']]);
+    await page.tier('');
+    assert.deepEqual([page.editor.entry().tierChosen, page.select().value, page.field().hidden], [true, '', false]);
 });
 
 test('a role\'s page offers the tiers its own route lists for its own account; another account of the same model is another word', async (t) => {

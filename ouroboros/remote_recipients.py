@@ -555,14 +555,19 @@ def _checker_route(settings: Mapping[str, Any]) -> tuple:
 
 def _keep_checker(prepared: Dict[str, Any], before: Mapping[str, Any], removed: set) -> bool:
     """Safety's own slot set to the checker it has now, with the options it reads now; False when that would not
-    leave its resolved route exactly as it lands."""
-    from ouroboros.model_slots import local_lane_label, normalize_model_role_options
+    leave its resolved route exactly as it lands. Beside a kept old tier (``model_slots.retained_processing_pair``) no
+    role map is written: the pinned checker reads its tier as the document does, or it is not kept."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, local_lane_label, normalize_model_role_options,
+                                       retained_processing_pair)
 
     try:
         previous = _checker_route(before)
         model, local, values = previous
         prepared[_PIN_KEYS[0]] = local_lane_label(model, local)
+        kept = retained_processing_pair(prepared)
         for key, value in zip(_PIN_KEYS[1:], values):
+            if kept and key == MODEL_PROCESSING_PREFERENCES_KEY:
+                continue
             options = dict(normalize_model_role_options(key, prepared.get(key, before.get(key)))[0])
             if options.get("safety") == value or (not value and "safety" not in options):
                 continue  # Safety's own entry already says it: nothing more is written
@@ -612,6 +617,8 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
     yet), under the settings lock, as it lands (``unset`` removed afterwards); ``authority``: the door may move
     Safety's checker. Refuses or previews before anything is saved, else writes the record: the grants still standing
     and those the owner's answer confirmed."""
+    from ouroboros.model_slots import retained_processing_pair
+
     document, removed = (dict(stored) if isinstance(stored, Mapping) else {}), {*unset, SCOPES_KEY}
     main_chat_only = _MAIN_CHAT_CHOICE.get()
     if not main_chat_only and not _ANSWER.get() and not _may_reach_a_server(document, prepared):
@@ -620,6 +627,7 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
     before = _effective(document, present=isinstance(stored, Mapping))
     after = _effective({key: value for key, value in prepared.items() if key not in removed})
     known = engines(after)
+    kept_checker = None
     if main_chat_only:
         view = _main_chat_preview(before, after, known)
     else:
@@ -627,6 +635,14 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
         pinnable = not removed & set(_PIN_KEYS) and str(before.get(_PIN_KEYS[0]) or "") == str(after.get(_PIN_KEYS[0]) or "")
         view = preview(before, after, engine=(_ANSWER.get() or {}).get("engine", ""), authority=authority,
                        following=_following_rooms, pinnable=pinnable, options_note=options_note)
+        checker = view.get("checker", {})
+        if checker.get("keep") and retained_processing_pair(prepared):
+            kept_checker = dict(prepared)
+            if not _keep_checker(kept_checker, before, removed):
+                checker.update(keep=False, keep_reason=(
+                    "Keeping this checker would change how it runs. Choose Safety's model and processing tier in "
+                    "Settings › Models first, or send its checks with this change if offered."))
+                view["fingerprint"] = _fingerprint(view)
     answer = _answered(view)
     if answer and answer["checker"] and "checker" not in view:  # an answer about Safety where none was asked
         raise RecipientsUnconfirmed(view, _CHANGED)
@@ -640,7 +656,9 @@ def judge_settings_write(stored: Optional[Mapping[str, Any]], prepared: Dict[str
         if not checker[choice]:
             raise RecipientsUnconfirmed(view, f"{checker.get(choice + '_reason', '')} Nothing was saved.")
         if choice == "keep":
-            if not _keep_checker(prepared, before, removed):
+            if kept_checker is not None:
+                prepared.update(kept_checker)
+            elif not _keep_checker(prepared, before, removed):
                 raise RecipientsUnconfirmed(view, "Safety's checker cannot be kept exactly as it is (its model, place "
                                                   "and options). Nothing was saved.")
             confirmed = [grant for grant in confirmed if grant["scope"] != "safety"]

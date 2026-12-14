@@ -1045,15 +1045,15 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     gap = selection_disclosure(getattr(ctx, "_commit_attribution", None))  # the reviewed composition's attribution gap
     note = (gap + " " if gap else "") + "".join(  # this call's named look: its start's failed host preparation
         f"Preflight look: {said} " for said in service_gaps(_review_preflight_facts(ctx).get("service_gap"))) + note
-    if not pending:  # a settled wave: no custody stays open behind its handback, in Cyber Pro too
+    if not pending:  # the counted outcome is ready; an additional adviser can still hold custody
         git_mod._record_commit_attempt(ctx, message, "reviewed", phase="review_only", block_reason=reason,
-            late_result_pending=False, duration_sec=time.time() - started, pre_review_fingerprint=before["fingerprint"],
+            late_result_pending=git_mod._review_custody_pending(ctx), duration_sec=time.time() - started, pre_review_fingerprint=before["fingerprint"],
             post_review_fingerprint=after.get("fingerprint", ""), fingerprint_status="matched",
             critical_findings=findings if findings is not None else getattr(ctx, "_last_review_critical_findings", []),
             advisory_findings=getattr(ctx, "_review_advisory", []),
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []), scope_raw_result=getattr(ctx, "_last_scope_raw_result", {}),
             degraded_reasons=getattr(ctx, "_review_degraded_reasons", []))
-    from ouroboros.review_continuation import record_with_continuation_candidates
+    from ouroboros.review_continuation import PREFIX, record_with_continuation_candidates
     from ouroboros.tools.review_collection import offered_now, shown_field
 
     root = pathlib.Path(ctx.drive_root)
@@ -1080,13 +1080,13 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                             "(subagent_check optional, not a seat, not a PASS); the pending "
                             "review stays recorded and is no PASS. " if continuable
                             else "or stop; informed continuation needs received feedback. ")
-        left = getattr(ctx, "_left_review_wait", None) or {}
-        if left.get("surface") == "commit" and left.get("retry_key") == getattr(ctx, "_current_review_retry_key", ""):
-            from ouroboros.review_waiting import left_wake_message
-            from ouroboros.tools.review_change import left_wave_terms
-            if event := left_wake_message(ctx, left.get("retry_key")):
-                note = (event + " while the reviewers ran: this call returned and their paid work continues separately; "
-                        + left_wave_terms(commit=True) + " " + note)
+    left = (getattr(ctx, "_left_review_wait", None) or {}) if pending or watch_left_commit_review(ctx) else {}
+    if left.get("surface") == "commit" and left.get("retry_key") == getattr(ctx, "_current_review_retry_key", ""):
+        from ouroboros.review_waiting import left_wake_message
+        from ouroboros.tools.review_change import left_wave_terms
+        if event := left_wake_message(ctx, left.get("retry_key")):
+            note = (event + ": this call returned; outstanding reviewers can finish separately. "
+                    + left_wave_terms(commit=True) + " " + note)
     if unstaged := unstaged_edits_sentence(ctx, settled=not pending):  # #5180: read before the undo spends its record
         note += unstaged + " "
     if not pending:  # what was not undone rides the returned outcome (``_reporting_unsettled_staging``)
@@ -1098,9 +1098,10 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                     + json.dumps({"review_reference": reference}, default=str))}
     record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
     offers = offered_now(ctx, root, row, record) if record else {}
-    if offers.get("continuable_seats"):
-        choice += COMMIT_SEAT_CHOICE + " "
-    text = ("Review outcome returned before commit" + (": reviewers are still running. " if pending else ". ") + note + choice +
+    choice += COMMIT_SEAT_CHOICE + " " if offers.get("continuable_seats") else ""
+    continued = row and any(str(seat.get("operation_id") or "").startswith(PREFIX) for seat in row.triad_raw_results)
+    waiting = (": review is still pending. " if continued else ": reviewers are still running. ") if pending else ". "
+    text = ("Review outcome returned before commit" + waiting + note + choice +
             "Current files are preserved; no commit, tag or push occurred.\n" + json.dumps({"review_reference": reference,
             **_recorded_review(ctx, reference.get("review_record_id")),
             "review_outcome": asdict(row) if row is not None else {}, **offers,
@@ -1282,8 +1283,8 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
         **reference_for(record, attempt), SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
         **allowance_field(ctx, resolve_root_task_id(ctx), attempt.tool_name, checkout=attempt.repo_key)}
     gap = str(result.get("collection_gap") or "")
-    running = not gap and (payload.get("state") != "settled" or open_additional_seats(record))
-    sent = ("the continuation choice concerns only the original wave over its frozen subject"
+    pending = payload.get("state") != "settled" or open_additional_seats(record)
+    sent = ("the continuation choice concerns only the original wave over its recorded subject"
             if payload.get("continuation") else "no new reviewer was sent")
     try:  # what a continuation with paths omitted selects: only those staged entries are its to note
         scope = reviewed_subject(ctx, attempt)
@@ -1292,7 +1293,7 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
         note = ""
     text = (f"{lead}: {_read_only_why(ctx, attempt, record, staged)}, so nothing was staged, committed, tagged or "
             f"pushed, {sent}, and the files and index are unchanged. "
-            + (f"{gap} " if gap else "Its reviewers are still running: the same review_reference collects them again at $0. " if running else "")
+            + (f"{gap} " if gap else "Review outcomes are pending: the same review_reference collects them at $0. " if pending else "")
             + _landing_advice(note) + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     return publish_delivery(ctx, text, record, rendered_rows=payload["rows"])
 

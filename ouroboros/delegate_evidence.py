@@ -55,7 +55,7 @@ def record_start_blocked(ctx: Any, task_id: str, reason: str) -> None:
         log.debug("start-blocked row failed", exc_info=True)
 
 
-def task_execution_evidence(drive_root: Any, task_id: str) -> Dict[str, Any]:
+def task_execution_evidence(drive_root: Any, task_id: str, *, report_store_failure: bool = False) -> Dict[str, Any]:
     """Aggregate ONE task's delegated-run facts from its custody rows (indexed reads).
 
     The completion-seam reconciliation reads this: `executor_route` is a DISPATCH
@@ -93,6 +93,8 @@ def task_execution_evidence(drive_root: Any, task_id: str) -> Dict[str, Any]:
         runs = current_runs(drive_root, "task_id=?", (tid,))
         mark = marks(drive_root, tid)
     except StoreError:
+        if report_store_failure:
+            raise
         runs, mark, evidence_read_failed = {}, {}, True
     nudge_recorded = bool(mark.get("nanny_nudge"))
     start_attempted = bool(mark.get("start_attempted"))
@@ -184,7 +186,9 @@ def task_execution_evidence(drive_root: Any, task_id: str) -> Dict[str, Any]:
             initial = {**initial, "run_id": initial_run.run_id if initial_run else str(fate.get("run_id") or ""),
                        "state": state}
         obligations = unsettled_start_ids(drive_root, task_id)
-    except Exception:
+    except Exception as exc:
+        if report_store_failure and isinstance(exc, StoreError):
+            raise
         initial, obligations = {"state": "unknown"}, {"status": "unknown"}
         evidence_read_failed = True
     return {
