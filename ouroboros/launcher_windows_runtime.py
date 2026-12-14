@@ -22,7 +22,9 @@ import fnmatch
 import logging
 import os
 import pathlib
+import stat
 import sys
+from collections.abc import Collection
 
 IS_WINDOWS = sys.platform == "win32"  # this leaf also runs by path before any package import
 _INSTALLED_APP_ID = "com.ouroboros.agent"  # The per-user installer's Start-menu shortcut uses this same ID.
@@ -325,6 +327,175 @@ def _show_windows_message(title: str, message: str) -> None:
         ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
     except Exception:
         pass
+
+
+def _windows_ui_ready(result: tuple[bool, str], log_hint: str) -> bool:
+    ok, reason = result
+    if not ok:
+        _log.error("Windows UI runtime initialization failed: %s", reason)
+        _show_windows_message("Ouroboros — Startup Failed", "Ouroboros couldn't open its window.\n\n"
+                              "Try launching from a fresh Windows download.\n\n" + log_hint)
+    return ok
+
+
+# Both copies in the Windows bundle come from this locked wheel. Pin its two managed assemblies, not the native loader.
+_WEBVIEW2_PYWEBVIEW_VERSION = "5.4"
+_WEBVIEW2_ASSEMBLIES = {
+    "Microsoft.Web.WebView2.Core.dll": "cb8c852fcc4ef55d630b64d171dc11538bb25258041ed22cf31735982a2e09e3",
+    "Microsoft.Web.WebView2.WinForms.dll": "e62056bee28ab094071144b47371009a6fbc162f9aea184719f2e86ed515f7f8",
+}
+
+
+def _plain_bundle_file(root: pathlib.Path, path: pathlib.Path) -> os.stat_result:
+    """Resolve no links below the chosen install root, including Windows junctions."""
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        info = current.lstat()
+        expected = stat.S_ISREG if current == path else stat.S_ISDIR
+        # A reparse point can be a cloud placeholder or compressed file, not a link.
+        redirected = (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                      and getattr(info, "st_reparse_tag", 0) & 0x20000000)  # Windows name-surrogate bit
+        if redirected or not expected(info.st_mode):
+            raise OSError(f"Not a plain bundle path: {current}")
+    return info
+
+
+def _matches_bundle_path(root: pathlib.Path, expected: pathlib.Path, observed: pathlib.Path) -> bool:
+    """Allow an alias of the install root, never a redirected component inside it."""
+    if expected == observed:  # the expected path is checked by its caller
+        return True
+    depth = len(expected.relative_to(root).parts)
+    if len(observed.parents) < depth or not observed.is_absolute():
+        return False
+    named_root = observed.parents[depth - 1]
+    try:
+        if named_root.resolve(strict=True) != root or observed.resolve(strict=True) != expected:
+            return False
+        _plain_bundle_file(named_root, observed)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def _has_download_mark(path: pathlib.Path) -> bool:
+    try:
+        with open(f"{path}:Zone.Identifier", "rb") as mark:
+            return any(line.strip() in (b"ZoneId=3", b"ZoneId=4") for line in mark.read(4096).splitlines())
+    except FileNotFoundError:
+        return False
+
+
+def prepare_windows_source_webview(
+    manifest: pathlib.Path, python_executables: Collection[pathlib.Path], log_hint: str,
+) -> tuple[bool, str]:
+    """Arm the packaged SDK repair on handoff; let pywebview choose the backend (#5396)."""
+    if not IS_WINDOWS or getattr(sys, "frozen", False):
+        return True, ""
+
+    from importlib import import_module, metadata
+    from importlib import util as import_util
+
+    named_root = manifest.parent.parent
+    if manifest.parent.name.lower() != "_internal":
+        return True, ""
+    try:
+        root = named_root.resolve(strict=True)
+        manifest = root / manifest.relative_to(named_root)
+        observed = pathlib.Path(sys.executable)
+        candidates = (root / path.relative_to(named_root) for path in python_executables)
+        executable = next((path for path in candidates if _matches_bundle_path(root, path, observed)), None)
+        if executable is None:
+            return True, ""
+        package = executable.parent / "Lib" / "site-packages" / "webview"
+        origin = package / "__init__.py"
+        sources = {name: package / "lib" / name for name in _WEBVIEW2_ASSEMBLIES}
+        for path in (root / "Ouroboros.exe", manifest, executable, origin, *sources.values()):
+            _plain_bundle_file(root, path)
+        if not any(_has_download_mark(path) for path in sources.values()):
+            return True, ""
+        spec = import_util.find_spec("webview")
+        if spec is None or not spec.origin or not _matches_bundle_path(root, origin, pathlib.Path(spec.origin)):
+            return True, ""  # user site and other shadow packages keep their normal resolver
+        dist = next(metadata.distributions(name="pywebview", path=[str(package.parent)]), None)
+        if dist is None or dist.version != _WEBVIEW2_PYWEBVIEW_VERSION:
+            return True, ""
+    except (OSError, RuntimeError, ValueError):
+        return True, ""  # absent or unproved packaged identity: no alternate selection
+
+    try:
+        webview, util = import_module("webview"), import_module("webview.util")
+        expected = package / "util.py"
+        if not _matches_bundle_path(root, expected, pathlib.Path(util.__file__)):
+            return True, ""
+        _plain_bundle_file(root, expected)
+        if any(not _matches_bundle_path(root, path, pathlib.Path(util.interop_dll_path(name)))
+               for name, path in sources.items()):
+            return True, ""
+
+        _bind_webview2_pair(webview, util, manifest.parent, sources, log_hint)
+        return True, ""
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _bind_webview2_pair(webview, util, seed: pathlib.Path, sources: dict[str, pathlib.Path], log_hint: str) -> None:
+    """Only Edge's import asks for these paths, including when Qt falls back to WinForms in pywebview 5.4."""
+    initialize, original = webview.initialize, util.interop_dll_path
+    paths = None
+
+    def resolve(name):
+        nonlocal paths
+        if name not in sources:
+            return original(name)
+        if paths is None:
+            try:
+                chosen = _verified_webview2_pair(seed, sources)
+                import clr
+
+                locations = [str(clr.AddReference(path).Location) for path in chosen.values()]
+                if any(not _matches_bundle_path(seed.parent, pathlib.Path(path), pathlib.Path(location))
+                       for path, location in zip(chosen.values(), locations)):
+                    raise OSError(f"The CLR did not select the packaged WebView2 pair: {', '.join(locations)}")
+                paths = chosen
+                _log.info("Loaded packaged WebView2 assemblies: %s", ", ".join(locations))
+            except Exception as exc:
+                _windows_ui_ready((False, f"{type(exc).__name__}: {exc}"), log_hint)
+                raise RuntimeError("The packaged WebView2 runtime could not be loaded.") from exc
+        return paths[name]
+
+    def initialize_once(forced_gui=None):
+        util.interop_dll_path = resolve
+        try:
+            return initialize(forced_gui)
+        finally:
+            if paths is not None:
+                webview.initialize = initialize  # Edge is loaded; Qt/MSHTML may still switch on a later start
+            util.interop_dll_path = original
+            for name in ("webview.platforms.edgechromium", "webview.platforms.mshtml"):
+                backend = sys.modules.get(name)
+                if getattr(backend, "interop_dll_path", None) is resolve:
+                    backend.interop_dll_path = original  # backend modules import the resolver by value
+
+    webview.initialize = initialize_once
+
+
+def _verified_webview2_pair(seed: pathlib.Path, sources: dict[str, pathlib.Path]) -> dict[str, str]:
+    """Choose both known assemblies or neither; CLR policy and both copies' bytes/marks stay intact."""
+    import hashlib
+
+    alternatives = {name: seed / "webview" / "lib" / name for name in sources}
+    for name, digest in _WEBVIEW2_ASSEMBLIES.items():
+        for path in (sources[name], alternatives[name]):
+            info = _plain_bundle_file(seed.parent, path)
+            with path.open("rb") as file:
+                # The SDK pair is small. Don't hold startup on oversized replacement files.
+                data = file.read((4 << 20) + 1) if info.st_size <= 4 << 20 else b""
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise OSError(f"Unexpected WebView2 assembly: {path}")
+        if _has_download_mark(alternatives[name]):
+            raise OSError(f"The packaged WebView2 assembly is marked as downloaded: {alternatives[name]}")
+    return {name: str(path) for name, path in alternatives.items()}
 
 
 def _prepare_windows_webview_runtime() -> tuple[bool, str]:

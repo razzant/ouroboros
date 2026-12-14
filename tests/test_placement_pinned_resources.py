@@ -12,7 +12,11 @@ from tests.test_project_hold_recovery import worker
 from tests.test_body_candidate import body as body
 from tests.body_candidate_support import make_ctx
 from ouroboros.projects_registry import create_project, project_binding_for_task
-from ouroboros.project_placement import append_placement_notice, move_task_to_project, placement_basis, readmit_placement
+from ouroboros.project_lease import spell_folders
+from ouroboros.project_placement import (
+    append_placement_notice, move_task_to_project, placement_basis, prepare_moved_workspace, readmit_placement,
+    refresh_pending_placement,
+)
 from supervisor.events_project_routing import _handle_promote_chat_to_task
 from supervisor import workers
 
@@ -65,13 +69,13 @@ def _room(data, tmp_path):
     return destination
 
 
-def _place(data, serving, task, monkeypatch):
+def _place(data, task, monkeypatch):
     """The real move of one PENDING row and its next-boundary readmission."""
     monkeypatch.setattr("supervisor.queue.persist_queue_snapshot", lambda **kw: True)
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda event: None))
     move_task_to_project(data, task["id"], "room", origin=ORIGIN, basis=placement_basis(data, task["id"], "room"),
                          running={}, pending=[task])
-    assert readmit_placement(data, task, repo_dir=serving, running={}, pending=[task])
+    assert readmit_placement(data, task, running={}, pending=[task])
 
 
 def _started(serving, data, task, monkeypatch):
@@ -130,7 +134,7 @@ def test_readmitted_direct_actor_keeps_its_resource_in_every_default_consumer(bo
             "metadata": {} if kept == "body" else {"resource_intent": {"kind": "explicit_none"}}}
     if kept == "body":
         candidate = Path(body_candidate.prepare(make_ctx(serving, data, "one", is_direct_chat=True))["path"])
-    _place(data, serving, task, monkeypatch)
+    _place(data, task, monkeypatch)
     assert task["workspace_root"] == "" and "body_candidate" not in task["metadata"]
     assert task["metadata"]["resource_intent"]["kind"] == ("system_repo" if kept == "body" else "explicit_none")
     agent, ctx = _started(serving, data, task, monkeypatch)
@@ -179,7 +183,7 @@ def test_continuation_keeps_the_body_it_inherits_at_its_first_write(body, tmp_pa
               "arguments": {"task_id": "pred-1", "include_authority": True}}
     task = {"id": "succ-1", "type": "task", "text": "Continue", "chat_id": 1, "root_task_id": "succ-1",
             "metadata": {}, "predecessor_authority_source": source}
-    _place(data, serving, task, monkeypatch)
+    _place(data, task, monkeypatch)
     assert task["workspace_root"] == "" and task["metadata"]["resource_intent"] == {"kind": "system_repo"}
     agent, ctx = _started(serving, data, task, monkeypatch)
     assert not body_candidate.is_bound(ctx) and body_candidate.find("succ-1") is None
@@ -295,7 +299,10 @@ def test_notice_reports_actual_boundary_folder_once_after_prior_move(host, tmp_p
                           task_metadata={}, active_repo_dir=lambda: destination)
     messages = []
     assert append_placement_notice(ctx, messages)
-    assert readmit_placement(host.root, task, repo_dir=workers.REPO_DIR, running={}, pending=[task])
+    assert refresh_pending_placement(host.root, task, lane=True)  # the chooser's look at the row, then its folders
+    spell_folders([task])
+    task["_placement_workspace_check"] = prepare_moved_workspace(host.root, task, repo_dir=workers.REPO_DIR)
+    assert readmit_placement(host.root, task, running={}, pending=[task])
     ctx.task_metadata = task["metadata"]
     assert append_placement_notice(ctx, messages)
     assert str(destination) in messages[-1]["content"]

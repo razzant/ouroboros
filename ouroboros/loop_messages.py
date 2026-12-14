@@ -353,6 +353,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
+    from ouroboros.chat_references import corpus_reply_target
     from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
@@ -423,12 +424,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
             composed = isinstance(author, dict) and author.get("kind") == "ui_control"
             stamped = run_origin({"metadata": metadata})["owner_ingress"] and not composed
             root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
-            target = reply_target(root, metadata.get("reply_reference")) if stamped else {}
+            door = metadata.get("origin_message_ref") or {}
+            read_reply = corpus_reply_target if stamped and door.get("row_sha256") else reply_target
+            target = read_reply(root, metadata.get("reply_reference")) if stamped else {}
             # A late answer's head: my human's words with the card they answered, never the host's frame; a press
             # without words is their act, kept under the door's own message id and time.
             if stamped and (submitted := card_input(metadata, root, "initial_user")):
                 from ouroboros.safety_evidence import opening_card_mail_kind
-                door = metadata.get("origin_message_ref") or {}
                 opening_kind = opening_card_mail_kind(submitted)
                 _loop()._record_owner_directive(ctx, source=submitted["source"], content=submitted["content"],
                         reply_to=submitted.get("reply_to"), origin={**{key: door.get(key) for key in ("chat_id", "client_message_id", "ts", "row_sha256")},
@@ -442,14 +444,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 content = ""
             elif snapshot.get("attachments") and isinstance(metadata.get("origin_message_text"), str):
                 content = metadata["origin_message_text"]
-            door = metadata.get("origin_message_ref") or {}  # its hash proves where my human's words end in the content
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
                                             if stamped and door.get("row_sha256") else None,
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
-    return target
+    return {} if (target or {}).get("kind") == "work_card" else target  # the preview is not an authored source row
 
 
 def owner_source_sha256(ctx: Any) -> str:
@@ -1141,7 +1142,8 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
             parts.append(round_clock_fact(tool_ctx, now, carried=carried, delta_state=delta_state))
-            parts.extend(part for part in (nanny_burn_fact(tool_ctx), _final_answer_fact(tool_ctx)) if part)
+            marker = _final_answer_fact(tool_ctx, getattr(ctx, "_pending_trace_calls", 0))
+            parts.extend(part for part in (nanny_burn_fact(tool_ctx), marker) if part)
         except Exception:
             log.debug("time/nanny facts unavailable for the facts line", exc_info=True)
             parts.append("time and nanny facts unavailable")
@@ -1252,7 +1254,7 @@ def _whole_work_line(tree: Dict[str, Any]) -> str:
             f"{axis('root')}, {axis('group')}")
 
 
-def _final_answer_fact(tool_ctx: Any) -> str:
+def _final_answer_fact(tool_ctx: Any, pending_calls: int = 0) -> str:
     """Under the answer protocol only: whether a FINAL ANSWER line is latched (``_latch_final_answer_marker``)."""
     from ouroboros.contracts.task_contract import answer_protocol_active
 
@@ -1264,7 +1266,7 @@ def _final_answer_fact(tool_ctx: Any) -> str:
     trace = getattr(tool_ctx, "_execution_trace", None)
     if not isinstance(trace, dict) or not trace.get("best_valid_final_answer"):
         return "FINAL ANSWER line latched: none"
-    later = len(trace.get("tool_calls") or []) - int(trace.get("best_valid_final_answer_tools") or 0)
+    later = len(trace.get("tool_calls") or []) + pending_calls - int(trace.get("best_valid_final_answer_tools") or 0)
     return (f"FINAL ANSWER line latched earlier, not current ({later} later tool calls)"
             if later > 0 else "FINAL ANSWER line latched: yes, current")
 
@@ -1487,12 +1489,13 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
         from ouroboros import task_pacing
 
         tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
-        # A changed reprepare can follow a long quota wait in the same round.
-        # The unchanged-row fast path above already avoids redundant observations.
+        # Only the trial copies for a single tool batch share its price sample. The actual round reads afresh,
+        # as does a changed reprepare after a wait. The unchanged-row fast path above needs no observation.
+        money_usage = getattr(ctx, "_batch_money_usage", usage)
         if usage.get("_context_facts_round") == ctx.round_idx:
-            usage.pop("_round_money_observation", None)
+            money_usage.pop("_round_money_observation", None)
         observed = task_pacing.round_money_observation(
-            usage, ctx.round_idx, tree_reader=lambda: _loop()._loop_tree_accounting(
+            money_usage, ctx.round_idx, tree_reader=lambda: _loop()._loop_tree_accounting(
                 refresh=True, max_age_sec=_loop()._TREE_ACCOUNTING_MAX_STALE_SEC))
         money = {"wallet": observed["wallet"], "tree": observed["tree"],
                  "cost_ceiling": getattr(tool_ctx, "_cost_ceiling", None)}

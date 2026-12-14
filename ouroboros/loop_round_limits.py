@@ -420,7 +420,7 @@ def _drain_incoming_messages(
                 origin={**_arrival(held, entry.get("ts"), held=True), "client_message_id": entry.get("client_message_id"),
                         "source_task_id": living.get("source_task_id"), "quiz_id": living.get("quiz_id"),
                         "mail_kind": mailbox_mail_kind(entry, living, source=source), **copy_fields(entry)},
-                reply_to=target or (None if held else accepted_work_card(entry.get("reply_reference"))) or None,  # no row: its card
+                reply_to=target or accepted_work_card(held.get("reply_to") if held else entry.get("reply_reference")) or None,
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )

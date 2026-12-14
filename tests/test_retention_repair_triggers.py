@@ -787,11 +787,11 @@ def test_a_source_only_the_catalog_can_place_stays_owed_until_it_answers(tmp_pat
     assert packs.blob_bytes(parent, {**payload, "path": ""}) == exact
 
 
-def test_a_busy_or_damaged_child_call_container_degrades_its_bodies_and_never_breaks_promotion(tmp_path, monkeypatch):
+def test_a_busy_or_damaged_child_call_container_degrades_its_bodies_and_never_breaks_promotion(tmp_path):
     import contextlib
     import sqlite3
 
-    from ouroboros import task_source_store as tss
+    from ouroboros import store, task_source_store as tss
 
     parent, task = tmp_path / "canonical", "child-container-fault"
     child = headless.prepare_task_drive(parent, task, "empty")
@@ -799,13 +799,11 @@ def test_a_busy_or_damaged_child_call_container_degrades_its_bodies_and_never_br
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
     container = tss.call_container_path(child, task)
     healthy = container.read_bytes()
-    with monkeypatch.context() as wait:
-        wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
-        with contextlib.closing(sqlite3.connect(container, isolation_level=None)) as holder:
-            holder.execute("BEGIN EXCLUSIVE")
-            headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
-            report = observability.retry_pending_child_ref_promotions(parent)
-            holder.execute("ROLLBACK")
+    with store.acquisition_budget(0.05), contextlib.closing(sqlite3.connect(container, isolation_level=None)) as holder:
+        holder.execute("BEGIN EXCLUSIVE")
+        headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+        report = observability.retry_pending_child_ref_promotions(parent)
+        holder.execute("ROLLBACK")
     assert report["pending"] == [task], (report, load_task_result(parent, task).get("child_ref_promotion"))
     state = load_task_result(parent, task)["child_ref_promotion"]
     assert state["pending_refs"] and not state["unavailable_refs"], "a busy container's bodies are owed, not lost"
@@ -823,12 +821,11 @@ def test_a_busy_or_damaged_child_call_container_degrades_its_bodies_and_never_br
 
 
 @pytest.mark.parametrize("fault", ["damaged", "busy"])
-def test_a_parent_call_container_that_cannot_be_probed_takes_the_childs_bodies_as_loose_files(tmp_path, monkeypatch,
-                                                                                              fault):
+def test_a_parent_call_container_that_cannot_be_probed_takes_the_childs_bodies_as_loose_files(tmp_path, fault):
     import contextlib
     import sqlite3
 
-    from ouroboros import task_source_store as tss
+    from ouroboros import store, task_source_store as tss
 
     parent, task = tmp_path / "canonical", f"parent-container-{fault}"
     child = headless.prepare_task_drive(parent, task, "empty")
@@ -841,9 +838,8 @@ def test_a_parent_call_container_that_cannot_be_probed_takes_the_childs_bodies_a
         holding = contextlib.nullcontext()
     else:
         observability.write_blob(parent, {"an": "earlier body of the parent"}, task_id=task)
-        monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
         holding = contextlib.closing(sqlite3.connect(container, isolation_level=None))
-    with holding as holder:
+    with store.acquisition_budget(0.05), holding as holder:
         if holder is not None:
             holder.execute("BEGIN EXCLUSIVE")
         headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})

@@ -154,6 +154,23 @@ class SetupLocalPreset(TypedDict):
     chatFormat: str
 
 
+class RetainedTier(TypedDict):
+    """A retired global tier the saved settings still keep (``config.retained_tier_fact``): a role without a tier of its
+    own takes ``tier`` where it serves itself, after the ``launch`` role map; Main always."""
+
+    tier: str
+    launch: Dict[str, Any]
+
+
+class SettingsNetworkMeta(TypedDict):
+    bind_host: str
+    bind_port: int
+    lan_ip: str
+    reachability: Literal["loopback_only", "lan_reachable", "host_ip_unknown"]
+    recommended_url: str
+    warning: str
+
+
 class SetupInitialState(TypedDict):
     """The wizard's starting values. Besides these keys it carries one key per
     ``contract.providerFields[].stateKey`` (a configured secret reads as ``secretPlaceholder``,
@@ -176,6 +193,8 @@ class SetupInitialState(TypedDict):
     modelAccounts: Dict[str, Any]
     modelContextWindows: Dict[str, Any]
     modelProcessingPreferences: Dict[str, Any]  # Role tiers; only `.main` may also be `ultrafast`.
+    retainedTier: NotRequired[RetainedTier]  # the old tier the map above holds as filled on the saved routes
+    role_tiers_if_unchanged: NotRequired[str]  # the web bootstrap's token of that map: sent back with the draft
     automaticModels: List[str]  # model-slot stateKeys neither the document nor an operator's variable sets
     localFallbackOnly: bool  # fallbackModel is the local-only choice's label: name it in propose_models while unedited
     launchBackedConnections: List[str]  # ids of shown named keys the launch OUROBOROS_CONNECTIONS supplies: Turn off only
@@ -379,6 +398,7 @@ class SettingsWriteRefusal(TypedDict):
     error: str
     saved: Optional[bool]
     code: NotRequired[str]
+    reason_code: NotRequired[str]
     post_commit_failed: NotRequired[str]
     recipients: NotRequired[RecipientsPreview]  # 409 remote_recipient_unconfirmed / remote_recipient_preview
 
@@ -487,11 +507,18 @@ class OwnerSafetyRulesResponse(SettingsReceipt):
 
 
 class OwnerSafetyModelRequest(TypedDict):
-    """An Agents form may include its computer map with the roster; both keys need read tokens."""
+    """An Agents form may include its computer map with the roster; both keys need read tokens.
+
+    ``project_retained_main_tier: true`` requires a Main model/local edit, the Main binding's read tokens,
+    and only ``main`` (empty means Default) in the tier map. Under the write lock, the loader fills the
+    other roles from launch and the kept old tier on their resulting routes. Without the flag, a map is
+    a complete choice as sent. Missing retained source or stale conditions refuse the whole write.
+    """
 
     settings: Dict[str, Any]
     if_unchanged: NotRequired[Dict[str, str]]
     recipient_confirmation: NotRequired[RecipientConfirmation]
+    project_retained_main_tier: NotRequired[bool]
 
 
 class OwnerSafetyModelResponse(SettingsReceipt):
@@ -1074,7 +1101,7 @@ __all__ = [
     "ServedUiState",
     "SetupStep", "SetupProviderField", "SetupProviderProfile", "SetupModelSlot", "SetupModeChoice",
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
-    "SetupLocalPreset", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
+    "SetupLocalPreset", "RetainedTier", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
     "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",

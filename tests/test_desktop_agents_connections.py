@@ -395,7 +395,7 @@ def test_a_disable_inside_the_callers_lock_asks_no_sidecar_and_starts_no_python(
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("not under the lock")
-    monkeypatch.setattr(cn.antigravity, "bridge_ready", forbidden)
+    monkeypatch.setattr(cn.antigravity, "bridge_state", forbidden)
     monkeypatch.setattr(cn, "hook_interpreter", forbidden)
     with cn.connection_lock(state):  # the caller's save, removal and withdrawal are one step
         for target in BOTH:
@@ -596,6 +596,7 @@ def _removed_only_once_the_connection_is_out(cn, state, remove, monkeypatch):
     that look and ends during the unload is seen at the last look, and the skill stays and is loaded again; once the
     entry is out it is removed. ``remove()`` answers ``(code, words, payload still there)``."""
     monkeypatch.setattr(skill_uninstall_state, "_CONNECTION_WAIT_SEC", 0.2)
+    monkeypatch.setattr(cn, "LOCK_WAIT_SEC", 0.2)
     loaded = []
     cn.run_action("cursor_hooks", "enable", state)
     code, words, kept = remove()
@@ -603,7 +604,10 @@ def _removed_only_once_the_connection_is_out(cn, state, remove, monkeypatch):
     assert cn.run_action("cursor_hooks", "disable", state)["changed"] is True
     def connected_during_the_unload(_name):
         cn.run_action("cursor_hooks", "enable", state)
-    monkeypatch.setattr(extension_loader, "reconcile_extension", lambda name, *_args, **_kwargs: loaded.append(name))
+    def load_again(name, *_args, **_kwargs):  # a failure here is only logged: ``loaded`` stays empty then
+        with cn.connection_lock(state):  # free by now: loading the skill may take it
+            loaded.append(name)
+    monkeypatch.setattr(extension_loader, "reconcile_extension", load_again)
     with monkeypatch.context() as patch:
         patch.setattr(extension_loader, "unload_extension", connected_during_the_unload)
         code, words, kept = remove()
@@ -1032,22 +1036,40 @@ def test_reset_after_the_skill_is_gone_waits_only_while_its_entry_stands(cn, hom
     assert not state.exists()
 
 
-@pytest.mark.parametrize("windows", [False, True])
-def test_the_host_finds_a_connection_however_its_path_is_quoted(cn, home, tmp_path, monkeypatch, windows):
-    monkeypatch.setattr(cn.c, "windows", lambda: windows)
-    data = tmp_path / "O'Brien ‘q’ $HOME & Проект"
+# Keep the real path and shell on the same OS. Fixed pairs below cover both syntaxes on every host.
+_SURNAMES = pytest.mark.parametrize("surname", ["O'Brien", "O\u2019Brien"], ids=("straight", "curly"))
+_TAIL = " ‘q’ $HOME & Проект"
+
+
+@_SURNAMES
+def test_the_host_finds_a_connection_however_its_path_is_quoted(cn, home, tmp_path, surname):
+    data = tmp_path / (surname + _TAIL)
     _enable_both(cn, skill_state_dir(data, SKILL.name))
     assert still_connected(data, SKILL.name) == PLACES
     for file in (cn.cursor_hooks_file(), cn.sidecar_file()):  # rewritten by a program that escapes every letter
         file.write_text(json.dumps(json.loads(file.read_text("utf-8"))))
     assert still_connected(data, SKILL.name) == PLACES
     assert still_connected(data, "demo") == [] and still_connected(tmp_path / "other", SKILL.name) == []
+    other = "O\u2019Brien" if surname == "O'Brien" else "O'Brien"  # the other apostrophe, or none, is another folder
+    for name in (other, "OBrien"):
+        assert still_connected(tmp_path / (name + _TAIL), SKILL.name) == [], name
 
 
-@pytest.mark.parametrize("windows", [False, True])
-def test_folders_that_differ_only_by_punctuation_are_two_installations(cn, home, tmp_path, monkeypatch, windows):
-    monkeypatch.setattr(cn.c, "windows", lambda: windows)
-    data_a, data_b = tmp_path / "O'Brien profile-a", tmp_path / "O'Brien profile.a"
+@_SURNAMES
+def test_the_powershell_writer_and_reader_agree_even_off_windows(cn, tmp_path, monkeypatch, surname):
+    """A PowerShell call announces its syntax with the leading &, irrespective of the host's path shape."""
+    monkeypatch.setattr(cn.c, "windows", lambda: True)
+    state = tmp_path / (surname + _TAIL)
+    command = cn._hook_command(state, "python.exe")
+    assert command.startswith("& ") and cn._runs_copy({"command": command}, state)
+    for other in ("O'Brien", "O’Brien", "OBrien"):
+        if other != surname:
+            assert not cn._runs_copy({"command": command}, tmp_path / (other + _TAIL)), other
+
+
+@_SURNAMES
+def test_folders_that_differ_only_by_punctuation_are_two_installations(cn, home, tmp_path, surname):
+    data_a, data_b = tmp_path / f"{surname} profile-a", tmp_path / f"{surname} profile.a"
     state_a, state_b = skill_state_dir(data_a, SKILL.name), skill_state_dir(data_b, SKILL.name)
     _enable_both(cn, state_a)
     assert cn._runs_copy(_stop(cn), state_a) and not cn._runs_copy(_stop(cn), state_b)
@@ -1088,7 +1110,8 @@ def test_the_hook_road_a_listing_shows_is_the_one_a_send_would_take(cn, home, tm
 
 def test_antigravity_sends_only_through_its_own_registered_and_switched_on_sidecar(cn, home, tmp_path, monkeypatch):
     ag, state = cn.antigravity, tmp_path / "state"
-    monkeypatch.setattr(ag, "bridge_ready", lambda _state: True)  # a sidecar answers all along
+    monkeypatch.setattr(ag, "bridge_state", lambda *_: "ready")  # a sidecar answers all along
+    monkeypatch.setattr(ag, "_bridge", lambda _: (1, "test-secret", 2))
     ag.app_dir().mkdir(parents=True)
     with contextlib.closing(sqlite3.connect(ag.app_dir() / "conversation_summaries.db")) as conn, conn:
         conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count"
@@ -1098,7 +1121,7 @@ def test_antigravity_sends_only_through_its_own_registered_and_switched_on_sidec
                      "'CASCADE_RUN_STATUS_IDLE', 0, 0, 0, '')")
 
     def sendable(expected):
-        assert cn.sidecar_registered(state) is expected and ag.connected(state) is expected
+        assert cn.sidecar_registered(state) is expected
         assert ag.discover(state)["sessions"][0]["send_capable"] is expected
         assert (ag.target("agy-1", state)[1] == "") is expected
     sendable(False)  # answering is not being registered
@@ -1127,7 +1150,8 @@ def _sidecar_letter(service, epoch):
                                 return_to={"chat_id": 1}, origin_task_id="abcd1234", room="Main",
                                 pre_send_watermark={}, hop=1, expires_at="2999-01-01T00:00:00+00:00",
                                 idempotency_key="", call_ref="")["corr_id"]
-    return corr, {"op": "grant", "epoch": epoch, "corr_id": corr, "kind": "sidecar", "session_id": "agy-1"}
+    return corr, {"op": "grant", "epoch": epoch, "corr_id": corr, "kind": "sidecar", "session_id": "agy-1",
+                  "protocol": 2}
 
 
 def test_a_letter_prepared_for_a_closed_epoch_is_never_admitted(cn, home, tmp_path):
@@ -1147,7 +1171,7 @@ def test_a_letter_prepared_for_a_closed_epoch_is_never_admitted(cn, home, tmp_pa
     assert service._grant(grant, service.secret)["ok"] is False  # switched off in Antigravity: no ping asked
     assert not service.outbox.get(corr).get("granted_at")
     cn.run_action("antigravity_sidecar", "enable", state)  # the person switches it on again
-    assert service._grant(grant, service.secret) == {"ok": True} and service.outbox.get(corr)["granted_at"]
+    assert service._grant(grant, service.secret)["ok"] is True and service.outbox.get(corr)["granted_at"]
     other = importlib.import_module("desktop_agents.lib.service").Service(state)  # a tool call's own Service
     corr, _ = _sidecar_letter(other, "e-now")
     assert other.epoch == "" and other._admit("antigravity_sidecar", corr, authority_epoch="e-now") is None
@@ -1186,26 +1210,47 @@ def test_a_cursor_letter_of_a_closed_epoch_never_takes_the_chat_slot(cn, home, t
     assert service.outbox.get(corr)["authority_epoch"] == "e-now" and service.outbox.get(corr)["via_hook"] is True
 
 
-@pytest.mark.parametrize("text, named", [
-    ("python3 -I '/h/O'\"'\"'Brien/profile-a/state/entry/hook.py' /h", True),  # shlex.join
-    ("& 'C:\\h\\O''Brien\\profile-a\\state\\entry\\hook.py'", True),  # PowerShell, the other separator
-    ("& 'c:/H/o''brien/Profile-A/state/entry/hook.py'", True),  # Windows: case and separator are one name
-    ({"command": "/h/O'Brien/profile-a/state/entry/hook.py"}, True),  # a decoded JSON value
-    (["-I", "/h/O'Brien/profile-a/state/entry/sidecar.py"], True),  # the sidecar's argument list
-    ("python3 /h/O\\'Brien/profile-a/state/entry/hook.py", True),  # a POSIX shell escape
-    ("bash -c 'python3 \"/h/O'\"'\"'Brien/profile-a/state/entry/hook.py\"'", True),  # one wrapper deep
-    ("python3 /h/OBrien/profile-a/state/entry/hook.py", False),  # a quote is part of the name
-    ("python3 /h/O\\'Brien/profile.a/state/entry/hook.py", False),  # so is any other punctuation
-    ("python3 '/h/O'\"'\"'Brien/profile a/state/entry/hook.py'", False),
-    ("python3 /x/h/O\\'Brien/profile-a/state/entry/hook.py", False),  # ends with ours, starts elsewhere
-    ("python3 /h/O\\'Brien/profile-a/state", False),  # the folder itself runs nothing
+_POSIX_FOLDER, _WINDOWS_FOLDER = "/h/O'Brien/profile-a/state", "C:\\h\\O'Brien\\profile-a\\state"
+
+
+@pytest.mark.parametrize("folder, text, named", [
+    (_POSIX_FOLDER, "python3 -I '/h/O'\"'\"'Brien/profile-a/state/entry/hook.py' /h", True),  # shlex.join
+    (_WINDOWS_FOLDER, "& 'C:\\h\\O''Brien\\profile-a\\state\\entry\\hook.py'", True),  # PowerShell, the other separator
+    (_WINDOWS_FOLDER, "& 'c:/H/o''brien/Profile-A/state/entry/hook.py'", True),  # Windows: case and separator are one name
+    (_POSIX_FOLDER, {"command": "/h/O'Brien/profile-a/state/entry/hook.py"}, True),  # a decoded JSON value
+    (_POSIX_FOLDER, ["-I", "/h/O'Brien/profile-a/state/entry/sidecar.py"], True),  # the sidecar's argument list
+    (_POSIX_FOLDER, "python3 /h/O\\'Brien/profile-a/state/entry/hook.py", True),  # a POSIX shell escape
+    (_POSIX_FOLDER, "bash -c 'python3 \"/h/O'\"'\"'Brien/profile-a/state/entry/hook.py\"'", True),  # one wrapper deep
+    (_POSIX_FOLDER, "python3 /h/OBrien/profile-a/state/entry/hook.py", False),  # a quote is part of the name
+    (_POSIX_FOLDER, "python3 /h/O\\'Brien/profile.a/state/entry/hook.py", False),  # so is any other punctuation
+    (_POSIX_FOLDER, "python3 '/h/O'\"'\"'Brien/profile a/state/entry/hook.py'", False),
+    (_POSIX_FOLDER, "python3 /x/h/O\\'Brien/profile-a/state/entry/hook.py", False),  # ends with ours, starts elsewhere
+    (_POSIX_FOLDER, "python3 /h/O\\'Brien/profile-a/state", False),  # the folder itself runs nothing
 ])
-def test_one_reading_of_a_folder_in_settings_for_the_skill_and_the_host(text, named):
+def test_one_reading_of_a_folder_in_settings_for_the_skill_and_the_host(folder, text, named):
     from ouroboros.contracts.skill_payload_policy import names_folder
 
-    folder = "C:\\h\\O'Brien\\profile-a\\state" if "&" in str(text) else "/h/O'Brien/profile-a/state"
     assert names_folder(text, folder) is named
     assert names_folder(text, "") is False and names_folder("/footmp/x/a", "/tmp/x") is False
+
+
+@pytest.mark.parametrize("folder, command", [
+    ("/h/O'Brien profile-a", "python3 -I '/h/O'\"'\"'Brien profile-a ‘q’ $HOME & Проект/entry/hook.py'"),
+    ("/h/O’Brien profile-a", "python3 -I '/h/O’Brien profile-a ‘q’ $HOME & Проект/entry/hook.py'"),
+    (r"C:\h\O'Brien profile-a", r"& 'python.exe' '-I' 'C:\h\O''Brien profile-a ‘‘q’’ $HOME & Проект\entry\hook.py'"),
+    (r"C:\h\O’Brien profile-a", r"& 'python.exe' '-I' 'C:\h\O’’Brien profile-a ‘‘q’’ $HOME & Проект\entry\hook.py'"),
+], ids=("posix-straight", "posix-curly", "windows-straight", "windows-curly"))
+def test_each_syntax_reads_its_own_folder_and_no_neighbour(folder, command):
+    """Read fixed commands, not a test implementation of the writer. A literal ampersand occurs in both forms."""
+    from ouroboros.contracts.skill_payload_policy import names_folder
+
+    hook = {"hooks": {"stop": [{"command": command}]}}
+    other = folder.translate(str.maketrans("'’", "’'"))
+    assert names_folder(hook, folder + _TAIL)
+    for neighbour in (other, folder.replace("'", "").replace("’", ""), folder.replace("-", ".")):
+        assert not names_folder(hook, neighbour + _TAIL), neighbour
+    assert not names_folder(hook, folder)
+    assert not names_folder(hook, folder + _TAIL.replace("$HOME", "h"))
 
 
 def test_a_posix_backslash_is_a_letter_and_a_broken_file_is_still_read():
@@ -1235,6 +1280,8 @@ def test_a_decoded_argument_is_read_whole_and_a_windows_command_as_windows_split
                     "C:\\Py\\python.exe -I 'C:\\h\\O''Brien\\profile-a\\state\\entry\\x.py'"):
         assert names_folder({"hooks": {"stop": [{"command": command}]}}, win), command
     assert not names_folder({"command": "C:\\Py\\python.exe -I C:\\h\\OBrien\\profile-a\\state\\entry\\x.py"}, win)
+    assert not names_folder("& 'C:/h/O''Brien/entry/x.py'", "C:/h/OBrien")
+    assert not names_folder(r"py -I C:\h\O'Brien's\entry\x.py", r"C:\h\OBriens")
 
 
 def test_a_backslash_before_a_space_stays_a_letter_in_an_argument_and_in_a_cursor_command():

@@ -121,6 +121,7 @@ import json
 import math
 import pathlib
 import signal
+import sqlite3
 import threading
 import time
 import types
@@ -524,7 +525,7 @@ def run_scenario(clone: pathlib.Path, root: pathlib.Path, scenario: str) -> dict
                 nonlocal cut
                 words = owner_words(scenario, room)
                 message_id = "e2e-3896-" + uuid.uuid4().hex  # one unique client message id per new chat's frame
-                pump.expect(message_id)
+                pump.expect(message_id, CHAT[room])
                 ws.send(json.dumps({"type": "chat", "content": words,
                                     "client_message_id": message_id, "chat_id": CHAT[room]}))
                 task = _await_owner_turn(oracle, message_id, pump, server, room)
@@ -593,11 +594,8 @@ class _FramePump:
     ``websockets.sync`` allows ``send`` from one thread while another blocks in ``recv``. Nothing is asserted about
     these frames here: the turn's outcome is read from the durable record, and the pump only keeps the transport honest.
 
-    Two fixed facts are kept for the failure line of a turn that never showed up (``facts``), under a lock because the
-    pump thread writes them while the sender reads: that a socket close was actually observed, and that the server
-    refused THIS frame by name, the exact ``chat`` / ``system`` / ``initialization_notice`` frame the gateway answers
-    with (ouroboros/gateway/ws.py ``_initialization_notice``) carrying this client message id. Any other frame, a
-    foreign id included, is not kept or counted; nothing else is known, so the line says "unknown", never "open".
+    For a missing turn, keep only whether socket close was observed, whether an initialization notice or routing ACK
+    names this chat and client message id, and how many other frames got notices. No missing frame proves absence.
     """
 
     def __init__(self, ws) -> None:
@@ -605,30 +603,51 @@ class _FramePump:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._pump, daemon=True)
         self._lock = threading.Lock()
-        self._message_id = ""
-        self._notice = False
+        self._message_id, self._chat_id = "", None
+        self._notice, self._reason_code, self._foreign, self._routing = False, "", 0, ""
         self._closed = False
 
-    def expect(self, message_id: str) -> None:
-        """The next frame the owner sends; a refusal of an earlier one is not this one's."""
+    def expect(self, message_id: str, chat_id: int) -> None:
+        """The next frame the owner sends; a refusal or receipt of an earlier one is not this one's."""
         with self._lock:
-            self._message_id, self._notice = message_id, False
+            self._message_id, self._chat_id = message_id, chat_id
+            self._notice, self._reason_code, self._foreign, self._routing = False, "", 0, ""
 
-    def facts(self) -> str:
+    def facts(self) -> dict:
         with self._lock:
-            return ("socket_close=" + ("observed" if self._closed else "not_observed")
-                    + "; refusal_of_this_message=" + ("initialization_notice" if self._notice else "unknown"))
+            refusal = "unknown" if not self._notice else "initialization_notice" + (
+                f"({self._reason_code})" if self._reason_code else "")
+            return {"socket_close": "observed" if self._closed else "not_observed",
+                    "refusal_of_this_message": refusal, "refusals_of_other_frames": self._foreign,
+                    "routing_of_this_message": self._routing or "unknown"}
 
     def _note(self, frame) -> None:
         try:
             body = json.loads(frame)
         except (TypeError, ValueError):
             return
-        if (isinstance(body, dict) and body.get("type") == "chat" and body.get("role") == "system"
-                and body.get("system_type") == "initialization_notice"):
-            with self._lock:
-                if self._message_id and body.get("client_message_id") == self._message_id:
-                    self._notice = True
+        if not isinstance(body, dict):
+            return
+        refusal = (body.get("type") == "chat" and body.get("role") == "system"
+                   and body.get("system_type") == "initialization_notice")
+        receipt = body.get("type") == "message_annotation" and body.get("annotation_type") == "routing_ack"
+        if not (refusal or receipt):
+            return
+        with self._lock:
+            if not self._message_id:
+                return
+            own = (body.get("client_message_id"), body.get("chat_id")) == (self._message_id, self._chat_id)
+            if refusal and own:
+                self._notice = True
+                code = body.get("reason_code")
+                self._reason_code = _known(code, ("ordinary_room_unconfirmed", "model_choice_changed")) if code else ""
+            elif refusal:
+                self._foreign += 1
+            elif own:
+                action = _known(body.get("action"), ("project_route", "steer_task", "mailbox_delivery"))
+                status = _known(body.get("status"), ("accepted", "scheduled", "delivered", "read", "unconfirmed",
+                                                     "rejected", "needs_manual_target", "project_unavailable"))
+                self._routing = f"{action}/{status}"
 
     def _pump(self) -> None:
         from websockets.exceptions import ConnectionClosed
@@ -652,47 +671,135 @@ class _FramePump:
         self._thread.join(5)
 
 
+def _known(value, choices: tuple[str, ...]) -> str:
+    return value if isinstance(value, str) and value in choices else "other"
+
+
+def _observed_dispatch(state: str | None) -> str:
+    from ouroboros.dialogue_store import DISPATCH_STATES
+
+    return "dispatch:" + ("null" if state is None else _known(state, DISPATCH_STATES))
+
+
+def _inbound_fact(root: pathlib.Path, chat_id: int, client_message_id: str) -> str:
+    """One indexed observation of the exact inbound row; never create or cut over the store."""
+    from ouroboros import dialogue_store, store
+
+    try:
+        try:
+            with dialogue_store.transaction(root, write=False, wait_sec=2, existing_only=True) as conn:
+                row = conn.execute(
+                    "SELECT dispatch FROM dialogue INDEXED BY dialogue_named WHERE stream='chat' AND client_message_id=? "
+                    "AND chat_id=? AND direction='in' ORDER BY seq DESC LIMIT 1", (client_message_id, chat_id)).fetchone()
+        finally:
+            store.close_connections(dialogue_store.path(root))
+    except (OSError, store.StoreError, sqlite3.Error):
+        return "unknown"
+    return "not_observed" if row is None else _observed_dispatch(row[0])
+
+
+def _missing_owner_turn_facts(oracle, message_id, pump, server, room):
+    proc = getattr(server, "proc", None)
+    process = "unknown" if proc is None else "running" if proc.poll() is None else "exited"
+    return {**pump.facts(), "server_process": process,
+            "inbound_row": _inbound_fact(oracle.data_root, CHAT[room], message_id)}
+
+
 def _await_owner_turn(oracle: ArtifactOracle, message_id: str, pump: _FramePump, server, room: str,
                       timeout: float = 120, interval: float = 0.5) -> dict:
-    """The owner turn of this frame, or a failure that states only fixed facts: never the task, its ids or frames."""
+    """Wait for the exact owner turn. Read the ingress store only on a timeout (#4387)."""
     task = wait_until(lambda: _received_turn(oracle, message_id), timeout, interval)
     if not task:
-        proc = getattr(server, "proc", None)
-        process = "unknown" if proc is None else "running" if proc.poll() is None else "exited"
-        pytest.fail(f"{room}: no owner turn was received within {timeout:g}s; {pump.facts()}; server_process={process}")
+        facts = _missing_owner_turn_facts(oracle, message_id, pump, server, room)
+        evidence = "; ".join(f"{key}={value}" for key, value in facts.items())
+        pytest.fail(f"{room}: no owner turn was received within {timeout:g}s; {evidence}")
     if task.get("_is_direct_chat") is not True:
         pytest.fail(f"{room}: the received turn is not the owner's direct chat")
     return task
 
 
-def _owner_turn_selfcheck() -> None:
-    """The missing-turn failure on synthetic frames: fixed facts only, a foreign id's refusal is not this message's."""
-    secret = "SECRET-TEXT"
+def _owner_turn_selfcheck(scratch: pathlib.Path) -> None:
+    """Exercise timeout diagnostics with synthetic frames and a separate real store, without starting a server."""
+    from ouroboros import dialogue_store
+
+    secret, chat, mine, theirs = "synthetic_private_payload", CHAT["A1"], "mine", "THEIRS"
+    empty, broken, folder = (scratch / part for part in ("no-store", "unreadable", "server"))
+    empty.mkdir()
+    damaged = dialogue_store.path(broken)
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"not a database")
+
+    def append(message_id, chat_id):
+        dialogue_store.append(folder, "chat", {
+            "direction": "in", "source": "web", "chat_id": chat_id, "client_message_id": message_id,
+            "text": secret, "ts": "2026-11-28T04:40:54Z",
+        }, dispatch={"dispatcher": "web"})
+
+    append(mine, chat + 1)
+    append(theirs, chat)
+    assert _inbound_fact(folder, chat + 1, mine) == _inbound_fact(folder, chat, theirs) == "dispatch:pending"
+    assert _inbound_fact(folder, chat, mine) == "not_observed", "neither a matching chat nor a matching id suffices"
+    assert _inbound_fact(empty, chat, mine) == _inbound_fact(broken, chat, mine) == "unknown"
+    assert not any(empty.iterdir()) and damaged.read_bytes() == b"not a database"
+
     notice = {"type": "chat", "role": "system", "system_type": "initialization_notice", "content": secret}
-    foreign = json.dumps({**notice, "client_message_id": "other"})
-    for frames, closed, expected in (
-        ([foreign, "not json", "[]", '{"type": "chat", "client_message_id": "mine", "role": "owner"}'], False,
-         "socket_close=not_observed; refusal_of_this_message=unknown"),
-        ([foreign, json.dumps({**notice, "client_message_id": "mine"})], True,
-         "socket_close=observed; refusal_of_this_message=initialization_notice"),
-    ):
+    receipt = {"type": "message_annotation", "annotation_type": "routing_ack", "text": secret, "target": secret}
+
+    def frame(fields, message_id=mine, chat_id=chat, **extra):
+        return json.dumps({**fields, "client_message_id": message_id, "chat_id": chat_id, **extra})
+
+    own_notice = frame(notice, reason_code="ordinary_room_unconfirmed")
+    own_receipt = frame(receipt, action="mailbox_delivery", status="delivered")
+    foreign = [frame(notice, theirs), frame(notice, chat_id=chat + 1),
+               frame(receipt, theirs, action="steer_task", status="read"),
+               frame(receipt, chat_id=chat + 1, action="steer_task", status="read"),
+               frame({"type": "chat", "role": "owner"}), "not json", "[]"]
+    cases = [
+        (folder, foreign, False, "not_observed",
+         "refusal_of_this_message=unknown; refusals_of_other_frames=2; routing_of_this_message=unknown"),
+        (empty, [own_notice, foreign[0]], True, "unknown",
+         "refusal_of_this_message=initialization_notice(ordinary_room_unconfirmed); "
+         "refusals_of_other_frames=1; routing_of_this_message=unknown"),
+        (broken, [frame(notice, reason_code=secret), frame(receipt, action=secret, status=secret)], False, "unknown",
+         "refusal_of_this_message=initialization_notice(other); refusals_of_other_frames=0; "
+         "routing_of_this_message=other/other"),
+    ]
+
+    def check_timeout(root, frames, closed, inbound, expected):
         pump = _FramePump(None)
-        pump.expect("mine")
-        for frame in frames:
-            pump._note(frame)
+        pump.expect(mine, chat)
+        for raw in frames:
+            pump._note(raw)
         pump._closed = closed
-        oracle = types.SimpleNamespace(events=lambda _kind: [])
         with pytest.raises(pytest.fail.Exception) as failure:
-            _await_owner_turn(oracle, "mine", pump, types.SimpleNamespace(proc=None), "A1", timeout=0.05, interval=0.01)
+            _await_owner_turn(ArtifactOracle(root), mine, pump, types.SimpleNamespace(proc=None), "A1", timeout=0.05, interval=0.01)
         line = str(failure.value)
-        assert line == f"A1: no owner turn was received within 0.05s; {expected}; server_process=unknown", line
-        assert secret not in line and "mine" not in line and "other" not in line, line
-    pump.expect("next")  # a refusal of the earlier message is not the next one's
-    assert "refusal_of_this_message=unknown" in pump.facts()
-    row = {"task_received": [{"task": {"metadata": {"origin_message_ref": {"client_message_id": "mine"}}}}]}
+        close = "observed" if closed else "not_observed"
+        assert line == (f"A1: no owner turn was received within 0.05s; socket_close={close}; "
+                        f"{expected}; server_process=unknown; inbound_row={inbound}"), line
+        assert all(value not in line for value in (secret, mine, theirs, str(chat))), line
+        return pump
+
+    for case in cases:
+        check_timeout(*case)
+
+    append(mine, chat)
+    assert _inbound_fact(folder, chat, mine) == "dispatch:pending"
+    assert dialogue_store.claim_dispatch(folder, chat, mine, process="synthetic-ingress")
+    pump = check_timeout(
+        folder, [own_notice, own_receipt, foreign[0]], True, "dispatch:dispatched",
+        "refusal_of_this_message=initialization_notice(ordinary_room_unconfirmed); "
+        "refusals_of_other_frames=1; routing_of_this_message=mailbox_delivery/delivered",
+    )
+    pump.expect("next", chat)
+    assert pump.facts() == {"socket_close": "observed", "refusal_of_this_message": "unknown",
+                            "refusals_of_other_frames": 0, "routing_of_this_message": "unknown"}
+    assert _observed_dispatch(None) == "dispatch:null" and _observed_dispatch(secret) == "dispatch:other"
+
+    row = {"task_received": [{"task": {"metadata": {"origin_message_ref": {"client_message_id": mine}}}}]}
     oracle = types.SimpleNamespace(events=lambda kind: row[kind])
     with pytest.raises(pytest.fail.Exception) as failure:
-        _await_owner_turn(oracle, "mine", pump, types.SimpleNamespace(proc=None), "A1", timeout=0.05, interval=0.01)
+        _await_owner_turn(oracle, mine, pump, types.SimpleNamespace(proc=None), "A1", timeout=0.05, interval=0.01)
     assert str(failure.value) == "A1: the received turn is not the owner's direct chat"
 
 
@@ -703,7 +810,7 @@ def scenario(e2e_clone, tmp_path_factory):
     require_lane(LANE_MOCK)
     _selector_selfcheck()  # the oracle itself, on hand-made wire bodies, before a server is booted for any scenario
     _ledger_selfcheck()  # the recording and the terminal classes, on hand-made POSTs, likewise
-    _owner_turn_selfcheck()  # a missing owner turn's failure line, on synthetic frames, likewise
+    _owner_turn_selfcheck(tmp_path_factory.mktemp("owner-turn"))  # a missing owner turn's failure line, likewise
     ran: dict[str, dict] = {}
 
     def run(name: str) -> dict:

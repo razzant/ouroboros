@@ -1070,7 +1070,7 @@ marks (`web/modules/status_mark.js`, the `.status-mark` recipe in `web/ui.css`):
 Project row, Ouroboros's card (Main's), Ouroboros's picture (on his card and where it opens the drawer), a room's status, a work-list row, a
 task card's chip, a question's head, a skill's job, a subagent map's token. A mark carries two facts in two
 channels, and nothing else draws a work's or a room's status dot, bar or ring (a
-status sentence's or a composer chip's dot is its tone, §4; a map's bead is a member drawn small, its mark's shape
+status sentence's or a composer chip's dot is its tone, §4; a map's bud is a member drawn small, its mark's shape
 and hue painted by `status_mark.js` and standing at rest too, §5).
 
 - **The shape says what the work does.** For projected work the server names it
@@ -1534,21 +1534,17 @@ preference when it opens and on every reconnect; there is no file watcher.
   row naming the refused selection, never a child's lifecycle. The root keeps primary title
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
-- **The subagent map** (design 6.2 "Loupe+"; `task_map.js`). A root's subagents stand on one map in its card: the
-  read member's ancestors on a trunk at the left (the earliest behind one `…` listing them where a token each does not
-  fit), the read team spread out with captions, distant teams as bead clusters with `+N`. A token is the executor's logo
-  with its state mark; its caption the name, the model its card names (`requested …` while only the request
-  does) and the settled spend, whole or absent; the read member's name and model keep their room first. The count row
-  counts the whole tree and its states; its `Team` capsule lists the read team, and the trunk's tokens lead back up. A
-  member's token only picks: the member is read under the map's thread in its own card, the one door to its Details,
-  Reviews, Reply and controls; every other member stays counted, hydrated and settled out of view. Only a gesture moves
-  the map: a pick (held where it was pressed, even at the live edge), the capsule, `+N`, or a quote, search row or work
-  reference landing on the innermost member. In the background states change in place; once the reader has picked, or
-  while the map lies above what they read, a newcomer takes a free bead, joins `+N` or marks its nearest drawn ancestor,
-  never growing the map above them; the untouched overview in view lays itself out again without motion. A fully
-  settled tree under a closed root waits behind its `N subagents` capsule, while the member the reader picked keeps the
-  map open through its ending and a running grandchild keeps its branch: the exception to "a state change never moves a
-  neighbour", named here.
+- **The subagent map** (`task_map.js`). Beside the root's words (below on narrow cards), thin curves link a team's centre token to at most four
+  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows the executor's logo, state mark,
+  name, status (omit a plain Done) and model (`req. …` for a request); a lead adds its team's buds and count; namesakes get numbers. `Team N`,
+  marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
+  direct members and `All` at a lead. It shows states, known settled spend, search from five members and Last/Top on long lists. Rows only select;
+  the card below holds that member's Details, Reviews, Reply and controls. The root keeps its own. The fork and door name helpers, telemetry counts
+  external runs the chip confirms. The named Projects glyph converts the root. A lead heads its fork; a leaf stays among siblings.
+  Back restores the list's query, scroll and focus, or focuses Team on a fold. Root and parent lead up. Only a gesture (a pick, the door, a quote,
+  search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A settled tree
+  under a closed root folds behind its door unless a pick holds it open; a working grandchild keeps its branch (the exception to "a state change
+  never moves a neighbour").
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
   an assigned route beside `Working`, or every settled run ok; it names the
@@ -1747,7 +1743,7 @@ outcome is a dot in its tone: Done and Done with warnings green, Stopped neutral
 Failed red). The word is the current episode's alone; the line says its reason, then
 what still runs beside it (subagents, external runs, review work beside a task that is not
 running, such as the review a Pause lets finish, a run nobody can confirm); a work card's chip says the same word with the same line
-beside it, and the sidebar's name says both. An outcome stays beside `Finalizing…`; `Paused` stays until Resume, its
+beside it (less what a mapped root's map and telemetry say, §5), and the sidebar's name says both. An outcome stays beside `Finalizing…`; `Paused` stays until Resume, its
 line saying who or what paused it (the owner's press with its time, Ouroboros, nobody when a press declared no one),
 the words the declaring press recorded following its head verbatim whoever declared it (`You paused it: …`); a park
 past its hard deadline says `Deadline expired` instead, even for work remaining after an answer, keeping that author,
@@ -2263,19 +2259,16 @@ the message that confirmed it started or told it, and his earlier Reply to a wor
 a host refusal are never linked. An ordinary quote keeps its routing and appearances; a linked row that lost its
 addressee is answered by its source room. The quote stays the exact row he pressed, with its own author; a row inside
 a card has its own Reply, and Resume, Pause and Stop… stay the card’s own.
-The host hands his words over at once, with no separate Main turn. A reading work takes them at its next step, a
-long step delays the answer; a queued work at its first drain; a sleeping work wakes unless a hold keeps it asleep.
-The work’s own helpers and open sessions hear them at once as any message to that work: a sleeping helper wakes, a
-session takes them live where its engine allows, else with its next continuation; only the work answers.
-Other work reading now in the source or the work’s room hears them as context only: no second answer, no wake, and
-nothing of them is carried to that work’s running helpers or sessions. A work not reading now (last drain closed, result settled,
-or a Stop, Pause, money pause or other hold keeps it) or unable to answer keeps that state, the room answers from
-what the work saved, and a Reply lifts none of them; a paused work finds the words as context later; a work that
-reads but cannot answer keeps them as a quiet context copy: its helpers hear them as context, its sessions get no
-frame. If a write began but its outcome is not confirmed, his message says it may not have arrived, no other turn
-answers in its place, and the work may still read and answer. A late quiz answer is not such a Reply. Answers stay
-in the room where he wrote, one row under his words, which also show in the work’s room. Neither is a copy, and
-neither folds away.
+The host hands over his words without a new turn: at the work's next step (a long step delays it), at a queued work's
+first drain, or by waking an unheld sleeper. Its helpers hear a message to their work and wake; sessions take it live
+where supported, else on continuation. Other roots do not wake or answer. A delivered Reply visible in their open
+Project reaches their helpers and sessions as room context, even during the root's unheld cold sleep.
+If the last drain closed, the work ended, is held or cannot answer, the source room answers from saved facts. In a
+Project its observers' trees hear the saved Reply as room context too. Main and uncertain writes get no tree carriage
+for observers. Reply lifts no hold: a paused addressee finds the words later; one that reads but cannot answer shares
+its quiet copy with helpers only. An unconfirmed write is marked; only that work may still answer. A late quiz answer
+is separate. The answer stays beneath the Reply where written; the Reply also appears in the work's room
+by the room rule. Each is one row and neither folds away.
 Saved bubbles offer Reply beside Copy and in the row menu; work cards and the rows inside them use the
 menu. Reply on a question card quotes the question in the composer. Only the card's own field and buttons submit a decision.
 On an older card the menu opens at once; it gains the saved question's Reply and message actions when its address (and any missing question text) arrives, without moving focus from another command.
@@ -2853,10 +2846,10 @@ roots and direct turns the same card: a coined name or narration headline
 (`Task activity` when finished without either; untitled while Working), status,
 host-attested Stop, and server-gated `Turn into project` (`convertible_to_project`) on unbound convertible Main roots. A naming refusal
 explains why and leaves the card and button for explicit retry. Bound turns route
-later rows like `move_to_project`. The foot
-holds metadata and one action row: Turn into project, Resume, Stop…, one
-primary (Reply is the row menu’s); on a root they share one band, the row right,
-wrapping whole (owner 30.10, B). Nested children stay inside their root, carry
+later rows like `move_to_project`. The foot holds metadata and one action row:
+`Team N` when present, Turn into project, Resume, Stop…, one primary (Reply in the row menu). On a root the row wraps whole at right
+(owner 30.10, B); beside a fork it starts below the facts, and over an open map on a card under 29rem `Team N` ends the
+model's row, the rest the telemetry's. Nested children stay inside their root, carry
 no root control, and convert with it. Attention-only blocks and workless non-Done endings have
 status and wait controls but no title or conversion until the first work row
 adds one.
@@ -2921,7 +2914,7 @@ line per card; per-route spend is in Details).
 
 The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
 executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
-while the model fact before it names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
+while the model fact names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
 under Done the block's own rows name them) and running narration's `updated` (in a root's head).
 One positive task-local tool-call count joins that line and remains after Done
 (owner 22.10, A). Subagents are not aggregated. Rounds (usable solve responses)
@@ -2929,9 +2922,8 @@ and known zero calls stay in Details, making no work or footer row; missing
 counts stay absent. Session nanny counts appear only in `Supervision` (footer and
 Details), apart from unreported executor counts. Portals keep one count. Model provenance, origin and a finished card's update time stay in Details; work a place started adds one meta line under a root's or Main portal's name: the place unless the name is it, what called it in its connector's declared words, and who (owner 16.11, 1). A root's Details add `Spent on` and `Ran on`, its read-time cost breakdown by purpose and by the route that
 served the rows: each line in the card's money words beside the model calls, sessions and tokens the ledger
-recorded, a part it did not record absent; the main line keeps its one amount (owner 02.09). Money
-there is ONE line whose wording carries its openness and never renders an
-unknown as a number: `$0.00` only where priced rows evidenced that zero,
+recorded, omitting unrecorded parts. The one amount (owner 02.09) stands on the meta line, in Details beside its explanation while a fork or
+Team list is open; its wording never prices an unknown: `$0.00` only where priced rows evidenced that zero,
 `up to $1.20` while the tracked subtotal is inexact, `Tracked: $1.20` when part
 of the same scope has no price (`Tracked: up to $1.20` when that subtotal is
 inexact too), `Cost pending` while accounting is open without a tracked amount,
@@ -3262,7 +3254,7 @@ instead, and let the status text carry the claim.
 
 ## 7. Onboarding density
 
-Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn, with a note of what was read at its address and at the key's last check, then the risk and the admission in effect. An identified server keeps the note of its program and shows no box, a public address shows neither, and where Ollama was seen, or its version is too old, the note says so (with the version to update to) and that nothing is sent until the key's own server identifies itself: no consent is asked there. Box and note speak for the address shown: another typed clears the box and labels the note as not about it. Test checks the draft as shown, saves none of it and says in the server's words what it was refused for (a warning, as for a pass on a server that named no program). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A key whose last check found Ollama, or named no program at an address where Ollama was seen, asks on its page how long the model stays loaded after a reply: a select that starts at the server's own setting, its line saying what Ollama does by default and that a longer time keeps the model's memory in use. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
+Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn. Only Settings notes the dated address and key observations, risk and admission. A named program needs no consent; a public address shows neither note nor box. A fresh check withholds its request for old Ollama (give the minimum version) or no identity where Ollama was seen; consent lifts neither. Typing another address clears the box and says saved facts do not apply. Test checks the draft, saves no draft or readiness and reports its own result with any server reason (a withheld request or a pass on an unnamed server warns). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A key whose last check found Ollama, or named no program at an address where Ollama was seen, asks on its page how long the model stays loaded after a reply: a select that starts at the server's own setting, its line saying what Ollama does by default and that a longer time keeps the model's memory in use. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
 Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no

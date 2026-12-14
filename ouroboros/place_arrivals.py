@@ -82,7 +82,7 @@ class SourceProjection(dict):
 def project_source(record):
     """Project a deferred source pointer without mutating the accepted source bytes: an arrival's from its dedup
     record, and a context recorded in the row itself (``chat_chain.ROW_CONTEXT``) as the row's exact address."""
-    body = dialogue_store.decode(record["body"])
+    body = dialogue_store.decode(dialogue_store.body_text(record))
     if body.get("type") == "place_arrival" and "dispatch_input" in record.keys():
         extra = json.loads(record["dispatch_input"] or "{}")
         source = extra.get("place_context_source_ref") if isinstance(extra, dict) else None

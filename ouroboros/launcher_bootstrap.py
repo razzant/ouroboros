@@ -197,9 +197,11 @@ def checkout_sha(repo_dir: pathlib.Path) -> str:
     from ouroboros.platform_layer import merge_hidden_kwargs
 
     try:
-        shown = subprocess.run([selected_git(), "rev-parse", "HEAD"], **merge_hidden_kwargs(
-            {"cwd": str(repo_dir), "capture_output": True, "text": True, "encoding": "utf-8", "check": False,
-             **({"env": host_environment()} if sys.platform == "linux" else {})}))
+        shown = _capture_git(
+            subprocess.run, [selected_git(), "rev-parse", "HEAD"], machine_stdout=True,
+            **merge_hidden_kwargs({"cwd": str(repo_dir), "check": False,
+                                   **({"env": host_environment()} if sys.platform == "linux" else {})}),
+        )
     except OSError:
         return ""
     return shown.stdout.strip() if shown.returncode == 0 else ""
@@ -438,19 +440,50 @@ def _repo_manifest_matches(repo_dir: pathlib.Path, bundle_manifest: dict[str, An
     return all(str(installed.get(key) or "") == str(bundle_manifest.get(key) or "") for key in tracked_keys)
 
 
-def _run_git(context: BootstrapContext, args: list[str], *, cwd: pathlib.Path, check: bool = True) -> Any:
-    return context.hidden_run(
+def _git_text(stream: bytes | str | None, *, errors: str = "backslashreplace") -> str | None:
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors).replace("\r\n", "\n").replace("\r", "\n")
+    return stream
+
+
+def _capture_git(run: Callable[..., Any], command: list[str], *, machine_stdout: bool = False, **kwargs: Any) -> Any:
+    """Capture bytes before Windows' pipe readers can lose them to a locale decode (#5396).
+
+    Only successful machine stdout is strict; diagnostics must not mask a Git failure.
+    Keep the runner's check behavior and the former text-mode newline normalization.
+    """
+    try:
+        result = run(command, capture_output=True, **kwargs)
+    except subprocess.CalledProcessError as exc:
+        exc.stdout, exc.stderr = _git_text(exc.stdout), _git_text(exc.stderr)
+        raise
+    if isinstance(getattr(result, "stdout", None), bytes):
+        result.stdout = _git_text(result.stdout, errors="strict" if machine_stdout and not result.returncode
+                                  else "backslashreplace")
+    if isinstance(getattr(result, "stderr", None), bytes):
+        result.stderr = _git_text(result.stderr)
+    return result
+
+
+def _run_git(context: BootstrapContext, args: list[str], *, cwd: pathlib.Path, check: bool = True,
+             machine_stdout: bool = False) -> Any:
+    return _capture_git(context.hidden_run,
         [selected_git(), *args[1:]] if args[:1] == ["git"] else args,  # the chosen executable, never a cwd's git.exe
         cwd=str(cwd),
         check=check,
-        capture_output=True,
-        text=True,
+        machine_stdout=machine_stdout,
     )
 
 
 def _remote_url(context: BootstrapContext, repo_dir: pathlib.Path, remote_name: str) -> str:
-    result = _run_git(context, ["git", "remote", "get-url", remote_name], cwd=repo_dir, check=False)
-    return str(getattr(result, "stdout", "") or "").strip()
+    result = _run_git(context, ["git", "remote", "get-url", remote_name], cwd=repo_dir, check=False, machine_stdout=True)
+    return str(getattr(result, "stdout", "") or "").strip() if result.returncode == 0 else ""
+
+
+def _remote_names(context: BootstrapContext, repo_dir: pathlib.Path) -> set[str]:
+    result = _run_git(context, ["git", "remote"], cwd=repo_dir, check=False, machine_stdout=True)
+    lines = str(getattr(result, "stdout", "") or "").splitlines() if result.returncode == 0 else ()
+    return {line.strip() for line in lines if line.strip()}
 
 
 def _sha256_file(path: pathlib.Path) -> str:
@@ -515,7 +548,7 @@ def _configure_managed_clone(context: BootstrapContext, repo_dir: pathlib.Path, 
             f"Embedded managed repo bundle does not contain manifest source_sha {source_sha}."
         )
     _run_git(context, ["git", "checkout", "-B", local_branch, source_sha], cwd=repo_dir)
-    head = _run_git(context, ["git", "rev-parse", "HEAD"], cwd=repo_dir)
+    head = _run_git(context, ["git", "rev-parse", "HEAD"], cwd=repo_dir, machine_stdout=True)
     head_sha = str(getattr(head, "stdout", "") or "").strip()
     if head_sha != source_sha:
         raise RuntimeError(
@@ -526,10 +559,7 @@ def _configure_managed_clone(context: BootstrapContext, repo_dir: pathlib.Path, 
         if head_sha:
             _run_git(context, ["git", "branch", "-f", local_stable_branch, head_sha], cwd=repo_dir)
 
-    origin = _run_git(context, ["git", "remote"], cwd=repo_dir, check=False)
-    existing_remotes = {
-        line.strip() for line in str(getattr(origin, "stdout", "") or "").splitlines() if line.strip()
-    }
+    existing_remotes = _remote_names(context, repo_dir)
     if "origin" in existing_remotes:
         _run_git(context, ["git", "remote", "remove", "origin"], cwd=repo_dir, check=False)
     if remote_name in existing_remotes:
@@ -547,10 +577,7 @@ def _ensure_managed_remote(context: BootstrapContext, repo_dir: pathlib.Path, ma
     remote_name = manifest["managed_remote_name"]
     remote_url = manifest["managed_remote_url"]
 
-    remotes = _run_git(context, ["git", "remote"], cwd=repo_dir, check=False)
-    existing_remotes = {
-        line.strip() for line in str(getattr(remotes, "stdout", "") or "").splitlines() if line.strip()
-    }
+    existing_remotes = _remote_names(context, repo_dir)
     if remote_url:
         if remote_name in existing_remotes:
             _run_git(context, ["git", "remote", "set-url", remote_name, remote_url], cwd=repo_dir)
@@ -1053,10 +1080,12 @@ def source_launcher_importable(context: BootstrapContext, *, desktop: bool, pyth
     if require_macos_entry:
         code += ("\nif getattr(launcher, 'MACOS_SOURCE_ENTRY_PROTOCOL', None) != 1:\n"
                  "    raise SystemExit('Source launcher does not support macOS source entry protocol 1')\n")
-    env = embedded_python_env(context.data_dir, {**os.environ, "PYTHONPATH": str(context.repo_dir)})
+    env = embedded_python_env(context.data_dir, {**os.environ, "PYTHONPATH": str(context.repo_dir),
+                                                 "PYTHONIOENCODING": "utf-8:backslashreplace"})
     try:
         result = context.hidden_run([python or context.embedded_python, "-c", code], cwd=str(context.repo_dir),
-                                    env=env, capture_output=True, text=True, timeout=30)
+                                    env=env, capture_output=True, text=True, encoding="utf-8",
+                                    errors="backslashreplace", timeout=30)
         if result.returncode == 0:
             return True
         reason = _pip_output_tail(result)

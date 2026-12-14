@@ -89,7 +89,7 @@ def test_a_page_read_in_one_step_holds_the_rows_and_order_a_plain_select_returns
     assert len(every) == 1_206 and every[-3].dispatch == "pending" and type(every[-1].row).__name__ == "SourceProjection"
     assert list(ds.iter_rows(tmp_path, "chat")) == every  # three pages of 500
     assert list(ds.iter_rows(tmp_path, "chat", lower=seqs[10], upper=seqs[700], batch=97)) == every[10:700]
-    assert ds.rows_between(tmp_path, "chat", seqs[3], seqs[900]) == every[3:900]
+    assert list(ds.iter_rows(tmp_path, "chat", lower=seqs[3], upper=seqs[900])) == every[3:900]
     assert ds.rows_after(tmp_path, "chat", seqs[5], limit=600) == every[6:606]
     assert ds.rows_at(tmp_path, "chat", seqs[::2] + [seqs[-1] + 10**6]) == {row.seq: row for row in every[::2]}
     for (keys, newest), expected in probes.items():
@@ -322,18 +322,25 @@ def test_the_room_seeding_hands_its_root_back_full_with_its_rows_whether_it_retu
     assert handed_back(tmp_path / "cut") == (2, sorted(appended)) and len(appended) == 30 and unflushed == [0, 0]
 
 
-def test_room_candidates_are_the_rooms_own_rows_its_tasks_and_its_origins(tmp_path):
+# Room 100's probe as the room rule's candidates take it (``chat_chain.room_keys``): its chat, each bound task by
+# task, parent and root id, and the owner rows a binding names by origin.
+_ROOM_100 = [("chat_id", 100), *((column, "t-bound") for column in ("task_id", "parent_task_id", "root_task_id")),
+             ("origin", "1:origin-1")]
+
+
+def test_a_rooms_probe_is_its_own_rows_its_tasks_and_its_origins(tmp_path):
     _room_fixture(tmp_path, 3)
-    page = ds.room_candidates(tmp_path, "chat", 100, tasks=["t-bound"], origins=["1:origin-1"], limit=10)
+    page = ds.probe_rows(tmp_path, "chat", _ROOM_100, limit=10)
     texts = [row.row["text"] for row in page]
     assert texts[:3] == ["started", "child row", "task row"] and len(page) == 10 and texts[3] == "own 19"
-    older = ds.room_candidates(tmp_path, "chat", 100, before=page[-1].seq, limit=10)
+    older = ds.probe_rows(tmp_path, "chat", [("chat_id", 100)], before=page[-1].seq, limit=10)
     assert [row.row["text"] for row in older] == [f"own {n}" for n in range(12, 2, -1)]
     assert not any("foreign" in row.row["text"] for row in page + older)
     assert [row.row["text"] for row in ds.task_rows(tmp_path, ["t-bound"], stream="chat")] == ["task row", "child row"]
-    main = ds.main_candidates(tmp_path, "chat", exclude_chats={100, 1000, 1001, 1002}, limit=5)
+    main = ds.probe_rows(tmp_path, "chat", chat_chain.main_chat_probes(ds.rooms(tmp_path), {100, 1000, 1001, 1002}),
+                         limit=5)
     assert [row.row["text"] for row in main] == ["started", "owner", "child row", "task row"]
-    replay = ds.rows_between(tmp_path, "chat", page[-1].seq, page[0].seq + 1)
+    replay = list(ds.iter_rows(tmp_path, "chat", lower=page[-1].seq, upper=page[0].seq + 1))
     assert [row.seq for row in replay] == sorted(row.seq for row in replay) and {row.seq for row in page} < {row.seq for row in replay}
     assert [row.row["text"] for row in ds.rows_after(tmp_path, "chat", page[0].seq, limit=2)] == ["foreign 0-0", "foreign 0-1"]
     assert ds.newest(tmp_path, "chat", limit=1)[0].row["text"] == "foreign 2-39"
@@ -362,9 +369,10 @@ def _metered(monkeypatch):
 
 
 @pytest.mark.parametrize("read", [
-    lambda root: ds.room_candidates(root, "chat", 100, tasks=["t-bound"], origins=["1:origin-1"], limit=20),
+    lambda root: ds.probe_rows(root, "chat", _ROOM_100, limit=20),
     lambda root: ds.accepted_row(root, 1, "origin-1"),
-    lambda root: ds.main_candidates(root, "chat", exclude_chats=range(1000, 1030), limit=20),
+    lambda root: ds.probe_rows(root, "chat", chat_chain.main_chat_probes(
+        ds.rooms(root), set(range(1000, 1030))), limit=20),  # Main's page beside 30 Projects
 ])
 def test_a_room_page_costs_the_same_with_one_and_thirty_other_rooms(tmp_path, monkeypatch, read):
     results = {}

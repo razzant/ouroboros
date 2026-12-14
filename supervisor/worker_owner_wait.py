@@ -66,6 +66,17 @@ def waiting_on_owner(meta: dict, task_attempt: int) -> bool:
             and (bool(wait.get("source_ref")) if pending else wait.get("state") == "waiting"))
 
 
+def child_resume_dispatch_matches(meta: dict, phase: str) -> bool:
+    """The grantless app-stop door needs the issuing dispatch, not an active warm park.
+
+    The warm-return producer keeps its ``resumed`` receipt on the running row.
+    """
+    wait = meta.get("owner_wait")
+    return bool(phase and phase == meta.get("phase_generation")
+                and (not wait or isinstance(wait, dict) and wait.get("state") == "resumed")
+                and not waiting_on_owner(meta, meta.get("attempt", 1)))
+
+
 def _park_clock(meta: dict, wait: dict, pending: dict) -> tuple[bool, Any, Any]:
     """Validate this worker's closed total and actual open interval; missing is not zero."""
     cold = (meta["task"].get("_budget_pause_resume") or {}).get("sleep_exclusion_since")

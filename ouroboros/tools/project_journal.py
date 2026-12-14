@@ -658,8 +658,8 @@ def _read_focus_source(ctx: ToolContext, source: Dict[str, Any]) -> Tuple[Option
     Returns ``(text, "")`` when the reader answered, else ``("", reason)``.  The
     call runs under the caller's own authority (the same scope checks the
     reader applies to the model), so a focus cannot retain what its author
-    could not read.  A typed refusal or a snapshot mismatch is NOT evidence:
-    the focus is refused instead of pointing at nothing.
+    could not read.  A typed refusal, a snapshot mismatch or a failed history
+    read is NOT evidence: the focus is refused instead of pointing at nothing.
     """
     reader = str(source.get("reader") or "")
     args = {key: item for key, item in source.items() if key != "reader"}

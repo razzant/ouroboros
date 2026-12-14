@@ -58,6 +58,15 @@ def _accept_task_contract(ctx: Any) -> Dict[str, Any]:
     return out
 
 
+def _comparison_exhibit(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Only a newly recorded comparison cause changes the indexed exhibit's shape."""
+    from ouroboros._outcome_receipts import receipt_comparison_cause
+
+    if cause := receipt_comparison_cause(receipt):
+        return {"comparison_cause": cause, "returncode": receipt.get("returncode"), "expected_match": "bytes_equal"}
+    return {}
+
+
 def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
     """Compact first-class projection of the host-attested verify_and_record receipts — the
     reviewer should see at a glance whether the agent's OWN checks were green or RED (esp. a
@@ -69,6 +78,7 @@ def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
         receipt_disclosed_reconciliation_key,
         receipt_expected_whitespace_normalized,
         receipt_identity_projection,
+        receipt_inconclusive_facts,
         unreconciled_failed,
         unreconciled_masked,
     )
@@ -90,6 +100,7 @@ def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
 
     _reds = unreconciled_failed(valid)
     _red = _reds[-1] if _reds else None
+    red_comparison = _comparison_exhibit(_red) if _red else {}
     _latest_identity = _identity(latest)
     # Canonicalize the RAW set first, render and bound it second — always that order.
     # Truncation is lossy, so de-duplicating the RENDERED strings (as
@@ -119,6 +130,8 @@ def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
         # Same shared projection, so the red's identity is rendered exactly as the
         # ledger renders it. Absent when there is no unreconciled red.
         **({"unreconciled_red_identity": _identity(_red)} if _red else {}),
+        **({"unreconciled_red_comparison": red_comparison} if red_comparison else {}),
+        **({"unreconciled_red_check_unconfirmed": True} if _red and _red.get("check_unconfirmed") is True else {}),
         # DISCLOSED: at least one receipt is governed by canonical TEXT (the check
         # command, or the observed path set) rather than a criterion_id, so a
         # cosmetically different green re-run does not clear it. Judge the substance,
@@ -148,14 +161,17 @@ def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
         # missing from EITHER side is silently dropped, so both carry them.
         # Present only when the latest receipt has them: `latest_duration_ms`
         # (check process lifetime), `latest_signal` (POSIX signal name of a
-        # killed check — a 9ms SIGKILL is not an ordinary red), and
+        # killed check — a 9ms SIGKILL is not an ordinary red), `latest_timed_out`
+        # (only true: the wait expired and no comparison ran) and
         # `latest_resolved_runtime` (the substituted physical executable;
         # absent = the recorded check argv ran as written), bounded like the rest.
         **({"latest_duration_ms": latest.get("duration_ms")} if latest.get("duration_ms") is not None else {}),
         **({"latest_signal": str(latest.get("signal") or "")} if latest.get("signal") else {}),
+        **({"latest_timed_out": True} if latest.get("timed_out") is True else {}),
         **({"latest_resolved_runtime": _accept_cap(str(latest.get("resolved_runtime") or ""), 300)} if latest.get("resolved_runtime") else {}),
         **({"latest_memory_oom": latest.get("memory_oom")} if isinstance(latest.get("memory_oom"), dict) else {}),
         "latest_expected_match": str(latest.get("expected_match") or ""),
+        **{f"latest_{key}": value for key, value in receipt_inconclusive_facts(latest).items()},
         "latest_summary": _accept_cap(str(latest.get("summary") or ""), 2000),
         # C: aggregate the after-only artifact-lifecycle flag across ALL receipts (a deleted
         # deliverable is interesting even if a later receipt passed clean). Flag-only — the
@@ -199,13 +215,19 @@ def _accept_verification_summary(receipts: list) -> Dict[str, Any]:
 def _accept_receipt_exhibits(receipts: list) -> list:
     """Canonical indexed receipt exhibits: one compact host-attested row per receipt
     under its global index (``verification_receipts[i]``), so a reader cites a receipt
-    the view actually carries, with its status visible."""
+    the view actually carries, with its status visible. ``timed_out: true`` records
+    an expired wait with no comparison. It does not confirm process exit.
+    Stop now and legacy timeout receipts omit the marker, so its absence does not
+    establish a normal return."""
     from ouroboros._outcome_receipts import receipt_identity_projection
 
     return [{
         "ref": f"verification_receipts[{idx}]",
         "status": str(r.get("status") or ""),
         "matched": r.get("matched") if "matched" in r else None,
+        **({"timed_out": True} if r.get("timed_out") is True else {}),
+        **({"check_unconfirmed": True} if r.get("check_unconfirmed") is True else {}),
+        **_comparison_exhibit(r),
         "contract_kind": str(r.get("contract_kind") or ""),
         "criterion_source": str(r.get("criterion_source") or ""),
         "provenance": "host_attested",

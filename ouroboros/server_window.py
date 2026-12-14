@@ -540,12 +540,15 @@ def read_ollama_window(target, requested):
     """Statement for the next load in explicit mode, or the actual model's loaded buffer in Auto."""
     import httpx
     from ouroboros.llm_ollama import OllamaProgramChanged, OllamaRouteUnsettledError, _client_options, _drive, _load_window, _metadata_reader
+    from ouroboros.llm_ollama_policy import note_planned_window
     from ouroboros.utils import transport_no_proxy
 
     try:
         with httpx.Client(**_client_options(target, transport_no_proxy(), READ_TIMEOUT_SEC)) as client:
             selected, loaded = _drive(_load_window(target, requested, sizing_only=True), _metadata_reader(client, target))
-            return selected if requested else loaded
+        if requested and not target.get("settings_test"):
+            target["ollama_plan_baseline"] = note_planned_window(target, requested, selected)
+        return selected if requested else loaded
     except OllamaProgramChanged:
         raise
     except OllamaRouteUnsettledError as error:

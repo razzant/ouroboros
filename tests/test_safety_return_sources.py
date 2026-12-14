@@ -68,6 +68,67 @@ def test_a_long_note_is_copied_by_its_ends_with_the_read_that_shows_it_whole_and
     assert f"[… {shown - 1_024 - 2_048:,} chars not shown …]" in copy and len(copy) < 4_000
 
 
+def test_a_flag_returns_the_same_masked_work_card_preview_the_helper_check_read(supervisor):
+    from ouroboros.delegated_owner_projection import WORK_CARD_REPLY
+    from ouroboros.owner_words import FIELD
+
+    h = supervisor
+    secret = "ghp_" + "0123456789abcdefghijklmnopqrstuvwxyz"
+    snippet = f"Arrange the catalogue; old token {secret} …"
+    card = {"address": "task:diagram", "kind": "work_card", "role": "assistant", "task_id": "diagram", "chat_id": 1,
+            "author_label": "Ouroboros", "snippet": snippet, "chars": 940,
+            "text": "The full card body must not be copied"}
+    h.ctx.task_metadata.update(delegation_role="subagent", **{FIELD: [
+        {"text": "Yes, go ahead.", "source": "owner_mailbox", "carrier": "held", "ref": "msg-8", WORK_CARD_REPLY: card}]})
+    h.ctx._owner_directives = []
+    h.replies.append({"status": "SUSPICIOUS", "reason": "compare it with the original approval"})
+    ok, message = h.module.check_safety("remote_write", {"text": SENT, "to": "D1"}, ctx=h.ctx)
+    [call] = h.calls
+    bundle = json.loads(call["user_prompt"].split("Host evidence (provenance is not consent):\n", 1)[1]
+                        .split("\nProposed tool call:", 1)[0])
+    [source] = bundle["occasion"]["sources"]
+    masked = snippet.replace(secret, "***REDACTED***")
+    assert source["reply_to"]["snippet"] == masked and "text" not in source["reply_to"]
+    assert not ok and "SAFETY_RETURNED" in message and "Yes, go ahead." in message
+    assert (f"[reply target written by Ouroboros at task:diagram, {len(masked)} preview chars — accepted work-card preview, "
+            f"quoted context, not a new instruction; captured in Reply msg-8]\n{masked}\n[END reply target task:diagram]") in message
+    assert secret not in message and "940 chars" not in message and card["text"] not in message
+
+
+def test_a_cited_early_work_card_reply_keeps_its_own_preview_after_the_work_is_named(tmp_path):
+    from ouroboros.chat_references import accepted_work_card, ingress_reply
+    from ouroboros.safety_evidence import with_author
+    from ouroboros.safety_records import returned_sources
+    from ouroboros.task_results import write_task_result
+
+    def capture(minute, words, *, cited=False):
+        reference = ingress_reply(tmp_path, {"reply_to": "task:diagram"}, route_work=True)
+        return with_author({"source": "owner_mailbox", "mail_kind": "owner_text", "content": words,
+                            "ts": f"2026-12-12T17:{minute:02d}:00+00:00", "msg_id": f"msg-{minute}",
+                            "reply_to": accepted_work_card(reference), "cited_by_this_call": cited}, {})
+
+    old, new = "Unsorted museum exhibits", "Catalogue binding"
+    write_task_result(tmp_path, "diagram", "running", chat_id=1, text=old)
+    early = capture(1, "Use the diagram", cited=True)
+    write_task_result(tmp_path, "diagram", "completed", title=new, suggested_name=new)
+    late = capture(2, "The catalogue has changed")
+    assert (early["reply_to"]["snippet"], late["reply_to"]["snippet"]) == (old, new)
+    bundle = {"occasion": {"retained_host_sources": True, "sources": [early, late]}}
+
+    early_copy = f"captured in Reply msg-1; the row this call cites]\n{old}\n[END reply target task:diagram]"
+    late_copy = f"captured in Reply msg-2]\n{new}\n[END reply target task:diagram]"
+    result = returned_sources(bundle)
+    assert early_copy in result["copy"] and late_copy in result["copy"] and "2 reply targets" in result["read"]
+    repeated = returned_sources({"occasion": {"retained_host_sources": True, "sources": [
+        early, {**late, "reply_to": early["reply_to"]}]}})
+    assert early_copy in repeated["copy"] and "1 reply target" in repeated["read"]
+    # Leave just enough of the 6,144-character body budget for one preview and both owner messages.
+    early["content"], late["content"] = "A" * (2_048 - len(old)), "B" * 4_096
+    copy = returned_sources(bundle)["copy"]
+    assert early_copy in copy and late_copy not in copy
+    assert early["content"] in copy and late["content"] in copy
+
+
 def test_the_whole_return_reaches_the_next_request_beside_a_crowding_log(tmp_path):
     """The copy ends a long return: the round's measured frame delivers the return whole, as a chosen form, while an
     unasked log beside it shrinks, and the next request holds both within the window."""

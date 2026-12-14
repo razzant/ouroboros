@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.4
+version: 0.9.5
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -348,13 +348,13 @@ Acting in a named application (`app=`):
   the local front recheck or before the guest's own front probe. A refusal
   returns `status: stopped` with the host's reason. A confirmed switch keeps
   its receipt. The remaining chords stay unsent. Stop can arrive between
-  a check and its command. A hold includes the release, and a drag stays whole. On a sequence that stopped, `dispatched`
-  is the fact for the step that failed (`steps_done` counts the steps that ran
-  before it; a step whose remote call did not answer is `null`, and the note
-  says so, never "not sent"). A tool's registered budget covers one
-  input's worst case (`type_text` 180 s, the other inputs 90 s, `move` and
-  `mouse_up` 60 s), not a long
-  sequence: when the host's budget ends a call, no receipt comes back.
+  a check and its command. A hold includes the release, and a drag stays whole.
+  On a sequence that stopped, `dispatched` describes the attempted or refused
+  step; `steps_done` counts the earlier completed steps. A lost reply leaves
+  dispatch unknown (`null`) unless a complete refusal proves that step was not
+  sent (`false`). A tool's registered budget covers one input's worst case
+  (`type_text` 180 s, the other inputs 90 s, `move` and `mouse_up` 60 s), not a
+  long sequence: when the host's budget ends a call, no receipt comes back.
 - `move` and `mouse_up` never change which application is in front: a drag
   must end where it started.
 - Keyboard focus follows the switch and stays there, as if the owner had
@@ -400,17 +400,11 @@ Input receipts (the same contract on every backend):
   ran and reported success. It proves dispatch, not that the screen changed or
   that the task's goal was met; the host's task result review reads it as
   work the task produced.
-- Beside it an input receipt carries the place, each field where it is known
-  (a refusal carries `target`, `reason` and the front it read, no
-  `dispatched`: nothing ran): `delivered_to` (the
-  application or window in front when the input was dispatched: app, pid,
-  bundle id or class, window id and title where the backend knows them;
-  `"unknown"` when no reader answered), `dispatched` (whether the input helper
-  ran at all: `false` for a refused combo, a failed clipboard write or a
-  Command shortcut its program refused before posting anything, `true` for any
-  other helper that ran, whatever it reported, `null` with `transport_failed`
-  when a remote call did not answer, so whether it ran is unknown), `front_before` (only when the
-  tool switched applications first), `front_after` (who was in front when the tool
+- An input receipt carries place facts where known: `delivered_to` (the
+  application or window in front when input was dispatched: app, pid, bundle
+  id or class, window id and title where the backend knows them; `"unknown"`
+  when no reader answered), `front_before` (the earlier front when switching),
+  `front_after` (who was in front when the tool
   read again after the input: present when that is another place than
   `delivered_to` (another window where the backend knows windows, else another
   application) or when `delivered_to` is unknown; an observation, not proof
@@ -425,22 +419,23 @@ Input receipts (the same contract on every backend):
   otherwise it is `true` when another place was read in front before and the
   target afterwards, and `false` when the target was already in front or was not
   read in front after the switch), `helper_stderr` when the input helper printed anything, and one
-  `note` saying what this tool observed and did not observe (a dispatched input:
-  no UI change; a withheld one: "not sent"; a lost remote answer: unknown).
-- An input whose helper did not report success (non-zero exit, timeout) is
-  `ok: false` without the input's mark; it carries `front_at_dispatch` instead
-  of `delivered_to`, because whether anything reached the screen is unknown.
-  An input that was never dispatched (a refused combo, the clipboard write
-  before a paste failed: `reason: clipboard_failed`) says "not sent" in its
-  note and carries `dispatched: false`. A `via=paste` receipt says whether the
-  clipboard was replaced where that stage answered (a lost or cut-short reply
-  says nothing about it: absence means unknown), also when the paste chord
-  after it failed; a
-  completed clipboard write is an observed effect of its own and keeps the
-  mark (`clipboard_done`), as a switch does (`activation_done`). The fields a
-  receipt carries follow what happened: a refusal has `target`, `reason` and
-  who is in front; a failed helper has `front_at_dispatch`; a dispatched input
-  has `delivered_to`.
+  `note` saying what the tool observed. A front observation never proves the
+  focused element took the input.
+- `dispatched: false` says the input was not sent: for example a refused combo,
+  target check, deadline, failed clipboard write, helper that could not start,
+  or helper's explicit refusal before posting a key, text or paste chord. The
+  refusal names its reason and, if observed, `front`, not `delivered_to`.
+  `dispatched: true` says the attempt ran, not that it succeeded. An incomplete
+  result is `ok: false` and names `front_at_dispatch` when observed. A lost reply
+  has `transport_failed: true` and `dispatched: null` unless a complete refusal
+  establishes that no input went out. For a stopped key sequence, the receipt
+  names the last attempted or refused step's dispatch and retains earlier steps.
+- A cut reply can still carry complete evidence: posted counts or a chord the
+  helper reported, a verified switch (`activation_done`) and a finished clipboard
+  write (`clipboard_done`, `clipboard_replaced: true`). These effects survive
+  failure independently. No clipboard evidence means its state is unknown; a
+  failed write says `clipboard_failed` and no chord was sent. An unknown outcome
+  is not safe to repeat. Observe the target again before deciding what to send.
 - On a local or SSH Mac, the input program (`input_events.js`) and the paste
   chord program check before posting anything whether the process may post
   input events (`CGPreflightPostEventAccess`, prompt-free; the grant first) and
@@ -454,8 +449,8 @@ Input receipts (the same contract on every backend):
   window the owner switched to meanwhile gets no key, and the receipt names who
   received the first key, or who was in front when it was refused, as read then); either refusal posts
   nothing, warns on stderr and exits 0. Such receipts are `ok: false` with
-  `reason: permission_denied` / `untypable_characters`, no input mark and, for
-  the input and Command chord programs, `dispatched: false` (a completed
+  `reason: permission_denied` / `untypable_characters` / `layout_unread`, no
+  input mark and `dispatched: false` (a completed
   clipboard write or switch before it keeps its own, `clipboard_done` /
   `activation_done`); the error names what was not sent (the input, a shortcut,
   the paste chord). Every refusal for a missing grant carries one structured field
@@ -484,7 +479,7 @@ Input receipts (the same contract on every backend):
   no key of the active layout gives, sent on a neutral key with only their
   Unicode string; an application that ignores an event's string (some remote
   desktop clients, virtual machines, games) drops exactly those, so use
-  `via=paste` there. Every input program receipt says how many events it
+  `via=paste` there. A report from the input program says how many events it
   `posted`: one that posted nothing (an empty text) carries no input mark, and
   one that stopped part-way (its own deadline, a failed post) keeps the mark
   with the counts of what went out. The receipt's `cmd` shows the operations as
@@ -493,9 +488,11 @@ Input receipts (the same contract on every backend):
   the mark (`activation_done`): the front changed, which is an observed effect.
   An unconfirmed switch (`activated: null`) carries no mark.
 - An input of several steps that fails after earlier steps succeeded returns
-  `ok: false` with `steps_done` and keeps the mark. A failed or timed-out first
-  step, a refusal, reads, `wait` and `remote_exec` carry no input mark (a
-  switch or clipboard write that completed before keeps its own). A helper the
+  `ok: false` with `steps_done` and keeps their mark. If the interrupted step's
+  own SSH probe named the front, `front_at_dispatch` names it separately from
+  the first step. Later steps did not start. A refusal, read, `wait` or
+  `remote_exec` carries no input mark (an earlier switch or clipboard write
+  keeps its own). A helper the
   OS could not start (`helper_not_launched`) never ran: `dispatched: false`. `activate_app`
   carries the mark only for a confirmed switch (`activated: true`); a target
   already in front (`false`) or an unconfirmed switch (`null`) has none.
@@ -622,26 +619,31 @@ Backend matrix (honest limitations):
   Russian layout, emoji, accents), on the key that gives the character when
   the layout has one (a dead key never is: such a character goes on the
   neutral key with its string); a line break (`\n`, `\r` or CRLF) is Return.
-  The receipt says how (see "Input receipts"). The program's own deadline and
-  the helper's timeout are what the call has left of type_text's 180 s after
-  the switch to `app=`, less 10 s for the receipt, so a long text cut short
-  answers with `chars_sent` rather than the host's timeout. The skill's own
+  Direct typing uses the original call's first 170 s, including target selection
+  and switch, and leaves 10 s of the 180 s host timeout for startup overhead and
+  the receipt. After targeting, the text program gets its own size-based budget
+  within the remaining time. Optional front reads cannot spend the receipt
+  reserve. `typing_budget_exhausted` means no typing helper started; a verified
+  switch stays reported. The skill's own
   POSIX commands reach an SSH Mac as UTF-8 bytes on ssh's stdin (`ssh -T`),
   read whole and run by `/bin/sh` whatever the account's shell (tcsh
   included). A `remote_exec` script is ssh's argument, for the account's own
   shell, while the host can start it so (Windows: the quoted command line up
   to 32,767 UTF-16 units; elsewhere an argument up to 128 KiB); a longer one
   goes on stdin, is read whole and then run by the account's own shell, not as
-  a login, with its stdin closed, so it keeps its shell's syntax.
+  a login, with its stdin closed, so it keeps its shell's syntax. That shell
+  still receives one `-c` argument: scripts that exceed the remote Mac's
+  argument-plus-environment limit fail with the system's error. No remote file
+  is created to work around it.
   `key(cmd+v)` sends only the shortcut, without changing the clipboard.
   `type_text` with `via=paste` writes the clipboard (`pbcopy`, given
   UTF-8 and told so whatever locale the process inherited, as over SSH) and
   pastes with Command and the key that gives `v` under Command in the active
   keyboard layout, with exactly the Command flag (an `osascript` JavaScript
   program, the same over SSH, posting under the same grant), after the target
-  was verified in front (a refusal leaves the clipboard alone; the receipt says
-  whether the clipboard was replaced, also when the paste chord after it
-  failed); use it for long text or an application that ignores typed strings.
+  was verified in front. A target refusal leaves the clipboard alone; a paste
+  chord refusal can come after the write and the receipt keeps that effect. Use
+  paste for long text or an application that ignores typed strings.
   Neither the layout's typed
   `v` nor a fixed US key is that key everywhere (measured on an AppKit Edit
   menu: Russian – PC, Dvorak – QWERTY ⌘, Dvorak); a layout with none
@@ -724,27 +726,32 @@ Backend matrix (honest limitations):
   is no longer in front. `app=` is resolved from the Mac's `lsappinfo list`
   (name, bundle id, `pid:<n>`; nothing is launched) and activated by pid
   through System Events (only the integer pid enters the remote command, never
-  the name), verified by polling `lsappinfo front` up to `wait_ms`. Over SSH,
-  once the target is read in front after the switch, `activated` follows the
-  front read before it whatever the System Events reply was, and the local rule
-  that a refused, failed or unread reply withholds input even with the target in
-  front does not apply. An input
-  the selected input helper cannot express is refused before any switch; a transport failure
-  after a switch still reports the switch; an ssh call that ended without the
-  wrapper's completion marker (a refused connection, a channel broken after
-  the input may have run: `ssh_failed`) leaves the outcome unknown
-  (`dispatched: null`, `transport_failed`; a clipboard marker that did come
-  back is kept as a fact), never "not sent". An ssh that exits 0 while the
+  the name), verified by polling `lsappinfo front` up to `wait_ms`. A completed
+  SSH call can verify the target even if remote System Events failed, unlike the
+  local path. If SSH times out, fails or the client is killed, complete front
+  observations and any proven switch survive (`activation_outcome_unknown`),
+  but any requested input is withheld. Standalone `activate_app` reports the
+  switch and fronts without an input-dispatch field. The typing budget leaves 8 s for
+  SSH connection setup and 3 s for the front reads and reply; a slower
+  connection or stalled read can still cut the answer. A cut reply
+  (`transport_failed`, generally `ssh_failed`) keeps complete reports
+  from either stream, before shortening the displayed diagnostics: front,
+  clipboard write, or input the helper reported posting. It leaves the rest
+  unknown (`dispatched: null` unless a complete refusal establishes that nothing
+  was sent). A cut layout lookup never starts the key sequence, even if the
+  interrupted reply contained a positive lookup. An ssh that exits 0 while the
   remote shell printed none of the wrapper's lines ran no script (ssh gave it
   no stdin, as `StdinNull yes` for that host does): `remote_script_not_run`,
   `dispatched: false`. The programs' stderr is read the same
   way as locally, and the wheel, the middle button and `hold_key` work as locally. `type_text` with `via=paste` writes the Mac's clipboard
   (`pbcopy`, told the text is UTF-8 whatever locale ssh forwarded) and pastes
   with the same chord program through the Mac's own `osascript` in the same
-  ssh call, and the receipt says whether the clipboard stage completed (a
-  failed write sends nothing: `clipboard_failed`, `dispatched: false`).
-  `window_list` lists applications and the frontmost one (no window
-  titles over SSH); a listing that failed or named nothing is `apps_unread`,
+  ssh call. A failed write reports `clipboard_failed` and sends no chord; a
+  missing clipboard marker does not show which stage ran. SSH paste refuses
+  embedded NUL (`clipboard_nul`) or unpaired Unicode surrogates
+  (`clipboard_invalid_utf8`) before switching or connecting. `window_list` and
+  targeting read one application inventory protocol on either SSH stream (no
+  window titles over SSH); a failed listing is `apps_unread`,
   an unread front says `front_unread`. The remote Mac must have
   Screen Recording, Accessibility (input events, for the process the SSH session
   runs as) and (for activation) Automation grants configured by the owner;

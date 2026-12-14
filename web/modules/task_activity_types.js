@@ -9,7 +9,9 @@
  * @property {"pass"|"fail"} status  // the durable receipt's verdict
  * @property {string} contract_kind  // visible_verifier | explicit_command | explicit_metric | artifact_observation
  * @property {string} expected_match  // substring | exact | exact_line | json_equals | bytes_equal
- * @property {boolean=} matched  // present only where a comparison was evaluated (never on timeout)
+ * @property {boolean=} matched  // only when evaluated
+ * @property {true=} check_unconfirmed  // executor did not attest the primary check's completion
+ * @property {"timeout"|"not_started"|"unconfirmed"=} comparison_cause  // separate bytes_equal step without a verdict
  * @property {boolean=} paths_named  // a failed artifact observation had at least one named path
  * @property {string} check  // the receipt's check rendering, bounded for transport
  * @property {string=} check_rendering

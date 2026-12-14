@@ -519,8 +519,9 @@
    work cards, finished ones too, and its own card in Settings) trays and capsules are opaque lighter steps of that voice under opaque readable ink,
    and the tones and status bodies take those steps, so a word keeps its contrast at rest, hover and press. A custom
    property resolves where it is declared, so the aliases :root computed (the legacy muted ink, the card bodies, the
-   crimson word, the failure word) are restated here. Inside the owner's voice its links, focus and quiet words take
-   the owner's readable blue. A light document keeps every inherited value. */
+   floating capsule of Back and the search field, the crimson word, the failure word) are restated here. Inside the
+   owner's voice its links, focus and quiet words take the owner's readable blue. A light document keeps every
+   inherited value. */
 :root:not([data-theme="light"]) :is(.chat-bubble.assistant, .chat-live-card, .settings-voice) {
     --text-primary: #fcf9f9;
     --assistant-text: var(--text-primary);
@@ -531,6 +532,8 @@
     --surface-capsule: #8f263a;
     --surface-capsule-hover: #9e3044;
     --surface-tray: #832336;
+    --chip-float: var(--surface-capsule);
+    --chip-float-hover: var(--surface-capsule-hover);
     --status-neutral-bg: var(--surface-capsule);
     --status-neutral-fg: var(--text-secondary);
     --tone-quiet-hover: var(--surface-capsule);

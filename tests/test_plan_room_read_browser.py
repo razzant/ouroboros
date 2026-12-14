@@ -32,7 +32,8 @@ import pytest
 
 from ouroboros import dialogue_store
 from ouroboros.configured_subagents import SUBAGENTS_SETTING
-from tests.test_batch4_owner_controls_browser import _reply, _user_text, _wait
+from tests._owner_controls_model import _reply
+from tests.test_batch4_owner_controls_browser import _user_text, _wait
 from tests.ui_console_errors import PageErrors
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)

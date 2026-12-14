@@ -29,6 +29,12 @@ def _mapping(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def reader_dispatch(ctx) -> dict | None:
+    """The actual carrier copy for this reader, never a reconstructed phase or a queue hint."""
+    task = getattr(getattr(ctx, "model_wait_context", None), "task", None)
+    return task if isinstance(task, dict) and task.get("id") == getattr(ctx, "task_id", None) else None
+
+
 def execution_owner(task) -> dict:
     """The recorded owner of the attempt a task dict or a tool context describes; ``{}`` when none."""
     if isinstance(task, dict):

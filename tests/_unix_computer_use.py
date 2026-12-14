@@ -53,6 +53,9 @@ def helper_op(argv: list[str]) -> list[str]:
 
 
 CHORD_POSTED = "paste chord: Command + key code 9 (v under Command in com.apple.keylayout.ABC)\n"
+NAMED_CHORD_POSTED = "Command chord: Command + key code 5 (g under Command in com.apple.keylayout.ABC)\n"
+
+
 def ran(command: str, stdout: str = "") -> str:
     """What an SSH Mac answers when the skill's input wrapper ran: its two place lines around the program's own output
     (unread fronts here). A reply without them is a script that never reached the remote shell."""

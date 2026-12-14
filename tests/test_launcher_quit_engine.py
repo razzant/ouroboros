@@ -10,6 +10,7 @@ holder/rename witness is ``scripts/claudexor_quit_witness.py``.
 """
 import atexit
 import io
+import json
 import logging
 import os
 import signal
@@ -927,7 +928,7 @@ class _Captured(Exception):
 
 
 @pytest.fixture
-def close_body(native_guard, monkeypatch, tmp_path):
+def close_body(native_guard, monkeypatch, tmp_path, request):
     """main()'s real desktop close body, captured at its server wait, with no native effects."""
     import launcher
     from ouroboros import launcher_background as background
@@ -964,9 +965,10 @@ def close_body(native_guard, monkeypatch, tmp_path):
         "check_git": lambda: True, "bootstrap_repo": lambda: True, "launcher_sources_changed": lambda *a, **kw: False,
         "_prepare_first_run_settings": lambda: ({}, False), "_requested_server_port": lambda: 0,
         "_await_server_ready": captured, "stop_agent": lambda: events.append("stop agent") or True,
-        "_kill_orphaned_children": lambda: events.append("reap orphans"),
     }.items():
         monkeypatch.setattr(launcher, name, value)
+    if not getattr(request, "param", False):
+        monkeypatch.setattr(launcher, "_kill_orphaned_children", lambda: events.append("reap orphans"))
     with pytest.raises(_Captured):
         launcher.main([])
     monkeypatch.setattr(launcher.threading, "Thread", _THREAD)  # the closer thread exit_launcher starts
@@ -995,12 +997,66 @@ def test_the_desktop_close_body_ends_the_engine_after_starters_and_before_the_lo
     assert _closed(events) == ["stop agent", "reap orphans", "engine stop", "release lock", ("exit", 0)]
 
 
-def test_panic_during_the_server_stop_owns_the_exit_without_an_engine_quit(close_body, monkeypatch):
+@pytest.mark.parametrize("close_body", [True], indirect=True)
+@pytest.mark.parametrize(("door", "keep", "engine", "reason"), [
+    pytest.param("close", "true", [], "stopped_window_close", id="stopped-kept"),
+    pytest.param("close", "", ["engine stop"], "stopped_window_close", id="stopped-close"),
+    pytest.param("quit", "true", ["engine stop"], "stopped_window_close", id="stopped-quit"),
+    pytest.param("quit", "true", ["engine stop"], "renderer_recovery_close", id="retry-explicit-quit"),
+])
+def test_stopped_window_teardown_signals_only_proven_companions(close_body, tmp_path, monkeypatch, door, keep,
+                                                              engine, reason):
+    import launcher
+    from ouroboros import launcher_background, platform_layer, process_custody
+    from ouroboros.launcher_startup_failure import CrashFuse
+
+    background, events = close_body
+    if reason == "renderer_recovery_close":
+        assert not background.stopped  # the server may still retry: its fuse did not trip
+        background.renderer.failed = True
+    else:
+        background.stopped = CrashFuse.status
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    # Both the recorded PID and the old listening port may now belong to someone else.
+    # Only the match on a pinned recipient authorizes a stop request, never its listed port.
+    companions = {name: {"pid": pid, "skill_name": "skill", "name": name, "ports": [8123 + pid]}
+                  for name, pid in [("own", 41), ("other", 42)]}
+    (state / "extension_companions.json").write_text(json.dumps(companions))
+    rows = {(pid, f"companion:skill:{name}"): {"pid": pid}
+            for name, pid in [("own", 41), ("other", 42)]}
+    target = object()
+    monkeypatch.setattr(launcher, "_data_root", lambda: tmp_path)
+    monkeypatch.setattr(launcher_background, "keep_running_choice", lambda: keep)
+    monkeypatch.setattr(launcher, "_cleanup_recorded_server_process",
+                        lambda reason, *, bounded: events.append((reason, bounded)) or [])
+    child = SimpleNamespace(pid=67, kill=lambda: events.append("captured child stop"))
+    monkeypatch.setattr("multiprocessing.active_children", lambda: [child])
+    monkeypatch.setattr(process_custody, "_limited_ledger_rows", lambda root: rows)
+    monkeypatch.setattr(process_custody, "process_fingerprint_matches",
+                        lambda row, *, require_measured: require_measured and row["pid"] == 41)
+    monkeypatch.setattr(process_custody, "pid_is_alive", lambda _pid: True)
+    monkeypatch.setattr(platform_layer, "capture_process_stop_target", lambda pid: (events.append(("pin", pid)), target)[1])
+    monkeypatch.setattr(platform_layer, "request_process_tree_kill",
+                        lambda pin: events.append(("request", pin)) or {"requested": True})
+    # native_guard rejects raw PID/port kills, even if the finalizer catches its error.
+    if door == "close":
+        assert background.window_closed() is False
+    else:
+        background.request_quit()
+    assert _closed(events) == ["stop agent", (reason, True), ("pin", 41), ("request", target), "captured child stop",
+                               *engine, "release lock", ("exit", 0)]
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_panic_during_the_server_stop_owns_the_exit_without_an_engine_quit(close_body, monkeypatch, stopped):
     """An owner's Quit marked, then Panic accepted while ``stop_agent`` runs: Panic owns persistence and the exit,
     so the body starts no engine Quit, never releases the PID lock and never exits 0 over it."""
     import launcher
 
     background, events = close_body
+    if stopped:
+        background.stopped = launcher.CrashFuse.status
     monkeypatch.setattr(launcher, "stop_agent", lambda: background.panic.set() or events.append("stop agent"))
     background.owner_exit.set()  # what exit_launcher(owner=True) marks before it starts this body
     background._close()

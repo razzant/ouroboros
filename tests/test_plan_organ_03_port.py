@@ -106,7 +106,7 @@ def test_cold_collection_reads_a_delegated_seat_attach_only_and_names_a_dead_api
     barrier = _install(harness, _Barrier(harness.drive, pending={"s1", "s2"}, row_extra={"s1": {"pending_invocation_id": "inv-s1"}}))
     observed = []
 
-    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None):
+    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None):
         observed.append((operation_id, controller_known))
         return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", operation_id=operation_id,
                                  operation_state="late_settled",
@@ -192,7 +192,7 @@ def test_a_v2_wave_still_owed_at_upgrade_reaches_the_author_as_history_without_w
     before = json.dumps(read_result(harness.drive, "task-1")["plan_review_state"], sort_keys=True)
     finished = {"text": ""}
 
-    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None):  # attach-only
+    def observe(root, request, slot, row, operation_id, *, controller_known=True, usage_ctx=None, lookup_only=None):  # attach-only
         if not finished["text"]:
             return _frozen_actor(row, slot), review_operation.DEFERRED  # still running
         return ReviewActorRecord(slot_id=slot.slot_id, model=slot.model, status="ok", raw_text=finished["text"],

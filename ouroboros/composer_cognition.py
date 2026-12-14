@@ -815,6 +815,7 @@ def ensure_project_processing_migrated(drive_root: Any, raw_settings: Mapping[st
 
 def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path, *,
                                saved: Mapping[str, Any] | None = None,
+                               tier_chosen: bool = False,
                                data_dir: Any = None) -> None:
     """Settings-write prologue; the caller already owns the settings file lock. A write leaving each document key
     Main's cognition reads as ``saved`` holds it cannot move it, whatever the environment supplies: no registry read."""
@@ -842,7 +843,13 @@ def preserve_project_cognition(settings: Mapping[str, Any], settings_path: Path,
                     pending_recorded = True
                 except Exception:
                     pending_recorded = False
-                if not pending_recorded and isinstance(settings, dict):
+                # If the rooms still need this seed, only a write that made no conflicting choice can put it back.
+                if not pending_recorded and isinstance(settings, dict) and PROCESSING_PREFERENCE_KEY not in settings:
+                    if tier_chosen:
+                        from ouroboros.settings_integrity import SettingsPublicationRefused
+                        raise SettingsPublicationRefused("room_tier_unrecorded", (  # the client says "Not saved"
+                            "Projects still need the old processing tier. Repair state/migrations.json before "
+                            "changing tiers. You can save other settings now."))
                     settings[PROCESSING_PREFERENCE_KEY] = legacy
             log.warning("Deferred retired global processing room migration during settings write: %s", exc)
 

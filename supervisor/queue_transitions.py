@@ -395,7 +395,7 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
         from supervisor.task_admission import working_resume_refusal
 
         try:
-            basis = working_resume_refusal(member, q.DRIVE_ROOT)
+            basis = working_resume_refusal(member, q.DRIVE_ROOT, explain_handoff=True)
         except (OSError, ValueError, TypeError, KeyError):
             log.warning("Saved work Resume evidence unavailable for %s", member.get("id"), exc_info=True)
             basis = "resume_evidence_unavailable"

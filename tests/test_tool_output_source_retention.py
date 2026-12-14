@@ -656,11 +656,12 @@ def test_an_executor_cmp_note_is_masked_whole_before_its_cut(registry, tmp_path,
 
     cmp_out = "x" * 390 + TOKEN + " differ: byte 1, line 1"  # the token crosses the note's 400-character cut
     monkeypatch.setattr(verify, "_bytes_equal_confinement_block", lambda *_a, **_k: "")
-    monkeypatch.setattr(workspace_executor, "execute", lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=cmp_out, stderr=""))
-    matched, detail = verify._compare_files_bytes_equal(registry._ctx, ["a.bin", "b.bin"], tmp_path, use_executor=True)
+    result = workspace_executor.ExecutorResult(1, stdout=cmp_out, operation_outcome="completed")
+    monkeypatch.setattr(workspace_executor, "execute", lambda *_a, **_k: result)
+    matched, detail, cause = verify._compare_files_bytes_equal(registry._ctx, ["a.bin", "b.bin"], tmp_path, use_executor=True)
     shown = masked_process_text(detail)  # the caller's one masked text for the note, the metadata and the receipt
     # Masked whole first: a prefix the cut leaves is never shorter than the token shape, so no fragment survives it.
-    assert matched is False and "x" * 390 in shown and TOKEN[:8] not in shown and TOKEN[:8] not in detail
+    assert matched is False and cause is None and "x" * 390 in shown and TOKEN[:8] not in shown and TOKEN[:8] not in detail
 
 
 def test_a_withheld_reader_keeps_the_source_and_says_why_it_is_not_offered(registry, monkeypatch):
@@ -678,11 +679,56 @@ def test_a_raw_json_line_break_keeps_the_receipt_one_readable_row(registry, tmp_
     out = "a" * 4_100 + "\u2028" + TAIL_LINE + "\u2029\x85"  # long, so unstripped; JSON writes these raw, splitlines splits
     _finished(monkeypatch, stdout=out, code=0)
     _run(registry, tmp_path, "verify_and_record", {"contract_kind": "explicit_command", "check": ["true"]})
-    receipts = _receipts(registry)  # read_receipts drops a row a raw separator splits
+    receipts = _receipts(registry)  # the summary folds the raw separators; the source below keeps them
     assert len(receipts) == 1 and receipts[0]["status"] == "pass" and f"\n{TAIL_LINE}\n" in receipts[0]["summary"]
     assert not set("\u2028\u2029\x85") & set(receipts[0]["summary"])
     source = {**receipts[0]["output_source"], "kind": "task_source"}
     assert artifacts.read_actor_source_bytes(registry._ctx.drive_root, registry._ctx.task_id, source).decode() == out
+
+
+def test_a_raw_separator_in_expected_keeps_every_row_and_only_the_same_argv_clears_its_timeout(registry, monkeypatch):
+    """``expected`` is stored as sent, so JSON writes its U+2028, U+2029 and U+0085 raw inside the row. The reader ends
+    a row at LF alone. Check A times out, then another check B passes: both rows are read, their keys differ, and A stays
+    red with one pass recorded after it. The later pass of A clears it."""
+    import subprocess
+
+    from ouroboros._outcome_receipts import receipt_identity, red_check_fact, unreconciled_failed
+    from ouroboros.outcome_receipt_store import verification_receipts_path
+    from ouroboros.tools import shell
+
+    def check(word):
+        expected = f"{word}\u2028and\u2029so\x85done"
+        return expected, {"contract_kind": "explicit_command", "check": ["printf", word], "expected": expected}
+
+    (expected_a, args_a), (expected_b, args_b) = check("ok"), check("yes")
+
+    def timed_out(cmd, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", timed_out)
+    registry.execute("verify_and_record", args_a)
+    _finished(monkeypatch, stdout=expected_b + "\n", code=0)
+    registry.execute("verify_and_record", args_b)
+    raw = verification_receipts_path(registry._ctx.drive_root, registry._ctx.task_id).read_bytes()
+    rows = raw.split(b"\n")
+    assert raw.count(b"\n") == 2 and rows[-1] == b""  # two physical rows, each ended by its own LF
+    assert expected_a.encode() in rows[0] and expected_b.encode() in rows[1]  # each separator stays raw in its row
+    assert len(raw.decode("utf-8").splitlines()) == 8  # what the old split made of them: eight fragments, no row
+    timeout, passed_b = _receipts(registry)
+    assert (timeout["status"], timeout["timed_out"], timeout["matched"], timeout["expected"]) == ("fail", True, None, expected_a)
+    assert (passed_b["status"], passed_b["matched"], passed_b["expected"]) == ("pass", True, expected_b)
+    assert "timed_out" not in passed_b
+    assert receipt_identity(timeout)[0] == receipt_identity(passed_b)[0] == "check"
+    assert receipt_identity(timeout) != receipt_identity(passed_b)  # another argv: its pass clears nothing of A
+    red = red_check_fact([timeout, passed_b])
+    assert unreconciled_failed([timeout, passed_b]) == [timeout]
+    assert (red["timed_out"], red["passed_after"], red["more"], red["check"]) == (True, 1, 0, timeout["check"])
+    _finished(monkeypatch, stdout=expected_a + "\n", code=0)
+    registry.execute("verify_and_record", args_a)
+    receipts = _receipts(registry)
+    assert [row["status"] for row in receipts] == ["fail", "pass", "pass"]
+    assert receipt_identity(receipts[2]) == receipt_identity(timeout)
+    assert unreconciled_failed(receipts) == [] and red_check_fact(receipts) is None
 
 
 def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(registry, tmp_path, monkeypatch):

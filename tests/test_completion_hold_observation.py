@@ -751,6 +751,68 @@ def test_the_finish_door_returns_an_unexamined_result_and_a_red_last_check_once_
         objective.get("verification_red") or {}), "the task row keeps the fact, the receipt keeps the command"
 
 
+@pytest.mark.parametrize("case", ["unknown-primary", "confirmed-red", "cmp-timeout"])
+def test_finish_distinguishes_unknown_primary_from_check_verdict(turn, monkeypatch, case):
+    import subprocess
+
+    from ouroboros.outcomes import apply_receipt_absent_flag, derive_loop_outcome
+    from ouroboros.workspace_executor import ExecutorResult
+
+    seen = []
+
+    def execute(_ctx, cmd, _cwd, timeout, **_kwargs):
+        seen.append(cmd[0])
+        if cmd[0] == "cmp":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return ExecutorResult(int(case == "confirmed-red"), "example output: check_unconfirmed=true",
+                              operation_outcome="unknown" if case == "unknown-primary" else "completed")
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr("ouroboros.tools.shell._executor_can_run_cwd", lambda *_a, **_k: True)
+    monkeypatch.setattr("ouroboros.workspace_executor.execute", execute)
+    (turn.root / "mirror.md").write_text("Report", encoding="utf-8")
+    unexamined = case == "unknown-primary"
+    match = ({"expected_match": "bytes_equal", "artifact_paths": ["report.md", "mirror.md"]}
+             if case != "confirmed-red" else {})
+    script = [write_round(), act("verify_and_record", contract_kind="explicit_command", check=["fixture-check"], **match),
+              act("verify_and_record", contract_kind="artifact_observation", artifact_paths=["report.md"]), finish("Answer")]
+    if unexamined:
+        script.append(finish("Answer"))
+    text, usage, trace = turn.run(script)
+    assert text == "Answer"
+    assert seen == (["fixture-check", "cmp", "sh", "sh"] if case == "cmp-timeout" else ["fixture-check"])
+    assert [row["subreason"] for row in holds(turn.root)] == (["pre_delivery_notice"] if unexamined else [])
+    command = next(row for row in trace["tool_calls"] if row["tool"] == "verify_and_record")
+    assert command["is_error"] is False
+    fact = command["tool_result_meta"]["verification"]
+    assert fact["status"] == "fail" and (fact.get("check_unconfirmed") is True) is unexamined
+    outcome = derive_loop_outcome(text, usage, trace)
+    apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
+    failed, observed = trace["verification_receipts"]
+    assert (observed["status"], observed["paths"]) == ("observed", ["report.md"])
+    assert failed["returncode"] == {"unknown-primary": None, "confirmed-red": 1, "cmp-timeout": 0}[case]
+    assert fact.get("comparison_cause") == failed.get("comparison_cause") == ("timeout" if case == "cmp-timeout" else None)
+    objective = outcome["outcome_axes"]["objective"]
+    assert ("receipt_absent" in objective["warnings"]) is unexamined
+    assert objective["verification_red"]["passed_after"] == 1
+    if unexamined:
+        reminder = next(row["content"] for row in turn.calls[-1]
+                        if str(row.get("content") or "").startswith("[SYSTEM REMINDER]"))
+        assert "no confirmed check run" in reminder and "check completion not confirmed" in reminder
+        assert "path set(s) confirmed to exist" in reminder
+
+
+def test_finish_counts_old_check_rows_without_an_explicit_unconfirmed_fact():
+    from ouroboros.outcomes import result_unexamined
+
+    write = {"tool": "write_file", "status": "ok", "args": {"path": "report.md"}}
+    row = {"tool": "verify_and_record", "args": {"contract_kind": "explicit_command"}, "is_error": False}
+    assert not result_unexamined({"tool_calls": [write, row]})  # legacy row without typed metadata
+    for value in (False, "true"):
+        row["tool_result_meta"] = {"verification": {"status": "fail", "check_unconfirmed": value}}
+        assert not result_unexamined({"tool_calls": [write, row]})
+
+
 @pytest.mark.parametrize("case", ["found", "changed", "command_between", "scratch_between", "red_check"])
 def test_after_a_passed_check_registering_bytes_found_unchanged_is_no_change(tmp_path, monkeypatch, case):
     """Owner 29.11 (Q10 = A), through the real loop: after a passed check, a command that registers a file it found and
@@ -952,7 +1014,7 @@ def test_a_zero_refused_result_review_does_not_count_as_an_examination(turn, mon
     assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [
         ("finalization_nudge", "pre_delivery_notice")], "the finish door warned again"
     reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
-    assert "no recorded check or result review followed the last tracked change" in reminders[0], "the pre-delivery notice itself"
+    assert "no confirmed check run or result review followed the last tracked change" in reminders[0], "the pre-delivery notice itself"
     outcome = derive_loop_outcome(text, usage, trace)
     apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
     assert "receipt_absent" in (outcome["outcome_axes"]["objective"].get("warnings") or []), "the record keeps the fact"
@@ -1006,7 +1068,7 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     if mode == "auto_without_review_tool":
         tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    assert notice.startswith("Before delivery: no recorded check or result review followed the last tracked change.")
+    assert notice.startswith("Before delivery: no confirmed check run or result review followed the last tracked change.")
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
     assert "run a discriminating check (verify_and_record)" in notice and "deliver your complete answer now citing" in notice

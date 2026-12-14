@@ -387,14 +387,19 @@ def test_the_seal_lookup_chunks_its_variables(tmp_path):
     assert gap == "" and found == {(1, "f" * 64): "page-x"}
 
 
-def test_a_store_error_reads_like_the_old_readers_sentence(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arguments", [{}, {"words": ["match"]}], ids=["history", "words"])
+def test_a_failed_store_open_is_an_error_in_either_reader(tmp_path, monkeypatch, arguments):
+    from ouroboros.tools.registry import ToolRegistry
+
     _say(tmp_path, "2026-11-01T10:00:00Z", "match")
 
     def broken(*_args, **_kwargs):
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(ds, "stream_end", broken)
-    assert _read(tmp_path, words=["match"]) == "(error reading history: disk I/O error)"
+    result = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path).execute_result("chat_history", arguments)
+    assert (result.status, result.code) == ("error", "TOOL_ERROR")
+    assert result.meta["operation_outcome"] == "completed_no_effect" and "disk I/O error" in result.text
 
 
 def test_the_structured_result_is_what_the_text_renders(tmp_path):

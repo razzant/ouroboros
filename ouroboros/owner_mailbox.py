@@ -11,6 +11,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 _MAILBOX_DIR = "memory/owner_mailbox"
+PROJECT_REPLY_CONTEXT = "project_reply_context"  # only the observer root's confirmed, visible Project copy
 
 # Typed mailbox entry kinds. KIND_OWNER_TEXT entries are injected verbatim as
 # owner dialogue; control kinds carry supervisor->worker protocol signals and
@@ -128,9 +129,11 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
     it, settles a repeat of the same letter (True, nothing appended), decided here under the lock before ``admit``."""
     from ouroboros.task_custody import task_mail_lock
-    reminder = (entry.get("work_attention") or {}).get("kind") == "deadline_expired"  # stays once after its drain too
-    once = once or reminder
-    with task_mail_lock(drive_root, task_id) as locked:
+    attention = (entry.get("work_attention") or {}).get("kind")
+    once = once or attention in {"deadline_expired", "child_resume_refused"}
+    # A late Resume notice retries independently of the admission job whose outcome it describes.
+    lock_options = {"timeout_sec": 0} if attention == "child_resume_refused" else {}
+    with task_mail_lock(drive_root, task_id, **lock_options) as locked:
         if locked and (entry.get("provenance") == "place_event" or once) and (_holds(path, entry["msg_id"]) or (
                 once and _holds(_ack_path(drive_root, task_id), entry["msg_id"]))):
             return True
@@ -218,15 +221,17 @@ def passive_mail(entry: dict) -> bool:
 
 def member_carriage(fact: dict) -> Optional[tuple]:
     """How a row its holder keeps under carriage ``fact`` reaches the holder's tree: ``(went_to, passive fact)``, or
-    None when it stays with the holder. Another work's context (``context_only``) stays. A row its source room
-    answered (``handled_by_source_room``) goes down as passive context: it wakes no one and owes nothing. Any other
-    row keeps its standing, my human's direct Reply the holder answers (``work_reply``) among them: it went to this
-    work, so its tree hears it as any row that reached the work, while only the holder owes the answer."""
+    None when it stays with the holder. A new ``PROJECT_REPLY_CONTEXT`` copy stays quiet at the observer but goes
+    down as ordinary room context, naming the other work or the source room's routing. Other ``context_only`` copies
+    stay local. The unavailable addressee's own copy stays passive down its tree; a direct Reply goes down as addressed."""
+    went = str(fact.get("went_to") or "")
     if fact.get("context_only") is True:
+        if fact.get(PROJECT_REPLY_CONTEXT) is True and went and not fact.get("delivery_unconfirmed"):
+            return went, {}
         return None
     if fact.get("handled_by_source_room") is True:
-        return str(fact.get("went_to") or ""), {"handled_by_source_room": True}
-    return str(fact.get("went_to") or ""), {}
+        return went, {"handled_by_source_room": True}
+    return went, {}
 
 
 def passive_carriage(ctx: Any) -> dict:
@@ -553,7 +558,6 @@ def write_task_message(
 
     require_owned_root(drive_root)
     path = _mailbox_path(drive_root, task_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "msg_id": msg_id or uuid.uuid4().hex,
         "ts": utc_now_iso(),

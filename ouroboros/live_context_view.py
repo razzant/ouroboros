@@ -730,21 +730,23 @@ def delivered_call_tool_results(host, rows):
 
 
 def fallback_call_tool_results(host, rows, schemas):
-    from ouroboros.tool_result_delivery import reader_text, render_result_view
+    from ouroboros.tool_result_delivery import reader_text, render_result_view, source_reader
     saved = getattr(host, '_tool_delivery_fallbacks', {})
-    reader_available = any(schema.get('function', {}).get('name') == 'read_file' for schema in schemas)
+    reader = any(schema.get('function', {}).get('name') == 'read_file' for schema in schemas) and source_reader(host.ctx)
     replacements = {}
     for row in rows:
-        if row.get('tool_call_id') not in saved or not reader_available and host.state.get('serving_policy'):
-            continue  # the serving connection without a reader for the omitted middle takes the whole
+        if row.get('tool_call_id') not in saved:
+            continue
         result, view = saved[row['tool_call_id']]
         allocation = view['result_source_view']
         start, end = allocation['omitted_ranges'][0]
         full = reader_text(result['result'])
-        text, _ = render_result_view(full, head_chars=start, tail_chars=len(full)-end,
+        text, cut = render_result_view(full, head_chars=start, tail_chars=len(full)-end,
             tool_name=result['fn_name'], source_ref=view['result_source_ref'],
-            facts=allocation['facts'], delivery=allocation.get('delivery'), reader_available=reader_available)
-        replacements[row['tool_call_id']] = _call_tool_row(result, {**view, 'result':text}, reader_available=reader_available)
+            facts=allocation['facts'], delivery=allocation.get('delivery'), reader_available=reader)
+        if not cut or host.state.get('serving_policy') and not cut.get('read_omitted'):
+            continue  # the serving connection without a reader for this exact middle takes the whole
+        replacements[row['tool_call_id']] = _call_tool_row(result, {**view, 'result':text}, reader_available=bool(reader))
     if not replacements:
         return None
     candidate = [copy.deepcopy(replacements.get(row.get('tool_call_id'), row)) for row in rows]

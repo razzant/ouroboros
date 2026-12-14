@@ -693,8 +693,9 @@ def test_a_receipted_seat_goes_whatever_its_second_capture_could_not_save(tmp_pa
     if obstacle == "container_busy":
         seed = "source_handles/context_checkpoints/other.bin"
         tss.put_source(root, TASK, seed, b"another readable source", category="context_checkpoints", source_id="seed")
-        with monkeypatch.context() as short_wait, contextlib.closing(tss.iter_source_chunks(root, TASK, seed)) as reader:
-            short_wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)
+        from ouroboros import store
+
+        with store.acquisition_budget(0.1), contextlib.closing(tss.iter_source_chunks(root, TASK, seed)) as reader:
             assert next(reader) == b"another readable source"
             finish()
         saved = {"calibration": False, "summary": False}

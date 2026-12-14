@@ -124,46 +124,65 @@ def _code_line(text: str, at: int, start: int) -> bool:
 # reasoning tags (any case).
 _OPEN = r"<tool_call>\s*(?=\{|<function=)"
 _LINE = r"(?<![^\r\n]) {0,3}"  # a line's start (``LINE_END``) and what may stand before a fence's marker
-_TOKEN = re.compile(_LINE + r"(?P<mark>`{3,}|~{3,})(?P<rest>[^\r\n]*)|" + _OPEN + r"|(?i:</?(?:think|reasoning)>)")
+_FENCE_MARK = re.compile(_LINE + r"(?P<mark>`{3,}|~{3,})")
+_TOKEN = re.compile(_FENCE_MARK.pattern + r"(?P<rest>[^\r\n]*)|" + _OPEN + r"|(?i:</?(?:think|reasoning)>)")
 _CALL = re.compile(_OPEN)
-_XML_END = re.compile(r"</function>(?=\s*</tool_call>)|</tool_call>")  # an XML block's end, or what breaks one off
-_XML_EDGE = re.compile(_XML_END.pattern + "|" + _OPEN)
+# The XML block's grammar (``_xml_block``): its name and parameter keys as ``llm._parse_tool_call_block`` reads them.
+_XML_NAME = re.compile(r"<function=[^>\s]+>")
+_XML_PART = re.compile(r"\s*(?:<parameter=[^>\s]+>|(</function>)\s*</tool_call>)")
+_XML_VALUE_TOKEN = re.compile(r"(?P<close></parameter>)|" + _OPEN)
+_XML_EDGE = re.compile(r"</tool_call>|" + _OPEN)  # a broken block cannot borrow a later call's close
 _THOUGHT_END = re.compile("</think>", re.IGNORECASE)
 _JSON_PUNCT = re.compile(r'["\\<{}\[\]\x00-\x1f]')
 _WS = re.compile(r"\s*")
 _TICKS = re.compile("`+")
 
 
+class _Frame(NamedTuple):
+    body_end: Optional[int]  # None for a broken block, including one with an outer close
+    end: int  # after the outer close, or where the scan can resume
+    closed: bool
+    overlaps: Optional[int] = None  # a competing OPEN before this XML value had its own end
+    has_xml_parameters: bool = False  # a whole XML frame that read at least one parameter to its own end
+
+
 class _Item(NamedTuple):
     kind: str  # ``call`` (a whole Envelope), ``broken`` (an OPEN without one) or a think/reasoning tag, lower case
     start: int
     end: int
+    frame: Optional[_Frame] = None
 
 
-def _json_end(s: str, i: int) -> Tuple[Optional[int], int]:
-    """``(end, end)`` of the balanced JSON value that opens at ``s[i]``, else ``(None, where the reading broke)``: a
-    stack of ``{}`` and ``[]`` outside strings, so a tag in a string is data and ``{{…}}`` balances. A raw control
-    character in a string, a ``<`` outside one or a wrong closer breaks it. One pass, no recursion."""
+def _json_end(s: str, i: int, *, in_xml_value: bool = False) -> Tuple[Optional[int], int, bool]:
+    """End of the balanced JSON value, resume offset, and whether an XML value would borrow its string's syntax.
+    A raw control in a string, a ``<`` outside one or a wrong closer breaks the read. When probing a possible JSON
+    call in an XML value, stop as soon as an XML boundary appears in a string: the XML reader must not spend it.
+    A standalone JSON call reads those strings as data, as before. One stack, no recursion."""
     stack, quoted = [], False
     while m := _JSON_PUNCT.search(s, i):
         c, i = m[0], m.end()
         if quoted:
             if c < " ":
-                return None, i
+                return None, i, False
+            if in_xml_value and c == "<" and (xml := _XML_VALUE_TOKEN.match(s, m.start())):
+                if xml["close"] or s[xml.end()] != "{":
+                    return None, m.start(), True
             quoted = c != '"'
-            i += c == "\\" and i < len(s) and s[i] >= " "  # an escape takes the next character with it
+            # Even a malformed JSON escape cannot hide a literal XML delimiter from the XML decoder.
+            if c == "\\" and i < len(s) and s[i] >= " " and (not in_xml_value or s[i] != "<"):
+                i += 1
         elif c == '"':
             quoted = True
         elif c == "<":
-            return None, m.start()
+            return None, m.start(), False
         elif c in "{[":
             stack.append("}" if c == "{" else "]")
         elif c in "}]":
             if not stack or c != stack.pop():
-                return None, i
+                return None, i, False
             if not stack:
-                return i, i
-    return None, len(s)
+                return i, i, False
+    return None, len(s), False
 
 
 def _tick_runs(s: str, start: int, end: int) -> Dict[int, List[int]]:
@@ -195,18 +214,60 @@ def inline_code(text: str, start: int, end: int) -> List[Tuple[int, int]]:
     return spans
 
 
-def _call_end(s: str, i: int) -> Tuple[Optional[int], int]:
-    """``(end, end)`` of the Envelope whose OPEN ends at ``i``, else ``(None, where the scan goes on)``: a balanced JSON
-    value (``_json_end``) or a ``<function=`` block (no new OPEN or ``</tool_call>`` before its ``</function>``), then
-    ``</tool_call>``."""
-    if s[i] == "{":
-        end, i = _json_end(s, i)
-    else:
-        end = edge.end() if (edge := _XML_EDGE.search(s, i)) and edge[0] == "</function>" else None
+def _broken_xml(s: str, at: int, before: int, *, overlaps: Optional[int] = None) -> _Frame:
+    """A bare close can mark a broken envelope for the scanner; it never clears an unfinished value's claim.
+    Without one, leave the fragment visible from ``at``: a real thought end can stand there before the next call."""
+    edge = _XML_EDGE.search(s, at, before)
+    if edge and edge[0] == "</tool_call>":
+        return _Frame(None, edge.end(), True, overlaps)
+    return _Frame(None, at, False, overlaps)
+
+
+def _xml_value_edge(s: str, at: int) -> Tuple[Optional[int], Optional[int]]:
+    """The value's own end, or an OPEN still claimed by an unfinished value. A JSON example can belong to a whole
+    XML value, but its strings cannot provide the XML boundary. The probe advances to the first unquoted ``<`` or
+    the end of the JSON value without revisiting its contents."""
+    competing = None
+    while edge := _XML_VALUE_TOKEN.search(s, at):
+        if edge["close"]:
+            return edge.end(), None
+        competing = edge.start()
+        if s[edge.end()] != "{":
+            return None, competing
+        _, at, overlaps = _json_end(s, edge.end(), in_xml_value=True)
+        if overlaps:
+            return None, competing
+    return None, competing
+
+
+def _xml_block(s: str, i: int) -> _Frame:
+    """Read the XML block whose ``<function=`` stands at ``s[i]`` by ``llm._parse_tool_call_block``'s grammar:
+    ``<function=NAME>``, then ``<parameter=KEY>VALUE</parameter>`` with only whitespace around each,
+    ``</function>``, whitespace, ``</tool_call>``. A value runs to its first ``</parameter>``, with bare
+    ``</tool_call>``, JSON examples and thought tags as data. A competing OPEN cuts it short (``_xml_value_edge``);
+    recovery leaves the thought reader a chance to separate it, without borrowing the next block's closing tags."""
+    name = _XML_NAME.match(s, i)
+    at = name.end() if name else i
+    while name and (part := _XML_PART.match(s, at)):
+        if part[1]:
+            return _Frame(part.end(1), part.end(), True, has_xml_parameters=at > name.end())
+        end, overlaps = _xml_value_edge(s, part.end())
+        if end is None:
+            return _broken_xml(s, part.end(), overlaps if overlaps is not None else len(s), overlaps=overlaps)
+        at = end
+    return _broken_xml(s, at, len(s))
+
+
+def _call_frame(s: str, i: int) -> _Frame:
+    """The Envelope whose OPEN ends at ``i``: XML (``_xml_block``) or a balanced JSON value (``_json_end``) followed
+    by ``</tool_call>``. A closed but broken XML block is opaque to the thought scanner, not a usable call."""
+    if s[i] != "{":
+        return _xml_block(s, i)
+    end, i, _ = _json_end(s, i)
     close = end if end is None else _WS.match(s, end).end()
     if close is None or not s.startswith("</tool_call>", close):
-        return None, i
-    return close + len("</tool_call>"), close + len("</tool_call>")
+        return _Frame(None, i, False)
+    return _Frame(end, close + len("</tool_call>"), True)
 
 
 def _last_calls(s: str) -> List[_Item]:
@@ -214,10 +275,11 @@ def _last_calls(s: str) -> List[_Item]:
     run: List[_Item] = []
     i = 0
     while m := _CALL.search(s, i):
-        end, i = _call_end(s, m.end())
-        if end is not None:
+        frame = _call_frame(s, m.end())
+        i = frame.end
+        if frame.closed:
             run = [] if run and s[run[-1].end:m.start()].strip() else run
-            run.append(_Item("call", m.start(), end))
+            run.append(_Item("call" if frame.body_end is not None else "broken", m.start(), i, frame))
     return run if run and not s[run[-1].end:].strip() else []
 
 
@@ -238,10 +300,9 @@ def _scan_items(s: str) -> List[_Item]:
 
     Quoted text holds no token: a fence that closes (three or more backticks, none behind them on that line, or tildes
     open it; the first line of at least as many of the same and nothing else closes it) and inline code
-    (``inline_code``). A fence left open quotes nothing. An Envelope (``_call_end``) is one ``call``, every tag and
-    fence line in it its data. An OPEN no Envelope follows is ``broken`` and the scan goes on, behind it or where its
-    JSON broke, so what it holds is seen. The time grows with the reply's length; only marker lines of ever other
-    lengths that never close add one search to the end each."""
+    (``inline_code``). A fence left open quotes nothing. A closed Envelope (``_call_frame``) owns its tags and fence
+    lines even when broken. After an unclosed fragment, scanning resumes where its grammar broke. The time grows
+    with the reply's length; only marker lines of ever other lengths that never close add one search to the end each."""
     last = _last_calls(s)
     stop = last[0].start if last else len(s)
     out, i, left_open = [], 0, {}
@@ -251,7 +312,8 @@ def _scan_items(s: str) -> List[_Item]:
             opens = len(mark) < left_open.get(mark[0], len(s)) and not (mark[0] == "`" and "`" in m["rest"])
             closing = re.compile(_LINE + mark[0] + "{%d,}" % len(mark) + r"\s*?(?=[\r\n]|\Z)") if opens else None
             close = closing.search(s, m.end(), stop) if closing else None
-            if opens and not close and last and (end := closing.search(s, *last[0][1:])) and _half_block(s, m, last[0]):
+            if (opens and not close and last and (end := closing.search(s, last[0].start, last[0].end))
+                    and _half_block(s, m, last[0])):
                 close, last, stop = end, [], len(s)  # what follows the sample is read as any text
             if opens and not close:
                 left_open[mark[0]] = len(mark)  # no later fence of so many marks closes either
@@ -271,37 +333,31 @@ def _scan_items(s: str) -> List[_Item]:
         if not m[0].startswith("<tool_call>"):
             out.append(_Item(m[0].casefold(), start, i))
             continue
-        end, after = _call_end(s, i)
-        out.append(_Item("call", start, end) if end else _Item("broken", start, i))
-        i = after
-        at = end or at
+        frame = _call_frame(s, i)
+        out.append(_Item("call" if frame.body_end is not None else "broken", start, frame.end, frame))
+        i, at = frame.end, frame.end if frame.closed else at
     return out + last
 
 
-def _tool_call_bodies(text: str, i: int, xml_ends: List[int]) -> Tuple[Optional[List[str]], int]:
-    """``(bodies, stop)`` of the whole ``<tool_call>`` blocks from ``text[i:]`` on: ``stop`` is the reply's end or the
-    words behind them; ``(None, stop)`` where a block is broken. A JSON body ends where its value balances
-    (``_json_end``), so a string argument may hold ``</tool_call>``; an XML one at the ``</function>`` before the next
-    ``</tool_call>`` (``xml_ends``: every ``_XML_END`` of ``text``). A later block that starts a new line and is
-    indented there as Markdown code (``_code_line``) is words."""
+def _tool_call_bodies(text: str, i: int) -> Tuple[Optional[List[str]], int]:
+    """``(bodies, stop)`` of the adjacent Envelopes (``_call_frame``). A broken closed member invalidates the whole
+    batch; an unclosed fragment ends it where scanning can resume. A later call indented as Markdown on its own
+    line is text (``_code_line``)."""
     bodies: List[str] = []
+    broken = False
     while True:
         gap, i = i, _WS.match(text, i).end()
-        if not text.startswith("<tool_call>", i) or (
-                bodies and LINE_END.search(text, gap, i) and _code_line(text, i, gap)):
-            return bodies, i
-        start = _WS.match(text, i + len("<tool_call>")).end()
-        if text.startswith("{", start):
-            end = _json_end(text, start)[0]
+        opening = _CALL.match(text, i)
+        if not opening or ((bodies or broken) and LINE_END.search(text, gap, i) and _code_line(text, i, gap)):
+            return (None if broken else bodies), i
+        frame = _call_frame(text, opening.end())
+        if not frame.closed:
+            return None, frame.end
+        if frame.body_end is None:
+            broken = True
         else:
-            end = xml_ends[k] if (k := bisect(xml_ends, start)) < len(xml_ends) else start
-            if not text.endswith("</function>", start, end):
-                return None, end  # broken off by its ``</tool_call>``, or never closed
-        close = end if end is None else _WS.match(text, end).end()
-        if close is None or not text.startswith("</tool_call>", close):
-            return None, i
-        bodies.append(text[start:end].strip())
-        i = close + len("</tool_call>")
+            bodies.append(text[opening.end():frame.body_end])
+        i = frame.end
 
 
 def _text_lines(s: str) -> Dict[int, int]:
@@ -318,6 +374,31 @@ def _text_lines(s: str) -> Dict[int, int]:
         start = line_end.end()
 
 
+def _tail_shares_xml_value(s: str, items: List[_Item], first: int, gaps: List[int]) -> bool:
+    """Check for an unfinished XML value claiming a later OPEN, walking recognised thoughts and items backwards.
+    A thought's end separates its drafts. Words separate batches, but only a whole XML frame with a parameter
+    in an earlier batch can settle a claim to its opening or earlier. JSON and bare outer closes cannot do so."""
+    start, prior, pair = items[first].start, -1, len(gaps) - 1
+    separated = False
+    for i in range(first - 1, -1, -1):
+        item = items[i]
+        while pair and item.start < gaps[pair - 1]:
+            pair -= 2
+        if item.start < gaps[pair]:
+            if not pair:
+                break
+            continue  # this draft is inside a recognised pair, not among the words before it
+        if frame := item.frame:
+            if frame.closed and not separated:
+                separated = bool(s[item.end:start].strip())
+                start = item.start
+            if separated and prior < 0 and frame.has_xml_parameters:
+                prior = item.start
+            if frame.overlaps is not None and frame.overlaps > prior:
+                return True
+    return False
+
+
 def read_qwen_reply(s: str, opened: Optional[bool]) -> Optional[Tuple[List[Tuple[int, int]], List[int], List[str]]]:
     """``(thoughts, gaps, bodies)`` of a Qwen reply that ends with whole calls, else None: the spans of its reasoning,
     the bounds of its words (the thought's end or 0, then each pair taken out of them, then where the calls start) and
@@ -330,18 +411,19 @@ def read_qwen_reply(s: str, opened: Optional[bool]) -> Optional[Tuple[List[Tuple
     another tag right behind it, else at its first, and one never closed keeps all text. A think/reasoning pair that
     opens a line of the words, or stands right behind a closing tag, leaves the words for the reasoning; one never
     closed keeps all text; any other tag, and a call, inside a line is the words' own. Nothing runs by halves: a broken
-    call behind the thought, or a whole call left among the words, keeps all text. Where the template opened the thought
-    (``opened`` True) and the reply never closed it, all before the calls is that thought, the calls it drafted there
-    too.
+    call in the final batch or behind the thought, or a whole call left among the words, keeps all text. Where the
+    template opened the thought (``opened`` True) and the reply never closed it, all before the final batch is that
+    thought, the calls it drafted there too. A batch claimed by an unfinished XML value stays text. The recognised
+    end of each thought separates its drafts; between batches, a claim needs a whole XML frame with a parameter
+    before the final batch (``_tail_shares_xml_value``).
 
     What this still misreads is pinned as the ``limit-`` rows of ``tests/test_local_tool_parsing.py::ONE_RULE``. An
     example call that ends the reply is read where its quote is not seen: in a fence left open, in a list item's fence,
-    behind a quote that runs across lines. A wrong call is read where an XML block left unfinished outside a quote takes
-    the next call's end for its own, where an XML call with no thought before it holds a closing line in its value and
-    ends with an example call, where a closing line stands in the value of an XML block that lacks its ``</function>``,
-    and where a sample cut short in a fence that also shows a thought's end has its closing tags written right before
-    the call."""
-    lines, ts, xml_ends = _text_lines(s), _scan_items(s), [m.end() for m in _XML_END.finditer(s)]
+    behind a quote that runs across lines. A wrong call is read where a line in an unfinished XML value looks like the
+    thought's end before another XML OPEN, or a fenced sample showing a thought's end borrows closing tags before a
+    call. An XML value cannot hold ``</parameter>`` or an XML OPEN. If either appears in a possible JSON call's string,
+    no XML call can take it as its own boundary (``_xml_value_edge``)."""
+    lines, ts = _text_lines(s), _scan_items(s)
     own = bool(ts) and ts[0].start in lines and not s[:ts[0].start].strip() and (
         ts[0].kind == "<think>" or (ts[0].kind == "<reasoning>" and opened is not True))
     wanted = ts[0].kind.replace("<", "</") if own else "</think>"
@@ -366,9 +448,11 @@ def read_qwen_reply(s: str, opened: Optional[bool]) -> Optional[Tuple[List[Tuple
             pair = tok
         elif tok.kind in ("call", "broken"):
             drafts = opened is True and not gaps[0]  # still inside the template's own thought
-            bodies, stop = _tool_call_bodies(s, tok.start, xml_ends)
-            if bodies is not None and stop == len(s):
-                return None if left and not drafts else (thoughts, gaps + [tok.start], bodies)
+            bodies, stop = _tool_call_bodies(s, tok.start)
+            if stop == len(s):
+                if bodies is None or (left and not drafts) or _tail_shares_xml_value(s, ts, i - 1, gaps):
+                    return None
+                return thoughts, gaps + [tok.start], bodies
             run = i - 1
             while i < len(ts) and ts[i].start < stop:
                 i += 1

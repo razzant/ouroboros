@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from ouroboros.store import acquisition_budget, bounded_wait
+from supervisor.queue_snapshot import APP_STOP_RESUME_NOTICE
 
 log = logging.getLogger(__name__)
 
@@ -19,11 +20,21 @@ SLEEP_WAKE = "sleep_wake"
 
 
 def _sleepers(q: Any, only: str) -> List[Dict[str, Any]]:
+    sleepers, owed_notices = [], []
     with q._queue_lock:
-        return [dict(task) for task in q.PENDING if isinstance(task, dict)
-                and isinstance(task.get("_budget_pause"), dict)
-                and (not only or task.get("id") == only)
-                and task["_budget_pause"].get("reason") in {"authority", "sleep"}]
+        for task in q.PENDING:
+            if not isinstance(task, dict) or only and task.get("id") != only:
+                continue
+            if not only and task.get(APP_STOP_RESUME_NOTICE):
+                owed_notices.append(task)
+            pause = task.get("_budget_pause")
+            if isinstance(pause, dict) and pause.get("reason") in {"authority", "sleep"}:
+                sleepers.append(dict(task))
+    if owed_notices:
+        from supervisor.worker_assignment import retry_app_stop_resume_notices
+
+        retry_app_stop_resume_notices(q, owed_notices)
+    return sleepers
 
 
 @acquisition_budget(0)
