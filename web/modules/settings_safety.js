@@ -159,6 +159,7 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
     let stored = null;  // the saved text as last read; null until a read answers
     let gone = false;
     let locked = false;
+    let saving = false;
     const say = (words) => setResult(result, words || {});
     const unsaved = () => (unsavedRules === null ? null : { text: 'Not saved yet', tone: 'warn' });
     // Until a read answers the text is no value: not operable, and it says it is being read or could not be.
@@ -196,26 +197,32 @@ export function mountRulesPage(container, { ctx, save = commitSetting } = {}) {
     const onSave = async () => {
         if (button.disabled) return;
         const text = field.value;
+        saving = true;
         button.disabled = true;
         button.setAttribute('aria-busy', 'true');
-        const outcome = await save(row, text);
-        const landed = outcome.state === 'saved' || outcome.state === 'saved_then_failed' || outcome.state === 'unchanged';
-        if (landed) {
-            stored = text;
-            if (field.value === text) unsavedRules = null;
+        try {
+            const outcome = await save(row, text);
+            const landed = outcome.state === 'saved' || outcome.state === 'saved_then_failed' || outcome.state === 'unchanged';
+            if (landed) {
+                stored = text;
+                unsavedRules = field.value === stored ? null : field.value;
+            }
+            // A refusal leaves the text in the field: nothing here rewrites it.
+            if (!gone) say(rulesSaveWords(outcome, row));
+        } finally {
+            saving = false;
+            if (!gone) {
+                button.disabled = false;
+                button.removeAttribute('aria-busy');
+            }
         }
-        if (gone) return;
-        button.disabled = false;
-        button.removeAttribute('aria-busy');
-        // A refusal leaves the text in the field: nothing here rewrites it.
-        say(rulesSaveWords(outcome, row));
     };
     const onShown = (event) => { if (event.detail?.path === 'rules') void read(); };
     field.addEventListener('input', onInput);
     button.addEventListener('click', onSave);
     globalThis.window?.addEventListener?.('ouro:settings-page-shown', onShown);
     void read();
-    return { unmount() {
+    return { unsaved: () => saving || unsavedRules !== null, unmount() {
         gone = true;
         offRead();
         field.removeEventListener('input', onInput);

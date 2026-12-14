@@ -13,7 +13,7 @@ import { fmt, translateNow } from './i18n.js';
 import { mountFolderBrowser, openProjectFolderDialog } from './project_folder.js';
 import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { errorWords, setResult } from './ui_primitives.js';
-import { bindDialogFocus, bindMenu } from './ui_interactions.js';
+import { bindDialogFocus, bindMenu, bindVisitOverlay } from './ui_interactions.js';
 
 // Mirrored from the frozen backend PROJECT_NAME_MAX contract.
 const PROJECT_NAME_MAX = 80;
@@ -30,9 +30,12 @@ const failureWords = (e) => (e?.body?.error_code === 'auth_required'
         details: errorWords(e).details }
     : errorWords(e));
 
+let newProject = null;
+
 export function openNewProjectDialog({ apiClient, onCreated }) {
+    if (newProject) return newProject.reopen();
     const maxNameLength = PROJECT_NAME_MAX;
-    return new Promise((resolve) => {
+    return new Promise((first) => {
         const backdrop = document.createElement('div');
         backdrop.className = 'ui-modal-backdrop new-project-backdrop';
         backdrop.innerHTML = `
@@ -81,17 +84,21 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         `;
         const q = (sel) => backdrop.querySelector(sel);
         let settled = false;
+        let resolve = first;
+        let edits = 0;
         let disposeFocus = () => {};
 
         const setError = (result) => setResult(q('[data-np-error]'), typeof result === 'string' ? { text: result, tone: 'danger' } : result || {});
         const browser = mountFolderBrowser(q('[data-np-browser]'), {
             apiClient,
-            onSelect: () => { q('[data-np-trust]').hidden = false; },
+            onSelect: () => { edits += 1; q('[data-np-trust]').hidden = false; },
             onError: (e) => setError(failureWords(e)),
         });
+        const sourceOf = () => backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
+        const createButton = q('[data-np-create]');
 
         function syncSource() {
-            const source = backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
+            const source = sourceOf();
             q('[data-np-help]').textContent = SOURCES.find(([value]) => value === source)?.[2] || '';
             q('[data-np-attach]').hidden = source !== 'attach';
             q('[data-np-clone]').hidden = source !== 'clone';
@@ -107,17 +114,20 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
         const finish = (value) => {
             if (settled) return;
             settled = true;
+            newProject = null;
+            disposeVisit();
             browser.dispose();
             disposeFocus();
             backdrop.remove();
-            resolve(value);
+            resolve?.(value);
+            resolve = null;
         };
 
         async function create() {
-            if (settled || q('[data-np-create]').disabled) return;
+            if (settled || !resolve || createButton.disabled) return;
             setError('');
             const name = (q('[data-np-name]').value || '').trim();
-            const source = backdrop.querySelector('input[name="np-source"]:checked')?.value || 'fileless';
+            const source = sourceOf();
             if (!name) { setError('Give the project a name.'); return; }
             const payload = { name };
             if (source === 'fileless') payload.no_folder = true;  // the choice the dialog shows, never a default behind it
@@ -132,30 +142,58 @@ export function openNewProjectDialog({ apiClient, onCreated }) {
                 if (!url) { setError('Enter the Git URL to clone.'); return; }
                 payload.git_url = url;
             }
-            const btn = q('[data-np-create]');
-            btn.disabled = true;
-            btn.textContent = source === 'clone' ? 'Cloning…' : 'Creating…';
+            const presenting = resolve, submitted = edits;
+            createButton.disabled = true;
+            createButton.textContent = source === 'clone' ? 'Cloning…' : 'Creating…';
             try {
                 const data = await apiClient.projectCreate(payload);
                 if (data?.error) throw Object.assign(new Error(data.error), { body: data });
-                finish(data?.project || null);
-                onCreated?.(data?.project || null);
+                const project = data?.project || null;
+                if (!settled && project && edits !== submitted) {
+                    setError({ text: 'Project created. Your newer edits are still here.', tone: 'success' });
+                } else finish(resolve === presenting ? project : null);
+                // A dismissed/parked dialog no longer owns a landing, but an accepted write still updates the list.
+                onCreated?.(project);
             } catch (e) {
-                if (settled) return;
-                setError(failureWords(e));
-                btn.disabled = false;
-                btn.textContent = 'Create project';
+                if (!settled) setError(failureWords(e));
+            } finally {
+                if (!settled) {
+                    createButton.disabled = false;
+                    createButton.textContent = 'Create project';
+                }
             }
         }
+        for (const type of ['input', 'change']) backdrop.addEventListener(type, () => { edits += 1; });
         backdrop.addEventListener('click', (event) => {
             if (event.target === backdrop || event.target.closest('[data-np-cancel]')) finish(null);
             else if (event.target.closest('[data-np-create]')) create();
         });
-        document.body.appendChild(backdrop);
-        disposeFocus = bindDialogFocus(q('[role="dialog"]'), {
-            initialFocus: q('[data-np-name]'),
-            onEscape: () => finish(null),
+
+        function show() {
+            const dialog = q('[role="dialog"]');
+            dialog.setAttribute('aria-modal', 'true');
+            backdrop.hidden = false;
+            disposeFocus = bindDialogFocus(dialog, {
+                initialFocus: q('[data-np-name]'), onEscape: () => finish(null),
+            });
+        }
+        const hasWork = () => Boolean(createButton.disabled || q('[data-np-name]').value || q('[data-np-giturl]').value
+            || sourceOf() !== 'fileless' || browser.selected() || q('[data-np-initgit]').checked);
+        const disposeVisit = bindVisitOverlay(document, {
+            holdsWork: hasWork,
+            dismiss() {
+                if (!resolve) return;
+                if (!hasWork()) { finish(null); return; }
+                disposeFocus({ restoreFocus: false });
+                q('[role="dialog"]').removeAttribute('aria-modal');
+                backdrop.hidden = true;
+                resolve(null);
+                resolve = null;
+            },
         });
+        newProject = { reopen: () => resolve ? Promise.resolve(null) : new Promise((next) => { resolve = next; show(); }) };
+        document.body.appendChild(backdrop);
+        show();
     });
 }
 

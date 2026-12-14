@@ -863,6 +863,10 @@ def edit_place(drive_root: Any, place_id: str, action: str, *, author: str,
                 choice["wakes_reviewed"] = True
         return choice
     place = _write(drive_root, place_id, change, expected_revision, choose, author, by)
+    if place is None and was and was[0][1] == "ouroboros":
+        from ouroboros.place_projection import publish_place_change
+
+        publish_place_change(drive_root, place_id)
     if (author == AUTHOR_OWNER and place is not None and place.connector == "ouroboros" and was
             and was[0][0] != STATE_ACTIVE and place.state == STATE_ACTIVE):  # my human made a link's place Active again
         from ouroboros.peer_replies import resume_returned

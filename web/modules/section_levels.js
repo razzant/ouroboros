@@ -13,6 +13,7 @@
 import { bindScrollFade } from './scroll_fade.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
+import { bindVisitOverlay } from './ui_interactions.js';
 import { setResult } from './ui_primitives.js';
 
 const quoted = (value) => String(value).replace(/["\\]/g, '\\$&');
@@ -30,6 +31,11 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     const layered = new Set();
     let serial = 0;
     const top = () => levels[levels.length - 1] || null;
+    const unsaved = level => level.handle?.unsaved?.();
+    // Main can put the section away, but replacing the guest destroys its active and parked editors alike.
+    const disposeVisit = bindVisitOverlay(pane.ownerDocument, {
+        holdsWork: () => levels.some(unsaved) || [...aside.values()].some(unsaved),
+    });
 
     function pageElement(path) {
         const el = document.createElement('section');
@@ -96,7 +102,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
     function releaseAside() {
         for (const [path, level] of aside) {
-            if (level.handle?.unsaved?.() || heldByJump(level)) continue;
+            if (unsaved(level) || heldByJump(level)) continue;
             aside.delete(path);
             disposeLevel(level);
         }
@@ -114,7 +120,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             level.el.hidden = true;
             level.own.hide?.();
         } else level.el.remove();
-        if (level.handle?.unsaved?.() || heldByJump(level)) aside.set(level.path, level);
+        if (unsaved(level) || heldByJump(level)) aside.set(level.path, level);
         else disposeLevel(level);
     }
 
@@ -230,6 +236,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
 
     function destroy() {
+        disposeVisit();
         for (const id of layered) layers?.remove(id);
         layered.clear();
         for (const level of new Set([...levels, ...aside.values()])) {

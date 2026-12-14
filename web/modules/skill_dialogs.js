@@ -6,7 +6,7 @@
 // was found with the one-time trust choice).
 import { openConfirmDialog } from './confirm_dialog.js';
 import { apiClient, skillSourcesApi } from './api_client.js';
-import { bindDialogFocus, bindMenu } from './ui_interactions.js';
+import { bindDialogFocus, bindMenu, bindVisitDialog } from './ui_interactions.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { SHELL_ICONS } from './page_icons.js';
 import {
@@ -17,7 +17,7 @@ import {
 let activeClose = null;
 
 /** Mount one modal on the shared dialog chrome; `close(value)` settles it once. */
-function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
+function mountDialog({ title, bodyHtml = '', wide = false, onSettle, holdsGuestWork }) {
     if (activeClose) activeClose();
     const backdrop = document.createElement('div');
     backdrop.className = 'ui-modal-backdrop confirm-dialog-backdrop';
@@ -33,15 +33,17 @@ function mountDialog({ title, bodyHtml = '', wide = false, onSettle }) {
     let settled = false;
     let disposeFocus = null;
     const dialog = backdrop.querySelector('[role="dialog"]');
-    const close = (value) => {
+    const close = (value, options) => {
         if (settled) return;
         settled = true;
         if (activeClose === cancel) activeClose = null;
-        disposeFocus?.();
+        disposeVisit();
+        disposeFocus?.(options);
         backdrop.remove();
         onSettle(value);
     };
     const cancel = () => close(null);
+    const disposeVisit = bindVisitDialog(document, (options) => close(null, options), holdsGuestWork);
     backdrop.addEventListener('click', (event) => {
         if (event.target === backdrop || event.target.closest('[data-dialog-cancel]')) cancel();
     });
@@ -104,7 +106,7 @@ export function bindChoiceCards(group, onChange = () => {}) {
 export function openChoiceDialog({ title, lead = '', choices = [], selected = choices[0]?.value, note = '', footHtml = '', cancelLabel = 'Cancel', groupLabel = title }) {
     return new Promise((resolve) => {
         const host = mountDialog({
-            title, wide: true, onSettle: resolve,
+            title, wide: true, onSettle: resolve, holdsGuestWork: () => current() !== (selected || ''),
             bodyHtml: `${lead ? `<p>${escapeHtml(lead)}</p>` : ''}${choiceCardsHtml(choices, selected, { label: groupLabel })}${note ? `<p class="skills-dialog-note">${escapeHtml(note)}</p>` : ''}${footHtml}`,
         });
         host.actions.innerHTML = `<button type="button" class="btn btn-default" data-dialog-cancel>${escapeHtml(cancelLabel)}</button><button type="button" class="btn" data-primary data-dialog-ok></button>`;
@@ -240,10 +242,13 @@ export function openCompareDialog({ mine = {}, other = {} }) {
 /** Where a skill is published (B10). Resolves the selected choice, including its visibility, or null. */
 export function openPublishDestinationDialog({ name, choices = [], changed = false, createMySkills = () => skillSourcesApi.mySkills() }) {
     return new Promise((resolve) => {
-        const host = mountDialog({ title: `Publish ${name}`, wide: true, onSettle: resolve });
         const destinations = choices.length ? [...choices] : [{ value: 'default', private: false, label: 'OuroborosHub', detail: 'Share it in the public catalog.' }];
-        let selected = destinations[0].value;
+        const initial = destinations[0].value;
+        let selected = initial;
         let connected = null;
+        let connecting = false;
+        const host = mountDialog({ title: `Publish ${name}`, wide: true, onSettle: resolve,
+            holdsGuestWork: () => connecting || selected !== initial });
         const current = () => destinations.find((choice) => choice.value === selected);
         const paint = (error = '') => {
             host.body.innerHTML = `<p>${changed ? 'Where should your changed version go?' : 'Where should it go?'}</p>
@@ -258,6 +263,7 @@ export function openPublishDestinationDialog({ name, choices = [], changed = fal
             disclose();
             host.actions.querySelector('[data-dialog-ok]').addEventListener('click', () => host.close(current()));
             host.body.querySelector('[data-create-my-skills]')?.addEventListener('click', async (event) => {
+                connecting = true;
                 event.currentTarget.disabled = true;
                 event.currentTarget.textContent = 'Connecting My skills…';
                 host.actions.querySelector('[data-dialog-ok]').disabled = true;
@@ -271,6 +277,8 @@ export function openPublishDestinationDialog({ name, choices = [], changed = fal
                     paint();
                 } catch (err) {
                     if (host.dialog.isConnected) paint(err.message);
+                } finally {
+                    connecting = false;
                 }
             });
             host.focus(() => host.body.querySelector('[aria-checked="true"]'));
@@ -391,13 +399,17 @@ function suggestionsHtml(suggestions) {
  */
 export function openAddSourceDialog({ api, initialAddress = '', suggestions = [] } = {}) {
     return new Promise((resolve) => {
-        const host = mountDialog({ title: 'Add a source', wide: true, onSettle: resolve });
         const offered = suggestions.filter((item) => item && !item.connected && item.url);
         let probe = null;
         let address = initialAddress;
         let view = { revision: '', subfolder: '' };
         let picked = null;
         let busy = false;
+        const host = mountDialog({ title: 'Add a source', wide: true, onSettle: resolve, holdsGuestWork: () => {
+            const value = (name) => host.body.querySelector(`[data-source-${name}]`)?.value || '';
+            return Boolean(busy || host.body.querySelector('[data-source-name]') || value('address') !== initialAddress
+                || value('revision') || value('subfolder'));
+        } });
         const stepOne = (error = '') => {
             host.body.innerHTML = `
                 <p>Paste a link to a skills repository or catalog, or a folder.</p>
@@ -435,6 +447,7 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
                 button.textContent = 'Checking…';
                 try {
                     probe = await api.probe(sourceTarget(address, view));
+                    if (!host.dialog.isConnected) return;
                     if (probe?.error || !Array.isArray(probe?.found) || !probe.found.length) {
                         busy = false;
                         return stepOne(probe?.error || 'No skills found here. A source is a repository with skill folders (each with a SKILL.md) or a catalog file.');
@@ -443,7 +456,7 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
                     stepTwo();
                 } catch (err) {
                     busy = false;
-                    stepOne(`Couldn’t reach this address: ${err?.message || err}`);
+                    if (host.dialog.isConnected) stepOne(`Couldn’t reach this address: ${err?.message || err}`);
                 }
             };
             host.actions.querySelector('[data-add-check]').addEventListener('click', check);
@@ -492,7 +505,7 @@ export function openAddSourceDialog({ api, initialAddress = '', suggestions = []
                     host.close(result?.source || result || { name });
                 } catch (err) {
                     busy = false;
-                    stepTwo(err?.message || String(err));
+                    if (host.dialog.isConnected) stepTwo(err?.message || String(err));
                 }
             });
             host.focus(host.body.querySelector('[data-source-name]'));
@@ -517,14 +530,18 @@ export function firstStartTrustHtml(rows = []) {
 /** First start of the public hub (B3). Resolves {id: trust} or null (Later). */
 export function openFirstStartDialog(rows = []) {
     return new Promise((resolve) => {
+        const edits = new Set();
         const host = mountDialog({
-            title: 'How should skills from the Ouroboros hub install?', wide: true, onSettle: resolve,
+            title: 'How should skills from the Ouroboros hub install?', wide: true, onSettle: resolve, holdsGuestWork: () => edits.size > 0,
             bodyHtml: firstStartTrustHtml(rows),
         });
         host.actions.innerHTML = '<button type="button" class="btn btn-default" data-dialog-cancel>Later</button><button type="button" class="btn" data-primary data-first-ok>Confirm</button>';
         host.body.addEventListener('click', (event) => {
             const button = event.target.closest('[data-trust]');
             if (!button) return;
+            const id = button.closest('[data-row]')?.dataset.row;
+            if (rows.find((row) => String(row.id) === id)?.trust === button.dataset.trust) edits.delete(id);
+            else edits.add(id);
             for (const sibling of button.parentElement.querySelectorAll('[data-trust]')) {
                 const on = sibling === button;
                 sibling.classList.toggle('active', on);

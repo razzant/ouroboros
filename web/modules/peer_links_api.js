@@ -84,6 +84,8 @@ export function normalizeLink(raw) {
     const link = object(raw) || {};
     return { linkId: text(link.link_id), placeId: text(link.place_id), peerLabel: text(link.peer_label),
         peerUrl: text(link.peer_url), peerInstallId: text(link.peer_install_id), code: text(link.code),
+        // This installation's own id as the link records it: the face the other side draws for it (peer_faces.js).
+        ownInstallId: text(link.own_install_id),
         codeCheck: text(link.code_check), createdAt: text(link.created_at), revokedAt: text(link.revoked_at),
         remoteMayStart: bool(link.remote_may_start), state: text(link.state),
         transport: text(link.transport), channelRole: text(link.channel_role), sshAlias: text(link.ssh_alias),

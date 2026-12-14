@@ -23,7 +23,7 @@ import { MODEL_ID_HELP } from './model_chooser.js';
 import { createModelList, modelSearchField } from './model_list.js';
 import { createTierStrip, pinDecides } from './processing_choice.js';
 import { disposeNotices } from './toast.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitOverlay } from './ui_interactions.js';
 
 let serial = 0;
 let current = null;
@@ -129,6 +129,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
     function close({ focus = false } = {}) {
         if (closed) return;
         closed = true;
+        disposeVisit();
         doc.removeEventListener('pointerdown', onOutside, true);
         doc.removeEventListener('keydown', onPageKey);
         sheet.removeEventListener('focusout', onFocusOut);
@@ -149,6 +150,7 @@ export function openModelSheet({ anchor, label = 'Model', head = null, list, tie
         reposition: () => position?.reposition(),
         isOpen: () => !closed,
     };
+    const disposeVisit = bindVisitOverlay(doc, { dismiss: () => close() });
     current = handle;
     paint();
     translateNow(sheet);  // its words before it is measured against its anchor, not at the overlay's next frame

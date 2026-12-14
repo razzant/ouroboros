@@ -54,6 +54,12 @@ export function createCaptureLease(env = globalThis) {
         listen(env.document, 'visibilitychange', () => {
             if (env.document.hidden && !keepWhenHidden) releaseAll('hidden');
         });
+        // Native away (read_ahead.js, `ouro-peer-visibility`): the desktop app shows another installation in this
+        // window, so the owner cannot see this page's dictation any more than a hidden tab's. The lease ends the same
+        // way, unless it opted in — a live call keeps its microphone through away as through hidden.
+        listen(env, 'ouro-peer-visibility', ({ detail }) => {
+            if (detail?.away === true && !keepWhenHidden) releaseAll('away');
+        });
     }
     function acquire({ kind = 'audio', owner, label = '', constraints = {}, capture = true, keepWhenHidden = false } = {}) {
         if (holder) return { code: 'in_use', label: holder.label, owner: holder.owner };

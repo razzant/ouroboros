@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NodeStub, turn } from './chat_decision_fixture.js';
 import { allowLines, createSecretRequestForms, readerLine, secretRequestOf } from '../modules/secret_hitl.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { sharedClose, wayOut } from './helpers/way_out.js';
 
 const CANARY = 'zq7-CANARY-Ωlj3~p0+kx/2';
@@ -89,6 +90,38 @@ test('the card names fields and keys; the form opens only from it and reads stat
         assert.equal(q(fx.host, 'secret-request-warning').textContent, '', 'no key yet: nothing to replace');
         assert.equal(fx.focus[0].initialFocus, input(fx));
     } finally { fx.restore(); }
+});
+
+test('native away resets the request’s reveal without clearing a draft the guest Main must keep', async () => {
+    const prior = globalThis.window;
+    const win = globalThis.window = new EventTarget();
+    const away = (value) => win.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: value } }));
+    const fx = setup();
+    try {
+        await opened(fx);
+        assert.equal(visitOverlaysHoldWork(document), false);
+        dismissVisitOverlays(document);
+        assert.equal(input(fx), null);
+        const resets = () => fx.reveals.filter((value) => value === 'reset').length;
+        const afterClose = resets();
+        away(true);
+        assert.equal(resets(), afterClose, 'disposed form no longer listens');
+        q(fx.card, 'chat-secret-open').click();
+        await turn();
+        const field = input(fx);
+        type(field, CANARY);
+        away(false);
+        assert.equal(resets(), afterClose);
+        away(true);
+        assert.equal(resets(), afterClose + 1, 'mask through the registered reveal controller');
+        assert.equal(visitOverlaysHoldWork(document), true);
+        dismissVisitOverlays(document);
+        assert.equal(input(fx), field);
+        assert.equal(field.value, CANARY);
+        assert.equal(fx.calls.filter((body) => !body.action).length, 0);
+        fx.forms.dispose();
+        assert.equal(visitOverlaysHoldWork(document), false);
+    } finally { fx.forms.dispose(); fx.restore(); globalThis.window = prior; }
 });
 
 test('Save posts the values once with what the form showed, then empties the controls and settles', async () => {

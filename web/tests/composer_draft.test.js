@@ -22,6 +22,36 @@ test('cold restore takes only the latest saved text for the same origin, profile
     assert.equal(open(local).restore(), null);
 });
 
+test('native replacement protects exact text in each room unless a fresh tab would restore it', () => {
+    for (const key of [roomKey, base => roomKey(base, 7)]) {
+        const local = memoryStorage(), tab = memoryStorage();
+        const draft = open(local, tab, key);
+        assert.equal(draft.survivesReplacement(''), true);
+        draft.save('kept words');
+        assert.equal(draft.survivesReplacement('kept words'), true);
+        assert.equal(open(local, memoryStorage(), key).restore(), 'kept words');
+        assert.equal(draft.survivesReplacement('not the saved words'), false);
+        open(local, memoryStorage(), key).save('a different window');
+        assert.equal(draft.survivesReplacement('kept words'), false, 'the old revision remains only in this tab');
+
+        const unstamped = open(local, memoryStorage(), key, false);
+        unstamped.save('tab-only words');
+        assert.equal(unstamped.survivesReplacement('tab-only words'), false);
+
+        const refused = memoryStorage();
+        refused.setItem = () => { throw new Error('local write refused'); };
+        const volatile = open(refused, memoryStorage(), key);
+        volatile.save('unsaved words');
+        assert.equal(volatile.survivesReplacement('unsaved words'), false);
+
+        const stored = open(local, memoryStorage(), key);
+        stored.save('readable until now');
+        local.getItem = () => { throw new Error('storage unavailable'); };
+        assert.equal(stored.survivesReplacement('readable until now'), false);
+        assert.equal(stored.survivesReplacement(''), true, 'an empty field does not need storage');
+    }
+});
+
 test('each open tab keeps its own text through normal reload; late Send and clear leave a different newer revision', () => {
     for (const sent of [true, false]) {
         const local = memoryStorage(), leftTab = memoryStorage(), rightTab = memoryStorage();

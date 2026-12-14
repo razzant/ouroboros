@@ -1,7 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createSharedReadTracker, noteReadAhead, onReadAheadChange, readAheadFor, unreadCount } from '../modules/read_ahead.js';
+import { captureAwayMode, createSharedReadTracker, noteReadAhead, onReadAheadChange, ownerReads,
+    PEER_VISIBILITY_EVENT, readAheadFor, unreadCount } from '../modules/read_ahead.js';
+
+test('a freshly loaded native guest cannot acknowledge a read until revealed', () => {
+    const win = Object.assign(new EventTarget(), { __ouroPeerAway: true });
+    const dispose = captureAwayMode(win);
+    const posted = [];
+    const view = feedOf([{ address: 'row:1@a#guest', revisions: { 1: 8, 42: 3 }, top: 150, height: 120 }]);
+    const tracker = createSharedReadTracker({ chatId: 1, feed: view.feed, band: view.band, shown: ownerReads,
+        post: async address => { posted.push(address); return true; } });
+    try {
+        tracker.sample();
+        assert.deepEqual(posted, []);
+        win.__ouroPeerAway = false;
+        const visible = new Event(PEER_VISIBILITY_EVENT);
+        visible.detail = { away: false };
+        win.dispatchEvent(visible);
+        tracker.sample();
+        assert.deepEqual(posted, ['row:1@a#guest']);
+    } finally { dispose(); }
+});
 
 test('a room counts its revisions past the cursor less those read in full elsewhere', () => {
     assert.equal(unreadCount(3, 0, []), 3);

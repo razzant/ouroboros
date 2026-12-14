@@ -341,12 +341,12 @@ def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(mon
     setup_action = webview.app_menu[0].items[0]
     assert setup_action.title == "Open built-in setup"
     setup_action.function()  # no page JavaScript or bridge receiver participates
-    assert setup.loaded_urls == ["http://127.0.0.1:8899/onboarding?builtin=1"]
+    assert setup.loaded_urls == ["http://127.0.0.1:8899/onboarding?builtin=1&_ouro_desktop=1"]
     assert outcome == {"saved": False, "restart_required": False}
 
     gateway["port"] = 8900
     setup_action.function()
-    assert setup.loaded_urls[-1] == "http://127.0.0.1:8900/onboarding?builtin=1"
+    assert setup.loaded_urls[-1] == "http://127.0.0.1:8900/onboarding?builtin=1&_ouro_desktop=1"
     gateway["port"] = None
     setup_action.function()
     assert len(setup.loaded_urls) == 2, "an unavailable generation has no recovery endpoint"
@@ -368,7 +368,7 @@ def test_macos_recovery_uses_the_live_window_and_current_gateway_after_setup(mon
     (main_action,) = webview.app_menu[0].items
     assert main_action is not setup_action, "the main GUI loop replaces the old binding"
     main_action.function()
-    assert main.loaded_urls == ["http://127.0.0.1:8901/onboarding?builtin=1"]
+    assert main.loaded_urls == ["http://127.0.0.1:8901/onboarding?builtin=1&_ouro_desktop=1"]
     setup_action.function()
     assert len(setup.loaded_urls) == 2
     webview.windows.remove(main)
@@ -391,6 +391,42 @@ def test_launcher_binds_both_recovery_menus_to_its_generation_endpoint():
     source = inspect.getsource(launcher.main)
     assert "read_endpoint=_ready_setup_endpoint" in source
     assert "menu=setup_recovery_menu(window, _ready_setup_endpoint)" in source
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_help_returns_from_guest_before_probing_the_bound_local_server(monkeypatch, changed):
+    from ouroboros import launcher_onboarding as host
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    gui, worker, home = [], [], []
+    _, webview = _install_fake_webview(monkeypatch, ui_jobs=gui)
+    main = webview.create_window("Ouroboros", url="http://127.0.0.1:8899")
+    endpoint = [8899, object()]
+    probe = []
+    monkeypatch.setattr(host, "_setup_page_status", lambda port: probe.append(port) or 405)
+    monkeypatch.setattr(host, "threading", types.SimpleNamespace(Thread=lambda target, args, **_: types.SimpleNamespace(
+        start=lambda: worker.append(lambda: target(*args)))))
+
+    def leave(window, after_home, *, after_visibility):
+        assert window is main and after_visibility is False
+        home.append(after_home)
+        return True
+
+    monkeypatch.setattr(host, "leave_visit", leave)
+    (help_action,) = host.setup_recovery_menu(main, lambda: tuple(endpoint))[0].items
+    help_action.function()
+    assert not probe and not worker and main.loaded_urls == []
+    home.pop()()  # native Home, without running any page JS
+    assert not probe
+    if changed:
+        endpoint[1] = object()  # a different generation even though it kept the local port
+    worker.pop()()
+    if changed:
+        assert not probe and not gui and main.loaded_urls == []
+    else:
+        assert probe == [8899] and main.loaded_urls == []
+        gui.pop()()
+        assert main.loaded_urls == ["http://127.0.0.1:8899/onboarding?builtin=1&_ouro_desktop=1"]
 
 
 def test_a_ready_setup_endpoint_keeps_the_process_identity_and_excludes_stop(monkeypatch):
@@ -519,8 +555,9 @@ def test_both_setup_entries_follow_the_core_they_reach(monkeypatch, tmp_path, ca
     assert setup_reads == []
     if core == "current":
         assert first_run["url"] == f"http://127.0.0.1:{port}/onboarding" and attached == [first_run["window"]]
-        assert first_run["window"].loaded_urls == [f"http://127.0.0.1:{port}/onboarding?builtin=1"]
-        assert main.loaded_urls == [f"http://127.0.0.1:{port}/onboarding?builtin=1"] and main.dialogs == []
+        recovery_url = f"http://127.0.0.1:{port}/onboarding?builtin=1&_ouro_desktop=1"
+        assert first_run["window"].loaded_urls == [recovery_url]
+        assert main.loaded_urls == [recovery_url] and main.dialogs == []
         assert "Setup was closed without saving" in caplog.text
         return
     assert "closed without saving" not in caplog.text, "no setup window was there to close"
@@ -544,14 +581,15 @@ def test_help_retries_an_old_overlay_that_failed_its_only_read(monkeypatch):
     with _served(_older_core(setup_reads, fail_first=True)) as port:
         _created, webview = _install_fake_webview(monkeypatch, real_probe=True)
         origin, process = f"http://127.0.0.1:{port}", object()
-        main = webview.create_window("Ouroboros", url=origin)
+        main_url = origin + "/?_ouro_desktop=1"
+        main = webview.create_window("Ouroboros", url=main_url)
         page = []
         navigate = main.load_url
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def load(url):
             navigate(url)
-            assert url == origin + "/"
+            assert url == main_url
             try:
                 with opener.open(origin + "/api/onboarding", timeout=2) as response:
                     page.append(response.read())
@@ -560,12 +598,12 @@ def test_help_retries_an_old_overlay_that_failed_its_only_read(monkeypatch):
                 exc.close()
 
         main.load_url = load
-        load(origin + "/")  # starts the page; its first and only overlay read fails
+        load(main_url)  # starts the native page; its first and only overlay read fails
         (help_action,) = host.setup_recovery_menu(main, lambda: (port, process))[0].items
         help_action.function()
         assert page == [500] and setup_reads == ["GET"]
         main.answer_sheet(True)
-        assert main.loaded_urls == [origin + "/", origin + "/"]
+        assert main.loaded_urls == [main_url, main_url]
         assert page == [500, b"legacy wizard"] and setup_reads == ["GET", "GET"]
 
 
@@ -581,7 +619,7 @@ def test_help_keeps_the_document_until_the_same_core_answers(monkeypatch, unansw
     async def recovering(scope, receive, send):
         if scope["type"] == "http":
             method = scope["method"]
-            requests.append((method, scope["path"]))
+            requests.append((method, scope["path"], scope["query_string"]))
             if requests.count(requests[-1]) == 1:
                 if method == unanswered:
                     await asyncio.sleep(0.5)
@@ -602,7 +640,9 @@ def test_help_keeps_the_document_until_the_same_core_answers(monkeypatch, unansw
         assert main.dialogs[0][2] == ["OK", "Cancel"]
         assert main.typed == "unsaved" and not main.loaded_urls
         main.answer_sheet(True)
-        assert main.loaded_urls == [origin]
+        assert main.loaded_urls == [origin + "?_ouro_desktop=1"]
+        options, head = ("OPTIONS", "/onboarding", b""), ("HEAD", "/", b"")
+        assert requests == ([options, head] if unanswered == "HEAD" else [options]) + [options, head]
         assert setup_reads == []  # the launcher never reads the old settings-writing endpoint
 
 
@@ -844,7 +884,7 @@ def test_help_loads_nothing_when_its_target_moved(monkeypatch, moved, when):
         jobs.pop(0)()
         main.answer_sheet(True)
         jobs.pop(0)()
-        assert main.loaded_urls == ["http://127.0.0.1:8899/"]
+        assert main.loaded_urls == ["http://127.0.0.1:8899/?_ouro_desktop=1"]
 
 
 # --------------------------------------------------------------------------
