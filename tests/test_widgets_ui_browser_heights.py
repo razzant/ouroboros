@@ -1610,7 +1610,8 @@ _PILLAR = "document.getElementById('root').innerHTML = '<div style=\"height:1400
 # A card that loads with one 20 px line and changes only when the test calls into it. Its margins are its own, so its
 # natural height is where its last row ends plus the body's bottom margin, whatever its frame's height (the document's
 # scrollHeight is never less than its window, so it follows a frame that is too tall). It notes each size report it
-# sends (test observation only).
+# sends, with the fit it carries (0 before any), the window it was measured in and the rows it held then: a report goes
+# out in the task that measured it, so those are the rows measured (test observation only).
 _CHANGES_LATER = """(() => {
     document.head.insertAdjacentHTML('beforeend',
         '<style>body{margin:8px}#rows{margin:0;padding:0}#rows>div{height:20px;margin:0}</style>');
@@ -1618,7 +1619,11 @@ _CHANGES_LATER = """(() => {
     const rows = document.getElementById('rows');
     window.__reports = [];
     const report = window.__ouroWidgetReport;
-    if (report) window.__ouroWidgetReport = (message) => { window.__reports.push(message.height); report(message); };
+    if (report) window.__ouroWidgetReport = (message) => {
+        window.__reports.push({ height: message.height, window: message.window, fit: message.fit || 0,
+            rows: rows.children.length });
+        report(message);
+    };
     const natural = () => Math.ceil(rows.lastElementChild.getBoundingClientRect().bottom + window.scrollY
         + parseFloat(getComputedStyle(document.body).marginBottom));
     const fill = (count) => rows.replaceChildren(...Array.from({ length: count }, (_, i) =>
@@ -1654,7 +1659,7 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
     """A board frame out of view gets no animation frame. A change in it is measured all the same, so the card stands
     at the height its content now has, grown or shrunk, before the owner scrolls to it, and scrolling to it moves
     nothing. Kept running while Widgets is hidden, it changes there and is shown again below the fold: it has the
-    height of what it holds then, still before any scroll, from one report."""
+    height of what it holds then, still before any scroll, from what it reports once shown."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import sync_playwright
 
@@ -1710,7 +1715,8 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
             card = start["cards"]["status"]
             # Before any change: loaded and measured at its one line, below the fold of the board's own scroller,
             # under a pillar of its column that is mounted and measured whole.
-            assert loaded["ready"] == "complete" and loaded["reports"][-1:] == [loaded["natural"]], report
+            last = loaded["reports"][-1:]
+            assert loaded["ready"] == "complete" and [said["height"] for said in last] == [loaded["natural"]], report
             assert card["content"] == loaded["natural"] and abs(card["frame"] - loaded["natural"]) <= 1, report
             assert card["frameTop"] >= start["viewBottom"], ("not below the fold", report)
             assert under_a_pillar(start), ("no measured pillar above it", report)
@@ -1743,9 +1749,24 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
             report["since_hidden"] = since = inner.evaluate("() => window.__reports.slice(window.__kept)")
             assert abs(back["cards"]["status"]["frame"] - natural) <= 1, ("not measured when shown again", report)
             assert back["cards"]["status"]["frameTop"] >= back["viewBottom"], report
-            # Its one report since leaving is what it holds (while hidden or once shown, as the engine lays it out):
-            # never a height measured with no box.
-            assert since == [natural], ("one report of what it holds", report)
+            # What it reported since leaving is the height of the rows it held as it measured, never one measured with
+            # no box, and in a window the board gave it: the height of its 8 rows, then the one its 12 rows asked, never
+            # back (a jump). Its 8 rows: that height once more, in their window; a frame below the fold measures on its
+            # timer, so this may come after the board took the shrink. Its 12 rows: within one fit (a show starts a new
+            # one, which forgets what was said) once in either window, or in the first and then once more in the second:
+            # so while hidden, where the engine lays the frame out there, and again once shown.
+            gave = after["cards"]["status"]["frame"]
+            eight = [said for said in since if said["rows"] == 8]
+            twelve = [said for said in since if said["rows"] == 12]
+            assert len(eight) + len(twelve) == len(since), ("reports of other rows", report)
+            assert len(eight) <= 1 and all(said["height"] == shrunk["natural"] and abs(said["window"] - gave) <= 1
+                                           for said in eight), ("reports of the 8 rows", report)
+            assert twelve and all(said["height"] == natural for said in twelve), ("reports of the 12 rows", report)
+            steps = [0 if abs(said["window"] - gave) <= 1 else 1 if abs(said["window"] - natural) <= 1 else None
+                     for said in twelve]
+            assert None not in steps and steps == sorted(steps), ("12 rows measured elsewhere or back", report)
+            assert all([step for said, step in zip(twelve, steps) if said["fit"] == fit] in ([0], [1], [0, 1])
+                       for fit in {said["fit"] for said in twelve}), ("12 rows said again in one fit", report)
             assert back["scrollTop"] == start["scrollTop"] and back["scrollY"] == start["scrollY"], report
             # Scrolled to, it is already whole: nothing moves.
             page.locator(status).scroll_into_view_if_needed()
@@ -1757,6 +1778,108 @@ def test_a_card_that_changes_below_the_fold_has_its_height_before_it_is_scrolled
             assert errors == [], errors
         finally:
             (shots / f"{engine}-below-the-fold.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            context.close()
+            browser.close()
+
+
+# Each frame mounted for one card, with the height the page gives it as it goes in, before any report of its own.
+_MOUNTS = """(key) => {
+    window.__mounts = [];
+    new MutationObserver((records) => {
+        for (const record of records) for (const node of record.addedNodes) {
+            if (node.nodeName === 'IFRAME' && node.closest('[data-widget-key]')?.dataset.widgetKey === key) {
+                window.__mounts.push(parseFloat(node.style.getPropertyValue('--widget-frame-height')));
+            }
+        }
+    }).observe(document.body, { childList: true, subtree: true });
+}"""
+
+
+@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+def test_a_frame_left_running_stops_with_its_skill_and_forgets_its_height_whatever_its_policy_reads_since(
+        direct_server_with_data, engine):
+    """A card switched from Keep running to Auto as Widgets is left, its write still on its way, runs on in the hidden
+    page. Its skill disabled there, the hidden page reads the list and stops that frame, and forgets what it measured:
+    enabled again and shown, the next frame starts at the height the first one started at, not at the height the
+    stopped one measured."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    url = direct_server_with_data["url"]
+    data_dir = direct_server_with_data["data_dir"]
+    probe = _write_modules(data_dir, "board_policy_probe", {"status": _CHANGES_LATER}, {"status": "retain"})
+    key = f"{probe}:status"
+    status = f'[data-widget-key="{key}"]'
+    shots = evidence_dir(data_dir)
+    report = {}
+
+    def show(target: str) -> None:
+        page.evaluate("""(target) => [...document.querySelectorAll(`[data-nav-page="${target}"]`)]
+            .find((item) => getComputedStyle(item).display !== 'none')?.click()""", target)
+        page.wait_for_function("(shown) => document.getElementById('page-widgets')?.classList.contains('active') === shown",
+                               arg=target == "widgets")
+
+    def toggle(enabled: bool) -> None:
+        assert page.evaluate("""async ([skill, enabled]) => (await fetch(`/api/skills/${encodeURIComponent(skill)}/toggle`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled}),
+        })).status""", [probe, enabled]) == 200
+
+    def held_until(routes: list, failure: str) -> None:
+        deadline = time.monotonic() + 10
+        while not routes:
+            assert time.monotonic() < deadline, (failure, report)
+            page.wait_for_timeout(50)
+
+    with sync_playwright() as pw:
+        browser, context = launch(pw, engine, viewport={"width": 1440, "height": 1000})
+        page = context.new_page()
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            page.evaluate(_MOUNTS, key)
+            toggle(True)
+            show("widgets")
+            page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
+                                   arg=status, timeout=30_000)
+            first = report["first"] = page.evaluate("""(s) => ({ mounts: window.__mounts.slice(),
+                content: Number(document.querySelector(`${s} iframe`).dataset.widgetContentHeight) })""", status)
+            assert len(first["mounts"]) == 1 and abs(first["content"] - first["mounts"][0]) > 2, \
+                ("its measured height must differ from the height it started at", report)
+            # Keep running → Auto from its menu, the write's read of the stored policies held until Widgets is left.
+            reads = []
+            page.route("**/api/ui/preferences",
+                       lambda route: reads.append(route) if route.request.method == "GET" else route.continue_())
+            page.locator(f"{status} [data-widget-menu-trigger]").click()
+            page.locator('body > .skills-card-menu-dialog[open] [data-widget-start-mode="auto"]').click()
+            held_until(reads, "the policy change did not read the stored policies")
+            show("dashboard")
+            [route.continue_() for route in reads]; page.unroute("**/api/ui/preferences")
+            deadline = time.monotonic() + 10
+            while page.evaluate("""async (key) => (await (await fetch('/api/ui/preferences')).json())
+                    .widget_start_mode?.[key] || ''""", key) != "auto":
+                assert time.monotonic() < deadline, ("Auto was not saved", report)
+                page.wait_for_timeout(50)
+            assert page.locator(f"{status} iframe").count() == 1, ("the frame left running did not run on", report)
+            # Its skill disabled while Widgets is hidden: the hidden page reads the list and stops the frame.
+            lists = []
+            page.route("**/api/widgets", lambda route: lists.append(route))
+            toggle(False)
+            held_until(lists, "the disable did not have the hidden page read the list: a frame left running whose "
+                              "policy now reads Auto runs on with its skill gone")
+            [route.continue_() for route in lists]; page.unroute("**/api/widgets")
+            page.wait_for_function("(s) => !document.querySelector(`${s} iframe`)", arg=status, timeout=15_000)
+            # Enabled again and shown: the next frame starts where the first did, its stopped one's height forgotten.
+            toggle(True)
+            show("widgets")
+            page.wait_for_function("() => window.__mounts.length >= 2", timeout=30_000)
+            report["mounts"] = mounts = page.evaluate("() => window.__mounts.slice()")
+            assert abs(mounts[1] - mounts[0]) <= 1, ("started at the stopped frame's height, not over", report)
+            page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
+                                   arg=status, timeout=30_000)
+            assert errors == [], errors
+        finally:
+            (shots / f"{engine}-left-running-policy.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
             context.close()
             browser.close()
 
@@ -2020,6 +2143,121 @@ def test_a_report_on_its_way_when_the_fit_starts_over_is_not_taken_for_it(direct
             browser.close()
 
 
+# --- Reset size forgets a growth its stopped card was left in ----------------------------------------------------------
+# The page's side of every frame channel takes the first `pass` size reports of each frame and keeps the rest from it,
+# with what they said: a reporter's stop the page never hears.
+REPORT_GATE = """(() => {
+    if (window.top !== window) return;
+    const gate = window.__reportGate = { pass: Infinity, kept: [], counts: {} };
+    const own = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
+    Object.defineProperty(MessagePort.prototype, 'onmessage', {
+        configurable: true,
+        get() { return own.get.call(this); },
+        set(handler) {
+            if (typeof handler !== 'function') { own.set.call(this, handler); return; }
+            own.set.call(this, (event) => {
+                if (event.data?.type === 'ouro-widget-resize') {
+                    const count = gate.counts[event.data.nonce] = (gate.counts[event.data.nonce] || 0) + 1;
+                    if (count > gate.pass) { gate.kept.push(event.data); return; }
+                }
+                return handler(event);
+            });
+        },
+    });
+})();"""
+# At the owner's full width a follower (100vh between the default 8 px margins, 16 px more at every height); at the
+# author's one column of a board of three a 352 px list, 368 px with its margins. Its two neighbours wait for Start.
+_WIDE_FOLLOWER = """const wide = window.innerWidth >= 600;
+window.__wide = wide;
+document.head.insertAdjacentHTML('beforeend', wide ? '<style>#root{min-height:100vh}</style>'
+    : '<style>#root{height:352px;background:#234;color:#fff}</style>');
+document.getElementById('root').textContent = wide ? 'Follows its frame' : 'A 352 px list';
+"""
+
+
+@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+def test_reset_size_on_a_stopped_card_forgets_the_growth_it_was_left_in(direct_server_with_data, engine):
+    """A Manual card given only a width is left while its frame grows (320 -> 336 -> 352, its stop at 352 never heard
+    by the page) and comes back stopped. Reset size from its menu and Start: the module, now a 352 px list in the
+    author's one column, is measured anew and shown whole at 368 px, not held at 352 px by the growth it was left in.
+    Leaving and coming back without Reset goes on from that growth (widgets_geometry_polling.test.js)."""
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    url = direct_server_with_data["url"]
+    data_dir = direct_server_with_data["data_dir"]
+    idle = "document.getElementById('root').textContent = 'Idle';\n"
+    probe = _write_modules(data_dir, "reset_size_probe", {"follower": _WIDE_FOLLOWER, "left": idle, "right": idle},
+                           starts={"follower": "manual", "left": "manual", "right": "manual"})
+    key = f"{probe}:follower"
+    selector = f'[data-widget-key="{key}"]'
+    shots = evidence_dir(data_dir)
+    report = {}
+
+    def frame_height() -> float:
+        return page.locator(f"{selector} iframe").bounding_box()["height"]
+
+    def stopped() -> None:
+        page.wait_for_function("(s) => !document.querySelector(`${s} iframe`) && document.querySelector(`${s} [data-widget-power]`)?.textContent.trim() === 'Start'",
+                               arg=selector, timeout=15_000)
+
+    with sync_playwright() as pw:
+        browser, context = launch(pw, engine, viewport={"width": 1440, "height": 1000})
+        page = context.new_page()
+        page.add_init_script(REPORT_GATE)
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+            assert page.evaluate("""async (skill) => (await fetch(`/api/skills/${encodeURIComponent(skill)}/toggle`, {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: true}),
+            })).status""", probe) == 200
+            page.evaluate("""async (key) => fetch('/api/ui/preferences', {method: 'POST',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({widget_size: {[key]: {w: 12, h: 0}}})})""", key)
+            page.click('[data-nav-page="widgets"]')
+            stopped()
+            # Two reports of its frame reach the page (336 measured at 320, 352 at 336 after its echo); its stop does not.
+            page.evaluate("() => { window.__reportGate.pass = 2; }")
+            page.locator(f"{selector} [data-widget-power]").click()
+            page.wait_for_function("() => window.__reportGate.kept.some((said) => said.held > 0)", timeout=15_000)
+            inner = page.locator(f"{selector} iframe").element_handle().content_frame()
+            report["first"] = {"wide": inner.evaluate("() => window.__wide"), "frame": frame_height(),
+                               "kept": page.evaluate("() => window.__reportGate.kept")}
+            assert report["first"]["wide"] is True and abs(report["first"]["frame"] - 352) <= 1.5, report
+            # Widgets left: a Manual card's frame stops; the stop it said is never heard.
+            page.click('[data-nav-page="chat"]')
+            page.wait_for_function("(s) => !document.querySelector(`${s} iframe`)", arg=selector, timeout=15_000)
+            page.evaluate("() => { window.__reportGate.pass = Infinity; window.__reportGate.kept = []; }")
+            page.click('[data-nav-page="widgets"]')
+            stopped()
+            # Reset size from the stopped card's menu (it had only a width), then Start.
+            page.locator(f"{selector} [data-widget-menu-trigger]").click()
+            page.locator('body > .skills-card-menu-dialog[open] [data-widget-size="reset"]').click()
+            wait_until(page, """async (key) => ((await (await fetch('/api/ui/preferences')).json()).widget_size || {})[key]
+                === undefined""", key)
+            page.locator(f"{selector} [data-widget-power]").click()
+            page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight", arg=selector,
+                                   timeout=30_000)
+            inner = page.locator(f"{selector} iframe").element_handle().content_frame()
+            deadline = time.monotonic() + 8
+            while abs(frame_height() - 368) > 1.5 and time.monotonic() < deadline:
+                page.wait_for_timeout(100)
+            page.wait_for_timeout(600)
+            report["after_reset"] = {"frame": frame_height(), **inner.evaluate("""() => ({ wide: window.__wide,
+                inner: window.innerHeight, scroll: document.documentElement.scrollHeight,
+                overflow: document.documentElement.style.getPropertyValue('overflow-y') })""")}
+            after = report["after_reset"]
+            assert after["wide"] is False, report
+            assert abs(after["frame"] - 368) <= 1.5, ("held by the growth it was left in", report)
+            assert after["overflow"] == "hidden" and after["scroll"] <= after["inner"] + 1, report
+            page.screenshot(path=str(shots / f"{engine}-reset-size-stopped.png"))
+            assert errors == [], errors
+        finally:
+            (shots / f"{engine}-reset-size-stopped.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+            context.close()
+            browser.close()
+
+
 # --- a small drag keeps an exact height where the content has no height of its own -------------------------------------
 
 BODY = """(key) => { const body = document.querySelector(`[data-widget-key="${key}"] [data-widget-mount]`);
@@ -2033,7 +2271,8 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
     document fills its window and two that ask for their margins beyond any window (a margined 100vh root, a control at
     the bottom of a 100vh body) have no height of their own to catch: a drag of 12 px up or down sets that exact height,
     saved, and a reload keeps it. Paired: a bounded card whose content is taller, and a frame whose report outlived a
-    change of its height, still catch their content's own height and go natural there."""
+    change of its height, still catch their content's own height and go natural there, the frame also back at its first
+    height after its new document reported the same at another."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
     from playwright.sync_api import sync_playwright
 
@@ -2111,7 +2350,7 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             page.evaluate("""async (sizes) => fetch('/api/ui/preferences', {method: 'POST',
                 headers: {'Content-Type': 'application/json'}, body: JSON.stringify({widget_size: sizes})})""",
                           {**{key: {"w": 0, "h": 500} for key in keys.values()}, f"{SKILL}:table": {"w": 0, "h": 300},
-                           f"{SKILL}:long": {"w": 0, "h": 900}})
+                           f"{SKILL}:long": {"w": 0, "h": 904}})
             page.reload(wait_until="domcontentloaded", timeout=30_000)
             page.click('[data-nav-page="widgets"]')
             ready()
@@ -2152,8 +2391,10 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             report["table_after"] = page.evaluate(BODY, f"{SKILL}:table")
             assert not report["table_after"]["bounded"], report["table_after"]
             # And a frame: a long document's report stays what it was when its frame takes another height, so a drag that
-            # first moves it, then ends a few pixels from all its rows, is natural again. A follower reports anew at every
-            # height, so its report never comes to that.
+            # first moves it, then ends a few pixels from all its rows, is natural again. A follower reports anew at
+            # every height, so its report never comes to that. Widgets left and shown again, this Auto card's new
+            # document reports at 944 px what it reported at 904: the content's own at every height, so back at 904 px
+            # the drag still catches it (kept at its first height alone, it caught none).
             handle = f"{card('long')} [data-widget-height-handle]"
             page.locator(card("long")).evaluate("(node) => node.scrollIntoView({ block: 'start' })")
             page.wait_for_timeout(300)
@@ -2162,7 +2403,23 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             drag(page, handle, 0, 40, steps=8)
             wait_saved(page, "long", {"w": 0, "h": 944})
             wait_frame_height(page, "long", 944)
-            drag(page, handle, 0, natural - 944 - 6, steps=16)
+            before = counts(page)
+            page.click('[data-nav-page="chat"]')
+            wait_until(page, f"async (n) => ((await (await fetch('/api/extensions/{SKILL}/counts')).json())['long:dispose'] || 0) > n",
+                       arg=before.get("long:dispose", 0), timeout=10_000)
+            page.click('[data-nav-page="widgets"]')
+            wait_until(page, f"async (n) => ((await (await fetch('/api/extensions/{SKILL}/counts')).json())['long:mount'] || 0) > n",
+                       arg=before.get("long:mount", 0), timeout=15_000)
+            page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight", arg=card("long"),
+                                   timeout=15_000)
+            wait_frame_height(page, "long", 944)
+            report["long_remounted"] = page.evaluate(BODY, f"{SKILL}:long")
+            page.locator(card("long")).evaluate("(node) => node.scrollIntoView({ block: 'start' })")
+            page.wait_for_timeout(300)
+            drag(page, handle, 0, -40, steps=8)
+            wait_saved(page, "long", {"w": 0, "h": 904})
+            wait_frame_height(page, "long", 904)
+            drag(page, handle, 0, natural - 904 - 6, steps=16)
             wait_saved(page, "long", None)
             wait_frame_height(page, "long", natural, slack=2)
             assert errors == [], errors

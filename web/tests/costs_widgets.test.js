@@ -913,6 +913,35 @@ test('a resting card stands as tall as the frame it will get: under the authorâ€
         'a return starts at the height the frame will be given, with no jump to it');
 });
 
+// A framed widget's frame is stopped whenever Costs is left and mounted again on return, as an Auto card's on Widgets.
+// Its card keeps what the frame said as Widgets keeps it (widgets.js frameFitAfter, frameRequest), apart from the
+// board's: a growth left between its echo and its stop is the next document's request (forgotten, a follower so left
+// grew 16 px a visit), a stop is its stop, and a height said in two windows is the content's own.
+test('a frame left on Costs is mounted again with what its card keeps, as on Widgets', async (t) => {
+    const policies = [];
+    const { widgets } = stand(t, { tabs: [placed('quota')], mountTab: (state, mount, tab, { policy }) => {
+        const frame = document.createElement('iframe');
+        mount.replaceChildren(frame);
+        policies.push(policy);
+        policy.starting();
+        return () => { frame.remove(); return Promise.resolve(); };
+    } });
+    const visit = async (...reports) => {
+        widgets.show();
+        await flush();
+        const policy = policies.at(-1);
+        const found = [policy.asked?.() ?? null, policy.geometry().height];
+        reports.forEach((report) => policy.measured(...report));
+        widgets.leave();
+        await flush();
+        return found;
+    };
+    const found = [await visit([336, 0, 320], [352, 0, 336, 16]), await visit([352, 16, 352]),
+        await visit([500, 0, 320], [500, 0, 500]), await visit()];
+    assert.deepEqual(found, [[null, 320], [{ height: 352, window: 336, echoed: 16, held: 0 }, 352],
+        [{ height: 352, window: 352, echoed: 0, held: 16 }, 352], [{ height: 500, window: 0, echoed: 0, held: 0 }, 500]]);
+});
+
 test('each card is named by its own authored heading, including overlapping revisions of one key', async (t) => {
     const stops = [];
     const named = (key, title, revision = 'r1') => { const [skill, tab_id] = key.split(':'); return { ...placed(skill, { revision }), key, tab_id, title }; };

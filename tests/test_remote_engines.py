@@ -2460,7 +2460,8 @@ def test_bytes_that_change_on_the_way_under_the_same_name_are_refused_before_the
     _git(copy, "add", "link")
     _git(copy, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "link")
     altered = tmp_path / "altered"
-    shutil.copytree(copy, altered, symlinks=True)
+    # Only the working files feed the archive. Git can retire a maintenance lock while we copy.
+    shutil.copytree(copy, altered, symlinks=True, ignore=shutil.ignore_patterns(".git"))
     if change == "content":
         (altered / "a.txt").write_text("alphA\n")  # same name and size, other bytes
     elif change == "mode":
