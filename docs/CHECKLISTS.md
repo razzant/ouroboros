@@ -853,16 +853,14 @@ the reviewer's word.
 
 ### Critical threshold rule (applies to ALL items)
 
-Before marking any skill item CRITICAL you MUST be able to answer YES to ALL of:
-1. I can name the **exact file, symbol, function, or manifest field** inside
-   the reviewed skill package that makes this problem live RIGHT NOW.
-2. That artifact actually appears in the file pack or manifest I have been
-   given (not a hypothetical future use the skill *might* grow into).
-3. The fix requires a **change to the skill payload or manifest** — not a
-   follow-up task on the host or a speculative "the author might one day
-   add X" guard.
-
-If you cannot satisfy all three, use **advisory**, not critical.
+For a CRITICAL finding, cite the exact file, symbol, function or manifest
+field you inspected in the package. Show a live defect needing a payload or
+manifest fix, not a host fix or hypothetical guard. If the defect depends on
+external behavior, cite evidence you checked for the applicable API or
+dependency version. Call sites, version ranges and memory alone do not prove
+that behavior. Keep grounded but unverified risks advisory where the item
+allows; state the assumption. Established hard trust-boundary violations
+always block. Never file a hard-item FAIL on an assumption.
 
 One root cause = one FAIL entry. Do NOT split one underlying problem into
 multiple FAIL items that all require the same change. If the author's answer
