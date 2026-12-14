@@ -231,15 +231,7 @@ class RgMatch:
 
 
 class RgSearchResult(NamedTuple):
-    """Outcome of a ripgrep search: the matches plus two independent caps.
-
-    truncated = the max_results cap was hit; file_capped = the file-scan cap
-    (MAX_SEARCH_FILES_SCANNED) was hit so parts of the tree were not searched;
-    deadline_hit = the wall-clock budget expired before all files/batches were
-    searched (results — incl. a "no matches" — may be INCOMPLETE, distinct from
-    the max_results cap). Grouping these keeps ``format_search_result`` within the
-    parameter limit.
-    """
+    """Hits and distinct cutoffs: result budget, loose file cap, virtual file cap and deadline."""
 
     matches: list[RgMatch]
     truncated: bool
@@ -247,6 +239,7 @@ class RgSearchResult(NamedTuple):
     deadline_hit: bool = False
     files_selected: int | None = None
     python_regex_files: int = 0  # container/packed sources a regex search read with Python ``re``, not ripgrep
+    virtual_file_capped: bool = False
 
 
 def _rg_binary() -> str:
@@ -407,6 +400,15 @@ def format_dropped_files_note(dropped: dict[str, int] | None) -> str:
     return f" {total} file(s) were present but not searched ({details})."
 
 
+def format_file_cap_note(*, loose: bool, virtual: bool) -> str:
+    """Name the capped scan, not the combined file count."""
+    if not (loose or virtual):
+        return ""
+    phase = ("both the loose and the container/packed scans" if loose and virtual else
+             "the loose scan" if loose else "the container/packed scan")
+    return f" Scan stopped at the {MAX_SEARCH_FILES_SCANNED}-file cap in {phase}; narrow the path or glob."
+
+
 def format_search_result(
     *,
     display_path: str,
@@ -418,13 +420,9 @@ def format_search_result(
     result: RgSearchResult,
     dropped: dict[str, int] | None = None,
 ) -> str:
-    matches, truncated, file_capped = result.matches, result.truncated, result.file_capped
+    matches, truncated = result.matches, result.truncated
     deadline_hit = result.deadline_hit
-    cap_note = (
-        f" Scan stopped after {MAX_SEARCH_FILES_SCANNED} files — large parts of "
-        "the tree were not searched; narrow the path or glob."
-        if file_capped else ""
-    )
+    cap_note = format_file_cap_note(loose=result.file_capped, virtual=result.virtual_file_capped)
     # A deadline cutoff means even a "no matches" may be INCOMPLETE — surface it in BOTH
     # branches so the caller never reads a timed-out search as an authoritative empty result.
     deadline_note = (
@@ -453,8 +451,8 @@ def format_search_result(
     header += selection_note
     if truncated:
         header += f" — truncated at {max_results} results"
-    if file_capped:
-        header += f" — scan stopped at {MAX_SEARCH_FILES_SCANNED} files (narrow the path/glob)"
+    if cap_note:
+        header += " —" + cap_note.rstrip(".")
     if deadline_hit:
         header += " — stopped at the time budget (results may be incomplete)"
     if dropped_note:

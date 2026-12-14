@@ -365,6 +365,84 @@ def test_artifacts_store_routes_checkpoints_into_container(tmp_path):
     assert artifacts.collect_task_artifact_records(data, tid) == []
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("expiry", ["containers", "packs", "pack-members", None])
+def test_search_reports_an_empty_virtual_scan_cut_by_its_deadline(tmp_path, monkeypatch, fallback, expiry):
+    from types import SimpleNamespace
+
+    from ouroboros import code_search_rg, task_source_views as tsv
+
+    data = tmp_path / "data"
+    data.mkdir()
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    clock, phases = {"now": 0, "deadline": 0}, []
+    monkeypatch.setattr(tsv, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+
+    def loose_files(*args, **kwargs):
+        if fallback:
+            raise FileNotFoundError("simulated missing rg")
+        return code_search_rg.RgSearchResult([], False, False, False, 0)
+
+    def discover(phase, deadline):
+        phases.append(phase)
+        clock["deadline"] = deadline
+        if phase == expiry:
+            clock["now"] = deadline + 1
+        return []
+
+    def packs(root, *, deadline):
+        found = discover("packs", deadline)
+        return [(data, "fixture", None)] if expiry == "pack-members" else found
+
+    def names(root, task_id):
+        discover("pack-members", clock["deadline"])
+        return {}
+
+    monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
+    monkeypatch.setattr(tsv, "_container_targets", lambda root, *, deadline: discover("containers", deadline))
+    monkeypatch.setattr(tsv, "_pack_search_targets", packs)
+    monkeypatch.setattr(tsv, "_packed_checkpoint_names", names)
+    result = core._code_search(ctx, root="runtime_data", query="absent fixture text")
+    assert result.startswith("No matches found"), result
+    assert ("results may be incomplete" in result) == (expiry is not None), result
+    assert phases == (["containers"] if expiry == "containers" else ["containers", "packs", "pack-members"]
+                      if expiry == "pack-members" else ["containers", "packs"])
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_search_reports_the_file_cap_between_source_containers(tmp_path, monkeypatch, fallback):
+    from ouroboros import code_search_rg
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=data)
+    rel, needle = "source_handles/context_checkpoints/member.txt", "hit only in the second container"
+    for task, text in (("a", "ordinary text"), ("b", needle)):
+        tss.put_source(data, task, rel, text.encode(), category="context_checkpoints", source_id="member")
+    (data / "loose.txt").write_text("one loose file", encoding="utf-8")
+
+    def loose_files(root, *_args, **_kwargs):
+        if fallback:
+            raise FileNotFoundError("simulated missing rg")
+        return code_search_rg.RgSearchResult([], False, False, False, int((root / "loose.txt").is_file()))
+
+    monkeypatch.setattr(code_search_rg, "search_with_rg", loose_files)
+    options = {"root": "runtime_data", "include": "*.txt"}
+    with monkeypatch.context() as patch:
+        patch.setattr(code_search_rg, "MAX_SEARCH_FILES_SCANNED", 1)
+        patch.setattr(core, "_MAX_SEARCH_FILES_SCANNED", 1)
+        capped = core._code_search(ctx, needle, **options)
+        assert capped.startswith("No matches found") and "1-file cap in the container/packed scan" in capped
+        found = core._code_search(ctx, "ordinary text", **options)
+        assert found.startswith("Found 1 match") and "1-file cap in the container/packed scan" in found
+        count = "2 files searched" if fallback else "2 file(s) selected"
+        assert count in capped and count in found
+        complete = core._code_search(ctx, needle, path="task_results/artifacts/a", **options)
+        assert complete.startswith("No matches found") and "Scan stopped" not in complete
+    assert f"b/{rel}:1: {needle}" in core._code_search(ctx, needle, **options)
+
+
 @pytest.mark.parametrize("linked", ["task_results", "task_folder"])
 def test_symlinked_layout_writes_reads_lists_and_searches_container(tmp_path, monkeypatch, linked):
     from ouroboros import task_source_views as tsv
@@ -501,7 +579,7 @@ def test_a_container_search_reads_every_row_on_one_connection(tmp_path, monkeypa
 
 
 def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monkeypatch):
-    from ouroboros import code_search_rg
+    from ouroboros import code_search_rg, task_source_views
 
     data, repo, tid = tmp_path / "data", tmp_path / "repo", "task-dialect"
     repo.mkdir()
@@ -510,9 +588,7 @@ def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monk
     tss.put_source(data, tid, "workspace_residual/w/row.txt", b"sample 47\n", category="workspace_residual", source_id="w")
     ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=tid)
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
-    try:
-        code_search_rg._rg_binary()
-    except Exception:
+    if not code_search_rg._rg_binary():
         pytest.skip("ripgrep is not available on this host")
     regex_out = core._code_search(ctx, "[[:digit:]]+", root="artifact_store", regex=True)
     assert "loose_note.txt:1:" in regex_out
@@ -520,6 +596,14 @@ def test_regex_search_discloses_python_regex_on_container_sources(tmp_path, monk
     literal_out = core._code_search(ctx, "sample 47", root="artifact_store")
     assert "loose_note.txt:1:" in literal_out and "workspace_residual/w/row.txt:1:" in literal_out
     assert "Python regex" not in literal_out and "(ripgrep)" in literal_out
+
+    def unexpected_virtual_search(*_args, **_kwargs):
+        pytest.fail("an exhausted result budget should not scan virtual sources")
+
+    monkeypatch.setattr(task_source_views, "search_virtual_sources", unexpected_virtual_search)
+    capped = core._code_search(ctx, "sample 47", root="artifact_store", max_results=1)
+    assert "(ripgrep)" in capped and "truncated at 1 result" in capped
+    assert "loose_note.txt:1:" in capped and "workspace_residual/w/row.txt:1:" not in capped
 
 
 def test_streaming_code_search_finds_virtual_checkpoint_without_materializing(tmp_path, monkeypatch):

@@ -273,7 +273,8 @@ def _snapshot(coverage: Mapping[str, Any], query: Mapping[str, Any],
         for seq, _row in selected:
             digest.update(f"{seq}\n".encode("ascii"))
         payload["ordered_hits_sha256"] = digest.hexdigest()
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8", "surrogatepass")  # bind the original query, including surrogate delimiters
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -735,13 +736,14 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
                   count: int = 100, offset: int = 0, snapshot: str = "", filters: Mapping[str, str]) -> str:
     """One page of rows whose typed fields satisfy ``query``, as text (``search`` rendered)."""
     from ouroboros.dialogue_provenance import RoomLabelResolver
+    from ouroboros.memory import chat_history_page_text, chat_history_read_error
 
     root = pathlib.Path(memory.drive_root)
     try:
         found = search(memory, query, room=room, voice=voice, order=order, count=count, offset=offset,
                        snapshot=snapshot, filters=filters)
-    except Exception as exc:  # the legacy reader's sentence for a store it cannot read
-        return f"(error reading history: {exc})"
+    except Exception as exc:
+        return chat_history_read_error(exc)
     if found["refused"]:
         return found["refused"]
     hits, gaps = found["hits"], found["gaps"]
@@ -764,10 +766,10 @@ def words_history(memory: Any, query: WordQuery, *, room: Optional[int], voice: 
     for note in found["notes"]:
         header += f" Note: {note}."
     header += f" Read by {found['path']}."
-    if not hits:
-        if found["observed"]:
-            return header
-        return header + ("\n\n(no rows whose words match)" if found["total"] == 0 else
-                         "\n\n(no matching rows in the readable part; absence is not established)")
-    rooms = RoomLabelResolver(root)
-    return header + "\n\n" + "\n".join(_line(root, hit, query, rooms) for hit in hits)
+    if hits:
+        rooms = RoomLabelResolver(root)
+        header += "\n\n" + "\n".join(_line(root, hit, query, rooms) for hit in hits)
+    elif not found["observed"]:
+        header += ("\n\n(no rows whose words match)" if found["total"] == 0 else
+                   "\n\n(no matching rows in the readable part; absence is not established)")
+    return chat_history_page_text(header)

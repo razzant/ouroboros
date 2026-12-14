@@ -125,6 +125,13 @@ def _physical_key(ref: dict) -> tuple:
     return ref["chat_id"], ref["ts"], ref["row_sha256"]
 
 
+def _attachment_receipt_id(row: dict) -> str:
+    if row.get("direction") != "in" or row.get("attachment_manifest") or row.get("attachment_manifest_ref"):
+        return ""
+    value = row.get("client_message_id")
+    return "" if value is None else str(value)  # the receipt key, not a rewrite of the original id
+
+
 def _quiz_answer_key(row: dict, chat_id: int) -> tuple | None:
     """Only a canonical accepted quiz answer may have several physical history writes for one decision."""
     if row.get("type") != "quiz_answer" or row.get("source") != "owner_quiz_answer" or row.get("direction") != "system":
@@ -161,7 +168,9 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
     if chat_id not in projects and chat_id not in {0, 1} and not rows and not coverage["gaps"]:
         return None
     from ouroboros.chat_annotations import addressed_chat_annotations
-    annotations = addressed_chat_annotations(root)
+    # Only rows needing the attachment fallback can use these receipts.
+    annotations = addressed_chat_annotations(root, message_ids={_attachment_receipt_id(row) for row in rows} - {""},
+                                             placement_gaps=coverage["gaps"])
     from ouroboros.chat_chain import format_address, row_address, iter_room_rows  # D06->D15 is lazy-only
     from ouroboros.chronicle_import import row_lineage
     from ouroboros.store import StoreError
@@ -192,12 +201,11 @@ def read_room_source(drive_root: Any, chat_id: int, *, task_id: str = "",
                 continue  # the canonical history still retains each physical write
             quiz_answers.add(answer)
         pos = positions.get(address["row_sha256"]) if positions else None
-        message = row.get("client_message_id")
         display_address = format_address(address)
-        annotation = annotations.get((address["chat_id"], message, display_address), {}) if message else {}
-        if (row.get("direction") == "in" and not row.get("attachment_manifest")
-                and not row.get("attachment_manifest_ref") and isinstance(annotation.get("attachment_manifest"), list)):
-            row = {**row, "attachment_manifest": annotation["attachment_manifest"]}
+        if receipt_id := _attachment_receipt_id(row):
+            annotation = annotations.get((address["chat_id"], receipt_id, display_address), {})
+            if isinstance(annotation.get("attachment_manifest"), list):
+                row = {**row, "attachment_manifest": annotation["attachment_manifest"]}
         fields = _row_projection(row, "chat", len(source_rows) + 1, root, pos=pos, lineage=lineage)
         fields["row_address"] = display_address
         projected = projected_reply_fields(root, chat_id, row, fields, visibility=visibility)
