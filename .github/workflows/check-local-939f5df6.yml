@@ -1,4 +1,4 @@
-name: Trace offline report on synthetic inputs at 939f5df6
+name: Compare two failed context checks with the parent of 939f5df6
 on:
   push:
     branches: [qa/local-models-939f5df6]
@@ -25,24 +25,16 @@ jobs:
           test "$(git rev-parse HEAD^)" = "$OURO_SIZE_RATCHET_BASE_REF"
           git diff --check HEAD^ HEAD
       - uses: ./.github/actions/setup-python-env
-      - name: Capture the internal exception on the two synthetic empty-root fixtures
+      - name: Compare first contact and synthetic provider fixtures on the two trees
         run: |
-          python -B - <<'PY'
-          import sys, traceback, pytest
-          class Observe:
-              def pytest_runtest_setup(self, item):
-                  from devtools import context_fit_report as cli
-                  if getattr(cli.report, 'instrumented', False): return
-                  original = cli.report
-                  def measure(*args, **kwargs):
-                      try: return original(*args, **kwargs)
-                      except PermissionError as e:
-                          traceback.print_exception(type(e),e,e.__traceback__,file=sys.__stderr__)
-                          raise
-                  measure.instrumented = True
-                  cli.report = measure
-          raise SystemExit(pytest.main(['-o','addopts=','-s','-vv','--tb=short','tests/test_context_fit_report_production_inputs.py::test_empty_current_facts_can_be_measured_from_inside_the_data_directory'],plugins=[Observe()]))
-          PY
-      - name: Measure this single change against its verified parent, not a release push
-        if: ${{ !cancelled() }}
-        run: env -u GITHUB_EVENT_NAME python -m pytest -o addopts= -v --tb=short -rs -m size_ratchet tests/test_reference_book_budgets.py tests/test_smoke.py tests/test_repo_health_smoke.py
+          set -euo pipefail
+          python_bin=$(command -v python)
+          parent=$(mktemp -d "$RUNNER_TEMP/parent-XXXXXXXX")
+          test "$(git rev-parse HEAD~1^{tree})" = 8786173a006444482d0aa8b3578d73bc0ffbad54
+          git archive HEAD^ | tar -x -C "$parent"
+          failed=0
+          for dir in "$parent" "$GITHUB_WORKSPACE"; do
+            if [ "$dir" = "$parent" ]; then echo 8dc60e79; else echo 939f5df6; fi
+            (cd "$dir" && "$python_bin" -B -m pytest -p no:cacheprovider -o addopts= -vv --tb=short tests/test_first_contact_local_server.py::test_real_loop_first_contact_learns_native_window_without_server tests/test_llm_provider_golden.py) || failed=1
+          done
+          exit "$failed"
