@@ -218,11 +218,9 @@ def test_executor_cleanup_ignores_owner_shaped_forged_host_pid_records(tmp_path,
     assert workspace_executor.kill_all_foreground(data, wait=False) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="signalability without a command stamp is legacy POSIX behavior")
 def test_executor_cleanup_kills_a_hash_less_record_of_our_own_live_child(tmp_path, monkeypatch):
-    """A record whose command line could not be captured at register time (macOS
-    `ps` right after the spawn, Windows always) still names OUR child: it is alive
-    and answers signal 0, so the panic cleanup must kill it — the forged-record
-    rule above refuses only pids we cannot signal (macOS full-test 33658408570)."""
+    """When ps cannot stamp our POSIX child at spawn, the legacy path keeps the signalability check."""
     import subprocess
     import sys
 
@@ -247,6 +245,30 @@ def test_executor_cleanup_kills_a_hash_less_record_of_our_own_live_child(tmp_pat
     finally:
         child.kill()
         child.wait(timeout=10)
+
+
+def test_windows_executor_cleanup_does_not_signal_unverified_hashless_record(tmp_path, monkeypatch):
+    """No birth and no Job are not authority to signal, even for a live owner-shaped legacy record."""
+    from ouroboros import platform_layer, process_identity, workspace_executor as executor
+
+    pid = 2**31 - 1  # inert: only the doubles below may observe it
+    monkeypatch.setattr(executor, "IS_WINDOWS", True)
+    monkeypatch.setattr(executor, "_process_command_sha256", lambda _: "")
+    monkeypatch.setattr(process_identity, "process_kernel_birth", lambda _: None)
+    monkeypatch.setattr(executor, "pid_provably_gone", lambda _: False)
+
+    def cannot_signal(*_args, **_kwargs):
+        pytest.fail("a Windows PID without Job or birth proof must not be signalled")
+
+    monkeypatch.setattr(executor, "_kill_host_pid", cannot_signal)
+    monkeypatch.setattr(executor, "kill_pid_tree", cannot_signal)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", cannot_signal)
+    path = executor._register_process(tmp_path, {"record_type": "foreground", "executor_type": "local", "host_pid": pid})
+    before = path.read_bytes()
+    assert executor.kill_all_foreground(tmp_path, wait=False) == []  # the fast identity filter admits nothing
+    (receipt,) = executor.kill_all_foreground(tmp_path, wait=True)
+    assert receipt["id"] == path.stem and receipt["state"] == "cleanup_pending" and not receipt["cleanup_dispatched"]
+    assert path.read_bytes() == before
 
 
 def test_executor_cleanup_ignores_pidless_docker_service_records(tmp_path, monkeypatch):

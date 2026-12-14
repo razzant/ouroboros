@@ -14,7 +14,9 @@ import json
 import pathlib
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 from tests._workspace_git import git_repository
 
 
@@ -386,6 +388,124 @@ def test_root_done_path_defers_to_quiescence_when_children_live(tmp_path, monkey
         _ctx(data), {"id": "root1", "root_task_id": "root1"}, "root1",
     )
     assert [s[1] for s in spawned] == ["root1"]
+
+
+@pytest.mark.parametrize("rail", ["reaped", "saved_terminal", "adopted_answer", "not_a_child", "cancel"])
+def test_task_done_checkpoints_after_the_last_timed_out_child_releases_its_slot(tmp_path, monkeypatch, rail):
+    from ouroboros import coop_checkpoint
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import events, events_coop_checkpoint, queue, task_reaper, workers
+
+    root, child = "root1", "child1"
+    root_task = {"id": root, "root_task_id": root, "delegation_role": "root"}
+    child_task = _subagent_task(child, root)
+    end_row = {"task": child_task, "worker_id": 7}
+    proc = SimpleNamespace(pid=731)
+    slot = workers.Worker(wid=7, proc=proc, in_q=None, busy_task_id=child, reaping=True, detached_row=end_row)
+    ctx = _ctx(tmp_path, running={root: {"task": root_task, "worker_id": 0}})
+    ctx.WORKERS = {7: slot}
+    ctx.append_jsonl = Mock()
+    ctx.persist_queue_snapshot = Mock()
+    monkeypatch.setattr(workers, "WORKERS", ctx.WORKERS)
+    monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
+    monkeypatch.setattr(queue, "RUNNING", ctx.RUNNING)
+    monkeypatch.setattr(queue, "PENDING", ctx.PENDING)
+
+    # Keep both real task_done dispatches and their row releases. No live
+    # delivery, control effects, worker/process work or Git escapes this test.
+    for name in (
+        "supervisor.update_merge.abort_orphaned_assisted_tx",
+        "supervisor.update_merge.release_assisted_writer_gate_after_task",
+        "supervisor.consciousness_carriers.finish_pooled_wake",
+        "supervisor.queue_transitions.reconcile_terminal_task_projections",
+        "ouroboros.peer_replies.deliver_owed",
+        "ouroboros.project_dialogue.append_terminal_task_projection",
+        "ouroboros.post_task_checkpoint.settle_terminal_projection",
+        "ouroboros.model_wait.record_execution_close",
+        "ouroboros.presence_carrier.settle_ended_turn",
+        "supervisor.queue.clear_acceptance_fence_for_root",
+        "supervisor.queue_transitions.clear_budget_root_fence_for_settled_tree",
+        "supervisor.owner_pause_control.mark_tree_changed",
+        "supervisor.owner_pause_control.refresh_owner_pause_tree",
+        "supervisor.continuation_admission.release_settled_continuations",
+        "supervisor.events_task_done._push_terminal_log",
+        "supervisor.events_task_done._settle_unanswered_owner_mail",
+        "supervisor.events._maybe_notify_provider_death",
+        "supervisor.workers._reconcile_confirmed_dead_review_owner",
+        "supervisor.worker_health._retire_dead_model_consumers",
+        "ouroboros.tools.services.archive_task_service_logs",
+        "ouroboros.owner_hurry.retry_reset",
+        "ouroboros.delegate_terminal.refresh_terminal_reconciliation",
+        "supervisor.terminal_delivery.deliver_miss_lane_outcome",
+        "supervisor.task_reaper._respawn_after_reap",
+    ):
+        monkeypatch.setattr(name, Mock())
+    monkeypatch.setattr(queue, "_task_drive_for_task", lambda *a: tmp_path)
+    monkeypatch.setattr(queue, "reconstruct_task_cost", lambda *a, **k: {})
+    monkeypatch.setattr(task_reaper, "_incident_chat_id", lambda *a: None)
+    monkeypatch.setattr("ouroboros.observability.salvaged_output_note", lambda *a, **k: "")
+    monkeypatch.setattr("supervisor.cancel_publication._audit_delegated_runs_on_kill", lambda *a, **k: {})
+    monkeypatch.setattr(events, "_bound_project_chat_id", lambda *a: 0)
+    monkeypatch.setattr(events, "_authoritative_terminal_cost", lambda *a: {})
+    monkeypatch.setattr(events, "_task_done_review_projection", lambda *a: None)
+    git = Mock(return_value=[])
+    monkeypatch.setattr(coop_checkpoint, "checkpoint_commit_coop_roots", git)
+    monkeypatch.setattr(events_coop_checkpoint, "threading", SimpleNamespace(
+        Thread=lambda *, target, **kw: SimpleNamespace(start=target),
+    ))
+
+    write_task_result(tmp_path, root, "failed", title="Saved work", reason_code="budget_exhausted")
+    events.dispatch_event({"type": "task_done", "task_id": root, "worker_id": 0,
+                           "status": "failed", "_files_prepared_attempt": 1}, ctx)
+    assert not ctx.RUNNING and slot.detached_row is end_row
+    git.assert_not_called()  # the last child is still physically ending
+
+    # Drive the real reaper from the detached timeout row, with synthetic
+    # process proof. Neither the event nor a test injection supplies lineage.
+    status = {"saved_terminal": "completed", "cancel": "cancelled"}.get(rail, "running")
+    write_task_result(tmp_path, child, status, parent_task_id=root, root_task_id=root,
+                      delegation_role="" if rail == "not_a_child" else "subagent")
+    bus = Mock()
+    monkeypatch.setattr(workers, "get_event_q", lambda: bus)
+    if rail == "cancel":
+        task_reaper._release_timeout_slot({"worker": slot, "meta": end_row}, queue)
+        queue._emit_cancel_task_done(child_task, child)
+    else:
+        proof = Mock(return_value=True)
+        monkeypatch.setattr(task_reaper, "_exit_proven", proof)
+        kill = Mock(side_effect=AssertionError("the reaper must not signal an exited worker"))
+        monkeypatch.setattr(task_reaper, "_kill_and_confirm_worker_dead", kill)
+        monkeypatch.setattr(task_reaper, "_load_post_kill_terminal_result", lambda *_: (
+            ("completed", load_task_result(tmp_path, child)) if rail == "saved_terminal" else ("", None)
+        ))
+
+        def adopt(*_):
+            if rail == "adopted_answer":
+                write_task_result(tmp_path, child, "completed", result="Held answer")
+                return {"status": "completed"}
+            return None
+
+        monkeypatch.setattr(task_reaper, "_adopt_held_answer", adopt)
+        task_reaper.reap_timed_out_task({
+            "worker_id": 7, "worker": slot, "proc": proc, "task_id": child,
+            "meta": end_row, "task": child_task, "task_type": "task", "terminal_reason": "deadline",
+        })
+        proof.assert_called_once_with(proc)
+        kill.assert_not_called()
+    assert slot.detached_row is None and slot.busy_task_id is None
+    git.assert_not_called()  # the reaper emits; it does not run the checkpoint
+    bus.put.assert_called_once()
+    (event,), _ = bus.put.call_args
+    assert "delegation_role" not in event
+    if rail != "cancel":
+        assert "root_task_id" not in event
+    events.dispatch_event(event, ctx)
+    if rail in {"reaped", "saved_terminal", "adopted_answer"}:
+        git.assert_called_once_with(tmp_path, root, title="Saved work", has_live_tree_tasks=False)
+    else:
+        git.assert_not_called()
+    assert not ctx.RUNNING and ctx.persist_queue_snapshot.call_count == 2
+    ctx.append_jsonl.assert_not_called()  # dispatch_event did not swallow a handler fault
 
 
 # --- interrupted git operations (P6-4) --------------------------------------

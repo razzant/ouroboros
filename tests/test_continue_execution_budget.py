@@ -246,6 +246,7 @@ def test_a_crash_terminal_closes_the_dead_attempt(pool):
     meta["attempt"] = meta["task"]["_attempt"] = 2
     recover_confirmed_dead_worker({"kind": "confirmed_dead_worker", "worker_id": 7, "worker": worker,
                                    "task_id": "budget-1", "meta": meta, "task": dict(meta["task"]), "attempt": 2,
+                                   "phase_generation": meta["phase_generation"],  # the dispatch that died
                                    "exitcode": -9, "drive_root": str(pool.root), "skip_respawn": True})
 
     stored = load_task_result(pool.root, "budget-1")
@@ -277,6 +278,7 @@ def test_a_worker_that_saved_its_own_terminal_then_died_closes_the_attempt(pool)
 
     recover_confirmed_dead_worker({"kind": "confirmed_dead_worker", "worker_id": 7, "worker": worker,
                                    "task_id": "budget-1", "meta": meta, "task": dict(meta["task"]), "attempt": 1,
+                                   "phase_generation": meta["phase_generation"],  # the dispatch that died
                                    "exitcode": 1, "drive_root": str(pool.root), "skip_respawn": True})
     [done] = [event for event in events if event.get("type") == "task_done"]
     assert pool.workers.RUNNING["budget-1"] is meta and "execution_consumed" not in load_task_result(

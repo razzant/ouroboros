@@ -54,6 +54,36 @@ def test_queue_lookup_indexes_only_this_read_and_keeps_row_precedence(tmp_path, 
     monkeypatch.setattr(task_status, "_load_queue_snapshot", lambda root: {"_snapshot_invalid": True})
     assert TaskReads(tmp_path).queue_task_status(tmp_path, "new") == ("unknown", {})
 
+
+def test_a_batched_effective_read_indexes_physical_endings_once_without_admitting_them(tmp_path, monkeypatch):
+    from ouroboros import task_status
+
+    visits = []
+
+    class Endings(list):
+        def __iter__(self):
+            visits.append(len(self))
+            return super().__iter__()
+
+    ids = [f"ending-{index}" for index in range(40)]
+    endings = Endings({"id": tid, "task": {"id": tid, "root_task_id": tid, "parent_task_id": None}}
+                      for tid in ids)
+    snapshot = {"generation": "g", "_queue_alive": {"generation": "g", "ts": "2027-01-15T08:00:00Z"},
+                "pending": [], "running": [], "ending": endings}
+    monkeypatch.setattr(task_status, "_load_queue_snapshot", lambda _root: snapshot)
+    reads = TaskReads(tmp_path, history_live={"epoch": 1_800_000_000.0, "direct": {}, "presence": []})
+    for tid in ids:
+        row = {"task_id": tid, "status": "running", "ts": "2026-05-28T00:00:00Z", "result": tid}
+        view = task_status.effective_task_result(tmp_path, row, materialize_artifacts=False, reads=reads)
+        assert view["status"] == "running" and view["result"] == tid
+        observed = view["execution_observation"]
+        assert observed["reason"] == "queue_ending" and observed["state"] == "unknown"
+        assert "status" not in observed and "dispatch" not in observed
+        assert reads.queue_task_status(tmp_path, tid) == ("", {})
+        assert task_status._queue_task_status(snapshot, tid) == ("", {})
+    assert visits == [len(ids)]
+
+
 TS = "2026-10-16T10:00:00Z"
 BULK = {  # every dropped path, filled so a reader that used one would change the page
     "loop_outcome": {"usage": {"total_rounds": 3, "cost_usd": 9.0, "extra": "U" * 100_000},

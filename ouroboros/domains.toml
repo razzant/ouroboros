@@ -804,6 +804,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/test_parallelism.py" = "D09"  # cores-and-memory worker budget shared with nested test runners
 "ouroboros/process_custody.py" = "D09"
 "ouroboros/launch_custody.py" = "D09"  # one selection of service launches across the ledger and ownership copies
+"ouroboros/worker_starts.py" = "D09"  # what a gated Windows worker's server starts and stops for it, over its pipe
 "ouroboros/process_identity.py" = "D09"  # validated birth tokens: the one parser death proof compares
 "ouroboros/process_scope.py" = "D09"
 "ouroboros/project_admission.py" = "D17"

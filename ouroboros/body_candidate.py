@@ -424,10 +424,10 @@ def live_lineage_processes(results_root: Any, task_id: str, *, custody=None, rea
     leader pid is not the launch.
     """
     try:
-        from ouroboros.launch_custody import read_custody, unsettled_selection
+        from ouroboros.launch_custody import _owned, read_custody, unsettled_selection, windows_kept_row
         from ouroboros.platform_layer import pid_provably_gone
         from ouroboros.process_custody import (
-            _fingerprint_matches, _owned_service_row, _service_group_survives_leader, custody_record_id,
+            IS_WINDOWS, _fingerprint_matches, _owned_service_row, _service_group_survives_leader, custody_record_id,
         )
         from ouroboros.task_status import load_effective_task_result
         from ouroboros.task_store import stated_roots
@@ -450,15 +450,20 @@ def live_lineage_processes(results_root: Any, task_id: str, *, custody=None, rea
                     root, member, materialize_artifacts=False).get("root_task_id") or "")
             return lineage[member] in owners
 
-        custody = read_custody(root, every_drive=True) if custody is None else custody
+        custody = read_custody(root, every_drive=True, windows_legacy=True) if custody is None else custody
+        launch_rows = [row for row in custody.rows if _owned_service_row(row) or windows_kept_row(row)
+                       or (IS_WINDOWS and id(row) in custody.unknown)]  # the selected shape may be wrong
+        launches = {custody_record_id(row) for row in launch_rows}
         # The root each owner ``ours`` will ask about states in its own body, in one read (what its effective read
         # answers); ``ours`` reads whole only an owner that states none or is redirected by a retry.
         named = {str(entry.get("owner_task") or entry.get("task_id") or "") for entry in custody.records
                  if str(entry.get("root_task_id") or "") not in owners}
-        named.update(str(row.get("owner_task") or "") for row in custody.rows if _owned_service_row(row))
+        named.update(str(row.get("owner_task") or "") for row in launch_rows)
         lineage.update(stated_roots(root, named - owners))
         active: List[int] = [-1] if custody.blind or not custody.readable else []
-        stamped = set()
+        legacy = custody.legacy or {}  # an indexed executor file the selection verified: its record id is its launch
+        verified = {legacy[id(row)][0].stem: custody_record_id(row) for row in custody.rows if id(row) in legacy}
+        stamped, mine = set(), set()  # ``mine``: Windows kept launches these owners' own records name
         for entry in custody.records:
             if not ours(str(entry.get("owner_task") or entry.get("task_id") or ""), str(entry.get("root_task_id") or "")):
                 continue
@@ -467,20 +472,30 @@ def live_lineage_processes(results_root: Any, task_id: str, *, custody=None, rea
                 active.append(pid or -1)
                 stamped.add(entry.get("record_id"))
                 continue
-            ledger = entry.get("ledger_entry")
+            launch, ledger = str(entry.get("record_id") or ""), entry.get("ledger_entry")
             if isinstance(ledger, dict):
-                if not _owned_service_row(ledger) and (_fingerprint_matches(ledger) or _service_group_survives_leader(ledger)):
+                if IS_WINDOWS and (launch in launches or windows_kept_row(ledger)):
+                    mine.add(launch)  # judged below by the selection, whichever owner its row names
+                elif launch not in launches and (_fingerprint_matches(ledger) or _service_group_survives_leader(ledger)):
                     active.append(pid or -1)
                 continue
             if entry.get("kind") not in {"foreground", "service"}:
                 continue
+            if launch in verified:  # the selection's own read of this file, never a second read or its PID
+                mine.add(verified[launch])
+                continue
             path = pathlib.Path(str(entry.get("record_path") or ""))
+            if IS_WINDOWS and entry.get("executor_type") == "local" and not _owned(path.parent):
+                active.append(-1)  # an unverified file another installation may own: unknown, never opened
+                continue
             record = executor._load_process_record(path)
             if record is None or not executor._valid_process_record(path, record, check_identity=False):
                 active.append(-1)  # a named record vanished or became unreadable/invalid
                 continue
             if record.get("executor_type") == "local":
-                if pid <= 0 or not pid_provably_gone(pid):
+                if windows_kept_row(executor._launch_row(record)):
+                    active.append(-1)  # a kept executor the selection did not verify is unknown, never a PID's
+                elif pid <= 0 or not pid_provably_gone(pid):
                     active.append(pid or -1)  # identity mismatch is not proof of exit
             elif (record.get("record_type") == "foreground"
                   and record.get("backend_completed") is True and (pid <= 0 or pid_provably_gone(pid))):
@@ -491,11 +506,13 @@ def live_lineage_processes(results_root: Any, task_id: str, *, custody=None, rea
                 continue
             else:
                 active.append(pid or -1)  # Docker backend may live despite host_pid=0
-        launches = [row for row in custody.rows if _owned_service_row(row) and ours(str(row.get("owner_task") or ""))
-                    and custody_record_id(row) not in stamped]
-        if launches:
+        owned = [row for row in launch_rows if (rid := custody_record_id(row)) not in stamped
+                 and (rid in mine or ours(str(row.get("owner_task") or "")))]
+        if mine - launches:
+            active.append(-1)  # a kept copy missing from the selection is unknown
+        if owned:
             active += [(int(row.get("pid") or 0) or -1) if state == "live" else -1
-                       for row, state in unsettled_selection(root, launches, custody,
+                       for row, state in unsettled_selection(root, owned, custody,
                                                              read_spared_roots=read_spared_roots)]
         return active
     except Exception:
@@ -516,7 +533,7 @@ def lineage_hold_probe(root):
     def held(task_id):
         nonlocal custody
         if custody is None:
-            custody = read_custody(root, every_drive=True)
+            custody = read_custody(root, every_drive=True, windows_legacy=True)
             return live_lineage_processes(root, task_id, custody=custody, read_spared_roots=read_spared_roots)
         return (live_lineage_processes(root, task_id, custody=custody, read_spared_roots=read_spared_roots)
                 or live_lineage_processes(root, task_id))

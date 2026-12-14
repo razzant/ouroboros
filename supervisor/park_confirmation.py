@@ -1,4 +1,4 @@
-"""Confirm an exact park from the queue publication that carried its locator."""
+"""Confirm exact parks from their published locators; share zero-dispatch evidence and card writes."""
 from __future__ import annotations
 
 import datetime as dt
@@ -10,8 +10,10 @@ import pathlib
 import re
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any, Dict
 
 from ouroboros.budget_pause import (
     BudgetPauseSuperseded, STATE_PAUSED, STATE_PAUSING, STATE_RESUME_GRANTED, budget_pause_row, set_budget_pause,
@@ -34,12 +36,71 @@ _TICKET_KEYS = ("_park_confirmation", "_park_confirmation_grant")
 _CONFIRMATION = ("state", "pause_source", "paused_confirmed_at")
 
 
+def prestart_evidence(task: Dict[str, Any], pause: Dict[str, Any], attempt: int) -> bool:
+    """A pre-start owner Pause's positive no-body evidence for this fresh attempt (live and restored)."""
+    from ouroboros.owner_wait import fresh_input
+
+    spent = pause.get("execution_consumed_sec")
+    return not (attempt != 1 or pause.get("replay_safe") is not True or type(pause.get("physical_calls")) is not int
+                or pause["physical_calls"] != 0
+                or pause.get("task_attempt") != attempt
+                or not pause.get("fence_id") or pause.get("cause") != "owner_pause"
+                or type(spent) not in (int, float) or not math.isfinite(spent) or spent < 0
+                or not fresh_input(task))
+
+
+def zero_dispatch_evidence(task: dict, pause: dict, attempt: int) -> bool:
+    """Prove either a pre-start owner Pause or a replay-safe budget park, never an exact pause."""
+    from ouroboros.task_carrier import conversation_origin
+
+    if pause.get("before_task_start") is True:
+        return prestart_evidence(task, pause, attempt)
+    return (pause.get("task_attempt") == attempt and pause.get("status") == "paused_before_dispatch"
+            and pause.get("replay_safe") is True and type(pause.get("physical_calls")) is int
+            and pause["physical_calls"] == 0 and pause.get("auto_resume") is False
+            and not pause.get("exact_continuation") and not conversation_origin(task))
+
+
+def record_zero_dispatch_park(drive_root: Any, task_id: str, pause: Dict[str, Any]) -> None:
+    """Write the live or restored zero-dispatch park's durable card, logging write failures without raising."""
+    from ouroboros.pause_notices import notice_fields
+    from supervisor.budget_resume_unstarted import matches_prestart_dispatch
+
+    prestart, episode_id = bool(pause.get("before_task_start")), uuid.uuid4().hex
+
+    def project(current, incoming):
+        if "admitted_dispatch_mark" in pause and not matches_prestart_dispatch(current, pause):
+            return None  # a park cannot overwrite the card of a different handoff
+        return {**incoming, **notice_fields(current, drive_root, task_id, episode_id, "owner" if prestart else "budget")}
+
+    try:
+        write_task_result(drive_root, task_id, STATUS_SCHEDULED, _field_projector=project,
+            reason_code="owner_pause" if prestart else "budget_exhausted", resource_limit=pause,
+            result=("Task paused before its body started; explicit resume or cancel required." if prestart else
+                    "Task paused before its first model dispatch; explicit resume or cancel required."))
+    except Exception:
+        log.warning("Failed to persist budget pause for %s", task_id, exc_info=True)
+
+
 class ParkTicket(dict):
-    """A live ticket retains its receipt's attempt bit until the card settles, and whether a written capture
-    carried it (``queue_publication.park_certified``). Neither hint is a snapshot field."""
+    """A live ticket remembers its Activity attempt, publication proof and exact Presence receiver.
+    These are process-local, never snapshot fields."""
 
     activity = None
     certified = False
+    presence_reply = None
+
+    def bind_presence(self, root, task_id, carrier):
+        from ouroboros.presence_carrier import bind_parked_turn
+        from supervisor.worker_pool_lifecycle import worker_exited
+
+        self.presence_reply = bind_parked_turn(
+            root, task_id, carrier_ended=carrier is not None and worker_exited(carrier.proc))
+
+    def attach_presence(self, carrier, task_id, pause_id):
+        """Under Q, hand the same receiver to the live slot as the queue takes its row."""
+        if self.presence_reply is not None and carrier is not None and carrier.busy_task_id == task_id:
+            carrier._presence_park = (task_id, pause_id, self.presence_reply)
 
 
 class _Retired(dict):
@@ -294,8 +355,7 @@ def _finish(ctx, task, marker, ticket, persisted, row, revision, pending_members
     def current_ticket():
         return task.get("_budget_pause") is marker and task.get("_park_confirmation") is saved_ticket
 
-    if persisted and task.get("_presence_turn"):
-        from ouroboros.presence_carrier import answer_parked_turn
+    if persisted and (answer := getattr(ticket, "presence_reply", None)) is not None:
         from supervisor.queue_publication import park_certified
 
         # The certified snapshot that carried this ticket owns the moved turn. Its transport hears so from that
@@ -304,7 +364,8 @@ def _finish(ctx, task, marker, ticket, persisted, row, revision, pending_members
         with q._queue_lock:
             certified = park_certified(task, ticket)
         if certified:
-            answer_parked_turn(root, task_id)
+            answer()
+            ticket.presence_reply = None
     with q._queue_lock:
         if not current_ticket():
             return True
@@ -460,7 +521,7 @@ def _project_park(root, task, marker, row, grant_id, unsettled, point):
             changed = mismatch
             raise BudgetPauseSuperseded("park superseded")
         current_limit = current.get("resource_limit") or {}
-        if hold := hold_fact(task):
+        if hold := hold_fact(task) or marker.get("refusal"):
             limit = {"status": "budget_hold", "auto_resume": False, "exact_continuation": False,
                      "resume_policy": "explicit_selection_same_seam", **hold}
             if current.get("status") == STATUS_SCHEDULED and current_limit == limit:
@@ -625,14 +686,14 @@ def _park_event(task, marker, row, ticket, confirmed, superseded):
         "task_type": task.get("type"), "pause_source": ticket["source"], "park_grant_id": ticket["grant_id"],
         "park_state": STATE_PAUSED if confirmed else STATE_PAUSING,
         **({"pause_reason": str(row["reason"])} if row.get("reason") in {"owner", "authority", "sleep"} else {}),
-        **{key: value for key, value in marker.items() if key != "checkpoint"},
+        **{key: value for key, value in marker.items() if key not in ("checkpoint", "refusal")},
         "pause_id": marker["checkpoint"]["pause_id"],
         "external_runs": [{k: run.get(k) for k in ("run_id", "state", "stop_outcome")}
                           for run in ((row.get("external_runs") or {}).get("runs") or []) if isinstance(run, dict)],
     }
     if superseded:
         event.update(type="budget_pause_park_superseded", park_state=superseded)
-    elif hold := hold_fact(task):
+    elif hold := hold_fact(task) or marker.get("refusal"):
         event.update(status="budget_hold", auto_resume=False,
                      hold_reason=hold.get("reason"), resume_policy="explicit_selection_same_seam")
     event["event_id"] = f"{_prior_event_id(event, ticket['grant_id'])}:{ticket['source']}"

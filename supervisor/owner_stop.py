@@ -331,6 +331,7 @@ def orchestrate_graceful_stop(q: Any, task_id: str, intent: Dict[str, Any], *, n
             q,
             task_id,
             exclude_task_ids={task_id, physical_task_id},
+            episode=(physical_task_id, owner_stop_control_id(intent)),
         )
     with q._queue_lock:
         running_meta = (
@@ -382,6 +383,7 @@ _PRESENCE_ARMED: set = set()  # controls this process wrote to Presence turns: o
 
 def _settle_descendants_hard(
     q: Any, task_id: str, *, exclude_task_ids: set[str] | None = None,
+    episode: tuple[str, str] | None = None,
 ) -> bool:
     """Q6=A: live descendants are hard-stopped deepest-first, zero paid turns.
 
@@ -396,13 +398,21 @@ def _settle_descendants_hard(
         CANCELLED_ROOT_FENCES,
         _cancel_subtree_sweep,
         _live_descendants_locked,
+        _live_tasks_locked,
         _prune_cancellation_fences,
     )
 
     excluded = set(exclude_task_ids or {task_id})
+    retained: set[str] = set()
     with q._queue_lock:
         CANCELLED_ROOT_FENCES[task_id] = utc_now_iso()
         _prune_cancellation_fences(protected={task_id})
+        meta = q.RUNNING.get(episode[0]) if episode else None
+        if isinstance(meta, dict):
+            # Only this current physical row and this Stop may inherit evidence from an earlier pass.
+            previous, members = meta.get("_owner_stop_unsettled", ("", ()))
+            if previous == episode[1]:
+                retained.update(members)
     try:
         settled = set(excluded)
         # Reuse the ordinary cascade's bounded re-sweep shape.  The root and
@@ -419,12 +429,24 @@ def _settle_descendants_hard(
             )
             if not outcomes:
                 break
+            retained.update(outcomes)
         with q._queue_lock:
+            # Earlier sweeps proved ancestry while the bridge still existed. Keep their observed members
+            # only while the current queue or ending slots hold them. Never use these ids to drive custody:
+            # the child's own durable Stop (even a pre-existing one) remains the watchdog's authority.
+            if retained:
+                live, _ending = _live_tasks_locked(q)
+                retained.intersection_update(live)
+            if isinstance(meta, dict) and q.RUNNING.get(episode[0]) is meta:
+                if retained:
+                    meta["_owner_stop_unsettled"] = (episode[1], tuple(retained))
+                else:
+                    meta.pop("_owner_stop_unsettled", None)
             remaining = {
                 str(row.get("task_id") or "")
                 for row in _live_descendants_locked(q, task_id)
                 if str(row.get("task_id") or "") not in excluded
-            }
+            } | retained
         if remaining:
             log.warning(
                 "owner-stop descendants remain live for %s: %s",

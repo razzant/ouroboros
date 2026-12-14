@@ -22,7 +22,8 @@ from __future__ import annotations
 import logging
 import pathlib
 import time
-from typing import Any, Dict, NamedTuple, Optional
+from functools import partial
+from typing import Any, Callable, Dict, NamedTuple, Optional
 
 from ouroboros.config import BODY_MAINTENANCE_INTERVAL_SEC
 from supervisor.cognitive_operations import _active_operation_progressing
@@ -599,15 +600,20 @@ def _settle_pending_deadline(task: Dict[str, Any], *, event_already_published: b
         return False
 
 
-def _ancestors(task: Any) -> set:
+def _ancestors(task: Any, row_for: Optional[Callable[[str], Any]] = None) -> set:
     """Every id ``task`` is a descendant of. Cheap in-memory (no I/O): its root (covers the common
     root-orchestrator case even when an INTERMEDIATE parent has already left RUNNING — a grandchild
     whose parent finished is still a descendant of the root) and its parent_task_id chain through
-    RUNNING metas (covers a mid-tree ancestor while the chain is intact).
+    the rows a process still holds (covers a mid-tree ancestor while the chain is intact, a timeout's
+    ending row included until its reaper proves the end: ``worker_pool_lifecycle.occupied_row``).
     """
     found: set = set()
     if not isinstance(task, dict):
         return found
+    if row_for is None:
+        from supervisor.worker_pool_lifecycle import occupied_row
+
+        row_for = partial(occupied_row, running=_queue().RUNNING)
     root = str(task.get("root_task_id") or "")
     if root:
         found.add(root)
@@ -618,7 +624,7 @@ def _ancestors(task: Any) -> set:
         if not pid:
             break
         found.add(pid)
-        nxt = _queue().RUNNING.get(pid)
+        nxt = row_for(pid)
         cur = nxt.get("task") if isinstance(nxt, dict) and isinstance(nxt.get("task"), dict) else None
         hops += 1
     return found
@@ -638,8 +644,23 @@ class TreeActivity(NamedTuple):
 
 def _tree_activity(pending_events: Any = frozenset()) -> TreeActivity:
     """Walk RUNNING and PENDING once (NO I/O: a timeout pass runs under the queue lock)."""
+    from supervisor.worker_pool_lifecycle import occupied_rows
+
+    q = _queue()
+    running = q.RUNNING
+    ending = None
+
+    def row_for(task_id):
+        nonlocal ending
+        row = running.get(task_id)
+        if row is not None:
+            return row  # links prefer RUNNING, as occupied_row does
+        if ending is None:
+            ending = occupied_rows({})  # one pool walk on the first missing link, including misses thereafter
+        return ending.get(task_id)
+
     activity = TreeActivity({}, set(), set())
-    for tid, meta in list(_queue().RUNNING.items()):
+    for tid, meta in list(running.items()):
         if not isinstance(meta, dict):
             continue
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
@@ -647,14 +668,14 @@ def _tree_activity(pending_events: Any = frozenset()) -> TreeActivity:
         # pings but makes no progress must not keep its ancestor alive.
         newest = float(meta.get("last_progress_at") or meta.get("started_at") or 0.0)
         observing = bool(pending_events) and tid in pending_events
-        for ancestor in _ancestors(task) - {str(tid)}:
+        for ancestor in _ancestors(task, row_for) - {str(tid)}:
             if newest > activity.progress.get(ancestor, 0.0):
                 activity.progress[ancestor] = newest
             if observing:
                 activity.observing.add(ancestor)
-    for task in list(_queue().PENDING):
+    for task in list(q.PENDING):
         if isinstance(task, dict):
-            activity.queued.update(_ancestors(task) - {str(task.get("id") or "")})
+            activity.queued.update(_ancestors(task, row_for) - {str(task.get("id") or "")})
     return activity
 
 
@@ -689,6 +710,8 @@ def _enforce_task_timeouts_locked(
     from supervisor.owner_stop import running_owner_stop_tasks
     from supervisor.restart_retention import RETAINED_FOR_BOOT
     from supervisor.worker_owner_wait import waiting_on_owner
+    from supervisor.worker_health import HELD_WORDS
+    from supervisor.worker_pool_lifecycle import stop_held
 
     owner_stop_held = running_owner_stop_tasks(
         _queue().DRIVE_ROOT, grace_sec=_queue().FINALIZATION_GRACE_SEC,
@@ -702,6 +725,10 @@ def _enforce_task_timeouts_locked(
     for task_id, meta in list(_queue().RUNNING.items()):
         if not isinstance(meta, dict) or meta.get(RETAINED_FOR_BOOT):
             continue  # a stop already ended this attempt; its saved work belongs to the next boot
+        worker = workers.WORKERS.get(meta.get("worker_id"))
+        ended_by_door = stop_held(worker) or getattr(worker, "reaping", False) is True  # a stop, custody, health
+        if ended_by_door and worker.busy_task_id == task_id or meta.get(HELD_WORDS):
+            continue  # that door owns this row until it moves it, or its carrier's last words do
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         started_at = float(meta.get("started_at") or 0.0)
         if started_at <= 0:
@@ -902,11 +929,10 @@ def _enforce_task_timeouts_locked(
         if worker_id in workers.WORKERS:
             w = workers.WORKERS[worker_id]
             captured_worker = w
-            if w.busy_task_id == task_id:
-                w.busy_task_id = None
-            # Mark reaping under the lock so assign_tasks and the crash detector both skip
-            # this slot until the reaper installs a fresh worker.
-            w.reaping = True
+            # Mark reaping under the lock so assign_tasks and the crash detector both skip this slot until the
+            # reaper installs a fresh worker. Naming its task and carrying the row until the reaper proves its end,
+            # the slot stays that task's one owner: Stop and a cascade of its tree find it and wait.
+            w.reaping, w.detached_row = True, meta
             proc_handle = w.proc
 
         # Only independent hard bounds reach this memory-only reaper queue.

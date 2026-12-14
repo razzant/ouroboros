@@ -811,6 +811,42 @@ def _reserved_job(tmp_path, monkeypatch, *, exitcode=1, attempt=1, child=False, 
     return job, events
 
 
+@pytest.mark.parametrize("withdrawn", [True, False], ids=["task_done-withdrew-the-row", "row-kept"])
+def test_a_dead_gated_workers_job_ends_before_its_task_or_slot_is_recovered(tmp_path, monkeypatch, withdrawn):
+    """Root death only starts recovery: while a process of the dead worker's Job may still write, each health replay
+    asks that Job again and reads it once, and the reservation stays (``TerminalFileRecoveryPending``): nothing is
+    retried, recovered or respawned. Its own ``task_done`` may withdraw the row meanwhile (the slot keeps its task
+    id and its ``reaping`` mark); once the Job has settled the slot reopens exactly once, and a row still held
+    takes its ordinary crash retry."""
+    import supervisor.queue as q
+    import supervisor.workers as W
+    from ouroboros.task_results import write_task_result
+    from supervisor.task_reaper import TerminalFileRecoveryPending
+    from supervisor.worker_health import recover_confirmed_dead_worker
+    from tests._worker_recovery_helpers import _WorkerJobDouble
+
+    job, events = _reserved_job(tmp_path, monkeypatch, exitcode=1, attempt=1)
+    task_id, worker_job = job["task_id"], _WorkerJobDouble()
+    job["worker"].proc._ouroboros_worker_job = worker_job  # the dead root's Job, its members unsettled
+    write_task_result(tmp_path, task_id, "running")
+    enqueued = []
+    monkeypatch.setattr(q, "enqueue_task", lambda task, front=False: enqueued.append(dict(task)) or task)
+    for _ in range(2):
+        with pytest.raises(TerminalFileRecoveryPending, match="Job has not settled"):
+            recover_confirmed_dead_worker(job)
+    assert worker_job.requests == 2 and worker_job.settles == [0, 0], "one request and one read per replay"
+    assert W.RUNNING[task_id] is job["meta"] and job["worker"].reaping and events.empty() and not enqueued
+    W.respawn_worker.assert_not_called()
+
+    if withdrawn:
+        W.RUNNING.pop(task_id)  # its own task_done released the row; the slot is still this dead process's
+    worker_job.settles_on = len(worker_job.settles) + 1
+    recover_confirmed_dead_worker(job)
+    assert worker_job.settled and events.empty()
+    assert [(row["id"], row["_attempt"]) for row in enqueued] == ([] if withdrawn else [(task_id, 2)])
+    W.respawn_worker.assert_called_once_with(0, expected_worker=job["worker"])
+
+
 @pytest.mark.parametrize("outcome", ["retry", "origin-paused", "unreadable"])
 def test_scheduled_crash_retry_does_not_wait_under_q(tmp_path, monkeypatch, outcome):
     from concurrent.futures import ThreadPoolExecutor
@@ -1083,28 +1119,32 @@ def test_unknown_or_uncopied_terminal_retains_same_job(tmp_path, monkeypatch, so
     W.respawn_worker.assert_not_called()
 
 
-@pytest.mark.parametrize('change', ['worker', 'attempt', 'worker_binding'])
-def test_stale_captured_job_cannot_prepare_or_respawn(tmp_path, monkeypatch, change):
+@pytest.mark.parametrize('change', ['process', 'attempt', 'worker_binding'])
+def test_stale_captured_job_cannot_prepare_publish_or_replace_another_process(tmp_path, monkeypatch, change):
+    """A captured death acts only for its own dead Process. Another Process in the slot (``_dead_job_is_current``:
+    False) gets nothing; the same dead Process and slot whose row is no longer the captured one (another attempt, a
+    row bound to another slot: None) gets only that dead slot's exact replacement, never its row's files, a terminal
+    or a retry."""
     import supervisor.workers as W
     from supervisor.worker_health import recover_confirmed_dead_worker
 
     job, events = _reserved_job(tmp_path, monkeypatch)
-    if change == 'worker':
+    dead = job['worker']
+    if change == 'process':
         W.WORKERS[0] = _make_worker(alive=True, busy_task_id='new-task')
-    elif change == 'meta':
-        W.RUNNING[job['task_id']] = dict(job['meta'])
     elif change == 'attempt':
         job['meta']['attempt'] = 2
-    elif change == 'worker_binding':
-        job['meta']['worker_id'] = 7
     else:
-        W.DRIVE_ROOT = tmp_path / 'new-generation'
+        job['meta']['worker_id'] = 7
     prepare = MagicMock()
     monkeypatch.setattr('ouroboros.headless.prepare_terminal_task_files', prepare)
     recover_confirmed_dead_worker(job)
     prepare.assert_not_called()
-    W.respawn_worker.assert_not_called()
-    assert events.empty()
+    assert events.empty() and W.RUNNING[job['task_id']] is job['meta'] and W.PENDING == []
+    if change == 'process':
+        W.respawn_worker.assert_not_called()
+    else:
+        W.respawn_worker.assert_called_once_with(0, expected_worker=dead)
 
 
 def test_generation_change_during_file_save_cannot_publish_or_respawn(tmp_path, monkeypatch):
@@ -1127,11 +1167,16 @@ def test_generation_change_during_file_save_cannot_publish_or_respawn(tmp_path, 
     assert events.empty()
 
 
-def test_file_recovery_owner_is_not_enqueued_as_another_dead_job(tmp_path, monkeypatch):
+def test_a_dead_slot_under_file_recovery_is_captured_once_and_leaves_its_row_to_that_recovery(tmp_path, monkeypatch):
+    """The row's saved answer is file recovery's; the dead slot (and a gated one's Job) is still the death door's, so
+    its end is proven before the slot is replaced: one dead job, slot only (``None``), no crash dump, no second job."""
+    import json
     import supervisor.queue as q
     import supervisor.workers as W
     import supervisor.task_reaper as reaper
+    from supervisor import worker_health
 
+    monkeypatch.setattr(worker_health, '_DEATHS_RECORDED', {})
     task = _make_task()
     worker = _make_worker()
     W.WORKERS = {0: worker}
@@ -1140,7 +1185,14 @@ def test_file_recovery_owner_is_not_enqueued_as_another_dead_job(tmp_path, monke
     monkeypatch.setattr(reaper, 'retry_terminal_file_recoveries', retry)
     W.ensure_workers_healthy()
     retry.assert_called_once()
-    assert q._reap_queue.empty() and not worker.reaping
+    job = q._reap_queue.get_nowait()
+    assert job['kind'] == 'confirmed_dead_worker' and job['worker'] is worker and worker.reaping
+    assert worker_health._dead_job_is_current(job) is None  # the slot is this door's, the row is not
+    W.ensure_workers_healthy()
+    assert q._reap_queue.empty()
+    log = tmp_path / 'logs' / 'supervisor.jsonl'
+    rows = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    assert not [row for row in rows if row.get('type') == 'worker_crash_task_dump']
 
 
 def test_unreadable_child_is_unknown_not_a_paid_retry(tmp_path, monkeypatch):

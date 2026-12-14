@@ -66,6 +66,17 @@ def executions():
         registry.settle_from_frame(execution, error=RuntimeError("test teardown"))
 
 
+@pytest.fixture
+def fake_lane_controller(monkeypatch):
+    """A fake lane still stamps a controller. Use a local observation without measuring the test process."""
+    from os import getpid
+
+    from ouroboros import review_operation
+
+    identity = {"pid": getpid(), "birth": "fixture-birth", "kernel_birth": "", "session": "fixture-session"}
+    monkeypatch.setattr(review_operation, "controller_identity", lambda: dict(identity))
+
+
 def test_the_pause_door_and_the_exact_pause_take_a_moved_text_turn_only(root):
     from ouroboros.budget_pause import RAIL_GLOBAL_EXHAUSTED, RAIL_MODEL_SLEEP, RAIL_OWNER_PAUSE
     from ouroboros.owner_pause import fence_closed, read_fence
@@ -253,16 +264,15 @@ def test_a_stop_that_takes_the_moved_turn_before_its_snapshot_leaves_the_waiter_
     assert tid in registry.live() and released == []
 
 
-def test_a_settlement_frame_acts_on_its_senders_own_slot_and_row_only(root, executions):
+def test_a_settlement_frame_acts_on_its_senders_own_slot_and_row_only(root):
     """The interleavings a late frame meets: its holder died and the respawned slot (same wid) runs the same id's
     successor at the same attempt (an exact Resume keeps it), or that successor parked in turn; only the
     successor's own frames act."""
-    from ouroboros.presence_carrier import handle_presence_turn_settled, settle_ended_turn
+    from ouroboros.presence_carrier import handle_presence_turn_settled
     from supervisor import workers
 
     _seed, built = _seed_and_built(root)
     tid = built["id"]
-    registry, _execution_, released = executions(tid)
     ctx = SimpleNamespace(RUNNING=workers.RUNNING, WORKERS=workers.WORKERS, DRIVE_ROOT=root)
 
     def frame(pid, parked="pause-1"):
@@ -274,9 +284,7 @@ def test_a_settlement_frame_acts_on_its_senders_own_slot_and_row_only(root, exec
     def bound():
         workers.RUNNING[tid] = {"task": {**built, "_attempt": 1}, "worker_id": 90, "attempt": 1}
 
-    # The holder (pid 4242) died in its hold: its reaper settled the waiter and respawned slot 90 (pid 5151),
-    # which now runs the Resume's successor of the same id at the same attempt.
-    assert settle_ended_turn(tid) is True and released == [1] and tid not in registry.live()
+    # Slot 90 already runs the Resume's successor of the same id at the same attempt.
     successor = _slot(workers, 90, 5151, tid, lane="project")
     bound()
     handle_presence_turn_settled(frame(4242), ctx)  # the dead holder's parked frame, read only now
@@ -295,6 +303,226 @@ def test_a_settlement_frame_acts_on_its_senders_own_slot_and_row_only(root, exec
     bound()
     handle_presence_turn_settled(frame(5151, parked=""), ctx)
     assert tid not in workers.RUNNING and successor.busy_task_id is None
+
+
+@pytest.mark.parametrize("outcome", ["park", "publication-retry", "invalid-pause", "saved-terminal", "owner-stop"])
+@pytest.mark.usefixtures("fake_lane_controller")
+def test_a_dead_moved_presence_carriers_held_pause_hands_off_its_exact_row(root, monkeypatch, executions, outcome):
+    """Real lane generation, health capture, held-word dispatch, park publication and Host futures. No process starts.
+
+    A malformed locator goes through the actual handler failure and ordinary terminal recovery, never another
+    park or model run. A settled result or a Stop beats that failure; an unwritten park cannot answer yet.
+    """
+    from queue import Queue
+
+    from ouroboros import budget_pause as bp
+    from ouroboros.cancel_intents import active_intent, request_cancel
+    from ouroboros.presence_executions import PresenceTurnInterrupted
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_store import patch_document
+    from supervisor import events, queue as q, restart_retention, task_reaper, worker_health, workers
+    from supervisor.log_addressing import TurnEventQueue
+    from tests._worker_recovery_helpers import _pool_events, _WorkerJobDouble
+
+    _seed, built = _seed_and_built(root)
+    tid = built["id"]
+    _admit_lane_row(built)
+    meta = workers.RUNNING[tid]
+    carrier = workers.WORKERS[meta["worker_id"]]
+    job = _WorkerJobDouble()
+    carrier.proc = SimpleNamespace(pid=4242, is_alive=lambda: False, exitcode=1, join=lambda **_kw: None,
+                                   _ouroboros_worker_job=job)
+    _ctx, _limit, pause = _pause(root, monkeypatch, task_id=tid)
+    bp.end_dispatch_fence(tid)
+    patch_document(root, tid, lambda current: {**current, "metadata": built["metadata"], "presence_continuation": {
+        "initial": {"status": "continuing", "outcome": "deferred", "text": "", "output_ref": "", "work_ref": ""},
+        "continuation_version": 1, "event_identity": built["metadata"]["presence_event_identity"]}})
+    _move(root, tid, PROJECT)
+    registry, execution, released = executions(tid)
+    answered, errors, respawned = [], [], []
+    execution.result.add_done_callback(lambda _future: answered.append(tuple(released)))
+    jobs, bus = Queue(), _pool_events(workers, monkeypatch)
+    sup = _supervisor_ctx(root, workers, q, [], [])
+    sup.append_jsonl = lambda _path, row: errors.append(row)
+    delayed = outcome == "publication-retry"
+    sup.publish_queue_snapshot = (lambda *, reason: False) if delayed else q.publish_queue_snapshot
+    monkeypatch.setattr(q, "_reap_queue", jobs)
+    monkeypatch.setattr(q, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(task_reaper, "_deferred_reap_jobs", [])
+    monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda _pid: None)
+
+    def respawn(_queue, _workers, wid, *, expected_worker):
+        assert expected_worker is carrier and job.settled and carrier.busy_task_id is None
+        respawned.append(wid)
+        workers.WORKERS.pop(wid)  # the replacement has no claim on the original row
+
+    monkeypatch.setattr(task_reaper, "_respawn_after_reap", respawn)
+    event = bp.pause_event(built, pause)
+    event.pop("worker_id")  # park_moved_turn removes the slot stamp, but its endpoint still stamps generation
+    invalid = outcome not in {"park", "publication-retry"}
+    if invalid:
+        event["resource_limit"]["checkpoint"]["pause_id"] = "a-different-locator"
+    endpoint = TurnEventQueue(SimpleNamespace(put=bus.append), tid, built["chat_id"],
+                              phase_generation=meta["phase_generation"], telemetry_only=True)
+    with q._queue_lock:
+        workers._ensure_workers_healthy_locked(q)
+    death = jobs.get_nowait()
+    endpoint.put(event)
+    events.dispatch_event(bus.pop(), sup)
+    assert meta[worker_health.HELD_WORDS].words
+    with pytest.raises(task_reaper.TerminalFileRecoveryPending, match="Job has not settled"):
+        worker_health.recover_confirmed_dead_worker(death)
+    worker_health._resend_settled_words()
+    assert not (bus or released or workers.PENDING or execution.result.done())
+
+    job.settles_on = len(job.settles) + 1
+    worker_health.recover_confirmed_dead_worker(death)
+    worker_health._resend_settled_words()
+    [ticket] = bus
+    assert respawned == [carrier.wid] and not execution.result.done() and tid in registry.live()
+    events.dispatch_event(ticket, sup)
+    events.dispatch_event(ticket, sup)
+    if not invalid:
+        assert not errors and tid not in workers.RUNNING
+        [parked] = workers.PENDING
+        assert parked["_budget_pause"]["checkpoint"]["pause_id"] == pause["pause_id"]
+        if delayed:
+            assert tid in registry.live() and not (released or execution.result.done())
+            assert restart_retention.publish_pending_parks(q, "retry_presence_park")
+        assert execution.initial.result(timeout=0).status == "continuing"
+        assert execution.result.exception(timeout=0).code == "presence_turn_parked"
+        assert answered == [()]  # the retained reply was set before the reservation returned
+    else:
+        assert [error["type"] for error in errors] == ["worker_event_handler_error"]
+        assert "has no live durable row" in errors[0]["error"]
+        held = meta[worker_health.HELD_WORDS]
+        assert not (held.ticket or held.receiving or held.words or released or workers.PENDING)
+        events.dispatch_event(event, sup)  # the same physical word can no longer acquire a receiver
+        worker_health._resend_settled_words()
+        assert bus == [ticket] and workers.RUNNING[tid] is meta
+        if outcome == "saved-terminal":
+            write_task_result(root, tid, "completed", result="kept answer", artifact_status="ready")
+        if outcome == "owner-stop":
+            request_cancel(root, tid, reason="owner stop", source="owner_stop")
+        worker_health.retry_terminal_file_recoveries()
+        worker_health._recover_terminal_files(jobs.get_nowait())
+        if outcome == "owner-stop":
+            assert bus == [ticket] and workers.RUNNING[tid] is meta and active_intent(root, tid)
+            assert q.cancel_task_custody(tid) == q.CANCEL_CANCELLED
+            events.dispatch_event(bus[-1], sup)  # the committed Stop owns publication
+            assert active_intent(root, tid) is None
+        else:
+            worker_health._resend_settled_words()
+            [original, final] = bus
+            assert original is ticket and final["type"] == "task_done"
+            events.dispatch_event(final, sup)
+            events.dispatch_event(final, sup)
+        stored = load_task_result(root, tid)
+        expected = {"invalid-pause": "failed", "saved-terminal": "completed", "owner-stop": "cancelled"}
+        assert stored["status"] == expected[outcome]
+        if outcome == "saved-terminal":
+            assert stored["result"] == "kept answer"
+        if outcome == "invalid-pause":
+            assert stored["reason_code"] == "task_done_lifecycle_fault"
+        assert tid not in workers.RUNNING and not workers.PENDING
+        assert isinstance(execution.result.exception(timeout=0), PresenceTurnInterrupted)
+    worker_health._resend_settled_words()
+    assert released == [1] and tid not in registry.live()
+
+
+@pytest.mark.parametrize("publish_first", [True, False], ids=["certified-before-exit", "exit-before-publication-retry"])
+@pytest.mark.usefixtures("fake_lane_controller")
+def test_a_moved_presence_park_and_its_carriers_death_settle_the_same_waiter(root, monkeypatch, executions, publish_first):
+    """Death can first observe the busy slot after a normal park has moved its row, before its barrier writes."""
+    from queue import Queue
+
+    from ouroboros import budget_pause as bp
+    from ouroboros.task_store import patch_document
+    from supervisor import events, queue as q, restart_retention, task_reaper, worker_health, workers
+    from supervisor.log_addressing import TurnEventQueue
+    from tests._worker_recovery_helpers import _pool_events, _WorkerJobDouble
+
+    _seed, built = _seed_and_built(root)
+    tid = built["id"]
+    _admit_lane_row(built)
+    meta = workers.RUNNING[tid]
+    carrier = workers.WORKERS[meta["worker_id"]]
+    alive, native_job = [True], _WorkerJobDouble()
+    carrier.proc = SimpleNamespace(pid=4242, is_alive=lambda: alive[0], exitcode=1, join=lambda **_kw: None,
+                                   _ouroboros_worker_job=native_job)
+    _ctx, _limit, pause = _pause(root, monkeypatch, task_id=tid)
+    bp.end_dispatch_fence(tid)
+    patch_document(root, tid, lambda current: {**current, "metadata": built["metadata"], "presence_continuation": {
+        "initial": {"status": "continuing", "outcome": "deferred", "text": "", "output_ref": "", "work_ref": ""},
+        "continuation_version": 1, "event_identity": built["metadata"]["presence_event_identity"]}})
+    _move(root, tid, PROJECT)
+    registry, execution, released = executions(tid)
+    answered, errors = [], []
+    execution.result.add_done_callback(lambda _future: answered.append(tuple(released)))
+    jobs, bus = Queue(), _pool_events(workers, monkeypatch)
+    sup = _supervisor_ctx(root, workers, q, [], [])
+    sup.append_jsonl = lambda _path, row: errors.append(row)
+    monkeypatch.setattr(q, "_reap_queue", jobs)
+    monkeypatch.setattr(q, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda _pid: None)
+
+    def publish(reason):
+        assert reason == "budget_pause_exact_continuation"
+        assert tid not in workers.RUNNING and carrier.busy_task_id == tid
+        assert not execution.result.done() and not released
+        alive[0] = False
+        with q._queue_lock:
+            workers._ensure_workers_healthy_locked(q)
+        return publish_first and q.publish_queue_snapshot(reason=reason)
+
+    sup.publish_queue_snapshot = publish
+    endpoint = TurnEventQueue(SimpleNamespace(put=bus.append), tid, built["chat_id"],
+                              phase_generation=meta["phase_generation"], telemetry_only=True)
+    pause_word = bp.pause_event(built, pause)
+    pause_word.pop("worker_id")
+    endpoint.put(pause_word)
+    stamped = bus.pop()
+    events.dispatch_event(stamped, sup)
+    [parked] = workers.PENDING
+    assert parked["_budget_pause"]["checkpoint"]["pause_id"] == pause["pause_id"]
+    death = jobs.get_nowait()
+    assert death["meta"] is None and death["task_id"] == tid  # real admission/death capture after the transfer
+
+    with pytest.raises(task_reaper.TerminalFileRecoveryPending, match="Job has not settled"):
+        worker_health.recover_confirmed_dead_worker(death)
+    frame = {"type": "presence_turn_settled", "turn_id": tid, "task_id": tid, "physical_id": tid,
+             "worker_id": carrier.wid, "pid": carrier.proc.pid, "attempt": 1, "parked": pause["pause_id"],
+             "error": {"kind": "presence", "code": "presence_turn_parked", "disposition": "retained",
+                       "turn_ref": tid, "custody": "queued"}}
+    events.dispatch_event(frame, sup)  # a buffered frame cannot bypass this holder's ongoing death proof
+    assert not released and tid in registry.live()
+    assert execution.result.done() is publish_first
+
+    def respawn(_queue, _workers, wid, *, expected_worker):
+        assert expected_worker is carrier and native_job.settled
+        _slot(workers, wid, 5151, None, lane="project")
+
+    monkeypatch.setattr(task_reaper, "_respawn_after_reap", respawn)
+    native_job.settles_on = len(native_job.settles) + 1
+    worker_health.recover_confirmed_dead_worker(death)
+    assert workers.WORKERS[carrier.wid] is not carrier  # replacement does not wait for queue I/O
+    if not publish_first:
+        assert not (released or execution.initial.done() or execution.result.done()) and tid in registry.live()
+        assert restart_retention.publish_pending_parks(q, "retry_presence_park")
+    assert execution.initial.result(timeout=0).status == "continuing"
+    assert execution.result.exception(timeout=0).code == "presence_turn_parked"
+    assert answered == [()] and released == [1] and tid not in registry.live()
+
+    replacement = workers.WORKERS[carrier.wid]
+    replacement.busy_task_id = tid
+    workers.PENDING.remove(parked)
+    new = workers.RUNNING[tid] = {**meta, "phase_generation": "replacement-handoff"}
+    new_registry, new_execution, new_released = executions(tid)
+    events.dispatch_event(stamped, sup)
+    events.dispatch_event(frame, sup)
+    worker_health.recover_confirmed_dead_worker(death)  # replay of an old proof cannot touch a replacement
+    assert workers.RUNNING[tid] is new and replacement.busy_task_id == tid and not errors
+    assert tid in new_registry.live() and not (new_released or new_execution.result.done())
 
 
 def test_a_resumes_grant_waits_while_the_parking_carrier_holds_the_same_id(root, monkeypatch):
@@ -526,19 +754,20 @@ def test_saved_work_runs_in_its_carrier_after_taking_the_conversation_and_a_cras
     assert seed["id"] == tid
 
 
-def test_a_refused_crash_continuation_publishes_its_ended_terminal_before_its_attempt_is_released(root, monkeypatch):
-    """The review's reproduction through assignment, refusal and settlement. Assignment stamped a pooled owner, and the
-    refused attempt leaves RUNNING and its slot: its ended, unknown-outcome terminal is durable before that release, so
-    nothing still claims queue custody, the Host poll answers the terminal and a resend replays nothing."""
+def test_a_refused_crash_continuation_publishes_its_ended_terminal_before_its_attempt_is_released(
+        root, monkeypatch, executions):
+    """The refusal answers the Host; the same handoff's recovered task_done closes the card, hands off peer
+    delivery and releases the row, slot and fence. A resend replays nothing."""
     import os
+    from queue import Queue
 
     from ouroboros.gateway.host_service_places import _queue_custody_refusal
-    from ouroboros.presence_carrier import carry_presence_turn, handle_presence_turn_settled
+    from ouroboros import conversation_lease, peer_replies
     from ouroboros.presence_events import PresenceTurnError
     from ouroboros.presence_recovery import CUSTODY_TERMINAL, attempt_ended, queue_custody, retained_work_view
     from ouroboros.presence_runner import presence_turn_replay
     from ouroboros.task_results import load_task_result
-    from supervisor import events, queue as q, queue_snapshot, workers
+    from supervisor import events, queue as q, queue_snapshot, task_reaper, workers
     from supervisor.worker_assignment import _mirror_assigned_running_status
 
     monkeypatch.setattr(queue_snapshot, "saved_queue_unowned", lambda: False)
@@ -550,25 +779,76 @@ def test_a_refused_crash_continuation_publishes_its_ended_terminal_before_its_at
             "metadata": {**built["metadata"], "presence_request_waits": False}}
     _mirror_assigned_running_status(task)
     assert load_task_result(root, tid)["execution_owner"]["kind"] == "pooled"
+    task["_phase_generation"] = "refused-dispatch"
     slot = _slot(workers, 91, os.getpid(), tid, lane="project")
-    workers.RUNNING[tid] = {"task": task, "worker_id": 91, "attempt": 2}
-    frames, at_release = [], {}
+    row = workers.RUNNING[tid] = {"task": task, "worker_id": 91, "attempt": 2, "phase_generation": "refused-dispatch"}
+    q.ACCEPTANCE_FENCES[tid] = {"task_id": tid, "root_task_id": tid, "status": "sealed"}
+    assert conversation_lease.open_author_intake(root, tid, _event().conversation_key)
+    intake = conversation_lease._intake_path(root, tid)
+    assert intake.is_file()
+    registry, execution, released = executions(tid)
+    frames, snapshots, pushed, replies, errors = [], [], [], [], []
+    ctx = _supervisor_ctx(root, workers, q, snapshots, pushed)
+    ctx.append_jsonl = lambda _path, error: errors.append(error)
+    monkeypatch.setattr(q, "persist_queue_snapshot", ctx.persist_queue_snapshot)
+    jobs, returned = Queue(), Queue()
+    # Drive the real reaper job and its return on separate steps, without a background thread on the fixture's bus.
+    monkeypatch.setattr(q, "_ensure_reaper_started", lambda: None)
+    monkeypatch.setattr(q, "_reap_queue", jobs)
+    monkeypatch.setattr(workers, "get_event_q", lambda: returned)
+    deliver_owed = peer_replies.deliver_owed
+
+    def observe_peer_handoff(drive, task_id, record=None):
+        replies.append((task_id, (record or {}).get("status")))
+        deliver_owed(drive, task_id, record=record)
+
+    monkeypatch.setattr(peer_replies, "deliver_owed", observe_peer_handoff)
 
     def put(frame):
-        at_release.update(load_task_result(root, tid))  # what any reader finds the moment its attempt is released
-        frames.append(frame)
+        if frame.get("type") in ("presence_turn_settled", "task_done"):
+            stored = load_task_result(root, tid)
+            assert (stored["status"], stored["status_reconciled_from"]) == ("failed", "running")
+            frames.append(frame)
 
-    events_back = carry_presence_turn(task, SimpleNamespace(put=put), root, root, worker_id=91)
-    assert at_release["status"] == "failed" and at_release["status_reconciled_from"] == "running"
-    assert frames[-1]["error"]["code"] == "presence_attempt_outcome_unknown" and frames[-1]["parked"] == ""
-    handle_presence_turn_settled(frames[-1], SimpleNamespace(RUNNING=workers.RUNNING, WORKERS=workers.WORKERS, DRIVE_ROOT=root))
+    _through_a_project_slot(root, task, frames, put=put)
+    assert [frame["type"] for frame in frames] == ["presence_turn_settled", "task_done"]
+    settled, done = frames
+    assert (settled["worker_id"], settled["pid"], settled["attempt"], settled["parked"]) == (91, os.getpid(), 2, "")
+    assert (done["worker_id"], done["phase_generation"], done["task_id"], done["status"]) == (
+        91, row["phase_generation"], tid, "failed")
+
+    events.dispatch_event(settled, ctx)
+    refusal = execution.result.exception(timeout=0)
+    assert isinstance(refusal, PresenceTurnError) and refusal.code == "presence_attempt_outcome_unknown"
+    assert released == [1] and tid not in registry.live()
+    assert not intake.exists()
+    assert workers.RUNNING[tid] is row and slot.busy_task_id == tid and tid in q.ACCEPTANCE_FENCES
+    assert not (snapshots or pushed or replies or errors) and jobs.empty() and returned.empty()
+
+    # The worker's direct-chat-shaped saved turn emits an unstamped completion; its Project assignment is pooled,
+    # so the supervisor first owes terminal file preparation. Neither queueing nor doing that job releases the row.
+    assert "_files_prepared_attempt" not in done
+    events.dispatch_event(done, ctx)
+    job = jobs.get_nowait()
+    assert job["kind"] == "terminal_file_recovery" and job["task_id"] == tid and job["meta"] is row
+    assert jobs.empty() and returned.empty()
+    assert workers.RUNNING[tid] is row and slot.busy_task_id == tid and tid in q.ACCEPTANCE_FENCES
+    assert not (snapshots or pushed or replies or errors)
+
+    task_reaper._recover_terminal_files(job)
+    ready = returned.get_nowait()
+    assert ready == {**done, "_files_prepared_attempt": 2}
+    assert workers.RUNNING[tid] is row and slot.busy_task_id == tid and tid in q.ACCEPTANCE_FENCES
+    assert not (snapshots or pushed or replies or errors)
+
+    events.dispatch_event(ready, ctx)
     assert tid not in workers.RUNNING and slot.busy_task_id is None
-    # The terminal goes through the ordinary dispatch: its card, fences and projections end like any task's.
-    pushed = []
-    [done] = [event for event in events_back if event["type"] == "task_done"]
-    assert done["status"] == "failed" and done["task_id"] == tid
-    events._handle_task_done({**done, "worker_id": 91}, _supervisor_ctx(root, workers, q, [], pushed))
-    assert [row["type"] for row in pushed] == ["task_done"] and pushed[0]["status"] == "failed"
+    assert tid not in q.ACCEPTANCE_FENCES and released == [1]
+    # A repeated stamped completion has no current handoff to act on.
+    events.dispatch_event(ready, ctx)
+    assert snapshots == ["task_done"] and replies == [(tid, "failed")] and not errors
+    assert jobs.empty() and returned.empty()
+    assert [(event["type"], event["task_id"], event["status"]) for event in pushed] == [("task_done", tid, "failed")]
     stored = load_task_result(root, tid)
     assert stored["reason_code"] == "presence_attempt_lost" and stored.get("presence_recovery_recorded")
     assert stored["execution_owner"]["kind"] == "pooled" and queue_custody(root, tid, stored) == CUSTODY_TERMINAL
@@ -751,6 +1031,8 @@ def test_a_saved_turn_the_carrier_refuses_claims_no_start_phase(root, monkeypatc
         _through_a_project_slot(root, task, frames)
         [settled] = [frame for frame in frames if frame.get("type") == "presence_turn_settled"]
         assert settled["error"]["code"] == "presence_attempt_outcome_unknown"
+        assert [frame["type"] for frame in frames if frame["type"] in ("presence_turn_settled", "task_done")] == (
+            ["presence_turn_settled"] if refusal == "no_row" else ["presence_turn_settled", "task_done"])
     assert _phase_frames(frames) == []
 
 

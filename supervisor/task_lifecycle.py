@@ -109,6 +109,19 @@ def _prune_cancellation_fences(*, protected: set[str]) -> None:
         CANCELLED_ROOT_FENCES.pop(stale, None)
 
 
+def _live_tasks_locked(q: Any) -> Tuple[Dict[str, Dict[str, Any]], set[str]]:
+    """Under Q: each live task by id, PENDING and every row a process holds (``occupied_rows``), and the ids only an
+    ending row holds: links keeping their subtree reachable until a reaper proves the end, never a stop's target."""
+    from supervisor.worker_pool_lifecycle import occupied_rows
+
+    live = {tid: task for task in q.PENDING if isinstance(task, dict) and (tid := str(task.get("id") or ""))}
+    held = {str(tid): meta["task"] for tid, meta in occupied_rows(q.RUNNING).items()
+            if isinstance(meta, dict) and isinstance(meta.get("task"), dict)}
+    ending = set(held) - set(live) - set(q.RUNNING)
+    live.update(held)
+    return live, ending
+
+
 def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bool:
     """Whether this task descends from ANY task whose cancellation has begun.
 
@@ -116,8 +129,8 @@ def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bo
     cancel` accepts any live id, so a mid-tree cascade must also refuse a grandchild
     that a still-live deeper descendant schedules afterwards — its root is the
     original root and its parent is not the cancelled node. Callers hold the queue
-    lock, so the live maps are a consistent view; the walk is depth-bounded exactly
-    like the cascade snapshot's.
+    lock, so the live maps (an ending row's link too: ``_live_tasks_locked``) are a
+    consistent view; the walk is depth-bounded exactly like the cascade snapshot's.
     """
     if not CANCELLED_ROOT_FENCES:
         return False
@@ -131,14 +144,7 @@ def root_cancellation_fenced(task: Dict[str, Any], root_task_id: str = "") -> bo
             return True
     if not parent:  # a root has no ancestry to walk: never build the live map for it
         return False
-    q = _queue_module()
-    live: Dict[str, Dict[str, Any]] = {
-        str(item.get("id") or ""): item for item in q.PENDING if isinstance(item, dict)
-    }
-    live.update({
-        str(rid): meta["task"] for rid, meta in q.RUNNING.items()
-        if isinstance(meta, dict) and isinstance(meta.get("task"), dict)
-    })
+    live, _ending = _live_tasks_locked(_queue_module())
     seen: set[str] = set()
     while parent and parent not in seen and len(seen) < 100:
         if parent in CANCELLED_ROOT_FENCES:
@@ -319,7 +325,8 @@ def cancel_task_by_id(task_id: str) -> bool:
             already.update(
                 tid for tid, state in outcomes.items() if state in q._CANCEL_TERMINALIZED
             )
-            failed = {tid for tid, state in outcomes.items() if state == q.CANCEL_FAILED}
+            # A refusal stays one until a sweep settles it, even once a shorter graph no longer captures it.
+            failed = (failed - already) | {tid for tid, state in outcomes.items() if state == q.CANCEL_FAILED}
         # Delegated runs a settled member's end spared wait for this Stop (its verdict); the check below sees the rest.
         _stop_open_tree_runs(q, task_id, cascade_claim)
         # UNCONDITIONAL postcondition. For a CASCADE the answer is a property of the
@@ -331,7 +338,7 @@ def cancel_task_by_id(task_id: str) -> bool:
         # PHYSICAL liveness only (GR2-1e): the root's own cascade intent stays
         # open until this very check passes, so counting it would be circular.
         still_live = task_subtree_is_live(task_id, ignore_intents=True)
-        # GR3-8: `failed` holds the LAST sweep's refusals, but a CONCURRENT
+        # GR3-8: `failed` holds the sweeps' open refusals, but a CONCURRENT
         # cascade/custody may have settled those very ids after that sweep ran
         # (its claim refused ours, then it finished the teardown). Re-judge each
         # against the CURRENT durable status — only a genuinely-unsettled
@@ -624,7 +631,10 @@ def cancel_task_custody(
     captured_worker = None
     captured_meta = None
     captured_running = None
+    from supervisor.worker_health import detached_held_row
+
     with q._queue_lock:
+        detached = detached_held_row(q.RUNNING, task_id)
         if settled:
             # Natural completion (or an earlier cancel) already decided this task.
             # A QUEUED row for a task with a terminal result is a ghost and is
@@ -662,18 +672,10 @@ def cancel_task_custody(
                         # spending) is worth the capture/kill path.
                         break
                     captured_was_reaping = bool(getattr(worker, "reaping", False))
-                    if captured_was_reaping and not took_over_abandoned_claim:
-                        # The slot is ALREADY owned — by the reaper or
-                        # another in-flight custody. Exactly one owner
-                        # kills, publishes and respawns; a second taker
-                        # would double-kill and double-respawn the slot.
-                        # `failed` is honest here: the task is not settled
-                        # yet, the caller's sweep retries, and the
-                        # postcondition keeps refusing success until the
-                        # real owner confirms death and persists the
-                        # outcome. Our claim is released so the watchdog
-                        # (or the real owner) is not blocked by a claim
-                        # whose holder deliberately backed off.
+                    reaper_owned = isinstance(getattr(worker, "detached_row", None), dict)  # a timeout's: none to take
+                    if captured_was_reaping and (reaper_owned or not took_over_abandoned_claim):
+                        # Its existing owner alone kills, publishes and respawns. This pass
+                        # reports unsettled and releases its claim so the watchdog can retry.
                         break
                     captured_worker = worker
                     # ONE ownership state, shared with the reaper: the slot is
@@ -751,7 +753,7 @@ def cancel_task_custody(
                 unreconciled_runs=unreconciled,
             )
         _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                 outcome=SETTLED_ALREADY, detail=settled)
+                                 outcome=SETTLED_ALREADY, detail=settled, detached=detached)
         return CANCEL_ALREADY_SETTLED
     if captured_was_reaping and captured_worker is None:
         # The reaping-refusal branch above: nothing was mutated; give the claim
@@ -775,7 +777,7 @@ def cancel_task_custody(
                 intent=intent, deliver=deliver, settled_status=settled,
                 captured_running=captured_running,
             )
-        return _finalize_cancel_intent_on_miss(q, task_id, intent=intent)
+        return _finalize_cancel_intent_on_miss(q, task_id, intent=intent, detached=detached)
     except Exception:
         # A crash BETWEEN the capture and the respawn is what strands a slot at
         # ``reaping`` forever (the reaper's step-5 self-heal has the same
@@ -796,14 +798,14 @@ SETTLED_ALREADY = "already_settled"
 
 
 def _worker_possibly_alive(worker: Any) -> bool:
-    """Whether a captured slot's process may still be running — fail-CLOSED.
+    """Whether a captured slot's process (a gated worker's unsettled Job included) may still run — fail-CLOSED.
 
-    Used only by the settled-capture gate (GR6-1b): a probe that raises must
-    answer "possibly alive" so custody proceeds through the kill path and
-    CONFIRMS the death, never assumes it.
+    Used only by the settled-capture gate (GR6-1b): a probe that raises must answer "possibly alive" so custody
+    proceeds through the kill path and CONFIRMS the death, never assumes it.
     """
     try:
-        return bool(worker.proc.is_alive())
+        from supervisor.worker_pool_lifecycle import worker_exited
+        return not worker_exited(worker.proc)
     except Exception:
         return True
 
@@ -849,7 +851,7 @@ def _recover_stranded_reaping_slot(q: Any, task_id: str, intent: Dict[str, Any])
     """
     if not _reaping_owner_abandoned(intent):
         return False
-    from supervisor import workers
+    from supervisor import worker_pool_lifecycle, workers
 
     target = None
     with q._queue_lock:
@@ -857,16 +859,15 @@ def _recover_stranded_reaping_slot(q: Any, task_id: str, intent: Dict[str, Any])
             if worker.busy_task_id == task_id and getattr(worker, "reaping", False):
                 target = worker
                 break
-        if target is None:
+        if target is None or isinstance(getattr(target, "detached_row", None), dict):  # a timeout's slot: its reaper's
             return False
         try:
-            alive = bool(target.proc.is_alive())
+            alive = not worker_pool_lifecycle.worker_exited(target.proc)
         except Exception:
             alive = False
         if alive:
-            # The process outlived its custody: releasing the marker alone would
-            # hand a live process back to assignment, so leave the slot owned and
-            # let the next custody attempt kill it.
+            # The process (or a gated worker's unsettled Job) outlived its custody: releasing the marker alone would
+            # hand it back to assignment, so leave the slot owned and let the next custody attempt kill it.
             return False
     log.warning(
         "Recovering worker slot %s stranded at reaping by an abandoned cancellation custody (task %s)",
@@ -1146,7 +1147,7 @@ def _finish_captured_running(
     helper after confirmed death, before owed delivery, settlement and cleanup.
     """
     q = _queue_module()
-    from supervisor.worker_pool_lifecycle import kill_worker_tree
+    from supervisor.worker_pool_lifecycle import join_worker, kill_worker_tree, stop_worker_job, worker_exited
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
 
     task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
@@ -1157,21 +1158,21 @@ def _finish_captured_running(
     # worker outside RUNNING, where `task_subtree_is_live` cannot see it and the
     # cascade would report a settled tree.
     try:
-        if worker.proc.is_alive():
+        if not worker_exited(worker.proc):
             if worker.proc.pid:
-                kill_worker_tree(worker.proc.pid, keep_services=True)
+                stop_worker_job(worker.proc) or kill_worker_tree(worker.proc.pid, keep_services=True)
             else:
                 worker.proc.terminate()
-        worker.proc.join(timeout=5)
-        if worker.proc.is_alive() and worker.proc.pid:
-            kill_worker_tree(worker.proc.pid, keep_services=True)
-            worker.proc.join(timeout=2)
+        join_worker(worker.proc, 5)
+        if worker.proc.pid and not worker_exited(worker.proc):
+            stop_worker_job(worker.proc) or kill_worker_tree(worker.proc.pid, keep_services=True)
+            join_worker(worker.proc, 2)
     except Exception:
         log.error("Worker teardown for %s raised; cancellation refused", task_id, exc_info=True)
         _restore_custody(task_id, worker=worker)
         _release_intent_claim(q, task_id, error="worker teardown raised", intent=intent)
         return CANCEL_FAILED
-    if worker.proc.is_alive():
+    if not worker_exited(worker.proc):
         # A stubborn process is NOT a cancelled task: restoring custody keeps the
         # tree honest (still live, still owned by this worker) so the caller can
         # report a refusal instead of an imaginary success.
@@ -1439,16 +1440,7 @@ def _cancel_subtree_sweep(
     then cancel it under the root's ``cascade_claim``. Returns
     ``(cancelled_anything, {task_id: typed_outcome})``."""
     with q._queue_lock:
-        live: Dict[str, Dict[str, Any]] = {
-            str(task["id"]): task
-            for task in q.PENDING
-            if isinstance(task, dict) and str(task.get("id") or "")
-        }
-        live.update({
-            str(running_id): meta["task"]
-            for running_id, meta in q.RUNNING.items()
-            if isinstance(meta, dict) and isinstance(meta.get("task"), dict)
-        })
+        live, ending = _live_tasks_locked(q)
         descendants: List[Tuple[int, str]] = []
         for live_id, task in live.items():
             if live_id == task_id:
@@ -1474,24 +1466,26 @@ def _cancel_subtree_sweep(
                 except (TypeError, ValueError):
                     pass
                 descendants.append((distance, live_id))
-        cancel_order = [
+        captured = [
             item[1] for item in sorted(descendants, reverse=True)
             if item[1] not in already
         ]
         if task_id not in already:
-            cancel_order.append(task_id)
+            captured.append(task_id)
         # Fence EVERY id captured in this snapshot before the lock is released:
         # once custody removes them from PENDING/RUNNING, a
         # still-draining schedule event names a parent that no longer exists in the
         # live maps, so the ancestry walk could not reconstruct the chain. Naming
         # the whole captured subtree makes the refusal a direct parent match.
-        for fenced_id in cancel_order:
+        for fenced_id in captured:
             CANCELLED_ROOT_FENCES[fenced_id] = utc_now_iso()
         if cascade_token:
             # Everything this sweep fenced joins the cascade's protected set for as
             # long as the cascade runs — not just for this one prune call.
-            _ACTIVE_CASCADE_FENCES.setdefault(cascade_token, set()).update(cancel_order)
-        _prune_cancellation_fences(protected={task_id, *cancel_order})
+            _ACTIVE_CASCADE_FENCES.setdefault(cascade_token, set()).update(captured)
+        _prune_cancellation_fences(protected={task_id, *captured})
+        # An ending-only descendant stays a fenced link: its reaper alone ends it, never an intent or second stop.
+        cancel_order = [tid for tid in captured if tid == task_id or tid not in ending]
     if not cancel_order:
         return False, {}
     _append_cascade_snapshot_log(q, task_id, cancel_order, already)

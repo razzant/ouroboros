@@ -187,23 +187,26 @@ def _handed_off_popen(kind: str, cmd: list[str], *, admit: Any = None, **kwargs:
     """Start ``cmd`` under the Pause gate after its external duty is retained (``tool_custody``); ``admit()``, when
     given, is the caller's last word inside that gate, just before the Popen (a command's absolute deadline).
 
-    Returns ``(proc, confirmed)``: only the caller's later receipt discharges the duty. A start
-    that returned no process discharges it at once; an OS refusal is ``process_not_started``."""
+    Returns ``(proc, confirmed)``: only the caller's later receipt discharges the duty. A start refused before its
+    Popen, or one its Popen refused (an OS refusal is ``process_not_started``), discharges it at once; any other
+    failure, a creation boundary's own word that a process exists among them, may have left one: its duty stays owed."""
     from ouroboros.owner_pause import operation_start
-    from ouroboros.tool_custody import external_handoff
+    from ouroboros.tool_custody import external_handoff, start_unborn
 
     confirmed = external_handoff(kind)
-    proc = None
+    proc, attempted = None, False
     try:
         with operation_start():
             admit is not None and admit()
+            attempted = True
             try:
                 proc = subprocess.Popen(cmd, **kwargs)
             except (OSError, ValueError) as exc:
-                exc.process_not_started = True
+                if getattr(exc, "process_not_started", None) is None:
+                    exc.process_not_started = True
                 raise
-    except BaseException:
-        if proc is None:
+    except BaseException as exc:
+        if proc is None and (not attempted or start_unborn(exc, subprocess.Popen)):
             confirmed()
         raise
     return proc, confirmed
@@ -595,16 +598,17 @@ def _host_pid_matches_record(record: dict[str, Any]) -> bool:
         return False
     if host_pid <= 0:
         return False
+    if IS_WINDOWS:
+        from ouroboros.process_identity import process_kernel_birth, same_birth
+
+        return same_birth(process_kernel_birth(host_pid), record.get("host_birth")) is True
     if _recorded_launch(record) and record.get("host_birth"):  # services too; a gated command exec'd past its hash
         from ouroboros.process_custody import record_birth_matches
 
         return record_birth_matches(record)
     expected = str(record.get("host_command_sha256") or "").strip()
     if not expected:
-        # Windows has no POSIX command capture; macOS ps can also miss a spawn.
-        # Owner/schema/id were validated. Fallback requires signalability:
-        # pid_is_alive includes EPERM, which grants no right to kill. This
-        # protects foreign processes only for non-root (root can signal all).
+        # Legacy POSIX: a missing ps stamp leaves the established signalability check.
         return pid_is_signalable(host_pid)
     return _process_command_sha256(host_pid) == expected
 
@@ -644,8 +648,8 @@ def _valid_process_record(path: pathlib.Path, record: dict[str, Any], *, check_i
 def _owned_process_records(drive_root: pathlib.Path | None, record_type: str, *,
                            launches: bool = False) -> list[tuple[pathlib.Path, dict[str, Any]]]:
     """Records the ownership set names, plus this process's in-memory foreground records: no tree walk.
-    ``launches``: a record with its launch identity counts whatever its leader's pid names now; only
-    the measured stop may act on one so read."""
+    ``launches`` includes records whose writer may remain after leader exit. Windows passes each unheld local
+    record to its custody owner instead of filtering unmeasurable writers out of the Update fence."""
     from ouroboros.owned_shutdown import executor_record_paths
 
     paths = executor_record_paths(drive_root, record_type) if drive_root is not None else []
@@ -655,14 +659,28 @@ def _owned_process_records(drive_root: pathlib.Path | None, record_type: str, *,
     for path in dict.fromkeys(paths):
         record = _load_process_record(path)
         if record is not None and record.get("record_type") == record_type and _valid_process_record(
-                path, record, check_identity=not (launches and _recorded_launch(record))):
+                path, record, check_identity=not (launches and (IS_WINDOWS or _recorded_launch(record)))):
             records.append((path, record))
     return records
 
 
-def _stop_record_process(path: pathlib.Path, record: dict[str, Any], *, wait: bool = True) -> bool:
-    """One durable record's typed kill; True once dispatched (Docker: once its backend receipt confirms)."""
+def _stop_record_process(path: pathlib.Path, record: dict[str, Any], *, wait: bool = True,
+                         deadline: float | None = None) -> bool:
+    """Stop a durable record by its backend proof. On Windows a bare record never authorizes a PID signal."""
     if record.get("executor_type") != "docker_exec":
+        if IS_WINDOWS:
+            from ouroboros.launch_custody import stop_windows_kept
+            from ouroboros.process_custody import custody_key
+
+            if record.get("keep_alive"):
+                if not wait or custody_key(row := _launch_row(record))[0] != "launch":  # no PID-key proof
+                    return False
+                until = deadline if deadline is not None else time.monotonic() + 5.0
+                return stop_windows_kept(path.parents[2], row, until) is not None
+            # An ordinary command/service lives under its worker's stop. A live or unmeasurable unheld record
+            # does not prove it belongs to the process at that PID, including an old record with only a command.
+            pid = int(record.get("host_pid") or 0)
+            return pid > 0 and pid_provably_gone(pid)
         _kill_host_pid(record.get("host_pid"))
         return True
     if record.get("record_type") == "foreground" and record.get("backend_completed") is True:
@@ -971,7 +989,9 @@ def start_service(
         record.backend_log_path = log_path
         with _STATE_LOCK:
             _SERVICES[key] = record
-    record.durable_record_path = _register_service_process(drive_root, record)
+    if record.local_proc is None or "_ouroboros_launch_stop" not in vars(record.local_proc):
+        # A server-held Job service already has the exact indexed launch row from spawn_supervised.
+        record.durable_record_path = _register_service_process(drive_root, record)
     if executor.kind != "local" and record.durable_record_path is not None:
         proc._invocation_confirm()
     _wait_readiness(record)
@@ -1071,8 +1091,12 @@ def _stop_service_record(record: _ExecutorService, *, wait: bool = True, gracefu
                 cleanup, record.leader_birth, record.known_members = answer["facts"], answer["birth"], answer["known"]
                 if not cleanup.get("exit_confirmed"):
                     return failed("local service processes are not confirmed ended")
-            elif record.local_proc is not None and record.local_proc.poll() is None:
-                kill_process_tree(record.local_proc)
+            elif record.local_proc is not None:
+                if "_ouroboros_launch_stop" in vars(record.local_proc):
+                    request_process_tree_kill(record.local_proc)
+                    return failed("the kept Job's exit is not confirmed by a request")
+                if record.local_proc.poll() is None:
+                    kill_process_tree(record.local_proc)
             if _safe_service_state(record) != "exited":
                 return failed("local service termination is not confirmed")
         else:
@@ -1206,7 +1230,7 @@ def kill_all_services(
 def _kill_durable_service_records(drive_root: pathlib.Path | None, *, wait: bool = True) -> list[dict[str, Any]]:
     memory_paths = {record.durable_record_path for record in _services_snapshot() if record.durable_record_path is not None}
     return [_settle_durable_record(path, record, wait=wait)
-            for path, record in _owned_process_records(drive_root, "service") if path not in memory_paths]
+            for path, record in _owned_process_records(drive_root, "service", launches=IS_WINDOWS) if path not in memory_paths]
 
 
 def validate_process_env(value: Any) -> dict[str, str]:

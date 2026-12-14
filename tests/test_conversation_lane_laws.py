@@ -32,6 +32,7 @@ from ouroboros import store_timing
 from ouroboros.task_carrier import LANE_CONVERSATION
 from supervisor import conversation_lane, worker_chat_lane, workers
 from tests._main_followup import _delivered, _say, _turns, main as main
+from tests._worker_recovery_helpers import _pool_events
 from tests.test_owner_wait_pool import InputQueue, Process, pool as pool  # noqa: F401 -- fixture
 from tests.worker_pool_support import affirm_ready
 
@@ -911,9 +912,12 @@ def test_a_dead_carrier_takes_its_fact_along_and_the_retry_reads_again_what_its_
     assert acknowledge_transcript_entry(main.root, turn, read)  # attempt 1 read it; then its carrier died
     spare.proc.alive, spare.proc.exitcode = False, -9
     dead = workers.RUNNING[turn]
-    recover_confirmed_dead_worker({"kind": "confirmed_dead_worker", "worker_id": spare.wid, "worker": spare,
-                                   "task_id": turn, "meta": dead, "task": dict(dead["task"]), "attempt": 1,
-                                   "exitcode": -9, "drive_root": str(main.root)})
+    with monkeypatch.context() as door:  # the death door reads its dispatch's generation, and the bus off Q
+        _pool_events(workers, door)
+        recover_confirmed_dead_worker({"kind": "confirmed_dead_worker", "worker_id": spare.wid, "worker": spare,
+                                       "task_id": turn, "meta": dead, "task": dict(dead["task"]), "attempt": 1,
+                                       "phase_generation": dead["phase_generation"], "exitcode": -9,
+                                       "drive_root": str(main.root)})
     assert _intake(main.root, turn) is None
     retry = workers.RUNNING[turn]
     assert retry is not dead and retry["attempt"] == 2 and retry["worker_id"] is None

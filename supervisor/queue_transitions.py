@@ -220,21 +220,20 @@ def clear_acceptance_fence_for_attempt(task_id: str, *, task_attempt: int, pid: 
 def _live_descendants_locked(
     q: Any, root_task_id: str, *, exclude_task_id: str = "",
 ) -> List[Dict[str, str]]:
-    """Return a compact descendant snapshot while the queue lock is held."""
+    """Under Q: a compact snapshot of the tree's queued, running and ending rows; an ending one is a timeout's that its
+    slot carries until its reaper proves the end (``worker_pool_lifecycle.ending_rows``), live and never resumed."""
+    from supervisor.worker_pool_lifecycle import ending_rows
+
+    lanes = (("pending", [(t.get("id"), t) for t in q.PENDING if isinstance(t, dict)]),
+             ("running", [(key, m.get("task")) for key, m in q.RUNNING.items() if isinstance(m, dict)]),
+             ("ending", [(m["task"].get("id"), m["task"]) for m in ending_rows() if isinstance(m.get("task"), dict)]))
     rows: List[Dict[str, str]] = []
-    for task in q.PENDING:
-        task_id = str(task.get("id") or "") if isinstance(task, dict) else ""
-        if task_id and task_id != exclude_task_id and q._is_descendant_of(task, root_task_id):
-            rows.append({"task_id": task_id, "status": "pending", "source": "supervisor_queue"})
-    for task_id, meta in q.RUNNING.items():
-        task = meta.get("task") if isinstance(meta, dict) else None
-        if (
-            task_id
-            and str(task_id) != exclude_task_id
-            and isinstance(task, dict)
-            and q._is_descendant_of(task, root_task_id)
-        ):
-            rows.append({"task_id": str(task_id), "status": "running", "source": "supervisor_queue"})
+    for status, members in lanes:
+        for task_id, task in members:
+            task_id = str(task_id or "")
+            if task_id and task_id != exclude_task_id and isinstance(task, dict) and q._is_descendant_of(
+                    task, root_task_id):
+                rows.append({"task_id": task_id, "status": status, "source": "supervisor_queue"})
     return rows
 
 
@@ -266,8 +265,8 @@ def clear_budget_root_fence_for_settled_tree(task: dict, *, fence: Optional[dict
     The brother of ``clear_acceptance_fence_for_root``, keyed by the ROOT id
     (a fence covers the whole tree, not one task): called from the task_done
     seam, so every cancel path — pending capture, running custody, cascade —
-    releases the latch as a class. A fence over a tree that still has PENDING
-    or RUNNING members stays: only the last settling member clears it.
+    releases the latch as a class. A fence over a tree that still has PENDING,
+    RUNNING or ending (``ending_rows``) members stays: only the last settling member clears it.
     Without this, cancelling a paused tree left the fence latched forever
     (and the snapshot restore would resurrect it after a restart). An owner
     Pause latch also stays while its census names an answered root's running
@@ -281,6 +280,7 @@ def clear_budget_root_fence_for_settled_tree(task: dict, *, fence: Optional[dict
     if not root_id:
         return False
     from supervisor.owner_pause_control import owner_latch_holds
+    from supervisor.worker_pool_lifecycle import occupied_rows
 
     held = (q.BUDGET_ROOT_FENCES.get(root_id) or {}).get(
         "cause") == "owner_pause" and owner_latch_holds(q, root_id)
@@ -295,12 +295,9 @@ def clear_budget_root_fence_for_settled_tree(task: dict, *, fence: Optional[dict
                 str(row.get("root_task_id") or ""), str(row.get("id") or ""),
             )
 
-        if any(_member(row) for row in q.PENDING):
+        holders = (meta.get("task") for meta in occupied_rows(q.RUNNING).values() if isinstance(meta, dict))
+        if any(_member(row) for row in (*q.PENDING, *holders)):  # an ending row's process may still write
             return False
-        for meta in q.RUNNING.values():
-            row = meta.get("task") if isinstance(meta, dict) else None
-            if _member(row):
-                return False
         return q.BUDGET_ROOT_FENCES.pop(root_id, None) is not None
 
 
@@ -709,14 +706,15 @@ def _live_project_task_ids(
     drive_root: object, project_id: str, *, roots_only: bool = False,
     covering: Optional[set] = None,
 ) -> list[str]:
-    """Snapshot queued/running tasks associated with one fenced Project.
+    """Snapshot queued, running and ending (``occupied_rows``) tasks associated with one fenced Project.
 
     ``roots_only`` (GR5-5) keeps only the tasks with NO live ancestor in the
     associated set — the deletion cascades those roots and their descendants
     fall with their trees, instead of every child getting a redundant cascade
     of its own (and its own summary message beside the root's). An orphan
     child whose ancestors are all settled has no live ancestor in the set, so
-    it stays and gets its own cascade.
+    it stays and gets its own cascade. An ending row links its branch but is
+    never a root: its reaper alone ends it.
 
     ``covering`` (GR7-3, re-entered cancel passes only) further keeps only the
     roots that ARE a member of that set or cover one through lineage — a
@@ -725,15 +723,15 @@ def _live_project_task_ids(
     genuinely stuck/new task still is.
     """
     from ouroboros.projects_registry import project_task_bindings
+    from supervisor.worker_pool_lifecycle import occupied_rows
 
     q = _queue_module()
-    with q._queue_lock:
+    with q._queue_lock:  # an ending row's process may still write into the Project until its reaper proves the end
+        held = occupied_rows(q.RUNNING)
         rows = [dict(task) for task in q.PENDING if isinstance(task, dict)]
-        rows.extend(
-            dict(meta.get("task"))
-            for meta in q.RUNNING.values()
-            if isinstance(meta, dict) and isinstance(meta.get("task"), dict)
-        )
+        ending = held.keys() - q.RUNNING.keys() - {str(task.get("id") or "") for task in rows}
+        rows.extend(dict(meta["task"]) for meta in held.values()
+                    if isinstance(meta, dict) and isinstance(meta.get("task"), dict))
     bindings = project_task_bindings(drive_root, strict=True)  # unreadable now: raises, never "nothing bound"
     associated: set[str] = set()
     by_id: dict[str, dict] = {}
@@ -763,10 +761,8 @@ def _live_project_task_ids(
                 associated.add(task_id)
                 changed = True
     if roots_only:
-        associated = {
-            task_id for task_id in associated
-            if not _has_live_ancestor_in_set(by_id, task_id, associated)
-        }
+        targets = associated - ending
+        associated = {task_id for task_id in targets if not _has_live_ancestor_in_set(by_id, task_id, targets)}
         if covering is not None:
             associated = {
                 task_id for task_id in associated
@@ -954,7 +950,7 @@ def settled_status_of(row: Any) -> str:
 def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True) -> bool:
     """Cheap liveness check the HTTP Stop asks only for a settled or row-less cascade target.
 
-    True when the task itself is queued/running, when it still has live
+    True when the task itself is queued/running, when a door still ends a carrier of its tree, when it still has live
     descendants in the queue, when THIS process still runs its paid post-task
     synthesis (the direct-chat turn's in-flight key), when its live review
     operation still owns paid work, when custody holds an open bound run of
@@ -977,9 +973,10 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     task_id = str(task_id or "").strip()
     if not task_id:
         return False
+    from supervisor.worker_pool_lifecycle import carrier_ending_in_tree
     with q._queue_lock:
         self_running = task_id in q.RUNNING
-        self_pending = any(
+        queued_or_ending = carrier_ending_in_tree(task_id) or any(
             isinstance(task, dict) and str(task.get("id") or "") == task_id
             for task in q.PENDING
         )
@@ -987,10 +984,10 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
             str(row.get("task_id") or "")
             for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id)
         ]
-    if self_pending:
+    if queued_or_ending:
         return True
-    # A row whose DURABLE result already settled is a worker winding down, not
-    # live work: its own finalizer owns the removal, and counting it as live would
+    # A row whose DURABLE result already settled is a healthy worker winding down
+    # (one a door still ends counted above): its own finalizer owns the removal, and counting it as live would
     # make a cascade fail its postcondition and answer 503 for the documented
     # natural-completion race. The durable reads happen OUTSIDE the queue lock.
     if self_running and not _settled_status(q.DRIVE_ROOT, task_id):
@@ -1280,12 +1277,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
 
 def task_settlement_liveness(task_id: str) -> Optional[bool]:
     """The probe a destructive custody settlement asks (``task_custody.settle_child_drive``):
-    True while ``task_has_live_ownership`` holds or the id waits in PENDING, None while a
-    reap of this task (its slot or a queued/deferred reap job) makes absence inconclusive
+    True while ``task_has_live_ownership`` holds (a reaping slot names its task) or the id waits in PENDING,
+    None while a queued/deferred reap job of this task makes absence inconclusive
     or the queue cannot be read, False only for proven absence. StoreBusy retains the
     distinct busy cause. Callers without live maps cannot prove absence."""
     q = _queue_module()
-    from supervisor import task_reaper, workers
+    from supervisor import task_reaper
 
     task_id = str(task_id or "").strip()
     if not getattr(q, "INITIALIZED", False):
@@ -1310,9 +1307,8 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
                 return True
             with q._reap_queue.mutex:
                 jobs = [*q._reap_queue.queue, *task_reaper._deferred_reap_jobs]
-            if any(worker.reaping and worker.busy_task_id == task_id for worker in workers.WORKERS.values()) \
-                    or any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
-                return None  # a reap of this task is queued or holds its slot: its process may live
+            if any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
+                return None  # a reap of this task is queued: its process may live
         if not locked:
             settlement_reads(q.DRIVE_ROOT, task_id, locked=False, prepared=reads)
         return False
@@ -1355,6 +1351,7 @@ def run_project_deletion(
     import time as _time
 
     from ouroboros.projects_registry import complete_project_deletion, fail_project_deletion
+    from supervisor.worker_pool_lifecycle import carrier_ending_in_tree
 
     q = _queue_module()
     first_pass = True
@@ -1366,8 +1363,10 @@ def run_project_deletion(
                 _broadcast_projects_changed(project_id, chat_id)
                 return
             errors: list[str] = []
+            # A task a door still ends in its tree (an ending row's, ``carrier_ending_in_tree``) winds down under
+            # it like a settled one: never stuck, never re-cascaded; the bounded wind-down below waits for it.
             nonsettled_before = {
-                tid for tid in live_ids if not _settled_status(drive_root, tid)
+                tid for tid in live_ids if not carrier_ending_in_tree(tid) and not _settled_status(drive_root, tid)
             }
             # GR5-5: cascade only the LINEAGE ROOTS of the live set — each
             # root's cascade tears down its whole subtree and delivers the
@@ -1427,7 +1426,7 @@ def run_project_deletion(
                     _broadcast_projects_changed(project_id, chat_id)
                     return
                 stuck = {
-                    tid for tid in remaining if not _settled_status(drive_root, tid)
+                    tid for tid in remaining if not carrier_ending_in_tree(tid) and not _settled_status(drive_root, tid)
                 }
                 if stuck:
                     if nonsettled_before and stuck >= nonsettled_before:
@@ -1442,7 +1441,7 @@ def run_project_deletion(
                     detail = "; ".join(errors) if errors else "cancel_task_by_id left tasks live"
                     raise RuntimeError(
                         f"Project deletion did not quiesce ({', '.join(sorted(remaining))}): "
-                        f"settled task(s) never left the live maps after "
+                        f"settled or ending task(s) never left the live maps after "
                         f"{wind_down_rounds} wind-down re-checks; {detail}"
                     )
                 wind_down_rounds += 1

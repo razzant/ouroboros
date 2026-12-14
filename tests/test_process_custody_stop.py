@@ -25,7 +25,9 @@ def test_reaper_prunes_superseded_pid_rows_in_one_sweep(tmp_path):
 
 
 @pytest.mark.parametrize("purpose", ["latest", "service:\u0085name", "service:\u2028name", "service:\u2029name"])
-def test_reaper_compacts_duplicate_rows_without_losing_live_survivor(tmp_path, purpose):
+def test_reaper_compacts_duplicate_rows_without_losing_live_survivor(tmp_path, monkeypatch, purpose):
+    # POSIX semantics on every host: a Windows kept row also saves its count (tests/test_kept_service_release.py)
+    monkeypatch.setattr(custody, "IS_WINDOWS", False)
     first = {"pid": os.getpid(), "pgid": 0, "scope": "session", "purpose": "old",
              "session_id": custody.current_custody_session_id()}
     latest = {**first, "purpose": purpose}
