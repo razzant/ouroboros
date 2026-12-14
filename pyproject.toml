@@ -94,7 +94,7 @@ Issues = "https://github.com/razzant/ouroboros/issues"
 [project.optional-dependencies]
 # Windows needs the driver fix; ordinary pip installs elsewhere may use newer SDKs.
 browser = [
-    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.66.0; sys_platform == 'win32'",
     "playwright>=1.62.0; sys_platform != 'win32'",
     "playwright-stealth",
 ]
@@ -111,7 +111,7 @@ linux-desktop = [
 local-model = ["llama-cpp-python"]
 build = ["pyinstaller>=6.0"]
 all = [
-    "playwright>=1.65.3; sys_platform == 'win32'",
+    "playwright>=1.66.0; sys_platform == 'win32'",
     "playwright>=1.62.0; sys_platform != 'win32'",
     "playwright-stealth",
     "pywebview==5.4",
