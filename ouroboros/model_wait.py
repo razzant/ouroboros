@@ -377,7 +377,7 @@ def native_sleep_started_at(handoff: Any) -> float | None:
                              and math.isfinite(started) and started > 0) else None
 
 
-def settle_execution_carry(task: dict, *, origin_preserved: bool) -> float:
+def settle_execution_carry(task: dict, *, origin_preserved: bool, now: float | None = None) -> float:
     """Settle the ended total once at handoff, excluding queued time for #939."""
     handoff = task.pop("_execution_handoff_sec", None)
     if handoff is not None:
@@ -395,7 +395,7 @@ def settle_execution_carry(task: dict, *, origin_preserved: bool) -> float:
                 # it cannot also become a closed queue exclusion at this assignment.
                 sleeping = native_sleep_started_at(resume) if key == "_owner_wait_resume" else None
                 queued = max(0.0, execution_elapsed_seconds(
-                    {**resume, "task": task, "sleep_parked_at": sleeping}, time.time()) - total)
+                    {**resume, "task": task, "sleep_parked_at": sleeping}, time.time() if now is None else now) - total)
                 resume["budget_paused_sec"] = budget_paused_seconds(resume) + queued
                 task[key] = resume
     return execution_consumed_seconds(task)

@@ -530,7 +530,8 @@ def test_the_witness_carries_its_pre_commit_deadline_claim(world, monkeypatch):
     """A saved successor's exact non-put claim survives a failed later step, under launch admission."""
     _, root, pending = world
     _, task = admitted(world)
-    claim_ = {"task_id": task["id"], "claim": {"marker": "pre-commit"}}
+    claim_ = {"task_id": task["id"]}
+    before = load_task_result(root, task["id"], strict=True)
     real_persist = queue.publish_queue_snapshot
     monkeypatch.setattr(queue, "publish_queue_snapshot",
                         lambda **kw: False if kw.get("reason") == "worker_launch_claimed" else real_persist(**kw))
@@ -541,6 +542,10 @@ def test_the_witness_carries_its_pre_commit_deadline_claim(world, monkeypatch):
                         lambda _q, candidate, unsubmitted=None: seen.append(unsubmitted) or unsubmitted is not None)
     assert claim(task, []) is False
     assert seen == [claim_], "only the in-admission check runs, with the claim taken before the commit"
+    stored = load_task_result(root, task["id"], strict=True)
+    assert seen[0]["claim"]["status"] == before["status"]
+    assert seen[0]["claim"].get("admitted_dispatch_attempt") == before.get("admitted_dispatch_attempt")
+    assert seen[0]["dispatch_mark"] == stored["admitted_dispatch_mark"]
 
 
 def test_an_unknown_project_commit_never_resolves_on_an_earlier_mark(world, monkeypatch):

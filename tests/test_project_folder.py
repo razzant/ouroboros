@@ -444,7 +444,8 @@ def test_moved_work_takes_the_rooms_default_at_its_next_start_and_admitted_work_
     """The weekly shape: body work moved into a room whose folder is gone. Readmission reads the room's
     default as it then stands: it fails on the lost folder, runs over the body once No folder is recorded,
     and runs in a chosen folder (the placement contract). A row admitted with the old folder is not retargeted."""
-    from ouroboros.project_placement import readmit_placement
+    from ouroboros.project_lease import spell_folders
+    from ouroboros.project_placement import prepare_moved_workspace, readmit_placement, refresh_pending_placement
     from ouroboros.projects_registry import create_project
     from ouroboros.workspace_admission import WorkspaceRootError
 
@@ -460,18 +461,21 @@ def test_moved_work_takes_the_rooms_default_at_its_next_start_and_admitted_work_
         assert _change(data, "clear")["status"] == "changed"
     elif repair == "choose":
         assert _change(data, "choose", path=str(replacement))["status"] == "changed"
+    assert refresh_pending_placement(data, weekly, lane=True)  # the chooser's look at the row, then its folders
+    spell_folders([weekly])
+    weekly["_placement_workspace_check"] = prepare_moved_workspace(data, weekly, repo_dir=REPO)
 
     if repair == "none":
         with pytest.raises(WorkspaceRootError):
-            readmit_placement(data, weekly, repo_dir=REPO, running={}, pending=[weekly])
+            readmit_placement(data, weekly, running={}, pending=[weekly])
         assert "placement_applied_at" not in weekly
     else:
-        assert readmit_placement(data, weekly, repo_dir=REPO, running={}, pending=[weekly])
+        assert readmit_placement(data, weekly, running={}, pending=[weekly])
         assert weekly["project_id"] == "room" and weekly["metadata"]["resource_intent"] == {"kind": "system_repo"}
         assert weekly["workspace_root"] == ("" if repair == "clear" else str(replacement))
         assert weekly["workspace_mode"] == ("" if repair == "clear" else "external")
     # No move is recorded for the admitted row: readmission leaves its folder where admission put it.
-    assert readmit_placement(data, admitted, repo_dir=REPO, running={}, pending=[admitted])
+    assert readmit_placement(data, admitted, running={}, pending=[admitted])
     assert admitted["workspace_root"] == str(gone) and admitted["workspace_mode"] == "external"
 
 

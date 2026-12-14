@@ -420,7 +420,7 @@ def test_owner_panic_return_completes_interrupted_member_choice_only(recovered_g
 
     unavailable = expired
     monkeypatch.setattr(budget_pause, "budget_pause_row", read_pause)
-    monkeypatch.setattr(task_admission, "working_resume_refusal", lambda task, disk:
+    monkeypatch.setattr(task_admission, "working_resume_refusal", lambda task, disk, *, explain_handoff=False:
                         "" if task["id"] == child_id and disk == gateway.root else "saved_work_unverified")
 
     if expired:

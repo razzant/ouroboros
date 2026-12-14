@@ -24,7 +24,7 @@ import pathlib
 import uuid
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
 from supervisor.cancel_publication import PEER_CANCEL_SOURCE
@@ -474,6 +474,14 @@ The occurrence owner persists dispatch before the physical handoff inside this f
                 error.rollback_confirmed = True
                 raise error
             yield not (view.get("hold") or view["wait"] or row.get("followup_hold")) and bound_task(task, row)
+
+
+def launch_cancel_guard(root):
+    """The launch also needs this projection: borrow a related schedule's hold in this thread, or try once."""
+    from ouroboros.cancel_intents import cancellation_projection_lock
+
+    return (nullcontext() if any(path == str(root) for path, _ in getattr(_CONTROL_DEPTH, "keys", ()))
+            else cancellation_projection_lock(root, wait=False))
 
 
 def bound_task(task, record):

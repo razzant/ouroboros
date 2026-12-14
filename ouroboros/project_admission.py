@@ -167,13 +167,14 @@ def hold_after_resume(fact: Any) -> str:
         if reason == ASSIGNMENT_UNPROVEN else " Ouroboros checks it again by itself.")
 
 
-def holds_for_reader(data: Any, reader: str = "") -> dict:
+def holds_for_reader(data: Any, reader: str = "", *, reader_dispatch: dict | None = None) -> dict:
     """What holds a task now, as one reader may act on it: its ``current_stop`` (``work_stop.stop_for_reader``) and,
     a fact apart and never in its place, the Project hold an effective result carries (``project_hold_fact``)."""
     from ouroboros.work_stop import stop_for_reader
 
     data = data if isinstance(data, dict) else {}
-    stop, hold = stop_for_reader(data.get("current_stop") or {}, data, reader), data.get("project_admission_hold")
+    stop = stop_for_reader(data.get("current_stop") or {}, data, reader, reader_dispatch=reader_dispatch)
+    hold = data.get("project_admission_hold")
     return {**({"current_stop": stop} if stop else {}),
             **({"project_admission_hold": dict(hold)} if isinstance(hold, dict) and hold else {})}
 

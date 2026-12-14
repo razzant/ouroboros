@@ -175,18 +175,46 @@ def lane_rows(ctx: Any, task_ids: Any) -> Dict[str, Dict[str, Any]]:
     return facts
 
 
+def _published_held_folders(snapshot: dict, tree_id: str) -> list[str]:
+    """Find a live or retained lane by its recorded path; only queued reacquisition depends on other folders."""
+    from ouroboros.project_lease import (
+        folders_to_refresh, lane_holders, sleeping_folder, spell_folders, without_folder_observations,
+    )
+    from ouroboros.task_carrier import execution_owner
+
+    def paths(holders):
+        return [key[1] for key, trees in holders.items() if len(key) == 2 and key[0] == "folder" and tree_id in trees]
+
+    running = [{**row, "lane": row.get("lane") or execution_owner(row["task"]).get("lane"),
+                "task": without_folder_observations(row["task"])} for row in snapshot.get("running") or ()
+               if isinstance(row, dict) and isinstance(row.get("task"), dict)]
+    pending = [without_folder_observations(row["task"]) for row in snapshot.get("pending") or ()
+               if isinstance(row, dict) and isinstance(row.get("task"), dict)]
+    observed = paths(lane_holders(running, pending, reacquire=False))
+    if not any(str(row.get("root_task_id") or row.get("id") or "") == tree_id
+               and (folder := sleeping_folder(row)) and folder not in observed for row in pending):
+        return observed
+    # The publication can lag the helper's launch. Reproduce the chooser's queued-only policy with fresh reads.
+    spell_folders(row for row, _ in folders_to_refresh(running, pending))
+    return paths(lane_holders(running, pending))
+
+
 def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any) -> Tuple[str, Dict[str, tuple]]:
-    """``(folder, waits)``: the folder whose lane ``tree_id`` holds (``own``, a root's own recorded folder, as its
-    RUNNING row records it; for a helper or retry, its tree's current lane holder in the queue, ``project_lease``)
-    and, when it holds one, the folders each selected queued id will wait for at its own selection (a queued row's,
-    a pending move's included, ``project_placement.queued_lane_folders``; a RUNNING one's recorded). A queue that
-    cannot say, or an id its record calls queued that the queue does not list yet, keeps the sleep from arming."""
-    from ouroboros.project_lease import lane_folder, lane_holders, note_serving_body
+    """One held folder relevant to this wait, and each target's folders (aliases named as the held path).
+
+    A root supplies its own folder; a helper reads the tree's lanes from the queue. After a move a helper may
+    see both the new root and an old writer: refuse only if a target needs one of their folders. A missing queue
+    or unlisted target leaves the sleep unarmed because the dependency is unknown."""
+    from ouroboros.project_lease import (
+        folder_file_ids, folder_spellings, keep_file_ids, keep_spellings,
+        note_serving_body, same_folder,
+    )
     from ouroboros.project_placement import queued_lane_folders
     from ouroboros.store_bindings import projection
     from ouroboros.task_results import STATUS_RUNNING, STATUS_SCHEDULED
     from ouroboros.task_status import _load_queue_snapshot, _queue_task_status
     from ouroboros.tools.control_task_results import _status_root
+    from supervisor.conversation_lane import resumes_on_lane
 
     if own != "":  # the lanes below read whether this process's serving checkout is edited in place
         note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
@@ -195,30 +223,31 @@ def tree_folder_waits(ctx: Any, tree_id: str, own: Optional[str], task_ids: Any)
     if snapshot.get("_snapshot_missing") or snapshot.get("_snapshot_invalid"):
         raise ValueError("the queue cannot be read to tell whether a selected task waits for this tree's folder; "
                          "wait in the slot or retry the sleep")
-    held = own
-    if held is None:
-        # A restored root retry keeps its logical tree id, but the queue holds only its physical id.
-        # Read the chooser's current holders: helpers and conversation rows hold no lane of their own.
-        holders = lane_holders(snapshot.get("running") or (),
-                               [row["task"] for row in snapshot.get("pending") or ()
-                                if isinstance(row, dict) and isinstance(row.get("task"), dict)])
-        folders = [key[1] for key, trees in holders.items()
-                   if isinstance(key, tuple) and len(key) == 2 and key[0] == "folder" and tree_id in trees]
-        if len(folders) > 1:
-            raise ValueError("the queue names multiple held folders for this tree; wait in the slot or retry the sleep")
-        held = folders[0] if folders else ""
+    # A restored retry keeps its logical tree ID even when the queue has only the physical id.
+    held = _published_held_folders(snapshot, tree_id) if own is None else [own] if own else []
     if not held:
         return "", {}
-    bindings, waits = projection(root), {}
+    bindings, waits = None, {}
     for task_id in map(str, task_ids):
         status, task = _queue_task_status(snapshot, task_id)
         if status not in {STATUS_RUNNING, STATUS_SCHEDULED}:
             raise ValueError("a selected task is queued by its record but not yet listed by the queue, so whether it "
                              "waits for this tree's folder is unknown; wait in the slot or retry the sleep")
         row = {**task, "id": task.get("id") or task_id}
-        waits[task_id] = (queued_lane_folders(root, row, bindings_snapshot=bindings) if status == STATUS_SCHEDULED
-                          else tuple(filter(None, (lane_folder(task),))))
-    return held, waits
+        if status == STATUS_RUNNING or resumes_on_lane(row):
+            waits[task_id] = ()  # already started or returning outside the folder queue, even after a move
+        else:
+            bindings = projection(root) if bindings is None else bindings
+            waits[task_id] = queued_lane_folders(root, row, bindings_snapshot=bindings)
+    selected = tuple(dict.fromkeys(folder for folders in waits.values() for folder in folders))
+    spelled = folder_spellings(dict.fromkeys([*held, *selected]))
+    observed = {}
+    keep_spellings(observed, spelled)
+    keep_file_ids(observed, spelled, folder_file_ids(spelled))
+    relevant = next((folder for folder in held if any(same_folder(observed, name, folder) for name in selected)), held[0])
+    same = {folder for folder in selected if same_folder(observed, folder, relevant)}
+    return relevant, {task_id: tuple(dict.fromkeys(relevant if folder in same else folder for folder in folders))
+                  for task_id, folders in waits.items()}
 
 
 def cursors_json(store: Any) -> Dict[str, Dict[str, Any]]:

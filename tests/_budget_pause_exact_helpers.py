@@ -115,6 +115,16 @@ def _controls(*reasons):
     return lambda _ctx: remaining.pop(0) if remaining else ""
 
 
+def _save_warm_sleep(root, task_id, *, attempt=1):
+    from ouroboros import owner_wait
+
+    ctx, loop = _loop_ctx(root, task_id, attempt=attempt)
+    ctx._model_sleep = {"sleep_id": f"sleep-{task_id}", "mode": "warm", "senders": [],
+                        "wake_at": "2099-01-01T00:00:00+00:00"}
+    wait = owner_wait.checkpoint_owner_wait(ctx, loop.messages, {}, loop.accumulated_usage, 4, [], set())
+    return owner_wait.set_owner_wait(root, task_id, {**wait, "state": "waiting"})
+
+
 def _fast_hold(monkeypatch, budget_pause):
     """Poll fast and leave the task's controls quiet unless a test says otherwise."""
     monkeypatch.setattr(budget_pause, "_HOLD_POLL_SEC", 0.01)

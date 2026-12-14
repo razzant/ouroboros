@@ -129,9 +129,11 @@ def _append_mail(drive_root: pathlib.Path, task_id: str, path: pathlib.Path, ent
     always): a whole row of this id already in this store's mailbox, or its acknowledgement in the ledger beside
     it, settles a repeat of the same letter (True, nothing appended), decided here under the lock before ``admit``."""
     from ouroboros.task_custody import task_mail_lock
-    reminder = (entry.get("work_attention") or {}).get("kind") == "deadline_expired"  # stays once after its drain too
-    once = once or reminder
-    with task_mail_lock(drive_root, task_id) as locked:
+    attention = (entry.get("work_attention") or {}).get("kind")
+    once = once or attention in {"deadline_expired", "child_resume_refused"}
+    # A late Resume notice retries independently of the admission job whose outcome it describes.
+    lock_options = {"timeout_sec": 0} if attention == "child_resume_refused" else {}
+    with task_mail_lock(drive_root, task_id, **lock_options) as locked:
         if locked and (entry.get("provenance") == "place_event" or once) and (_holds(path, entry["msg_id"]) or (
                 once and _holds(_ack_path(drive_root, task_id), entry["msg_id"]))):
             return True
@@ -556,7 +558,6 @@ def write_task_message(
 
     require_owned_root(drive_root)
     path = _mailbox_path(drive_root, task_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     entry = {
         "msg_id": msg_id or uuid.uuid4().hex,
         "ts": utc_now_iso(),

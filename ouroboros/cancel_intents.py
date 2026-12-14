@@ -1493,24 +1493,33 @@ def cancel_state_fields(drive_root: Any, task_id: str, *, intents: Optional[Dict
     return fields
 
 
-def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False) -> bool:
+def cancel_pending(drive_root: Any, task_id: str, *, strict: bool = False, propagate_busy: bool = False,
+                   also_intent_for: str = "") -> bool:
     """Both cancel-pending carriers in ONE predicate — fail-soft.
 
     The durable intent projection is the live authority; the legacy
     ``cancel_requested`` STATUS latch covers pre-redesign result files that boot
     migration has not converted yet. Steering-refusal call sites must consult
     both, or a task wedged in the old shape still accepts new owner messages
-    while the supervisor is tearing it down.
+    while the supervisor is tearing it down. ``also_intent_for`` adds a running retry's intent
+    from the same projection read (boot migration gives any legacy latch its intent).
     """
-    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy) is not None
+    return _pending_cancel(drive_root, task_id, strict=strict, propagate_busy=propagate_busy,
+                           also_intent_for=also_intent_for) is not None
 
 
-def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool) -> Optional[Dict[str, Any]]:
+def _pending_cancel(drive_root: Any, task_id: str, *, strict: bool, propagate_busy: bool,
+                    also_intent_for: str = "") -> Optional[Dict[str, Any]]:
     """``cancel_pending``'s one read: the active intent row, ``{}`` for the legacy latch alone, None for neither."""
     from ouroboros.store import StoreBusy
 
     try:
-        if (row := active_intent(drive_root, task_id, strict=strict)) is not None:
+        if also_intent_for:
+            intents = active_intents(drive_root, strict=strict)
+            row = intents.get(_valid_task_id(task_id), intents.get(_valid_task_id(also_intent_for)))
+        else:
+            row = active_intent(drive_root, task_id, strict=strict)
+        if row is not None:
             return row
     except Exception:
         if strict:

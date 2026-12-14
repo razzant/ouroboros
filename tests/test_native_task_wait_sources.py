@@ -336,6 +336,82 @@ def _queued_root(task_id, folder, project="room-b", **fields):
             "workspace_mode": "external", "metadata": {}, **fields}
 
 
+def test_published_actual_conversation_does_not_hold_the_retry_trees_folder(tmp_path):
+    from ouroboros.native_task_wait import tree_folder_waits
+
+    shared = str(tmp_path / "shared")
+    neighbor = _queued_root("neighbor", shared)
+    pooled = _queued_root("retry", shared, project="room-a", root_task_id="root")
+    ctx = _folder_sleeper(tmp_path, "helper", shared, tree="root")
+    _queue(tmp_path, neighbor, running=[pooled])
+    assert tree_folder_waits(ctx, "root", None, ["neighbor"])[0] == shared
+    turn = {**pooled, "_execution_owner": {"kind": "direct", "lane": "conversation", "executor": "worker"}}
+    _queue(tmp_path, neighbor, running=[turn])
+    assert tree_folder_waits(ctx, "root", None, ["neighbor"]) == ("", {})
+
+
+def test_a_moved_tree_with_two_live_folders_refuses_only_waits_on_those_folders(tmp_path):
+    from ouroboros import model_sleep
+
+    old, new, other = (str(tmp_path / name) for name in ("old", "new", "other"))
+    root = _queued_root("root", new, "room-new", placement_applied_at="2026-12-13T12:00:00Z")
+    kid = {**_queued_root("kid", old, "room-old", root_task_id="root"), "delegation_role": "subagent",
+           "task_constraint": {"mode": "acting_subagent", "surface": "external_workspace", "write_root": old}}
+    _child(tmp_path, "helper", parent="root")
+    for task_id in ("old-job", "new-job", "other-job"):
+        _child(tmp_path, task_id, "scheduled", parent="", project_id="room-b")
+    _queue(tmp_path, _queued_root("old-job", old), _queued_root("new-job", new),
+           _queued_root("other-job", other), running=(root, kid))
+
+    def wait(task_id):
+        ctx = _folder_sleeper(tmp_path, "helper", "", tree="root")
+        return model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=[task_id]), model_sleep.MODE_WARM)
+
+    for task_id, folder in (("old-job", old), ("new-job", new)):
+        with pytest.raises(ValueError, match="keeps the lane of your folder") as refusal:
+            wait(task_id)
+        assert folder in str(refusal.value)
+    assert wait("other-job")["reason"] == "sleep_armed"
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["returning-conversation", "detached-pooled"])
+def test_sleep_on_rebound_published_owner_turn_uses_its_actual_return_lane(tmp_path, monkeypatch, detached):
+    from ouroboros import model_sleep, workspace_admission
+    from ouroboros.project_placement import move_task_to_project, placement_basis
+    from ouroboros.projects_registry import create_project
+    from supervisor.conversation_lane import resumes_on_lane
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    held, alias, old, data = (tmp_path.resolve() / part for part in ("Shared", "sHARED", "Old", "data"))
+    for folder in (held, alias, old, data):
+        folder.mkdir(exist_ok=True)
+    queue, _, workers = _install_queue(data, monkeypatch)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda frame: None))
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    ids = {str(held): (2, 3), str(alias): (2, 3)}
+    monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path: ids.get(str(path)))
+    _child(data, "sleeper", parent="")
+    _child(data, "returned", "scheduled", parent="", project_id="old-room")
+    create_project(data, "new-room", working_dir=str(alias))
+    returned = _queued_root("returned", str(old), "old-room", _is_direct_chat=True,
+                            origin_message_ref={"chat_id": 1, "message_id": "test-turn"},
+                            _execution_owner={"kind": "direct", "lane": "conversation", "executor": "worker"},
+                            **({"detached_at": "2026-12-13T12:00:00Z"} if detached else {}))
+    workers.PENDING.append(returned)
+    assert resumes_on_lane(returned) == (not detached)
+    move_task_to_project(data, "returned", "new-room", origin={"absent": "mid_task_no_origin"},
+                         basis=placement_basis(data, "returned", "new-room"), running={}, pending=workers.PENDING)
+    assert queue.persist_queue_snapshot(reason="test_returning_conversation_folder")
+
+    ctx = _folder_sleeper(data, "sleeper", str(held))
+    chosen = model_sleep.selectors(ctx, tasks=["returned"])
+    if detached:
+        with pytest.raises(ValueError, match="keeps the lane of your folder"):
+            model_sleep.request_sleep(ctx, chosen, model_sleep.MODE_WARM)
+    else:
+        assert model_sleep.request_sleep(ctx, chosen, model_sleep.MODE_WARM)["reason"] == "sleep_armed"
+
+
 @pytest.mark.parametrize("actor", ["continue", "retry", "helper", "retry-helper"])
 @pytest.mark.parametrize("door", ["wait_task", "wait_tasks", "await_tasks", "await_senders"])
 @pytest.mark.parametrize("mode", ["warm", "cold"])
@@ -466,6 +542,73 @@ def test_a_helper_never_sleeps_on_another_rooms_work_queued_for_its_roots_folder
                                      model_sleep.MODE_WARM)["reason"] == "sleep_armed", "its root holds no folder"
 
 
+@pytest.mark.parametrize("publication", ["running", "sleeping", "legacy-running"])
+def test_published_root_lanes_are_read_without_persisted_folder_ids(tmp_path, monkeypatch, publication):
+    """A helper cannot park behind its tree's own lane across the actual queue JSON boundary."""
+    from ouroboros import model_sleep, project_lease, workspace_admission
+    from ouroboros.queue_observation import load_queue_document
+    from tests._budget_pause_exact_helpers import _install_queue
+
+    shared, alias, other, unrelated = [tmp_path.resolve() / name for name in ("Shared", "Alias", "Other", "Unrelated")]
+    for path in (shared, alias, other, unrelated):
+        path.mkdir()
+    data = tmp_path / "data"
+    data.mkdir()
+    holder = _queued_root("root", str(shared), "room-a")
+    helper = {"id": "kid", "root_task_id": "root", "parent_task_id": "root", "delegation_role": "subagent",
+              "task_constraint": {"mode": "acting_subagent", "surface": "self_worktree"}}
+    stranger = _queued_root("stranger", str(unrelated))
+    selected = [_queued_root("same", str(alias)), _queued_root("elsewhere", str(other))]
+    for row in selected:
+        _child(data, row["id"], "scheduled", parent="", project_id="room-b")
+    _child(data, "root", parent="")
+    _child(data, "kid", parent="root")
+
+    reads = []
+    real = workspace_admission.directory_file_id
+
+    def read_id(path):
+        reads.append(str(path))
+        return real(shared if path == alias else path)
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", read_id)
+    monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+    project_lease.spell_folders([holder])
+    running = [helper, stranger]
+    sleeping = publication == "sleeping"
+    if sleeping:
+        holder["_budget_pause"] = {"reason": "sleep"}
+        selected.append(holder)
+    else:
+        running.append(holder)
+    if publication == "legacy-running":
+        holder["_folder_spellings"] = {str(shared): str(other)}  # an earlier volume read proves nothing now
+        _queue(data, *selected, running=running)  # an old publisher sent directory IDs as JSON arrays
+    else:
+        queue, _, workers = _install_queue(data, monkeypatch)
+        workers.PENDING.extend(selected)
+        workers.RUNNING.update({row["id"]: {"task": row, "started_at": 1.0} for row in running})
+        assert queue.persist_queue_snapshot(reason="native_wait_folder_test")
+    saved = load_queue_document(data)
+    row = next(item["task"] for item in saved["pending" if sleeping else "running"] if item["id"] == "root")
+    if publication == "legacy-running":
+        assert isinstance(row["_folder_file_ids"][str(shared)], list)
+    else:
+        assert "_folder_file_ids" not in row and "_folder_spellings" not in row
+    if sleeping:
+        assert row["_placement_folder"] is None  # the actual producer's encoding of an unset field
+
+    def wait(task_id):
+        ctx = _folder_sleeper(data, "kid", "", tree="root")
+        return model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=[task_id]), model_sleep.MODE_WARM)
+
+    reads.clear()
+    with pytest.raises(ValueError, match="keeps the lane of your folder"):
+        wait("same")
+    assert wait("elsewhere")["reason"] == "sleep_armed"
+    assert set(reads) == set(map(str, (shared, alias, other))), "do not re-read unrelated holders at a live tree's wait"
+
+
 def test_a_sleepers_queued_selections_wait_for_their_trees_folder_and_the_in_place_body(tmp_path):
     """#4538, as the chooser reads it (``tree_folder_waits``): another tree's queued helper that writes waits for each
     shared folder it writes, the one it writes in place first, then its tree's (Astra r2 #7), not for nothing; a
@@ -525,6 +668,37 @@ def test_a_root_never_sleeps_on_another_trees_writer_that_waits_for_its_folder_a
     free = _folder_sleeper(tmp_path, "sleeper", shared)
     assert model_sleep.request_sleep(free, model_sleep.selectors(free, tasks=["elsewhere"]),
                                      model_sleep.MODE_WARM)["reason"] == "sleep_armed"
+
+
+@pytest.mark.parametrize("insensitive", [True, False], ids=["case-insensitive", "case-sensitive"])
+@pytest.mark.parametrize("has_kept_spelling", [True, False], ids=["kept-spelling", "file-id"])
+def test_a_root_never_sleeps_on_queued_work_recording_its_folder_in_another_spelling(tmp_path, monkeypatch,
+                                                                                    insensitive, has_kept_spelling):
+    """#5153 from the sleeper's side (``tree_folder_waits``): a queued root records the sleeper's folder in another
+    spelling. Where the volume reads both as one folder the chooser keeps that root behind the sleeper's lane, so a
+    warm sleep on it is refused and names the sleeper's own folder; where the volume keeps two folders the sleep arms.
+    The volume exposes either its kept name or only the physical directory ID, so each runs on any platform."""
+    from ouroboros import model_sleep, workspace_admission
+
+    held, variant = tmp_path / "Shared", str(tmp_path / "sHARED")  # unmade: only the simulated volume speaks
+    if has_kept_spelling:
+        monkeypatch.setattr(workspace_admission, "kept_path", lambda path: held
+                            if insensitive and str(path).casefold() == str(held).casefold() else path)
+    else:
+        monkeypatch.setattr(workspace_admission, "kept_path", lambda path: path)
+        identities = {str(held): (1, 5), variant: (1, 5 if insensitive else 6)}
+        monkeypatch.setattr(workspace_admission, "directory_file_id", lambda path: identities.get(str(path)))
+    _child(tmp_path, "sleeper", parent="")
+    _child(tmp_path, "neighbor", "scheduled", parent="", project_id="room-b")
+    _queue(tmp_path, _queued_root("neighbor", variant))
+    ctx = _folder_sleeper(tmp_path, "sleeper", str(held))
+    if not insensitive:
+        assert model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["neighbor"]),
+                                         model_sleep.MODE_WARM)["reason"] == "sleep_armed"
+        return
+    with pytest.raises(ValueError, match=r"keeps the lane of your folder") as refused:
+        model_sleep.request_sleep(ctx, model_sleep.selectors(ctx, tasks=["neighbor"]), model_sleep.MODE_WARM)
+    assert str(held) in str(refused.value) and variant not in str(refused.value)
 
 
 @pytest.mark.parametrize("pinned", [False, True])
