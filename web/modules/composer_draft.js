@@ -121,5 +121,12 @@ export function createSavedDraft({ storeKey, durable,
         return true;
     }
 
-    return { restore, save, fork, clearTab, release, revision: () => revision };
+    // Replacing a WebView gets a fresh tab. Its restore needs the exact current cold edit, not a successful
+    // session write, a live marker without words, or an older save later displaced by another client.
+    function survivesReplacement(text) {
+        return !text || Boolean(durable && revision && !tabOnly(text) && read(local, head) === revision
+            && read(local, body(revision)) === text && read(local, live(revision)) === '1');
+    }
+
+    return { restore, save, fork, clearTab, release, survivesReplacement, revision: () => revision };
 }

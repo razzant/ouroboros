@@ -44,8 +44,9 @@ async def api_places(request):
     place_id = str(request.path_params.get("place_id") or "")
     try:
         if request.method == "GET":
-            # The owner's list read: it alone names each linked place's work (places_view owner_reading).
-            return JSONResponse(await asyncio.to_thread(places_view, root, owner_reading=True))
+            # Main's face roster needs the same place summaries, not the two letter-history joins.
+            with_peer_history = request.query_params.get("peer_history") != "0"
+            return JSONResponse(await asyncio.to_thread(places_view, root, owner_reading=with_peer_history))
         if request.method == "DELETE":
             raw = await request.body()
             body = await request.json() if raw else {}

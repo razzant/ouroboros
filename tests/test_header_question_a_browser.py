@@ -939,7 +939,8 @@ def _two_projects(page):
 
 
 def _project(page, project):
-    page.evaluate("p => window.dispatchEvent(new CustomEvent('ouro:project-created', {detail: {project: p}}))", project)
+    page.evaluate("""p => window.dispatchEvent(new CustomEvent('ouro:project-conversion',
+        {detail: {result: Promise.resolve({project: p})}}))""", project)
     page.wait_for_function("name => document.querySelector('.project-panel.open #project-panel-title')?.textContent === name",
                            arg=project['name'])
 

@@ -9,9 +9,11 @@ import test from 'node:test';
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
 import { FACES, faceOf, faceSvg } from '../modules/ouroboros_face.js';
 import { normalizeLink, peerPlaceFacts } from '../modules/peer_links_api.js';
-import { channelRowHtml, channelStatusWords, circlePlaces, codeWords, createOwnOuroboroses, directionWords, linkStateOf, ownBlockHtml, ownOrder, ownRowHtml, rowLine, ruleNote, workRowHtml, wroteRoom } from '../modules/own_ouroboroses.js';
+import { channelRowHtml, channelStatusWords, circlePlaces, codeWords, createOwnOuroboroses, directionWords, linkStateOf, ownBlockHtml, ownOrder, ownRowHtml,
+    retiredOriginRows, rowLine, ruleNote, workRowHtml, wroteRoom } from '../modules/own_ouroboroses.js';
 import { consequenceWords, introFailure, introFailureDetail, introView, inviteParts, openCodeCheck, ruleSuggestion } from '../modules/peer_intro.js';
 import { endLetters, heldWords, letterCardView, letterHeadHtml, letterRow, letterStatusHtml, refusalWords, usd } from '../modules/peer_letter_card.js';
+import { setup } from './dashboard_dom_fixture.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 const today = (h, m) => { const d = new Date(); d.setHours(h, m, 0, 0); return d.toISOString(); };
@@ -26,6 +28,139 @@ const place = (fields) => view(peerRaw(fields)).places[0];
 // The host's reading when my human's switch says no: messages still saved, work refused (peer_links.effective_permissions).
 const NO_WORK = { peer: { mine: true, may_start: false }, peer_effective: { messages: true, assignments: false, reason: 'may_not_start' } };
 const UI = { open: '', editing: '', drafts: {}, busy: '', pending: null };
+
+test('Circles keeps a conflicting address editable; a removed link still lets you clear its saved address', () => {
+    const snapshot = { host: 'browser', scope: '0123456789abcdef',
+        rows: new Map([['link-1', { peer: 'install-tarel', origin: 'https://shared.example:8443' }]]),
+        hosts: new Map([['shared.example', null]]) };
+    const open = { ...UI, open: 'p-tarel' };
+    const conflicting = ownRowHtml(place(), open, snapshot);
+    assert.match(conflicting, /data-peer-origin="link-1"[^>]*value="https:\/\/shared.example:8443"/);
+    assert.match(conflicting, /Changing only the port will not help/);
+    assert.match(conflicting, /data-own-act="clear-origin"/);
+    const removed = ownRowHtml(place({ link: { ...peerRaw().link, revoked_at: today(15, 2) } }), open, snapshot);
+    assert.doesNotMatch(removed, /data-peer-origin="link-1"/);
+    assert.match(removed, /data-own-act="clear-origin"/);
+});
+
+test('a leftover address of a link gone from the list is offered for removal in the block; listed links\' addresses never are', () => {
+    const snapshot = (rows, hosts) => ({ host: 'browser', scope: '0123456789abcdef', rows: new Map(rows), hosts: new Map(hosts) });
+    const tarel = place(), coda = place({ place_id: 'p-coda', label: 'Coda',
+        link: { ...peerRaw().link, link_id: 'link-2', peer_install_id: 'install-coda' } });
+    // Tarel's place gone (disconnected here, or introduced again as another installation): its address still holds
+    // the host name Coda's saved address needs.
+    const store = snapshot([['link-1', { peer: 'install-tarel', origin: 'https://shared.example:8443' }],
+        ['link-2', { peer: 'install-coda', origin: 'https://shared.example:9443' }]], [['shared.example', null]]);
+    const html = ownBlockHtml([coda], UI, store);
+    assert.match(html, /data-own-act="drop-retired-origin"\s+data-link="link-1" data-peer="install-tarel"\s+data-origin="https:\/\/shared.example:8443"/);
+    assert.match(strip(html), /A leftover address The Ouroboros it was saved for is no longer in this list, and its address still holds shared\.example\. Remove address/);
+    // Both links in the list: the conflict is between two live rows and stays theirs to clear.
+    assert.doesNotMatch(ownBlockHtml([tarel, coda], UI, store), /drop-retired-origin/);
+    // No conflict: a leftover address on a host name nothing here needs is not offered.
+    const apart = snapshot([['link-1', { peer: 'install-tarel', origin: 'https://shared.example:8443' }],
+        ['link-2', { peer: 'install-coda', origin: 'https://coda.example:9443' }]],
+        [['shared.example', 'install-tarel'], ['coda.example', 'install-coda']]);
+    assert.doesNotMatch(ownBlockHtml([coda], UI, apart), /drop-retired-origin/);
+    assert.deepEqual(retiredOriginRows([coda], UI, { ...store, host: 'desktop' }), [], 'a native view holds no host names');
+    // The one typed in a row counts too: a draft on the held host name brings the leftover forward.
+    const typed = snapshot([['link-1', { peer: 'install-tarel', origin: 'https://shared.example:8443' }]],
+        [['shared.example', 'install-tarel']]);
+    assert.match(ownBlockHtml([coda], { ...UI, origins: { 'link-2': 'https://shared.example:10443' } }, typed),
+        /data-own-act="drop-retired-origin"\s+data-link="link-1"/, 'Save would be refused; the holder can be removed here');
+    assert.doesNotMatch(ownBlockHtml([coda], UI, typed), /drop-retired-origin/, 'nothing typed, nothing saved: no conflict to offer');
+});
+
+test('Remove checks the fresh no-history roster and exact address, retaining live, changed and unconfirmed entries', async () => {
+    const savedWindow = globalThis.window;
+    const savedFetch = globalThis.fetch;
+    const SCOPE = '0123456789abcdef', STORE_KEY = 'ouroboros.peer-ui.v1', events = [];
+    const map = new Map([[STORE_KEY, JSON.stringify({
+        [`${SCOPE}\u001flink-1`]: { peer: 'install-tarel', origin: 'https://shared.example:8443' },
+        [`${SCOPE}\u001flink-2`]: { peer: 'install-coda', origin: 'https://shared.example:9443' } })]]);
+    globalThis.window = { events, localStorage: { getItem: (key) => (map.has(key) ? map.get(key) : null),
+            setItem: (key, value) => map.set(key, String(value)), removeItem: (key) => map.delete(key) },
+        location: { href: 'https://a.example/' }, navigator: { userAgent: 'Mozilla/5.0' },
+        document: { querySelector: (selector) => (selector.includes('ouroboros-chat-preview-scope') ? { content: SCOPE } : null) },
+        dispatchEvent: (event) => events.push(event.type), CustomEvent: class { constructor(type) { this.type = type; } } };
+    try {
+        const listeners = {};
+        const body = { addEventListener: (type, fn) => { listeners[type] = fn; }, removeEventListener: () => {},
+            contains: () => true, querySelector: () => null };
+        globalThis.CSS = globalThis.CSS || { escape: String };
+        const coda = place({ place_id: 'p-coda', label: 'Coda',
+            link: { ...peerRaw().link, link_id: 'link-2', peer_install_id: 'install-coda' } });
+        const requests = [];
+        globalThis.fetch = (url, init) => new Promise((resolve, reject) => requests.push({ url, init, resolve, reject }));
+        const respond = (places) => requests.at(-1).resolve(new Response(JSON.stringify({ circles: [], connectors: [], places })));
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        const key = `${SCOPE}\u001flink-1`, before = map.get(STORE_KEY);
+        let paints = 0;
+        const own = createOwnOuroboroses(body, { places: () => [coda], paint: () => { paints += 1; }, refresh: async () => {},
+            openIntro: () => {}, openCodeCheck: () => {}, openConversation: () => {} });
+        const block = () => own.html([coda]);
+        assert.match(block(), /data-own-act="drop-retired-origin"\s+data-link="link-1"/);
+        const press = () => listeners.click({ target: { closest: (selector) => (selector === '[data-own-act]'
+            ? { dataset: { ownAct: 'drop-retired-origin', link: 'link-1', peer: 'install-tarel', origin: 'https://shared.example:8443' }, disabled: false } : null) } });
+        press();
+        assert.deepEqual(requests.map(({ url }) => url), ['/api/places?peer_history=0']);
+        assert.equal(requests[0].init.cache, 'no-store');
+        assert.equal(map.get(STORE_KEY), before, 'the displayed roster never authorizes removal');
+        respond([peerRaw()]); await settle();
+        assert.equal(map.get(STORE_KEY), before, 'a listed peer still owns the exact stored address');
+        press(); requests.at(-1).reject(new Error('Offline')); await settle();
+        assert.equal(map.get(STORE_KEY), before, 'a failed GET proves nothing about the address');
+        press(); respond([peerRaw({ link: null, peer_effective: { messages: null, assignments: null, reason: 'unknown' } })]); await settle();
+        assert.equal(map.get(STORE_KEY), before, 'HTTP success with an unread link registry also proves nothing');
+        press();
+        const changed = { peer: 'install-tarel', origin: 'https://shared.example:7443' };
+        map.set(STORE_KEY, JSON.stringify({ ...JSON.parse(before), [key]: changed }));
+        respond([]); await settle();
+        assert.deepEqual(JSON.parse(map.get(STORE_KEY))[key], changed, 'a rewritten entry is not removed');
+        map.set(STORE_KEY, before);
+        press(); respond([]); await settle();
+        assert.deepEqual(JSON.parse(map.get(STORE_KEY)), { [`${SCOPE}\u001flink-2`]: { peer: 'install-coda', origin: 'https://shared.example:9443' } },
+            'only the leftover entry is gone; the listed link\'s address stays');
+        assert.deepEqual(events, ['ouro:peer-origins-changed']);
+        assert.ok(paints >= 1);
+        assert.doesNotMatch(block(), /drop-retired-origin/, 'nothing left to remove');
+        own.dispose();
+    } finally { globalThis.window = savedWindow; globalThis.fetch = savedFetch; }
+});
+
+test('typing an interface address holds guest work until Cancel or a successful Save', async (t) => {
+    const env = setup(t), previousCss = globalThis.CSS, storage = new Map();
+    globalThis.CSS = { escape: String };
+    t.after(() => { globalThis.CSS = previousCss; });
+    Object.assign(env.window, {
+        localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+        location: { href: 'https://home.example/' }, navigator: { userAgent: 'Mozilla/5.0' },
+        document: { querySelector: (selector) => selector.includes('ouroboros-chat-preview-scope') ? { content: '0123456789abcdef' } : null },
+        CustomEvent,
+    });
+    const peers = [place()];
+    const paint = () => { env.mount.innerHTML = own.html(peers); };
+    const own = createOwnOuroboroses(env.mount, { places: () => peers, paint });
+    t.after(() => own.dispose());
+    own.reveal('p-tarel'); paint();
+    const type = async (value) => {
+        const target = env.mount.querySelector('[data-peer-origin="link-1"]');
+        target.value = value;
+        await env.mount.fire('input', { target });
+    };
+    const click = (act) => env.mount.fire('click', { target: env.mount.querySelector(`[data-own-act="${act}"]`) });
+    assert.equal(own.holdsWork(), false);
+    await type('draft');
+    assert.equal(own.holdsWork(), true);
+    await click('save-origin');
+    assert.equal(own.holdsWork(), true, 'an invalid address is still the editor’s input');
+    await click('cancel-origin');
+    assert.equal(own.holdsWork(), false);
+    assert.equal(env.mount.querySelector('[data-peer-origin]').getAttribute('value'), '');
+    await type('https://tarel.example');
+    await click('save-origin');
+    assert.equal(own.holdsWork(), false);
+    assert.equal(env.mount.querySelector('[data-peer-origin]').getAttribute('value'), 'https://tarel.example');
+});
 
 test('a face is the app icon in one colour of the free palette, the same for the same install id, never the icon itself', () => {
     assert.ok(FACES.length > 20 && FACES.every((face) => face.body.startsWith('#')));

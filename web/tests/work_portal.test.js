@@ -197,6 +197,26 @@ test('conversion leaves Main controls available and a concurrent binding survive
     } finally { f.close(); }
 });
 
+test('Turn into project hands the shell a landing at the press, then binds the validated project in place', async () => {
+    let resolve;
+    const f = fixture({ conversion: () => new Promise(done => { resolve = done; }) });
+    const events = [];
+    try {
+        window.dispatchEvent = (event) => { if (event.type === 'ouro:project-conversion') events.push(event.detail.result); };
+        f.narrate('w-1', 'Reading the harbor map.');
+        const node = f.card('w-1');
+        clickControl(node.querySelector('[data-turn-into-project]'));
+        assert.equal(events.length, 1, 'the shell can claim this press before the reply');
+        assert.equal(node.dataset.portal, undefined);
+        const payload = { project: { id: 'p-1', name: 'Audit', chat_id: 7 }, binding: { project_id: 'p-1', chat_id: 7 } };
+        resolve({ ok: true, json: async () => payload });
+        assert.deepEqual(await events[0], payload);
+        await settle();
+        assert.equal(f.card('w-1'), node);
+        assert.equal(node.dataset.projectId, 'p-1', 'the portal still registers even without a landing');
+    } finally { f.close(); }
+});
+
 test('a naming refusal shows the server\'s one sentence and leaves the card and its button for a retry', async () => {
     const sentences = SERVER_NAMING_REFUSALS; // every typed refusal the server can send, as it words it (the shared fixture)
     const russian = 'Модель, называющая проекты, недоступна, поэтому работа осталась в Main.';

@@ -18,6 +18,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +145,44 @@ def test_login_next_url_is_escaped(monkeypatch):
         assert 'value="/"' in resp.text
 
 
+@pytest.mark.parametrize("destination", ["/", "/?_ouro_visit=link-1", "/?_ouro_visit=link-1&_ouro_guest=1&kept=1#main"])
+def test_the_rendered_sign_in_form_submits_the_same_destination(monkeypatch, destination):
+    """Read the ordinary form from the real gate (including its HTML-escaped query string). Browser tests
+    prove that the visit's JSON submit replaces the correct history entry; a form parse does not."""
+    controls = {}
+
+    class Gate(HTMLParser):
+        def handle_starttag(self, tag, attributes):
+            values = dict(attributes)
+            if tag == "form" and "gate" in values.get("class", "").split():
+                controls["form"] = values
+            if "form" in controls and tag == "input" and "name" in values:
+                controls[values["name"]] = values
+
+    with _make_client(monkeypatch) as client:
+        path = destination.split("#", 1)[0]  # an HTTP navigation itself never sends its fragment
+        guarded = client.get(path, headers={"accept": "text/html"}, follow_redirects=False)
+        assert guarded.status_code == 401
+        Gate().feed(guarded.text)
+        assert controls["next"]["value"] == path
+        controls.clear()
+        # A link on a separately hosted or selected interface includes its fragment inside the encoded `next`.
+        response = client.get("/auth/login", params={"builtin": "1", "next": destination}, follow_redirects=False)
+        assert response.status_code == 200
+        Gate().feed(response.text)
+        assert (controls["form"]["method"], controls["form"]["action"]) == ("post", "/auth/login")
+        assert (controls["next"]["type"], controls["next"]["value"]) == ("hidden", destination)
+        assert controls["password"]["type"] == "password"
+        if "_ouro_visit" in destination:
+            reply = client.post(controls["form"]["action"], json={"next": controls["next"]["value"], "password": "secret"})
+            assert reply.status_code == 200
+            assert reply.json() == {"ok": True, "next": destination}
+        else:
+            reply = client.post(controls["form"]["action"], data={"next": destination, "password": "secret"},
+                                follow_redirects=False)
+            assert reply.status_code == 303 and reply.headers["location"] == destination
+
+
 WEB = pathlib.Path(__file__).resolve().parents[1] / "web"
 
 
@@ -230,8 +269,8 @@ def test_every_sign_out_and_ended_session_reaches_the_form_that_releases_the_sav
             assert response.status_code in (200, 401) and "Enter the network password" in response.text
             scripts = re.findall(r"<script>(.*?)</script>", response.text, re.S)
             assert scripts == [theme, server_auth._END_OF_SESSION_SCRIPT], response.url
-    assert f'removeItem("{PREVIEW_KEY}")' in server_auth._END_OF_SESSION_SCRIPT
-    assert f'indexOf("{PREVIEW_FAMILY}")===0' in server_auth._END_OF_SESSION_SCRIPT
+    assert f"removeItem('{PREVIEW_KEY}')" in server_auth._END_OF_SESSION_SCRIPT
+    assert f"startsWith('{PREVIEW_FAMILY}')" in server_auth._END_OF_SESSION_SCRIPT
 
 
 

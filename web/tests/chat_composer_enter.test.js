@@ -489,11 +489,57 @@ test('a late edit during the settings save still sends the submitted words and k
         f.type('plan the migration');
         f.press();
         f.type('plan the migration and the rollback');
+        assert.equal(f.instance.composer.hasVolatileDraft(), false, 'the newer words would survive a fresh tab');
+        assert.equal(f.instance.hasPendingWork(), true, 'the separate, submitted words still need this room');
+        assert.deepEqual(f.kept(), [], 'no socket receipt exists yet');
         f.resolveSave(true);
         await f.settle();
         assert.equal(f.frames.length, 1, 'the submitted message finishes');
         assert.equal(f.frames[0].content, 'plan the migration');
         assert.equal(f.input.value, 'plan the migration and the rollback', 'the newer draft is not consumed');
+        assert.equal(f.instance.composer.hasPendingWork(), false, 'the composer handed off the send');
+        assert.equal(f.instance.hasPendingWork(), true, 'the room still owns its unconfirmed receipt');
+        f.echo(1, { ingress_dispatched: true });
+        assert.equal(f.instance.hasPendingWork(), false, 'receipt settlement removes the last hold');
+    } finally { f.close(); }
+});
+
+test('refusing the settings save releases the held Send even if the owner has already cleared the field', async () => {
+    const f = deferredSaveRoom();
+    try {
+        f.beginSave();
+        f.type('the old submission');
+        f.press();
+        f.type('');
+        assert.equal(f.instance.hasPendingWork(), true, 'clearing the editor is not settling the submission');
+        f.resolveSave(false);
+        await f.settle();
+        assert.deepEqual([f.frames.length, f.input.value, f.instance.hasPendingWork()], [0, '', false]);
+    } finally { f.close(); }
+});
+
+test('a staged Reply makes a cold replacement unsafe even with durable words; Esc drops only the quote', () => {
+    const f = deferredSaveRoom();
+    try {
+        const composer = f.instance.composer;
+        const reply = { address: 'row:1@a#1', role: 'assistant', excerpt: { start_utf16: 3, text: 'star atlas' } };
+        assert.equal(composer.prepareNewMessage('About the atlas', reply), true);
+        const head = roomKey('ouro_chat_text_v1');
+        const id = localStorage.getItem(head);
+        assert.ok(id);
+        assert.equal(localStorage.getItem(`${head}:edit:${id}`), 'About the atlas');
+        assert.equal(composer.hasVolatileDraft(), true, 'the tab still owns the staged target and passage');
+        let stopped = false;
+        const event = { key: 'Escape', target: f.input, defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; }, stopPropagation() { stopped = true; } };
+        // The fixture invokes listeners directly; let the key bubble to the Reply strip's shared field.
+        for (let node = f.input; node && !stopped; node = node.parentElement) {
+            for (const listener of node.listeners.get('keydown') || []) listener(event);
+        }
+        assert.equal(event.defaultPrevented, true);
+        assert.equal(sessionStorage.getItem(roomKey('ouro_chat_reply')), null);
+        assert.equal(f.input.value, 'About the atlas');
+        assert.equal(composer.hasVolatileDraft(), false, 'those same words now survive by themselves');
     } finally { f.close(); }
 });
 

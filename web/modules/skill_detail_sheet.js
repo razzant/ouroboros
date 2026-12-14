@@ -3,7 +3,7 @@
 // reader's geometry — a dialog over the page, a full sheet on a phone. The head
 // comes from the card at once; the body reads the source's full entry and says
 // so while it does. Close, Escape and the backdrop return focus to the opener.
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitDialog } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { SHELL_ICONS } from './page_icons.js';
 import { disposeNotices } from './toast.js';
@@ -126,9 +126,12 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
     let controller = null;
     let readGeneration = 0;
     let offerChanged = false;
-    const close = () => {
+    let acting = 0;
+    const holdsGuestWork = () => acting > 0 || Boolean(disposeSignIn?.holdsGuestWork());
+    const close = ({ restoreFocus = true } = {}) => {
         if (closed) return;
         closed = true;
+        disposeVisit();
         controller?.abort();
         disposePlaces?.();
         disposeSignIn?.();
@@ -136,15 +139,16 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
         destroyChatMarkdown(content.querySelector('.skills-sheet-about'));
         // Close the modal first: WebKit's own close moves focus to what was focused before it opened
         // (a pressed button is not focused there), and the restore below then returns it to the opener.
-        if (dialog.open && typeof dialog.close === 'function') dialog.close();
+        if (restoreFocus && dialog.open && typeof dialog.close === 'function') dialog.close();
         // That is the page region around the pressed card where one takes focus (Extensions' views): the browser
         // put focus there, not the owner, so it is released for the restore.
-        const opener = typeof returnFocus === 'function' ? returnFocus() : returnFocus;
-        if (before !== opener && before !== document.body && document.activeElement === before && before?.contains?.(opener)) before.blur();
+        const opener = restoreFocus ? (typeof returnFocus === 'function' ? returnFocus() : returnFocus) : null;
+        if (opener && before !== opener && before !== document.body && document.activeElement === before && before?.contains?.(opener)) before.blur();
         disposeFade();
-        disposeFocus?.();
+        disposeFocus?.({ restoreFocus });
         dialog.remove();
     };
+    const disposeVisit = bindVisitDialog(document, close, holdsGuestWork);
     const paint = (detail, { reading = false, error = '' } = {}) => {
         const about = String(detail?.about || item.description || '');
         // A queue-only job has no installed review; a new install says how it goes while its source's setting holds.
@@ -193,12 +197,14 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
             if (!closed && !offerChanged && generation === readGeneration && err?.name !== 'AbortError') paint(null, { error: err?.message || String(err) });
         }
     };
-    dialog.addEventListener('click', (event) => {
+    dialog.addEventListener('click', async (event) => {
         if (routeExternalLink(event)) return;
         if (event.target === dialog || event.target.closest('[data-sheet-close]')) { close(); return; }
         if (event.target.closest('[data-sheet-retry]')) { read(); return; }
         const action = event.target.closest('[data-sheet-action]');
-        if (action && !offerChanged) onAction(action.dataset.sheetAction, action);
+        if (!action || offerChanged) return;
+        acting += 1;
+        try { await onAction(action.dataset.sheetAction, action); } finally { acting -= 1; }
     });
     dialog.addEventListener('close', close);
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(); });
@@ -215,6 +221,7 @@ export function openSkillDetailSheet({ item, installed = null, policy = null, ac
     read();
     return {
         close,
+        holdsGuestWork,
         get closed() { return closed; },
         get offerChanged() { return offerChanged; },
         rejectOffer,

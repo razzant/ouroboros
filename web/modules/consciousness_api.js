@@ -12,7 +12,7 @@ import { peerPlaceFacts } from './peer_links_api.js';
 export const failureText = (error) => (error instanceof TypeError && error.response === undefined
     ? errorWords(error).text : error?.message || String(error));
 
-/** Raised on window after a place or circle write the server confirmed: `{place}`, `{placeId, removed: true}`,
+/** Raised on window after a place, link or circle change confirmed here: `{place}`, `{placeId, removed?: true}`,
  *  `{circle}` or `{circleId, removed: true, detached}`. */
 export const PLACES_CHANGED_EVENT = 'ouro:places-changed';
 
@@ -300,7 +300,7 @@ export function normalizeConsciousness(raw, { enabled } = {}) {
     };
 }
 
-function announce(detail) {
+export function announcePlacesChange(detail) {
     globalThis.window?.dispatchEvent?.(new CustomEvent(PLACES_CHANGED_EVENT, { detail }));
 }
 
@@ -363,8 +363,10 @@ export function waitForConsciousnessPosition(enabled, { signal } = {}) {
     }, { signal, lifetimeMs: 5_000 });
 }
 
-export async function readPlaces(init = {}) {
-    const data = await fetchJson('/api/places', { cache: 'no-store', ...init }, { rejectOkFalse: true });
+/** The same Places list without letter history when requested by Main's face roster. Older cores ignore the option. */
+export async function readPlaces(init = {}, { peerHistory = true } = {}) {
+    const path = peerHistory === false ? '/api/places?peer_history=0' : '/api/places';
+    const data = await fetchJson(path, { cache: 'no-store', ...init }, { rejectOkFalse: true });
     if (!Array.isArray(data?.places) || !Array.isArray(data?.connectors)) throw new Error(tr('places.unavailable', 'Places could not be read.'));
     return normalizePlacesResponse(data);
 }
@@ -415,7 +417,7 @@ function placeAnswer(data) {
         throw Object.assign(new Error(text(data?.error) || 'The place was not saved.'), { body: data });
     }
     const place = normalizePlace(data.place);
-    announce({ place });
+    announcePlacesChange({ place });
     return place;
 }
 
@@ -456,7 +458,7 @@ function circleAnswer(data, what) {
 /** A new circle, last in the order: `{name, text}`, and `model` when it has one of its own. */
 export async function createCircle({ name, text: words = '', model = '' }) {
     const circle = circleAnswer(await jsonPost('/api/circles', { name, text: words, ...(model ? { model } : {}) }), 'The circle');
-    announce({ circle });
+    announcePlacesChange({ circle });
     return circle;
 }
 
@@ -465,7 +467,7 @@ export async function createCircle({ name, text: words = '', model = '' }) {
 export async function updateCircle(circleId, change, expectedRevision) {
     const body = { ...change, ...(expectedRevision === null || expectedRevision === undefined ? {} : { expected_revision: expectedRevision }) };
     const circle = circleAnswer(await jsonPost(`/api/circles/${encodeURIComponent(circleId)}`, body), 'The circle');
-    announce({ circle });
+    announcePlacesChange({ circle });
     return circle;
 }
 
@@ -478,7 +480,7 @@ export async function deleteCircle(circleId, expectedRevision) {
     });
     const circle = circleAnswer(data, 'The circle');
     const detached = list(data.detached).map((row) => ({ placeId: text(row?.place_id), label: text(row?.label) }));
-    announce({ circleId, removed: true, detached });
+    announcePlacesChange({ circleId, removed: true, detached });
     return { circle, detached };
 }
 
@@ -488,7 +490,7 @@ export async function disconnectPlace(placeId, expectedRevision) {
         body: JSON.stringify({ expected_revision: expectedRevision }),
     });
     if (data?.ok !== true) throw Object.assign(new Error(text(data?.error) || 'The place was not disconnected.'), { body: data });
-    announce({ placeId, removed: true });
+    announcePlacesChange({ placeId, removed: true });
     return true;
 }
 

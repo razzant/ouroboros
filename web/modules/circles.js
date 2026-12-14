@@ -16,7 +16,7 @@ import { bindPageHeader, renderPageHeader } from './page_header.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { tr, fmt } from './i18n.js';
 import { chipHtml, relativeAge, skillIconHtml } from './skill_presentation.js';
-import { PLACES_CHANGED_EVENT, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
+import { PLACES_CHANGED_EVENT, announcePlacesChange, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
 import { noKindChecked, placeInstance, placeModelWord, placeService, placeStateWord, placeTitle, sameWords, writtenByWord } from './consciousness_words.js';
 import { getContributions, isPlaceChange } from './contributions.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
@@ -27,6 +27,8 @@ import { openConnectPlace, ownerWordsFieldHtml } from './place_connect.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { circlePlaces, createOwnOuroboroses, ownFocusKey, wroteRoom } from './own_ouroboroses.js';
 import { openCodeCheck, openIntroduction } from './peer_intro.js';
+import { PEER_VISIBILITY_EVENT } from './read_ahead.js';
+import { bindVisitOverlay } from './ui_interactions.js';
 
 const SEP = ' · ';
 const UNASSIGNED = 'none';
@@ -275,8 +277,9 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     // The owner's own Ouroboroses: a block of their own above the circles (own_ouroboroses.js); their places are its.
     // Its conversation opens where every place's does, in the place sheet, at its room when it has one: the one its
     // arrivals list, else the one the host names as where this side wrote first (`peerRoom`; a message sent is no arrival).
-    const introduced = (placeId) => { own.reveal(placeId); void refresh(); };
+    const introduced = (placeId) => { own.reveal(placeId); announcePlacesChange({ placeId }); };
     const own = createOwnOuroboroses(body, { places: () => view?.places || [], paint, refresh,
+        shown: () => shown(), readRoster: (init) => read(init, { peerHistory: false }),
         openIntro: ({ returnFocus, again }) => openIntroduction({ returnFocus, name: again?.label || '', onChanged: introduced, refresh }),
         openCodeCheck: (place, options) => openCodeCheck(place, { ...options, onChanged: introduced, refresh }),
         openConversation: (place, options) => openSheet(place, { ...options, circles: view?.circles || null,
@@ -291,7 +294,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     // repaint draws them so, and new words (saved here or elsewhere) open folded and are measured again.
     const ui = { open: '', opened: false, editing: '', drafts: {}, creating: false, status: {}, busy: false, models: null, modelsFailed: false,
         long: new Map(), unfolded: new Map() };
-    let view = null, readError = '', generation = 0, behind = false;
+    let view = null, readError = '', reading = null, behind = false, away = window.__ouroPeerAway === true;
     let disposeChoosers = () => {}, modelsAsked = false, destroyed = false;
     // The connectors' status (the account's own name for a whole-account place), read once per declared route: each
     // connector's read is {url, data}, data null while it is out. A failed read leaves nothing, so the next refresh asks
@@ -300,8 +303,14 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     const statuses = () => Object.fromEntries([...statusReads].filter(([, read]) => read.data).map(([name, read]) => [name, read.data]));
     // A fold inserted open fires its own toggle a moment later: an echo of the paint, never the owner opening it.
     const paintedOpen = new WeakSet();
-    const shown = () => !document.hidden && state?.activePage === 'circles';
+    const shown = () => !destroyed && !away && !document.hidden && state?.activePage === 'circles';
     const circleById = (id) => (view?.circles || []).find((entry) => entry.id === id) || null;
+    const disposeVisit = bindVisitOverlay(document, {
+        holdsWork: () => ui.busy || Boolean(telegramSetup) || own.holdsWork() || Object.entries(ui.drafts).some(([key, value]) => {
+            const at = key.lastIndexOf(':'), id = key.slice(0, at), field = key.slice(at + 1);
+            return field !== 'revision' && value !== (id === 'new' ? '' : circleById(id)?.[field]);
+        }),
+    });
 
     function html() {
         const top = readError ? { text: readError, tone: 'error' } : !view ? { text: tr('circles.reading', 'Reading…'), tone: '' } : ui.status.page;
@@ -383,27 +392,44 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         }
     }
 
-    // One read in flight at a time; the newest answer paints. Places and circles come from one read; the connectors'
-    // status follows it (readStatuses) and repaints when it comes.
-    async function refresh() {
-        const current = ++generation;
+    // Navigation, a write's follow-up and Letters share the pending read. Only a new invalidation replaces one
+    // already started; a consumer awaiting a replaced read follows the current one, never the previously painted list.
+    function refresh({ invalidate = false } = {}) {
+        if (destroyed) return Promise.resolve(null);
+        if (reading && !reading.done && (!invalidate || !reading.started)) return reading.result;
+        const previous = reading;
+        const ticket = { controller: new AbortController(), started: false, done: false };
+        reading = ticket;
+        const replaced = new Promise((follow) => { ticket.follow = follow; });
+        ticket.result = Promise.race([Promise.resolve().then(() => readView(ticket)), replaced]).finally(() => { ticket.done = true; });
+        if (previous && !previous.done) { previous.follow(ticket.result); previous.controller.abort(); }
+        return ticket.result;
+    }
+
+    async function readView(ticket) {
+        if (destroyed) return null;
+        ticket.started = true;
         behind = false;
+        let data = null, error;
         try {
-            const data = await read();
-            if (current !== generation) return;
-            if (!Array.isArray(data.circles)) throw new Error(tr('circles.unavailable', 'Circles could not be read.'));
+            data = await read({ signal: ticket.controller.signal });
+            if (!Array.isArray(data?.circles) || !Array.isArray(data?.places)) {
+                throw new Error(tr('circles.unavailable', 'Circles could not be read.'));
+            }
+        } catch (cause) { data = null; error = cause; }
+        if (destroyed) return null;
+        if (reading !== ticket) return reading.result;
+        if (behind) return null;
+        if (data) {
             view = data;
-            // More and Less end with the words they were set on: a read that shows other words, or no such circle, drops
-            // them, so new or restored words open folded; the same words keep them.
+            // More and Less end with the words they were set on: new or restored words open folded.
             for (const marks of [ui.long, ui.unfolded]) for (const [id, text] of marks) if (circleById(id)?.text !== text) marks.delete(id);
             readError = '';
-        } catch (error) {
-            if (current !== generation) return;
-            readError = fmt('Places could not be read: {reason}', { reason: failureText(error) });
-        }
+        } else readError = fmt('Places could not be read: {reason}', { reason: failureText(error) });
         if (view && !ui.opened) { ui.opened = true; ui.open = view.circles[0]?.id || UNASSIGNED; }
-        readStatuses();
-        paint();
+        if (shown()) { readStatuses(); paint(); }
+        else behind = true;
+        return data;
     }
 
     // Each declared route is asked once, whichever refresh is the newest when it answers: a read still out is not asked
@@ -455,7 +481,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             const conflict = error?.status === 409 && error.body?.code === 'circle_revision_conflict';
             ui.status = { [key]: { text: conflict ? tr('places.conflict', 'Changed elsewhere; your text is kept.') : failureText(error),
                 tone: conflict ? 'warn' : 'error' } };
-            if (conflict) { onConflict?.(error.body.circle); void refresh(); }
+            if (conflict) { onConflict?.(error.body.circle); void refresh({ invalidate: true }); }
             return false;
         } finally {
             ui.busy = false;
@@ -498,9 +524,11 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         await refresh();
     }
 
+    let openRequest = 0;
     const onClick = async (event) => {
         const row = event.target.closest?.('[data-place-open]');
         if (row && body.contains(row)) {
+            ++openRequest;
             const place = (view?.places || []).find((entry) => entry.id === row.dataset.placeOpen);
             if (place) openSheet(place, { returnFocus: current(`[data-place-open="${CSS.escape(place.id)}"]`), circles: view.circles,
                 connectorStatus: placeConnectorStatus(place, statuses()) });
@@ -508,6 +536,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         }
         const button = event.target.closest?.('[data-circles-act]');
         if (!button || button.disabled || ui.busy) return;
+        ++openRequest;
         const act = button.dataset.circlesAct;
         const circle = circleById(button.dataset.circle);
         if (act === 'new') {
@@ -556,8 +585,9 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             return;
         }
         const editAgain = () => body.querySelector(`[data-circle="${CSS.escape(circle.id)}"] [data-circles-act="edit"]`)?.focus();
+        const discard = () => { ui.editing = ''; ['name', 'text', 'model', 'revision'].forEach((field) => delete ui.drafts[`${circle.id}:${field}`]); };
         if (act === 'cancel') {
-            ui.editing = ''; ['name', 'text', 'model', 'revision'].forEach((field) => delete ui.drafts[`${circle.id}:${field}`]); ui.status = {}; paint(); editAgain();
+            discard(); ui.status = {}; paint(); editAgain();
             return;
         }
         if (act === 'save') {
@@ -568,7 +598,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             if (!name) { ui.status = { [circle.id]: { text: tr('circles.name.first', 'Name the circle first.'), tone: 'muted' } }; paint(); return; }
             const change = { ...(name !== circle.name ? { name } : {}), ...(words !== circle.text ? { text: words } : {}),
                 ...(model !== circle.model ? { model } : {}) };
-            if (!Object.keys(change).length) { ui.editing = ''; ui.status = { [circle.id]: { text: tr('circles.unchanged', 'Nothing to save.'), tone: 'muted' } }; paint(); editAgain(); return; }
+            if (!Object.keys(change).length) { discard(); ui.status = { [circle.id]: { text: tr('circles.unchanged', 'Nothing to save.'), tone: 'muted' } }; paint(); editAgain(); return; }
             // Sent on the draft's own revision: a newer read never turns another client's edit into ours to overwrite.
             // A conflict re-bases the draft on the circle as it stands, so only a second Save writes over it.
             const sent = { name: ui.drafts[`${circle.id}:name`], text: ui.drafts[`${circle.id}:text`], model: ui.drafts[`${circle.id}:model`] };
@@ -608,12 +638,12 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     };
     let shownSeq = 0;
     const onShown = async (event) => {
-        if (event?.detail?.page !== 'circles') return;
         const visit = ++shownSeq;
+        if (event?.detail?.page !== 'circles') return;
         const setup = telegramSetup;
         statusReads.delete('telegram-bot:owner_bot');
-        await refresh();
-        if (!setup || destroyed || visit !== shownSeq || telegramSetup !== setup || state?.activePage !== 'circles') return;
+        await refresh({ invalidate: true });
+        if (!setup || !shown() || visit !== shownSeq || telegramSetup !== setup) return;
         telegramSetup = null;
         // Keep the original ID if the latest read cannot confirm it; the server rejects a vanished circle.
         addPlace((setup.circle && circleById(setup.circle.id)) || setup.circle, setup.draft);
@@ -623,14 +653,30 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         // Allow can refresh the status before group intake is ready. Refresh this one route when the new place lands.
         if (event?.detail?.telegramGroupFeed || (place && isOwnerBotPair(place)
             && !view?.places?.some((entry) => entry.id === place.id))) statusReads.delete('telegram-bot:owner_bot');
-        if (shown()) void refresh(); else behind = true;
+        behind = true;
+        if (shown()) void refresh({ invalidate: true });
     };
-    const onVisibility = () => { if (behind && shown()) void refresh(); };
+    const onVisibility = () => {
+        if (!shown()) { ++shownSeq; behind = true; }
+        else if (behind) void refresh({ invalidate: true });
+    };
+    const onPeerVisibility = ({ detail }) => {
+        if (typeof detail?.away !== 'boolean') return;
+        away = detail.away;
+        if (away || detail.main !== true) onVisibility();  // the primary returns in place; guest Main is leaving Circles
+    };
     // Another surface asks for this page ({}), or one circle ({circle}) in its edit state ({edit}): the place sheet's
-    // "Edit in circle ›". That circle opens (the open one closes) and the page scrolls to it.
+    // "Edit in circle ›". That circle opens (the open one closes) and the page scrolls to it. A face beside Main without
+    // an address asks for its Ouroboros ({place}): its row opens with its conversation (peer_faces.js).
     const onOpen = async (event) => {
-        const { circle = '', edit = false } = event?.detail || {};
-        if (!await showPage?.('circles')) return;
+        const { circle = '', edit = false, place = '', choiceCurrent = () => true } = event?.detail || {};
+        const request = ++openRequest, from = shownSeq;
+        let visit = from;
+        const latest = () => !destroyed && request === openRequest && choiceCurrent();
+        if (!await showPage?.('circles', { current: () => latest() && from === shownSeq, enter: () => { visit = shownSeq; } })) return;
+        const current = () => latest() && shown() && visit === shownSeq;
+        if (!current()) return;
+        if (place) { await own.talk(place, (fresh) => current() && !behind && reading?.done && fresh === view); return; }
         if (!circle) return;
         ui.open = circle; ui.opened = true;
         if (edit) { ui.editing = circle; void readSuggestions(); }
@@ -642,7 +688,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             return true;
         };
         paint();
-        if (!land()) { await refresh(); land(); }
+        if (!land()) { await refresh(); if (current()) land(); }
     };
     const offLifecycle = contributions.onLifecycle(onChanged);
     const offPlaceChange = contributions.onPlaceChange?.(onChanged);  // the host's place notice (a linked channel's change)
@@ -652,7 +698,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     const offReconnect = ws?.on?.('open', (event) => {
         // A place notice can be lost while no socket listens: while it was down, and before its first open, which comes after
         // the first page has begun reading the places.
-        if (event?.previouslyConnected === true || generation > 0) onChanged();
+        if (event?.previouslyConnected === true || reading) onChanged();
     });
     page.addEventListener('click', onClick);
     body.addEventListener('toggle', onToggle, true);
@@ -660,6 +706,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     window.addEventListener('ouro:page-shown', onShown);
     window.addEventListener(PLACES_CHANGED_EVENT, onChanged);
     window.addEventListener('ouro:open-circles', onOpen);
+    window.addEventListener(PEER_VISIBILITY_EVENT, onPeerVisibility);
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('settings-model-catalog:updated', onBroadcast);
     const offTiers = modelCatalog.subscribe(resay);
@@ -670,8 +717,9 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
         page,
         refresh,
         destroy() {
-            generation += 1;
             destroyed = true;
+            if (reading && !reading.done) { reading.follow(null); reading.controller.abort(); }
+            disposeVisit();
             wordsSizes?.disconnect();
             disposeChoosers();
             own.dispose();
@@ -687,6 +735,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
             window.removeEventListener('ouro:page-shown', onShown);
             window.removeEventListener(PLACES_CHANGED_EVENT, onChanged);
             window.removeEventListener('ouro:open-circles', onOpen);
+            window.removeEventListener(PEER_VISIBILITY_EVENT, onPeerVisibility);
             document.removeEventListener('visibilitychange', onVisibility);
             document.removeEventListener('settings-model-catalog:updated', onBroadcast);
             offTiers();

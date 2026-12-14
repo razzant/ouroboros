@@ -726,12 +726,12 @@ test('entries standing without the record are erased before any is read: an olde
     assert.deepEqual([...f.values], [['ouroboros.theme', 'dark']], 'their words are gone, not hidden');
 });
 
-// The script the core's sign-in page runs on every sign-out (server_auth.py `_END_OF_SESSION_SCRIPT`, plain literals).
+// The literal script the core's sign-in page runs on every sign-out (server_auth.py `_END_OF_SESSION_SCRIPT`).
 async function signInPageScript() {
     const source = await readFile(new URL('../../ouroboros/server_auth.py', import.meta.url), 'utf8');
-    const literal = /^_END_OF_SESSION_SCRIPT = \(((?:\s*'[^'\\]*')+)\)/m.exec(source);
-    assert.ok(literal, 'server_auth.py states the script as adjacent plain literals');
-    return [...literal[1].matchAll(/'([^'\\]*)'/g)].map(match => match[1]).join('');
+    const literal = /^_END_OF_SESSION_SCRIPT = """([^]*?)^"""/m.exec(source);
+    assert.ok(literal, 'server_auth.py inlines this script as one literal');
+    return literal[1];
 }
 
 test('every eraser takes the record and every room\'s entry, and nothing else the browser keeps', async t => {
@@ -741,7 +741,10 @@ test('every eraser takes the record and every room\'s entry, and nothing else th
         'a refused read outside the room': f => previewsRefused({ status: 401 }, f.storage),
         'a room\'s refused page': f => f.make({ room: [9, ''] }).refused({ status: 403 }),
         'a room\'s refused newest read': f => f.make({ room: [9, ''] }).failed({ status: 401 }),
-        'the sign-in page every sign-out reaches': f => vm.runInNewContext(script, { localStorage: f.storage }),
+        'the sign-in page every sign-out reaches': f => vm.runInNewContext(script, {
+            localStorage: f.storage, URL, location: { origin: 'https://peer.example' }, history: { state: null },
+            document: { querySelector: () => ({ elements: { next: { value: '/' } } }) },
+        }),
     };
     for (const [name, erase] of Object.entries(erasers)) {
         const f = fixture(t);
@@ -754,6 +757,34 @@ test('every eraser takes the record and every room\'s entry, and nothing else th
         erase(f);
         assert.deepEqual([...f.values], [['ouroboros.theme', 'light'], ['ouro_chat_draft:1', 'A draft']], name);
     }
+});
+
+test('a native guest that signs in after Home replaces the entry once on return without another POST', async () => {
+    const next = '/?_ouro_visit=pair-guest&_ouro_guest=1&room=2#main';
+    const calls = [], replacements = [], stored = new Map();
+    const button = { disabled: false }, password = { value: 'fixture-only' };
+    let submit, visibility, finish;
+    await vm.runInNewContext(await signInPageScript(), {
+        URL, history: { length: 1 }, location: { origin: 'https://peer.example', replace: (url) => replacements.push(url) },
+        sessionStorage: { getItem: (key) => stored.get(key), setItem: (key, value) => stored.set(key, value) },
+        window: { addEventListener: (name, handler) => { if (name === 'ouro-peer-visibility') visibility = handler; } },
+        document: { referrer: '', querySelector: () => ({
+            elements: { next: { value: next }, password }, querySelector: () => button,
+            addEventListener: (name, handler) => { if (name === 'submit') submit = handler; },
+        }) },
+        fetch: (url, init) => { calls.push([url, init.method]); return new Promise((resolve) => { finish = resolve; }); },
+    });
+    const attempt = submit({ preventDefault() {} });
+    visibility({ detail: { away: true } });
+    finish({ ok: true, status: 200, json: async () => ({ ok: true, next }) });
+    await attempt;
+    assert.deepEqual(replacements, [], 'the login document cannot navigate while the host is Home');
+    assert.equal(password.value, '', 'the hidden document no longer holds a password');
+    await submit({ preventDefault() {} });
+    visibility({ detail: { away: false, main: true } });
+    visibility({ detail: { away: false, main: true } });
+    assert.deepEqual(calls, [['/auth/login', 'POST']]);
+    assert.deepEqual(replacements, ['https://peer.example' + next]);
 });
 
 test('a canonical replay ends the opening: a later show paints nothing', t => {
