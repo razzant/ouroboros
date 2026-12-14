@@ -1,8 +1,8 @@
 /* FrontierHarness results page: the site's fonts and tokens (site/src/home.css), the parts that draw data, the page frames. */
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-Medium.woff2) format("woff2"); font-weight: 500; font-display: block; }
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-SemiBold.woff2) format("woff2"); font-weight: 600; font-display: block; }
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-ExtraBold.woff2) format("woff2"); font-weight: 700 800; font-display: block; }
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-Black.woff2) format("woff2"); font-weight: 900; font-display: block; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-Medium.woff2) format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-SemiBold.woff2) format("woff2"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-ExtraBold.woff2) format("woff2"); font-weight: 700 800; font-display: swap; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-Black.woff2) format("woff2"); font-weight: 900; font-display: swap; }
 
 :root {
   --black: #0b0b0c;
@@ -98,17 +98,18 @@ button { font: inherit; color: inherit; }
 
 /* tooltip over a scatter */
 .plot { position: relative; }
-/* The line a script-drawn part starts with: it shows only when the drawing has not come within a few seconds, at once
-   when the part failed (.now) and at once without scripts. The drawing replaces it. */
-.late { margin: 0; list-style: none; opacity: 0; animation: late-in .3s ease 4s forwards; }
-.late.now { opacity: 1; animation: none; }
+/* The line a script-drawn part starts with. It is hidden, links and all, until the drawing has failed to come within a
+   few seconds; it shows at once when the part failed (.now) and at once without scripts. The drawing replaces it. */
+.late { list-style: none; visibility: hidden; animation: late-in 0s linear 4s forwards; }
+.late.now { visibility: visible; animation: none; }
 .late a { color: inherit; }
-.late small { display: block; margin-top: 8px; font-size: 13px; opacity: .6; }
-@keyframes late-in { to { opacity: 1; } }
+.late small { display: block; margin-top: 8px; font-size: 13px; }
+@keyframes late-in { to { visibility: visible; } }
 .plot svg.scatter { display: block; width: 100%; height: auto; overflow: visible; }
 .plot .pt { cursor: pointer; }
 .tip { position: absolute; z-index: 5; pointer-events: none; display: grid; gap: 3px; min-width: 200px; padding: 12px 14px; border-radius: 14px; opacity: 0; transform: translateY(4px); transition: opacity .12s ease, transform .12s ease; font: 500 13px/1.35 var(--font); }
 .tip b { font-weight: 800; font-size: 14px; }
+.tip b:not(:first-child) { margin-top: 8px; }
 .tip.on { opacity: 1; transform: none; }
 .tip.light { background: #fff; color: var(--ink); box-shadow: var(--float-light); }
 .tip.dark { background: rgb(32 32 34 / .96); color: #fff; box-shadow: 0 2px 8px rgb(0 0 0 / .45), 0 18px 44px rgb(0 0 0 / .5); }

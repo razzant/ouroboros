@@ -21,8 +21,8 @@
 <meta name="twitter:image" content="https://ouroboros-agent.ai/benchmarks/frontierharness/og.png">
 <meta name="twitter:image:alt" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1 and cheaper than Claude Code: 63.79% of tasks passed, $0.77 per task, 97.2% prompt cache hits">
 <link rel="icon" href="/assets/icon_1024.png" type="image/png">
-<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css">
-<noscript><style>.late { opacity: 1; animation: none; }</style></noscript>
+<link rel="stylesheet" href="/benchmarks/frontierharness/fh.css?v=2">
+<noscript><style>.late { visibility: visible; animation: none; }</style></noscript>
 </head>
 <body>
 <header class="bar-nav">
@@ -48,7 +48,7 @@
     <div class="head2"><h2 id="t2" class="display">Same models.<br><span class="red">Every harness.</span></h2></div>
     <p class="lede">Every harness ran the same 62 tasks on the same five open models. Pick a model to see the race on it alone.</p>
     <div class="controls light"><ul class="caps" id="caps1"></ul><p class="verdict" id="verdict1"></p></div>
-    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
+    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
     <button type="button" class="pill ghost more" id="more1" hidden>Show all 23</button>
   </section>
 
@@ -56,14 +56,14 @@
     <h2 id="t3" class="display second">Highest pass rate.<br><span class="red">On the cost frontier.</span></h2>
     <p class="lede">Up and to the left is better. The red step line marks the harnesses no other harness beats on both pass rate and cost per task.</p>
     <div class="controls dark"><ul class="caps" id="caps2"></ul><p class="verdict" id="verdict2"></p></div>
-    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
+    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
     <ul class="legend" id="legend2" hidden><li><i></i>Cost frontier</li><li>Hover or tap a point for its numbers</li></ul>
   </section>
 
   <section class="frame white" id="models" aria-labelledby="t6">
     <h2 id="t6" class="display second">Model by model.</h2>
     <p class="lede">Top three on four of the five open models, and ahead of Claude Code on four of five. Pick a model to see all 23 on it.</p>
-    <div class="light mcards" id="mcards"><p class="lede late">This part is drawn in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
+    <div class="light mcards" id="mcards"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
   </section>
 
   <section class="frame red" aria-labelledby="t4">
@@ -92,7 +92,7 @@
 <footer class="site-footer"><span>Ouroboros · open source, MIT</span><nav><a href="/">Home</a><a href="/benchmarks/">All benchmarks</a><a href="/install/">Install</a><a href="https://github.com/razzant/ouroboros">GitHub</a></nav></footer>
 
 <script src="/benchmarks/frontierharness/data.js"></script>
-<script src="/benchmarks/frontierharness/marks.js"></script>
-<script src="/benchmarks/frontierharness/fh.js"></script>
+<script async id="marks" src="/benchmarks/frontierharness/marks.js"></script>
+<script src="/benchmarks/frontierharness/fh.js?v=2"></script>
 </body>
 </html>

@@ -1,10 +1,12 @@
 /* FrontierHarness results page: ranking, formatting, brand marks, the leaderboard, the scatter and the page's start.
    Data: window.FH (data.js), marks: window.MARKS (marks.js). No network, no dependencies. The data is needed; the
-   marks are not: without marks.js every harness shows the plain mark. */
+   marks are not: they load on their own, and until they are in (or if they never come) every harness shows the plain mark. */
 (function () {
-  const FH = window.FH, MARKS = window.MARKS || {};
+  const FH = window.FH;
+  let MARKS = window.MARKS || {};
   const X = (window.FHX = {});
   if (!FH) { X.missing = 'data.js'; return; }
+  X.useMarks = () => { MARKS = window.MARKS || {}; }; // marks.js may land after this script
   const PLAIN = { viewBox: '0 0 24 24', path: 'M12 2 22 12 12 22 2 12Z' }; // the diamond of a harness without a vendor mark
   X.FH = FH;
   X.models = FH.models;
@@ -160,20 +162,25 @@
       if (o.labels !== 'few') { ['antigravity-cli', 'copilot-cli'].forEach((id) => labelIds.add(id)); FH.harnesses.filter(X.hasBrand).forEach((h) => labelIds.add(h.id)); }
     }
     const dotR = (o.dotR || 5) * ui, brandR = (o.brandR || 15) * ui, ouroSize = (o.ouroSize || 40) * ui;
-    /* Who keeps a logo. In turn (Ouroboros, the two harnesses the page compares it with, the frontier, then by pass rate)
-       a logo is drawn only where it does not sit on a logo already placed; a harness without a logo is a dot. Dots are
-       drawn last, over the logos, so no harness is hidden under another one's mark. */
-    const logo = new Set(), placed = [];
-    const turn = (p) => (p.h.id === 'ouroboros' ? 0 : p.h.id === 'claude-code' || p.h.id === 'codex' ? 1 : frontIds.has(p.h.id) ? 2 : 3);
-    pts.filter((p) => p.h.id === 'ouroboros' || X.hasBrand(p.h)).sort((a, b) => turn(a) - turn(b) || b.s.p - a.s.p).forEach((p) => {
-      const x = fx(p.s.cost), y = fy(p.s.p), r = p.h.id === 'ouroboros' ? ouroSize / 2 : brandR;
-      if (placed.some((q) => Math.hypot(x - q.x, y - q.y) < (r + q.r) * (o.logoGap || 1))) return;
-      placed.push({ x, y, r }); logo.add(p.h.id);
-    });
-    const radius = (p) => (p.h.id === 'ouroboros' ? ouroSize / 2 : logo.has(p.h.id) ? brandR : dotR);
-    const layer = (p) => (p.h.id === 'ouroboros' ? 1 : logo.has(p.h.id) ? 0 : frontIds.has(p.h.id) || labelIds.has(p.h.id) ? 3 : 2);
-    const order = pts.slice().sort((a, b) => layer(a) - layer(b));
-    const boxes = []; // occupied rectangles for label placement
+    const W0 = pad.l, W1 = W - pad.r, H0 = pad.t, H1 = H - pad.b;
+    const hit = (b, q) => !(b.x1 < q.x0 || b.x0 > q.x1 || b.y1 < q.y0 || b.y0 > q.y1);
+    const inside = (b) => b.x0 >= W0 - (o.labelSlack == null ? 40 * ui : o.labelSlack) && b.x1 <= W1 + 4 && b.y0 >= H0 - 6 && b.y1 <= H1 + 2;
+    const square = (x, y, r) => ({ x0: x - r, y0: y - r, x1: x + r, y1: y + r });
+    /* A label: its text, its size and the places it may take around a mark of radius r, nearest first. */
+    const label = (p, r) => {
+      const big = p.h.id === 'ouroboros', x = fx(p.s.cost), y = fy(p.s.p);
+      const nameF = big ? F(800, 19) : F(700, 14.5), subF = big ? F(700, 13.5) : F(600, 12.5);
+      const name = X.name(p.h), sub = o.valueLabels === false ? '' : `${X.pct(p.s.p)} · ${X.usd(p.s.cost)}`;
+      const tw = Math.max(X.textWidth(name, nameF), sub ? X.textWidth(sub, subF) : 0), th = (big ? 21 : 16) * ui + (sub ? 16 * ui : 0), gap = 8 * ui;
+      const at = [
+        ['r', x + r + gap, y - th / 2], ['l', x - r - gap - tw, y - th / 2], ['t', x - tw / 2, y - r - gap - th], ['b', x - tw / 2, y + r + gap],
+        ['tr', x + r * 0.6, y - r - th - 2 * ui], ['br', x + r * 0.6, y + r + 2 * ui], ['tl', x - r * 0.6 - tw, y - r - th - 2 * ui], ['bl', x - r * 0.6 - tw, y + r + 2 * ui],
+        ['l', x - r - gap - tw - 22 * ui, y - th / 2 - 18 * ui], ['l', x - r - gap - tw - 22 * ui, y - th / 2 + 18 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 - 22 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 + 22 * ui],
+        ['t', x - tw / 2, y - r - gap - th - 24 * ui], ['b', x - tw / 2, y + r + gap + 24 * ui],
+      ].map(([side, tx, ty]) => ({ side, tx, ty, x0: tx - 3, y0: ty - 2, x1: tx + tw + 3, y1: ty + th + 2 }));
+      return { big, name, sub, nameF, subF, tw, at };
+    };
+    const line = []; // the frontier line as small boxes
     if (o.frontier) {
       front.forEach((p, i) => {
         if (!i) return;
@@ -181,15 +188,32 @@
         const segs = o.frontier === 'steps' ? [[ax, ay, bx, ay], [bx, ay, bx, by]] : [[ax, ay, bx, by]];
         segs.forEach(([x0s, y0s, x1s, y1s]) => {
           const n = Math.max(2, Math.ceil(Math.hypot(x1s - x0s, y1s - y0s) / (5 * ui)));
-          for (let k = 0; k <= n; k++) { const t = k / n, qx = x0s + (x1s - x0s) * t, qy = y0s + (y1s - y0s) * t; boxes.push({ x0: qx - 3 * ui, y0: qy - 3 * ui, x1: qx + 3 * ui, y1: qy + 3 * ui }); }
+          for (let k = 0; k <= n; k++) { const t = k / n; line.push(square(x0s + (x1s - x0s) * t, y0s + (y1s - y0s) * t, 3 * ui)); }
         });
       });
     }
-    order.forEach((p) => {
-      const x = fx(p.s.cost), y = fy(p.s.p);
-      const r = radius(p);
-      boxes.push({ x0: x - r - 2, y0: y - r - 2, x1: x + r + 2, y1: y + r + 2 });
+    /* Ouroboros is always named, and its label takes its place before any logo does: clear of the frontier line and of
+       every other harness's point where it can be, clear of the points otherwise, inside the picture at the least. */
+    const me = pts.find((p) => p.h.id === 'ouroboros'), mine = label(me, ouroSize / 2);
+    const tile = square(fx(me.s.cost), fy(me.s.p), ouroSize / 2);
+    const others = pts.filter((p) => p !== me).map((p) => square(fx(p.s.cost), fy(p.s.p), dotR));
+    const named = !labelIds.has('ouroboros') ? null
+      : [(b) => !line.some((q) => hit(b, q)) && !others.some((q) => hit(b, q)), (b) => !others.some((q) => hit(b, q)), () => true]
+        .reduce((got, ok) => got || mine.at.find((b) => inside(b) && ok(b)), null);
+    /* Who keeps a logo. In turn (the two harnesses the page compares Ouroboros with, the frontier, then by pass rate) a
+       logo is drawn only where it reaches neither into the Ouroboros tile or its label nor onto a logo already placed;
+       a harness without a logo is a dot. Dots are drawn last, over the logos, so no harness is hidden under a mark. */
+    const logo = new Set(['ouroboros']), discs = [], kept = named ? [tile, named] : [tile];
+    const reaches = (c, b) => Math.hypot(Math.max(b.x0 - c.x, 0, c.x - b.x1), Math.max(b.y0 - c.y, 0, c.y - b.y1)) < c.r;
+    const turn = (p) => (p.h.id === 'claude-code' || p.h.id === 'codex' ? 0 : frontIds.has(p.h.id) ? 1 : 2);
+    pts.filter((p) => p !== me && X.hasBrand(p.h)).sort((a, b) => turn(a) - turn(b) || b.s.p - a.s.p).forEach((p) => {
+      const c = { x: fx(p.s.cost), y: fy(p.s.p), r: brandR };
+      if (kept.some((b) => reaches(c, b)) || discs.some((q) => Math.hypot(c.x - q.x, c.y - q.y) < c.r + q.r)) return;
+      discs.push(c); logo.add(p.h.id);
     });
+    const radius = (p) => (p === me ? ouroSize / 2 : logo.has(p.h.id) ? brandR : dotR);
+    const layer = (p) => (p === me ? 1 : logo.has(p.h.id) ? 0 : frontIds.has(p.h.id) || labelIds.has(p.h.id) ? 3 : 2);
+    const order = pts.slice().sort((a, b) => layer(a) - layer(b));
     let pg = '';
     order.forEach((p) => {
       const x = fx(p.s.cost), y = fy(p.s.p), id = p.h.id;
@@ -207,40 +231,22 @@
         pg += `<g class="pt" ${tip}><circle cx="${x}" cy="${y}" r="${hi ? dotR * 1.15 : dotR}" fill="${hi ? C.dotHi : C.dot}" stroke="${dark ? '#0b0b0c' : '#ffffff'}" stroke-width="${2.2 * ui}"/></g>`;
       }
     });
-    // labels, Ouroboros first, then frontier, then brands, then the rest; each tries a few positions
-    const lab = order.filter((p) => labelIds.has(p.h.id)).sort((a, b) => {
-      const w = (p) => (p.h.id === 'ouroboros' ? 0 : frontIds.has(p.h.id) ? 1 : logo.has(p.h.id) ? 2 : 3);
-      return w(a) - w(b) || b.s.p - a.s.p;
-    });
+    // labels: Ouroboros in its place, then the frontier, then harnesses with a logo, then the rest, each in the first free place
+    const boxes = line.concat(order.map((p) => square(fx(p.s.cost), fy(p.s.p), radius(p) + 2)), named ? [named] : []);
     let lg = '';
-    const W0 = pad.l, W1 = W - pad.r, H0 = pad.t, H1 = H - pad.b;
-    lab.forEach((p) => {
-      const id = p.h.id, x = fx(p.s.cost), y = fy(p.s.p), big = id === 'ouroboros';
-      const r = radius(p);
-      const nameF = big ? F(800, 19) : F(700, 14.5), subF = F(600, 12.5);
-      const name = X.name(p.h);
-      const sub = o.valueLabels === false ? '' : `${X.pct(p.s.p)} · ${X.usd(p.s.cost)}`;
-      const nw = X.textWidth(name, nameF), sw = sub ? X.textWidth(sub, subF) : 0;
-      const tw = Math.max(nw, sw), th = (big ? 21 : 16) * ui + (sub ? 16 * ui : 0);
-      const gap = 8 * ui;
-      const cands = [
-        ['r', x + r + gap, y - th / 2], ['l', x - r - gap - tw, y - th / 2], ['t', x - tw / 2, y - r - gap - th], ['b', x - tw / 2, y + r + gap],
-        ['tr', x + r * 0.6, y - r - th - 2 * ui], ['br', x + r * 0.6, y + r + 2 * ui], ['tl', x - r * 0.6 - tw, y - r - th - 2 * ui], ['bl', x - r * 0.6 - tw, y + r + 2 * ui],
-        ['l', x - r - gap - tw - 22 * ui, y - th / 2 - 18 * ui], ['l', x - r - gap - tw - 22 * ui, y - th / 2 + 18 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 - 22 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 + 22 * ui],
-        ['t', x - tw / 2, y - r - gap - th - 24 * ui], ['b', x - tw / 2, y + r + gap + 24 * ui],
-      ];
-      const fits = (b) => b.x0 >= W0 - (o.labelSlack == null ? 40 * ui : o.labelSlack) && b.x1 <= W1 + 4 && b.y0 >= H0 - 6 && b.y1 <= H1 + 2;
-      const free = (b) => !boxes.some((q) => !(b.x1 < q.x0 || b.x0 > q.x1 || b.y1 < q.y0 || b.y0 > q.y1));
-      let pick = null;
-      for (const c of cands) { const b = { x0: c[1] - 3, y0: c[2] - 2, x1: c[1] + tw + 3, y1: c[2] + th + 2 }; if (fits(b) && free(b)) { pick = c; boxes.push(b); break; } }
-      if (!pick) return; // no room: the point keeps its hover
-      const tx = pick[1], ty = pick[2];
-      const anchorEnd = pick[0] === 'l' || pick[0] === 'tl' || pick[0] === 'bl';
-      const ax = anchorEnd ? tx + tw : pick[0] === 't' || pick[0] === 'b' ? tx + tw / 2 : tx;
-      const anchor = anchorEnd ? 'end' : pick[0] === 't' || pick[0] === 'b' ? 'middle' : 'start';
-      const nameFill = big ? C.redText : C.name;
-      lg += `<text x="${ax}" y="${ty + (big ? 17 : 13) * ui}" text-anchor="${anchor}" fill="${nameFill}" style="font:${nameF}">${X.esc(name)}</text>`;
-      if (sub) lg += `<text x="${ax}" y="${ty + (big ? 17 : 13) * ui + 16 * ui}" text-anchor="${anchor}" fill="${big ? C.name : C.sub}" style="font:${big ? F(700, 13.5) : subF}">${sub}</text>`;
+    const write = (L, b) => {
+      const end = b.side === 'l' || b.side === 'tl' || b.side === 'bl', mid = b.side === 't' || b.side === 'b';
+      const ax = end ? b.tx + L.tw : mid ? b.tx + L.tw / 2 : b.tx, anchor = end ? 'end' : mid ? 'middle' : 'start', y = b.ty + (L.big ? 17 : 13) * ui;
+      const edge = `paint-order="stroke" stroke="${dark ? '#0b0b0c' : '#ffffff'}" stroke-width="${3 * ui}" stroke-linejoin="round"`; // letters stay readable over a line or a dot
+      lg += `<text x="${ax}" y="${y}" text-anchor="${anchor}" fill="${L.big ? C.redText : C.name}" ${edge} style="font:${L.nameF}">${X.esc(L.name)}</text>`;
+      if (L.sub) lg += `<text x="${ax}" y="${y + 16 * ui}" text-anchor="${anchor}" fill="${L.big ? C.name : C.sub}" ${edge} style="font:${L.subF}">${L.sub}</text>`;
+    };
+    if (named) write(mine, named);
+    const rank = (p) => (frontIds.has(p.h.id) ? 1 : logo.has(p.h.id) ? 2 : 3);
+    order.filter((p) => p !== me && labelIds.has(p.h.id)).sort((a, b) => rank(a) - rank(b) || b.s.p - a.s.p).forEach((p) => {
+      const L = label(p, radius(p)), b = L.at.find((q) => inside(q) && !boxes.some((x) => hit(q, x)));
+      if (!b) return; // no room: the point keeps its tip
+      boxes.push(b); write(L, b);
     });
     const svg = `<svg class="scatter" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Pass rate against cost per task for 23 harnesses, ${X.esc(X.modelLabel(m))}">${s}${pg}${lg}</svg>`;
     return { svg, front, fx, fy };
@@ -258,21 +264,23 @@
       });
     }
     const svg = host.querySelector('svg.scatter');
+    const marks = [...svg.querySelectorAll('.pt')];
     const show = (g) => {
-      const h = FH.harnesses.find((x) => x.id === g.dataset.id), st = X.stat(h, m);
-      const rank = X.rows(m).find((r) => r.h.id === h.id).rank;
-      tip.innerHTML = `<b>${X.esc(h.label)}</b><span>#${rank} · ${X.pct(st.p)} pass rate</span><span>${X.usd(st.cost)} per task · ${st.cache.toFixed(1)}% cache</span>`;
       const vb = svg.viewBox.baseVal, sc = svg.getBoundingClientRect().width / vb.width;
+      /* Harnesses that share one spot are named together, best first: the tip never shows one of them for the other. */
+      const here = new Set(marks.filter((q) => Math.hypot(+q.dataset.x - +g.dataset.x, +q.dataset.y - +g.dataset.y) * sc < 3).map((q) => q.dataset.id));
+      tip.innerHTML = X.rows(m).filter((r) => here.has(r.h.id)).map((r) =>
+        `<b>${X.esc(r.h.label)}</b><span>#${r.rank} · ${X.pct(r.s.p)} pass rate</span><span>${X.usd(r.s.cost)} per task · ${r.s.cache.toFixed(1)}% cache</span>`).join('');
       const x = +g.dataset.x * sc, y = +g.dataset.y * sc, reach = g.getBoundingClientRect().height / 2 + 10;
-      // beside nothing: the tip stands over its point, or under it where there is no room above, and never on it
+      // the tip stands over its point, or under it where there is no room above, and never on it
+      tip.style.left = '0px'; // measured at full width, not squeezed by where the last tip stood
       tip.style.left = Math.max(0, Math.min(x - tip.offsetWidth / 2, svg.getBoundingClientRect().width - tip.offsetWidth)) + 'px';
       tip.style.top = (y - reach - tip.offsetHeight >= 0 ? y - reach - tip.offsetHeight : y + reach) + 'px';
       tip.classList.add('on');
     };
-    const marks = [...svg.querySelectorAll('.pt')];
     marks.forEach((g) => {
-      g.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') show(g); });
-      g.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') tip.classList.remove('on'); });
+      g.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') show(g); }); // a mouse or a pen hovers; a finger taps
+      g.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') tip.classList.remove('on'); });
     });
     /* A click or a tap picks the nearest point within reach, so a point beside a neighbour can still be read. */
     svg.addEventListener('click', (e) => {
@@ -357,13 +365,13 @@ window.FHX.fontsReady = function () {
   } catch (e) { return Promise.resolve(); }
 };
 
-/* A scatter sized to its host. From 1000 px it is the wide picture. Below that it is drawn at the host's own width, so
+/* A scatter sized to its host. At 1240 px, the page's full width, it is the wide picture. Below that it is drawn at the host's own width, so
    type and marks keep their real size on a phone, a tablet and a narrow window alike; there a label has no room beside
    the tick column, so none may reach it, and the axis keeps room above the top point for the label that goes over it.
    Under 560 px the plot names few harnesses and its marks are smaller. */
 window.FHX.fitScatter = function (host, o) {
   const cw = host.clientWidth || 1200;
-  if (cw >= 1000) return window.FHX.scatter(o);
+  if (cw >= 1240) return window.FHX.scatter(o);
   const phone = cw < 560;
   return window.FHX.scatter(Object.assign({}, o, {
     w: cw, h: Math.round(phone ? cw * 1.25 : Math.min(560, Math.max(420, cw * 0.72))), ui: 1,
@@ -444,10 +452,13 @@ window.FHX.onResize = function (fn) {
         : `${X.usd(o.s.cost)} per task · Claude Code ${X.usd(cc.s.cost)}`;
     });
   }
-  part('mcards', () => X.modelCards($('mcards'), (m) => {
+  const cards = () => part('mcards', () => X.modelCards($('mcards'), (m) => {
     st.model = m; st.all = true; draw();
     $('board').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
   }));
+  X.useMarks(); cards();
+  const marks = $('marks'); // the marks load on their own: when they land, the logos replace the plain marks where they stand
+  if (marks && !window.MARKS) marks.addEventListener('load', () => { X.useMarks(); cards(); draw(); });
   more.addEventListener('click', () => { st.all = !st.all; draw(); });
   const fontsIn = X.fontsLoaded();
   draw();
