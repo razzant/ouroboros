@@ -62,7 +62,9 @@ def mixed_write():
     key = "OURO_TEST_MIXED_WRITE"
     before = os.environ.get(key)
     yield key
-    after = os.environ.get(key)
+    after = os.environ.pop(key, None)
+    if before is not None:
+        os.environ[key] = before
     assert after == before, "monkeypatch restored a value written within the test"
 
 

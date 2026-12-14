@@ -2047,8 +2047,8 @@ def _isolate_direct_activities(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _isolate_in_process_worker_state(monkeypatch):
-    """A test that calls ``worker_main`` in this process makes it a pool worker (``memory_view_job.JOBS_SINCE``) for
-    good: every test starts as no worker, unstopped and bound to no turn, and one that wants a job sets its own."""
+    """A test that calls ``worker_main`` in this process binds its memory view, chat bus and peer wake queue.
+    Leave no worker job, stop, turn or output queue for the next test."""
     job = sys.modules.get("ouroboros.memory_view_job")
     if job is not None:
         for name, value in (("JOBS_SINCE", None), ("_stopped", False), ("_turn_owner", ""), ("LAST_JOB", {})):
