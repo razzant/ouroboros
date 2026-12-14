@@ -1070,7 +1070,7 @@ marks (`web/modules/status_mark.js`, the `.status-mark` recipe in `web/ui.css`):
 Project row, Ouroboros's card (Main's), Ouroboros's picture (on his card and where it opens the drawer), a room's status, a work-list row, a
 task card's chip, a question's head, a skill's job, a subagent map's token. A mark carries two facts in two
 channels, and nothing else draws a work's or a room's status dot, bar or ring (a
-status sentence's or a composer chip's dot is its tone, §4; a map's bead is a member drawn small, its mark's shape
+status sentence's or a composer chip's dot is its tone, §4; a map's bud is a member drawn small, its mark's shape
 and hue painted by `status_mark.js` and standing at rest too, §5).
 
 - **The shape says what the work does.** For projected work the server names it
@@ -1534,21 +1534,17 @@ preference when it opens and on every reconnect; there is no file watcher.
   row naming the refused selection, never a child's lifecycle. The root keeps primary title
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
-- **The subagent map** (design 6.2 "Loupe+"; `task_map.js`). A root's subagents stand on one map in its card: the
-  read member's ancestors on a trunk at the left (the earliest behind one `…` listing them where a token each does not
-  fit), the read team spread out with captions, distant teams as bead clusters with `+N`. A token is the executor's logo
-  with its state mark; its caption the name, the model its card names (`requested …` while only the request
-  does) and the settled spend, whole or absent; the read member's name and model keep their room first. The count row
-  counts the whole tree and its states; its `Team` capsule lists the read team, and the trunk's tokens lead back up. A
-  member's token only picks: the member is read under the map's thread in its own card, the one door to its Details,
-  Reviews, Reply and controls; every other member stays counted, hydrated and settled out of view. Only a gesture moves
-  the map: a pick (held where it was pressed, even at the live edge), the capsule, `+N`, or a quote, search row or work
-  reference landing on the innermost member. In the background states change in place; once the reader has picked, or
-  while the map lies above what they read, a newcomer takes a free bead, joins `+N` or marks its nearest drawn ancestor,
-  never growing the map above them; the untouched overview in view lays itself out again without motion. A fully
-  settled tree under a closed root waits behind its `N subagents` capsule, while the member the reader picked keeps the
-  map open through its ending and a running grandchild keeps its branch: the exception to "a state change never moves a
-  neighbour", named here.
+- **The subagent map** (`task_map.js`). Beside the root's words (below on narrow cards), thin curves link a team's centre token to at most four
+  rows: the selected member, owner moves, busy branches and leads first, order and targets stable. A row shows the executor's logo, state mark,
+  name, status (omit a plain Done) and model (`req. …` for a request); a lead adds its team's buds and count; namesakes get numbers. `Team N`,
+  marked when a member awaits the owner or failed, swaps the fork for a full-width list in the card: all descendants with paths at the root,
+  direct members and `All` at a lead. It shows states, known settled spend, search from five members and Last/Top on long lists. Rows only select;
+  the card below holds that member's Details, Reviews, Reply and controls. The root keeps its own. The fork and door name helpers, telemetry counts
+  external runs the chip confirms. The named Projects glyph converts the root. A lead heads its fork; a leaf stays among siblings.
+  Back restores the list's query, scroll and focus, or focuses Team on a fold. Root and parent lead up. Only a gesture (a pick, the door, a quote,
+  search row or work reference landing on the innermost member) moves the map. Its card holds position even at the live edge. A settled tree
+  under a closed root folds behind its door unless a pick holds it open; a working grandchild keeps its branch (the exception to "a state change
+  never moves a neighbour").
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
   an assigned route beside `Working`, or every settled run ok; it names the
@@ -1747,7 +1743,7 @@ outcome is a dot in its tone: Done and Done with warnings green, Stopped neutral
 Failed red). The word is the current episode's alone; the line says its reason, then
 what still runs beside it (subagents, external runs, review work beside a task that is not
 running, such as the review a Pause lets finish, a run nobody can confirm); a work card's chip says the same word with the same line
-beside it, and the sidebar's name says both. An outcome stays beside `Finalizing…`; `Paused` stays until Resume, its
+beside it (less what a mapped root's map and telemetry say, §5), and the sidebar's name says both. An outcome stays beside `Finalizing…`; `Paused` stays until Resume, its
 line saying who or what paused it (the owner's press with its time, Ouroboros, nobody when a press declared no one),
 the words the declaring press recorded following its head verbatim whoever declared it (`You paused it: …`); a park
 past its hard deadline says `Deadline expired` instead, even for work remaining after an answer, keeping that author,
@@ -2853,10 +2849,10 @@ roots and direct turns the same card: a coined name or narration headline
 (`Task activity` when finished without either; untitled while Working), status,
 host-attested Stop, and server-gated `Turn into project` (`convertible_to_project`) on unbound convertible Main roots. A naming refusal
 explains why and leaves the card and button for explicit retry. Bound turns route
-later rows like `move_to_project`. The foot
-holds metadata and one action row: Turn into project, Resume, Stop…, one
-primary (Reply is the row menu’s); on a root they share one band, the row right,
-wrapping whole (owner 30.10, B). Nested children stay inside their root, carry
+later rows like `move_to_project`. The foot holds metadata and one action row:
+`Team N` when present, Turn into project, Resume, Stop…, one primary (Reply in the row menu). On a root the row wraps whole at right
+(owner 30.10, B); beside a fork it starts below the facts, and over an open map on a card under 29rem `Team N` ends the
+model's row, the rest the telemetry's. Nested children stay inside their root, carry
 no root control, and convert with it. Attention-only blocks and workless non-Done endings have
 status and wait controls but no title or conversion until the first work row
 adds one.
@@ -2921,7 +2917,7 @@ line per card; per-route spend is in Details).
 
 The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
 executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
-while the model fact before it names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
+while the model fact names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
 under Done the block's own rows name them) and running narration's `updated` (in a root's head).
 One positive task-local tool-call count joins that line and remains after Done
 (owner 22.10, A). Subagents are not aggregated. Rounds (usable solve responses)
@@ -2929,9 +2925,8 @@ and known zero calls stay in Details, making no work or footer row; missing
 counts stay absent. Session nanny counts appear only in `Supervision` (footer and
 Details), apart from unreported executor counts. Portals keep one count. Model provenance, origin and a finished card's update time stay in Details; work a place started adds one meta line under a root's or Main portal's name: the place unless the name is it, what called it in its connector's declared words, and who (owner 16.11, 1). A root's Details add `Spent on` and `Ran on`, its read-time cost breakdown by purpose and by the route that
 served the rows: each line in the card's money words beside the model calls, sessions and tokens the ledger
-recorded, a part it did not record absent; the main line keeps its one amount (owner 02.09). Money
-there is ONE line whose wording carries its openness and never renders an
-unknown as a number: `$0.00` only where priced rows evidenced that zero,
+recorded, omitting unrecorded parts. The one amount (owner 02.09) stands on the meta line, in Details beside its explanation while a fork or
+Team list is open; its wording never prices an unknown: `$0.00` only where priced rows evidenced that zero,
 `up to $1.20` while the tracked subtotal is inexact, `Tracked: $1.20` when part
 of the same scope has no price (`Tracked: up to $1.20` when that subtotal is
 inexact too), `Cost pending` while accounting is open without a tracked amount,

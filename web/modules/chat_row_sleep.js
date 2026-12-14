@@ -12,8 +12,8 @@
 // they sleep again once the width has held.
 // A feed that is not shown lays nothing out: its rows wait until it is.
 //
-// A row holding a part sized by the window's height (a review's long detail or full body, a widget's JSON or chart:
-// style.css `vh`) never sleeps: only the window's height changes it, which wakes nothing else.
+// A row holding a part sized by the window's height (a review's long detail or full body, a widget's JSON or chart, an
+// open team list: style.css `vh`) never sleeps: only the window's height changes it, which wakes nothing else.
 //
 // Only message rows sleep (a bubble, a work card), and never within a screen of the feed's view: a skipped row is
 // contained (layout, style and paint) and clips what reaches past it, such as a control's larger touch area. Near the
@@ -31,13 +31,14 @@ const CHANGED_FRAMES = 30;  // a row that changes often (a streaming answer, a l
 const HELD_FRAMES = 12;     // a width that held this long has stopped moving (chat_reading_position.js)
 // What changes a row's size besides its text and children: its classes, a part hidden or opened, an inline size,
 // a picture's source, a note a deck tucks away or brings back, the ledges a stack's front card reserves room for
-// (chat_relay_deck.js), the member a team's map shows or puts away (task_map.js).
-const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-map', 'data-map-place'];
+// (chat_relay_deck.js), the member a team's map shows or puts away and the card's layout around its map (task_map.js).
+const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-map', 'data-map-place', 'data-task-map'];
 // What on the page's root restyles every row: the theme, the layout, the language and its direction.
 const RESTYLING = ['data-theme', 'data-layout', 'lang', 'dir'];
 const ROWS = '.chat-bubble, .chat-live-card';  // the rows that sleep; a history control or notice never does
 const NEAR = '100% 0px';  // within the feed's own height above and below its view
-const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-full, .widget-json pre, .widget-chart-canvas';
+const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-full, .widget-json pre, .widget-chart-canvas, '
+    + '.task-map-roster:not([hidden]) > .task-map-list';
 
 // `onRestyle`: the room's reading owner places the passage again once a restyle (theme, layout, language, fonts) has
 // woken every row: rows far from the view change size at once, in one layout.
