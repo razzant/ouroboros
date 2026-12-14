@@ -445,12 +445,15 @@ def test_safety_never_reads_a_field_row_that_went_to_another_work_nor_pairs_its_
 
     target = {"text": "Which regions?", "source": REPLY_TARGET, "carrier": "ctx", "task_id": "root-1", "ts": "",
               "ref": "row:1@2026-11-23T09:00:00+00:00#0123456789ab", "author": "Ouroboros"}
-    rows = [row("Before", "chat 1 / before"), row("Use the smaller set.", "chat 1 / reply", carrier=standing), target,
-            row("After", "chat 1 / after")]
+    # The addressed row names its target even when another message stands between them.
+    reply = row("Use the smaller set.", "chat 1 / reply", carrier=standing, reply_address=target["ref"])
+    rows = [row("Before", "chat 1 / before"), reply, row("After", "chat 1 / after"), target]
     listed = safety_sources(_owner_root(tmp_path, {FIELD: rows}))
     named = {item["content"]: item for item in listed}
     assert set(named) == {"Before", "After", *(["Use the smaller set."] if standing == "held" else [])}
     assert [item["content"] for item in listed if "reply_to" in item] == (["Use the smaller set."] if standing == "held" else [])
+    if standing == "held":
+        assert named["Use the smaller set."]["reply_to"]["address"] == target["ref"]
 
 
 @pytest.fixture(params=["live_call", "initial_user", "confirmed_owner_place"])
