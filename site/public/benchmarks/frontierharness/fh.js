@@ -201,14 +201,16 @@
       : [(b) => !line.some((q) => hit(b, q)) && !others.some((q) => hit(b, q)), (b) => !others.some((q) => hit(b, q)), () => true]
         .reduce((got, ok) => got || mine.at.find((b) => inside(b) && ok(b)), null);
     /* Who keeps a logo. In turn (the two harnesses the page compares Ouroboros with, the frontier, then by pass rate) a
-       logo is drawn only where it reaches neither into the Ouroboros tile or its label nor onto a logo already placed;
-       a harness without a logo is a dot. Dots are drawn last, over the logos, so no harness is hidden under a mark. */
+       logo is drawn only where it reaches neither into the Ouroboros tile or its label, nor onto a logo already placed,
+       nor onto another harness's point; a harness without a logo is a dot. So no mark sits on a logo, and where the
+       harnesses crowd the plot shows dots. Dots are drawn last: one that falls on the Ouroboros tile stays in sight. */
     const logo = new Set(['ouroboros']), discs = [], kept = named ? [tile, named] : [tile];
     const reaches = (c, b) => Math.hypot(Math.max(b.x0 - c.x, 0, c.x - b.x1), Math.max(b.y0 - c.y, 0, c.y - b.y1)) < c.r;
     const turn = (p) => (p.h.id === 'claude-code' || p.h.id === 'codex' ? 0 : frontIds.has(p.h.id) ? 1 : 2);
     pts.filter((p) => p !== me && X.hasBrand(p.h)).sort((a, b) => turn(a) - turn(b) || b.s.p - a.s.p).forEach((p) => {
       const c = { x: fx(p.s.cost), y: fy(p.s.p), r: brandR };
       if (kept.some((b) => reaches(c, b)) || discs.some((q) => Math.hypot(c.x - q.x, c.y - q.y) < c.r + q.r)) return;
+      if (pts.some((q) => q !== p && q !== me && Math.hypot(c.x - fx(q.s.cost), c.y - fy(q.s.p)) < c.r + dotR)) return;
       discs.push(c); logo.add(p.h.id);
     });
     const radius = (p) => (p === me ? ouroSize / 2 : logo.has(p.h.id) ? brandR : dotR);
