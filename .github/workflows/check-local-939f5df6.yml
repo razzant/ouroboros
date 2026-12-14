@@ -1,0 +1,37 @@
+name: Check local model changes at 939f5df6
+on:
+  push:
+    branches: [qa/local-models-939f5df6]
+permissions:
+  contents: read
+jobs:
+  keyless:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    env:
+      OURO_SIZE_RATCHET_BASE_REF: 8dc60e79794ec961f495197ca67aab59712234c0
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 939f5df6c172ff3b59b43516930a4ec59a49f250
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm product tree and base
+        run: |
+          git log -1 --format='%H %T %P'
+          test "$(git rev-parse HEAD)" = 939f5df6c172ff3b59b43516930a4ec59a49f250
+          test "$(git rev-parse HEAD^{tree})" = 41190c02604912ec219bdfdd168a8d625533409e
+          test "$(git rev-parse HEAD^)" = "$OURO_SIZE_RATCHET_BASE_REF"
+          git diff --check HEAD^ HEAD
+      - uses: ./.github/actions/setup-python-env
+      - name: Size relative to the parent
+        run: python -m pytest -o addopts= -q --tb=short -m size_ratchet tests/
+      - name: Documents, module boundaries and generated inventories
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest -o addopts= -q --tb=short tests/test_docs_sync.py tests/test_architecture_facts.py tests/test_generated_inventories.py tests/test_domain_manifest.py tests/test_domain_report.py
+      - name: Local protocol and offline diagnostic with synthetic data
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest -o addopts= -q -rs --tb=short tests/test_local_template_tools.py tests/test_tools_optional_loop.py tests/test_llm_ollama_policy.py tests/test_llm_ollama_load_contract.py tests/test_llm_ollama_composition.py tests/test_legacy_resume_strict_template.py tests/test_context_fit_report_production_inputs.py tests/test_local_tool_parsing.py
