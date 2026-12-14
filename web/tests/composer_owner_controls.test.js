@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { ElementStub } from './chat_dom_fixture.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { CHANGE_RULE } from '../modules/capsule.js';
-import { applyHandle, createEffortRangeControl, snapRange } from '../modules/composer_owner_controls.js';
+import { COMPOSER_ROW_REFIT, applyHandle, createEffortRangeControl, snapRange } from '../modules/composer_owner_controls.js';
 import { hoverWindow, mount, mountPair, sleep, stubDocument } from './composer_controls_fixture.js';
 import { observeContext } from '../modules/context_observation.js';
 
@@ -1342,6 +1342,22 @@ test('a window resize fits the row immediately; destroy cancels a pending frame 
     assert.equal(w.count('resize'), 0, 'no resize listener outlives the controls');
     w.frames[0]();
     assert.equal(m.row.dataset.ownerCompact, undefined, 'a late frame writes nothing');
+});
+
+test('an expanded peer strip leaves the covered capsule fit alone; closing refits in the same turn', () => {
+    const m = mountPair();
+    const line = top => { m.effortEl.getBoundingClientRect = () => ({ top, bottom: top + 32, width: 130 }); };
+    line(40);
+    m.controls.syncState({});
+    assert.equal(m.row.dataset.ownerCompact, 'true');
+    m.row.dataset.peerOpen = 'true';
+    line(0); // hidden by the strip, the capsules no longer tell whether the line wraps
+    m.controls.syncState({});
+    assert.equal(m.row.dataset.ownerCompact, 'true', 'do not fit controls from geometry while covered');
+    delete m.row.dataset.peerOpen;
+    for (const listener of m.row.listeners.get(COMPOSER_ROW_REFIT) || []) listener();
+    assert.equal(m.row.dataset.ownerCompact, undefined, 'no later census or observer frame is required');
+    m.controls.destroy();
 });
 
 test('Main and two projects read and save only their room, including delayed context saves', async () => {

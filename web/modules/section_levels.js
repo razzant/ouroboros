@@ -13,6 +13,7 @@
 import { bindScrollFade } from './scroll_fade.js';
 import { settingsPageFor } from './settings_pages.js';
 import { resetSecretReveals } from './settings_secrets.js';
+import { bindVisitOverlay } from './ui_interactions.js';
 import { setResult } from './ui_primitives.js';
 
 const quoted = (value) => String(value).replace(/["\\]/g, '\\$&');
@@ -30,6 +31,11 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     const layered = new Set();
     let serial = 0;
     const top = () => levels[levels.length - 1] || null;
+    const unsaved = level => level.handle?.unsaved?.();
+    // Main can put the section away, but replacing the guest destroys its active and parked editors alike.
+    const disposeVisit = bindVisitOverlay(pane.ownerDocument, {
+        holdsWork: () => levels.some(unsaved) || [...aside.values()].some(unsaved),
+    });
 
     function pageElement(path) {
         const el = document.createElement('section');
@@ -69,6 +75,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
         const found = settingsPageFor(level.path);
         const body = level.el.querySelector('.settings-page-body');
         const failed = (err) => {
+            if (level.closed) return;
             console.error(`${place}: a page failed to draw`, level.path, err);
             const line = document.createElement('p');
             line.className = 'ui-result';
@@ -76,14 +83,24 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             setResult(line, { text: `This page could not be shown: ${err?.message || err}`, tone: 'danger' });
         };
         if (!found) { failed(new Error('no page serves this address')); return; }
+        const titled = () => {
+            if (level.closed) return;
+            // A page that learns its name while it draws (a skill's form) is named again.
+            level.el.setAttribute('aria-label', title(level.path));
+            if (level === top()) onTitled(level);
+        };
         try {
-            Promise.resolve(found.mount(body, { path: level.path, row, view: level.view || '', ctx })).then((handle) => {
-                if (level.closed) { handle?.unmount?.(); return; }
-                level.handle = handle;
-                // A page that learns its name while it draws (a skill's form) is named again.
-                level.el.setAttribute('aria-label', title(level.path));
-                if (level === top()) onTitled(level);
-            }, failed);
+            const mounted = found.mount(body, { path: level.path, row, view: level.view || '', ctx });
+            if (typeof mounted?.then === 'function') {
+                void mounted.then(handle => {
+                    if (level.closed) { handle?.unmount?.(); return; }
+                    level.handle = handle;
+                    titled();
+                }, failed);
+            } else {
+                level.handle = mounted;
+                void Promise.resolve(mounted?.ready).then(titled, failed);
+            }
         } catch (err) { failed(err); }
     }
 
@@ -96,7 +113,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
     function releaseAside() {
         for (const [path, level] of aside) {
-            if (level.handle?.unsaved?.() || heldByJump(level)) continue;
+            if (unsaved(level) || heldByJump(level)) continue;
             aside.delete(path);
             disposeLevel(level);
         }
@@ -114,7 +131,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
             level.el.hidden = true;
             level.own.hide?.();
         } else level.el.remove();
-        if (level.handle?.unsaved?.() || heldByJump(level)) aside.set(level.path, level);
+        if (unsaved(level) || heldByJump(level)) aside.set(level.path, level);
         else disposeLevel(level);
     }
 
@@ -230,6 +247,7 @@ export function createSectionLevels({ place, pane, layers = null, shown = () => 
     }
 
     function destroy() {
+        disposeVisit();
         for (const id of layered) layers?.remove(id);
         layered.clear();
         for (const level of new Set([...levels, ...aside.values()])) {

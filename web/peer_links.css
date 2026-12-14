@@ -114,3 +114,7 @@ details.ui-disclosure.own-link > .own-body {
 .peer-letter-rest::before { content: "· "; }
 .peer-letter-next { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 .peer-letter-kind { margin: var(--space-1) 0 0; color: var(--text-primary); font-size: var(--type-meta); font-weight: 600; line-height: var(--line-meta); }
+
+/* ---- Circles: the address of an Ouroboros's interface (own_ouroboroses.js originHtml; peer_door.js) ---------------- */
+.own-origin { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.own-origin > .ui-field { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }

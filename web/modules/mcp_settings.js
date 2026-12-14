@@ -1331,13 +1331,12 @@ function mountEditor(container, { path, ctx }, entry) {
     };
     globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
     globalThis.window?.addEventListener('ouro:language-changed', onLanguage);
-    const handle = { unsaved: () => Boolean(view.server && dirty.has(view.server)), unmount() {
+    return { ready: read(), unsaved: () => Boolean(view.server && dirty.has(view.server)), unmount() {
         if (editorView === view) editorView = null;
         resetSecretReveals(container);
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
         globalThis.window?.removeEventListener('ouro:language-changed', onLanguage);
     } };
-    return read().then(() => handle);  // the shell titles the page once the read names the server
 }
 
 const serverOfPage = (id) => heldDrafts.get(id) || mcpServers.find((server) => isServer(server) && pageId(server) === id) || null;

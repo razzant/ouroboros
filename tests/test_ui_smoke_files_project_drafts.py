@@ -2397,6 +2397,84 @@ def test_folder_save_refusal_keeps_the_choice_for_an_explicit_successful_retry(r
     assert _own_refusals(ui, (400,)) == []
 
 
+def _open_guest(room):
+    room.page.goto(f"{room.url.rstrip('/')}/?_ouro_visit=fixture-link&_ouro_guest=1", wait_until="domcontentloaded")
+    room.page.wait_for_selector('#chat-messages[data-history-hydrated="true"]', state="attached")
+
+
+def _guest_new_project(room):
+    if room.touch and not room.page.locator("#primary-sidebar.open").count():
+        room.page.locator("#page-chat [data-mobile-nav-toggle]").click()
+        room.page.locator("#primary-sidebar.open").wait_for()
+    room.page.locator("#nav-projects-add").click()
+    dialog = room.page.locator(".new-project-dialog")
+    room.expect(dialog).to_be_visible()
+    return dialog
+
+
+def _guest_return(room, *, safe):
+    # The SPA consumer, with the same events the presenter sends. The native window is qualified separately.
+    assert room.page.evaluate("""() => {
+        window.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: true } }));
+        const detail = {};
+        const allowed = window.dispatchEvent(new CustomEvent('ouro-peer-can-leave', { cancelable: true, detail }));
+        window.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: false, main: true } }));
+        return [allowed, detail.safe];
+    }""") == [safe, safe]
+    room.expect(room.page.locator("#page-chat.active")).to_be_visible()
+    room.expect(room.page.locator(".new-project-backdrop")).to_be_hidden()
+
+
+def test_guest_main_dismisses_empty_new_project_and_parks_edited_fields(room):
+    _open_guest(room)
+    _guest_new_project(room)
+    _guest_return(room, safe=True)
+    room.expect(room.page.locator(".new-project-backdrop")).to_have_count(0)
+
+    dialog = _guest_new_project(room)
+    dialog.locator("[data-np-name]").fill("Unfinished project")
+    dialog.locator('input[name="np-source"][value="clone"]').check()
+    dialog.locator("[data-np-giturl]").fill("https://example.invalid/fixture.git")
+    _guest_return(room, safe=False)
+    assert room.page.locator('.new-project-dialog[aria-modal="true"]').count() == 0
+    dialog = _guest_new_project(room)
+    room.expect(dialog.locator("[data-np-name]")).to_have_value("Unfinished project")
+    room.expect(dialog.locator('input[name="np-source"][value="clone"]')).to_be_checked()
+    room.expect(dialog.locator("[data-np-giturl]")).to_have_value("https://example.invalid/fixture.git")
+    dialog.locator("[data-np-cancel]").click()
+    _guest_return(room, safe=True)
+
+
+def test_late_guest_project_create_keeps_the_project_but_cannot_take_main(room):
+    _open_guest(room)
+    held = []
+
+    def delay_reply(route):
+        if route.request.method != "POST":
+            route.continue_()
+            return
+        held.append((route, route.fetch()))  # synthetic request to the real project writer, not a fake result
+        room.page.evaluate("window.__guestCreateResponseHeld = true")
+
+    room.page.route(re.compile(r"/api/projects$"), delay_reply)
+    dialog = _guest_new_project(room)
+    dialog.locator("[data-np-name]").fill("Created in the background")
+    dialog.locator("[data-np-create]").click()
+    room.page.wait_for_function("window.__guestCreateResponseHeld === true")
+    room.expect(dialog.locator("[data-np-create]")).to_be_disabled()
+    _guest_return(room, safe=False)
+    assert len(held) == 1
+    route, response = held[0]
+    project = response.json()["project"]
+    with room.page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == "/api/projects"):
+        route.fulfill(response=response)
+    room.expect(room.page.locator(".new-project-backdrop")).to_have_count(0)
+    assert _folder_row(room, project["id"])["no_folder"]["by"] == "owner"
+    room.expect(_row(room, project["id"])).to_have_count(1)
+    room.expect(room.page.locator("#project-panel")).to_be_hidden()
+    assert len(held) == 1
+
+
 def test_new_project_records_the_no_folder_it_shows_and_the_dialog_names_moved_work(room):
     ui = room
     legacy = _created(ui, name="Made by an older client")  # no flag: a room that made no choice

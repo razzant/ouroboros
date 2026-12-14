@@ -102,6 +102,7 @@ async function open(t, path, { values = {}, meta = {}, onScreen = null } = {}) {
     if (onScreen) ctx.onScreen = onScreen;  // the section's fact (section_levels.js): is this page the one on screen
     const container = new NodeStub();
     const handle = await settingsPageFor(path).mount(container, { path, row: '', ctx });
+    await handle?.ready;
     await settle();
     t.after(() => handle?.unmount?.());
     return { ...env, server, ctx, container, opened, asked, handle,

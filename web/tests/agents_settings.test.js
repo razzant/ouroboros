@@ -7,6 +7,8 @@ import test from 'node:test';
 import { APP_SETTINGS_ORIGIN } from '../modules/api_client.js';
 import { forgetSettingRows, readSettings } from '../modules/settings_controls.js';
 import { settingsPageFor } from '../modules/settings_pages.js';
+import { createSectionLevels } from '../modules/section_levels.js';
+import { visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { HAND_WRITTEN, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { agentName, parseAvailableSubagentsSetting, rosterResult } from '../modules/subagents_settings.js';
 import { createAgentModelCatalog } from '../modules/agent_model_catalog.js';
@@ -949,8 +951,41 @@ test('a page that is left keeps its unsaved form for the next opening; Remove as
     assert.deepEqual(fresh.heads(), ['reviewer', 'recheck']);
 });
 
+test('an agent edit protects the guest on its page and when put aside, until Discard', async t => {
+    const { env, server, handle } = await open(t);
+    handle.unmount();
+    const { document } = env;
+    const pane = document.createElement('div');
+    document.body.appendChild(pane);
+    const section = createSectionLevels({ place: 'settings', pane, shown: () => true, ctx: { readSettings } });
+    t.after(() => section.destroy());
+    const path = 'agents/scout';
+    const level = section.open(path);
+    await settle();
+    const field = () => level.el.querySelector('[data-subagent-field="recommended_use"]');
+    assert.equal(visitOverlaysHoldWork(document), false);
+    field().value = 'Keep this on the guest';
+    await field().fire('input', { target: field() });
+    assert.equal(visitOverlaysHoldWork(document), true);
+    section.closeLevels(0);
+    assert.equal(pane.contains(level.el), false);
+    assert.equal(visitOverlaysHoldWork(document), true);
+    assert.equal(section.open(path), level, 'return to the owned editor');
+    section.announce();
+    await settle();
+    assert.equal(words(field()), 'Keep this on the guest');
+    await level.el.querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    assert.equal(words(field()), 'scout notes');
+    assert.equal(visitOverlaysHoldWork(document), false);
+    assert.equal(server.posts.length, 0);
+});
+
 test('a new agent is an unsaved form whose on/off is a field of it; its Save adds it and returns to the list', async (t) => {
     const page = await open(t, 'agents/new');
+    assert.equal(page.handle.unsaved(), false, 'an untouched Add holds no input');
+    await page.shown();
+    assert.equal(page.handle.unsaved(), false, 'a read again keeps the untouched Add untouched');
     const field = (name) => page.container.querySelector(`[data-subagent-field="${name}"]`);
     assert.equal(field('enabled').getAttribute('role'), null, 'a checkbox of the form, not a switch that writes');
     assert.equal(field('enabled').classList.contains('ui-checkbox'), true);
@@ -964,6 +999,7 @@ test('a new agent is an unsaved form whose on/off is a field of it; its Save add
         assert.ok(field(name).getAttribute('aria-describedby').split(' ').includes(row.querySelector('.ui-row-meta').id));
     }
     await page.press(field('enabled'), false);
+    assert.equal(page.handle.unsaved(), true, 'a choice on Add belongs to the draft');
     assert.equal(page.server.posts.length, 0, 'the on/off of an unsaved agent writes nothing');
     const save = page.container.querySelector('[data-editor-save]');
     await save.fire('click', { target: save });
@@ -980,6 +1016,7 @@ test('a new agent is an unsaved form whose on/off is a field of it; its Save add
     assert.deepEqual({ ...added, subagent_id: '' }, { subagent_id: '', recommended_use: '', route: { kind: 'api_model', target_id: 'qwen/qwen3.8-max' }, enabled: false });
     assert.equal(page.server.roster.items.length, 4);
     assert.deepEqual(page.opened, ['agents']);
+    assert.equal(page.handle.unsaved(), false, 'a saved Add no longer holds that choice');
 });
 
 test('a list of 50, switched-off agents included, holds Add and Duplicate, and their one hint says why; at 49 both act', async (t) => {
@@ -1021,6 +1058,12 @@ test('a list of 50, switched-off agents included, holds Add and Duplicate, and t
     await copy.fire('click', { target: copy });
     assert.deepEqual(room.opened, ['agents/new'], 'the 50th agent is a copy away');
     room.handle.unmount();
+    const copied = await open(t, 'agents/new', { env: list.env, server: list.server });
+    assert.equal(copied.handle.unsaved(), true, 'a copy on Add is the owner\'s input before any edit');
+    await copied.container.querySelector('[data-editor-remove]').fire('click', {});
+    await settle();
+    assert.equal(copied.handle.unsaved(), false, 'its Discard lets it go');
+    copied.handle.unmount();
     const fewer = await open(t, 'agents', { env: list.env, server: list.server });
     const free = fewer.container.querySelector('[data-subagent-add]');
     assert.deepEqual([free.disabled, free.getAttribute('aria-disabled'), fewer.container.querySelector('.ui-hint')], [false, null, null]);

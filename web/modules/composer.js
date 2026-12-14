@@ -195,6 +195,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     const plusBtn = byId('plus');
     const fileInput = byId('file-input');
     let destroyed = false, cognitionRead = false;
+    let sending = false;  // a submitted composition stays pending until it settles or onSent takes its receipt
     let ownerControls = null;  // the room's capsules, made below: the Send word asks its Model before then too
     // A Panic attempt (chat_activity.js raises ouro:panic once its frame is sent) ends this page's own
     // work: an ordinary send or retry begun before it stops at its next await and never resumes,
@@ -337,106 +338,109 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             } });
             return;
         }
-        if (sendBtn.disabled) return;  // guard against Enter re-entry during async upload
+        if (sendBtn.disabled || sending) return;
         const generation = panicGeneration, stopped = () => destroyed || generation !== panicGeneration;
         // Submit owns one draft, even if the next draft is made during a save or upload.
         const version = draftVersion, sentEdit = textEdits, revision = savedDraft.revision(), reply = replies.echoRow();
         const staged = replies.frameField(reply?.reply_to || null);
         const files = attachments.snapshot(), hasAttachments = files.length > 0;
         if (!text && !hasAttachments) return;
-        // The model the capsule shows as Send is pressed, before a settings save or upload: the host gives an
-        // original to that model only (another window may move the room's model meanwhile).
-        const shownRecipient = hasAttachments ? ownerControls.model?.shownRoute() || null : null;
-        if (ownerControls.hasPendingSave()) {  // the room's settings land before the next message
-            setSendBusy(true, 'Saving');
-            try { if (!(await ownerControls.pendingSave())) return; } finally { setSendBusy(false); }
-        }
-        // Each await can be crossed by a Panic attempt or the room's end: the submitted message
-        // stops before further sending, and the newer draft made meanwhile stays untouched.
-        if (stopped()) return;
-        // A pick of another model in this window sends this message as new work on it: the frame names the saved
-        // choice and the host assigns the model. The same reading as the Send word (`newWorkFor`), from the Reply this
-        // submit took. Plain words wait when another window moved the room's model meanwhile; a Reply never does,
-        // because the host may give it to its work whatever the pick became.
-        const newWork = ownerControls.model?.newWork;
-        const picked = newWorkFor(text, reply?.reply_to);
-        if (picked?.changed && !picked.quoted) {  // the draft stays, nothing goes on either model
-            newWork.drop();
-            showToast(tr('chat.new_work_changed', NEW_WORK_CHANGED), 'info');
-            return;
-        }
-        let uploadedAttachments = [];
-        if (hasAttachments) {
-            // Upload at Send; offline queuing orphans files.
-            if (ws.ws?.readyState !== WebSocket.OPEN) {
-                showToast('Cannot attach file while offline. Reconnect and try again.', 'error');
+        sending = true;
+        try {
+            // The model the capsule shows as Send is pressed, before a settings save or upload: the host gives an
+            // original to that model only (another window may move the room's model meanwhile).
+            const shownRecipient = hasAttachments ? ownerControls.model?.shownRoute() || null : null;
+            if (ownerControls.hasPendingSave()) {  // the room's settings land before the next message
+                setSendBusy(true, 'Saving');
+                try { if (!(await ownerControls.pendingSave())) return; } finally { setSendBusy(false); }
+            }
+            // Each await can be crossed by a Panic attempt or the room's end: the submitted message
+            // stops before further sending, and the newer draft made meanwhile stays untouched.
+            if (stopped()) return;
+            // A pick of another model in this window sends this message as new work on it: the frame names the saved
+            // choice and the host assigns the model. The same reading as the Send word (`newWorkFor`), from the Reply this
+            // submit took. Plain words wait when another window moved the room's model meanwhile; a Reply never does,
+            // because the host may give it to its work whatever the pick became.
+            const newWork = ownerControls.model?.newWork;
+            const picked = newWorkFor(text, reply?.reply_to);
+            if (picked?.changed && !picked.quoted) {  // the draft stays, nothing goes on either model
+                newWork.drop();
+                showToast(tr('chat.new_work_changed', NEW_WORK_CHANGED), 'info');
                 return;
             }
-            setSendBusy(true, files.length > 1 ? 'Uploading files' : 'Uploading');
-            try {
-                // A Panic attempt or the room's end stops the batch before its next file starts.
-                uploadedAttachments = await attachments.upload(() => !stopped() && ws.ws?.readyState === WebSocket.OPEN, files);
-            } catch (e) {
-                await cleanupUploadedAttachments(e.uploaded || []);
-                if (!stopped()) showToast('Upload error: ' + e.message, 'error');
-                return;  // staged files and their previews remain so the user can retry
-            } finally {
-                setSendBusy(false);
+            let uploadedAttachments = [];
+            if (hasAttachments) {
+                // Upload at Send; offline queuing orphans files.
+                if (ws.ws?.readyState !== WebSocket.OPEN) {
+                    showToast('Cannot attach file while offline. Reconnect and try again.', 'error');
+                    return;
+                }
+                setSendBusy(true, files.length > 1 ? 'Uploading files' : 'Uploading');
+                try {
+                    // A Panic attempt or the room's end stops the batch before its next file starts.
+                    uploadedAttachments = await attachments.upload(() => !stopped() && ws.ws?.readyState === WebSocket.OPEN, files);
+                } catch (e) {
+                    await cleanupUploadedAttachments(e.uploaded || []);
+                    if (!stopped()) showToast('Upload error: ' + e.message, 'error');
+                    return;  // staged files and their previews remain so the user can retry
+                } finally {
+                    setSendBusy(false);
+                }
+                // Model sees file names; /restart stays exact, bubbles use server views.
+                text = composerText(text, uploadedAttachments.map((item) => item.view?.name || item.display_name));
             }
-            // Model sees file names; /restart stays exact, bubbles use server views.
-            text = composerText(text, uploadedAttachments.map((item) => item.view?.name || item.display_name));
-        }
-        if (!text) return;
-        if (stopped()) {
-            await cleanupUploadedAttachments(uploadedAttachments.filter(item => !item.reused));
-            return;
-        }
-        const frame = {
-            type: 'chat',
-            content: text,
-            sender_session_id: chatSessionId,
-            ...(isMain ? {} : { chat_id: chatId }),
-            ...(projectId ? { project_id: projectId } : {}),
-            // Structured metadata rides the frame: model staging and native image blocks.
-            ...(hasAttachments ? { attachments: uploadedAttachments.map(({ filename, display_name, mime }) => ({ filename, display_name, mime })) } : {}),
-            ...staged,
-            ...(picked ? { new_work: picked.token } : {}),
-            ...(shownRecipient ? { attachment_recipient: shownRecipient } : {}),
-            ...clientSurfaceField(),
-        };
-        const requireConnection = hasAttachments;
-        const result = ws.send(frame, requireConnection ? { queue: false } : undefined);
-        if (result?.status !== 'sent' && (requireConnection || result?.status !== 'queued')) {
-            await cleanupUploadedAttachments(uploadedAttachments.filter(item => !item.reused));
-            showToast(requireConnection ? 'Connection lost before send. Reconnect and try again.' : 'Message not sent.', 'error');
-            return;
-        }
-        if (picked) newWork.sent(result.clientMessageId, picked.token);  // the host's word says whether it was spent
-        // Fly from the sent draft, not the one that took its place during an await.
-        const current = !destroyed && version === draftVersion && input.value === draftValue;
-        const draft = current ? draftPlace(input.closest('.chat-field'), input) : null;
-        rememberInput(text);
-        // Keep a staged next composition's own backing. A fork of borrowed words has its own tab
-        // buffer already; the older Send consumes only the revision it originally took.
-        if (current || textEdits !== sentEdit || savedDraft.revision() !== revision) savedDraft.release(revision);
-        if (current) {
-            // The socket or its queue took the frame: the field is free for the next message. What was sent (words, quote,
-            // files, id) waits in its bubble's unconfirmed row (`onSent`), where Send again and Send as new find it.
-            if (hasAttachments) attachments.clear();
-            input.value = '';
-            savedDraft.clearTab();
-            invalidateDraft();
-            replies.clear();
-        } else if (hasAttachments) {
-            // The submitted message went out with the files it snapshotted; the newer draft
-            // keeps the badges the owner left in it. A badge the message just uploaded keeps
-            // exactly its own ref — matched by its staged identity, never by list index, so a
-            // removed or replaced badge cannot take another's — and so survives a reload.
-            attachments.keepUploads(files, uploadedAttachments);
-            keepDraftVersion(true);
-        }
-        syncSendWord();  // the emptied field (a command just sent, too) says what the next press does
-        flySent({ from: draft, row: onSent({ text, frame, reply, result, views: uploadedAttachments.map((item) => item.view) }) });
+            if (!text) return;
+            if (stopped()) {
+                await cleanupUploadedAttachments(uploadedAttachments.filter(item => !item.reused));
+                return;
+            }
+            const frame = {
+                type: 'chat',
+                content: text,
+                sender_session_id: chatSessionId,
+                ...(isMain ? {} : { chat_id: chatId }),
+                ...(projectId ? { project_id: projectId } : {}),
+                // Structured metadata rides the frame: model staging and native image blocks.
+                ...(hasAttachments ? { attachments: uploadedAttachments.map(({ filename, display_name, mime }) => ({ filename, display_name, mime })) } : {}),
+                ...staged,
+                ...(picked ? { new_work: picked.token } : {}),
+                ...(shownRecipient ? { attachment_recipient: shownRecipient } : {}),
+                ...clientSurfaceField(),
+            };
+            const requireConnection = hasAttachments;
+            const result = ws.send(frame, requireConnection ? { queue: false } : undefined);
+            if (result?.status !== 'sent' && (requireConnection || result?.status !== 'queued')) {
+                await cleanupUploadedAttachments(uploadedAttachments.filter(item => !item.reused));
+                showToast(requireConnection ? 'Connection lost before send. Reconnect and try again.' : 'Message not sent.', 'error');
+                return;
+            }
+            if (picked) newWork.sent(result.clientMessageId, picked.token);  // the host's word says whether it was spent
+            // Fly from the sent draft, not the one that took its place during an await.
+            const current = !destroyed && version === draftVersion && input.value === draftValue;
+            const draft = current ? draftPlace(input.closest('.chat-field'), input) : null;
+            rememberInput(text);
+            // Keep a staged next composition's own backing. A fork of borrowed words has its own tab
+            // buffer already; the older Send consumes only the revision it originally took.
+            if (current || textEdits !== sentEdit || savedDraft.revision() !== revision) savedDraft.release(revision);
+            if (current) {
+                // The socket or its queue took the frame: the field is free for the next message. What was sent (words, quote,
+                // files, id) waits in its bubble's unconfirmed row (`onSent`), where Send again and Send as new find it.
+                if (hasAttachments) attachments.clear();
+                input.value = '';
+                savedDraft.clearTab();
+                invalidateDraft();
+                replies.clear();
+            } else if (hasAttachments) {
+                // The submitted message went out with the files it snapshotted; the newer draft
+                // keeps the badges the owner left in it. A badge the message just uploaded keeps
+                // exactly its own ref — matched by its staged identity, never by list index, so a
+                // removed or replaced badge cannot take another's — and so survives a reload.
+                attachments.keepUploads(files, uploadedAttachments);
+                keepDraftVersion(true);
+            }
+            syncSendWord();  // the emptied field (a command just sent, too) says what the next press does
+            flySent({ from: draft, row: onSent({ text, frame, reply, result, views: uploadedAttachments.map((item) => item.view) }) });
+        } finally { sending = false; }
     }
 
     // Send mode lives on DOM so CSS and click/Enter share one source.
@@ -624,8 +628,11 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         refuseNewWork(id) { ownerControls.model?.newWork.refused(id); },
         /** The owner gave up that message's unconfirmed copy: the choice it named waits for a message again. */
         releaseNewWork(id) { ownerControls.model?.newWork.released(id); },
-        // Unsendable client-side state: staged File objects or an upload in flight.
-        hasPendingWork: () => attachments.count > 0 || attachments.busy,
+        // A submitted copy is pending independently of the next draft. The room owns unconfirmed receipts after onSent.
+        hasPendingWork: () => sending || attachments.count > 0,
+        // A fresh guest tab can recover ordinary words, but not this tab's staged Reply target or excerpt.
+        hasVolatileDraft: () => Boolean(replies.echoRow()) || ownerControls.model?.hasVolatileChoice()
+            || !savedDraft.survivesReplacement(input.value),
         destroy() {
             destroyed = true;
             handedBack?.disconnect();

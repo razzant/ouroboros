@@ -26,6 +26,8 @@ import { MAC_NAME, THIS_COMPUTER, adoptListing, adoptThisComputer } from '../mod
 
 adoptThisComputer('MacBook Pro');  // the host's name, as /api/state carries it (remote_identity.this_computer_name)
 import { settingsPageFor } from '../modules/settings_pages.js';
+import { createSectionLevels } from '../modules/section_levels.js';
+import { visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { HAND_WRITTEN, HOME_ROWS } from '../modules/settings_rows.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { Stub } from './helpers/settings_dom.js';
@@ -500,6 +502,7 @@ function server(t, { rows = [], status = [], checks = {}, catalogs = {}, disconn
         ask: async (question) => { asked.push(question); return state.answer; } };
     const mount = async (path, into = container) => {
         const handle = await settingsPageFor(path).mount(into, { path, row: '', ctx });
+        await handle?.ready;
         globalThis.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path } });
         await settle();
         return handle;
@@ -583,6 +586,38 @@ test('Ready is said only for an engine that would take a session: This Mac from 
     assert.equal(wrongUser.chip?.text, 'Takes no sessions');
 });
 
+test('Add computer holds the typed Host even while its suggested hosts are still reading', async t => {
+    const w = server(t);
+    const doc = globalThis.document;
+    let release;
+    const hosts = new Promise(resolve => { release = resolve; });
+    const fetch = globalThis.fetch;
+    globalThis.fetch = (url, init) => String(url) === '/api/engine-connections/ssh-hosts' ? hosts : fetch(url, init);
+    const section = createSectionLevels({ place: 'settings', pane: w.container, shown: () => true, ctx: { readSettings } });
+    t.after(() => section.destroy());
+    const level = section.open('engines/new');
+    section.announce(); // the settings read may draw Add before the host suggestions return
+    await settle();
+    const body = level.el.querySelector('.settings-page-body');
+    const host = body.querySelector('[data-engine-field="ssh_host"]');
+    assert.equal(visitOverlaysHoldWork(doc), false);
+    host.value = 'build-box';
+    await body.fire('input', { target: host });
+    assert.equal(visitOverlaysHoldWork(doc), true);
+    section.closeLevels(0);
+    assert.equal(visitOverlaysHoldWork(doc), true, 'the parked input is still at risk');
+    release(response({ hosts: ['suggestion'] }));
+    await settle();
+    assert.equal(section.open('engines/new'), level);
+    assert.equal(host.value, 'build-box');
+    host.value = '';
+    await body.fire('input', { target: host });
+    section.closeLevels(0);
+    assert.equal(visitOverlaysHoldWork(doc), false);
+    assert.deepEqual(w.posts(), []);
+    assert.deepEqual(contacted(w), []);
+});
+
 test('Add computer: hosts from ~/.ssh/config, Check saves it untrusted and checks it, an old engine is refused, Connect only once trusted', async (t) => {
     const world = server(t, { rows: [], status: [], hosts: ['build-box', 'lab-gpu'],
         checks: { 'build-box': { name: 'build-box', ok: true, engine_version: '5.0.0', deadline: false, store: 'store-bb', target: { user: 'ouroboros', hostname: '10.0.0.7', principal: WHO }, harnesses: ['codex'], model_sources: [] } },
@@ -591,14 +626,21 @@ test('Add computer: hosts from ~/.ssh/config, Check saves it untrusted and check
     const page = await world.mount('engines/new');
     assert.match(world.text('[data-engine-form]'), /This computer must already connect to it over SSH: a host from ~\/\.ssh\/config or user@host\./);
     assert.match(world.find('[data-engine-form]').textContent, /build-box.*lab-gpu/s, 'the suggestions are the config\'s hosts');
+    assert.equal(page.unsaved(), false, 'host suggestions are not input');
     await world.click('[data-engine-add]');
     assert.match(world.text('[data-editor-result]'), /^Not checked\./);
     assert.equal(world.posts().length, 0);
+    await world.type('ssh_host', 'build-box');
+    assert.equal(page.unsaved(), true, 'the host only exists in this form before Check');
+    assert.deepEqual(contacted(world), []);
+    await world.type('ssh_host', '');
+    assert.equal(page.unsaved(), false, 'clearing the host releases the draft');
     await world.type('ssh_host', 'build-box');
     world.state.status = [{ name: 'build-box', observation: { state: 'offline' }, owed_stops: { runs: 0, starts: 0 } }];
     await world.click('[data-engine-add]');
     assert.deepEqual(world.posts()[0][KEY], [{ name: 'build-box', label: 'build-box', ssh_host: 'build-box', trusted: false }],
         'saved untrusted: nothing starts there yet');
+    assert.equal(page.unsaved(), false, 'the checked destination is already saved');
     assert.deepEqual(contacted(world).map((call) => call.path), ['/api/engine-connections/build-box/check']);
     assert.match(world.text('[data-computer-steps]'), /Cannot keep a deadline/);
     assert.match(world.text('[data-computer-steps]'), /Run (`|&#96;)claudexor update(`|&#96;) on build-box, then Check again\./);

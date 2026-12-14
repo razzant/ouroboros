@@ -215,6 +215,10 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_readiness.py" = "D18"
 "ouroboros/launcher_window_chrome.py" = "D18"
 "ouroboros/launcher_page_zoom.py" = "D18"
+"ouroboros/launcher_peer.py" = "D18"  # a linked installation's own UI in this window: checks, lifecycle
+"ouroboros/launcher_peer_mac.py" = "D18"
+"ouroboros/launcher_peer_windows.py" = "D18"
+"ouroboros/launcher_peer_linux.py" = "D18"
 "ouroboros/launcher_context_menu.py" = "D18"
 "ouroboros/standalone_page.py" = "D18"  # a page served before any asset: the builtin theme.js and ui.css inlined
 "ouroboros/desktop_notifications.py" = "D18"
@@ -1730,6 +1734,7 @@ lazy_only = [
   "D18->D14",
   "D18->D16",
   "D18->D17",
+  "D18->D20",
   "D19->D04",
   "D19->D08",
   "D19->D20",

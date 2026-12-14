@@ -31,14 +31,16 @@ def bind_worker_event_queue(queue: Any) -> None:
     _WORKER_WAKE_QUEUE = queue
 
 
-def _emit_worker_link_wake(root: Any, link_id: str = "", *, reconcile_ssh: bool = False) -> bool:
-    """Wake the server to flush a link, check task control or reconcile a holder from its durable record."""
+def _emit_worker_link_wake(root: Any, link_id: str = "", *, reconcile_ssh: bool = False, place_id: str = "") -> bool:
+    """Hand off delivery, task control, holder reconciliation or place invalidation to the serving process."""
     q = _WORKER_WAKE_QUEUE
     if q is None:
         return False
     try:
         event = {"type": "peer_link_wake", "drive_root": str(pathlib.Path(root)), "link_id": str(link_id or "")}
-        if reconcile_ssh:
+        if place_id:
+            event["place_id"] = place_id  # a reread only, no delivery or reconcile
+        elif reconcile_ssh:
             event["reconcile_ssh"] = True
         q.put(event)
         return True

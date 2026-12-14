@@ -11,6 +11,7 @@ import {
 } from '../modules/consciousness_api.js';
 import { initCircles } from '../modules/circles.js';
 import { openPlaceSheet } from '../modules/place_sheet.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { telegramFacts, telegramGroupsHtml } from '../modules/telegram_groups_connect.js';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 
@@ -189,6 +190,30 @@ test('an unreadable Places response is an error; a known empty projection is emp
     assert.deepEqual((await readPlaces()).places, []);
 });
 
+test('only the explicit roster read opts out of letter history and accepts an older core response', async (t) => {
+    const { routes, calls } = setup(t);
+    const peer = { place_id: 'velm', connector: 'ouroboros', label: 'Velm',
+        link: { link_id: 'link-velm', code_check: 'confirmed' } };
+    const oldCore = { places: [{ ...peer, peer_work: { task_id: 'letter-1' }, peer_room: null }], connectors: [] };
+    const litePath = '/api/places?peer_history=0';
+    const answer = (data) => (_url, init) => {
+        assert.equal(init.cache, 'no-store');
+        return { ok: true, json: async () => data };
+    };
+    routes.set('/api/places', answer(oldCore));
+    routes.set(litePath, answer(oldCore));
+    const full = await readPlaces();
+    const options = { peerHistory: false };
+    assert.equal(full.places[0].peerWork.taskId, 'letter-1');
+    assert.deepEqual(await readPlaces({}, options), full, 'older cores can ignore the query');
+
+    routes.set(litePath, answer({ places: [peer], connectors: [] }));
+    const roster = await readPlaces({}, options);
+    assert.deepEqual(roster.places[0].link, full.places[0].link);
+    assert.equal(roster.places[0].peerWork, null);
+    assert.deepEqual(calls, ['/api/places', litePath, litePath]);
+});
+
 test('a failed status body never looks like an absent chooser, while an empty status object may omit it', async (t) => {
     const { routes } = setup(t);
     for (const data of [null, [], { error: 'not JSON' }, { ok: false, error: 'offline' }]) {
@@ -242,6 +267,24 @@ const typeWords = async (sheet, words, description = '') => {
         line.value = description; await sheet.body.fire('input', { target: line });
     }
 };
+
+test('guest Main drops an untouched Add a place but keeps entered words in the same form', async (t) => {
+    const { document } = setup(t);
+    const options = { circle: { id: 'team', name: 'Team' }, read: async () => ({ connectors: [], places: [] }) };
+    const untouched = openConnectPlace(options);
+    assert.equal(visitOverlaysHoldWork(document), false, 'contextual circle selection is not an edit');
+    dismissVisitOverlays(document);
+    assert.equal(untouched.closed, true);
+    const edited = openConnectPlace(options);
+    t.after(() => edited.close());
+    await typeWords(edited, 'Our synthetic team room.', 'A local draft');
+    dismissVisitOverlays(document);
+    assert.equal(edited.closed, false);
+    assert.equal(visitOverlaysHoldWork(document), true);
+    assert.equal(edited.body.querySelector('[data-connect-draft="words"]').value, 'Our synthetic team room.');
+    edited.close();
+    assert.equal(visitOverlaysHoldWork(document), false);
+});
 
 test('Add starts with the words: what the place is and what Ouroboros is for; the source comes after', async (t) => {
     const { document } = setup(t);

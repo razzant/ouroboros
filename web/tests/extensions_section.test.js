@@ -7,12 +7,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createExtensions, extensionsPageOf, installedAnswer, mcpServersAnswer } from '../modules/extensions.js';
-import { refreshStatus } from '../modules/mcp_settings.js';
+import { apiClient } from '../modules/api_client.js';
+import { applyMcpSettings, refreshStatus } from '../modules/mcp_settings.js';
 import { initSettings } from '../modules/settings.js';
 import { homeAnswers, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
+import { bindSecretReveal } from '../modules/settings_secrets.js';
 import { HOME_ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { canLeavePage, capturePagePlace, createPageNavigation } from '../modules/page_navigation.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { settle, world } from './helpers/settings_dom.js';
 
 function memoryStorage(t) {
@@ -422,6 +425,83 @@ for (const draft of [false, true]) for (const wide of [false, true]) {
     });
 }
 
+test('native replacement checks active and parked section editors, and destruction drops the check', async t => {
+    const w = sectionWorld(t, { draft: true });
+    const { document } = w.env;
+    await w.section.open('tools/S', { map: true }); await settle();
+    assert.equal(visitOverlaysHoldWork(document), false);
+    const original = w.bodies.get('tools/S');
+    const field = original.querySelector('[data-draft]');
+    field.value = 'kept words';
+    assert.equal(visitOverlaysHoldWork(document), true, 'active editor holds');
+    await w.settings.open('test-accounts'); await settle();
+    await w.settings.open('tools/T'); await settle();
+    await w.showPage('chat', { map: true }); await settle();
+    assert.equal(w.layers.returnPage(), null, 'no jump is needed to keep the parked edit');
+    dismissVisitOverlays(document);
+    assert.equal(visitOverlaysHoldWork(document), true, 'parked editor still holds on Main');
+    await w.section.open('tools/S', { map: true }); await settle();
+    assert.equal(w.bodies.get('tools/S'), original);
+    assert.equal(field.value, 'kept words');
+    field.value = '';
+    assert.equal(visitOverlaysHoldWork(document), false, 'the mounted handle has become clean');
+    field.value = 'edit before teardown';
+    assert.equal(visitOverlaysHoldWork(document), true);
+    w.section.destroy();
+    assert.ok(w.gone.includes('tools/S'));
+    assert.equal(visitOverlaysHoldWork(document), false);
+});
+
+test('a real MCP editor holds its input before the first settings read settles', async t => {
+    const w = sectionWorld(t, { realTools: true });
+    const { document } = w.env;
+    const settings = { MCP_SERVERS: [{ id: 'deferred', name: 'Deferred server', url: 'https://example.test/mcp' }], _meta: {} };
+    applyMcpSettings(settings); // re-open from the last read, as when visiting another page first
+    const reply = () => ({ ok: true, status: 200, json: async () => settings });
+    let release;
+    const reading = new Promise(resolve => { release = resolve; });
+    w.env.routes.set('/api/settings', () => reading);
+    await w.section.open('tools/deferred', { map: true });
+    const level = () => w.section.page.querySelectorAll('.settings-page').find(el => el.dataset.settingsPage === 'tools/deferred') || null;
+    const input = () => level().querySelector('[data-mcp-field="url"]');
+    const original = level();
+    assert.ok(input(), 'the form is editable while the GET is still pending');
+    assert.equal(visitOverlaysHoldWork(document), false, 'a pending read on its own need not keep the guest');
+    input().value = 'https://typed.example.test/mcp';
+    await input().fire('input');
+    assert.equal(visitOverlaysHoldWork(document), true);
+    w.section.go('installed');
+    await w.showPage('chat', { map: true });
+    assert.equal(level(), null, 'the editor was put aside before re-entry');
+    assert.equal(visitOverlaysHoldWork(document), true, 'the editor still holds work from Main');
+    w.env.routes.set('/api/settings', reply);
+    release(reply());
+    await settle();
+    await w.section.open('tools/deferred', { map: true });
+    await settle();
+    assert.equal(level(), original);
+    assert.equal(input().value ?? input().getAttribute('value'), 'https://typed.example.test/mcp');
+    await level().querySelector('[data-editor-discard]').fire('click');
+    await settle();
+    assert.equal(visitOverlaysHoldWork(document), false);
+    assert.equal(input().value ?? input().getAttribute('value'), 'https://example.test/mcp');
+});
+
+test('the MCP level is titled once the first read provides the name', async t => {
+    const w = sectionWorld(t, { realTools: true });
+    applyMcpSettings({ MCP_SERVERS: [] });
+    let release;
+    const reading = new Promise(resolve => { release = resolve; });
+    w.env.routes.set('/api/settings', () => reading);
+    await w.section.open('tools/newly_read', { map: true });
+    const level = w.section.page.querySelectorAll('.settings-page').find(el => el.dataset.settingsPage === 'tools/newly_read');
+    assert.equal(level.getAttribute('aria-label'), 'MCP server');
+    release({ ok: true, status: 200, json: async () => ({ MCP_SERVERS: [{ id: 'newly_read', name: 'Named after reading' }], _meta: {} }) });
+    await settle();
+    assert.equal(level.getAttribute('aria-label'), 'Named after reading');
+    assert.equal(w.section.page.querySelector('[data-extensions-lead-name]').textContent, 'Named after reading');
+});
+
 test('a pointer origin is captured before the asynchronous leave check, including WebKit event dispatch', async t => {
     const w = sectionWorld(t);
     await w.settings.open('test-voice', { map: true }); await settle();
@@ -623,3 +703,65 @@ for (const wide of [false, true]) {
         assert.equal(w.env.document.activeElement === doorRow, true);
     });
 }
+
+// Native away (read_ahead.js, `ouro-peer-visibility`): the desktop app shows another installation in this window.
+// Both secret-holding pages put their reveals away on that word, as each does when the page itself is left.
+test('native away puts the revealed secrets of Extensions and Settings away, a pending reveal with them', async (t) => {
+    const w = sectionWorld(t);
+    const doc = w.env.document;
+    const away = () => w.env.window.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: true } }));
+
+    // One typed reveal in each page, bound the way each page binds its own (settings_secrets.js).
+    const revealIn = (page, id, options = { saved: () => false }) => {
+        const row = doc.createElement('div');
+        row.className = 'secret-input-row';
+        const input = doc.createElement('input');
+        input.id = id;
+        input.value = `sk-${id}`;
+        const button = doc.createElement('button');
+        row.append(input, button);
+        page.appendChild(row);
+        bindSecretReveal(input, button, options);
+        // The fixture's dataset is not its attributes (dashboard_dom_fixture.js), so mark the input for the
+        // shared reset sweep the way the binder's own attribute would in a browser.
+        input.setAttribute('data-secret-reveal', '1');
+        return { input, button, preview: input.nextElementSibling };
+    };
+    const ext = revealIn(w.section.page, 'ext-away-secret');
+    const home = revealIn(w.settings.page, 'settings-away-secret');
+    await ext.button.fire('click');
+    await home.button.fire('click');
+    assert.equal(ext.preview.hidden, false);
+    assert.equal(ext.preview.textContent, 'sk-ext-away-secret');
+    assert.equal(home.preview.hidden, false);
+
+    away();
+    assert.equal(ext.preview.textContent, '', 'Extensions\' shown value left with the owner');
+    assert.equal(ext.preview.hidden, true);
+    assert.equal(ext.input.hidden, false);
+    assert.equal(home.preview.hidden, true, 'Settings keeps the same word');
+
+    // A pending saved read is put away with the rest: its generation is bumped, so its late answer cannot disclose.
+    let answer;
+    t.mock.method(apiClient, 'revealSettingsSecret', () => new Promise((done) => { answer = done; }));
+    const saved = revealIn(w.section.page, 'ext-away-saved', { saved: () => true, savedSelector: () => ({ key: 'EXT_AWAY_KEY' }) });
+    const pending = saved.button.fire('click');
+    assert.equal(saved.button.getAttribute('aria-busy'), 'true');
+    away();
+    assert.equal(saved.button.getAttribute('aria-busy'), null, 'the reset ends the busy state too');
+    answer({ value: 'sk-ext-away-saved' });
+    await pending;
+    assert.equal(saved.preview.textContent, '', 'a late saved answer cannot restore disclosure');
+    assert.equal(saved.input.hidden, false);
+
+    // Teardown pairs the listener (destroy): after the section ends, the same word leaves a later reveal alone,
+    // while the still-mounted Settings page keeps it.
+    w.section.destroy();
+    await ext.button.fire('click');
+    await home.button.fire('click');
+    assert.equal(ext.preview.hidden, false, 'the reveal opens again');
+    assert.equal(home.preview.hidden, false);
+    away();
+    assert.equal(ext.preview.hidden, false, 'the ended section no longer listens');
+    assert.equal(home.preview.hidden, true, 'the still-mounted Settings page does');
+});

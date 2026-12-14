@@ -1,6 +1,6 @@
 import { fmtInto, tr } from './i18n.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitOverlay } from './ui_interactions.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { shellLayers } from './layers.js';
 
@@ -130,7 +130,7 @@ export function openConfirmDialog({
                 else (held?.isConnected ? held : question).focus({ preventScroll: true });
             }],
         ] : [];
-        const finish = (value) => {
+        const finish = (value, options) => {
             if (settled) return;
             settled = true;
             hostWays.forEach(([type, listener]) => host.removeEventListener(type, listener, true));
@@ -141,7 +141,8 @@ export function openConfirmDialog({
             signal?.removeEventListener?.('abort', cancel);
             layers?.remove(layer);
             under.forEach((node) => { node.inert = false; });  // first: focus returns to no inert control
-            disposeFocus?.();
+            disposeVisit();
+            disposeFocus?.(options);
             disposeContentFade?.();
             try { disposeContent?.(); } catch { /* the dialog closes either way */ }
             backdrop.remove();
@@ -154,6 +155,13 @@ export function openConfirmDialog({
         // this one resolves the same shape a user cancel would ({confirmed:false,
         // value:''} in input mode), never a bare false the docs do not promise.
         const cancel = () => finish(result(false));
+        const field = backdrop.querySelector('[data-confirm-input]'), original = field?.value;
+        // A plain question can be cancelled. A form with edited input, or custom content whose state its caller
+        // owns, cannot be cancelled on the owner's behalf.
+        const holdsWork = () => Boolean(content?.mount || (field && field.value !== original));
+        const disposeVisit = bindVisitOverlay(document, {
+            holdsWork, dismiss: () => { if (!holdsWork()) finish(result(false), { restoreFocus: false }); },
+        });
         backdrop.addEventListener('click', (event) => {
             if (event.target === backdrop || event.target.closest('[data-confirm-cancel]')) {
                 finish(result(false));

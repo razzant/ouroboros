@@ -893,6 +893,9 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
         const service = group && services().find((row) => row.service === group.dataset.signInGroup);
         const editor = service && stateOf(service.service).editor;
         if (!editor) return;
+        const draftOwner = editor.kind === 'clients' ? editor.form : editor;
+        if (draftOwner && event.target.matches('[data-sign-in-field], [data-sign-in-optional], [data-sign-in-editor] input[type="radio"], [data-client-field]'))
+            draftOwner.visitEdited = true;
         const draft = draftOf(group);
         if (editor.kind === 'sign_in' && draft) {
             const shown = editor.shown;
@@ -948,7 +951,7 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
     const chatAsk = ask?.account === null;
     if (current) update(current, !chatAsk);
     if (!current || chatAsk) void refresh();
-    return () => {
+    const dispose = () => {
         if (closed) return;
         closed = true;
         menu?.binding.close();
@@ -960,4 +963,7 @@ export function mountSkillSignIn(container, skillName, { status = null, reload =
         container.removeEventListener('change', onEdit);
         container.removeEventListener('input', onEdit);
     };
+    dispose.holdsGuestWork = () => !closed && [...states.values()].some(({ editor, busy }) =>
+        busy || editor?.kind === 'waiting' || editor?.visitEdited || editor?.form?.visitEdited || editor?.back?.visitEdited);
+    return dispose;
 }

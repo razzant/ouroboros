@@ -12,7 +12,7 @@
  */
 import { fmt } from './i18n.js';
 import { errorWords, setInlineStatus, setResult } from './ui_primitives.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitDialog } from './ui_interactions.js';
 import { showToast } from './toast.js';
 
 // What one look found, as a status sentence (ui.css .ui-status): its tone and its words.
@@ -191,6 +191,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
         q('[data-pf-name]').textContent = project.name || project.id;
         let view = null;      // the last read: what Save compares and what the effects are told from
         let action = '';      // '' until a change is chosen
+        let chosenAction = false;  // The host can preselect a sole option; that is not an edit.
         let settled = false;
         let saving = false;
         let disposeFocus = () => {};
@@ -257,7 +258,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
                 radio.name = 'pf-action';
                 radio.value = name;
                 radio.checked = name === action;
-                radio.addEventListener('change', () => { action = name; setError(null); sync(); });
+                radio.addEventListener('change', () => { action = name; chosenAction = true; setError(null); sync(); });
                 label.append(radio, ` ${CHOICES[name][0]}`);
                 return label;
             }));
@@ -283,7 +284,7 @@ export function openProjectFolderDialog({ apiClient, project }) {
             }
         }
 
-        const finish = (changed) => {
+        const finish = (changed, options) => {
             if (settled) return;
             if (saving && !changed) {
                 showToast(fmt('Save has not been confirmed. Closing does not cancel it. Reopen Working folder to read its current state.'),
@@ -291,10 +292,13 @@ export function openProjectFolderDialog({ apiClient, project }) {
             }
             settled = true;
             browser.dispose();
-            disposeFocus();
+            disposeVisit();
+            disposeFocus(options);
             backdrop.remove();
             resolve(changed);
         };
+        const disposeVisit = bindVisitDialog(document, (options) => finish(false, options),
+            () => saving || (chosenAction && Boolean(action)) || Boolean(browser.selected()));
 
         async function save() {
             const button = q('[data-pf-save]');

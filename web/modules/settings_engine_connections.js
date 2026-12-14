@@ -501,6 +501,8 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     const clearCheck = () => { check = catalog = tested = null; checkedRow = ''; };
     const say = (line) => { said = line; setResult(find('[data-editor-result]'), line || {}); };
     const typed = (key) => String(find(`[data-engine-field="${key}"]`)?.value || '').trim();
+    // Add's Check saves the destination before contacting it; before that, only this form holds the typed host.
+    const unsaved = () => dirty || (adding && Boolean(typed('ssh_host')) && typed('ssh_host') !== stored()?.ssh_host);
     const labelOf = (row = stored()) => row?.label || name;
     const observedStore = (row) => check?.ok && checkedRow === JSON.stringify(row) ? check.store
         : status?.observation?.state === 'connected' ? status.observation.store : '';
@@ -1173,7 +1175,7 @@ export function mountEnginePage(container, { path, ctx = {}, left = () => {}, ap
     container.innerHTML = `<p class="settings-page-lead">${adding ? 'Reading…' : 'Reading the computer…'}</p>`;
     // Add computer offers ~/.ssh/config's hosts from its first paint; a failed read offers none, and typing still works.
     const ready = adding ? readHosts().then(() => reload()) : reload();
-    return { ready, unsaved: () => dirty, unmount() {
+    return { ready, unsaved, unmount() {
         gone = true;
         unbindChoosers();
         container.removeEventListener('click', onClick);

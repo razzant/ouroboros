@@ -660,6 +660,10 @@ let seed = null;
 let reveal = '';
 const GONE = new Error('The agent is no longer on the list.');
 const LIVE_FLAGS = ['enabled', 'review_eligible', 'rechecks_flags'];
+function showText(line, text, value = line) {
+    if (line) line.hidden = !text;
+    if (value) value.textContent = text;
+}
 
 /** What a roster write says, in the one wording of every row; a list that changed elsewhere says so. */
 export function rosterResult(outcome) {
@@ -735,6 +739,9 @@ export function createAvailableSubagentsEditor({
         if (shown) scoped.refresh({ harness: event.detail?.harness, list: listView });
     };
     const current = () => state.setting.items.find((row) => row.subagent_id === state.entryId) || null;
+    // A blank Add is a draft to validate but no work to protect: its row is marked until the first edit, and the mark rides
+    // with the form wherever it is carried (a read, a reopening).
+    const holdsDraft = () => Boolean(page?.entry && state.dirty && current() && !current()._uiBlank);
     // In Settings a saved agent's on/off and marks write at once; an unsaved one keeps them as fields of its form.
     const live = (row) => Boolean(page) && row.subagent_id !== state.unsavedId;
     const said = (text) => (page ? namedRows(text, state) : text);
@@ -845,13 +852,9 @@ export function createAvailableSubagentsEditor({
                 statusEl.dataset.tone = status.tone;
             }
             // Every line below the head is patched in place: a Reviewer or row switch never rebuilds the card.
-            const show = (selector, text) => {
-                const node = el.querySelector(selector);
-                if (node) Object.assign(node, { textContent: text, hidden: !text });
-            };
-            show('[data-subagent-status-reason]', rowStatusReason(status));
-            show('[data-subagent-review-exception]', reviewException(row));
-            show('[data-subagent-review-notes]', said(reviewRepeat(row, state, index)));
+            showText(el.querySelector('[data-subagent-status-reason]'), rowStatusReason(status));
+            showText(el.querySelector('[data-subagent-review-exception]'), reviewException(row));
+            showText(el.querySelector('[data-subagent-review-notes]'), said(reviewRepeat(row, state, index)));
             const delivery = el.querySelector('[data-subagent-delivery-field]');
             if (delivery) delivery.hidden = row.review_eligible !== true;
             const money = el.querySelector('[data-subagent-delivery-cost]');
@@ -866,10 +869,7 @@ export function createAvailableSubagentsEditor({
                 ['[data-subagent-last-task]', rowTaskRun(row, state)],
                 ['[data-subagent-stored]', String(row.route.target_id || '').trim()]]) {
                 const fact = el.querySelector(selector);
-                if (!fact) continue;
-                fact.hidden = !text;
-                const value = fact.querySelector?.('dd');
-                if (value) value.textContent = text;
+                showText(fact, text, fact?.querySelector?.('dd') ?? null);
             }
             const meta = rowMeta(row, state, rowErrs);
             const metaEl = el.querySelector('[data-subagent-meta]');
@@ -879,8 +879,7 @@ export function createAvailableSubagentsEditor({
             if (meta.tone) metaEl.dataset.tone = meta.tone;
             else delete metaEl.dataset.tone;
         });
-        const box = container.querySelector('[data-subagents-validation]');
-        if (box) Object.assign(box, { hidden: !shown.length, textContent: said(shown[0] || '') });
+        showText(container.querySelector('[data-subagents-validation]'), said(shown[0] || ''));
         return shown.length;
     }
 
@@ -893,6 +892,7 @@ export function createAvailableSubagentsEditor({
 
     function markDirty({ structural = false } = {}) {
         state.dirty = true;
+        delete current()?._uiBlank;
         // Text and fixed choices hold their draft; status keeps the same nodes.
         state.signature = structural ? '' : availableSubagentsRenderSignature(state);
         showResult(null);  // an edit starts a new subject: the last result goes
@@ -1137,10 +1137,8 @@ export function createAvailableSubagentsEditor({
             // there, and the form below it keeps its own fields and its caret.
             const lead = container.querySelector('.settings-page-lead');
             if (lead && current()) lead.innerHTML = identityPartsHtml(rowIdentity(current(), state).parts);
-            const readEl = container.querySelector('[data-subagents-read-problem]');
-            if (readEl) Object.assign(readEl, { textContent: readProblem, hidden: !readProblem });
-            const diagEl = container.querySelector('[data-subagents-diagnostics]');
-            if (diagEl) Object.assign(diagEl, { textContent: diagnostics.join(' · '), hidden: !diagnostics.length });
+            showText(container.querySelector('[data-subagents-read-problem]'), readProblem);
+            showText(container.querySelector('[data-subagents-diagnostics]'), diagnostics.join(' · '));
             renderValidation();
             return true;
         }
@@ -1257,7 +1255,7 @@ export function createAvailableSubagentsEditor({
     function openEntry(draft) {
         const items = state.setting.items;
         if (page.entry === 'new') {
-            const { subagent_id: _id, _uiKey: _key, ...form } = seed || draft || { recommended_use: '', route: { kind: ROUTE_KIND_API_MODEL, target_id: '' } };
+            const { subagent_id: _id, _uiKey: _key, ...form } = seed || draft || { recommended_use: '', route: { kind: ROUTE_KIND_API_MODEL, target_id: '' }, _uiBlank: true };
             seed = null;
             items.push({ ...form, ...mintRowKeys() });
             Object.assign(state, { entryId: items.at(-1).subagent_id, unsavedId: items.at(-1).subagent_id, dirty: true });
@@ -1394,7 +1392,7 @@ export function createAvailableSubagentsEditor({
 
     function destroy() {
         // An agent page that is left keeps its unsaved form for the next opening; a clean one keeps nothing.
-        if (page?.entry) { if (state.dirty && current()) DRAFTS.set(page.entry, current()); else DRAFTS.delete(page.entry); }
+        if (page?.entry) { if (holdsDraft()) DRAFTS.set(page.entry, current()); else DRAFTS.delete(page.entry); }
         Object.assign(state, { destroyed: true, previewGeneration: state.previewGeneration + 1 });
         disposeCatalogWatch?.();
         scoped.reset();
@@ -1465,6 +1463,7 @@ export function createAvailableSubagentsEditor({
         get assignmentsRead() { return state.assignmentsRead; },
         get seats() { return new Map(state.setting.items.map((row) => [row.subagent_id, startSeat(canonicalRow(row), state.computers, state.savedPins?.get(row.subagent_id))])); },  // Setup's Summary: each row's seat as Start saves it
         discardDraft() { state.dirty = false; state.signature = ''; },  // the next read of the saved roster replaces every row
+        holdsDraft,
         get loaded() { return state.loaded; },
         get destroyed() { return state.destroyed; },
         get dirty() { return state.dirty; },
@@ -1587,7 +1586,7 @@ function mountAgents(container, { path, view = '', ctx }) {
     // with is not a change.
     const accountCatalog = watchAccountModelCatalog(() => { if (shown()) editor.refreshCatalogs({ descriptors: Boolean(entry), accounts: true }); });
     void reload();
-    return { unmount() {
+    return { unsaved: editor.holdsDraft, unmount() {
         globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
         accountCatalog?.dispose();
         offRead(); unbindRechecks(); fold?.dispose(); editor.destroy();

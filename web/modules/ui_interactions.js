@@ -7,6 +7,25 @@ import { bindScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
 // A closed menu's picture shrinks a little toward where it grew from as it fades (ui.css ui-popup-in, reversed).
 const POPUP_LEAVES = [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(0.96)' }];
 
+// Native guest Main is a navigation, not a press on the overlay. Only its owner can dismiss it or say its
+// remaining input would be lost on replacement. The same disposal that ends the overlay removes its entry.
+const visitOverlays = new WeakMap();
+export function bindVisitOverlay(doc, overlay) {
+    if (!visitOverlays.has(doc)) visitOverlays.set(doc, new Set());
+    const entries = visitOverlays.get(doc);
+    entries.add(overlay);
+    return () => entries.delete(overlay);
+}
+/** A dialog's existing close path, without restoring focus to the page being left. */
+export function bindVisitDialog(doc, close, holdsWork = () => false) {
+    return bindVisitOverlay(doc, { holdsWork, dismiss: () => { if (!holdsWork()) close({ restoreFocus: false }); } });
+}
+export function dismissVisitOverlays(doc = document) {
+    const entries = visitOverlays.get(doc);
+    for (const overlay of [...(entries || [])].reverse()) if (entries.has(overlay)) overlay.dismiss?.();
+}
+export const visitOverlaysHoldWork = (doc = document) => [...(visitOverlays.get(doc) || [])].some(overlay => overlay.holdsWork?.());
+
 function available(element) {
     return element.isConnected && !element.matches(':disabled, [aria-disabled="true"]')
         && !element.closest('[hidden], [inert]') && element.getClientRects().length > 0
@@ -289,6 +308,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
     const items = () => Array.from(menu.querySelectorAll('[role^="menuitem"]')).filter(available);
     const cleanup = () => {
         disposed = true;
+        disposeVisit();
         doc.removeEventListener('pointerdown', onOutside, true);
         menu.removeEventListener('keydown', onKey);
         doc.defaultView.removeEventListener('blur', onBlur);
@@ -355,6 +375,7 @@ export function bindMenu(menu, { anchor, point, onClose, align = 'end', initialF
             }
         },
     });
+    const disposeVisit = bindVisitOverlay(doc, { dismiss: () => close({ reason: 'visit' }) });
     if (initialFocus) items()[0]?.focus();
     // An owner that changed its own anchor places the menu again, from where the anchor stands now.
     const reposition = () => { position.reposition(); openedAt = middle(anchor?.getBoundingClientRect()); };

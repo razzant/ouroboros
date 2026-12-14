@@ -1,4 +1,4 @@
-# The desktop window on a real Windows desktop.
+# Native desktop windows. The usual checks below run on Windows; the peer diagnostic is exact-SHA dispatch only.
 #
 # WHAT A GREEN CHECK HERE SAYS. On a hosted Windows runner, at the display size this
 # job sets and 100 % scale, a real pywebview window asked for more than its screen
@@ -30,23 +30,29 @@
 # them between tags runs this by hand (`gh workflow run desktop-window.yml --ref
 # <branch>` once the default branch carries the file). Only synthetic local data
 # and test evidence are written, on the runner.
-name: Desktop window (Windows)
+name: Desktop window
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      peer_window_sha:
+        description: Run only the peer-window diagnostic on a selected branch at this exact commit SHA (leave blank for the usual Windows checks)
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-window-${{ github.sha }}
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.peer_window_sha != '' && format('peer-window-{0}', github.run_id) || format('desktop-window-{0}', github.sha) }}
   cancel-in-progress: true
 
 jobs:
   native-window:
     name: native window fits its screen (Windows, 100 %)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.peer_window_sha == '' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -84,6 +90,7 @@ jobs:
 
   native-context-report:
     name: Beautiful Context offline window (Windows WebView2)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.peer_window_sha == '' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -128,3 +135,332 @@ jobs:
           name: native-context-report-windows
           path: ${{ runner.temp }}/native-context-report/
           if-no-files-found: error
+
+  # Diagnostic, owner choice №9 (#4920). Each native leg opens the app's own pywebview window over two
+  # installations of this checkout (Home and Velm, linked as owners link them, synthetic data only) and walks
+  # Home → Velm's visible sign-in, link handoff, Files and the native Save panel, and warm/cold return from a project or reader,
+  # through the production door and adapter (scripts/peer_window_pair.py). The hosted Mac leaves Save via Home;
+  # a separate --save-by-person run on a disposable Mac must prove accepted Save. GTK3/WebKitGTK 4.1/Xvfb is not the
+  # built AppImage. The browser leg runs its own pair in Chromium and WebKit and checks size/structure separately.
+  # Dispatch on the reviewed QA merge commit's branch, with its exact tip as peer_window_sha and landing base as parent 1.
+  peer-window:
+    name: Peer window (${{ matrix.surface }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.peer_window_sha != '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.witness == 'browser' && 105 || 65 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-latest, witness: mac, surface: AppKit WKWebView — cancel Save via Home}
+          - {runner: windows-latest, witness: windows, surface: Windows WebView2}
+          - {runner: ubuntu-22.04, witness: linux, surface: Linux GTK3 under Xvfb}
+          - {runner: ubuntu-latest, witness: browser, surface: Chromium and WebKit}
+    defaults:
+      run:
+        shell: bash
+    env:
+      WITNESS: ${{ matrix.witness }}
+      PYTHONUTF8: '1'
+    steps:
+      - name: Require an exact reviewed branch tip
+        env:
+          EXPECTED_SHA: ${{ inputs.peer_window_sha }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" != branch || ! "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ || "$GITHUB_SHA" != "$EXPECTED_SHA" ]]; then
+            echo '::error::Dispatch must select a branch whose tip is the requested full commit SHA.'
+            exit 2
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ matrix.witness == 'browser' && 2 || 1 }}
+          persist-credentials: false
+      - name: Verify checkout before using its actions or scripts
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install native GTK3 / WebKitGTK host libraries (Jammy)
+        if: ${{ matrix.witness == 'linux' }}
+        timeout-minutes: 10
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libgirepository1.0-dev libcairo2-dev libwebkit2gtk-4.1-dev gir1.2-webkit2-4.1 \
+            libgtk-3-bin librsvg2-common glib-networking gsettings-desktop-schemas \
+            bubblewrap xdg-dbus-proxy adwaita-icon-theme xvfb xauth dbus-x11 xdotool imagemagick
+      - uses: ./.github/actions/setup-python-env
+        id: peer_python
+        with:
+          profile: ${{ matrix.witness == 'browser' && 'test' || 'build' }}
+          interpreter: shipped
+          install-project: 'false'
+      - name: Sync the pinned GTK bindings for the shipped interpreter
+        if: ${{ matrix.witness == 'linux' }}
+        timeout-minutes: 10
+        run: uv sync --locked --python "$OUROBOROS_CI_INTERPRETER" --no-install-project --extra desktop --extra linux-desktop --group dev
+      - name: Install isolated Playwright engines
+        id: peer_browsers
+        if: ${{ matrix.witness == 'browser' }}
+        timeout-minutes: 30
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-window-browsers
+        run: python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node chromium webkit
+      - name: Exercise just the selected UI and record producer exits
+        id: exercise
+        timeout-minutes: 30
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-window-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_RUN_UI_SMOKE: '1'
+        run: |
+          private="$RUNNER_TEMP/peer-window-private"
+          mkdir "$private"
+          if [[ "$WITNESS" != browser ]]; then
+            # The script cuts itself off first (840 s) and writes what it saw; safe_test then reaps what is left.
+            # Its child is no longer resolved by this shell: on Windows a bare `python` there can start
+            # the hosted interpreter without the venv's packages (the lookup note in scripts/ci_retry.py),
+            # so name the active venv's absolute interpreter, as ci.yml's safe_test children do.
+            pair_python="$(python -c 'import sys; print(sys.executable)')"
+            command=("$pair_python" -m "scripts.peer_window_$WITNESS" --evidence-dir "$private/$WITNESS" --timeout 840)
+            if [[ "$WITNESS" == mac ]]; then
+              command+=(--cancel-on-home)
+            fi
+            if [[ "$WITNESS" == linux ]]; then
+              command=(dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' env GDK_BACKEND=x11 GTK_USE_PORTAL=0 "${command[@]}")
+            fi
+            rc=0
+            python -I -S scripts/safe_test.py --timeout 960 --evidence-dir "$private/safe-test" -- "${command[@]}" || rc=$?
+            printf '%s\n' "$rc" > "$private/$WITNESS.exit"
+            exit "$rc"
+          fi
+          # The safe launcher preserves the engine selectors but scrubs our custom capture directory.
+          # Supply it as an argument to pytest's isolated Python. Run both engines even after a red.
+          # Run 49209931442 took 125–147 s per engine through the first sign-in. Leave room for projects,
+          # return, reauthentication and the phone. Two 720 s runs fit the step's 30 minutes.
+          result=0
+          for engine in chromium webkit; do
+            mkdir "$private/$engine"
+            rc=0
+            OUROBOROS_UI_BROWSER_ENGINE="$engine" OUROBOROS_EXPECT_BROWSER_ENGINES="$engine" \
+              python -I -S scripts/safe_test.py --timeout 720 --evidence-dir "$private/safe-$engine" -- \
+              python -c 'import os,sys; os.environ["OUROBOROS_PEER_QA_DIR"] = os.path.abspath(sys.argv.pop(1)); import pytest; sys.exit(pytest.console_main())' \
+              "$private/$engine" -o addopts='' -o junit_logging=no -p no:randomly -q -rs --tb=short -m ui_browser \
+              --junitxml="$private/$engine.xml" tests/test_peer_pair_window_browser.py || rc=$?
+            printf '%s\n' "$rc" > "$private/$engine.exit"
+            if (( rc != 0 )); then result=1; fi
+          done
+          exit "$result"
+      - name: Publish only synthetic frames and projected observations
+        id: project_evidence
+        if: ${{ !cancelled() && steps.exercise.outcome != 'skipped' }}
+        timeout-minutes: 2
+        run: |
+          python - <<'PY'
+          import json, os, shutil
+          import xml.etree.ElementTree as xml
+          from pathlib import Path
+
+          root = Path(os.environ['RUNNER_TEMP'])
+          private, public = root / 'peer-window-private', root / 'peer-window-public'
+          public.mkdir()
+          witness = os.environ['WITNESS']
+          from scripts.peer_window_pair import FRAMES, SCHEMA
+
+          native_frames = tuple(f'{frame}.png' for frame in FRAMES)
+          results = []
+          for lane in (('chromium', 'webkit') if witness == 'browser' else (witness,)):
+              exit_file = private / f'{lane}.exit'
+              rc = int(exit_file.read_text()) if exit_file.is_file() else None
+              summary = {'witness': lane, 'process_exit': rc, 'files': []}
+              source = private / lane
+              # tests/test_peer_pair_window_browser.py: both themes at two widths plus sign-in and crowded states.
+              frames = native_frames if witness != 'browser' else tuple(
+                  f'{lane}-{viewport}-{theme}-{room}.png' for viewport in ('desktop', 'phone')
+                  for theme in ('light', 'dark') for room in ('home', 'guest')) + (
+                  f'{lane}-desktop-light-signin.png', f'{lane}-desktop-light-many.png',
+                  f'{lane}-phone-light-waiting-folded.png', f'{lane}-phone-light-waiting-expanded.png')
+              for name in frames + (('failure.png',) if witness != 'browser' else ()):
+                  frame = source / name
+                  if source.is_symlink() or frame.is_symlink() or not frame.is_file():
+                      continue
+                  with frame.open('rb') as stream:
+                      if stream.read(8) != b'\x89PNG\r\n\x1a\n':
+                          continue
+                  shutil.copyfile(frame, public / name)
+                  summary['files'].append(name)
+              summary['missing_frames'] = sorted(set(frames) - set(summary['files']))
+
+              if witness == 'browser':
+                  # Raw JUnit can contain tracebacks, paths and captured output. Keep only case outcomes.
+                  report = private / f'{lane}.xml'
+                  try:
+                      cases = xml.parse(report).findall('.//testcase')
+                  except (OSError, xml.ParseError):
+                      cases = []
+                  suite = xml.Element('testsuite', name=lane)
+                  counts = dict(tests=len(cases), failures=0, errors=0, skipped=0)
+                  for index, case in enumerate(cases, 1):
+                      clean = xml.SubElement(suite, 'testcase', name=f'case-{index}')
+                      for status, count_key in [('failure', 'failures'), ('error', 'errors'), ('skipped', 'skipped')]:
+                          if case.find(status) is not None:
+                              counts[count_key] += 1
+                              xml.SubElement(clean, status)
+                  suite.attrib.update({key: str(value) for key, value in counts.items()})
+                  xml.ElementTree(suite).write(public / f'{lane}.xml', encoding='utf-8', xml_declaration=True)
+                  summary.update(counts)
+                  completed = counts['tests'] == 1 and not any(counts[k] for k in ('failures', 'errors', 'skipped'))
+              else:
+                  # The report lives beside the PNGs but its details and errors can hold ports, link ids and
+                  # absolute paths. Don't copy it: project only fixed names, outcomes and engine versions.
+                  report = source / f'{lane}.json'
+                  try:
+                      facts = json.loads(report.read_text(encoding='utf-8')) if not report.is_symlink() and not source.is_symlink() else {}
+                  except (OSError, ValueError):
+                      facts = {}
+                  facts = facts if isinstance(facts, dict) else {}
+                  rows = [row for row in facts.get('checks') or [] if isinstance(row, dict)]
+                  phases = [row for row in facts.get('phases') or [] if isinstance(row, dict)]
+                  native_facts = facts['facts'] if isinstance(facts.get('facts'), dict) else {}
+                  engine, presses = native_facts.get('engine') or {}, native_facts.get('guest_presses', [])
+                  summary.update(
+                      schema=facts.get('schema'), finished=facts.get('finished') is True, broke_in=facts.get('step'),
+                      guest_presses=[how for how in presses if how in ('posted click', 'page click', 'trusted renderer click', 'X11 pointer click')],
+                      phases=[{'name': str(row.get('name')), 'ok': row.get('ok') is True, 'seconds': row.get('seconds')}
+                              for row in phases],
+                      checks=[{'phase': str(row.get('phase')), 'name': str(row.get('name')), 'ok': row.get('ok')}
+                              for row in rows],
+                      engine={key: value for key, value in engine.items() if isinstance(value, (str, int, float, bool))}
+                      if isinstance(engine, dict) else {})
+                  completed = bool(facts.get('schema') == SCHEMA and facts.get('witness') == lane
+                                   and facts.get('ok') is True and facts.get('finished') is True and rows and phases
+                                   and all(row.get('ok') is True for row in rows + phases)
+                                   and (lane != 'linux' or bool(presses) and all(how == 'X11 pointer click' for how in presses)))
+                  if lane == 'mac':
+                      cancel_mode = native_facts.get('mac_download_mode') == 'cancel-on-home'
+                      summary['download_mode'] = 'cancel-on-home' if cancel_mode else 'not_confirmed'
+                      summary['positive_save'] = 'requires separate --save-by-person run'
+                      completed = completed and cancel_mode and any(row.get('name') == 'download' for row in phases)
+                  summary['native_report_completed'] = completed
+              summary['passed'] = rc == 0 and completed and not summary['missing_frames']
+              results.append(summary)
+
+          (public / 'summary.json').write_text(json.dumps({'sha': os.environ['GITHUB_SHA'], 'results': results}, indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as step:
+              for row in results:
+                  status = 'PASS' if row['passed'] else 'INCOMPLETE OR FAILED'
+                  accounting = f", {row['tests']} cases / {row['skipped']} skipped" if 'tests' in row else ''
+                  if 'checks' in row:
+                      outcomes = [check['ok'] for check in row['checks']]
+                      accounting = (f", {sum(phase['ok'] for phase in row['phases'])}/{len(row['phases'])} phases,"
+                                    f" checks {outcomes.count(True)} passed / {outcomes.count(False)} failed /"
+                                    f" {outcomes.count(None)} not shown here" + ('' if row['finished'] else f", broke in {row['broke_in']}"))
+                  step.write(f"- {row['witness']}: {status}; exit {row['process_exit']}{accounting}; {len(row['files'])} frames\n")
+                  if row['witness'] == 'mac':
+                      step.write(f"  - Download mode: {row['download_mode']}; positive Save {row['positive_save']}.\n")
+          raise SystemExit(0 if all(row['passed'] for row in results) else 1)
+          PY
+      - name: Keep peer-window evidence from each runner
+        if: ${{ !cancelled() && steps.project_evidence.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: peer-window-${{ matrix.witness }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/peer-window-public/
+          if-no-files-found: error
+          retention-days: 7
+      # Reuse the Ubuntu browser runner after evidence upload, even when its UI check or browser setup failed.
+      - name: Check size against the QA commit's first parent
+        if: ${{ !cancelled() && matrix.witness == 'browser' && steps.peer_python.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          base=$(git rev-parse --verify HEAD^1)
+          echo "Size ratchet: $base..$(git rev-parse HEAD)"
+          report="$RUNNER_TEMP/peer-window-size.xml"
+          # safe_test scrubs policy variables, so pass this comparison's base inside its isolated environment.
+          python -I -S scripts/safe_test.py --timeout 1080 --evidence-dir "$RUNNER_TEMP/peer-window-size" -- \
+            env OURO_SIZE_RATCHET_BASE_REF="$base" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest -o addopts='' -q -rs --tb=short -p no:randomly -m size_ratchet --junitxml="$report" \
+            tests/test_{reference_book_budgets,repo_health_smoke,smoke}.py
+          python - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as xml
+
+          cases = xml.parse(sys.argv[1]).findall('.//testcase')
+          if not cases or any(case.find('skipped') is not None for case in cases):
+              raise SystemExit('Size comparison was empty or skipped a check.')
+          PY
+      - name: Check documentation and structural inventories
+        if: ${{ !cancelled() && matrix.witness == 'browser' && steps.peer_python.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          python -I -S scripts/safe_test.py --timeout 480 --evidence-dir "$RUNNER_TEMP/peer-window-structure" -- \
+            python -m pytest -q -rs --tb=short -p no:randomly \
+            tests/test_{docs_sync,domain_manifest,domain_report,architecture_facts,generated_inventories}.py
+      - name: Install the browser lane's digest-pinned Caddy for the separate UI cases
+        id: peer_caddy
+        if: ${{ !cancelled() && matrix.witness == 'browser' && steps.peer_browsers.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          pins=$(python - <<'PY'
+          import re
+          from pathlib import Path
+          import yaml
+
+          browser_lane = yaml.load(Path('.github/workflows/ui-browser.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+          steps = browser_lane['jobs']['ui-shard']['steps']
+          owners = [step for step in steps if step.get('id') == 'install_caddy']
+          if len(owners) != 1:
+              raise SystemExit('Expected one Caddy pin owner in ui-browser.yml.')
+          pins = owners[0]['env']
+          version, digest = pins['CADDY_VERSION'], pins['CADDY_SHA256']
+          if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) or not re.fullmatch(r'[a-f0-9]{64}', digest):
+              raise SystemExit('Invalid Caddy release version or digest in ui-browser.yml.')
+          print(version, digest)
+          PY
+          )
+          read -r version digest <<< "$pins"
+          archive="$RUNNER_TEMP/caddy_${version}_linux_amd64.tar.gz"
+          tool_dir="$RUNNER_TEMP/caddy-$version"
+          curl --fail --location --silent --show-error \
+            "https://github.com/caddyserver/caddy/releases/download/v$version/caddy_${version}_linux_amd64.tar.gz" \
+            --output "$archive"
+          python -c 'import hashlib,sys; p,e=sys.argv[1:]; a=hashlib.sha256(open(p,"rb").read()).hexdigest(); raise SystemExit(0 if a == e else f"Caddy digest mismatch: {a} != {e}")' \
+            "$archive" "$digest"
+          mkdir -p "$tool_dir"
+          tar -xzf "$archive" -C "$tool_dir" caddy
+          "$tool_dir/caddy" version | grep -F "v$version "
+          echo "path=$tool_dir/caddy" >> "$GITHUB_OUTPUT"
+      - name: Check peer sign-in, socket-scoped addresses and guest re-entry
+        if: ${{ !cancelled() && steps.peer_caddy.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/peer-window-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          SEPARATE_UI_CADDY: ${{ steps.peer_caddy.outputs.path }}
+        run: |
+          private="$RUNNER_TEMP/peer-window-separate-ui"
+          mkdir "$private"
+          # The project-draft fixture couples engine, viewport and theme in its node ID.
+          selectors=(
+            tests/test_client_views_browser.py::test_selected_sign_in_leaves_one_press_back_for_a_peer_visit{"[selected-chromium]","[selected-webkit]","[builtin-recovery-chromium]","[builtin-recovery-webkit]"}
+            tests/test_separate_ui_browser.py::test_separate_ui_circles_saves_an_address_under_the_current_socket_profile{"[chromium]","[webkit]"}
+            tests/test_separate_ui_browser.py::test_separate_ui_preserves_peer_visit_on_its_first_gate_401{"[chromium]","[webkit]"}
+            tests/test_ui_smoke_files_project_drafts.py::test_guest_main_dismisses_empty_new_project_and_parks_edited_fields{"[chromium-1280-dark]","[webkit-390-light-touch]"}
+            tests/test_ui_smoke_files_project_drafts.py::test_late_guest_project_create_keeps_the_project_but_cannot_take_main{"[chromium-1280-dark]","[webkit-390-light-touch]"}
+          )
+          # 480 s cut off the last cases and their report on run 49209931442. Name each case as it runs.
+          python -I -S scripts/safe_test.py --timeout 1440 --evidence-dir "$private/safe-test" -- \
+            env SEPARATE_UI_CADDY="$SEPARATE_UI_CADDY" python -m pytest \
+            -o addopts='' -o junit_logging=no -p no:randomly -v -rs --tb=short -m ui_browser --junitxml="$private/cases.xml" \
+            "${selectors[@]}"
+          python - "$private/cases.xml" "${selectors[@]}" <<'PY'
+          import sys
+          import xml.etree.ElementTree as xml
+
+          cases = xml.parse(sys.argv[1]).findall('.//testcase')
+          expected = sorted(node.rsplit('::', 1)[-1] for node in sys.argv[2:])
+          if len(set(expected)) != 12 or sorted(case.get('name', '') for case in cases) != expected or any(
+              case.find(status) is not None for case in cases for status in ('failure', 'error', 'skipped')
+          ):
+              raise SystemExit('Expected all 12 named sign-in, address and guest re-entry cases to pass without skips.')
+          PY

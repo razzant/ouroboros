@@ -4,7 +4,8 @@
  *
  * A page module registers its family once, when it is imported: `prefix` is the first part of a Settings path
  * (`agents` serves `agents`, `agents/<id>` and `agents/new`), `title` a string or `(path) => string`, and
- * `mount(container, { path, row, ctx })` renders the body for that path and may return `{ unmount() }`. The shell
+ * `mount(container, { path, row, ctx })` renders the body and may return a handle (`unsaved()`, `unmount()`,
+ * optional `ready` for naming after a read). Return the handle synchronously if the body is already editable. The shell
  * imports the page modules; a path no page serves opens the home with the path's last word searched.
  * `exists(path)` may verify a dynamic address before restoring it from device memory. Without it the registered
  * page and its children are trusted at landing. */

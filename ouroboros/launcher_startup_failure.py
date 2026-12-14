@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
 
 from ouroboros.desktop_renderer import MAIN_FACE, Face
+from ouroboros.launcher_peer import leave_visit
 from ouroboros.platform_layer import git_install_hint, open_path_external
 from ouroboros.standalone_page import window_page
 
@@ -386,7 +387,12 @@ class CrashFuse:
                 if handoff is not None:
                     handoff(active)
                 else:
-                    _show_stopped_document(window, page, active, renderer)
+                    def stopped_document() -> None:
+                        _show_stopped_document(window, page, active, renderer)
+
+                    # Uncover the local window on its native loop. A wedged page cannot delay this face.
+                    if not leave_visit(window, stopped_document, after_visibility=False, terminal=True):
+                        stopped_document()
             except Exception:
                 log.warning("The window could not show the crash fuse's page", exc_info=True)
 

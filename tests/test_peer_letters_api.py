@@ -102,7 +102,7 @@ def test_new_work_card_and_switch_preview_share_the_door_veto(tmp_path, monkeypa
     records = SimpleNamespace(places={place.place_id: place}, peer=lambda _: peer)
     caller = {"place_id": place.place_id, "code_confirmed": True}
     monkeypatch.setattr(api, "_places", lambda _: records)
-    monkeypatch.setattr(peer_links, "link_of_place", lambda *_: ("fixture-link", {"code_confirmed_at": "checked"}))
+    monkeypatch.setattr(peer_link_store, "link_of_place", lambda *_: ("fixture-link", {"code_confirmed_at": "checked"}))
     monkeypatch.setattr(place_projection, "switch_state", lambda *_: "unknown")
     controls = {}
     monkeypatch.setattr("supervisor.state.read_state", lambda _: SimpleNamespace(projection=lambda: controls))
@@ -140,7 +140,7 @@ def test_new_work_card_and_switch_preview_share_the_door_veto(tmp_path, monkeypa
     def unreadable_link(*_):
         raise peer_link_store.PeerLinkError("unknown", "fixture registry unavailable")
 
-    monkeypatch.setattr(peer_links, "link_of_place", unreadable_link)
+    monkeypatch.setattr(peer_link_store, "link_of_place", unreadable_link)
     assert place_projection.letters_can_start_work(tmp_path, records=records) is None
 
 

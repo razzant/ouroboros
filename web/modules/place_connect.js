@@ -238,7 +238,6 @@ export function openConnectPlace({ returnFocus = document.activeElement, read = 
     const dialog = sheetShell(escapeHtml(tr('places.add', 'Add a place')),
         circle ? fmt('To {circle}', { circle: circle.name }) : tr('circles.none', 'Not in a circle'), 'place-connect');
     const abort = new AbortController();
-    const sheet = showSheet(dialog, { returnFocus, onClose: () => abort.abort() });
     const view = {
         connectors: null, places: [], circles: null, error: '', status: {}, selected: null, choices: null, busy: false,
         circle: circle ? { id: circle.id, name: circle.name } : null, circleMissing: false, chooseCircle: false,
@@ -251,6 +250,10 @@ export function openConnectPlace({ returnFocus = document.activeElement, read = 
             consentPending: pendingConsent(resumeTelegram?.consentPending),
         },
     };
+    const sheet = showSheet(dialog, { returnFocus, onClose: () => abort.abort(), holdsGuestWork: () =>
+        Boolean(view.words || view.description || view.busy || view.tgConnectPending || view.tg.consentPending
+            || (view.circle?.id || '') !== (circle?.id || '') || Object.keys(view.picks).length),
+    });
     const syncDialogMeta = () => {
         const meta = dialog.querySelector('[data-place-meta]');
         if (!meta) return;

@@ -13,6 +13,7 @@ from __future__ import annotations
 import http.client
 import logging
 import sys
+import threading
 from collections.abc import Callable
 from contextlib import nullcontext
 
@@ -23,6 +24,7 @@ from ouroboros.config import (
 )
 from ouroboros.desktop_renderer import Face
 from ouroboros.launcher_appearance import NativeAppearance
+from ouroboros.launcher_peer import guest_is_shown, leave_visit
 from ouroboros.launcher_window_chrome import fit_to_work_area, paint_room
 from ouroboros.server_runtime import apply_runtime_provider_defaults, has_startup_ready_provider
 from ouroboros.settings_integrity import skill_settings
@@ -126,19 +128,18 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
     from webview.menu import Menu, MenuAction
 
     def active() -> bool:
-        return window in webview.windows and webview.active_window() is window
+        return window in webview.windows and webview.active_window() is window and not guest_is_shown(window)
 
-    def open_setup() -> None:
+    def probe_setup(endpoint) -> None:
         try:
-            endpoint = read_endpoint() if window in webview.windows else None
-            if endpoint is None:
-                return
             port, process = endpoint
 
             def still_bound() -> bool:
                 current = read_endpoint()
                 return current is not None and current[0] == port and current[1] is process
 
+            if window not in webview.windows or not still_bound():
+                return
             status = _setup_page_status(port)
             if window not in webview.windows or not still_bound():
                 return
@@ -154,7 +155,7 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
             def reload() -> None:
                 try:
                     if active() and still_bound():
-                        window.load_url(f"http://127.0.0.1:{port}/")
+                        window.load_url(f"http://127.0.0.1:{port}/?_ouro_desktop=1")
                 except Exception:
                     log.warning("Could not reload setup in this window.", exc_info=True)
 
@@ -167,7 +168,7 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
                                  "its main page answers 404 too" if missing_main else "setup lives on its main page")
                         _show_legacy_setup_alert(window, missing_main=missing_main, reload=reload)
                     else:
-                        window.load_url(f"http://127.0.0.1:{port}/onboarding?builtin=1")
+                        window.load_url(f"http://127.0.0.1:{port}/onboarding?builtin=1&_ouro_desktop=1")
                 except Exception:
                     log.warning("Could not open setup in this window.", exc_info=True)
 
@@ -176,6 +177,21 @@ def setup_recovery_menu(window, read_endpoint: _SetupEndpointReader) -> list:
             AppHelper.callAfter(show)
         except Exception:
             log.warning("Could not open setup in this window.", exc_info=True)
+
+    def open_setup() -> None:
+        try:
+            endpoint = read_endpoint() if window in webview.windows else None
+        except Exception:
+            log.warning("Could not read the local setup endpoint.", exc_info=True)
+            endpoint = None
+
+        def after_home() -> None:
+            if endpoint is not None:
+                threading.Thread(target=probe_setup, args=(endpoint,), name="ouroboros-setup-recovery", daemon=True).start()
+
+        # Native Home comes first even if the guest cannot answer or this core lost its endpoint.
+        if not leave_visit(window, after_home, after_visibility=False) and endpoint is not None:
+            probe_setup(endpoint)
 
     return [Menu("Help", [MenuAction("Open built-in setup", open_setup)])]
 
