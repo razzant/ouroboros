@@ -40,7 +40,7 @@ import subprocess
 from typing import Any, Callable, Optional
 
 from . import common as c
-from .store import FAILED, PENDING_SEND
+from .store import EXPIRED, FAILED, PENDING_SEND
 
 PROGRAM = "codex"
 QUEUE_TIMEOUT_SEC = 30
@@ -624,7 +624,8 @@ def _advance(mark: dict, rows: list[dict], offset: int, witness: Any, cut: bool)
                           "took": took, "held": held, "rolled": rolled, **more}
 
 
-def _look_for_take(source: dict, saved: Optional[dict], thread: str, budget: int) -> tuple[Optional[dict], int]:
+def _look_for_take(source: dict, saved: Optional[dict], thread: str, budget: int, *,
+                   forward_only: bool = False) -> tuple[Optional[dict], int]:
     """Resolve only consumption, not attribution. Legacy readers could pass the take, so search backward from
     their cursor as well as forward. A current watcher already checks for takes through its witnessed cursor;
     skip only that covered prefix, carrying its open turn. Keep the legacy backward boundary and the CAS basis."""
@@ -642,8 +643,10 @@ def _look_for_take(source: dict, saved: Optional[dict], thread: str, budget: int
             and mark["file"][:2] == seed["file"][:2]):
         prior = (mark["offset"], mark["file"])
         mark.update(seed)
+    if forward_only and (not mark["file"] or source.get("thread", thread) != thread):
+        return saved, 0  # an ordinary read does not start a legacy search without a witnessed position
     proof = {"thread": thread, "letter_sha256": source["letter_sha256"]}
-    forward, backward, reads = True, bool(mark["before"]), 0
+    forward, backward, reads = True, not forward_only and bool(mark["before"]), 0
     while reads < budget and (forward or backward):
         back = backward and (not forward or reads % 2 == 0)
         reads += 1
@@ -673,12 +676,22 @@ def _look_for_take(source: dict, saved: Optional[dict], thread: str, budget: int
     return (saved if mark == (seed if saved is None else saved) else mark), reads
 
 
+def observe_take(record: dict) -> bool:
+    """An ended watch may have stopped just before the native take. Read one more window for that fact alone."""
+    source = record.get("pre_send_watermark") or {}
+    if record.get("state") != EXPIRED and not (record.get("state") == FAILED and (
+            record.get("status") == c.REPLY_AMBIGUOUS or source.get("closed") in ("turn_aborted", "no_text"))):
+        return False
+    mark, _ = _look_for_take(source, record.get("queue_observation"), record["session_id"], 1, forward_only=True)
+    return (mark or {}).get("took") is True
+
+
 def reconcile_queue(outbox: Any, session_id: str) -> None:
     """On a send only, advance observations of earlier letters. No rollout I/O inside ``Outbox.begin``'s write
     lock. It checks the current holder again, including a send that may have begun since this look. Only the
     separate queue cursor is written: the active reader alone owns its reply cursor and retention."""
     budget = _LOOKS
-    for record in outbox.queue_holders(session_id):
+    for record in outbox.queue_holders(session_id, budget):
         if not budget or record["state"] == PENDING_SEND:
             break
         prior = record["queue_observation"]
@@ -701,7 +714,7 @@ def unproved(record: dict) -> dict:
         key: record[key] for key in ("state", "status", "last_error", *_ANSWER_HISTORY)
         if record.get(key) not in (None, "")},
         "last_error": "an earlier version kept an answer without proving its turn was on this letter alone; "
-                      "no answer or delivery is reported here and nothing was resent"}
+                      "that answer is withheld from this read; nothing is replayed"}
 
 
 def held_detail(record: dict, mine: bool) -> str:

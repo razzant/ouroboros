@@ -50,7 +50,7 @@ CONNECT_SCHEMA = {"type": "object", "required": ["program", "action"], "properti
     "session_id": {"type": "string", "description": "antigravity_sidecar verify only: look up this exact chat."}}}
 
 LIST_DESCRIPTION = ("List the person's local Claude Code, Codex, Cursor and Antigravity chats: id, title, folder, "
-                    "state and whether a message can be sent. Read-only.")
+                    "state and available message routes, not readiness to send now. Read-only.")
 READ_DESCRIPTION = ("Read a chat's last turns (program, session_id) or an earlier send's state and, in the room "
                     "that sent it, its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
 SEND_DESCRIPTION = (
@@ -72,9 +72,9 @@ def _json(raw: bytes) -> dict:
 
 def _answer(result: dict) -> str:
     """A tool's result as the JSON object text the host reads on both dispatch paths (both turn any other value
-    into its ``str``): its status, and ``late_answer`` for a send with a call reference. A result that says nothing
-    was delivered or changed as asked leads with ``ok: false``, the one mark the host reads a failure by, and keeps
-    its status, detail and evidence."""
+    into its ``str``): its status, and ``late_answer`` for a send with a call reference. A failed operation leads
+    with ``ok: false``, the mark the host reads a failure by, while keeping its status and evidence (for example,
+    a taken letter whose reply could not be attributed)."""
     return json.dumps({"ok": False, **result} if failed(result) else result, ensure_ascii=False, default=str)
 
 

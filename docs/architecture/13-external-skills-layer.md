@@ -44,7 +44,7 @@ ClawHub lands atomically by file hash. Direct review precedes `ensure_skill_depe
 
 Composition/`PRODUCER_RESULT_SOURCE_JSON` vs `FULL_RESULT_SOURCE_JSON`: `tools/tool_result.py`, `loop_tool_execution.py`.
 
-`skills/desktop_agents/lib/`: `codex.py` reads state and cursor together. A CLI receipt only confirms queueing; the rollout proves the take, and only the letter's own turn can answer it. `store.py` reserves the thread atomically; bounded take checks outside the lock do not move the reply cursor or renew retention. `notices.py` rechecks deferred pointers.
+`skills/desktop_agents/lib/`: `codex.py` reads state and cursor together. A CLI receipt confirms queueing; rollout proof of a take is separate from an answer. `store.py` reserves the thread atomically; bounded take checks outside the lock never advance the reply cursor or renew retention. The sending room can read for a take after the watch ends without reopening attribution or changing the record. `notices.py` rechecks deferred pointers.
 
 ### Extension import and isolation
 

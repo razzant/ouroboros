@@ -1616,26 +1616,27 @@ def test_an_answer_whose_secrets_cannot_be_masked_stays_owed_and_is_never_kept_o
         looks.append(mark["offset"])
         if mark["offset"] > 10:
             return "running", None, mark
-        return "replied", "the token is hunter2-example", {**mark, "offset": 20}
+        return "replied", "the token is hunter2-example", {**mark, "offset": 20, "took": True}
 
     monkeypatch.setattr(skill.codex, "progress", progress)
     monkeypatch.setattr(skill.codex, "read", lambda session_id, last_n: {"turns": []})
     masker.fails = True
     kept = service._check(service.outbox.get(letter), carrier="watcher")
     assert (kept["state"], kept["last_error"]) == (store.WAITING, skill.service._UNMASKED)
-    assert kept["pre_send_watermark"] == {"offset": 10}  # the mark stays where the answer can still be found
+    assert kept["pre_send_watermark"] == {"offset": 10, "took": True}  # keep take evidence, not the reply's offset
     assert "reply_text" not in kept and service.outbox.flag.exists()
     again = service._check(service.outbox.get(letter), carrier="watcher")
     assert again["updated_at"] == kept["updated_at"]  # looked at again, nothing rewritten
     seen = service.read(correlation_id=letter, ctx=_ctx())
     assert seen["correlation"]["observed"] == "replied"
+    assert seen["correlation"]["letter_taken"] is True
     assert seen["correlation"]["observed_reply_withheld"] == "its secrets could not be masked"
     assert "hunter2-example" not in json.dumps(seen) + json.dumps(service.outbox.get(letter))
 
     masker.fails = False  # the masker is back: the same look finds the answer again and keeps it masked
     done = service._check(service.outbox.get(letter), carrier="watcher")
     assert (done["state"], done["reply_text"], done["last_error"]) == (store.REPLIED, "the token is [masked]", "")
-    assert done["pre_send_watermark"] == {"offset": 20} and looks == [10, 10, 10, 10]  # it moves with the kept answer
+    assert done["pre_send_watermark"] == {"offset": 20, "took": True} and looks == [10, 10, 10, 10]
 
 
 def test_an_antigravity_read_that_cannot_mask_keeps_its_position_until_a_safe_answer(skill, seam, masker, monkeypatch):
@@ -1766,6 +1767,7 @@ def test_a_letter_is_read_only_in_the_room_that_sent_it(skill, seam, masker, mon
                                            late_report={"report_id": old, "label": "x", "text": ANSWER}, **delivered)
         here = service.read(correlation_id=old, ctx=_ctx("ef567890", chat_id=77, project_id="p1"))
         assert (here["correlation"]["state"], here["correlation"]["status"]) == (store.FAILED, c.REPLY_AMBIGUOUS)
+        assert here["correlation"]["last_error"] and here["correlation"]["last_error"] != stored.get("last_error")
         assert ANSWER not in json.dumps(here) and here["correlation"].keys().isdisjoint(delivered)
         assert service.read(correlation_id=old, ctx=_ctx("main0000"))["correlation"] == {
             "corr_id": old, "state": store.FAILED, "status": c.REPLY_AMBIGUOUS, "created_at": stored["created_at"],
@@ -1850,6 +1852,48 @@ def test_a_deferred_codex_pointer_requires_a_kept_proved_answer_after_restart(sk
     assert restarted.outbox.get(old) == kept  # removing a false notice does not rewrite its historical record
 
 
+@pytest.mark.parametrize("halt", ["panic", "old_run"])
+@pytest.mark.parametrize("when", ["before_due", "during_lookup", "during_last_host_check"])
+def test_a_stopped_watcher_leaves_deferred_pointers_for_the_next_pass(skill, seam, monkeypatch, halt, when):
+    controls, live, posted = _Controls(), threading.Event(), []
+    live.set()
+    service = _service(skill, controls, notify=lambda *args: posted.append(args) or (200, {"ok": True}))
+    corr = _letter(service, skill, return_to={"chat_id": 1})
+    key = f"peer-reply:{corr}"
+    service.outbox.owe_notice(key, -1, return_to={"chat_id": 1}, text="Unproved.", corr_id=corr)
+    due, get, reads = service.outbox.due_notices, service.outbox.get, []
+
+    def stop():
+        if halt == "panic":
+            controls.panic = True
+        else:
+            live.clear()
+
+    if when == "before_due":
+        # End the watch after the underlying pass succeeds, before the notice pass.
+        sync = service.outbox.sync_flag
+        monkeypatch.setattr(service.outbox, "sync_flag", lambda: (sync(), stop()))
+    elif when == "during_lookup":
+        monkeypatch.setattr(service.outbox, "get", lambda ident: (get(ident), stop())[0])
+    else:
+        host_ok = service._host_ok
+
+        def last_host_check():
+            stop()  # a cancelled watcher must recheck after the host's read returns, not before it
+            return host_ok()
+
+        def get_then_stop(ident):
+            record = get(ident)
+            monkeypatch.setattr(service, "_host_ok", last_host_check)
+            return record
+
+        monkeypatch.setattr(service.outbox, "get", get_then_stop)
+    monkeypatch.setattr(service.outbox, "due_notices", lambda: reads.append(1) or due())
+    service.watch_once(live)
+    assert len(reads) == (when != "before_due") and posted == []
+    assert [row["key"] for row in due()] == [key]
+
+
 # -- the watcher: what it reads while idle and what it repairs ----------------------------------------------
 
 def test_the_watchers_reads_use_the_state_index(skill, seam):
@@ -1859,8 +1903,9 @@ def test_the_watchers_reads_use_the_state_index(skill, seam):
         for sql, args in ((store.ACTIVE_SQL, tuple(store.ACTIVE)), (store.PENDING_SQL, (store.PENDING_SEND,))):
             plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args))
             assert "corr_state" in plan, plan
-        for sql in (store.HOLDERS_SQL, store.FIRST_HOLDER_SQL):
-            plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, ("codex", SID)))
+        for sql, args in ((store.HOLDERS_SQL, ("codex", SID, skill.codex._LOOKS)),
+                          (store.FIRST_HOLDER_SQL, ("codex", SID))):
+            plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args))
             assert "SEARCH corr USING INDEX corr_holders" in plan and "TEMP B-TREE" not in plan, plan
     finally:
         conn.close()
@@ -1871,7 +1916,7 @@ def test_queue_observation_never_replaces_the_active_readers_reply_cursor(skill,
     box = service.outbox
     corr = _letter(service, skill, pre_send_watermark={"offset": 10, "path": "example"})
     _waiting(service, skill, corr, transport_status=c.QUEUED_NEXT_TURN)
-    seed = box.queue_holders(SID)[0]
+    seed = box.queue_holders(SID, skill.codex._LOOKS)[0]
     # The watcher makes progress after the send's snapshot but before the queue evidence is saved.
     watcher = box.transition(corr, pre_send_watermark={"offset": 40, "path": "example", "turn": {"id": "exact"}})
     box.advance_queue(corr, seed["queue_observation"], {"offset": 25})
@@ -1881,8 +1926,30 @@ def test_queue_observation_never_replaces_the_active_readers_reply_cursor(skill,
     refused = box.begin(check_queue=True, program="codex", session_id=SID)
     assert refused["corr_id"] == corr and "pre_send_watermark" not in refused
     box.advance_queue(corr, {"offset": 25}, {"took": True})
-    assert box.queue_holders(SID) == []
+    assert box.queue_holders(SID, skill.codex._LOOKS) == []
     assert box.begin(check_queue=True, program="codex", session_id=SID)["corr_id"] != corr
+
+
+def test_codex_holder_query_is_bounded_and_begin_still_checks_the_next_holder(skill, seam, monkeypatch):
+    service, cx = _service(skill), skill.codex
+    box = service.outbox
+    # Old versions could queue multiple letters. One send must not materialize all of them to check takes.
+    monkeypatch.setattr(cx, "_LOOKS", 2)
+    letters = [_letter(service, skill) for _ in range(3)]
+    for corr in letters:
+        _waiting(service, skill, corr, transport_status=skill.common.QUEUED_NEXT_TURN)
+    fetched, holders = [], box.queue_holders
+
+    def record_fetch(*args):
+        rows = holders(*args)
+        fetched.extend(row["corr_id"] for row in rows)
+        return rows
+
+    monkeypatch.setattr(box, "queue_holders", record_fetch)
+    monkeypatch.setattr(cx, "_look_for_take", lambda *args: ({"took": True}, 1))
+    cx.reconcile_queue(box, SID)
+    assert fetched == letters[:2]
+    assert box.begin(check_queue=True, program="codex", session_id=SID)["corr_id"] == letters[2]
 
 
 def test_one_pass_of_the_watcher_reads_what_waits_once(skill, seam, monkeypatch):

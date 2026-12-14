@@ -54,6 +54,7 @@ REPLY_PAGE_CHARS = c.MAX_REPLY_CHARS  # one read's share of a kept answer; the a
 LIST_TEXT_CHARS = 12_000  # one listing's sessions, shared by the programs it covers (the host's page is 15,000)
 _REASONS = {"claude_code": claude_code.REASON_CODE}
 _WAITING = (c.DELIVERED_WAITING, c.QUEUED_NEXT_TURN, c.QUEUED_HELD)
+_CODEX_QUEUE_STATES = (c.QUEUED_NEXT_TURN, c.QUEUED_HELD, c.SENT_UNCONFIRMED)
 _DELIVERED = ("ok", c.DELIVERED_REPLIED, *_WAITING)  # unconfirmed is not success, but can carry a no-answer receipt
 _UNMASKED = "the chat answered, but the answer's secrets could not be masked; it is kept out and looked at again"
 _NO_TEXT = ("the chat's turn on this letter ended without any words; nothing stands in for an answer and nothing was "
@@ -62,12 +63,13 @@ _LAST_LOOKS = 8  # the looks the last one, at the watch window's end, may take i
 _ENDED = {  # how a watch that ran out ends, by what its last look saw (the record's ``at_expiry``)
     "unclaimed": "no turn on this letter was seen in the chat before the watch window ended; nothing was resent",
     "started": "the chat's turn on this letter began and gave no final answer before the watch window ended",
+    "taken": "the watch ended without a matched reply; Codex's record confirms the letter was taken",
     "answer_unmasked": "the chat answered, but its secrets could not be masked before the watch window ended",
     "unread": "the watch window ended with no answer seen"}
 
 
 def failed(result: Any) -> bool:
-    """A result that says nothing was delivered or changed as asked (the plugin marks it ``ok: false``)."""
+    """A refusal, unconfirmed send or failed reply (the plugin marks it ``ok: false``)."""
     return isinstance(result, dict) and str(result.get("status") or "") not in _DELIVERED
 
 
@@ -226,10 +228,12 @@ class Service(Notices, Authority):
                 out["earlier"] = {"before": out["earlier"], "next": tool_call(
                     "desktop_agent_read", f"{address}, before={out['earlier']}")}
         if record:
-            if (check_reply is None or check_reply) and record.get("state") == WAITING:
+            mark = {}
+            check = check_reply is None or check_reply
+            if check and record.get("state") == WAITING:
                 try:  # a look only: nothing written, nothing posted
                     seen, reply, mark = self._progress(record)
-                    if program == "codex" and record.get("status") == c.SENT_UNCONFIRMED and not mark.get("took"):
+                    if program == "codex" and record.get("status") == c.SENT_UNCONFIRMED and not _codex_took(record, mark):
                         if seen == "queued_held" or mark.get("closed") == "turn_aborted":
                             out["correlation"]["thread_interrupted"] = True
                         if seen in ("queued", "queued_held", "interrupted"):
@@ -245,6 +249,17 @@ class Service(Notices, Authority):
                         out["correlation"]["observed_reply"] = c.redact(reply)
                     except MaskingFailed:  # never the unmasked words
                         out["correlation"]["observed_reply_withheld"] = "its secrets could not be masked"
+            if _codex_took(record, mark) or (check and program == "codex" and codex.observe_take(record)):
+                correlation = out["correlation"]
+                correlation["letter_taken"] = True
+                if record.get("state") == WAITING and correlation.get("status") in _CODEX_QUEUE_STATES:
+                    correlation["status"] = c.DELIVERED_WAITING
+                    if correlation.get("last_error") == record.get("transport_detail"):
+                        correlation.pop("last_error", None)  # the submission uncertainty has been resolved
+                if correlation.get("observed") in ("queued", "queued_held"):
+                    correlation["observed"] = "taken"  # this cursor may not have reached the take yet
+                if (correlation.get("at_expiry"), correlation.get("last_error")) == ("unclaimed", _ENDED["unclaimed"]):
+                    correlation["last_error"] = "the final watch look did not confirm a take; nothing was resent"
         return out
 
     # -- send ----------------------------------------------------------------------------------------
@@ -338,6 +353,9 @@ class Service(Notices, Authority):
             return _result(c.FAILED, f"{self._halt()} before sending; nothing was sent", corr_id)
         sent = self._transport(program, target, text, corr_id, origin, extra, notices)
         status, detail = sent["status"], sent["detail"]
+        native_id = sent.get("native_message_id")
+        receipt = ({"native_message_id": native_id, "initial_thread_state": target.get("observed", "unknown")}
+                   if native_id else {})
         budget = started + TOOL_TIMEOUT_SEC - _TOOL_MARGIN_SEC - time.monotonic()
         wait = max(0.0, min(float(wait_sec), budget))
         ids = sent.get("ids") or {}
@@ -349,13 +367,13 @@ class Service(Notices, Authority):
             sent_at=now_iso(), transport_status=status, transport_detail=detail,
             last_error="" if status in _WAITING else detail,
             via_hook=bool(sent.get("via_hook")), pre_send_watermark=mark,
-            **({"native_message_id": sent["native_message_id"]} if sent.get("native_message_id") else {}),
+            **({"native_message_id": native_id} if native_id else {}),
             lease=time.time() + wait + 5)
         if recorded is None:  # someone ended the letter meanwhile (a disable, Panic, its work's Stop): say that
             current = self._get(corr_id)
-            return _result(str(current.get("status") or c.FAILED),
-                           str(current.get("last_error") or "the letter's record changed while it was being sent; "
-                               "its outcome is not confirmed and nothing was resent"), corr_id)
+            error = current.get("last_error") or ("the letter's record changed while it was being sent; "
+                                                  "its outcome is not confirmed and nothing was resent")
+            return {**_result(str(current.get("status") or c.FAILED), str(error), corr_id), **receipt}
         if not waiting:
             return _result(status, detail, corr_id)
         deadline = time.monotonic() + wait
@@ -369,12 +387,22 @@ class Service(Notices, Authority):
             current = self._check(current, carrier="inline")
             if current.get("carrier") == "inline" and (current.get("state") == POSTING or (
                     current.get("state") == REPLIED and current.get("delivered_by") == "inline")):
-                return self._answered(current, detail if status in _WAITING else "")  # an answer proves the arrival
+                return {**receipt, **self._answered(current, detail if not receipt and status in _WAITING else "")}
             if current.get("state") != WAITING or current.get("status") == c.QUEUED_HELD:
                 break
         self.outbox.transition(corr_id, states=ACTIVE, by="inline", carrier="watcher", lease=0)
         current = self._get(corr_id)
-        out = _result(str(current.get("status") or status), str(current.get("last_error") or detail), corr_id)
+        status = str(current.get("status") or status)
+        error, took = current.get("last_error"), _codex_took(current)
+        if took and current.get("state") == WAITING and status in _CODEX_QUEUE_STATES:
+            status = c.DELIVERED_WAITING
+            if error == current.get("transport_detail"):
+                error = None
+        if took and status == c.REPLY_AMBIGUOUS and error:
+            error = f"Codex took this letter. {error}"
+        out = {**_result(status, str(error or ("Codex took this letter." if took else detail)), corr_id), **receipt}
+        if took:
+            out["letter_taken"] = True
         if current.get("state") in ACTIVE:
             out["note"] = ("A later answer comes back to this work through the host, if it still reads (else to a "
                            "local reply turn in this room)" if ref else "A later answer is kept for this room")
@@ -390,6 +418,8 @@ class Service(Notices, Authority):
         ``late_answer`` is never null for an answer that is here."""
         corr_id, reply = str(record["corr_id"]), str(record.get("reply_text") or "")
         out = _result(c.DELIVERED_REPLIED, detail, corr_id)
+        if _codex_took(record):
+            out["letter_taken"] = True
         report = record.get("late_report") or (self._report(record, reply) if record.get("call_ref") else None)
         if not report:
             return {**out, **_reply_page(reply, corr_id, 0)}
@@ -650,7 +680,8 @@ class Service(Notices, Authority):
                 text = c.redact(reply or "", limit=None) if state == "replied" else None  # whole: reads cut it
             except MaskingFailed:  # never the unmasked words, whichever side masks (Antigravity masks as it reads):
                 # the answer stays owed from the mark it was found after (one past it would hide it from later looks)
-                state, mark = "unmasked", before
+                state = "unmasked"
+                mark = {**before, "took": True} if record["program"] == "codex" and mark.get("took") is True else before
             except Exception as exc:
                 state, mark, why = "unread", before, str(exc)
             if _over(live):
@@ -666,24 +697,27 @@ class Service(Notices, Authority):
             if mark.get("closed") == "authentication_failed":  # the chat's own sign-in; no other account is tried
                 return settle(state=FAILED, status=c.AUTH_REQUIRED, last_error="the chat could not answer: its own "
                               "sign-in failed; nothing was resent and no other account is used", **moved)
-            detail = ("the chat was interrupted; its log does not confirm it took this letter; no answer attributed"
+            detail = ("the chat was interrupted; this reply check did not confirm a turn on the letter; "
+                      "no answer attributed"
                       if record["program"] == "codex" and not mark.get("took") else
                       "the chat's turn on this letter was interrupted or failed; no later turn is taken as its answer")
             return settle(state=FAILED, status=c.FAILED, **moved,
                           last_error=_NO_TEXT if mark.get("closed") == "no_text" else detail + "; nothing was resent")
         if state == "ambiguous":
             return settle(state=FAILED, status=c.REPLY_AMBIGUOUS, last_error="the chat's answer could not be tied to "
-                          "this letter (a later turn, or an interrupted one); nothing was forwarded", **moved)
+                          "this letter; nothing was forwarded or resent", **moved)
         if state == "lost":
             return step(state=EXPIRED, status=c.FAILED, at_expiry="unclaimed", last_error="the letter left the queue "
                         "undelivered (expired or withdrawn before the chat's next turn)")
         if late and state != "replied":
             at = ("answer_unmasked" if state == "unmasked" else "started" if state in ("running", "held")
                   or mark.get("seen") else "unread" if state == "unread" else "unclaimed")
+            if at == "unclaimed" and _codex_took(record, mark):
+                at = "taken"
             unread = f"; the last look could not read the chat: {why}"[:240] if state == "unread" else ""
             return settle(state=EXPIRED, status=c.FAILED, at_expiry=at, last_error=_ENDED[at] + unread, **moved)
         if state == "unmasked":
-            return record if record.get("last_error") == _UNMASKED else step(last_error=_UNMASKED)
+            return step(last_error=_UNMASKED, **moved) if moved or record.get("last_error") != _UNMASKED else record
         if record.get("last_error") == _UNMASKED or (state not in ("queued", "queued_held") and
                                                       record.get("status") == c.SENT_UNCONFIRMED):
             moved = {**moved, "last_error": ""}  # masked on this look, or the chat showed that it has the letter
@@ -778,6 +812,13 @@ class Service(Notices, Authority):
             self.log(level, message)
         except Exception:  # noqa: BLE001 - logging is best effort here
             pass
+
+
+def _codex_took(record: dict, mark: Optional[dict] = None) -> bool:
+    """Consumption is independent of reply attribution and survives a lagging or unreadable reply cursor."""
+    return record.get("program") == "codex" and any(
+        (position or {}).get("took") is True
+        for position in (mark, record.get("pre_send_watermark"), record.get("queue_observation")))
 
 
 def _result(status: str, detail: str = "", corr_id: str = "") -> dict:

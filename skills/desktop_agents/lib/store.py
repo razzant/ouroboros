@@ -56,7 +56,7 @@ _ROOM_REF = "'corr_id', corr_id, 'return_to', json_extract(data, '$.return_to')"
 _HOLDERS = f"FROM corr WHERE {_CHAT} AND {_HOLD} ORDER BY updated"
 HOLDERS_SQL = (f"SELECT json_object({_ROOM_REF}, 'state', state, 'pre_send_watermark', "
                "json_extract(data, '$.pre_send_watermark'), 'queue_observation', "
-               f"json_extract(data, '$.queue_observation')) {_HOLDERS}")
+               f"json_extract(data, '$.queue_observation')) {_HOLDERS} LIMIT ?")
 FIRST_HOLDER_SQL = f"SELECT json_object({_ROOM_REF}) {_HOLDERS} LIMIT 1"
 
 
@@ -157,9 +157,9 @@ class Outbox:
     def active(self) -> list[dict]:
         return self._rows(ACTIVE_SQL, tuple(ACTIVE))
 
-    def queue_holders(self, session_id: str) -> list[dict]:
-        """Only the remaining possible holders of this Codex thread, without their answers."""
-        return self._rows(HOLDERS_SQL, ("codex", session_id))
+    def queue_holders(self, session_id: str, limit: int) -> list[dict]:
+        """At most this many possible holders of a Codex thread, without their answers."""
+        return self._rows(HOLDERS_SQL, ("codex", session_id, limit))
 
     def advance_queue(self, corr_id: str, prior: Optional[dict], mark: dict) -> None:
         """Compare-and-set only the separate queue observation. Never change the watcher's cursor, the record's

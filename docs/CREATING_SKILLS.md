@@ -3227,8 +3227,8 @@ answer it. A queue receipt does not prove the chat took the letter (`SKILL.md`, 
 Answers return to the sender via the tool or `/late_result`, else stay in its room with a `peer-reply:<ref>`
 pointer. A send may add a Cursor or Antigravity config entry, backing up an existing file and notifying the
 room once (without a local room, only the settings notice goes to Main). Off leaves the entry inert;
-uninstall and Reset wait for `desktop_agent_connect` to remove it. Only the host's `SKILL_OUTSIDE_SETTINGS`
-in `contracts/skill_payload_policy.py` names files to check; no manifest or skill record adds one.
+uninstall and Reset wait for its removal (`desktop_agent_connect` or manual). Only the host's `SKILL_OUTSIDE_SETTINGS`
+in `contracts/skill_payload_policy.py` names files to check.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and

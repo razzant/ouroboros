@@ -65,7 +65,8 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   return or there was no reference, the watcher keeps the answer for reading and tries to leave one
   passive pointer in the same open Project or local Main. The pointer starts no turn and is not mirrored.
   `watched_until` gives the watch window. Its last look can still pick up a reply recorded while Ouroboros
-  was asleep; if no answer is found, the record distinguishes a turn that started from a letter never seen.
+  was asleep. The record says what that look could establish; a take observed after the watch ended does
+  not change its outcome or renew it.
   Until that look, a Cursor chat holding a hook letter takes no new one.
 - **Return address.** A note a chat starts later names the program, its whole session id, the ref and
   hop it answers as its own claim; send back to that exact `session_id` with
@@ -94,9 +95,10 @@ an unconfirmed send may still have arrived, and a partial setup may already have
 | Cursor 3.33+ | `SendMessage` on the same-user agent-host socket, delivered as a queued turn, with no client identity, attach or window. It repeats the chat's saved model choice from its `ListSessions` row as `requestedModel` (only `modelId`, `maxMode`, parameter ids and values), since without one the daemon uses its default and erases that choice. The last saved choice doesn't show unsent picker changes or which key Cursor will use; with none saved, the send says it relies on Cursor's default. A refusal of this user's rights (the system's, HTTP 401/403 or the daemon's own) is `access_refused` and ends the send. Only a socket proven absent (nothing listens there) or an interface the daemon explicitly lacks (a well-formed schema mismatch, `unimplemented`, `invalid_argument` or a bare HTTP 404) uses the next-turn hook, which on Windows (a named pipe there) carries every letter; an inconclusive check of the socket, handshake or chat list stops before sending or changing settings. After submission an inconclusive receipt (including a timeout, throttling, server error or success with no turn id or delivery mode) leaves the original message under observation. It is never sent again. The answer is the turn whose input is exactly our letter under our `messageId` (Cursor's turn id is not used): the latest, or once a later turn displaced it exactly one of the 32 newest indexed turns. It counts only once that turn is known to have completed, and only with its final words (the last assistant message after its last tool call): by its own run record, or for a latest turn without one by the daemon's last outcome, taken only while the chat is idle with nothing running or queued, nothing in the store against it and the turn unchanged around that reading. A failed or interrupted turn ends the letter; an unfinished or unrecorded one is never forwarded | the chat's own store, read-only (its latest turn, then its turn index) |
 | Antigravity | the `antigravity_sidecar` connection (added on first need by default, below) runs `agentapi send-message` once as an agent message, never `--as-user`: through Antigravity's own executable (`ANTIGRAVITY_AGENTAPI_EXE agentapi …`), else the `agentapi` wrapper on PATH or in Antigravity's folder. On Windows a `.cmd`/`.bat` wrapper would re-read the letter as commands: one on PATH gives way to the bundled `agentapi.exe`, a named one is `unsupported`. Only a confirmed receipt naming the exact chat and the whole letter is accepted; any other end after launch is `sent_unconfirmed`, and details carry codes, never the program's output. Only the `agentapi` launch carries this installation's process marker, from the watcher's grant, so Panic ends it; where Panic cannot read the marker (Windows, some macOS processes), it only refuses the next grant and a running launch ends at its own timeout. An update does not restart Antigravity. With the connection on, `status` and `verify` without a `session_id` report `reopen` for an older process or `busy` when the port accepted a connection but did not answer in time. In either case a send or chat-specific check stops there, without changing settings. For `reopen`, follow the advice to refresh the copy with `enable` if needed, then ask the person to reopen Antigravity. For `busy`, check again later without reconnecting. A send goes only to the sidecar launch proven when its chat was chosen. The connection's `verify` with a `session_id` asks that launch, on the watcher's grant and only while the call may still act, whether the chat is a root chat: a proven root returns a `verification_ref` (no metadata), metadata naming a parent, another root or a depth is `not_a_root_chat`, anything else `root_unconfirmed`; a send carrying that reference is refused once Antigravity restarted the sidecar. The letter is ours only as the chat's `system` record of its exact text, and the answer is all the model's finished text after it, up to anyone else's input or, once the chat is idle, the end of the transcript, which is read whole within a bound. An empty chat is `session_not_started` | conversation summaries and transcript |
 
-**Codex delivery.** The CLI receipt confirms queueing only. The send reports the last state seen in complete
-rollout records: busy (wait for the running turn to end), idle (the person may still have to open the
-thread), or unknown. If the last turn was interrupted, the skill refuses a new send (`held_by_recipient`)
+**Codex delivery.** The CLI receipt confirms queueing only. A confirmed send reports `native_message_id` and
+`initial_thread_state`: busy (a turn was running), idle (the person may still have to open the thread), or
+unknown at the check before sending. These facts remain in the result if the letter is taken during the wait.
+If the last turn was interrupted, the skill refuses a new send (`held_by_recipient`)
 as a precaution and reports `queued_held` for a confirmed queue entry. An interruption alone does not
 confirm a send: the observed submission remains `sent_unconfirmed`, with the interruption reported separately.
 
@@ -109,8 +111,12 @@ the position already checked; that check never reopens the search for an answer.
 Only return the final text of a turn started on that letter alone. The rollout must show a matching
 start and end, a queue trigger when given, and the exact input (Desktop `UserMessage` or CLI
 `user_message`). A copy in model history alone is insufficient. Mixed input, missing proof or a gap
-in that turn gives `reply_ambiguous`. Older answers stored without proof are not forwarded, shown or announced;
-their former delivery claims stay in history only.
+in that turn gives `reply_ambiguous`. The send and the sending room's read report `letter_taken: true` when
+the rollout proves the letter was taken, even if no answer can be tied to it. After an ambiguous, interrupted
+or expired watch, an ordinary read in that room checks up to one more rollout window from a confirmed
+position for the take alone: it does not save progress or look for an answer. `check_reply: false` skips this
+check and shows only saved correlation facts. Do not resend the letter. Older attributed answers without proof
+stay in the record's history; this version does not return them as replies or announce them.
 
 Never used: `claude --resume`, `codex exec resume`, `agy /resume`, Cursor's desktop bridge (it clears
 the composer draft), screen control of any app, or writes into the person's repositories. Codex and
