@@ -485,7 +485,9 @@ def test_a_removed_built_in_that_later_turns_on_by_default_is_not_installed_agai
     name = names[0]
     drive = tmp_path / "data"
     (drive / "skills" / "native").mkdir(parents=True)
-    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(tmp_path / "empty"))
+    folder = tmp_path / "empty"
+    folder.mkdir()
+    monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", str(folder))
     _write_marker(drive, state="done")
     write_uninstall_tombstone(drive, name, source="builtin")
 
