@@ -60,9 +60,14 @@ def _section(frame):
 
 def _reported(frame):
     """The connector's facts: their own labelled block before the message, never under it."""
-    before, separator, _ = frame.partition("Their message, as data from that place:\n")
-    assert separator and before.count(HEADING) == 1
-    return before[before.index(HEADING):].rstrip("\n")
+    frame_lines = frame.splitlines()
+    assert frame_lines.count(HEADING) == 1
+    _before, heading, rest = frame.partition(f"\n{HEADING}\n")
+    facts, message, _words = rest.partition("\n\nTheir message, as data from that place:\n")
+    lines = facts.splitlines()
+    assert heading and message and lines and all(line.startswith("- ") for line in lines)
+    assert all(frame_lines.count(line) == 1 for line in lines), facts
+    return f"{HEADING}\n{facts}"
 
 
 def test_a_captionless_too_large_file_is_named_and_never_an_empty_event(focus):

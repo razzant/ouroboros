@@ -1695,9 +1695,9 @@ test('the Models summary keeps provider marks and key warnings on flag-off chat 
     const visionRow = page.container.querySelector('[data-setting-row="models:vision"]');
     assert.equal(inside(visionRow, '[data-row-value]').textContent, 'Local model');
     assert.equal(inside(visionRow, '[data-setting-meta]').getAttribute('data-tone'), null);
-    // Safety follows Main's network route on its account and manual context window: the label is part of that id, never a local lane.
+    // Safety follows Main's network route and pin via Light. The inherited 64K is a setting, not a measured limit.
     assert.equal(inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent,
-        'gpt-main (local) · account studio-01 · 64K window · as Main, via Light');
+        'gpt-main (local) · account studio-01 · 64K window setting · as Main, via Light');
     const safety = await open(t, 'models/role/safety');
     assert.equal(safety.container.querySelector('.settings-page-lead').textContent,
         'Checks selected actions before they run. Empty uses the Light model.');
@@ -2200,19 +2200,19 @@ test('empty roles follow Main for ordinary tier and manual window (never Ultrafa
         [MODEL_CONTEXT_KEY]: { main: 64000 },
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast', consciousness: 'economy' } } });
     const value = (id) => inside(page.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
-    assert.equal(value('models:safety'), 'gpt-main · account studio-01 · Fast · 64K window · as Main, via Light');
-    assert.equal(value('models:light'), 'Main model · Fast · 64K window');
-    assert.equal(value('models:vision'), 'Main model · Fast · 64K window');
-    assert.equal(value('models:consciousness'), 'Main model · Flex · 64K window');
+    assert.equal(value('models:safety'), 'gpt-main · account studio-01 · Fast · 64K window setting · as Main, via Light');
+    assert.equal(value('models:light'), 'Main model · Fast · 64K window setting');
+    assert.equal(value('models:vision'), 'Main model · Fast · 64K window setting');
+    assert.equal(value('models:consciousness'), 'Main model · Flex · 64K window setting');
     // Ultrafast stays on Main and Safety only, never cascading to empty Light/Vision/Consciousness.
     const ultra = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '',
         [MODEL_CONTEXT_KEY]: { main: 64000 },
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'ultrafast' } } });
     const uval = (id) => inside(ultra.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
-    assert.equal(uval('models:safety'), 'gpt-main · account studio-01 · Ultrafast · 64K window · as Main, via Light');
-    assert.equal(uval('models:light'), 'Main model · 64K window');
-    assert.equal(uval('models:consciousness'), 'Main model · 64K window');
-    // Light's own model ends the chain: Light's options, and none of Main's.
+    assert.equal(uval('models:safety'), 'gpt-main · account studio-01 · Ultrafast · 64K window setting · as Main, via Light');
+    assert.equal(uval('models:light'), 'Main model · 64K window setting');
+    assert.equal(uval('models:consciousness'), 'Main model · 64K window setting');
+    // An explicit API Light ends the chain: Safety gets Light's options, and none of Main's.
     const light = await open(t, 'models', { values: { [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' } } });
     const lightValue = inside(light.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]')?.textContent;
     assert.equal(lightValue, 'gpt-light · 64K window · as Light');

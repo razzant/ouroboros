@@ -609,15 +609,19 @@ def resolve_context_fit_route(
 
 
 def _route_key(task: Dict[str, Any]) -> Optional[str]:
-    """The Claudexor route a fit's question asks the engine about (``_context_route``: settings, role, pin and carried
-    account), or None: another route's evidence needs no engine question beside the build."""
+    """The Claudexor route and role declaration the early answer sizes, or None on a lane without this question."""
     try:
-        route = _context_route(task)[0]
-        # The retained dispatch snapshot is not another part of the engine's question.
-        route.pop("_resolved_target", None)
-        return json.dumps(route, sort_keys=True, default=str) if route.get("provider") == "claudexor" else None
+        route, settings = _context_route(task)
+        if route.get("provider") == "claudexor":
+            from ouroboros.response_limits import role_window_declaration
+
+            route.pop("_resolved_target", None)  # the private dispatch snapshot does not identify size
+            route["role_window"] = role_window_declaration(route["model"], route["model_role"],
+                                                          use_local=route["use_local"], settings=settings)
+            return json.dumps(route, sort_keys=True, default=str)
     except Exception:
-        return None
+        pass
+    return None
 
 
 class RouteQuestion:

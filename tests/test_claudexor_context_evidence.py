@@ -580,7 +580,8 @@ def test_a_late_answer_on_another_provider_walks_again_only_where_the_request_sh
                           json.dumps("Assignment. " + "Retained evidence. " * 1_000),
                           memory_view=canonical_view(snap))
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
-    monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
+    monkeypatch.setattr(cf, "_context_route", lambda _task: (
+        {"provider": "claudexor", "model": MODEL, "model_role": "main", "use_local": False}, {}))
     asked, walked, walk = [], [], cf._view_projections
     monkeypatch.setattr(cf, "_view_projections", lambda *a, **kw: walked.append(kw["provider"]) or walk(*a, **kw))
 
@@ -630,7 +631,8 @@ def test_a_cold_required_book_is_checked_against_what_the_late_answer_admits(tmp
                           memory_view=canonical_view(snap), development_required=True, held_note_resume=cold)
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     monkeypatch.setattr(cf, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
-    monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": "claudexor", "model": "fixture"}, {}))
+    monkeypatch.setattr(cf, "_context_route", lambda _task: (
+        {"provider": "claudexor", "model": MODEL, "model_role": "main", "use_local": False}, {}))
     if proven:
         record_observation(tmp_path, "-".join(late), refused=window, basis="provider_stated")
     asked, walked, walk = [], [], cf._view_projections
@@ -818,7 +820,9 @@ def test_only_a_claudexor_route_is_asked_beside_the_build(monkeypatch, provider)
     from ouroboros import context_fit as cf
 
     asked = []
-    monkeypatch.setattr(cf, "_context_route", lambda _task: ({"provider": provider, "model": "m"}, {}))
+    model = MODEL if provider == "claudexor" else "openrouter::fixture/model"
+    monkeypatch.setattr(cf, "_context_route", lambda _task: (
+        {"provider": provider, "model": model, "model_role": "main", "use_local": False}, {}))
     question = cf.RouteQuestion({}, lambda _task, *, allow_fetch: asked.append("early") or ({"model": "m"}, object()))
     assert question.asked.wait(5)
     assert (asked, question.key is None) == ((["early"], False) if provider == "claudexor" else ([], True))
@@ -953,6 +957,214 @@ def test_role_manual_window_above_catalog_is_asserted_not_scope_ack(tmp_path, mo
     catalog["value"] = _catalog()
     _, fallback = resolve_context_fit_route({"model": MODEL, "model_role": "fallback:0"}, allow_fetch=True)
     assert fallback.window_tokens == 900_000 and fallback.source == "user_setting"
+
+
+@pytest.mark.parametrize("role,main_pin,light_pin,main_window,light_window,read,expected,source", [
+    pytest.param("light", "account-a", "account-b", 300_000, 0, "fresh", 300_000, "user_setting", id="smaller-inheritance"),
+    pytest.param("light", "account-a", "account-b", 1_200_000, 700_000, "fresh", 700_000, "user_setting", id="own-setting"),
+    pytest.param("light", "account-a", "account-a", 1_200_000, 0, "fresh", 1_200_000, "user_setting", id="same-pin"),
+    pytest.param("light", "account-a", "account-b", 1_200_000, 0, "stale", 1_200_000, "user_setting", id="stale-catalog"),
+    pytest.param("light", "account-a", "account-b", 1_200_000, 0, "unbound", 1_200_000, "user_setting", id="no-account-identity"),
+    pytest.param("light", "", "account-b", 1_200_000, 0, "fresh", 500_000, "provider_metadata", id="auto-source-pinned-recipient"),
+    pytest.param("light", "", "", 1_200_000, 0, "fresh", 1_200_000, "user_setting", id="two-auto-roles"),
+    pytest.param("light", "account-a", "", 1_200_000, 0, "fresh", 500_000, "provider_metadata", id="auto-recipient-with-catalog"),
+    pytest.param("safety", "account-a", "account-b", 1_200_000, 0, "fresh", 500_000, "provider_metadata", id="safety-via-light"),
+    pytest.param("safety", "account-a", "account-b", 1_200_000, 700_000, "fresh", 700_000, "user_setting", id="safety-borrows-light-window"),
+])
+def test_window_inheritance_compares_confirmed_subscription_profiles(tmp_path, monkeypatch, catalog,
+        role, main_pin, light_pin, main_window, light_window, read, expected, source):
+    from ouroboros import config
+    from ouroboros.context_fit import resolve_context_fit_route
+
+    settings = {"OUROBOROS_MODEL": MODEL,
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": main_pin, "light": light_pin},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": main_window, "light": light_window}}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    profile = light_pin or "account-b"
+    row = catalog["value"] = _catalog(profile, "identity-" + profile if read != "unbound" else "", 500_000)
+    if read == "stale":
+        row["observedAt"] = "2000-01-01T00:00:00Z"
+    route, evidence = resolve_context_fit_route({"model": MODEL, "model_role": role}, allow_fetch=True)
+    assert (evidence.window_tokens, evidence.source) == (expected, source)
+    assert evidence.ts == (row["observedAt"] if source == "provider_metadata" else "")
+    assert route["account_pin"] == light_pin  # Auto/explicit routing remains as configured, also for Safety.
+    assert catalog["calls"] == [("test-source", light_pin or None, "exact-model")]
+    assert not ce.list_owner_acks(tmp_path)
+
+
+def test_light_fitting_and_consolidation_use_the_account_bound_inherited_window(tmp_path, monkeypatch, catalog):
+    from unittest.mock import Mock
+    from ouroboros import config, consolidator, context_fit, memory_fallback, model_slots, reviewer_window
+
+    settings = {"OUROBOROS_MODEL": MODEL,
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": settings.get(key, default))
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+    binding = {"model": MODEL, "use_local": False, "model_account_override": "account-b"}
+    monkeypatch.setattr(consolidator, "_light_dispatch_binding", lambda: binding)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+
+    layout = reviewer_window.resolve_reviewer_window(MODEL, use_local=False, model_role="light")
+    assert (layout.window_tokens, layout.sizing_source, layout.asserted_window_tokens) == (500_000, "provider_metadata", 0)
+    limit = 500_000 - consolidator.LIGHT_ANSWER_CEILING_TOKENS
+    assert memory_fallback._light_fit(binding)[0] == limit
+    for count in (limit, limit + 1):
+        monkeypatch.setattr(context_fit, "estimate_context_prompt_tokens", lambda *_a, **_kw: count)
+        llm = Mock()
+        llm.chat.return_value = ({"content": "summary"}, {"cost": 0.0})
+        text, usage = consolidator._call_consolidation_llm(llm, "whole input", "Light inheritance")
+        if count == limit:
+            assert text == "summary" and llm.chat.call_count == 1
+            assert llm.chat.call_args.kwargs["model_account_override"] == "account-b"
+        else:
+            assert not llm.chat.called and not text
+            error, = usage["_consolidation_errors"]
+            assert error["preflight_only"] and error["input_limit"] == limit
+
+
+def test_settings_previews_the_own_catalog_window_and_output_without_storing_either(tmp_path, monkeypatch, catalog):
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+    from ouroboros.gateway import settings as gateway
+
+    settings = {"OUROBOROS_MODEL": MODEL,
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    monkeypatch.setattr(gateway, "settings_read_view", lambda: (settings, {}))
+    app = Starlette(routes=[Route("/api/settings", gateway.api_settings_get)])
+    app.state.drive_root = tmp_path
+    def preview(**draft):
+        result = TestClient(app).get("/api/settings", params={"response_limit_preview": "1", "model": MODEL,
+                                  "account": "account-b", "role": "light", **draft})
+        assert result.status_code == 200, result.text
+        assert not ce._store_path(tmp_path).exists()
+        return result.json()
+
+    catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+    catalog["value"]["models"][0]["maxOutputTokens"] = 8192
+    saved = preview()
+    assert (saved["window"]["tokens"], saved["window"]["source"], saved["window"]["usable"]) == (500_000, "provider_metadata", 491_808)
+    assert saved["response_limit"]["max_output_tokens"] == 8192 and not saved["window_ack"]
+    assert saved["window_inheritance"] == {"role": "main", "tokens": 1_200_000, "limited_by_account": True}
+    draft = preview(window=1_100_000, window_from="main", window_account="account-a")
+    assert draft["window"] == saved["window"] and draft["window_inheritance"]["tokens"] == 1_100_000
+    own = preview(window=700_000)
+    assert (own["window"]["tokens"], own["window_inheritance"]) == (700_000, None)
+    catalog["value"]["credentialProfileId"] = "account-a"  # an answer for another profile proves neither limit
+    wrong = preview()
+    assert (wrong["window"]["tokens"], wrong["window"]["source"]) == (1_200_000, "user_setting")
+    assert wrong["response_limit"]["max_output_tokens"] == 0 and not wrong["window_ack"]
+    assert all(call == ("test-source", "account-b", "exact-model") for call in catalog["calls"])
+
+
+@pytest.mark.parametrize("confirmed,listed", [(300_000, 500_000), (800_000, 500_000), (800_000, 0)])
+def test_inherited_window_uses_the_account_confirmation_in_fit_review_and_preview(tmp_path, monkeypatch, catalog,
+                                                                                confirmed, listed):
+    from ouroboros import config
+    from ouroboros.context_fit import resolve_context_fit_route
+    from ouroboros.response_limits import response_limit_preview
+    from ouroboros.reviewer_window import resolve_reviewer_window
+
+    settings = {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_LIGHT": "",
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    catalog["value"] = _catalog("account-b", "identity-b", listed)
+    catalog["value"]["models"][0]["contextWindow"] = listed
+    options = {"source_id": "test-source", "credential_profile_id": "account-b", "account_fingerprint": "identity-b"}
+    route = dict(model=MODEL, provider="claudexor", base_url="", use_local=False)
+    ack = ce.record_owner_ack(tmp_path, provider=route["provider"], model=MODEL, options=options, window_tokens=confirmed)
+    _, evidence = resolve_context_fit_route({"model": MODEL, "model_role": "light"}, allow_fetch=True)
+    reviewer = resolve_reviewer_window(MODEL, use_local=False, model_role="light")
+
+    def preview():
+        saved = ce._store_path(tmp_path).read_bytes()
+        result = response_limit_preview(tmp_path, route, account="account-b", role="light", settings=settings)
+        assert ce._store_path(tmp_path).read_bytes() == saved
+        return result
+
+    shown = preview()
+    assert (evidence.window_tokens, evidence.source, evidence.ts) == (confirmed, "owner_ack", ack["ts"])
+    assert (reviewer.window_tokens, reviewer.sizing_source, reviewer.observed_at) == (confirmed, "owner_ack", ack["ts"])
+    assert (shown["window"]["tokens"], shown["window"]["source"], shown["window"]["observed_at"]) == (
+        confirmed, "owner_ack", ack["ts"])
+    assert shown["window_ack"] and shown["window_inheritance"]["limited_by_account"]
+    assert shown["window_route"]["route_fp"] == ack["route_fp"]
+    assert catalog["calls"] == [("test-source", "account-b", "exact-model")] * 4
+    assert ce.revoke_owner_ack(tmp_path, **shown["window_route"])
+    cleared = preview()
+    assert not cleared["window_ack"] and cleared["window"]["tokens"] == (listed or 1_200_000)
+
+
+def test_auto_preview_uses_refusal_only_for_the_catalogs_exact_account(tmp_path, catalog):
+    from ouroboros.context_window import record_observation
+    from ouroboros.response_limits import response_limit_preview
+
+    route = dict(provider="claudexor", model=MODEL, base_url="", use_local=False)
+    catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+    initial = response_limit_preview(tmp_path, route, settings={}, account="")
+    assert initial["window"]["tokens"] == 500_000
+    record_observation(tmp_path, initial["window_route"]["route_fp"], refused=300_000, basis="provider_stated")
+    limited = response_limit_preview(tmp_path, route, settings={}, account="")
+    assert (limited["window"]["tokens"], limited["window"]["source"]) == (300_000, "refusal")
+    catalog["value"]["accountFingerprint"] = "identity-new"
+    assert response_limit_preview(tmp_path, route, settings={}, account="")["window"]["tokens"] == 500_000
+
+
+def test_reviewer_keeps_the_one_settings_read_across_account_and_window_resolution(tmp_path, monkeypatch, catalog):
+    from ouroboros import config, model_slots
+    from ouroboros.llm import LLMClient
+    from ouroboros.reviewer_window import resolve_reviewer_window
+
+    doc = {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_LIGHT": "",
+           "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+           "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    reads = []
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: reads.append(doc) or doc)
+    monkeypatch.setattr(model_slots, "runtime_setting", lambda key, default="": doc.get(key, default))
+    original = LLMClient.claudexor_model_catalog
+    catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+
+    def change_settings_during_catalog(*args, **kwargs):
+        nonlocal doc
+        result = original(*args, **kwargs)
+        doc = {**doc, "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-b", "light": "account-a"}}
+        return result
+
+    monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(change_settings_during_catalog))
+    window = resolve_reviewer_window(MODEL, model_role="light")
+    assert len(reads) == 1 and catalog["calls"] == [("test-source", "account-b", "exact-model")]
+    assert (window.window_tokens, window.sizing_source, window.model_route["credentialProfileId"]) == (
+        500_000, "provider_metadata", "account-b")
+
+
+def test_early_claudexor_fit_does_not_reuse_the_old_inheriting_accounts_window(tmp_path, monkeypatch, catalog):
+    from ouroboros import config, context_fit
+
+    settings = {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_LIGHT": "",
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-b", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+    task = {"model": MODEL, "model_role": "light", "use_local_model": False}
+    question = context_fit.RouteQuestion(task, context_fit.resolve_context_fit_route)
+    assert question.asked.wait(5)
+    _, early = question.peek()
+    assert early.window_tokens == 1_200_000
+    settings["OUROBOROS_MODEL_ACCOUNTS"] = {"main": "account-a", "light": "account-b"}
+    route, current = question(task, allow_fetch=True)
+    assert not question.early
+    assert route["account_pin"] == "account-b" and current.window_tokens == 500_000
+    assert catalog["calls"] == [("test-source", "account-b", "exact-model")] * 2
 
 
 def test_manual_reviewer_sizing_does_not_change_scope_authority(tmp_path, monkeypatch, catalog):

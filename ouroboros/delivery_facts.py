@@ -103,51 +103,55 @@ def show_replaced_answer(prior: Any, was_noted: bool, current: Any, emit_progres
 
 def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any, *,
                   draft: bool = False) -> Any:
-    """Retain an explicit choice and show the facts' displaced answer before it is forgotten. Only the kept answer or
-    the latest whole held response, chosen again by its digest, keeps the proof that its diagrams were checked
-    (``offer_checked``); a literal and a refused call's ``draft`` are new words, also with the same bytes. Words an
-    earlier call wrote keep that call's recorded send on ``request`` (``_drafted_by``): a ``draft``, its offer's author;
-    any other choice by digest, none ({}), since nothing recorded which send wrote them. Only that send repairs them
-    once chosen (``loop._finalize_loop_candidate``, ``mermaid_repair.authoring_route``); without one they are checked
-    and go as written. A literal is this call's own words."""
-    if draft:
-        request["_drafted_by"] = dict((getattr(tools._ctx, "_completion_offered", None) or {}).get("author") or {})
-    elif "answer" not in request:
-        request["_drafted_by"] = {}
-    prior = getattr(tools._ctx, "_delivery_candidate", None)
+    """Select the offer before reading its writer or display proof. A refused draft supplies its own writer even
+    beside an equal kept answer. Only a kept answer or whole held response can already have been checked. A new
+    literal is this call's own words. The kept unshown answer and the refused draft can name their own send
+    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair."""
+    from ouroboros.mermaid_repair import written_by as is_authoring_route
+
+    tool_ctx, literal = tools._ctx, "answer" in request
+    prior = getattr(tool_ctx, "_delivery_candidate", None)
     was_noted = noted(prior)
-    by_hash = prior is not None and request.get("answer_sha256") == prior.content_sha256
-    proof, named = getattr(tools._ctx, "_display_checked", None) or {}, request.get("answer_sha256")
-    again = not draft and "answer" not in request and bool(
-        offer_checked(tools._ctx, prior) if by_hash  # the resolver takes the kept answer before an equal held response
-        else named and named == getattr(tools._ctx, "_completion_held_sha256", "") == proof.get("held"))
+    proof, named = getattr(tool_ctx, "_display_checked", None) or {}, request.get("answer_sha256")
+    by_hash = not literal and prior is not None and named == prior.content_sha256
+    offered = (getattr(tool_ctx, "_completion_offered", None) or {}) if draft else {}
+    if draft or not literal:
+        author = offered.get("author")
+        if by_hash and not draft:
+            author = _author_record(tool_ctx, prior.content_sha256).get("route")
+        request["_drafted_by"] = dict(author) if is_authoring_route(author) else {}
+    again = not draft and not literal and bool(
+        offer_checked(tool_ctx, prior) if by_hash  # the resolver takes the kept answer before an equal held response
+        else named and named == getattr(tool_ctx, "_completion_held_sha256", "") == proof.get("held"))
     evidence = _loop()._delivery_evidence_state(tools, ctx, trace) if by_hash else None
     if by_hash and prior.finalization_control != evidence_notice_control(*evidence):
         candidate = prior  # selection names the old answer, including its old evidence
         candidate.finalization_control = "selected"
-        tools._ctx._delivery_control_required = False
+        tool_ctx._delivery_control_required = False
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
-    if draft or not by_hash:  # a draft is its offer's words, also with the kept answer's bytes; a literal its staging
-        from ouroboros.loop_completion_schema import written_by  # attempt's (none if bound); a held response, none
+    if draft or not by_hash:
+        from ouroboros.loop_completion_schema import written_by
 
-        offered = getattr(tools._ctx, "_completion_offered", None) or {}
-        note_author(tools._ctx, candidate.content_sha256, offered.get("attempt") if draft
-                    else written_by(tools._ctx, request, "answer") if "answer" in request else None)
-    note_checked(tools._ctx, text, checked=again, kept=True)
+        attempt = offered.get("attempt") if draft else written_by(tool_ctx, request, "answer") if literal else None
+        route = request.get("_drafted_by") if draft else request.get("_answer_route") if literal else None
+        note_author(tool_ctx, candidate.content_sha256, attempt, route=route)
+    note_checked(tool_ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:
         show_replaced_answer(prior, was_noted, candidate, emit_progress, trace)
     return candidate
 
 
-def note_author(tool_ctx: Any, answer_sha256: str, attempt: Any) -> None:
-    """Record the attempt that wrote the answer whose bytes are ``answer_sha256``, or that none is known. The record
-    names its bytes and rides the continuation (``owner_wait.continuation_state``): a later attempt that publishes
-    them unchanged names their writer (``author_of``), never itself."""
-    tool_ctx._delivery_author = ({"answer_sha256": answer_sha256, "attempt": attempt}
-                                 if type(attempt) is int and attempt >= 0 else None)
+def note_author(tool_ctx: Any, answer_sha256: str, attempt: Any, *, route: dict | None = None) -> None:
+    """Replace the kept offer's writer, also for another emission with equal bytes. Publication attribution
+    (``author_of``) and the unshown words' physical send for Mermaid are separate facts. Both ride same-ID
+    continuation with the offer (``owner_wait.continuation_state``); neither says its diagrams were checked."""
+    writer: dict[str, Any] = {"attempt": attempt} if type(attempt) is int and attempt >= 0 else {}
+    if route:
+        writer["route"] = dict(route)
+    tool_ctx._delivery_author = {"answer_sha256": answer_sha256, **writer} if writer else None
 
 
 def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
@@ -180,22 +184,29 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
         note_author(tool_ctx, candidate.content_sha256, None)
 
 
-def retained_author(tool_ctx: Any, answer_sha256: str, *, fresh: bool) -> None:
+def retained_author(tool_ctx: Any, candidate: Any, *, fresh: bool, quiet: bool = False) -> None:
     """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own; other bytes keep a record that
     already names exactly them (a forced or stale preserve of the same answer), else none."""
     if fresh:
-        note_author(tool_ctx, answer_sha256, getattr(tool_ctx, "authoring_attempt", None))
-    elif author_of(tool_ctx, None, answer_sha256=answer_sha256) is None:
+        from ouroboros import mermaid_check, mermaid_repair
+
+        unshown_diagram = quiet and mermaid_check.names_mermaid(candidate.full_text)
+        route = mermaid_repair.authoring_route(tool_ctx) if unshown_diagram else None
+        note_author(tool_ctx, candidate.content_sha256, getattr(tool_ctx, "authoring_attempt", None), route=route)
+    elif not _author_record(tool_ctx, candidate.content_sha256):
         tool_ctx._delivery_author = None
+
+
+def _author_record(tool_ctx: Any, answer_sha256: str) -> dict:
+    record = getattr(tool_ctx, "_delivery_author", None)
+    return record if isinstance(record, dict) and record.get("answer_sha256") == answer_sha256 else {}
 
 
 def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | None:
     """The attempt recorded as the writer of exactly ``text`` (or of the bytes ``answer_sha256`` names): other bytes
     (a host suffix, a repair) have none."""
-    record = getattr(tool_ctx, "_delivery_author", None)
-    if not isinstance(record, dict) or record.get("answer_sha256") != (answer_sha256 or _digest(str(text))):
-        return None
-    return record["attempt"] if type(record.get("attempt")) is int and record["attempt"] >= 0 else None
+    attempt = _author_record(tool_ctx, answer_sha256 or _digest(str(text))).get("attempt")
+    return attempt if type(attempt) is int and attempt >= 0 else None
 
 
 def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:

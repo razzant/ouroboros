@@ -333,11 +333,11 @@ def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, 
         return ""
     if not (code := _draft_hold_cause(ctx, request, error, source_moved=source_moved, subject_refused=subject_refused)):
         return ""
-    from ouroboros.mermaid_repair import authoring_route
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
     # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``);
     # ``attempt``: the attempt whose call wrote these bytes, when known (``delivery_facts.note_author``)
-    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code, "author": authoring_route(ctx),
+    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code,
+                               "author": request.get("_answer_route", {}),
                                **({"attempt": staged} if (staged := written_by(ctx, request, "answer")) is not None
                                   else {})}
     return ("; the whole answer this call offered is kept unselected as answer_sha256=" + sha256
@@ -495,6 +495,23 @@ def fixed_arguments(ctx: Any, tool: str = SCHEDULE_DOOR, names: Any = _SELECTION
     return sorted({str(binding.argument_path[0]) for grant in (ceiling.tool_grants if ceiling else ())
                    if canonical_tool_name(grant.name) == tool for binding in grant.bindings
                    if binding.argument_path and binding.argument_path[0] in names})
+
+
+def staged_selection(ctx: Any, checked: dict, *, source: str, reply_later: bool) -> dict:
+    """Freeze the selection and its writer before the batch can park. Only an authored literal can carry this
+    send: a hash chooses another offer; a fixed answer belongs to the host. The private send stays in continuation
+    state, not in the refusal trace (``loop_delivery.consume_completion_request``)."""
+    from copy import deepcopy
+
+    from ouroboros import mermaid_check, mermaid_repair
+
+    staged = {**checked, "source": source, "reply_later": reply_later,
+              **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
+              "observation": deepcopy(getattr(ctx, "_completion_observation", {}))}
+    if (source == "finish_task" and mermaid_check.names_mermaid(checked.get("answer"))
+            and not fixed_arguments(ctx, source, {"answer"}) and (route := mermaid_repair.authoring_route(ctx))):
+        staged["_answer_route"] = route
+    return staged
 
 
 def written_by(ctx: Any, request: Any, argument: str) -> int | None:

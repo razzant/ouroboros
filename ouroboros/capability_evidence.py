@@ -1006,8 +1006,6 @@ def _cached_evidence(record: Dict[str, Any], fp: str, model: str, provider: str,
         account_fingerprint=str(record.get("account_fingerprint") or ""),
         provenance=str(record.get("provenance") or ""),
         route_facts=dict(record.get("route_facts") or {}),
-
-
         window_kind=str(record.get("window_kind") or "total"),
         window_read_id=str(record.get("window_read_id") or ""),
         window_instance_id=str(record.get("window_instance_id") or ""),
@@ -1060,7 +1058,6 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
     bound = bool(profile and fingerprint and provenance and parse_deadline_ts(observed))
     if not bound:
         window = 0
-    from dataclasses import asdict
     from ouroboros.response_limits import metadata_limit, positive_limit, record_metadata_limit
     output = dict(provider="claudexor", model=model, base_url=base_url, options=options,
                   maximum=max((positive_limit(item.get("maxOutputTokens")) for item in matches), default=0) if bound else 0,
@@ -1161,6 +1158,7 @@ def _probe_window(
     target: Optional[dict] = None,
     api_key: Optional[str] = None,
     serving_window: Optional[int] = None,
+    catalog_window: Optional[CapabilityEvidence] = None,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
     own metadata read: ``answered``, ``failed`` (the failure of the attempt, also when a prior record is kept), or
@@ -1170,6 +1168,8 @@ def _probe_window(
     call. Remote routes use fresh cache -> provider metadata -> unprobeable.
     Network probing is skipped when allow_fetch=False (hot-path callers)."""
     fp = route_fingerprint(provider=provider, base_url=base_url, model=model, headers=headers, options=options)
+    if catalog_window and not catalog_window.stale and catalog_window.route_fp == fp:
+        return catalog_window, "answered"  # Settings can prove account identity without a window number.
     data = _read(drive_root)
     account_options = options if isinstance(options, dict) else {}
     subscription = provider == "claudexor" and not use_local
@@ -1415,9 +1415,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
           include_response_limit: bool = True, **route) -> CapabilityEvidence:
     """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
 
-    Declaration precedence, owned here: a role window (``with_role_window``) > the route's acknowledgement > fresh
-    metadata > a failed Auto read's pool minimum (``_pool_bound``) > unknown; discovery dates and cadence are its
-    own. ``context_window.window_authority`` receives the one declaration this returns and the serving read.
+    The route's acknowledgement precedes fresh metadata and a failed Auto read's pool minimum. Role declarations
+    apply in ``response_limits.resolve_role_window``; ``context_window.window_authority`` combines the chosen
+    declaration with serving facts and settled observations.
 
     One catalog read serves both: a read that answered also states the output limit, and a read that failed (live, its
     ten-minute record, or a live failure that kept an exact prior record stale) is named by it, so neither is
@@ -1450,7 +1450,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     if evidence is None or evidence.stale or evidence.source == SOURCE_NONE:  # no usable record of the identity
         route = {**route, "options": ask} if identity else route
         evidence, read = _probe_window(drive_root, target=target, **route)
-    read_failed, stated = read == "failed" or evidence.status == STATUS_FAILED, dict(evidence.response_limit or {})
+    catalog = route.get("catalog_window")
+    stated = dict((catalog if catalog and catalog.route_fp == evidence.route_fp else evidence).response_limit or {})
+    read_failed = read == "failed" or evidence.status == STATUS_FAILED
     if evidence.source != SOURCE_USER_SETTING and is_known(evidence, require_fresh=True):
         evidence.server_window = dict(tokens=evidence.window_tokens, kind=evidence.window_kind,
                                       source=evidence.source, observed_at=evidence.ts, read_id=evidence.window_read_id,

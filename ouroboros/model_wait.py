@@ -35,13 +35,13 @@ import concurrent.futures
 import copy
 import functools
 import inspect
-import json
 import math
 import pathlib
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 from ouroboros.usage_accounting import BillingAuthorityUnavailable, ControlAuthorityUnavailable, current_usage_scope
@@ -883,7 +883,7 @@ class TaskModelWait:
         from ouroboros.cancel_intents import immediate_stop
         from ouroboros.config import resolve_task_execution_timeout_sec
         from ouroboros.deadline_utils import seconds_until
-        from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
+        from ouroboros.owner_mailbox import model_wait_finalize_entries
         from ouroboros.store import StoreBusy
 
         if self.closed:
@@ -916,7 +916,7 @@ class TaskModelWait:
         from supervisor.owner_stop import _owner_stop_control_is_current, host_stop_origin, host_stop_source
 
         seen = set(getattr(self.tool_context, "_loop_mailbox_seen_ids", ()) or ())
-        for entry in drain_owner_entries(pathlib.Path(self.drive_root), self.task_id, seen, kinds={KIND_FINALIZE_NOW}):
+        for entry in model_wait_finalize_entries(self, seen):
             reason = str(entry.get("text") or "").splitlines()[0].strip()
             if reason != REASON_OWNER_REQUESTED_FINALIZATION or _owner_stop_control_is_current(
                     self.tool_context, self.canonical_root, self.task_id, entry.get("msg_id", "")):
@@ -934,8 +934,6 @@ class TaskModelWait:
         model operation's result is awaited, and an owner Pause lets sent work
         finish instead of cancelling it (``owner_pause``).
         """
-        from types import SimpleNamespace
-
         from ouroboros.owner_pause import RAIL_OWNER_PAUSE, member_fence
 
         source = self.tool_context or SimpleNamespace(
@@ -944,91 +942,94 @@ class TaskModelWait:
         fence = member_fence(source)
         return str(fence.get("reason") or RAIL_OWNER_PAUSE) if fence else None
 
-    def _publish(self, row: dict, *, applied_request_id: str = "") -> None:
+    def _owns_wait(self, row: dict) -> bool:
+        return row.get("task_attempt") == self.attempt and str(row.get("model_wait_owner_id") or "") == self.owner_id
+
+    def _publish(self, row: dict, *, applied_request_id: str = "", resolution: str = "",
+                 passive_claim: dict | None = None) -> dict | None:
+        """Publish once; a passive close (even with an empty claim) returns the canonical row if refused."""
+        from ouroboros.owner_mailbox import with_model_wait_letter_absence
+
         with self.lock:
-            self.revision += 1
-            row["revision"] = self.revision
-            row["updated_at"] = utc_now_iso()
-            # The live owner knows whether this call has a non-generating access
-            # observer. A reset forecast alone cannot resume an API-only call;
-            # mixed auth/quota with a viable automatic route needs no human.
-            row["requires_owner_action"] = bool(row["state"] == "waiting" and (
+            wait_id = row["wait_id"]
+            snapshot = {key: value for key, value in row.items()
+                        if key not in {"pending_action", "saved_request_id"} and not key.startswith("_")}
+            snapshot.update(updated_at=utc_now_iso(),
+                            **({"state": "resolved", "resolution": resolution} if resolution else {}))
+            # A reset forecast alone cannot wake API access; a viable automatic route needs no owner.
+            snapshot["requires_owner_action"] = bool(snapshot["state"] == "waiting" and (
                 row.get("reason") == "auth" or row.get("auto_continue") is False
                 or not row.get("source") or row.get("_unproven_account")))
             if applied_request_id:
-                row["applied_request_id"] = applied_request_id
-            if applied_request_id or row["state"] == "resolved":
+                snapshot["applied_request_id"] = applied_request_id
+            published = False
+
+            def write(absent=False):
+                def update(previous):
+                    nonlocal published
+                    prior = previous or {}
+                    if prior and (not self._owns_wait(prior) or prior.get("state") != "waiting"):
+                        return None
+                    pending = prior.get("pending_action")
+                    if applied_request_id and (pending or {}).get("request_id") != applied_request_id:
+                        return None
+                    if passive_claim is not None and (not prior or (pending and not (absent and pending == passive_claim
+                                    and prior.get("_mail_write_unconfirmed") == pending["request_id"]))):
+                        return None  # acceptance may have followed the last mail read
+                    value = {**prior, **copy.deepcopy(snapshot), "revision": max(self.revision, prior.get("revision") or 0) + 1}
+                    if applied_request_id or resolution:
+                        value.pop("pending_action", None)
+                        value.pop("_mail_write_unconfirmed", None)
+                    published = True
+                    return value
+
+                return self.mutate_row(wait_id, update)
+
+            stored = (with_model_wait_letter_absence(pathlib.Path(self.drive_root), self.task_id,
+                        f"model_wait:{wait_id}:{passive_claim['request_id']}", write) if passive_claim else write())
+            if not published:
+                return stored
+            self.revision = stored["revision"]
+            if resolution:
+                self.quota_leave(wait_id, row.get("_slot_id", ""))
+            if "pending_action" not in stored:
                 row.pop("pending_action", None)
-
-            def update(previous):
-                # Endpoint-owned pending/save receipts cannot be overwritten by
-                # the worker's older in-memory view of the same projection.
-                snapshot = {key: value for key, value in row.items()
-                            if key not in {"pending_action", "saved_request_id"} and not key.startswith("_")}
-                value = {**(previous or {}), **copy.deepcopy(snapshot)}
-                if applied_request_id or row["state"] == "resolved":
-                    value.pop("pending_action", None)
-                return value
-
-            stored = self.mutate_row(row["wait_id"], update)
             row.update(stored)
-            clock_projection = self.quota_clock_snapshot()
-            public = {key: copy.deepcopy(value) for key, value in row.items() if not key.startswith("_")}
             event = {"type": "task_model_wait", "ts": utc_now_iso(), "task_id": self.task_id,
-                     **public, "quota_clock": clock_projection, "is_progress": False}
-            if self.owner_id:
-                event["model_wait_owner_id"] = self.owner_id
-        # The owner's projection precedes notification. The handler owns the
-        # supervisor projection and live forwarding; it writes no second ledger.
+                     **{key: copy.deepcopy(value) for key, value in row.items() if not key.startswith("_")},
+                     "quota_clock": self.quota_clock_snapshot(), "is_progress": False}
         if self.event_queue is not None:
             self.event_queue.put(event)
         else:
             from ouroboros import dialogue_store
 
             dialogue_store.append_quietly(pathlib.Path(self.canonical_root), "progress", event)
+        return None
 
     def _drain_controls(self) -> None:
-        from ouroboros.owner_mailbox import KIND_MODEL_WAIT, _mailbox_path, drain_owner_entries
+        from ouroboros.owner_mailbox import read_model_wait_letters
 
         with self.lock:
-            try:
-                stat = _mailbox_path(pathlib.Path(self.drive_root), self.task_id).stat()
-                stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
-            except FileNotFoundError:
-                return
-            if stamp == self.mailbox_stamp:
-                return
             seen = set(self.seen_controls)
-            read_status = {}
-            entries = drain_owner_entries(pathlib.Path(self.drive_root), self.task_id,
-                                           seen, kinds={KIND_MODEL_WAIT}, _read_status=read_status)
-            if not read_status.get("complete"):
-                return
-            stored = self.read_rows() if entries else {}
-            for entry in entries:
-                try:
-                    action = json.loads(entry["text"])
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(action, dict) or action.get("task_attempt") != self.attempt:
-                    continue
-                row = self.waits.get(str(action.get("wait_id") or ""))
-                canonical = stored.get(str(action.get("wait_id") or "")) or {}
-                requested = {key: value for key, value in action.items() if key not in {"wait_id", "task_attempt"}}
-                if (not row or row.get("state") != "waiting" or canonical.get("state") != "waiting"
-                        or canonical.get("task_attempt") != self.attempt or canonical.get("pending_action") != requested):
+            actions, stamp = read_model_wait_letters(pathlib.Path(self.drive_root), self.task_id,
+                                                     self.mailbox_stamp, seen, self.attempt)
+            stored = self.read_rows() if actions else {}
+            for control in actions:
+                action = dict(control)
+                wait_id = str(action.pop("wait_id", ""))
+                action.pop("task_attempt")
+                row, canonical = self.waits.get(wait_id) or {}, stored.get(wait_id) or {}
+                if (row.get("state") != "waiting" or canonical.get("state") != "waiting"
+                        or not self._owns_wait(canonical) or canonical.get("pending_action") != action):
                     continue
                 if action.get("action") == "auto_continue":
-                    row["auto_continue"] = action["auto_continue"]
-                    row["_check_now"] = action["auto_continue"]
-                    self.auto_continue[row["role"]] = action["auto_continue"]
+                    row["auto_continue"] = row["_check_now"] = self.auto_continue[row["role"]] = action["auto_continue"]
                     self._publish(row, applied_request_id=action["request_id"])
                 elif action.get("action") in {"switch", "retry"}:
                     row["_action"] = action
-            # A failed read or application cannot acknowledge the control. Keep
-            # the normal strict authority error, without poisoning its next read.
-            self.seen_controls.update(seen)
-            self.mailbox_stamp = stamp
+            if stamp is not None:
+                self.seen_controls.update(seen)
+                self.mailbox_stamp = stamp
 
     def waiting_slots(self) -> set[str]:
         with self.lock:
@@ -1040,7 +1041,8 @@ class TaskModelWait:
         from ouroboros import config
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.kimi_code import PROFILE
-        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+        from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option, saved_model_role_binding
+        from ouroboros.owner_model import waiting_wake
         from ouroboros.provider_connections import api_connection_for_model, model_connection_profile
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
         from ouroboros.route_choice import (
@@ -1060,7 +1062,6 @@ class TaskModelWait:
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
             source, native_model = "", kwargs["model"]  # no configured non-generating access observer
-        observes_access = bool(source)
         route = getattr(error, "route", {}) or {}
         problem_context = (getattr(error, "problem", {}) or {}).get("context") or {}
         account_intent = kwargs.get("model_account_override")
@@ -1068,14 +1069,13 @@ class TaskModelWait:
             account_intent = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"],
                                                     use_local=bool(kwargs.get("use_local")))
         wait_id = uuid.uuid4().hex
-        scope = current_usage_scope()
-        slot_id = str(getattr(scope, "review_slot_id", "") or "")
+        slot_id = str(getattr(current_usage_scope(), "review_slot_id", "") or "")
         reason = model_wait_reason(error)
         # For an observable route, admission alone cannot prove quota; direct routes keep their legacy clock.
         access_reason = model_wait_reason(error, caller_reason=False) if (
-            observes_access and (_confirmed_resource_refusal(error) or reason == "connection_unavailable")) else ""
+            source and (_confirmed_resource_refusal(error) or reason == "connection_unavailable")) else ""
         quota_wait = reason in {"quota", "auth_quota"} and (
-            not observes_access or access_reason in {"quota", "auth_quota"})
+            not source or access_reason in {"quota", "auth_quota"})
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
@@ -1086,8 +1086,8 @@ class TaskModelWait:
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
                "credential_harness": "", "reason": reason, "reset_at": str(getattr(error, "reset_at", "") or ""),
-               "auto_continue": self.auto_continue.get(role, True) if observes_access else False, "state": "waiting",
-               **({"access_reason": access_reason} if observes_access else {"availability_observation": "unavailable"}),
+               "auto_continue": bool(source) and self.auto_continue.get(role, True), "state": "waiting",
+               **({"access_reason": access_reason} if source else {"availability_observation": "unavailable"}),
                "worker_slot_held": self.worker_slot_held, "started_at": utc_now_iso()}
         if self.owner_id:
             row["model_wait_owner_id"] = self.owner_id
@@ -1103,52 +1103,48 @@ class TaskModelWait:
         row["_unproven_account"] = unproven
         with self.lock:
             self.waits[wait_id] = row
-        if quota_wait:
-            self.quota_enter(wait_id, slot_id)
+            if quota_wait:
+                self.quota_enter(wait_id, slot_id)
         resolution = "task_ended"
-        request_id = ""
-        backoff = float(config.NETWORK_WAIT_BACKOFF_START_SEC)
-        next_check = 0.0
+        unconfirmed, ignored_slot = {}, ()
+        backoff, next_check = float(config.NETWORK_WAIT_BACKOFF_START_SEC), 0.0
+        callback = kwargs.get("model_poll_control")
+
+        def check_control():
+            nonlocal resolution
+            control = ("caller_cancelled" if caller_cancel is not None and caller_cancel.is_set()
+                       else self.control_reason() or self.pre_dispatch_pause()
+                       or (waiting_wake(self) if owner_model_wake else None) or (callback() if callback else None))
+            if control:
+                resolution = control
+                raise ModelWaitInterrupted(control, role=role, cause=error)
+
         try:
             self._publish(row)
             while True:
-                from ouroboros.owner_model import waiting_wake
-
-                control = ("caller_cancelled" if caller_cancel is not None and caller_cancel.is_set()
-                           else self.control_reason() or self.pre_dispatch_pause()
-                           or (waiting_wake(self) if owner_model_wake else None))
-                callback = kwargs.get("model_poll_control")
-                if not control and callback is not None:
-                    control = callback()
-                if control:
-                    resolution = control
-                    raise ModelWaitInterrupted(control, role=role, cause=error)
-                watch_reason, watch_payload = wait_watch_change(self, watch_state)
-                if watch_reason == ROUTE_MOVED_WAKE:
-                    resolution = ROUTE_MOVED_WAKE
-                    if watch_payload is None:
-                        raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error)
-                    return apply_wait_rebind(kwargs, watch_payload)
-                if watch_reason == CONNECTION_UPDATED_WAKE:
-                    resolution = CONNECTION_UPDATED_WAKE
-                    return kwargs
+                check_control()
                 self._drain_controls()
                 with self.lock:
                     action = row.pop("_action", None)
                 if action:
-                    request_id = action["request_id"]
-                    if action["action"] == "switch":
+                    check_control()
+                    switched = action["action"] == "switch"
+                    applied = "model_switched" if switched else "retry_requested"
+                    if (current := self._publish(row, resolution=applied, applied_request_id=action["request_id"])) is not None:
+                        if self._owns_wait(current) and current.get("state") == "waiting":
+                            continue  # the accepted recipient ceased to stand before the switch took effect
+                        raise ModelWaitInterrupted("task_ended", role=role, cause=error)
+                    resolution = applied
+                    if switched:
                         self.overrides[role] = {"model": action["model"], "use_local": action["use_local"],
                                                 "model_account_override": action["credential_profile_id"]}
                         self.recipients[role] = dict(action.get("recipient") or {})  # remote_recipients.admit_send
-                        resolution = "model_switched"
                         return {**kwargs, **self.overrides[role]}
-                    resolution = "retry_requested"
                     return kwargs
+                passive, rebind = wait_watch_change(self, watch_state, ignored_slot=ignored_slot)
                 now = time.monotonic()
-                if row.pop("_check_now", False):
-                    next_check = 0.0
-                if observes_access and now >= next_check:
+                next_check = 0.0 if row.pop("_check_now", False) else next_check
+                if not passive and source and now >= next_check:
                     try:
                         if not row["credential_harness"]:
                             sources = llm.claudexor_model_sources(**claudexor_engine_kwargs(kwargs["model"]))
@@ -1160,38 +1156,44 @@ class TaskModelWait:
                         if row["auto_continue"]:
                             from ouroboros.llm_claudexor import catalog_admits_model
 
-                            account = kwargs.get("model_account_override")
-                            if account is None:
-                                account = model_role_option(MODEL_ACCOUNTS_KEY, role, model=kwargs["model"],
-                                                    use_local=bool(kwargs.get("use_local")))
-                            catalog = llm.claudexor_model_catalog(source, account or None, requested_model=native_model,
+                            catalog = llm.claudexor_model_catalog(source, account_intent or None, requested_model=native_model,
                                                                  **claudexor_engine_kwargs(kwargs["model"]))
                             if (catalog.get("source") == source
-                                    and (not account or catalog.get("credentialProfileId") == account)
-                                    and not (unproven and not account and catalog.get("credentialProfileId") == unproven)
+                                    and (not account_intent or catalog.get("credentialProfileId") == account_intent)
+                                    and not (unproven and not account_intent and catalog.get("credentialProfileId") == unproven)
                                     and catalog_admits_model(catalog, native_model)):
-                                resolution = "resource_available"
-                                return kwargs
+                                passive = "resource_available"
                     except ClaudexorUnavailable:
-                        # Catalog absence is not a failed generation or proof of
-                        # logout. Keep the original typed resource refusal.
-                        pass
+                        pass  # catalog absence is no failed generation or logout: the typed refusal stands
                     next_check = now + backoff
                     backoff = min(backoff * 2, config.NETWORK_WAIT_BACKOFF_MAX_SEC)
-                if caller_cancel is not None:
-                    caller_cancel.wait(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
-                else:
-                    time.sleep(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
+                if passive:
+                    check_control()
+                    current = self._publish(row, resolution=passive, passive_claim=unconfirmed)
+                    if current is None:
+                        resolution = passive
+                        if passive == ROUTE_MOVED_WAKE and rebind is None:
+                            raise ModelWaitInterrupted(passive, role=role, cause=error)
+                        return kwargs if rebind is None else apply_wait_rebind(kwargs, rebind)
+                    if not self._owns_wait(current) or current.get("state") != "waiting":
+                        raise ModelWaitInterrupted("task_ended", role=role, cause=error)
+                    owed = current["pending_action"]
+                    if current.get("_mail_write_unconfirmed") == owed["request_id"] and owed != unconfirmed:
+                        unconfirmed = owed  # reobserve immediately, excluding only this switch's Settings move
+                        next_check = 0.0 if passive == "resource_available" else next_check
+                        if owed["action"] == "switch" and current.get("saved_request_id") == owed["request_id"]:
+                            ignored_slot = (role, *saved_model_role_binding(
+                                role, owed["model"], owed["use_local"], owed["credential_profile_id"]),
+                                tuple(current.get("_saved_fallback_connection") or ()) or None)
+                        continue
+                (caller_cancel.wait if caller_cancel is not None else time.sleep)(config.CLAUDEXOR_MODEL_POLL_INTERVAL_SEC)
         finally:
-            if quota_wait:
-                self.quota_leave(wait_id, slot_id)
-            row.update(state="resolved", resolution=resolution)
-            self._publish(row, applied_request_id=request_id)
+            if row["state"] != "resolved":
+                if self._publish(row, resolution=resolution) is not None:
+                    self.quota_leave(wait_id, slot_id)  # custody was lost, but this call no longer waits
             if resolution in {"resource_available", "model_switched", "retry_requested",
                               ROUTE_MOVED_WAKE, CONNECTION_UPDATED_WAKE} and (
                     self.tool_context is not None or "review_operation" in self.row_facts):
-                from types import SimpleNamespace
-
                 from ouroboros.model_sleep import announce_resumed
 
                 # The call goes on: the author's own, or a reviewer's for the task its panel serves.
@@ -1237,7 +1239,6 @@ class TaskModelWait:
         with self.lock:
             self.closed = True
             bound = self.answer_consumer_bound
-        from types import SimpleNamespace
         from ouroboros.budget_pause import forget_tool_scope
         # Native review scopes may never enter loop cleanup. Use THIS frozen
         # owner even when close is called under a different current context.

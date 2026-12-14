@@ -54,7 +54,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
-        const { slot, local, source, model, account, inherits, context, processing, inheritedProcessing } = role;
+        const { slot, local, source, model, account, inherits, context, contextFrom, processing, inheritedProcessing } = role;
         const remote = source.startsWith('remote:'), subscription = !local && isSubscriptionSource(source);
         const [, engine, ...name] = remote ? source.split(':') : [];
         const connections = subscription ? [] : apiConnections(read.draft, profiles);
@@ -66,7 +66,8 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
         if (compact) return facets.join(' · ');
         facets.push(`Processing: ${processingIntentLabel(processing, inheritedProcessing, { helper: slot === 'fallback' })}`);
-        if (context > 0) facets.push(`${context.toLocaleString('en-US')} tokens, set by you`);
+        if (context > 0) facets.push(`${context.toLocaleString('en-US')} tokens, ${contextFrom && subscription
+            ? `window setting from ${contextFrom === 'main' ? 'Main' : 'Light'}` : 'set by you'}`);
         const from = slots.find((entry) => entry.slot === inherits)?.label.replace(/ Model$/, '') || 'Main';
         return `${inherits ? `Uses ${from} · ` : ''}${facets.join(' · ')}`;
     }

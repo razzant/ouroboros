@@ -9,12 +9,13 @@ export function resolveModelRoleAssignments(settings, slots, localSlot, retained
         const target = modelRoleTarget(row, rows);
         const { source = DEFAULT_API_PROVIDER, model = '' } = target || {};
         const local = modelRoleLocal(row, rows, localSlot, target);
+        const { window: context, window_from: contextFrom = '' } = modelWindowDraft(row, rows, localSlot);
         // Safety's own label names its lane, never its model (route_choice.following_route).
         return { slot: row.slot.slot, source, model: row.slot.slot === 'safety' && local ? model.replace(/ \(local\)$/, '') : model,
             local, inherits: row.source === 'inherit' ? inheritTargetOf(row.slot) : '',
             account: !local && isSubscriptionSource(source) ? modelRoleOption(row, rows, 'account', localSlot) : '',
-            context: Number(modelRoleOption(row, rows, 'context', localSlot) || 0), processing: row.processing_preference,
-            // the kept old tier (`retained`, its `chosen` roles excepted) reads as the Models-wide tier it was
+            context, contextFrom, processing: row.processing_preference,
+            // The kept old tier (`retained`, its `chosen` roles excepted) reads as the Models-wide tier it was.
             inheritedProcessing: modelRoleOption(row, rows, 'processing_preference', localSlot, retained) || '' };
     });
 }
@@ -134,6 +135,28 @@ export function modelRoleRows(settings, slots) {
         : [modelRoleRow(settings, slot, settings[slot.settingKey])]);
 }
 
+/** Serialize what the editor's rows hold, not what the preview or tier inheritance resolves for them. Wait pickers
+ *  omit processing; the editor supplies the account applicable to the shown lane (including dormant local pins). */
+export function modelRolesDraft(settings, slots, rows, accountOf, includeProcessing) {
+    const result = {};
+    const maps = [[MODEL_ACCOUNTS_KEY, accountOf, ''], [MODEL_CONTEXT_KEY, (row) => Number(row.context || 0), 0],
+        ...(includeProcessing ? [[MODEL_PROCESSING_PREFERENCES_KEY, (row) => row.processing_preference, '']] : [])]
+        .map(([key, held, blank]) => ({ key, held, blank, map: modelRoleMap(settings[key]) }));
+    for (const slot of slots) {
+        const matching = rows.filter((row) => row.slot.slot === slot.slot);
+        const fallback = slot.slot === 'fallback';
+        const values = matching.map(modelRoleValue);
+        result[slot.settingKey] = fallback ? values.join(', ') : values[0] || '';
+        for (const { held, blank, map } of maps) {
+            const options = matching.map((row) => held(row));
+            if (options.some(Boolean) || slot.slot in map) map[slot.slot] = fallback ? options : options[0] || blank;
+        }
+        if (slot.settingsToggleId) result[`USE_LOCAL_${slot.slot.toUpperCase()}`] = matching[0]?.local || false;
+    }
+    for (const { key, map } of maps) if (Object.keys(map).length) result[key] = map;
+    return result;
+}
+
 // The row an empty role resolves to along its inherit chain (Safety → Light → Main).
 export function modelRoleTarget(row, rows) {
     let current = row;
@@ -210,21 +233,22 @@ export function setupTiers(draft, slots, localSlot, { token, base, retained, cho
         modelRoleRows(draft, slots), kept, localSlot), role_tiers_if_unchanged: token };
 }
 
-// An empty single-model role inherits ordinary processing tier and manual context window along its follow chain,
-// stopping on an explicit model or local-lane break; account pins stay role-owned except Safety (model_slots.model_role_option).
-// `retained`: a tier is also the old one its reader fills (retainedTierOf), as the read map holds it.
-export function modelRoleOption(row, rows, field, localSlot = null, retained = null) {
-    const own = (entry) => entry[field] || (field === 'processing_preference' ? retainedTierOf(entry, rows, retained, localSlot) : '');
-    if (own(row)) return own(row);
+// Resolve value and provenance together. A kept tier participates only in processing; pins stay role-owned except
+// Safety, and explicit models/local-lane breaks stop following (model_slots.model_role_option).
+function resolveRoleOption(row, rows, field, localSlot, retained = null) {
+    const stated = (entry) => field === 'context' ? Number(entry.context)
+        : entry[field] || (field === 'processing_preference' ? retainedTierOf(entry, rows, retained, localSlot) : '');
+    const own = stated(row);
+    if (own) return { owner: row, value: own };
     const slot = row.slot.slot;
-    if (!FOLLOW_ROLES.has(slot) || (field === 'account' && slot !== 'safety')) return field === 'context' ? 0 : '';
+    if (!FOLLOW_ROLES.has(slot) || (field === 'account' && slot !== 'safety')) return null;
     const main = rows.find((entry) => entry.slot.slot === 'main');
     const seen = new Set([slot]);
     let current = row;
     for (let step = 0; step < 4 && current; step += 1) {
-        const value = own(current);
+        const value = stated(current);
         if (value && !(field === 'processing_preference' && current !== row && slot !== 'safety' && value === 'ultrafast')) {
-            return value;
+            return { owner: current, value };
         }
         if (current.slot.slot === 'main' || roleBreaksFollow(current, main, localSlot)) break;
         const target = inheritTargetOf(current.slot);
@@ -233,7 +257,19 @@ export function modelRoleOption(row, rows, field, localSlot = null, retained = n
         current = rows.find((entry) => entry.slot.slot === target && entry !== current)
             || rows.find((entry) => entry.slot.slot === 'main');
     }
-    return field === 'context' ? 0 : '';
+    return null;
+}
+
+export function modelRoleOption(row, rows, field, localSlot = null, retained = null) {
+    return resolveRoleOption(row, rows, field, localSlot, retained)?.value ?? (field === 'context' ? 0 : '');
+}
+
+/** Preview the declaration, never decide the effective window from a draft or an account's catalog in the browser. */
+export function modelWindowDraft(row, rows, localSlot) {
+    const { owner, value: window = 0 } = resolveRoleOption(row, rows, 'context', localSlot) || {};
+    return { window, ...(owner && owner !== row && {
+        window_from: owner.slot.slot, window_account: owner.account,
+    }) };
 }
 
 // Unlike chat slots, Vision and the Safety checker's model accept a labelled route at their input boundary.
@@ -308,6 +344,11 @@ export function roleBody(fresh, entry, index = 0, readFallbacks = '') {
 /** Inline summary text for one Settings › Models role row (no hover): surfaces inherited tier and manual window. */
 export function roleSummaryWords(slot, { settings, slots, pageRows, local, mainLocal, route, routeWords, tierNamed, tierWord, windowWords, sources, engines }) {
     const row = pageRows.find((entry) => entry.slot.slot === slot);
+    const windowSetting = (source, onLocal) => {
+        const draft = row && modelWindowDraft(row, pageRows, local);
+        const win = windowWords(draft?.window);
+        return win ? `${win} window${!onLocal && isSubscriptionSource(source) ? ' setting' : ''}` : '';
+    };
     if (slot === 'safety') {
         const valueOf = (key) => String(settings[slots[key]?.settingKey] ?? '').trim();
         if (valueOf('safety')) return route('safety');
@@ -316,15 +357,13 @@ export function roleSummaryWords(slot, { settings, slots, pageRows, local, mainL
         const onLocal = local('light') || (!lightBreaks && mainLocal);
         const words = routeWords(targetValue, { local: onLocal, modelSources: sources, engines });
         const [account, tier] = row ? [modelRoleOption(row, pageRows, 'account', local), modelRoleOption(row, pageRows, 'processing_preference', local)] : ['', ''];
-        const win = row && !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context', local) || 0)) : '';
         return { follows: true, name: [words.name, account && !onLocal && isSubscriptionSource(parseModelSource(targetValue).source)
-            ? `account ${account}` : '', tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`,
+            ? `account ${account}` : '', tierNamed(tier) ? tierWord(tier) : '', windowSetting(parseModelSource(targetValue).source, onLocal),
             lightBreaks ? 'as Light' : 'as Main, via Light'].filter(Boolean).join(' · ') };
     }
     const base = route(slot, 'Main');
     if (!row || row.source !== 'inherit' || (local(slot) && !mainLocal)) return base;
     const tier = modelRoleOption(row, pageRows, 'processing_preference', local);
-    const win = !row.context ? windowWords(Number(modelRoleOption(row, pageRows, 'context', local) || 0)) : '';
-    const extra = [tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`].filter(Boolean);
+    const extra = [tierNamed(tier) ? tierWord(tier) : '', windowSetting(modelRoleTarget(row, pageRows)?.source || '', mainLocal)].filter(Boolean);
     return extra.length ? { ...base, name: [base.name, ...extra].join(' · ') } : base;
 }

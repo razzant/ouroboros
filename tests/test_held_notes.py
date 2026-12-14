@@ -1170,7 +1170,8 @@ def test_prepared_voice_prices_its_work_room_while_a_fitting_running_rebind_keep
 
 
 def test_only_a_physical_head_step_reasks_the_early_route_question(world, monkeypatch):
-    monkeypatch.setattr(context_fit, "_context_route", lambda _task: ({"provider": "claudexor"}, {}))
+    monkeypatch.setattr(context_fit, "_context_route", lambda _task: (
+        {"provider": "claudexor", "model": "claudexor::fixture=model", "model_role": "main", "use_local": False}, {}))
     monkeypatch.setattr(context_budget, "OWNER_LOW_TARGET_TOKENS", 1_000)
     head = "Claimed words before the final window is known. " * 1_500
     _write(world, "route", head, summary="Authored route summary.")

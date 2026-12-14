@@ -180,14 +180,16 @@ export class ElementStub {
         if (id) return descendants.filter((child) => child.id === id);
         const data = selector.match(/\[data-([a-z0-9-]+)(?:="([^"]*)")?\]/i);
         const classes = selector.startsWith('.') ? selector.slice(1).split(/[ :>\[]/)[0].split('.') : [];
-        const tag = /^[a-z][a-z0-9-]*$/i.test(selector) ? selector.toUpperCase() : '';
+        // Match simple tag lists (e.g. the waiting card's controls) in document order.
+        const tags = /^[a-z][a-z0-9-]*(?:,\s*[a-z][a-z0-9-]*)*$/i.test(selector)
+            ? selector.toUpperCase().split(/,\s*/) : [];
         return descendants.filter((child) => {
             if (classes.some((name) => !child.classList.contains(name))) return false;
             if (data) {
                 const key = data[1].replace(/-([a-z])/g, (_all, char) => char.toUpperCase());
                 if (!Object.hasOwn(child.dataset, key) || (data[2] !== undefined && child.dataset[key] !== data[2])) return false;
             }
-            return classes.length > 0 || Boolean(data) || (tag && child.tagName === tag);
+            return classes.length > 0 || Boolean(data) || tags.includes(child.tagName);
         });
     }
     matches(selector) { return selector.split(',').some((part) => part.trim().startsWith('.')

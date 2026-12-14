@@ -1031,8 +1031,8 @@ def _owner_update_settings(
             ):
                 write_text_atomic(_config.SETTINGS_PATH, _config.serialize_settings(to_write))
                 committed = to_write
-            if boundary is not None:
-                boundary.commit()
+                if boundary is not None:
+                    boundary.commit()
 
         if commit_if_current is None:
             commit()

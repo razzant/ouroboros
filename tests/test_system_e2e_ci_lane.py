@@ -56,15 +56,21 @@ def test_manual_and_release_callers_share_one_full_browser_lane():
     assert list(_triggers(shared)) == ["workflow_call"]
     # The complete lane runs in the shard job; `ui-smoke` is the aggregator that judges it.
     steps = {step.get("name"): step for step in shared["jobs"]["ui-shard"]["steps"] if step.get("name")}
+    sandbox = steps["Let Chromium's sandbox start on this runner"]
+    assert sandbox["id"] == "chromium_sandbox"
+    assert sandbox["if"] == "${{ !cancelled() && steps.install_browsers.outcome == 'success' }}"
     full = steps["Run complete host UI lane with collection and availability guards"]
-    assert full["if"] == "${{ !cancelled() && steps.install_browsers.outcome == 'success' }}"
+    assert full["if"] == ("${{ !cancelled() && steps.fetch_plan.outcome == 'success'"
+                          " && steps.install_caddy.outcome == 'success' && steps.chromium_sandbox.outcome == 'success' }}")
     assert "python -m pytest tests/ -m ui_browser --require-ui-browser -vv --tb=short" in full["run"]
     assert full["env"]["OUROBOROS_RUN_UI_SMOKE"] == "1"
     assert full["env"]["OUROBOROS_EXPECT_BROWSER_ENGINES"] == "chromium,webkit"
-    assert steps["Run browser tools Chromium/WebKit smoke"]["if"] == (
-        "${{ !cancelled() && steps.install_browsers.outcome == 'success'"
+    smoke = steps["Run browser tools Chromium/WebKit smoke"]
+    assert smoke["if"] == (
+        "${{ !cancelled() && steps.chromium_sandbox.outcome == 'success'"
         " && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))"
         " && matrix.shard == 1 }}")
+    assert "python -m pytest tests/test_browser_tools_smoke.py tests/test_browser_download.py -m browser" in smoke["run"]
     for text in (_job_text("ui-smoke"), shared_path.read_text(encoding="utf-8"),
                  push_path.read_text(encoding="utf-8")):
         assert "secrets." not in text

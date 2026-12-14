@@ -744,16 +744,23 @@ def test_the_ui_shard_count_is_one_number_wherever_the_workflow_states_it():
 
 
 def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path):
+    from tests.test_windows_signing_release import expression_value
+
     job = _workflow("ui-browser.yml")["jobs"]["ui-shard"]
     steps = _steps("ui-browser.yml", "ui-shard")
     assert job["needs"] == "scope" and job["if"] == FULL_LANE
     assert job["strategy"] == {"fail-fast": False, "matrix": {"shard": list(range(1, 15))}}
     install, lane, tools = steps["install_browsers"], steps["ui_tests"], steps["browser_tools"]
-    # The lane itself drives the built-in browser in Chromium (tests/test_observer_view_browser.py): every shard lets
-    # Chromium's sandbox start before the lane, under the lane's own condition, not only shard 1 before the tools smoke.
+    # The host lane and tools smoke both need sandboxed Chromium, even when only the tools smoke can run.
     sandbox, order = steps["chromium_sandbox"], [step.get("id") for step in job["steps"]]
     assert order.index("install_browsers") < order.index("chromium_sandbox") < order.index("ui_tests")
-    assert sandbox["if"] == lane["if"] and "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in sandbox["run"]
+    assert sandbox["if"] == "${{ !cancelled() && steps.install_browsers.outcome == 'success' }}"
+    assert "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in sandbox["run"]
+    ready = {f"steps.{name}.outcome": "success" for name in ("fetch_plan", "install_caddy", "chromium_sandbox")}
+    assert expression_value(lane["if"], ready) and not expression_value(lane["if"], {**ready, "cancelled": True})
+    for dependency in ready:
+        assert not expression_value(lane["if"], {**ready, dependency: "failure"}), dependency
+        assert not expression_value(lane["if"], {**ready, dependency: "skipped"}), dependency
     # Nothing opts the lane or the smoke out of the sandbox, in an env block, a run line or a $GITHUB_ENV write: they
     # prove Chromium with it on (chromium_runtime.SANDBOX_ENV).
     assert "OUROBOROS_CHROMIUM_SANDBOX" not in (ROOT / ".github/workflows/ui-browser.yml").read_text(encoding="utf-8")
@@ -776,7 +783,8 @@ def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path)
                         "--accepted"]
     assert "--ui-browser-shard=${{ matrix.shard }}/${{ strategy.job-total }}" in lane["run"]
     # Browser tools keep their manual/tag condition, independent of the host lane's outcome, on one shard.
-    assert "matrix.shard == 1" in tools["if"] and "steps.ui_tests" not in tools["if"]
+    assert "matrix.shard == 1" in tools["if"] and "steps.chromium_sandbox.outcome == 'success'" in tools["if"]
+    assert not any(f"steps.{name}" in tools["if"] for name in ("fetch_plan", "install_caddy", "ui_tests"))
     assert "github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')" in tools["if"]
     # The real headed visibility fixture must reach an X server; preserving only
     # the pytest argv would miss the Linux setup failure this wrapper repairs.
@@ -803,9 +811,12 @@ def test_every_shard_installs_the_digest_pinned_official_caddy_its_lane_needs(tm
     steps = _steps("ui-browser.yml", "ui-shard")
     install, lane = steps["install_caddy"], steps["ui_tests"]
     order = [step.get("id") for step in job["steps"]]
-    assert order.index("setup_python") < order.index("install_caddy") < order.index("ui_tests")
+    assert order.index("setup_python") < order.index("install_caddy") < order.index("fetch_plan") < order.index("ui_tests")
     assert install["env"] == {"CADDY_VERSION": "2.11.7", "CADDY_SHA256": CADDY_SHA256}
     assert "if" not in install and "continue-on-error" not in install
+    fetch = steps["fetch_plan"]
+    assert fetch["if"] == steps["install_browsers"]["if"] == "${{ !cancelled() && steps.setup_python.outcome == 'success' }}"
+    assert "continue-on-error" not in fetch
     assert ("https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/"
             "caddy_${CADDY_VERSION}_linux_amd64.tar.gz") in install["run"]
     assert lane["env"][CADDY_ENV] == "${{ steps.install_caddy.outputs.path }}"
@@ -859,6 +870,10 @@ def test_lane_manifest_is_an_unsharded_collection_whose_upload_is_mandatory(tmp_
     for shard_only in ("--ui-browser-shard", "matrix", "playwright install", "--session-timeout"):
         assert shard_only not in str(job), shard_only
     collect, lane = steps["ui_manifest"], _steps("ui-browser.yml", "ui-shard")["ui_tests"]
+    order = [step.get("id") for step in job["steps"]]
+    assert order.index("fetch_plan") < order.index("ui_manifest")
+    # GitHub's default success condition must still block collection on a failed plan read.
+    assert "if" not in collect and "continue-on-error" not in steps["fetch_plan"]
     completed, args = _run_shell(collect, tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert args[args.index("pytest") + 1:][:5] == [

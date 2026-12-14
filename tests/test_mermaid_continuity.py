@@ -33,6 +33,7 @@ from tests.test_mermaid_loop import (  # noqa: F401  (its fixtures)
     _resume_cold,
     _task_frame,
     _WorkerGone,
+    _written,
     cold,
     paused,
     world,
@@ -313,18 +314,6 @@ def test_a_first_answer_whose_repair_row_cannot_be_read_is_kept_before_the_store
         [2] if after else [], [], [], [], 1, [("author-task", "owner_pause_warm_hold")] if after else [])
 
 
-def _written(turn, step, response, model=""):  # noqa: F811
-    """``response`` as the model call ``step`` wrote it (on ``model``, else the writer's ``author/model``) and the send
-    that carried it (``llm_observability._remember_llm_call``): the step its diagram repair belongs to."""
-    def answer():
-        name = model or "author/model"
-        turn.registry._ctx._accumulated_usage["_last_llm_call_meta"] = {
-            "llm_call_id": step, "model": name, "use_local": False, "physical_provider": "openrouter",
-            "physical_model": name, "dispatch_account": "api:openrouter#r1", "processing_preference": ""}
-        return response() if callable(response) else response
-    return answer
-
-
 @pytest.mark.parametrize("chosen", ["retained", "offered"])
 def test_equal_words_written_again_while_held_are_their_own_offer_and_a_restore_corrects_only_it(
         turn, world, cold, monkeypatch, chosen):  # noqa: F811
@@ -452,7 +441,7 @@ def test_a_refused_draft_chosen_later_is_corrected_only_on_the_send_that_wrote_i
         return finish(answer_sha256=sha(_REJECTED), acceptance_subject=subject())
 
     writer = "author/model"
-    chooser = _written(turn, "llm-3", choose, model="" if route in {"its_own", "writer_unknown"} else "other/model")
+    chooser = _written(turn, "llm-3", choose, model=writer if route in {"its_own", "writer_unknown"} else "other/model")
     with _task_frame(turn) if stopped else contextlib.nullcontext(), \
             pytest.raises(ModelWaitInterrupted) if stopped else contextlib.nullcontext() as ended:
         result = turn.run([_written(turn, "llm-2", refused), chooser])

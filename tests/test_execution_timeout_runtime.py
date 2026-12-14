@@ -132,32 +132,35 @@ def _stored_progress(root):
 
 def test_a_reviewer_wait_never_moves_the_author_clock(tmp_path):
     """Unit level: two hand-built owners (the production pair is the next test)."""
+    from ouroboros.task_results import write_task_result
     from supervisor.task_model_wait import handle_task_model_wait
 
-    pushed, logged = [], []
+    pushed = []
     author_events, review_events = stdqueue.Queue(), stdqueue.Queue()
-    author = TaskModelWait(task={"id": "job", "_attempt": 1}, drive_root=tmp_path, event_queue=author_events,
-                           worker_slot_held=True, row_mutator=lambda _wid, transform: transform({}))
+    task = {"id": "job", "_attempt": 1, "model_wait_owner_id": "author"}
+    write_task_result(tmp_path, "job", "running")
+    author = TaskModelWait(task=task, drive_root=tmp_path, event_queue=author_events, worker_slot_held=True)
     review = TaskModelWait(task={"id": "job", "_attempt": 1, "model_wait_owner_id": "review-op"},
-                           drive_root=tmp_path, event_queue=review_events, worker_slot_held=False,
-                           row_mutator=lambda _wid, transform: transform({}))
-    meta = {"task": {"id": "job", "_attempt": 1}, "attempt": 1, "started_at": time.time() - 100}
-    ctx = SimpleNamespace(RUNNING={"job": meta}, DRIVE_ROOT=tmp_path, bridge=SimpleNamespace(push_log=pushed.append),
-                          append_jsonl=lambda _path, row: logged.append(row))
+                           drive_root=tmp_path, event_queue=review_events, worker_slot_held=False)
+    meta = {"task": task, "attempt": 1, "started_at": time.time() - 100}
+    ctx = SimpleNamespace(RUNNING={"job": meta}, DRIVE_ROOT=tmp_path, bridge=SimpleNamespace(push_log=pushed.append))
     author.quota_enter("a-wait", "", now=time.monotonic() - 30)
     author.quota_leave("a-wait", "", now=time.monotonic())
-    author._publish({"wait_id": "a-wait", "state": "resolved", "task_attempt": 1})
+    author._publish({"wait_id": "a-wait", "state": "resolved", "task_attempt": 1, "model_wait_owner_id": author.owner_id})
     handle_task_model_wait(author_events.get_nowait(), ctx)
     author_clock = dict(meta["model_wait_quota_clock"])
     assert author_clock["elapsed_sec"] == pytest.approx(30, abs=1)
-    for _ in range(3):  # a reviewer's newer revisions and longer union
-        review.quota_enter("r-wait", "", now=time.monotonic() - 600)
-        review.quota_leave("r-wait", "", now=time.monotonic())
-        review._publish({"wait_id": "r-wait", "state": "resolved", "task_attempt": 1})
+    for index in range(3):  # a reviewer's newer revisions and longer union
+        wait_id = f"r-wait-{index}"
+        review.quota_enter(wait_id, "", now=time.monotonic() - 600)
+        review.quota_leave(wait_id, "", now=time.monotonic())
+        review._publish({"wait_id": wait_id, "state": "resolved", "task_attempt": 1, "model_wait_owner_id": review.owner_id})
         handle_task_model_wait(review_events.get_nowait(), ctx)
     assert meta["model_wait_quota_clock"] == author_clock
-    assert meta["task"]["model_waits"]["r-wait"]["state"] == "resolved"  # still visible and custodied
-    assert any(row.get("wait_id") == "r-wait" for row in _stored_progress(tmp_path)) and pushed
+    assert all(meta["task"]["model_waits"][f"r-wait-{i}"]["state"] == "resolved" for i in range(3))
+    assert [row.get("wait_id") for row in _stored_progress(tmp_path) if row.get("type") == "task_model_wait"] == [
+        "a-wait", "r-wait-0", "r-wait-1", "r-wait-2"]
+    assert len(pushed) == 4
 
 
 def test_a_review_operations_own_wait_owner_never_moves_the_author_clock(tmp_path):
@@ -190,15 +193,18 @@ def test_a_review_operations_own_wait_owner_never_moves_the_author_clock(tmp_pat
         handle_task_model_wait(events.get_nowait(), supervisor)
         author_clock = dict(meta["model_wait_quota_clock"])
         assert author_clock["elapsed_sec"] == pytest.approx(30, abs=1)
-        for _ in range(3):  # the reviewer's newer revisions and longer union, same task id and queue
-            review.quota_enter("r-wait", "", now=time.monotonic() - 600)
-            review.quota_leave("r-wait", "", now=time.monotonic())
-            review._publish({"wait_id": "r-wait", "state": "resolved", "task_attempt": 1,
+        for index in range(3):  # newer revisions, same task id and queue, distinct wait episodes
+            wait_id = f"r-wait-{index}"
+            review.quota_enter(wait_id, "", now=time.monotonic() - 600)
+            review.quota_leave(wait_id, "", now=time.monotonic())
+            review._publish({"wait_id": wait_id, "state": "resolved", "task_attempt": 1,
                              "model_wait_owner_id": review.owner_id})
             handle_task_model_wait(events.get_nowait(), supervisor)
     assert meta["model_wait_quota_clock"] == author_clock
-    assert meta["task"]["model_waits"]["r-wait"]["model_wait_owner_id"] == review.owner_id  # still visible
-    assert any(row.get("wait_id") == "r-wait" for row in _stored_progress(tmp_path)) and pushed
+    assert all(meta["task"]["model_waits"][f"r-wait-{i}"]["model_wait_owner_id"] == review.owner_id for i in range(3))
+    assert [row.get("wait_id") for row in _stored_progress(tmp_path) if row.get("type") == "task_model_wait"] == [
+        "a-wait", "r-wait-0", "r-wait-1", "r-wait-2"]
+    assert len(pushed) == 4
 
 
 def test_child_inherits_the_remaining_allowance_with_its_own_queue_excluded(tmp_path, monkeypatch):
