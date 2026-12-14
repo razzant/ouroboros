@@ -114,31 +114,6 @@ button { font: inherit; color: inherit; }
 .tip.light { background: #fff; color: var(--ink); box-shadow: var(--float-light); }
 .tip.dark { background: rgb(32 32 34 / .96); color: #fff; box-shadow: 0 2px 8px rgb(0 0 0 / .45), 0 18px 44px rgb(0 0 0 / .5); }
 
-/* per-model cards: Ouroboros' place on each model with the leaders, Claude Code and Codex CLI, rank numbers kept */
-.grid5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
-.mcard { display: flex; flex-direction: column; gap: 10px; padding: 16px 14px 14px; border: 0; border-radius: var(--radius); text-align: left; cursor: pointer; transition: background .12s ease; font: inherit; }
-.mcard h3 { margin: 0; font: 800 15px/1.2 var(--font); letter-spacing: -0.01em; }
-.mcard .big { font: 900 44px/0.9 var(--font); letter-spacing: -0.05em; }
-.mcard .lead { font: 600 13px/1.35 var(--font); min-height: 36px; }
-.mrows { display: grid; gap: 7px; margin: 4px 0 0; padding: 0; list-style: none; }
-.mrows li { display: grid; grid-template-columns: 18px 16px minmax(0, 1fr) 52px; align-items: center; gap: 4px 8px; font: 600 13px/1.2 var(--font); }
-.mrows li .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mrows li .v { text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; }
-.mrows li .r { font-weight: 800; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
-.mrows li .b { grid-column: 3 / 5; height: 6px; border-radius: 999px; position: relative; overflow: hidden; }
-.mrows li .b i { position: absolute; inset: 0 auto 0 0; border-radius: 999px; }
-.mrows li.ou .b i { background: var(--red); }
-.mcard .go { margin-top: auto; padding-top: 6px; font: 800 13px/1 var(--font); }
-.light .mcard { background: rgba(11,11,12,.03); color: var(--ink); } .light .mcard:hover { background: rgba(11,11,12,.055); }
-.light .mcard .big.win, .light .mcard .go, .light .mrows li.ou, .light .mrows li.ou .v, .light .mrows li.ou .r { color: #b52b3b; }
-.light .mcard .lead { color: rgba(11,11,12,.62); } .light .mrows li { color: rgba(11,11,12,.75); } .light .mrows li .v { color: var(--ink); }
-.light .mrows li .r { color: rgba(11,11,12,.42); } .light .mrows li .b { background: rgba(11,11,12,.06); } .light .mrows li .b i { background: rgba(11,11,12,.22); }
-.light .mrows .mk { color: rgba(11,11,12,.8); } .light .mrows .mk-generic { color: rgba(11,11,12,.25); }
-.light .mrows li.ou .b i { background: var(--red); }
-@media (max-width: 1399px) { .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 1000px) { .grid5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .grid5 { grid-template-columns: 1fr; } }
-
 @media (max-width: 760px) {
   .caps { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; margin-right: -20px; padding-right: 20px; }
   .caps::-webkit-scrollbar { display: none; }
@@ -238,5 +213,4 @@ details.method li + li { margin-top: 6px; }
   .hero .display .red { font-size: 1em; }
 }
 .display.second { font-size: clamp(40px, 6vw, 84px); }
-.mcards { margin-top: clamp(28px, 3vw, 44px); }
 .bar-actions { grid-column: 3; justify-self: end; display: flex; gap: 6px; }

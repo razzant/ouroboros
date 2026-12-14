@@ -60,12 +60,6 @@
     <ul class="legend" id="legend2" hidden><li><i></i>Cost frontier</li><li>Hover or tap a point for its numbers</li></ul>
   </section>
 
-  <section class="frame white" id="models" aria-labelledby="t6">
-    <h2 id="t6" class="display second">Model by model.</h2>
-    <p class="lede">Top three on four of the five open models, and ahead of Claude Code on four of five. Pick a model to see all 23 on it.</p>
-    <div class="light mcards" id="mcards"><p class="lede late">This part is drawn by a script in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
-  </section>
-
   <section class="frame red" aria-labelledby="t4">
     <h2 id="t4" class="display second">Why it wins.</h2>
     <ul class="kinds">
@@ -79,7 +73,7 @@
   <section class="frame white" aria-labelledby="t5">
     <h2 id="t5" class="display second">Check every trial.</h2>
     <p class="lede">All 1,240 Ouroboros attempts are public with their scrubbed traces, together with the script that recomputes Ouroboros' numbers on this page. The other harnesses' numbers are computed from the official public feed.</p>
-    <div class="links"><a class="pill ink big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">Traces on Hugging Face ↗</a><a class="pill ghost big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1/blob/2225456ec36a802bc7ac3dd243ded30bf87c927e/scripts/reproduce_scores.py">Reproduction script ↗</a><a class="pill ghost big" href="https://github.com/razzant/ouroboros">Code on GitHub ↗</a></div>
+    <div class="links"><a class="pill ink big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">Traces on Hugging Face ↗</a><a class="pill ghost big" href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1/blob/0f00949618259a64d7be6526095f0e322d30c1d9/scripts/reproduce_scores.py">Reproduction script ↗</a><a class="pill ghost big" href="https://github.com/razzant/ouroboros">Code on GitHub ↗</a></div>
     <details class="method"><summary>How it was measured</summary><ul>
       <li>FrontierHarness Eval v1.1: 62 terminal tasks, 4 attempts each, on five open models (GLM-5.3, GLM-5.3-Flash, Kimi-K3, Muse Spark Open, DeepSeek-V4.1-Flash): 1,240 attempts per harness.</li>
       <li>Ouroboros ran at commit a89967f1 on default settings, with no per-task tuning. Its results are self-reported on the same suite, verifier and price list. The other 22 harnesses are the official v1.1 results from the public feed at frontierharness.org.</li>
