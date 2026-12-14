@@ -857,14 +857,21 @@ def test_an_explicit_wal_selection_never_waits_past_its_budget(tmp_path, monkeyp
 
 @pytest.mark.parametrize("case", [
     "transient", "persistent", "other_io", "untyped", "later", "expired", "no_wait",
-    "name", "create", "handoff", "journal_change", "other_platform",
+    "woke_late", "name", "create", "handoff", "journal_change", "other_platform",
 ])
 def test_windows_cold_truncate_reopens_once_before_any_transaction(tmp_path, monkeypatch, case):
     """#5216: a killed writer can leave the next Windows open unable to truncate during recovery."""
     path = tmp_path / "store.sqlite"
     sqlite3.connect(path).close()
-    now, grants, closed = [100.0], [], []
-    clock = types.SimpleNamespace(monotonic=lambda: now[0])
+    now, grants, closed, sleeps = [100.0], [], [], []
+
+    def sleep(seconds):
+        assert closed and len(closed) == len(grants)
+        assert 0 < seconds <= 0.25 - (now[0] - 100.0)
+        sleeps.append(seconds)
+        now[0] += 0.25 if case == "woke_late" else seconds
+
+    clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
     monkeypatch.setattr(store, "time", clock)
     monkeypatch.setattr(store_connections, "time", clock)
     monkeypatch.setattr(store, "sys", types.SimpleNamespace(platform="linux" if case == "other_platform" else "win32"))
@@ -900,7 +907,12 @@ def test_windows_cold_truncate_reopens_once_before_any_transaction(tmp_path, mon
         with pytest.raises(sqlite3.OperationalError, match="disk I/O error") as failure:
             store.connect(path, tier, wait_sec=wait, create=case == "create", journal_mode=mode)
         assert failure.value.rollback_confirmed
-    assert grants == ([250, 125] if case in ("transient", "persistent") else [0 if case in ("name", "no_wait") else 250])
+    if case in ("transient", "persistent"):
+        assert len(sleeps) == 1
+        assert grants == [250, int((100.25 - (100.125 + sleeps[0])) * 1000)]
+    else:
+        assert len(sleeps) == int(case == "woke_late")
+        assert grants == [0 if case in ("name", "no_wait") else 250]
     assert len(closed) == len(grants)
 
 

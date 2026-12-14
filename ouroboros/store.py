@@ -636,7 +636,12 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
             conn.close()
             if not (reopen and exc.rollback_confirmed and isinstance(exc, sqlite3.OperationalError)
                     and getattr(exc, "sqlite_errorname", None) == "SQLITE_IOERR_TRUNCATE"
-                    and store_connections.remaining_wait(sql_deadline) > 0):
+                    and (left := store_connections.remaining_wait(sql_deadline)) > 0):
+                raise
+            # Immediate reopen can hit the same failure. Allow a short release interval,
+            # and check again in case the thread woke after the caller's deadline.
+            time.sleep(min(0.02, left))
+            if not store_connections.remaining_wait(sql_deadline):
                 raise
             reopen = False
             continue
