@@ -68,6 +68,65 @@ def _open_files(page, task_id):
     return files
 
 
+def _check_files_overview(files, hidden_label, export_name):
+    # One layout sample: independent viewport waits can report different scroll positions.
+    measured = files.evaluate("""(files, [hiddenLabel, exportName]) => {
+        // Viewport-space boxes throughout, including the inner timeline and outer feed.
+        const clip = {left: 0, top: 0, right: innerWidth, bottom: innerHeight};
+        for (let node = files.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+            const r = node.getBoundingClientRect();
+            // client{Left,Top,Width,Height} are layout sizes, not zoomed DOMRect sizes.
+            const sx = r.width / (node.offsetWidth || 1), sy = r.height / (node.offsetHeight || 1);
+            const left = r.left + node.clientLeft * sx, top = r.top + node.clientTop * sy;
+            if (style.overflowX !== 'visible') {
+                clip.left = Math.max(clip.left, left);
+                clip.right = Math.min(clip.right, left + node.clientWidth * sx);
+            }
+            if (style.overflowY !== 'visible') {
+                clip.top = Math.max(clip.top, top);
+                clip.bottom = Math.min(clip.bottom, top + node.clientHeight * sy);
+            }
+        }
+        const inspect = (node, text = false) => {
+            if (!node || getComputedStyle(node).visibility !== 'visible') return [];
+            let rects = [node.getBoundingClientRect()];
+            if (text) {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                rects = [...range.getClientRects()];
+            }
+            return rects.map(rect => {
+                const l = Math.max(rect.left, clip.left), t = Math.max(rect.top, clip.top);
+                const w = Math.max(0, Math.min(rect.right, clip.right) - l);
+                const h = Math.max(0, Math.min(rect.bottom, clip.bottom) - t);
+                const ratio = rect.width && rect.height ? w * h / (rect.width * rect.height) : 0;
+                // Check the row's inside edges, and each text line where the ink actually lies.
+                // Hit-testing also catches a covering control that intersection geometry misses.
+                const points = text ? [[.1, .5], [.5, .5], [.9, .5]]
+                    : [[.5, .02], [.02, .5], [.5, .5], [.98, .5], [.5, .98]];
+                const blocked = ratio ? points.flatMap(([x, y]) => {
+                    const hit = document.elementFromPoint(l + x * w, t + y * h);
+                    return node.contains(hit) ? [] : [hit?.getAttribute('class') || hit?.tagName || 'outside'];
+                }) : ['clipped'];
+                return {rect: rect.toJSON(), ratio, blocked};
+            });
+        };
+        const rows = [...files.querySelectorAll(':scope > .chat-live-line-body > .md-li')];
+        const title = files.querySelector(':scope > .chat-live-line-head > .chat-live-line-title');
+        return {clip, row: inspect(files),
+                title: title?.textContent === 'Files' ? inspect(title, true) : [],
+                overflow: inspect(rows.find(node => node.textContent.trim() === hiddenLabel), true),
+                ...(exportName ? {export: inspect(rows.find(node => node.textContent.includes(exportName)), true)} : {})};
+    }""", [hidden_label, export_name])
+    for name, fragments in measured.items():
+        if name == "clip":
+            continue
+        minimum = 0.98 if name == "row" else 0.95
+        assert fragments and all(part["ratio"] >= minimum and not part["blocked"] for part in fragments), measured
+
+
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_saved_work_download_and_receipt_survive_real_chat_reload(subscription_ui, tmp_path, monkeypatch, theme):
     from playwright.sync_api import expect
@@ -326,11 +385,7 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         files.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
         page.evaluate(FRAMES)
         page.screenshot(path=str(out / f"{prefix}.png"), animations="disabled")
-        expect(files).to_be_in_viewport(ratio=0.98)
-        expect(files.locator(".chat-live-line-title")).to_be_in_viewport(ratio=0.95)
-        expect(overflow).to_be_in_viewport(ratio=0.95)
-        if export_fails:
-            expect(failed_export).to_be_in_viewport(ratio=0.95)
+        _check_files_overview(files, hidden_label, export_name if export_fails else None)
         link.scroll_into_view_if_needed()
         page.evaluate(FRAMES)
         expect(gap).to_be_in_viewport(ratio=0.95)
