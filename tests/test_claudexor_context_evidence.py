@@ -63,7 +63,8 @@ def test_role_window_keeps_independent_catalog_evidence_for_max(tmp_path, catalo
     assert (ordinary.contradicted_by is None) == (role_window == 184_000)  # equality still carries a separate proof
     target = {"connection": "", "source": "test-source", "resolved_model": "exact-model"}
     plan = SimpleNamespace(model=MODEL, model_role="main", provider="claudexor", model_route=_binding(evidence),
-                           window_record=ordinary, status="asserted", stale=False, window_witness_bound=True)
+                           window_record=ordinary, window_tokens=ordinary.total_equivalent,
+                           status="asserted", stale=False, window_witness_bound=True)
     assert plan_account(plan, target, "main") == _binding(evidence)
     assert not plan_account(plan, target, "main", require_window_proof=False)  # no new ordinary Auto preference
     assert account_bounded_window(ordinary, ordinary.route_fp).usable == min(role_window, 184_000) - 16_000
@@ -101,7 +102,8 @@ def test_a_claim_without_fresh_exact_account_evidence_cannot_offer_max(tmp_path,
             "credential_profile_id": carried["credentialProfileId"], "account_fingerprint": carried["accountFingerprint"]})
         record = replace(record, route_fp=new)
     plan = SimpleNamespace(model=MODEL, model_role="main", provider="claudexor", model_route=carried,
-                           window_record=record, status="asserted", stale=False, window_witness_bound=True)
+                           window_record=record, window_tokens=record.total_equivalent,
+                           status="asserted", stale=False, window_witness_bound=True)
     assert not plan_account(plan, {"connection": "", "source": "test-source", "resolved_model": "exact-model"}, "main")
 
 
