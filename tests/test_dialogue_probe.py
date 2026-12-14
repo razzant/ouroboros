@@ -33,7 +33,7 @@ class CountedConnection:
                 self.body_rows += 1
             elif "seq" in row.keys():
                 self.seq_rows += 1
-            elif len(values) == 1 and str(row.keys()[0]).startswith("json_group_array"):
+            elif len(values) == 1 and "json_group_array" in str(row.keys()[0]):  # a page, as text or as its bytes
                 for item in json.loads(values[0] or "[]"):
                     self.body_rows += isinstance(item, dict) and "body" in item
                     self.seq_rows += type(item) is int
