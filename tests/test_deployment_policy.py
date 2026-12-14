@@ -414,7 +414,7 @@ def test_a_managed_change_is_refused_before_any_effect_and_free_without_a_policy
     before = install.path.read_bytes()
 
     def write():  # an owner writer that may lower Safety: the policy binds it all the same
-        _owner_write_settings({**document, key: value}, allow_safety_lowering=True)
+        _owner_write_settings({**document, key: value}, authored_keys=(key,), allow_safety_lowering=True)
 
     if managed:
         with pytest.raises(DeploymentPolicyRefusal, match="deployment's policy file"):

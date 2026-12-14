@@ -457,8 +457,16 @@ def test_the_setup_bootstrap_types_mirror_the_producer_rows():
         assert set(preset) == set(typing.get_type_hints(client_contracts.SetupLocalPreset))
     fixed = set(typing.get_type_hints(client_contracts.SetupInitialState))
     keyed = {row["stateKey"] for name in ("providerFields", "budgetFields", "modelSlots") for row in contract[name]}
-    assert set(bootstrap["initialState"]) == fixed | keyed
-    assert not validate_ingress(json.loads(json.dumps(bootstrap)), client_contracts.SetupBootstrap)
+    # A wizard with no saved document has no tier read token. A kept global tier has both facts.
+    initial = set(bootstrap["initialState"])
+    assert initial == (fixed - {"retainedTier", "role_tiers_if_unchanged"}) | keyed
+    saved = producer.build_setup_bootstrap({}, "web", document={})
+    assert set(saved["initialState"]) == initial | {"role_tiers_if_unchanged"}
+    kept = producer.build_setup_bootstrap({}, "web", document={"OUROBOROS_PROCESSING_PREFERENCE": "fast"})
+    assert set(kept["initialState"]) == fixed | keyed
+    assert set(kept["initialState"]["retainedTier"]) == set(typing.get_type_hints(client_contracts.RetainedTier))
+    for sample in (bootstrap, saved, kept):
+        assert not validate_ingress(json.loads(json.dumps(sample)), client_contracts.SetupBootstrap)
 
 
 def test_the_bootstrap_read_writes_nothing_and_equals_the_page_bootstrap(tmp_path, monkeypatch):
