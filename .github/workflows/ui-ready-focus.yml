@@ -1,0 +1,317 @@
+# Temporary, keyless Linux check. The QA commit adds only this workflow; never merge it.
+name: Focused Linux UI checks
+on:
+  push:
+    branches: ['qa/ui-ready-focus-95ec42b5']
+    paths: ['.github/workflows/ui-ready-focus.yml']
+permissions:
+  contents: read
+
+jobs:
+  focus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 165
+    env:
+      BASE: 'a097d4d59bdccc52367310a3d666f93face6243c'
+      EXPECTED_TREE: '95ec42b55ef3db4d7ae049187dc0f48a4f270b0e'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind the carrier, the checked source, and the comparison base
+        id: subject
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/ui-ready-report"
+          mkdir -p "$report"
+          test "$GITHUB_REF" = refs/heads/qa/ui-ready-focus-95ec42b5
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          read -r carrier subject excess <<< "$(git rev-list --parents -n 1 HEAD)"
+          test "$carrier" = "$GITHUB_SHA"
+          test -n "$subject"
+          test -z "$excess"
+          test "$(git diff --no-renames --name-status "$subject" "$carrier")" = $'A\t.github/workflows/ui-ready-focus.yml'
+          test "$(git rev-parse "$subject^{tree}")" = "$EXPECTED_TREE"
+          git merge-base --is-ancestor "$BASE" "$subject"
+          git switch --detach "$subject"
+          test "$(git rev-parse HEAD)" = "$subject"
+          test -z "$(git status --porcelain)"
+          printf 'carrier=%s\nsubject=%s\ntree=%s\nbase=%s\n' "$carrier" "$subject" "$EXPECTED_TREE" "$BASE" > "$report/subject.txt"
+          git diff --name-status "$BASE" "$subject" > "$report/subject-paths.txt"
+          {
+            printf 'REPORT=%s\nSUBJECT=%s\n' "$report" "$subject"
+            printf 'PLAYWRIGHT_BROWSERS_PATH=%s/ui-ready-browsers\n' "$RUNNER_TEMP"
+            printf 'PLAYWRIGHT_NODEJS_PATH=%s/node-standalone/bin/node\n' "$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        timeout-minutes: 10
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the repository-pinned Node
+        id: node
+        timeout-minutes: 6
+        run: |
+          .venv/bin/python -I -S scripts/download_node_standalone.py
+          "$PLAYWRIGHT_NODEJS_PATH" --version
+      - name: Install Chromium and WebKit from the locked Playwright package
+        id: browser_install
+        timeout-minutes: 24
+        run: .venv/bin/python -I -S scripts/ci_browser_install.py --attempt-seconds 180 chromium webkit
+      - name: Run and verify the focused blocks
+        id: checks
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        # Command ceilings sum to 6175 s; leave time for reaps and evidence checks.
+        timeout-minutes: 115
+        env:
+          NODE_READY: ${{ steps.node.outcome }}
+          BROWSERS_READY: ${{ steps.browser_install.outcome }}
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(dirname "$PLAYWRIGHT_NODEJS_PATH"):$PATH"
+          py=.venv/bin/python
+          raw="$RUNNER_TEMP/ui-ready-raw"
+          failed=0
+
+          run_block() {
+            local name=$1 limit=$2 rc=0 proof=not_checked
+            shift 2
+            printf '%s running\n' "$name" >> "$REPORT/blocks.txt"
+            "$py" -I -S scripts/safe_test.py --timeout "$limit" --evidence-dir "$raw/$name" -- "$@" || rc=$?
+            if (( rc == 0 )); then
+              proof=0
+              # A nonempty cleanup.retained can be undeclared scratch, not a custody hold.
+              "$py" -I -S - "$raw/$name" <<'PY' || proof=$?
+          import json, sys
+          from pathlib import Path
+          [receipt] = Path(sys.argv[1]).glob('run-*/result.json')
+          data = json.loads(receipt.read_text())
+          faults = ('containment_error', 'launch_error', 'evidence_error', 'source_gap', 'stopped', 'evidence_fallback')
+          if (data['execution'] != 'executed' or data['returncode'] != 0
+                  or any(data[key] for key in faults) or not isinstance(data['cleanup'], dict)
+                  or data['cleanup'].get('reason') or data['retention_reason'] != ''
+                  or data['kept'] != [] or data['containment_tokens'] != []):
+              raise SystemExit('No clean command/containment receipt')
+          PY
+            fi
+            printf '%s exit=%d custody=%s\n' "$name" "$rc" "$proof" >> "$REPORT/blocks.txt"
+            if (( rc != 0 )) || [[ "$proof" != 0 ]]; then failed=1; return 1; fi
+          }
+
+          require_frames() {
+            local name=$1 frame
+            shift
+            for frame in "$@"; do
+              if [[ ! -s "$REPORT/frames/$name/$frame" ]]; then
+                printf '%s missing frame: %s\n' "$name" "$frame" >> "$REPORT/blocks.txt"
+                failed=1
+              fi
+            done
+          }
+
+          pytest_block() {
+            local name=$1 limit=$2 per_case=$3 marker=$4 keyword=$5 proof=0
+            shift 5
+            local result="$REPORT/results/$name"
+            local -a flags=() launch=()
+            mkdir -p "$result" "$REPORT/frames/$name"
+            if [[ -n "$keyword" ]]; then flags=(-k "$keyword"); fi
+            if [[ "$marker" == ui_browser ]]; then launch=(xvfb-run -a); fi
+            # Set provenance and the pairwise base inside safe_test. This QA push is not the range being measured.
+            export OUROBOROS_UI_EVIDENCE_DIR="$REPORT/frames/$name"
+            run_block "$name" "$limit" env -u GITHUB_EVENT_NAME "GITHUB_SHA=$SUBJECT" \
+              "OURO_SIZE_RATCHET_BASE_REF=$BASE" OURO_BOOK_GROWTH_MODE=block \
+              "${launch[@]}" "$py" -m pytest -o addopts= -p no:cacheprovider -q -ra --tb=short "--timeout=$per_case" \
+              --ci-evidence-dir "$result" -m "$marker" "${flags[@]}" "$@" || return 0
+            "$py" - "$result" "$name" "$SUBJECT" "$@" <<'PY' || proof=$?
+          from collections import Counter
+          import json, os, sys
+          from pathlib import Path
+          from tests.ci_evidence import _case_outcomes
+
+          root, name, subject, *selectors = sys.argv[1:]
+          data = json.loads((Path(root) / 'results.json').read_text())
+          nodeids = data['selected_nodeids']
+          phases = Counter((r['nodeid'], r['phase']) for r in data['reports'] if not r['is_subtest'])
+          counts = Counter(_case_outcomes(data['reports']).values())
+          allowed = {'passed', 'skipped'} if name == 'floor' else {'passed'}
+          def belongs(node, selector):
+              return node == selector or node.startswith((selector + '::', selector + '['))
+          def params(node):
+              return node.partition('[')[2].removesuffix(']').split('-')
+          missing = [selector for selector in selectors if not any(belongs(node, selector) for node in nodeids)]
+          if (data['github'] != {'sha': subject, 'run_id': os.environ['GITHUB_RUN_ID'],
+                                'run_attempt': os.environ['GITHUB_RUN_ATTEMPT']}
+                  or data['environment']['platform'] != 'Linux' or data['session_exit_code'] != 0
+                  or data['collection_failures'] or data['collection_skips'] or missing
+                  or not nodeids or len(set(nodeids)) != len(nodeids) or len(nodeids) != data['tests_collected']):
+              raise SystemExit(f'Missing or misbound selection: {name}; selectors without cases: {missing}')
+          cases = _case_outcomes(data['reports'])
+          if (not counts['passed'] or set(counts) - allowed or set(cases) != set(nodeids)
+                  or any(phases[node, phase] != 1 for node in nodeids if cases[node] == 'passed'
+                         for phase in ('setup', 'call', 'teardown'))
+                  or any(r.get('wasxfail') is not None for r in data['reports'])):
+              raise SystemExit(f'Incomplete or failed phases: {name}; {dict(counts)}')
+          if name == 'size' and counts['passed'] != 11:
+              raise SystemExit('Expected all 11 size cases at this source')
+          engines = {'chromium', 'webkit'}
+          if name in {'ui-parameterized', 'room-work', 'shell-360'}:
+              for selector in selectors:
+                  for engine in sorted(engines):
+                      if not any(belongs(node, selector) and engine in params(node) for node in nodeids):
+                          raise SystemExit(f'{selector}: missing {engine} selection')
+          if name.startswith('filters-'):
+              engine = name.removeprefix('filters-')
+              if counts['passed'] != 6 or any(engines.intersection(params(node)) != {engine} for node in nodeids):
+                  raise SystemExit(f'{name}: expected six passed cases for {engine} only')
+          print(f'{name}: {dict(counts)}')
+          PY
+            printf '%s phases=%d\n' "$name" "$proof" >> "$REPORT/blocks.txt"
+            if (( proof != 0 )); then failed=1; fi
+          }
+
+          # This source marks 11 size tests in these three modules. Do not broaden collection to tests/.
+          pytest_block size 240 120 size_ratchet '' tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py
+          mapfile -d '' -t changed < <(git diff --name-only -z --diff-filter=ACMR "$BASE" "$SUBJECT" -- '*.py')
+          test "${#changed[@]}" -gt 0
+          printf '%s\n' "${changed[@]}" > "$REPORT/python-lint-files.txt"
+          run_block lint-f 45 .venv/bin/ruff check --no-cache --select F -- "${changed[@]}" || true
+          ordinary='not size_ratchet and not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke'
+          floor=$(PYTHONDONTWRITEBYTECODE=1 "$py" -c 'from ouroboros.test_selection import FLOOR_TESTS; print("\n".join(sorted(FLOOR_TESTS)))')
+          test -n "$floor"
+          mapfile -t floor_files <<< "$floor"
+          pytest_block floor 340 120 "$ordinary" '' "${floor_files[@]}"
+          pytest_block structure 150 120 "$ordinary" '' tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_docs_sync.py tests/test_design_system_css_static.py tests/test_web_typography_static.py \
+            tests/test_author_ui_kit.py tests/test_ui_fixture_lifecycle.py::test_ui_fixture_preserves_reap_diagnostic_when_parent_survives
+
+          if [[ "$NODE_READY" == success ]]; then
+            tap="$raw/node.tap"
+            if run_block node 240 "$PLAYWRIGHT_NODEJS_PATH" --test --test-timeout=60000 --test-concurrency=1 \
+                --test-reporter=tap --test-reporter-destination="$tap" \
+                web/tests/agents_settings.test.js web/tests/update_progress.test.js web/tests/chat_row_menu.test.js \
+                web/tests/skill_card_renderer.test.js web/tests/skills_page.test.js web/tests/deployment_extensions_ui.test.js \
+                web/tests/deployment_trusted_extensions_ui.test.js web/tests/ui_primitives.test.js web/tests/dashboard_read_states.test.js; then
+              if grep -Eq '^# tests [1-9][0-9]*$' "$tap" && grep -qx '# skipped 0' "$tap" && grep -qx '# todo 0' "$tap"; then
+                grep -E '^# (tests|pass|fail|skipped|todo) [0-9]+$' "$tap" > "$REPORT/node-counts.txt"
+              else
+                echo 'node TAP missing, empty or skipped' >> "$REPORT/blocks.txt"
+                failed=1
+              fi
+            fi
+          else
+            echo 'node NOT_RUN (Node setup)' >> "$REPORT/blocks.txt"
+            failed=1
+          fi
+
+          if [[ "$BROWSERS_READY" == success ]]; then
+            export OUROBOROS_UI_BROWSER_ENGINE=chromium
+            # The real server can boot and reap several times within one case.
+            pytest_block server-restart 1080 540 ui_browser '' \
+              tests/test_deployment_extensions_ui_browser.py::test_required_extensions_in_skills_settings_and_the_worker \
+              tests/test_deployment_extensions_ui_browser.py::test_the_loaded_error_tracker_widget_draws_what_each_process_observed \
+              tests/test_settings_restart_browser.py::test_pending_survives_reconnect_draft_and_restart_request \
+              tests/test_settings_restart_browser.py::test_a_saved_local_model_setting_waits_for_the_local_models_own_stop_then_start \
+              tests/test_ui_candidate_server.py::test_real_server_uses_disposable_candidate_and_keeps_identity_through_restart
+            pytest_block shell-360 240 180 ui_browser 360x844 \
+              tests/test_design_system_gate_browser.py::test_every_page_and_settings_tab_meets_shell_contract
+            # These cases already parametrize both engines. Do not run them in the per-engine loop.
+            pytest_block ui-parameterized 720 180 ui_browser '' \
+              tests/test_design_system_gate_browser.py::test_logs_first_filters_are_in_reach_before_and_after_the_first_history_read \
+              tests/test_agents_settings_browser.py::test_a_new_agents_boxes_are_pressed_by_their_rows \
+              tests/test_skills_read_state_browser.py::test_the_organization_notice_keeps_its_nodes_until_its_words_change \
+              tests/test_settings_tools_models_browser.py::test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row
+            pytest_block room-work 1020 180 ui_browser '' \
+              tests/test_room_work_browser.py::test_open_task_menu_never_outlives_its_census_state \
+              tests/test_room_work_browser.py::test_cardless_controls_never_open_after_close_leave_or_offline \
+              tests/test_room_work_browser.py::test_main_rows_say_each_census_state_with_its_own_tone_and_controls \
+              tests/test_room_work_browser.py::test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_dropped \
+              tests/test_room_work_browser.py::test_controls_follow_the_exact_attempt_partial_census_disconnect_and_finish \
+              tests/test_room_work_browser.py::test_view_question_reaches_the_exact_question_and_proves_its_room \
+              tests/test_room_work_browser.py::test_late_question_read_never_steals_reading_or_offers_back
+            for engine in chromium webkit; do
+              require_frames ui-parameterized \
+                "logs-reach-$engine-360x844-False-short-all-held.png" \
+                "logs-reach-$engine-360x844-False-short-all-read.png"
+              # These parametrized cases emit engine-neutral filenames. Select each case once.
+              pytest_block "filters-$engine" 240 180 ui_browser "$engine" tests/test_filter_counts_browser.py
+              require_frames "filters-$engine" \
+                filter-wrap-agents-320x640.png filter-wrap-installed-1133x744.png filter-wrap-browse-1133x744.png \
+                filter-counts-rtl-1180x820.png filter-counts-rtl-1230x838.png
+            done
+            for engine in chromium webkit; do
+              export OUROBOROS_UI_BROWSER_ENGINE="$engine"
+              case "$engine" in chromium) limit=720 ;; webkit) limit=900 ;; esac
+              pytest_block "ui-$engine" "$limit" 180 ui_browser '' \
+                tests/test_subscription_setup_browser.py::test_summary_local_artifact_and_late_review_pool_preserve_the_draft \
+                tests/test_subscription_setup_browser.py::test_proposal_for_other_roles_keeps_the_mounted_vision_draft \
+                tests/test_subscription_setup_browser.py::test_a_late_main_proposal_leaves_a_window_typed_on_the_inherited_light_with_its_old_source \
+                tests/test_subscription_setup_browser.py::test_model_roles_pin_context_fallback_and_manual_draft_survive_preview \
+                tests/test_subscription_setup_browser.py::test_late_catalog_does_not_restore_access_after_the_account_disconnects \
+                tests/test_subscription_setup_browser.py::test_an_agent_only_subscription_reads_what_it_runs_and_retry_stays_wherever_it_can_help \
+                tests/test_subscription_setup_browser.py::test_review_shortcut_reconciles_local_vision_before_preview \
+                tests/test_settings_tools_models_browser.py::test_mcp_address_typed_after_save_belongs_to_the_next_save \
+                tests/test_settings_tools_models_browser.py::test_mcp_draft_after_save_and_another_list_write \
+                tests/test_settings_tools_models_browser.py::test_mcp_header_stored_by_one_save_is_kept_by_the_next \
+                tests/test_settings_tools_models_browser.py::test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again \
+                tests/test_model_route_notes_browser.py \
+                tests/test_evolution_cleanup_browser.py
+              require_frames "ui-$engine" models-desktop.png summary-manual.png
+            done
+          else
+            echo 'browser blocks NOT_RUN (browser setup)' >> "$REPORT/blocks.txt"
+            failed=1
+          fi
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff --exit-code HEAD --
+          exit "$failed"
+      - name: Summarize focused results and gaps
+        if: ${{ !cancelled() }}
+        env:
+          SOURCE_OUTCOME: ${{ steps.subject.outcome }}
+          PYTHON_OUTCOME: ${{ steps.python.outcome }}
+          NODE_OUTCOME: ${{ steps.node.outcome }}
+          BROWSERS_OUTCOME: ${{ steps.browser_install.outcome }}
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/ui-ready-report"
+          mkdir -p "$report"
+          {
+            printf 'Focused Linux evidence (no test retries; not release qualification)\n\n'
+            printf 'Source: %s\nPython setup: %s\nNode setup: %s\nBrowser setup: %s\nChecks: %s\n' \
+              "$SOURCE_OUTCOME" "$PYTHON_OUTCOME" "$NODE_OUTCOME" "$BROWSERS_OUTCOME" "$CHECKS_OUTCOME"
+            for block in size lint-f floor structure node server-restart shell-360 ui-parameterized room-work filters-chromium filters-webkit ui-chromium ui-webkit; do
+              lines=$(grep -E "^$block " "$report/blocks.txt" 2>/dev/null || true)
+              printf '%s\n' "${lines:-$block NOT_RUN}"
+            done
+          } > "$report/summary.txt"
+          { echo '```text'; cat "$report/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload public projections and selected synthetic frames
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-ready-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ui-ready-report/*.txt
+            ${{ runner.temp }}/ui-ready-report/results/*/results.json
+            ${{ runner.temp }}/ui-ready-report/results/*/events.jsonl
+            ${{ runner.temp }}/ui-ready-report/frames/ui-*/models-desktop.png
+            ${{ runner.temp }}/ui-ready-report/frames/ui-*/summary-manual.png
+            ${{ runner.temp }}/ui-ready-report/frames/ui-parameterized/logs-reach-*-360x844-False-short-all-*.png
+            ${{ runner.temp }}/ui-ready-report/frames/filters-*/filter-wrap-agents-320x640.png
+            ${{ runner.temp }}/ui-ready-report/frames/filters-*/filter-wrap-installed-1133x744.png
+            ${{ runner.temp }}/ui-ready-report/frames/filters-*/filter-wrap-browse-1133x744.png
+            ${{ runner.temp }}/ui-ready-report/frames/filters-*/filter-counts-rtl-1180x820.png
+            ${{ runner.temp }}/ui-ready-report/frames/filters-*/filter-counts-rtl-1230x838.png
+          retention-days: 7
+          if-no-files-found: error
