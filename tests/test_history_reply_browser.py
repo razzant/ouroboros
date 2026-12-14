@@ -19,6 +19,7 @@ from ouroboros.chat_references import reference_from_row
 from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.projects_registry import bind_task_to_project, create_project
 from tests import _room_browser_shared as room_browser
+from tests._landing_marks import record_marks, start_landing
 from tests._shared import producer_evidence_dir
 from tests._task_map_shared import pick_on_map
 from tests.test_chat_history_paging_browser import _FRAMES, _idle, _open, _open_project, _result, _step
@@ -1035,28 +1036,10 @@ def _search_evidence(tmp_path):
 SEARCH_CATALOG = {"items": [], "errors": [], "model_sources": []}
 
 
-# A landing marks its row for 1.6 s (chat_reply.js markTarget, TARGET_MS), which a slow runner can outlast before it
-# reads the row. Every mark is recorded as it is set: the class arrives on the row and is still on when the change is
-# seen (a row marked again counts again). `_land` starts a landing's own record, so a check reads that landing's marks.
-_RECORD_QUOTE_TARGET = """() => {
-    window.__quoteMarks = [];
-    const marked = value => String(value || '').split(/\\s+/).includes('is-quote-target');
-    new MutationObserver(changes => {
-        const after = new Map();  // a row's class right after the change being read, newest change first
-        for (let index = changes.length - 1; index >= 0; index -= 1) {
-            const {target, oldValue} = changes[index];
-            const value = after.has(target) ? after.get(target) : target.getAttribute('class');
-            if (!marked(oldValue) && marked(value) && target.classList.contains('is-quote-target')
-                && !window.__quoteMarks.includes(target)) window.__quoteMarks.push(target);
-            after.set(target, oldValue);
-        }
-    }).observe(document, {subtree: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true});
-}"""
-
-
 def _land(page, key="Enter"):
-    """Land on the search's current match with ``key``; the mark record holds what this landing marks alone."""
-    page.evaluate("() => { window.__quoteMarks = []; }")
+    """Land on the search's current match with ``key``; the mark record (``tests/_landing_marks.py``) holds what this
+    landing marks alone."""
+    start_landing(page)
     page.keyboard.press(key)
 
 
@@ -1064,7 +1047,7 @@ def _open_main_for_search(page, url):
     """Main, as a client opening the app sees it: its socket open and its newest saved page drawn."""
     page.route("**/api/model-catalog*", lambda route: route.fulfill(json=SEARCH_CATALOG))
     page.add_init_script(f"({_CAPTURE_TEST_SOCKET})()")
-    page.add_init_script(f"({_RECORD_QUOTE_TARGET})()")
+    record_marks(page)
     page.goto(url, wait_until="domcontentloaded", timeout=30_000)
     page.wait_for_function("() => window.__testSockets?.some(socket => socket.readyState === WebSocket.OPEN)")
     page.locator("#chat-messages [data-history-id]").first.wait_for(state="attached", timeout=30_000)
@@ -3668,8 +3651,9 @@ def seed_moved_question(root):
 def test_a_moved_questions_answer_press_opens_its_card_in_the_project_and_back_returns_to_the_words(
         direct_server_with_data, browser_engine, tmp_path):
     """The asking work moved into a Project while Main still draws the question's pointer copy under the card's own
-    address. Pressing the answer's quote, which names that Project, opens the card there, never the copy beside it,
-    and Back returns to the same words in Main; an ordinary Reply to a loaded row still lands without a read."""
+    address; the copy's own Reply asks about the question from Main's composer and answers nothing. Pressing the
+    answer's quote, which names that Project, opens the card there, never the copy beside it, and Back returns to the
+    same words in Main; an ordinary Reply to a loaded row still lands without a read."""
     from urllib.parse import parse_qs, urlsplit
 
     from playwright.sync_api import expect, sync_playwright
@@ -3705,11 +3689,47 @@ def test_a_moved_questions_answer_press_opens_its_card_in_the_project_and_back_r
             assert [part[0] for part in facts["main_head"]] == [
                 "chat-quote-author", "chat-quote-room", "chat-quote-when", "chat-quote-away"], facts
             assert facts["main_head"][1][1] == f"· {project['name']}", facts
-            # Main draws the card's address once: as the pointer copy, which the host does not call the card.
+            # Main draws the card's address once: as the pointer copy, which the host does not call the card. The copy's
+            # row is named, so its bubble offers the standard Reply beside the card's own form (#5179).
+            copy = page.locator(f"#chat-messages [data-row-address={json.dumps(asked)}]")
+            reply = copy.locator(":scope > .chat-message-actions > .chat-message-reply")
+            expect(reply).to_have_count(1)
             facts["copies"] = page.evaluate("""address => [...document.querySelectorAll('#chat-messages [data-row-address]')]
-                .filter(node => node.dataset.rowAddress === address).map(node => node.className)""", asked)
-            assert facts["copies"] == ["chat-bubble assistant project-question"], facts
+                .filter(node => node.dataset.rowAddress === address).map(node => ({
+                    bubble: node.classList.contains('chat-bubble'), copy: node.classList.contains('project-question'),
+                    roles: ['assistant', 'user', 'system'].filter(role => node.classList.contains(role)),
+                    cards: node.querySelectorAll('.chat-quiz-card').length,
+                    copy_cards: node.querySelectorAll('.chat-quiz-card.project-question-card').length,
+                    replies: node.querySelectorAll(':scope > .chat-message-actions > .chat-message-reply').length,
+                }))""", asked)
+            assert facts["copies"] == [{"bubble": True, "copy": True, "roles": ["assistant"], "cards": 1,
+                                        "copy_cards": 1, "replies": 1}], facts
             page.screenshot(path=str(shots / f"moved-1-main-{browser_engine}.png"))
+
+            # That Reply asks about the question from Main's composer: its strip quotes the question Ouroboros asked,
+            # not the owner's answer, and names no other room. The card's own field and buttons stay the one way to
+            # answer it, so the press sends no decision and leaves the card as it was; the strip's Cancel then drops it.
+            form_keys = ("quiz", "state", "takes", "chosen", "answer")
+            form = copy.evaluate(_LANDED)
+            facts["copy_form"] = {key: form[key] for key in form_keys}
+            since = len(requests)
+            reply.click()
+            strip = page.locator("#page-chat .chat-quote--composer")
+            expect(strip).to_have_count(1)
+            expect(page.locator("#chat-input")).to_be_focused()
+            facts["strip"] = strip.evaluate("""node => ({kind: node.dataset.kind, author: node.dataset.author,
+                label: node.querySelector('.chat-quote-main')?.getAttribute('aria-label') || '',
+                rooms: node.querySelectorAll('.chat-quote-room, .chat-quote-away').length})""")
+            label = facts["strip"]["label"]
+            assert facts["strip"]["kind"] == "question" and facts["strip"]["author"] == "assistant", facts
+            assert label.startswith("Replying to ") and facts["strip"]["rooms"] == 0, facts
+            assert LATE_QUESTION.splitlines()[0].strip("*") in label and LATE_ANSWER not in label, facts
+            assert not [url for url in requests[since:] if urlsplit(url).path.startswith("/api/decisions")], facts
+            form = copy.evaluate(_LANDED)
+            assert {key: form[key] for key in form_keys} == facts["copy_form"], facts
+            assert not page.locator("#project-panel:not([hidden])").count(), facts
+            strip.locator(".chat-quote-cancel").click()
+            strip.wait_for(state="detached")
 
             # An ordinary Reply to a row Main has loaded lands on it at once: no address is read for it.
             since = len(requests)

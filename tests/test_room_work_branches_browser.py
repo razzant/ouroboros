@@ -36,6 +36,7 @@ import pytest
 
 from tests import test_room_work_backend_browser as backend
 from tests import test_room_work_browser as rw
+from tests._room_work_model import ALPHA, BRAVO, CHARLIE, ScriptedModel
 
 subscription_ui = rw.subscription_ui
 direct_server_with_data = backend.direct_server_with_data
@@ -1147,10 +1148,10 @@ def test_real_row_hurry_wrap_up_stop_and_restart_with_page_open(direct_server_wi
 
     server = direct_server_with_data
     url, data_dir = server["url"], server["data_dir"]
-    alpha, bravo, charlie = backend.ALPHA, backend.BRAVO, backend.CHARLIE
+    alpha, bravo, charlie = ALPHA, BRAVO, CHARLIE
     evidence = backend.Evidence(data_dir, f"row-actions-restart-{engine}")
     marks = {alpha: "RW-ALPHA-9K", bravo: "RW-BRAVO-9K"}
-    model = backend.ScriptedModel(monkeypatch, holds=marks.values())
+    model = ScriptedModel(monkeypatch, holds=marks.values())
     server["stop_server"]()
     backend._seed_roots(data_dir, (alpha, bravo, charlie), filler=10)
     server["start_server"]()

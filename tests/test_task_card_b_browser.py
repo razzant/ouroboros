@@ -1067,9 +1067,17 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
     that line, and the facts and commands keep their one band under it."""
     playwright = _skip_without_smoke()
     state = {"supervisor_ready": True, "active_chat_activities_complete": True, "active_chat_activities": CENSUS[-1:]}
+    # The host's queue facts for this managed work. Its shown name alone names no Project: the server's rule offers Turn
+    # into project once they hold the owner's saved message it answers (project_placement.convertible_to_project).
+    named = {"suggested_name": WORK_TITLE}
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state,
+                                                        raw={"w-root": named},
                                                         details={"w-root": {"task_id": "w-root", **detail}}) as room:
         room["emit"](WORK)
+        _settle(room["page"])
+        unasked = room["facts"]("w-root")
+        room["raw"]["w-root"] = {**named, **ASKED["w-root"]}
+        room["page"].evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], room["raw"]))
         _settle(room["page"])
         facts = _read_receipt(room, "w-root")
         _assert_b_root(facts, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
@@ -1080,6 +1088,9 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
         shot = _evidence(f"swarm-{engine}-{theme}-{width}-{'long' if detail is SWARM_LONG else 'short'}.png")
         if shot:
             room["page"].locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
+        expected_unasked = [button["name"] for button in facts["buttons"]]
+        expected_unasked.remove("Turn into project")
+        assert [button["name"] for button in unasked["buttons"]] == expected_unasked, unasked
 
 
 @pytest.mark.parametrize("engine", ["webkit", "chromium"])
