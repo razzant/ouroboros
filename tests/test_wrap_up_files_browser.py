@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import zipfile
 from collections import deque
 from hashlib import sha256
@@ -154,10 +155,13 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
     from playwright.sync_api import expect
 
     from ouroboros import headless
+    from ouroboros.outcomes import normalize_outcome_axes
     from ouroboros.startup_task_files import recover_terminal_task_files
-    from ouroboros.task_finalization import prepare_terminal_send_event
-    from ouroboros.task_results import write_task_result
+    from ouroboros.task_finalization import prepare_terminal_send_event, stamp_root_final_phase
+    from ouroboros.task_results import load_task_result, write_task_result
     from ouroboros.task_store import patch_document
+    from ouroboros.terminal_projection import live_terminal_event
+    from ouroboros.utils import utc_now_iso
     from supervisor import events_chat_delivery, message_bus
 
     page = subscription_ui["page"]
@@ -228,17 +232,31 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         return row
 
     patch_document(root, task_id, with_ordinary_files)
-    detail = client.get(f"/api/tasks/{task_id}").json()
+    uri = f"/api/tasks/{task_id}"
+    response = client.get(uri)
+    assert response.status_code == 200
+    detail = response.json()
     assert detail["status"] == "completed"
     assert detail["artifact_bundle"]["status"] == ("failed" if export_fails else "missing")
     assert detail["workspace_capture"]["status"] == "missing" and not detail["workspace_capture"]["manifest"]
     assert bool(detail["artifact_error"]) is export_fails
-    assert [row["name"] for row in detail["artifacts"][:12]] == [row["name"] for row in ordinary]
+    reports = [row["name"] for row in ordinary]
+    assert [row["name"] for row in detail["artifacts"] if row["kind"] == "task_artifact"] == reports
+    export_name = "memory_export.json"
+    exports = [row for row in detail["artifacts"] if row["kind"] == "memory_export"]
+    assert len(exports) == int(export_fails)
+    if export_fails:
+        [export] = exports
+        assert export["name"] == export_name and export["status"] == "failed"
+        assert export["errors"] and not export.get("path") and not export.get("relpath")
+        unavailable = client.get(f"{uri}/artifacts/{export_name}", params={"relpath": export_name})
+        assert unavailable.status_code == 404
     historic = {row.get("relpath") or row["name"]: row for row in detail["artifacts"]
                 if row["kind"] == "workspace_capture_history"}
     assert historic[archive.name]["sha256"] == sha256(original).hexdigest()
     assert historic[manifest.name]["measured"] is False
     assert historic[missing.name]["status"] == "missing"
+    assert client.get(f"{uri}/artifacts/{missing.name}").status_code == 404
     assert detail["artifact_archives"]["captures"]["files"] == 4
     for member, data in versions:
         relpath = member.relative_to(base).as_posix()
@@ -246,33 +264,60 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
 
     message_bus.send_with_budget(1, "Restoring saved files.", is_progress=True, task_id=task_id, narration=True)
     sent = _push(mounted, frames)
-    event = prepare_terminal_send_event(
-        root, {"id": task_id, "chat_id": 1}, reply, {"terminal_origin": "model_final"},
-        {"type": "send_message", "task_id": task_id, "chat_id": 1, "text": reply,
-         "progress_meta": {"task_terminal_status": "completed"}}, presence=False)
+    turn = {"id": task_id, "chat_id": 1}
+    send = {"type": "send_message", "task_id": task_id, "chat_id": 1, "text": reply}
+    stamp_root_final_phase(send, turn, post_task_open=True, terminal_status=detail["status"])
+    event = prepare_terminal_send_event(root, turn, reply, {"terminal_origin": "model_final"}, send, presence=False)
     events_chat_delivery._handle_send_message(event, sender)
     _push(mounted, frames, sent)
-    mounted["refresh"](active_chat_activities=[])
     page.get_by_text(reply, exact=True).wait_for()
+    # An authored answer is not the artifact outcome. Carry the settled result on the
+    # supervisor's terminal-log seam, so the live view and replay have comparable facts.
+    settled = load_task_result(root, task_id, strict=True)
+    done = {"type": "task_done", "task_id": task_id, "task_type": "task", "chat_id": 1,
+            "ts": utc_now_iso(), "task_attempt": task["task_attempt"], "status": settled["status"],
+            "outcome_axes": normalize_outcome_axes(settled), "artifact_bundle": settled["artifact_bundle"],
+            "artifact_status": settled["artifact_bundle"]["status"], "terminal_origin": settled["terminal_origin"]}
+    sent = len(frames)
+    message_bus.get_bridge().push_log(live_terminal_event(root, done, settled))
+    _push(mounted, frames, sent)
+    mounted["refresh"](active_chat_activities=[])
 
     engine = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
     case = "export-failed" if export_fails else "blank-explanation"
+    shown_reports = 7 if export_fails else 8  # the failed export is one ordinary entry, not a historical member
+    hidden_label = f"+{len(reports) - shown_reports} more files"
+    card = page.locator(f'.chat-live-card[data-task-id="{task_id}"]')
 
     def check(phase):
         expect(page.locator("html")).to_have_attribute("data-theme", theme)
         assert page.viewport_size == {"width": 1000, "height": 681}
         assert float(page.locator("html").evaluate("el => getComputedStyle(el).zoom")) == pytest.approx(1.1)
+        expect(card.locator(":scope > [data-live-summary-button] [data-live-phase]")).to_have_text("Failed")
         files = _open_files(page, task_id)
+        expect(card.get_by_text("Some result files are missing or could not be preserved.", exact=False).first).to_be_visible()
         prefix = f"earlier-files-{engine}-{theme}-{case}-{phase}"
         gap = files.get_by_text("The shared folder was not captured again.", exact=False)
         expect(gap).to_contain_text("may be incomplete")
         export_note = files.get_by_text("memory export could not be saved", exact=False)
         expect(export_note).to_have_count(int(export_fails))
+        failed_export = files.get_by_text(export_name, exact=False)
+        if export_fails:
+            expect(failed_export).to_contain_text("failed")
+            expect(failed_export).to_be_visible()
+        else:
+            expect(failed_export).to_have_count(0)
+        expect(files.get_by_role("link", name=export_name, exact=True)).to_have_count(0)
         earlier_manifest = files.get_by_role("link", name=manifest.name, exact=True)
         expect(earlier_manifest.locator("xpath=..")).to_contain_text("earlier capture, unverified")
-        expect(files.get_by_text(missing.name, exact=False)).to_contain_text("earlier capture, missing")
+        expect(earlier_manifest).to_have_attribute("href", f"{uri}/artifacts/{manifest.name}")
+        missing_row = files.get_by_text(missing.name, exact=False)
+        expect(missing_row).to_contain_text("earlier capture, missing")
         expect(files.get_by_role("link", name=missing.name, exact=True)).to_have_count(0)
-        expect(files.get_by_text("+4 more files", exact=True)).to_be_visible()
+        expect(files.get_by_role("link", name=re.compile(r"^report-\d{2}\.txt$"))).to_have_text(reports[:shown_reports])
+        expect(files.locator(".chat-live-line-time")).to_have_text(f"{20 if export_fails else 19} files")
+        overflow = files.get_by_text(hidden_label, exact=True)
+        expect(overflow).to_be_visible()
         assert str(root) not in files.inner_html() and "private-memory" not in files.inner_html()
         link = files.get_by_role("link", name=archive.name, exact=True)
         expect(link).to_have_attribute("href", f"/api/tasks/{task_id}/artifacts/{archive.name}")
@@ -283,17 +328,22 @@ def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp
         page.screenshot(path=str(out / f"{prefix}.png"), animations="disabled")
         expect(files).to_be_in_viewport(ratio=0.98)
         expect(files.locator(".chat-live-line-title")).to_be_in_viewport(ratio=0.95)
-        expect(files.get_by_text("+4 more files", exact=True)).to_be_in_viewport(ratio=0.95)
+        expect(overflow).to_be_in_viewport(ratio=0.95)
+        if export_fails:
+            expect(failed_export).to_be_in_viewport(ratio=0.95)
         link.scroll_into_view_if_needed()
         page.evaluate(FRAMES)
         expect(gap).to_be_in_viewport(ratio=0.95)
         expect(link).to_be_in_viewport(ratio=0.95)
+        expect(missing_row).to_be_in_viewport(ratio=0.95)
         page.screenshot(path=str(out / f"{prefix}-links.png"), animations="disabled")
 
         with page.expect_download() as download:
             link.click()
         assert download.value.failure() is None
         assert download.value.path().read_bytes() == original
+        manifest_response = page.request.get(earlier_manifest.evaluate("link => link.href"))
+        assert manifest_response.status == 200 and manifest_response.body() == original_manifest
         return files
 
     check("live")

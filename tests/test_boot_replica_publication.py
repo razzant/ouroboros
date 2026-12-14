@@ -11,11 +11,13 @@ from ouroboros import headless, obligations, store, workspace_file_outputs
 from ouroboros.artifacts import artifact_record, copy_directory_to_task_artifacts, copy_file_to_task_artifacts
 from ouroboros.startup_task_files import recover_terminal_task_files
 from ouroboros.task_custody import settle_child_drive
+from ouroboros.task_reads import TaskReads
 from ouroboros.task_results import load_task_result, write_task_result
-from ouroboros.task_status import execution_owner_record
+from ouroboros.task_status import execution_owner_record, load_effective_task_result
 from ouroboros.tools.subagent_integration import _locate_child_patch
 from tests._task_file_http import task_file_client
 from tests._workspace_git import git_repository, publish_capture
+from tests.test_delegate_sweep_refresh import _kill_env
 
 
 def _link(path, target):
@@ -172,6 +174,301 @@ def _reopen_fixed_capture(root, child, task, facts, *, resumed=None):
     return base, old
 
 
+@pytest.mark.parametrize("layout", ["producer-path", "configured-alias", "destination-member"])
+def test_boot_does_not_adopt_the_manifest_the_resumed_task_made_historical(tmp_path, monkeypatch, layout):
+    root, child, _, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    old, _ = publish_capture(child, task)
+    write_task_result(child, tid, "completed", result="withdrawn ending")
+    producer = load_task_result(child, tid)
+    artifacts = producer["artifacts"]
+    if layout == "configured-alias":
+        alias = _link(root.with_name("configured-data"), root)
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(alias))
+        artifacts = [{**row, "path": str(alias / Path(row["path"]).relative_to(root))} for row in artifacts]
+    obligations.drive_started(root, {**task, "drive_root": str(child), "_phase_generation": "resumed-handoff"})
+    write_task_result(root, tid, "running", **facts, child_drive_root=str(child), artifacts=artifacts,
+                      artifact_status=producer["artifact_status"], artifact_finalized_at=producer["artifact_finalized_at"])
+    headless.reopen_capture_at_entry(root, tid)
+    held = load_task_result(root, tid)
+    assert held["artifact_status"] == "pending"
+    old_bytes = {name: (old / name).read_bytes() for name in ("workspace_patch.json", "workspace.patch")}
+
+    def no_recapture(*args, **kwargs):
+        pytest.fail("recaptured the still owed workspace")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(headless, "write_workspace_patch_artifacts", no_recapture)
+        report = recover_terminal_task_files(root, set())
+        assert report["unresolved"] == [tid] and not report["recovered"], report
+        assert headless.adopt_child_drive(root, child, tid) == held
+        assert load_task_result(root, tid) == held
+        assert tid in obligations.members(root, "pending_drives")
+
+    # A new manifest address admits a new publication even when workspace.patch has the very same bytes.
+    write_task_result(child, tid, "completed", artifact_status="finalizing")
+    new, _ = publish_capture(child, task)
+    write_task_result(child, tid, "completed", result="new ending")
+    assert new != old and (new / "workspace.patch").read_bytes() == old_bytes["workspace.patch"]
+    assert load_task_result(root, tid) == held  # the producer's own ending has not been copied back
+    if layout == "destination-member":
+        # Only the PATCH collides and only at its destination. Even a missing historic address is reserved.
+        (collision,) = headless._capture_history([artifact_record(new / "workspace.patch", kind="workspace_patch")])
+        target = headless.task_artifacts_dir(root, tid) / (new / "workspace.patch").relative_to(old)
+        write_task_result(root, tid, "running", artifacts=[*held["artifacts"], {**collision, "path": str(target)}])
+        shown, whole, _ = _shown(root, tid)
+        assert shown["status"] == whole["status"] == "running"
+        assert "artifacts" not in shown
+        return
+    shown, whole, _ = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "completed"
+    assert shown["artifact_status"] == whole["artifact_status"] == load_task_result(child, tid)["artifact_status"]
+    assert shown["_result_text_present"] and whole["result"] == "new ending"
+    assert "artifacts" not in shown
+    report = recover_terminal_task_files(root, set())
+    assert report["recovered"] == [tid] and not report["unresolved"], report
+    assert load_task_result(root, tid)["result"] == "new ending"
+    assert {name: (old / name).read_bytes() for name in old_bytes} == old_bytes
+    prefix = new.relative_to(old).as_posix()
+    _visible(root, tid, f"{prefix}/workspace_patch.json", {f"{prefix}/{name}": (new / name).read_bytes() for name in old_bytes})
+
+
+def _withdrawn_capture(root, child, task, facts, ending="completed"):
+    """The held state above: the resumed row reopened the capture its earlier attempt published on the child, whose
+    ended row still names that manifest at the child's own address."""
+    tid = task["id"]
+    old, _ = publish_capture(child, task, ending=ending)
+    write_task_result(child, tid, ending, result="withdrawn ending")
+    producer = load_task_result(child, tid)
+    assert (producer["status"], producer["result"]) == (ending, "withdrawn ending")
+    obligations.drive_started(root, {**task, "drive_root": str(child), "_phase_generation": "resumed-handoff"})
+    write_task_result(root, tid, "running", **facts, child_drive_root=str(child), artifacts=producer["artifacts"],
+                      artifact_status=producer["artifact_status"], artifact_finalized_at=producer["artifact_finalized_at"])
+    headless.reopen_capture_at_entry(root, tid)
+    return old
+
+
+def _shown(root, tid):
+    """One history page's read of the task (display views through ``TaskReads``) and the whole-document read."""
+    reads = TaskReads(root)
+    reads.prefetch([tid])
+    return reads.effective(tid), load_effective_task_result(root, tid, materialize_artifacts=False), reads
+
+
+@pytest.mark.parametrize(("pair", "alias_source"), [
+    pytest.param("different", None, id="different"), pytest.param("same", None, id="same"),
+    pytest.param("producer-moved", None, id="producer-moved"),
+    ("same", "configured"), ("capture-not-ready", "configured"), ("alias-moved", "caller"),
+])
+def test_capture_readiness_follows_the_selected_failed_ending(tmp_path, monkeypatch, pair, alias_source):
+    from ouroboros.headless_status import ARTIFACT_READY_STATUSES
+    from ouroboros.post_task_checkpoint import replica_attempt_matches
+    from ouroboros.task_store import result_text_at, signature
+
+    root, child, work, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    old = _withdrawn_capture(root, child, task, facts, ending="failed")
+    write_task_result(child, tid, "failed", artifact_status="finalizing")
+    first, _ = publish_capture(child, task, ending="failed")
+    write_task_result(child, tid, "failed", result="first failure")
+    headless.adopt_child_drive(root, child, tid)
+    canonical = load_task_result(root, tid)
+    assert (canonical["status"], canonical["child_status"], canonical["result"]) == ("failed", "failed", "first failure")
+    assert canonical["artifact_status"] == "pending" and not canonical.get("artifact_finalized_at")
+    assert any(row.get("kind") == "workspace_capture_history" for row in canonical["artifacts"])
+    assert not any(row.get("kind") == "workspace_patch_manifest" for row in canonical["artifacts"])
+
+    # A different snapshot of the same working folder and the same physical failed attempt.
+    (work / "report.txt").write_bytes(b"second snapshot\n")
+    write_task_result(child, tid, "failed", artifact_status="finalizing")
+    second, _ = publish_capture(child, task, ending="failed")
+    answer = "second failure" if pair in {"different", "alias-moved"} else "first failure"
+    write_task_result(child, tid, "failed", result=answer)
+    replica = load_task_result(child, tid)
+    assert len({old, first, second}) == 3 and replica_attempt_matches(canonical, replica)
+    assert replica["status"] == "failed" and replica["result"] == answer
+    assert all(canonical.get(key) == replica.get(key) for key in ("terminal_origin", "reason_code", "error"))
+    assert replica["artifact_status"] in ARTIFACT_READY_STATUSES
+    [manifest] = [Path(row["path"]) for row in replica["artifacts"] if row["kind"] == "workspace_patch_manifest"]
+    assert manifest == second / "workspace_patch.json" and manifest.is_file()
+    (root / "state" / "queue_snapshot.json").write_text('{"running":[],"pending":[]}', encoding="utf-8")
+
+    read_root = root
+    if alias_source:
+        alias = _link(root.with_name("linked-data"), root)
+        child_alias = alias / child.relative_to(root)
+        if alias_source == "configured":
+            monkeypatch.setenv("OUROBOROS_DATA_DIR", str(alias))
+        else:
+            read_root = alias
+        held = write_task_result(root, tid, "failed", child_drive_root=str(child_alias))
+        assert held["child_drive_root"] == str(child_alias)
+
+    if pair == "alias-moved":
+        reads = TaskReads(read_root)
+        view = reads.load(child, tid)
+        assert view["artifact_status"] in ARTIFACT_READY_STATUSES
+        assert any(row["path"] == str(manifest) for row in reads.manifest_rows(view, child))
+        seq = signature(child, tid)[0]
+        write_task_result(child_alias, tid, "failed", result="first failure", artifact_status="finalizing")
+        moved = signature(child_alias, tid)[0]
+        assert moved > seq and result_text_at(child_alias, tid, moved) == "first failure"
+        assert result_text_at(child, tid, seq) is None
+        # The newer alias view agrees with canonical, but its words cannot approve the older physical capture.
+        reads.prefetch([tid])
+        shown = reads.effective(tid)
+        assert shown["status"] == "running" and shown["artifact_status"] not in ARTIFACT_READY_STATUSES
+        pin = reads.answer_pin(tid, canonical["task_attempt"])
+        assert pin is not None and pin[:2] == (str(read_root), tid)
+        return
+
+    if pair == "producer-moved":
+        reads = TaskReads(root)
+        reads.prefetch([tid])
+        view = reads.load(child, tid)
+        assert view["_result_text_present"] and "result" not in view
+        # Pin the manifest before moving the row: the refusal must come from the answer read, not missing manifest facts.
+        assert any(row["path"] == str(manifest) for row in reads.manifest_rows(view, child))
+        seq = signature(child, tid)[0]
+        write_task_result(child, tid, "failed", last_line="producer moved past the display revision")
+        assert signature(child, tid)[0] > seq and result_text_at(child, tid, seq) is None
+        assert reads.effective(tid)["status"] == "running"
+
+    if alias_source:
+        if pair == "capture-not-ready":
+            write_task_result(child, tid, "failed", artifact_status="finalizing")
+        reads = TaskReads(read_root)  # no prefetch to supply an accidental pin for the candidate spelling
+        shown = reads.effective(tid)
+        whole = load_effective_task_result(read_root, tid, materialize_artifacts=False)
+    else:
+        shown, whole, reads = _shown(root, tid)
+    assert reads.queue_task_status(read_root, tid) == ("", {})
+    if pair == "different":
+        assert whole["status"] == "running" and whole["artifact_status"] not in ARTIFACT_READY_STATUSES
+        expected_pin = root
+    elif pair == "capture-not-ready":
+        assert (whole["status"], whole["artifact_status"]) == ("running", "pending")
+        assert whole["artifacts"] == canonical["artifacts"] and not whole.get("artifact_finalized_at")
+        expected_pin = child  # files refused, but the admitted physical view still lends its answer
+    else:
+        assert whole["status"] == "failed" and whole["artifact_status"] == replica["artifact_status"]
+        expected_pin = child
+    assert (shown["status"], shown["artifact_status"]) == (whole["status"], whole["artifact_status"])
+    assert whole["result"] == "first failure" and "result" not in shown and "artifacts" not in shown
+    pin = reads.answer_pin(tid, canonical["task_attempt"])
+    assert pin is not None
+    assert pin[:2] == (str(expected_pin), tid) and reads.answer_words_at(pin) == "first failure"
+
+
+@pytest.mark.parametrize("changed", ["canonical", "producer"])
+def test_display_does_not_use_capture_facts_from_a_later_revision(tmp_path, monkeypatch, changed):
+    from ouroboros.task_store import signature
+
+    root, child, _, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    write_task_result(root, tid, "running", **facts, child_drive_root=str(child), artifact_status="pending")
+    publish_capture(child, task)
+    write_task_result(child, tid, "completed", result="current producer answer")
+    (root / "state" / "queue_snapshot.json").write_text('{"running":[],"pending":[]}', encoding="utf-8")
+    reads = TaskReads(root)
+    source = root if changed == "canonical" else child
+    reads.load(root, tid)
+    reads.load(child, tid)
+    before = signature(source, tid)
+    write_task_result(source, tid, "running" if changed == "canonical" else "completed", last_line="newer revision")
+    assert signature(source, tid)[0] > before[0]
+    assert reads.queue_task_status(root, tid) == ("", {})
+    shown = reads.effective(tid)
+    assert shown["status"] == "running" and "artifacts" not in shown
+    assert load_task_result(root, tid)["artifact_status"] == "pending"
+    assert _shown(root, tid)[0]["status"] == "completed"
+
+
+@pytest.mark.parametrize("ending", ["completed", "failed"])
+@pytest.mark.parametrize("held", ["reopened", "cancel-captured"])
+def test_a_withdrawn_ending_settles_nothing_whatever_capture_the_row_holds_now(tmp_path, monkeypatch, held, ending):
+    """The cancel path can publish a fresh capture of the reopened row and then lose its claim or fail before the
+    terminal write (``supervisor/task_lifecycle.py``): the row is still running, now with a current capture beside its
+    history, and the child is still the earlier attempt's ended row at the withdrawn address. No reader takes that
+    ending: copy-back with the row's facts or a bare task, boot, the whole-document read, and a page of display views,
+    which drop the artifact rows the decision reads (#1528)."""
+    root, child, _, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    _withdrawn_capture(root, child, task, facts, ending)
+    if held == "cancel-captured":
+        headless.finalize_task_artifacts(root, task)
+    row = load_task_result(root, tid)
+    assert row["status"] == "running"
+    assert (row["artifact_status"] not in (None, "", "pending", "finalizing")) == (held == "cancel-captured")
+    with monkeypatch.context() as patch:
+        patch.setattr(headless, "write_workspace_patch_artifacts", lambda *a, **kw: pytest.fail("recaptured"))
+        assert headless.adopt_child_drive(root, child, tid) == row
+        assert headless.copy_child_task_result(root, {"id": tid, "drive_root": str(child)}) == row
+        assert tid not in recover_terminal_task_files(root, set())["recovered"]
+        assert load_task_result(root, tid) == row
+    shown, whole, _ = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "running"
+    assert not shown.get("_result_text_present") and not whole.get("result")
+    assert "workspace_capture_history" not in json.dumps(shown, default=str)  # the rows decide, never enter the page
+
+
+def test_cancel_on_miss_keeps_the_rows_own_capture_when_a_new_child_ending_wins(tmp_path, monkeypatch):
+    """The cancel lane that finds no worker first copies the child's own ending back (completion wins). It passed a bare
+    task, which skipped a workspace row's merge, so the child's rows replaced the row's current capture and history; the
+    rows' own facts keep both. A new manifest address is a new ending even when its patch has the same bytes, on a page
+    of display views as in the whole-document read."""
+    from supervisor import cancel_publication, terminal_delivery
+
+    root, child, _, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    old = _withdrawn_capture(root, child, task, facts)
+    headless.finalize_task_artifacts(root, task)  # the cancel capture whose terminal write never happened
+    row = load_task_result(root, tid)
+    own = headless.current_workspace_manifest(root, tid, row)
+    write_task_result(child, tid, "completed", artifact_status="finalizing")
+    new, _ = publish_capture(child, task)
+    write_task_result(child, tid, "completed", result="new ending")
+    assert new != old and (new / "workspace.patch").read_bytes() == (old / "workspace.patch").read_bytes()
+    shown, whole, _ = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "completed"
+    env = _kill_env(root, monkeypatch)
+    monkeypatch.setattr(terminal_delivery, "deliver_miss_lane_outcome", lambda *a, **kw: True)
+    monkeypatch.setattr(env.tl, "_settle_intent", lambda *a, **kw: None)
+    intent = {"task_id": tid, "request_id": "r1", "generation": 1}
+    outcome = cancel_publication._finalize_cancel_intent_on_miss(env.q, tid, intent=intent)
+    assert outcome == cancel_publication.CANCEL_ALREADY_SETTLED
+    stored = load_task_result(root, tid)
+    assert stored["status"] == "completed" and stored["result"] == "new ending"
+    assert headless.current_workspace_manifest(root, tid, stored) == own
+    assert stored["artifact_status"] == row["artifact_status"]
+
+    def history(document):
+        return {(item.get("capture_kind"), item.get("sha256")) for item in document["artifacts"]
+                if item.get("kind") == "workspace_capture_history"}
+
+    assert history(row) and history(row) <= history(stored)
+
+
+def test_a_page_reads_capture_rows_back_once_and_only_for_ended_replicas(tmp_path, monkeypatch):
+    """A live replica needs no capture read. An ending without publication needs only the canonical batch;
+    a new publication also needs the producer's capture rows, once for repeated use of the page."""
+    root, child, _, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    write_task_result(root, tid, "running", **facts, child_drive_root=str(child))
+    write_task_result(child, tid, "running", **facts)
+    shown, whole, live = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "running"
+    write_task_result(child, tid, "completed", result="the child's own answer", artifact_status="finalizing")
+    shown, whole, unpublished = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "running"
+    assert unpublished.store_reads == live.store_reads + 1
+    publish_capture(child, task)
+    shown, whole, reads = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "completed"
+    assert reads.effective(tid)["status"] == "completed" and "artifacts" not in shown
+    assert reads.store_reads == unpublished.store_reads + 1
+
+
 @pytest.mark.parametrize("layout", ["git", "git-alias", "direct", "direct-immutable", "direct-immutable-missing",
                                     "damaged-git", "earlier-attempt"])
 def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_path, monkeypatch, layout):
@@ -212,6 +509,9 @@ def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_pa
         url = f"/api/tasks/{tid}"
         assert not http.get(url).json()["workspace_capture"]["manifest"]
         assert http.get(f"{url}/artifacts/workspace_patch.json").content == old["workspace_patch.json"]
+    shown, whole, _ = _shown(root, tid)
+    assert shown["status"] == whole["status"] == "running"
+    assert "artifacts" not in shown
     if layout == "damaged-git":
         (original / dependency).write_bytes(b"!" * len(raw[dependency]))
     report = recover_terminal_task_files(root, set())

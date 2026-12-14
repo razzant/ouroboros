@@ -62,6 +62,28 @@ _TRULY_TERMINAL_STATUSES = frozenset({
     STATUS_CANCELLED,
     STATUS_REJECTED_DUPLICATE,
 })
+
+
+def task_result_ended(row: Any) -> bool:
+    """Only a well-formed row naming a final status settles."""
+    return isinstance(row, dict) and isinstance(row.get("status"), str) and row["status"] in _TRULY_TERMINAL_STATUSES
+
+
+def terminal_source_present(current: dict, source: Any, *, root, task_id, producer=None) -> bool:
+    """A same-attempt end can settle; an already-ended row keeps foreign bytes without adopting their ending.
+
+    An ending whose capture was retired in that producer cannot settle a reopened row.
+    """
+    from ouroboros.post_task_checkpoint import replica_attempt_matches
+    from ouroboros.workspace_capture_result import replica_manifest_retired
+
+    if not task_result_ended(source):
+        return False
+    if not replica_attempt_matches(current, source):
+        return task_result_ended(current)
+    return producer is None or not replica_manifest_retired(root, task_id, current, producer, source)
+
+
 _STATUS_RANK = {
     STATUS_REQUESTED: 0,
     STATUS_SCHEDULED: 1,

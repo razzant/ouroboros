@@ -487,9 +487,10 @@ def prepare_closure(q: Any, task_id: str, task: Dict[str, Any], intent: Optional
     try:
         stored = load_task_result(root, task_id, strict=True) or {}
         child = _child_drive_from_task(task)
-        # Another attempt's settled replica is no end of this live one (``headless.terminal_source_present``).
+        # Another attempt's or a withdrawn capture's settled replica is no end of this live one.
         if (child is not None and not terminal_task_files_ready(root, task, stored)
-                and terminal_source_present(stored, load_task_result(child, task_id, strict=True))):
+                and terminal_source_present(stored, load_task_result(child, task_id, strict=True),
+                                            root=root, task_id=task_id, producer=child)):
             if prepare_terminal_task_files(root, task).get("terminal_source_present") is not True:
                 raise RuntimeError("terminal file publication is unresolved")
             stored = load_task_result(root, task_id, strict=True) or {}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import re
@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from ouroboros.confined_files import confined_directory, lexical_relative, physical_path, relative_parts, root_spellings
-from ouroboros.headless_status import ARTIFACT_READY_STATUSES, ARTIFACT_STATUS_FAILED
+from ouroboros.headless_status import ARTIFACT_READY_STATUSES, ARTIFACT_STATUS_FAILED, _FINAL_STATUSES
 
 
 def _address(row):
@@ -55,7 +55,7 @@ def history_matches_bytes(row, observed):
 def current_capture_rows(result):
     """Only the canonical row's exact ready publication can keep a capture kind through relocation."""
     if (result.get("artifact_status") in ARTIFACT_READY_STATUSES and not result.get("artifact_error")
-            and not result.get("native_capture_pending") and _has_manifest(result)):
+            and not result.get("native_capture_pending") and _has_manifest(result.get("artifacts"))):
         return [row for row in result.get("artifacts", []) if isinstance(row, dict) and row.get("kind") in _CAPTURE_FILES]
     return []
 
@@ -232,8 +232,6 @@ def _manifest_only_file_changes(manifest):
 
 
 def _historical_generation(store, base, prefix, workspace, spellings, copied):
-    from contextlib import nullcontext
-
     try:
         handle, info = store.open_for_read("workspace_patch.json")
     except FileNotFoundError:
@@ -340,66 +338,80 @@ def has_readable_memory_export(root, base, rows):
     return False
 
 
-def _has_manifest(result):
-    return any(isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest"
-               for row in result.get("artifacts") or [])
+def _has_manifest(rows):
+    return any(isinstance(row, dict) and row.get("kind") == "workspace_patch_manifest" for row in rows or ())
 
 
 def _replica_prefix(sha256):
     return f"captures/replica-{sha256}/" if re.fullmatch(r"[a-f0-9]{64}", str(sha256 or "")) else ""
 
 
-def _replica_collides(canonical, child, previous, rows, spellings):
-    reserved = capture_reservations(canonical, previous, spellings)
+def _replica_collides(destination, child, previous, rows, spellings, *, kinds=_CAPTURE_FILES):
+    reserved = capture_reservations(destination, previous, spellings)
     try:
-        return any(reserved(rel)[1] for row in rows if row.get("kind") in _CAPTURE_FILES
-                   and (rel := lexical_relative(child, row.get("path"), spellings)))
+        return any(reserved(rel)[1] for row in rows if isinstance(row, dict)
+                   and row.get("kind") in kinds and (rel := lexical_relative(child, row.get("path"), spellings)))
     except OSError:
         return True  # the passive reader cannot prove an independent address
 
 
-def read_replica(root, task_id, canonical, candidate, load, *, startup=False):
-    """Read the selected result once. Only a host-admitted store can supply its first current capture, and only
-    a replica of the canonical row's own attempt (``replica_attempt_matches``, where attempt 0 is never 1) may
-    become current; another attempt's replica is read for history, never as the row's current capture."""
+def replica_manifest_retired(root, task_id, canonical, producer, replica, *, rows=None):
+    """An ended replica whose manifest address the canonical row keeps as history is withdrawn, whatever that row holds now."""
     from ouroboros.artifacts import task_artifact_dir_path
+
+    held = rows(canonical, root) if rows else canonical.get("artifacts") or ()
+    if held is not None and not any(isinstance(row, dict) and row.get("kind") == "workspace_capture_history" for row in held):
+        return False  # nothing kept as history; ``None`` (a view's rows ``TaskReads`` cannot read) proves nothing new
+    spellings = restored_store_spellings(root)
+    child = task_artifact_dir_path(physical_path(spellings, producer), task_id)
+    current = None if held is None else rows(replica, producer) if rows else replica.get("artifacts") or ()
+    return child.is_relative_to(spellings[0]) and (current is None or _replica_collides(
+        child, child, {"artifacts": held}, current, spellings, kinds={"workspace_patch_manifest"}))
+
+
+def read_replica(root, task_id, canonical, candidate, load, *, startup=False, rows=None):
+    """Read the selected result once. Only a host-admitted store can supply its first current capture, and only a
+    replica of the canonical row's own attempt (``replica_attempt_matches``, attempt 0 is never 1) may become current;
+    other locations serve their historical status, a withdrawn ending (``replica_manifest_retired``) nothing."""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.headless import _workspace_root_from_task, task_requires_workspace_capture
+    from ouroboros.post_task_checkpoint import canonical_keeps_replica_ending, replica_attempt_matches
     from ouroboros.task_custody import copied_child_drive, own_child_drives
 
     admitted, status = None, canonical.get("artifact_status")
-    initial = (status in (None, "", "pending") and not canonical.get("artifact_finalized_at")
-               and not any(row.get("kind") in _CAPTURE_FILES for row in canonical.get("artifacts") or [] if isinstance(row, dict)))
+    initial = status in (None, "", "pending") and not canonical.get("artifact_finalized_at")
     adopted = (startup and status in {"pending", "finalizing"}
                and "result" in canonical and canonical.get("child_status") == canonical.get("status")
                and copied_child_drive(canonical))
     if (initial or adopted) and not (canonical.get("native_capture_pending") or canonical.get("artifact_error")):
         spellings = restored_store_spellings(root)
         selected = physical_path(spellings, candidate)
-        if selected != spellings[0] and (initial or physical_path(spellings, adopted) == selected):
-            admitted = next((drive for drive in own_child_drives(root, task_id, store_row=canonical, spellings=spellings)
-                             if drive == selected), None)
-    # Other recorded locations still serve their historical status projection.
-    replica = load(admitted or candidate, task_id) or {}
-    if admitted is None or not _replica_capture_matches(task_id, canonical, replica):
+        if (initial or physical_path(spellings, adopted) == selected) and selected in own_child_drives(
+                root, task_id, store_row=canonical, spellings=spellings):
+            admitted = selected
+    source = admitted or candidate
+    replica = load(source, task_id) or {}
+    if (isinstance(ending := replica.get("status"), str) and ending in _FINAL_STATUSES
+            and replica_manifest_retired(root, task_id, canonical, source, replica, rows=rows)):
+        return {}, None
+    if (admitted is None or replica.get("task_id") != task_id or ending not in ("completed", "failed")
+            or replica.get("artifact_status") not in ARTIFACT_READY_STATUSES or replica.get("native_capture_pending")
+            or replica.get("artifact_error") or not replica_attempt_matches(canonical, replica)
+            or canonical_keeps_replica_ending(canonical, replica) or not task_requires_workspace_capture({**replica, **canonical})):
         return replica, None
-    if not startup and _replica_collides(task_artifact_dir_path(spellings[0], task_id),
-                                         task_artifact_dir_path(admitted, task_id), canonical,
-                                         (row for row in replica.get("artifacts") or () if isinstance(row, dict)),
-                                         spellings):
-        return replica, None  # the read cannot lend an occupied address; boot verifies and copies the set beside it
+    if (expected := _workspace_root_from_task(canonical)) is not None and not same_capture_workspace(
+            expected, _workspace_root_from_task(replica)):
+        return replica, None
+    held = rows(canonical, root) if rows else canonical.get("artifacts") or ()
+    if held is None or ((not adopted or physical_path(spellings, adopted) != source)
+                        and any(row.get("kind") in _CAPTURE_FILES for row in held if isinstance(row, dict))):
+        return replica, None
+    seen = rows(replica, source) if rows else replica.get("artifacts") or ()
+    if not _has_manifest(seen) or (not startup and _replica_collides(
+            task_artifact_dir_path(spellings[0], task_id), task_artifact_dir_path(source, task_id),
+            {**canonical, "artifacts": held}, seen, spellings)):
+        return replica, None  # boot can verify and copy a publication beside an occupied address
     return replica, admitted
-
-
-def _replica_capture_matches(task_id, canonical, replica):
-    from ouroboros.headless import _workspace_root_from_task, task_requires_workspace_capture
-    from ouroboros.post_task_checkpoint import canonical_keeps_replica_ending, replica_attempt_matches
-
-    expected = _workspace_root_from_task(canonical)
-    return (replica.get("task_id") == task_id and replica.get("status") in {"completed", "failed"}
-            and replica.get("artifact_status") in ARTIFACT_READY_STATUSES and not replica.get("native_capture_pending")
-            and not replica.get("artifact_error") and _has_manifest(replica)
-            and task_requires_workspace_capture({**replica, **canonical})
-            and (expected is None or same_capture_workspace(expected, _workspace_root_from_task(replica)))
-            and replica_attempt_matches(canonical, replica) and not canonical_keeps_replica_ending(canonical, replica))
 
 
 def replica_files_for_copyback(root, task_id, replica, producer, previous):
@@ -611,7 +623,7 @@ def capture_publication(root, task_id, result, *, producer_drive=None, replica=N
     status = result.get("artifact_status")
     if (not current and not has_publication and not result.get("artifact_error")
             and (status in ARTIFACT_READY_STATUSES or not workspace and status in (None, "", "not_applicable"))):
-        if replica and _has_manifest(replica):
+        if replica and _has_manifest(replica.get("artifacts")):
             return {"status": status, "manifest": "", "files": {}, "read_error": "no current capture from an admitted producer"}
         return None  # a pre-publication result may have only the old fixed-name patch
     from ouroboros.artifacts import task_artifact_dir_path
@@ -633,7 +645,7 @@ def capture_publication(root, task_id, result, *, producer_drive=None, replica=N
                    "stores": _store_spellings(stores, spellings),
                    "files": {address: row.get("sha256") if claims[address] == 1 else None
                              for address, row in addressed}}
-    if history and not current and replica and _has_manifest(replica):
+    if history and not current and replica and _has_manifest(replica.get("artifacts")):
         publication["read_error"] = "The current capture has not been published; earlier files remain separately available."
     if status == "ready" and (pointer := publication["manifest"]):
         header = manifests[pointer]

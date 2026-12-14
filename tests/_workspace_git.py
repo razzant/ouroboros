@@ -116,12 +116,12 @@ def capture_manifest_fields(monkeypatch, *, omit=(), **fields):
     monkeypatch.setattr(workspace_patch_capture, "atomic_write_json", write_manifest)
 
 
-def publish_capture(drive, task):
+def publish_capture(drive, task, *, ending="completed"):
     """Finish the child and read the manifest at the address its finalizer published."""
     from ouroboros.headless import finalize_task_artifacts
     from ouroboros.task_results import write_task_result
 
-    write_task_result(drive, task["id"], "completed", **{k: v for k, v in task.items() if k != "id"})
+    write_task_result(drive, task["id"], ending, **{k: v for k, v in task.items() if k != "id"})
     records = finalize_task_artifacts(drive, task)
     [path] = [Path(row["path"]) for row in records if row["kind"] == "workspace_patch_manifest"]
     return path.parent, json.loads(path.read_bytes())

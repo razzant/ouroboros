@@ -25,7 +25,8 @@ from ouroboros.delegate_named_evidence import published_workspace_evidence
 from ouroboros.history_retention import build_memory_export, recovery_memory_export
 from ouroboros.workspace_file_outputs import _directory_direct_artifacts
 from ouroboros.task_results import (
-    STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, validate_task_id, write_task_result,
+    STATUS_RUNNING, cancellation_blocks_child_result, load_task_result, task_result_ended as _ended,
+    terminal_source_present, validate_task_id, write_task_result,
 )
 from ouroboros.utils import atomic_write_json, utc_now_iso
 from ouroboros.headless_status import (  # noqa: F401
@@ -219,8 +220,9 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[s
     if not isinstance(child_result, dict):
         return None
     own = replica_attempt_matches(canonical_existing, child_result)
-    if not own and not (_ended(canonical_existing) and _ended(child_result)):
-        return canonical_existing  # a foreign open ending neither settles this live one nor adopts its drive
+    if (not own or _ended(child_result)) and not terminal_source_present(
+            canonical_existing, child_result, root=parent_drive_root, task_id=task_id, producer=child_drive):
+        return canonical_existing  # neither a foreign live row nor a retired ending adopts this drive
     late_source = child_result  # the unmodified child record a rejected ending keeps whole (never the prepared replica)
     # Adopt the answer and deliverables now; historical sources keep their exact references and
     # child drive until the off-loop custody pass verifies the archive. Another attempt's files
@@ -286,11 +288,6 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[s
     return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id,
                                          replica={**child_result, "task_id": task_id, "status": child_status},
                                          stop=stop, late_source=late_source, capture_basis=capture_basis)
-
-
-def _ended(row: Any) -> bool:
-    """A settled row: its status is text naming a final state (a malformed status settles nothing)."""
-    return isinstance(row, dict) and isinstance(row.get("status"), str) and row["status"] in _FINAL_STATUSES
 
 
 def _with_late(held: Any, entry: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -425,12 +422,6 @@ def _child_result_adopted(child: pathlib.Path, result: Dict[str, Any]) -> bool:
     source = copied_child_drive(result)
     return (("result" in result or bool(result.get("late_attempt_results")))
             and source is not None and source.resolve(strict=False) == child.resolve(strict=False))
-
-
-def terminal_source_present(current: Dict[str, Any], source: Any) -> bool:
-    """A settled SOURCE that CURRENT can take: its own attempt's end, or any settled replica beside an ended row, whose
-    copy-back keeps that replica's exact bytes and the drive, never its ending (``replica_attempt_matches``)."""
-    return _ended(source) and (_ended(current) or replica_attempt_matches(current, source))
 
 
 def terminal_task_files_ready(canonical_root: pathlib.Path, task: Dict[str, Any], result: Any) -> bool:
@@ -602,10 +593,11 @@ def prepare_terminal_task_files(canonical_root: pathlib.Path, task: Dict[str, An
                 # marker alone does not make that drive the source of this attempt's capture.
                 source = current if child_missing and adopted else (
                     None if child_missing else load_task_result(child, task_id, strict=True))
-            report["terminal_source_present"] = terminal_source_present(current, source)
+            report["terminal_source_present"] = terminal_source_present(
+                current, source, root=canonical_root, task_id=task_id, producer=None if source is current else child)
             observed, own_source = current or source, replica_attempt_matches(current or source, source)
             if not report["terminal_source_present"]:
-                raise ValueError("terminal task source is missing or not settled")
+                raise ValueError("terminal task source is missing, not settled or no longer current")
             copied_now = False
             if child is not None and not cancelled and (not adopted or (
                     startup and source is not current and not (startup_debt or {}).get("capture_started")
