@@ -1,0 +1,472 @@
+name: "#5455 contributor socket fixture qualification"
+
+'on':
+  push:
+    branches: [qual/contributor-sockets-20261214]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    name: ${{ matrix.os }} / ${{ matrix.subject }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, interpreter: setup-python, subject: before}
+          - {os: windows-latest, interpreter: setup-python, subject: after}
+          - {os: ubuntu-latest, interpreter: shipped, subject: after}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_BASE: 'd56e2989d56becdb0142bc363787ae67f0aacef7'
+      PRODUCT_SHA: '092c54f152793a04537f9341b5b287abe31503a0'
+      PRODUCT_TREE: 'aca5de85b0bdb4dcd02fafadb732ae94ee3d6982'
+      SUBJECT: ${{ matrix.subject }}
+      CHECK_PACKET: '1'
+      PYTEST_ADDOPTS: ''
+      PYTHONOPTIMIZE: '0'
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind carrier, parent, and exact product tree
+        id: bind
+        run: |
+          set -euo pipefail
+          for oid in "$TARGET_BASE" "$PRODUCT_SHA" "$PRODUCT_TREE"; do
+            [[ "$oid" =~ ^[0-9a-f]{40}$ ]]
+          done
+          [[ "$CHECK_PACKET" =~ ^[01]$ ]]
+          test "$TARGET_BASE" = d56e2989d56becdb0142bc363787ae67f0aacef7
+          base_tree=f267f74cd49f9637d9ebc0ca5e30fccf67b30652
+          test "$(git rev-parse "$TARGET_BASE^{tree}")" = "$base_tree"
+          test "$(git rev-parse "$PRODUCT_SHA^{tree}")" = "$PRODUCT_TREE"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-contributor-sockets.yml'
+          read -r -a parents <<< "$(git show -s --format=%P "$PRODUCT_SHA")"
+          test "${parents[0]}" = "$TARGET_BASE"
+          test "${#parents[@]}" -eq 2
+          test "${parents[1]}" = 526d6b377132e00e3b141bb67a6afc10e2322cb3
+          test "$(git rev-parse "$PRODUCT_SHA:tests/test_contributor_review_verdict.py")" = \
+            957d5445a73c6bc2264ffeb34130cc578cf22247
+          test "$(git rev-parse "$PRODUCT_SHA:tests/test_external_review_script.py")" = \
+            54ccec2689ef28a47a521aacd74f04f67a56f5ee
+
+          head="$PRODUCT_SHA"; tree="$PRODUCT_TREE"
+          if [[ "$SUBJECT" == before ]]; then
+            test "$RUNNER_OS" = Windows
+            head="$TARGET_BASE"; tree="$base_tree"
+          fi
+          git checkout --detach "$head"
+          test "$(git rev-parse HEAD)" = "$head"
+          test "$(git write-tree)" = "$tree"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          printf 'QUAL_HEAD=%s\nQUAL_TREE=%s\n' "$head" "$tree" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/qual-5455-sockets"
+          printf 'carrier=%s product=%s product_tree=%s product_parents=%s base=%s base_tree=%s tested=%s tested_tree=%s os=%s run=%s attempt=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "${parents[*]}" "$TARGET_BASE" "$base_tree" \
+            "$head" "$tree" "$RUNNER_OS" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > "$RUNNER_TEMP/qual-5455-sockets/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Check selected cases and retain only projected facts
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import json
+          import os
+          from pathlib import Path
+          import subprocess as sp
+          import sys
+
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"Qualification harness failed ({cls.__name__}); see retained phase.", file=sys.stderr)
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-5455-sockets"
+          raw = out / "private"
+          raw.mkdir()
+          before = os.environ["SUBJECT"] == "before"
+          head, tree = (os.environ[k] for k in ("QUAL_HEAD", "QUAL_TREE"))
+          github = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+
+          def verify_checkout():
+              assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == head
+              assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+              sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          verify_checkout()
+          verdict = "tests/test_contributor_review_verdict.py::"
+          families = [
+              (verdict + "test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same_review",
+               "none settlement_write settlement_redacted ledger_read test_attachment settings_during_tests "
+               "archive_path archive_existing archive_sidecar cold_rejoin",
+               "settings_during_tests"),
+              (verdict + "test_api_contributor_rereads_the_plan_and_probes_only_a_new_wave",
+               "keys_file_plan named_pool_with_no_document whitespace_named pinned_named mirrored_named "
+               "mirrored_literal mirrored_other_named operator_override pinned_disabled unpinned_disabled "
+               "budget accounting archive settlement",
+               "pinned_disabled unpinned_disabled budget accounting"),
+              ("tests/test_external_review_script.py::test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors",
+               "environment keys_file mirrored saved mirrored_fallback saved_mirror saved_unhealthy missing",
+               "mirrored saved_unhealthy missing"),
+          ]
+          expected = {}
+          for selector, params, healthy in families:
+              for param in params.split():
+                  expected[f"{selector}[{param}]"] = "failed" if before and param not in healthy.split() else "passed"
+          assert len(expected) == 32
+          if not before:
+              expected["tests/test_swarm_host_admission.py::"
+                       "test_only_a_socketpairs_own_loopback_connect_passes_the_network_seal"] = "passed"
+              if os.environ["CHECK_PACKET"] == "1":
+                  expected["tests/test_two_part_brief.py::"
+                           "test_a_tool_less_packet_delivers_at_least_its_measured_delivery"] = "passed"
+              for node in (
+                  "tests/test_review_reference_collection.py::"
+                  "test_explicit_continuation_storage_failure_reuses_the_same_reference[False]",
+                  "tests/test_review_reference_collection.py::"
+                  "test_explicit_continuation_storage_failure_reuses_the_same_reference[True]",
+                  "tests/test_review_record_reads.py::"
+                  "test_a_paid_verdict_whose_ledger_write_failed_is_collected_by_the_identical_call_never_bought_again",
+                  "tests/test_review_explicit_continuation.py::"
+                  "test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends_that_key_once"
+                  "[identical-round-completed]",
+              ):
+                  expected[node] = "passed"
+          red = {node for node, result in expected.items() if result == "failed"}
+          assert len(red) == (24 if before else 0)
+
+          # In-process hook in a separate serial pytest child: inspect the physical exception,
+          # not report.longrepr, rendered tracebacks, captured output, or JUnit.
+          probe = r'''
+          import json
+          import os
+          from pathlib import Path
+          import socket
+          import sys
+
+          import pytest
+
+          def path_id(path):
+              return os.path.normcase(os.path.realpath(path))
+
+          stdlib_socket = path_id(socket.__file__)
+
+          class Signature:
+              matching_calls = []
+              unexpected_calls = []
+
+              @pytest.hookimpl(tryfirst=True)
+              def pytest_runtest_makereport(self, item, call):
+                  if not call.excinfo:
+                      return
+                  exc = call.excinfo.value
+                  if type(exc) is not pytest.fail.Exception or exc.msg != "unexpected network call":
+                      return
+                  trace = exc.__traceback__
+                  while trace is not None:
+                      code = trace.tb_frame.f_code
+                      if code.co_name in ("socketpair", "_fallback_socketpair") and path_id(code.co_filename) == stdlib_socket:
+                          if call.when == "call":
+                              self.matching_calls.append(item.nodeid)
+                          return
+                      trace = trace.tb_next
+                  self.unexpected_calls.append(item.nodeid)
+
+          hook = Signature()
+          code = pytest.main(sys.argv[2:], plugins=[hook])
+          Path(sys.argv[1]).write_text(json.dumps({
+              "socketpair": hook.matching_calls,
+              "without_socketpair_frame": hook.unexpected_calls,
+          }), encoding="utf-8")
+          sys.exit(code)
+          '''
+
+          listed = raw / "requested.txt"
+          listed.write_text("\n".join(expected) + "\n", encoding="utf-8")
+          files = sorted({node.split("::", 1)[0] for node in expected})
+          signatures = raw / "signatures.json"
+          proof = {"result": "started", "subject": os.environ["SUBJECT"], "commit": head,
+                   "tree": tree, "github": github, "os": os.environ["RUNNER_OS"],
+                   "expected_nodes": len(expected)}
+          write_json(out / "proof.json", proof)
+          rc = sp.run([sys.executable, "-c", probe, str(signatures), *files,
+                       "-q", "-n", "0", "--maxfail=0", "--timeout=300",
+                       f"--ci-evidence-dir={raw}", f"--ci-listed={listed}"],
+                      stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+          verify_checkout()
+          data, error = final(raw)
+          proof["process_exit"] = rc
+          if error or not signatures.is_file():
+              proof["result"] = "incomplete_evidence"
+              write_json(out / "proof.json", proof)
+              sys.exit(1)
+
+          signature_rows = json.loads(signatures.read_text(encoding="utf-8"))
+          witnesses = Counter(signature_rows["socketpair"])
+          unexpected = Counter(signature_rows["without_socketpair_frame"])
+          selected = data.get("selected_nodeids") or []
+          phases = defaultdict(Counter)
+          error_types = defaultdict(Counter)
+          for row in data["reports"]:
+              phases[row["nodeid"]][(row["phase"], row["outcome"], row.get("wasxfail") is not None,
+                                     bool(row.get("is_subtest")))] += 1
+              if row.get("error_type"):
+                  error_types[row["nodeid"]][(row["phase"], row["error_type"])] += 1
+
+          env = data.get("environment") or {}
+          expected_rc = 1 if before else 0
+          checks = {
+              "same_run": data.get("github") == github and env.get("platform") == os.environ["RUNNER_OS"],
+              "exact_selection": Counter(selected) == Counter(expected.keys())
+                                 and data.get("tests_collected") == len(expected)
+                                 and data.get("listed") == {"unmatched": []},
+              "clean_collection": not (data.get("collection_skips") or data.get("collection_failures")
+                                       or data.get("worker_crash")),
+              "exact_report_nodes": set(phases) == set(expected),
+              "expected_exit": rc == data.get("session_exit_code") == expected_rc,
+              "expected_signatures": witnesses == Counter(red),
+          }
+          cases = {}
+          for node, wanted in expected.items():
+              reports = phases[node]
+              wanted_phases = Counter({
+                  ("setup", "passed", False, False): 1,
+                  ("call", wanted, False, False): 1,
+                  ("teardown", "passed", False, False): 1,
+              })
+              cases[node] = {
+                  "expected_call": wanted,
+                  "observed": [list(key) + [count] for key, count in sorted(reports.items())],
+                  "phases_match": reports == wanted_phases,
+                  "socketpair_failure_signature_count": witnesses[node],
+                  "error_types": [list(key) + [count] for key, count in sorted(error_types[node].items())],
+                  "unexpected_network_call_without_socketpair_frame_count": unexpected[node],
+              }
+          checks["all_phases_match"] = all(row["phases_match"] for row in cases.values())
+          ok = all(checks.values())
+          proof.update(
+              result=("baseline_signature_reproduced" if before else "candidate_passed") if ok else
+                     ("baseline_hypothesis_not_confirmed" if before else "candidate_not_qualified"),
+              checks=checks, pytest_exit=data.get("session_exit_code"), python=env.get("python"),
+              pytest=env.get("pytest"), cases=cases)
+          write_json(out / "proof.json", proof)
+          print(proof["result"])
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Verify size and book deltas relative to the merged upstream
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-5455-sockets"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          base = "526d6b377132e00e3b141bb67a6afc10e2322cb3"
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "size.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=()):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missed = [s for s in selectors if not any(covers(s, n) for n in passed)]
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          windows = False
+          checks = []
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Retain only binding and projected qualification facts
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-5455-sockets-${{ runner.os }}-${{ matrix.subject }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-5455-sockets/binding.txt
+            ${{ runner.temp }}/qual-5455-sockets/proof.json
+            ${{ runner.temp }}/qual-5455-sockets/size.json
+          retention-days: 7
+          if-no-files-found: error
