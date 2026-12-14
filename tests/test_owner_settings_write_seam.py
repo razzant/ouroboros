@@ -1682,6 +1682,49 @@ def row_client(isolated_settings, monkeypatch):
         yield client, isolated_settings, app
 
 
+def test_settings_tier_map_witness_distinguishes_launch_migration_and_empty_saved_map(row_client, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    client, path, _ = row_client
+    original = json.loads(path.read_text(encoding="utf-8"))
+    launch = {"main": "standard"}
+    monkeypatch.setenv(tiers, json.dumps(launch))
+    for extra, saved in (({}, False), ({legacy: "fast", tiers: launch}, False), ({tiers: launch}, True), ({tiers: {}}, True)):
+        path.write_text(json.dumps({**original, **extra}), encoding="utf-8")
+        response = client.get("/api/settings")
+        assert response.status_code == 200, response.text
+        shown = response.json()
+        assert (shown["_meta"].get("role_tiers_saved") is True) == saved
+        if legacy not in extra:
+            assert json.loads(shown[tiers]) == extra.get(tiers, launch)
+        else:
+            assert json.loads(shown[tiers])["safety"] == "fast" and "retained_tier" not in shown["_meta"]
+
+
+def test_settings_refuses_changed_launch_input_hidden_by_the_current_tier_fill(row_client, monkeypatch):
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY as legacy
+
+    client, path, _ = row_client
+    original = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**original, legacy: "fast", "OUROBOROS_MODEL_LIGHT": ""}), encoding="utf-8")
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    shown = client.get("/api/settings").json()
+    monkeypatch.setenv(tiers, '{"main":"standard","safety":"fast"}')
+    fresh = client.get("/api/settings").json()
+    assert json.loads(fresh[tiers]) == json.loads(shown[tiers])
+    assert fresh["_meta"]["tokens"][tiers] != shown["_meta"]["tokens"][tiers]
+
+    body = {"settings": {"OUROBOROS_MODEL_SAFETY": ""}, "if_unchanged": {tiers: shown["_meta"]["tokens"][tiers]}}
+    before = path.read_bytes()
+    refused = client.post("/api/owner/safety-model", json=body)
+    assert (refused.status_code, refused.json()["code"], refused.json()["saved"]) == (409, "settings_changed_elsewhere", False)
+    assert path.read_bytes() == before
+    body["if_unchanged"][tiers] = fresh["_meta"]["tokens"][tiers]
+    saved = client.post("/api/owner/safety-model", json=body)
+    assert saved.status_code == 200, saved.text
+    assert json.loads(client.get("/api/settings").json()[tiers])["safety"] == "fast"
+
+
 def _mcp_row(name):
     return {"id": name, "name": name, "enabled": True, "transport": "streamable_http",
             "url": "https://example.test/mcp", "allowed_tools": []}

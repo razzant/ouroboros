@@ -5,6 +5,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from tests.test_onboarding_complete_endpoint import _stub_setup_read
 
 
 @pytest.mark.parametrize(("existing", "surface"), [(False, "page"), (True, "readiness")])
@@ -18,11 +19,8 @@ def test_wizard_freshness_comes_from_settings_file(surface, existing, monkeypatc
         path.write_text(content, encoding="utf-8")
     monkeypatch.setattr(config, "SETTINGS_PATH", path)
     # Both surfaces read the one live Setup derivation in onboarding_host.
-    module, handler = (onboarding_host, onboarding_host.onboarding_page) if surface == "page" else (
-        onboarding_host, settings.api_onboarding)
-    monkeypatch.setattr(module, "load_settings", lambda: {
-        "OUROBOROS_MODEL": "google/gemini-3.8-flash",
-    })
+    handler = onboarding_host.onboarding_page if surface == "page" else settings.api_onboarding
+    _stub_setup_read(monkeypatch, {"OUROBOROS_MODEL": "google/gemini-3.8-flash"})
     with TestClient(Starlette(routes=[Route("/wizard", handler)])) as client:
         response = client.get("/wizard")
     assert response.status_code == 200

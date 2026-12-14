@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 from tests.test_onboarding_complete_endpoint import (
-    LIVE_SNAPSHOT, _pool, _profile,
+    LIVE_SNAPSHOT, _choose_tiers_elsewhere, _pool, _profile, _setup_state,
     onboarding as onboarding,  # explicit re-export of the real atomic settings fixture
 )
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
@@ -676,15 +676,22 @@ def test_proposal_for_other_roles_keeps_the_mounted_vision_draft(subscription_ui
     assert vision.evaluate('node => node === window.visionBefore && node === document.activeElement')
 
 
-def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subscription_ui, tmp_path, monkeypatch):
+def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subscription_ui, onboarding, tmp_path, monkeypatch):
     from ouroboros import capability_evidence as ce
     from ouroboros.llm import LLMClient
     from ouroboros.provider_models import provider_for_model
     from ouroboros.response_limits import response_limit_preview
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
 
     ui = subscription_ui
     page = ui["page"]
-    ui['bootstrap']['initialState'].update(modelProcessingPreferences={'light': 'fast'})
+    tiers = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'
+    # Light's saved Fast as the real bootstrap reads it (`_live_setup`): the map, and the tier read Start binds.
+    monkeypatch.delenv(tiers, raising=False)
+    onboarding.settings_path.write_text(json.dumps({tiers: {'light': 'fast'}}), encoding='utf-8')
+    read = _setup_state(onboarding)
+    assert read['modelProcessingPreferences']['light'] == 'fast'
+    ui['bootstrap']['initialState'].update({key: read[key] for key in ('modelProcessingPreferences', TIERS_READ_FIELD)})
     def catalog(source, profile=None, **_kw):
         profile = profile or "personal"
         row = ui["fixture"]["catalog"]["items"][0]
@@ -798,7 +805,11 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     assert body['OUROBOROS_MODEL_ACCOUNTS']['vision'] == 'work'
     assert body['OUROBOROS_MODEL_ACCOUNTS']['fallback'] == ['', 'work']
     assert body['OUROBOROS_MODEL_CONTEXT_WINDOWS']['main'] == 1000000
-    assert body['OUROBOROS_MODEL_PROCESSING_PREFERENCES']['light'] == 'fast'
+    # No tier was picked: the blanks two added fallbacks pad the map with, moved, are none. Start and every preview send
+    # the read alone, so Start keeps the saved map and Light's Fast, as Summary showed it above.
+    assert tiers not in body and body[TIERS_READ_FIELD] == read[TIERS_READ_FIELD]
+    assert all(tiers not in sent and sent[TIERS_READ_FIELD] == read[TIERS_READ_FIELD]
+               for path, sent in ui['posts'] if path == '/api/onboarding/subagents/preview')
     assert body['OUROBOROS_MODEL_FALLBACKS'] == 'openai::second, claudexor::codex=first'
     (row,) = body['OUROBOROS_SUBAGENTS']['items']
     assert (row['subagent_id'], row['review_eligible'], row['effort']) == ('codex', True, 'high')
@@ -1534,6 +1545,132 @@ def test_a_repeat_setup_keeps_the_local_only_fallback_until_its_route_is_typed(s
     assert ('OUROBOROS_MODEL_FALLBACKS' in sent['propose_models']) is not retyped
     saved = onboarding.saved()
     assert (saved['OUROBOROS_MODEL_FALLBACKS'], saved.get('_local_fallback_only')) == ((label, None) if retyped else ('', True))
+
+
+def _recovery_light(ui, onboarding, monkeypatch, starts_inherited):
+    """A setup reopened over the old global tier (Fast, kept: no role map saved) beside the launch map's Standard Main,
+    Light following Main or on its own model, as the real bootstrap serves it; its catalog prices both models."""
+    main_model, light_model = 'openai/fixture-main', 'openai/fixture-light'
+    monkeypatch.setenv('OUROBOROS_MODEL_PROCESSING_PREFERENCES', '{"main": "standard"}')
+    onboarding.settings_path.write_text(json.dumps({'OPENROUTER_API_KEY': 'fixture-openrouter-key',
+        'OUROBOROS_MODEL': main_model, 'OUROBOROS_MODEL_LIGHT': '' if starts_inherited else light_model,
+        'OUROBOROS_MODEL_FALLBACKS': '', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE': 'full',
+        'OUROBOROS_PROCESSING_PREFERENCE': 'fast'}), encoding='utf-8')
+    initial = _setup_state(onboarding)  # `_live_setup`: the kept old tier and the tier read Start binds
+    assert initial['retainedTier'] == {'tier': 'fast', 'launch': {'main': 'standard'}}
+    ui['bootstrap'].update(initialState=initial, freshInstall=False)
+    ui['fixture']['status']['profiles']['profiles'] = []
+    ui['backend'].update(preview_client=onboarding.client, client=onboarding.client, catalog_response={
+        'items': [{'id': model, 'value': model, 'label': model, 'price': {'input': 4, 'output': 20}}
+                  for model in (main_model, light_model)], 'model_sources': [], 'errors': [], 'read_state': 'ok'})
+    return initial, light_model
+
+
+@pytest.mark.parametrize('choice', ['choose-default', 'choose-fast', 'keep-map'])
+def test_recovery_light_tier_follows_its_route_on_models_and_start_keeps_the_choice(subscription_ui, onboarding, monkeypatch, choice):
+    from playwright.sync_api import expect
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
+
+    ui, page = subscription_ui, subscription_ui['page']
+    key = 'OUROBOROS_MODEL_PROCESSING_PREFERENCES'
+    legacy = 'OUROBOROS_PROCESSING_PREFERENCE'
+    light = 'OUROBOROS_MODEL_LIGHT'
+    starts_inherited = choice != 'choose-fast'
+    initial, light_model = _recovery_light(ui, onboarding, monkeypatch, starts_inherited)
+    page.goto(ui['url'] + '/onboarding')
+    page.click('#next-btn')
+    # Rows are in a closed disclosure; their presence witnesses initial preview without clicking nested summaries.
+    page.locator('[data-collapse="subagents"] [data-subagent-row]').first.wait_for(state='attached')
+    token = initial[TIERS_READ_FIELD]
+    preview_path = '/api/onboarding/subagents/preview'
+    first = next(body for path, body in ui['posts'] if path == preview_path)
+    assert first[TIERS_READ_FIELD] == token and key not in first
+    assert first[light] == ('' if starts_inherited else light_model)
+
+    role = page.locator('[data-model-role-group="light"]')
+    model = role.locator('[data-model-role-model]')
+    select = role.locator('[data-model-role-processing]')
+    before = onboarding.settings_path.read_bytes()
+    previous = 'Standard' if starts_inherited else 'Fast'
+    refreshed = 'Fast' if starts_inherited else 'Standard'
+    chosen = 'Route default' if choice == 'choose-default' else 'Fast'
+    frame = f'recovery-light-{choice}'
+    final_route = light_model if starts_inherited else ''
+    expect(role.locator('[data-processing-summary]')).to_contain_text(previous)
+    model.fill(final_route)
+    # The tier the new route takes is drawn from setup's read at once: no preview, no Continue, nothing held unknown.
+    expect(role.locator('[data-processing-summary]')).to_contain_text(refreshed)
+    expect(model).to_be_focused()
+    model.press('Escape')
+    expect(role.locator('[data-model-role-status]')).to_contain_text('Price unknown' if starts_inherited else 'Uses Main')
+    role.locator('.model-role-details > summary').click()
+    expect(select).to_be_enabled()
+    expect(select).to_have_value(refreshed.lower() if starts_inherited else '')
+    capture(page, f'{frame}-models-before-choice')
+    if choice != 'keep-map':
+        select.select_option('' if choice == 'choose-default' else 'fast')
+        expect(role.locator('[data-processing-summary]')).to_contain_text(chosen)
+        if choice == 'choose-default':
+            expect(role.locator('[data-model-role-status]')).to_contain_text('Catalog rate · $4 in / $20 out')
+        capture(page, f'{frame}-models-after-choice')
+    assert onboarding.settings_path.read_bytes() == before
+    before_continue = len(ui['posts'])
+    walk(page, 'models', 'summary')
+    light_summary = summary_roles(page)('Light')
+    expect(light_summary).to_contain_text(f'Processing: {chosen}')
+    light_summary.scroll_into_view_if_needed()
+    capture(page, f'{frame}-summary')
+    page.click('#next-btn')
+    page.wait_for_url(ui['url'] + '/')
+    (sent,) = [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
+    # Continue refreshes the roster. The final preview and Start use the same draft and the bootstrap's token.
+    preview = [body for path, body in ui['posts'][before_continue:] if path == preview_path][-1]
+    for body in (preview, sent):
+        assert body[TIERS_READ_FIELD] == token and body[light] == final_route
+        if choice == 'keep-map':
+            assert key not in body
+        else:
+            # Default on a role with no entry authors the map (retires legacy) without adding a blank Light.
+            assert body[key] == ({'main': 'standard', 'light': 'fast'} if choice == 'choose-fast' else {'main': 'standard'})
+    saved = onboarding.saved()
+    assert saved[light] == final_route
+    if choice == 'keep-map':
+        assert saved[legacy] == 'fast' and key not in saved
+    else:
+        assert legacy not in saved and json.loads(saved[key]) == sent[key]
+
+
+def test_a_start_refused_for_tiers_saved_elsewhere_keeps_the_draft_and_asks_for_a_reload(subscription_ui, onboarding, monkeypatch):
+    """Summary shows tiers drawn from setup's read. Once another window saves tiers, Start writes nothing and says to
+    reload; the owner's picks stay as they were, and a second Start from the same Summary is refused again."""
+    from playwright.sync_api import expect
+    from ouroboros.settings_setup_contract import TIERS_READ_FIELD
+
+    ui, page = subscription_ui, subscription_ui['page']
+    initial, light_model = _recovery_light(ui, onboarding, monkeypatch, True)
+    page.goto(ui['url'] + '/onboarding')
+    page.click('#next-btn')
+    page.locator('[data-collapse="subagents"] [data-subagent-row]').first.wait_for(state='attached')
+    role = page.locator('[data-model-role-group="light"]')
+    role.locator('[data-model-role-model]').fill(light_model)
+    role.locator('[data-model-role-model]').press('Escape')
+    role.locator('.model-role-details > summary').click()
+    role.locator('[data-model-role-processing]').select_option('')
+    walk(page, 'models', 'summary')
+    expect(summary_roles(page)('Light')).to_contain_text('Processing: Route default')
+    _choose_tiers_elsewhere({'main': 'economy'})
+    assert 'OUROBOROS_PROCESSING_PREFERENCE' not in onboarding.saved()
+    moved = onboarding.settings_path.read_bytes()
+    for attempt in (1, 2):
+        page.click('#next-btn')
+        expect(page.locator('.wizard-error')).to_contain_text('Reload this page to see them, then start again.')
+        sent = [body for path, body in ui['posts'] if path == '/api/onboarding/complete']
+        assert len(sent) == attempt and sent[-1][TIERS_READ_FIELD] == initial[TIERS_READ_FIELD]
+        assert sent[-1]['OUROBOROS_MODEL_LIGHT'] == light_model
+        assert sent[-1]['OUROBOROS_MODEL_PROCESSING_PREFERENCES'] == {'main': 'standard'}
+        expect(summary_roles(page)('Light')).to_contain_text('Processing: Route default')
+        assert onboarding.settings_path.read_bytes() == moved
+    capture(page, 'recovery-light-tiers-saved-elsewhere')
 
 
 def test_unfinished_fallback_and_paid_neighbour_survive_a_subscription_main(subscription_ui):
