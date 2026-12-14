@@ -22,6 +22,10 @@ Missing assets are errors, not requests to borrow similarly named builtin files.
 
 The core remains the password/session and settings authority. The login page
 posts JSON to the existing login operation and follows its sanitized `next`.
+On a marked peer visit it replaces the login entry, including when **Use built-in
+sign-in** opens the recovery form. The one-use `ouroboros.peer-sign-in` mark keeps
+the visit and its known Back distance in this tab, not a home address, session or
+authority. Ordinary sign-in keeps its regular navigation.
 The setup page reads bootstrap without saving, then sends one completion request.
 This deliberately minimal keyless example skips subscription discovery and
 permits an empty review pool; that is not a recommendation for a production

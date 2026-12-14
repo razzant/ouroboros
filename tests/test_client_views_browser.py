@@ -12,7 +12,7 @@ import shutil
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import pytest
 
@@ -49,7 +49,7 @@ def _client_files(tmp_path: Path, *, copied_builtin: bool = False) -> Path:
 
 
 @contextmanager
-def _selected_core(tmp_path, request, client):
+def _selected_core(tmp_path, request, client, *, provider=False):
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
         pytest.skip("set OUROBOROS_RUN_UI_SMOKE=1 for real client-view qualification")
     binary = caddy_binary()
@@ -59,7 +59,7 @@ def _selected_core(tmp_path, request, client):
     proxy = None
     core = None
     try:
-        with real_core(tmp_path, provider=False, ui_dir=client) as core:
+        with real_core(tmp_path, provider=provider, ui_dir=client) as core:
             root = tmp_path / "proxy"
             root.mkdir()
             certificate = make_certificate(root / "tls")
@@ -304,6 +304,74 @@ def test_independent_pages_sign_in_configure_and_use_the_real_core(tmp_path, req
         assert {r.get("upstream") for r in records} == {f"127.0.0.1:{core.port}"}
         assert not [r for r in records if r["request"]["uri"].startswith("/onboarding/static/")
                     and r.get("status") == 200], "custom journey borrowed builtin resources"
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+@pytest.mark.parametrize("builtin_recovery", [False, True], ids=["selected", "builtin-recovery"])
+def test_selected_sign_in_leaves_one_press_back_for_a_peer_visit(tmp_path, request, browser_name, builtin_recovery):
+    """Without Navigation API, the selected form preserves earlier Back distances; its builtin recovery still works."""
+    from playwright.sync_api import sync_playwright
+
+    client = _client_files(tmp_path, copied_builtin=True)
+    with _selected_core(tmp_path, request, client, provider=True) as stack, sync_playwright() as playwright:
+        session = _session(playwright, stack, browser_name)
+        page = session.page
+        home = "https://source.test/"
+        marked = stack.url + "/?_ouro_visit=" + "a" * 32 + "&kept=1"
+        try:
+            session.context.add_init_script("Object.defineProperty(window, 'navigation', { value: undefined });")
+            page.route(home, lambda route: route.fulfill(content_type="text/html",
+                       body=f'<a href="{marked}" rel="noreferrer">Enter Velm</a>'))
+            page.goto(home)
+            with page.expect_response(lambda r: r.url == marked and r.request.is_navigation_request()) as entrance:
+                page.get_by_role("link", name="Enter Velm").click()
+            login = "/auth/login?" + urlencode({"next": marked.removeprefix(stack.url)})
+            assert entrance.value.status == 303 and not entrance.value.request.header_value("referer")
+            assert entrance.value.header_value("location") == login
+            page.wait_for_url(stack.url + login)
+            page.get_by_role("heading", name="Welcome to your client").wait_for()
+            if builtin_recovery:
+                page.get_by_role("link", name="Use built-in sign-in").click()
+                page.wait_for_url(stack.url + login.replace("?", "?builtin=1&", 1))
+            sign_in = session.sign_in if builtin_recovery else lambda password: _custom_sign_in(page, password)
+            sign_in("wrong-password")
+            page.get_by_role("alert").filter(has_text="Invalid password").wait_for()
+            assert not page.evaluate("JSON.parse(sessionStorage.getItem('ouroboros.peer-sign-in'))?.signedIn")
+
+            sign_in(PASSWORD)
+            page.wait_for_url(stack.url + "/?kept=1", timeout=30_000)
+            back = page.locator('button[data-peer-home][aria-label="Back"]:visible').first
+            back.wait_for()
+            assert not page.evaluate("sessionStorage.getItem('ouroboros.peer-sign-in')"), "the shell consumed the mark"
+            # One same-document layer, like layers.js creates. A real session-expiry reload now serves the selected
+            # form at its ordinary login route, with an unmarked next. Neither it nor its builtin recovery add
+            # an entry. Home must leave from the reauthenticated entry or from the earlier entry after Back.
+            page.evaluate("history.pushState({ ...history.state, ouroLayers: 1 }, '', location.href)")
+            entries = page.evaluate("history.length")
+            session.context.clear_cookies(name="ouroboros_auth")
+            page.reload(wait_until="domcontentloaded")
+            page.get_by_role("heading", name="Welcome to your client").wait_for()
+            clean_login = "/auth/login?" + urlencode({"next": "/?kept=1"})
+            page.wait_for_url(stack.url + clean_login)
+            reentry = "/?kept=1&_ouro_visit=" + "a" * 32
+            if builtin_recovery:
+                page.get_by_role("link", name="Use built-in sign-in").click()
+                page.wait_for_url(stack.url + "/auth/login?" + urlencode({"builtin": "1", "next": reentry}))
+            with page.expect_response(lambda r: urlparse(r.url).path == "/auth/login" and r.request.method == "POST") as renewed:
+                sign_in(PASSWORD)
+            assert renewed.value.status == 200 and renewed.value.json() == {"ok": True, "next": reentry}
+            page.wait_for_url(stack.url + "/?kept=1")
+            assert page.evaluate("history.length") == entries
+            if not builtin_recovery:
+                page.go_back(wait_until="commit")
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_url(stack.url + "/?kept=1")
+            back.click()
+            page.wait_for_url(home)
+            page.get_by_role("link", name="Enter Velm").wait_for()
+            assert session.unexpected_errors() == []
+        finally:
+            session.close()
 
 
 @pytest.mark.parametrize("browser_name", BROWSERS)

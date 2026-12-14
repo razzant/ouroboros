@@ -20,10 +20,10 @@ taken; a request that arrives before pywebview has shown the window is kept unti
 quiet start.
 
 ``DesktopApi`` is inherited by ``launcher.MainApi``: the independent Panic stop, attention cue, shell facts, a Windows
-hosting change's approval (``win_hosting_consent``), system notifications of ``desktop_notifications`` (a click
-opens the window and hands the page its token) and the painted palette for the window's native caption
-(``launcher_appearance``). On macOS the window's title bar and appearance follow each document it shows
-(``launcher_window_chrome``). The owner's Interface size is the window's own page zoom (``launcher_page_zoom``).
+hosting change's approval (``win_hosting_consent``), linked installations in this window (``launcher_peer``) and
+system notifications (``desktop_notifications``). A notification click returns Home before handing off its token.
+The native caption follows the painted palette (``launcher_appearance``); on macOS its title bar follows each
+document (``launcher_window_chrome``). Interface size is the window's page zoom (``launcher_page_zoom``).
 """
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ from ouroboros.desktop_autostart import BACKGROUND_ENV, keep_running_choice, set
 from ouroboros.desktop_notifications import UNAVAILABLE, capability, native_notifier, platform_name, refused
 from ouroboros.launcher_appearance import NativeAppearance
 from ouroboros.launcher_page_zoom import PageZoom
+from ouroboros.launcher_peer import PeerVisitApi, leave_visit
 from ouroboros.launcher_pre_main import PreMainClose
 from ouroboros.launcher_server_reaper import yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
@@ -428,7 +429,7 @@ class Background:
     """The desktop window's close policy, its indicator (None where there is none) and the way back."""
 
     def __init__(self, exit_launcher, read_port, shutdown_event, *, panic_child=lambda: (None, None),
-                 owner_exit=None, panic_exiting=None) -> None:
+                 owner_exit=None, panic_exiting=None, open_external=None) -> None:
         cls = indicator_class()
         self._close = exit_launcher  # the launcher's close body: stop the agent, clean up, ``leave``
         self._closing = False  # that body runs now, on the one closer thread
@@ -446,6 +447,7 @@ class Background:
         except Exception:
             log.debug("Panic data folder unresolved at start", exc_info=True)
         self.read_port = read_port
+        self.open_external = open_external  # the detached browser opener used by native peer visits
         self.panic_child = panic_child  # snapshot of this launcher's Popen and optional Job, not a PID scan
         self.shutdown = shutdown_event
         self.quit = threading.Event()  # a quit request: never asked, never cancelled
@@ -820,15 +822,17 @@ class Background:
         return request_native_attention(self.window.show if self.window is not None else None, sound=bool(sound))
 
     def open_notification(self, token: str) -> None:
-        """A system notification was clicked: open the window as it was left, then hand the page the
-        token it chose; the page maps it to the source (an unknown token after a reload only opens)."""
-        self.show_window()
-        if not token or self.window is None:
-            return
-        try:
-            self.window.evaluate_js(f"window.ouroNotifications && window.ouroNotifications.activate({json.dumps(token)})")
-        except Exception:
-            log.warning("The page could not be told which notification was clicked; the window is open.", exc_info=True)
+        """A notification opens this installation's page: an unknown token after reload only opens the window."""
+        def open_target():
+            self.show_window()
+            if token and self.window is not None:
+                try:
+                    self.window.evaluate_js(f"window.ouroNotifications && window.ouroNotifications.activate({json.dumps(token)})")
+                except Exception:
+                    log.warning("The page could not be told which notification was clicked; the window is open.", exc_info=True)
+
+        if not leave_visit(self.window, open_target):
+            open_target()
 
     def _window_shown(self) -> None:
         """pywebview ``shown``: from now on a request opens the window; one kept since the boot does so now."""
@@ -914,7 +918,7 @@ def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict
     return {"submitted": True, "confirmed": False}
 
 
-class DesktopApi(DesktopHostingApproval):
+class DesktopApi(PeerVisitApi, DesktopHostingApproval):
     """Alerts, shell facts, emergency stop, hosting approval. A page feature-detects each method per call: a launcher
     built before one of them simply lacks it (the page then falls back and says so, DESIGN §9)."""
 

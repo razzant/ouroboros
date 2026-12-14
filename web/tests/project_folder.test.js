@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { folderEffects, openProjectFolderDialog } from '../modules/project_folder.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { installDomDouble } from './dom_double.js';
 
 // What the Working folder… dialog says before a change is saved (web/modules/project_folder.js): work already
@@ -134,6 +135,32 @@ test('a confirmed Save closes once with the original expected word', async (t) =
     assert.equal(h.dialog(), null);
     assert.deepEqual(h.writes, [['room', { action: 'clear', expected: 'before' }]]);
     assert.equal(h.doc.getElementById('toast-stack'), null);
+});
+
+test('guest Main dismisses an untouched Working folder, but keeps the owner choice and pending Save', async (t) => {
+    const h = dialogHarness(t);
+    h.apiClient.projectFolder = async () => ({ folder: { ...missing(), actions: ['clear'] } });
+    const untouched = h.open();
+    await turn();
+    assert.equal(h.dialog().querySelector('[data-pf-save]').disabled, false, 'the lone change is preselected');
+    assert.equal(visitOverlaysHoldWork(h.doc), false);
+    dismissVisitOverlays(h.doc);
+    assert.equal(await untouched, false);
+    h.apiClient.projectFolder = async () => ({ folder: missing() });
+    const edited = h.open();
+    await turn();
+    const dialog = h.dialog();
+    dialog.querySelectorAll('input').find((input) => input.value === 'clear').emit('change');
+    assert.equal(visitOverlaysHoldWork(h.doc), true);
+    dismissVisitOverlays(h.doc);
+    assert.equal(h.dialog(), dialog);
+    dialog.querySelector('[data-pf-save]').emit('click');
+    dismissVisitOverlays(h.doc);
+    assert.equal(h.dialog(), dialog);
+    assert.equal(h.writes.length, 1);
+    h.post.resolve({});
+    assert.equal(await edited, true);
+    assert.equal(visitOverlaysHoldWork(h.doc), false);
 });
 
 for (const status of [400, 409, 500, 0]) {

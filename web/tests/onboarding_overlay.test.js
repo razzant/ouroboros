@@ -340,6 +340,31 @@ test('a 401 readiness answer opens the gate sign-in returning here, never the de
     }
 });
 
+test('a hidden native guest defers a readiness 401 until its own return', async () => {
+    const dom = installDom();
+    const win = globalThis.window;
+    win.location.href = 'http://127.0.0.1:8765/?_ouro_visit=guest&_ouro_guest=1';
+    win.__ouroPeerAway = true;
+    const visibility = new Set();
+    const { addEventListener, removeEventListener } = win;
+    win.addEventListener = (name, fn) => (name === 'ouro-peer-visibility' ? visibility.add(fn) : addEventListener(name, fn));
+    win.removeEventListener = (name, fn) => (name === 'ouro-peer-visibility' ? visibility.delete(fn) : removeEventListener(name, fn));
+    const show = (away) => visibility.forEach(fn => fn({ detail: { away } }));
+    let reads = 0;
+    try {
+        globalThis.fetch = async () => { reads += 1; return { status: 401, ok: false }; };
+        const dispose = await dom.init();
+        show(true);
+        assert.deepEqual(dom.replaced, []);
+        show(false);
+        show(false);
+        assert.deepEqual(dom.replaced, ['/auth/login?next=%2F%3F_ouro_visit%3Dguest%26_ouro_guest%3D1']);
+        assert.equal(reads, 1);
+        dispose();
+        assert.equal(visibility.size, 0);
+    } finally { dom.restore(); }
+});
+
 test('only 401 means signed out: a 403 or 404 keeps the failure card and its retry', async () => {
     for (const status of [403, 404, 502]) {
         const dom = installDom();

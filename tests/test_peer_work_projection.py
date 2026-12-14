@@ -6,6 +6,7 @@ acceptance time), and no other reader of the place views (a place's own tools) r
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
@@ -48,6 +49,8 @@ def test_one_read_names_each_linked_place_its_work_whose_record_changed_last(tmp
 
 
 def test_only_the_owners_list_read_carries_it_never_a_full_or_brief_view_nor_the_place_tool(tmp_path, monkeypatch):
+    from ouroboros import peer_replies, place_projection
+    from ouroboros.gateway import peer_letters_api
     from ouroboros.gateway.places_api import places_routes
     from ouroboros.install_identity import acting_as
     from ouroboros.place_projection import place_view, places_view
@@ -71,12 +74,29 @@ def test_only_the_owners_list_read_carries_it_never_a_full_or_brief_view_nor_the
         assert "peer_work" not in linked(listed), "the place tool's list (a focus may read it) carries none"
         inspected = json.loads(_configure_presence(ctx, "inspect", pair.place_b))["place"]
         assert "peer_work" not in inspected
+        assert peer_replies.record_receipt(pair.root_b, pair.link_id, place.account_id, "m-hello", "delivered",
+                                           text="Hello from Velm.", reply_to="", origin={"kind": "tool", "task_id": "t-hello"})
         app = Starlette(routes=places_routes())
         app.state.drive_root = pair.root_b
+        works = Mock(wraps=place_projection.peer_works)
+        rooms = Mock(wraps=place_projection.peer_rooms)
+        monkeypatch.setattr(place_projection, "peer_works", works)
+        monkeypatch.setattr(place_projection, "peer_rooms", rooms)
         with TestClient(app) as client:
+            roster = client.get("/api/places?peer_history=0")
+            assert roster.status_code == 200
+            works.assert_not_called()
+            rooms.assert_not_called()
+
             answer = client.get("/api/places")
             assert answer.status_code == 200
-            assert linked(answer.json())["peer_work"]["from"] == "Laptop", "the owner's GET /api/places opts in"
+            works.assert_called_once_with(pair.root_b, [pair.place_b])
+            rooms.assert_called_once_with(pair.root_b, [place])
+            full = answer.json()
+            summary = linked(full)
+            assert summary.pop("peer_work")["from"] == "Laptop", "the default owner's GET includes work"
+            assert summary.pop("peer_room")["room_chat_id"] == peer_letters_api._room(place)
+            assert roster.json() == full, "only the two letter-history fields are omitted"
 
 
 def test_an_unreadable_task_store_is_not_a_claim_that_nothing_arrived(tmp_path, monkeypatch):

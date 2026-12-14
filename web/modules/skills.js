@@ -389,7 +389,7 @@ async function fetchSkills(signal) {
 export function initSkills(ctx = {}) {
     // The section draws the place: its list of pages, the band and the page column these views stand in.
     const section = createExtensions({ ctx, viewsHtml: skillsViewsTemplate(), toolbarHtml: SKILLS_ACTIONS,
-        views: { show: (view) => showView(view), hide: () => hideViews(), placeShown: () => placeShown(),
+        views: { show: (view) => showView(view), hide: hideViews, placeShown: () => placeShown(),
             rowsShown: () => readInstalled({ quiet: true, join: true }) },
         facts: () => sectionFacts() });
 
@@ -1491,12 +1491,12 @@ export function initSkills(ctx = {}) {
     }
 
     // No view is on screen: another page of the section, a level over a view, or another place.
-    function hideViews() {
+    function hideViews({ peerMain = false } = {}) {
         closeMenus();
         requestedSkill = '';
         visible = false;
         clearTimeout(pollTimer);
-        sheet?.close();
+        if (!peerMain || !sheet?.holdsGuestWork()) sheet?.close();
     }
 
     // Sources also supplies the trust facts used by the skill views.

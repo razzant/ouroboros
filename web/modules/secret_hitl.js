@@ -25,8 +25,9 @@
 // it sends `allow` with the files, installation and fields the form showed. Enter and Save never send it; an older server shows
 // no such facts, so the form offers Save alone. The card then says the save, the allow and the switch apart.
 import { apiClient } from './api_client.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitDialog } from './ui_interactions.js';
 import { bindSecretReveal } from './settings_secrets.js';
+import { PEER_VISIBILITY_EVENT } from './read_ahead.js';
 import { fmt, tr } from './i18n.js';
 import { SHELL_ICONS } from './page_icons.js';
 
@@ -477,6 +478,15 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         // The overlay never walks this form, so the shared reveal takes its words through `tr`.
         const copy = { show: tr('secret.show', 'Show'), hide: tr('secret.hide', 'Hide') };
         form.dialog.reveals = reveals.map(({ input, show }) => bindReveal(input, show, { copy }));
+        const dialog = form.dialog;
+        const win = globalThis.window;
+        const onAway = ({ detail }) => {
+            if (detail?.away === true) for (const reveal of dialog.reveals) reveal?.reset?.();
+        };
+        win?.addEventListener?.(PEER_VISIBILITY_EVENT, onAway);
+        dialog.unwatch = () => win?.removeEventListener?.(PEER_VISIBILITY_EVENT, onAway);
+        dialog.unbindVisit = bindVisitDialog(document, (options) => closeDialog(form, options),
+            () => form.pending || form.unknown || inputs.some((input) => input.value !== ''));
         // Focus returns to the request's current card (a re-rendered card is a new node), never a stale one.
         form.dialog.release = bindFocus(panel, { initialFocus: inputs[0], returnFocus: null, onEscape: hide });
         form.opener = views.get(card)?.open || null;
@@ -635,6 +645,8 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         const dialog = form.dialog;
         if (!dialog) return;
         const owned = dialog.panel.contains(globalThis.document?.activeElement);
+        dialog.unwatch();
+        dialog.unbindVisit();
         for (const reveal of dialog.reveals) reveal?.reset?.();
         for (const input of dialog.inputs) input.value = '';
         form.dialog = null;

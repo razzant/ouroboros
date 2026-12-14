@@ -500,6 +500,7 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
     const context = vm.createContext({
         state: { activePage: page },
         navState: { activeProjectId: project, mobileDrawerOpen: false },
+        projectNavigationGeneration: 0,
         beforePageLeaveHandlers: [],
         // chat.js: `showLatest` goes to the present (with `arrive`, onto what came); `resume` is a return, as left.
         mainChat: { showLatest(options) { claims.push(options?.arrive === true ? 'land' : 'latest'); },
@@ -512,7 +513,7 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         forgottenSelections: 0,
         roomCoversMain: () => true,
         document: { hidden: false, querySelectorAll: () => [], getElementById: () => ({ classList: { add() {} } }) },
-        pageNavigation: { go: async (_key, commit) => { commit(); return true; } },
+        pageNavigation: { go: async (_key, commit, { current }) => { if (!current()) return false; commit(); return true; } },
         window: { dispatchEvent() {} },
         CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
         updateUnreadBadge() {}, acknowledgeMainAfterPaint() {},
@@ -528,6 +529,48 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
         Object.assign(globalThis, { show: showPage, syncMainLifetime, enterMain });`, context);
     return { context, claims };
 }
+
+test('a conversion refreshes and registers its result but cannot open over a newer guest Main', async () => {
+    for (const newer of ['before reply', 'during refresh', 'none']) {
+        const { context } = pageHarness({ page: 'chat' });
+        const project = { id: 'new-room', chat_id: 451 };
+        const opened = [];
+        let created, refreshed, handler;
+        context.state.projectChatIds = new Set();
+        context.knownProjectsJson = 'previous';
+        context.window.addEventListener = (_, fn) => { handler = fn; };
+        context.peerAway = () => false;
+        context.refreshProjectsNav = () => new Promise(resolve => { refreshed = resolve; });
+        context.openProjectPanel = (row) => opened.push(row);
+        vm.runInContext(`${lift('noteCreatedProject')}\n${liftBlock("window.addEventListener('ouro:project-conversion'")}`, context);
+        const landing = handler({ detail: { result: new Promise(resolve => { created = resolve; }) } });
+        const guestMain = () => context.show('chat', { peerMain: true });
+        if (newer === 'before reply') await guestMain();
+        created({ project });
+        await flush();
+        assert.deepEqual([...context.state.projectChatIds], [451]);
+        assert.equal(context.knownProjectsJson, '');
+        if (newer === 'during refresh') await guestMain();
+        refreshed();
+        await landing;
+        assert.deepEqual(opened, newer === 'none' ? [project] : []);
+    }
+});
+
+test('the shell preserves WS visibility through BFCache and disposes it on true teardown', () => {
+    const noOp = () => {}, calls = [];
+    let pagehide;
+    const context = vm.createContext({ window: { addEventListener: (_, fn) => { pagehide = fn; } },
+        evolution: { dispose: noOp }, updateStatus: { dispose: noOp }, costs: { destroy: noOp },
+        disposeStorage: { destroy: noOp }, fadedScrollers: [], telegramHost: { dispose: noOp },
+        releaseMobileKeyboardForDrawer: noOp, disposeDrawerDrag: noOp, disposeProjectRowGesture: noOp,
+        projectsNav: { destroy: noOp }, disposePeerFaces: noOp, ws: { disposePeerVisibility: () => calls.push('disposed') } });
+    vm.runInContext(liftBlock("window.addEventListener('pagehide'"), context);
+    pagehide({ persisted: true });
+    assert.deepEqual(calls, []);
+    pagehide({ persisted: false });
+    assert.deepEqual(calls, ['disposed']);
+});
 
 test('Main shown from another page is a return: chat.js `resume` puts it as left, unread on what came', async () => {
     const unread = pageHarness({ unread: 2 });
@@ -616,8 +659,9 @@ test('a hidden window leaves Main live, and only a Main already away returns whe
         h.context.rooms.restore = (room) => { if (room) { restored.push(room); restore(room); } };
         h.context.roomCoversMain = () => covered;
         if (covered) h.context.mainChat.ws.paused = true;
-        vm.runInContext(liftBlock("document.addEventListener('visibilitychange'"), Object.assign(h.context, {
+        vm.runInContext(`${lift('onWindowVisibility')}\n${liftLine("document.addEventListener('visibilitychange'")}`, Object.assign(h.context, {
             document: Object.assign(h.context.document, { addEventListener: (type, listener) => { h.context.shown = listener; } }),
+            peerAway: () => false,
             refreshProjectsNav: () => { stateReads += 1; },
         }));
         h.context.document.hidden = true;
@@ -640,19 +684,29 @@ test('a hidden window leaves Main live, and only a Main already away returns whe
 // A notification is an explicit destination (DESIGN "History edges"): Main opens on what came, a Project at its latest.
 test('a notification opens Main on what came and a Project at its latest, outranking where each was left', async () => {
     const shown = [], entered = [], opened = [];
+    const readers = { main: true, project: true };
+    const roomInstances = () => Object.keys(readers).map(key => ({ closeTransient() { readers[key] = false; } }));
     let activation = null;
     const context = vm.createContext({
         getNotifier: () => ({ configure: ({ onActivate }) => { activation = onActivate; } }),
         createNotificationActivation: (handlers) => handlers,
         showToast() {}, fetchJson: async () => ({}),
-        showPage: async (...args) => { shown.push(args); return true; },
+        showPage: async (...args) => {
+            assert.deepEqual(readers, { main: false, project: false }, 'uncover Main before showing it');
+            shown.push(args);
+            return true;
+        },
         enterMain: (how) => entered.push(how),
-        openProjectPanel: (project, options) => opened.push([project.id, options]),
-        closeNotificationReaders() {},
+        openProjectPanel: (project, options) => {
+            assert.deepEqual(readers, { main: false, project: false }, 'uncover the Project before opening it');
+            opened.push([project.id, options]);
+        },
+        roomInstances,
     });
-    vm.runInContext(liftBlock('getNotifier().configure('), context);
+    vm.runInContext(`${liftLine('function closeRoomReaders(')}\n${liftBlock('getNotifier().configure(')}`, context);
     await activation.openMain();
     assert.deepEqual([shown, entered], [[['chat']], ['notification']]);
+    Object.assign(readers, { main: true, project: true });
     await activation.openProject({ id: 'p1' }, { taskId: 't1' });
     assert.deepEqual(JSON.parse(JSON.stringify(opened)), [['p1', { taskId: 't1', latest: true }]]);
 });

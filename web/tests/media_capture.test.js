@@ -169,3 +169,21 @@ test('background opt-in still releases on pagehide, Panic, device loss and expli
         assert.equal(capture.currentHolder(), null, cause);
     }
 });
+
+test('native away releases the holder unless it opted in; a live call keeps its microphone, as through hidden', async () => {
+    const env = environment(), capture = createCaptureLease(env);
+    const lease = await capture.acquire({ owner: 'dictation' });
+    const mic = lease.stream;
+    env.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: true, main: false } }));
+    assert.equal(mic.track.stops, 1, 'the page the owner cannot see ends its dictation');
+    assert.equal(capture.currentHolder(), null);
+    assert.equal(lease.signal.reason, 'away', 'the holder learns why');
+
+    const call = await capture.acquire({ owner: 'live-call', label: 'Live Conversation', keepWhenHidden: true });
+    env.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: true, main: false } }));
+    assert.equal(call.signal.aborted, false, 'a live call keeps its microphone through away');
+    assert.equal(call.stream.getTracks()[0].stops, 0);
+    env.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: false, main: true } }));
+    assert.equal(call.signal.aborted, false, 'the word that the owner is back changes nothing');
+    call.release();
+});

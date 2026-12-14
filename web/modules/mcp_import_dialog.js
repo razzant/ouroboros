@@ -1,7 +1,7 @@
 /** Import an MCP client file on the MCP servers page of Extensions: preview, select, then Apply saves the chosen ones. */
 import { previewMcpImport } from './api_client.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitDialog } from './ui_interactions.js';
 import { SHELL_ICONS } from './page_icons.js';
 
 const TRANSPORT_LABELS = { streamable_http: 'Streamable HTTP', sse: 'SSE', stdio: 'Local process (stdio)' };
@@ -128,7 +128,11 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
         let settled = false;
         let disposeFocus = () => {};
         let controller = null;
-        const pageChanged = (event) => { if (event.detail?.page !== 'skills') finish(null); };
+        let applying = false;
+        const holdsWork = () => applying || (!settled && Boolean(text.value || controller || preview));
+        const pageChanged = (event) => {
+            if (event.detail?.page !== 'skills' && !(event.detail?.peerMain === true && holdsWork())) finish(null);
+        };
         const pageHidden = () => finish(null);
         const setStatus = (message, tone = 'muted') => {
             statusEl.textContent = message || '';
@@ -151,18 +155,20 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             syncApply();
             setStatus('');
         };
-        const finish = (value) => {
+        const finish = (value, options) => {
             if (settled) return;
             settled = true;
             request += 1;
             controller?.abort();
-            disposeFocus();
+            if (!applying) disposeVisit();
+            disposeFocus(options);
             window.removeEventListener('ouro:page-shown', pageChanged);
             window.removeEventListener('pagehide', pageHidden);
             text.value = ''; preview = null;
             backdrop.remove();
             resolve(value);
         };
+        const disposeVisit = bindVisitDialog(document, (options) => finish(null, options), holdsWork);
         async function runPreview() {
             invalidate();
             const ticket = request;
@@ -197,6 +203,8 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             } catch (error) {
                 if (settled || ticket !== request) return;
                 setStatus(`Preview failed: ${error?.message || error}`, 'danger');
+            } finally {
+                if (ticket === request) controller = null;
             }
         }
         text.addEventListener('input', invalidate);
@@ -211,7 +219,9 @@ export function openMcpImportDialog({ draftServers, draftFreshness, draftUrl, on
             const entries = chosen();
             if (!entries.length) return;
             const changed = onApply(entries);
-            finish(changed);
+            // Apply closes as usual; retain the guest's write hold until the caller's actual save answers.
+            applying = true;
+            finish(Promise.resolve(changed).finally(() => { applying = false; disposeVisit(); }));
         });
         backdrop.addEventListener('click', (event) => {
             if (event.target === backdrop || event.target.closest('[data-mcp-import-cancel]')) finish(null);
