@@ -270,13 +270,14 @@ def _warm_bytecode(files=(), evidence=None) -> None:
         print(f"=== warm: exit {code} decides nothing; the passes run cold", flush=True)
 
 
-def _node_lane() -> tuple[int, str]:
-    """The complete Node lane: its exit status and the Node it ran (``""``: none), for the passes after it."""
+def _node_lane(files=None) -> tuple[int, str]:
+    """The Node lane, complete unless ``files`` names a selected run's floor (``test_selection.node_scope``): its exit
+    status and the Node it ran (``""``: none), for the passes after it."""
     from ouroboros.preflight_node import (
         NODE_MIN_VERSION, WEB_DIR, _version_tuple, candidate_node_tests, probe_node_version, resolve_node,
     )
 
-    files = candidate_node_tests(REPO)
+    files = candidate_node_tests(REPO) if files is None else list(files)
     if not files:
         return 0, ""
     node = resolve_node()
@@ -369,14 +370,18 @@ def _selected(args, evidence) -> int:
         except OSError as exc:
             print(f"could not retain previous selected evidence: {exc}", file=sys.stderr)
             return 2
-    try:
+    try:  # a --defer-full leg, escalated or not, runs every web test; its Python scope is the selection's
         selection = select_tests(REPO, base=args.base or "HEAD", extra_tests=args.extra_test,
-                                 full_tests=args.full_tests, test_reason=args.test_reason, each_commit=args.each_commit)
+                                 full_tests=args.full_tests, test_reason=args.test_reason,
+                                 each_commit=args.each_commit, whole_node=args.defer_full)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"selection failed: {exc}", file=sys.stderr)
         return 2
+    # The Node lane `test_selection.node_scope` chose: its floor, every web test (None) or, without any, none (()).
+    lane = ("complete Node lane" if selection.node_tests is None else f"Node floor of {len(selection.node_tests)}"
+            if selection.node_tests else "no Node lane (no web tests)")
     print(f"=== {selection.tier}: {len(selection.files)}/{selection.available} Python modules; "
-          f"{selection.record()['rule']}; base {selection.base}; complete Node lane", flush=True)
+          f"{selection.record()['rule']}; base {selection.base}; {lane}", flush=True)
     # Retained diagnostics; process ownership belongs to _run, as in the full CLI.
     root = evidence or pathlib.Path(tempfile.mkdtemp(prefix="ouroboros-selected-"))
     root.mkdir(parents=True, exist_ok=True)
@@ -394,11 +399,11 @@ def _selected(args, evidence) -> int:
         record = {**selection.record(), **identity, "inventory": {}, "outcomes": record["outcomes"], "deferred_full": True,
                   **({"selection_problem": fell_back[0]} if fell_back else {})}
         output.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    code, node = _node_lane()
+    code, node = _node_lane(selection.node_tests) if selection.node_tests else _node_lane()  # (): its glob finds none
     carried = [node] if node else []  # the passes run the Node the lane ran
     record["node"] = "success" if code == 0 else "failure"
     if code and (not node or code != 1):
-        record["node_problem"] = f"the complete Node lane did not run to completion (runner exit {code})"
+        record["node_problem"] = f"the {lane} did not run to completion (runner exit {code})"
     # The typed Node outcome is written before the warm: a warm interrupted or stopped on its way (its memory
     # wait, its walk) exits the run before the passes write the record again, and the observed Node result
     # must not die with it.
@@ -510,15 +515,17 @@ def _defer_full(selection, fell_back=None):
 
 def main(argv: list[str] | None = None, *, caller_dir: pathlib.Path | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--selected", action="store_true", help="floor + affected tests and complete Node lane")
+    parser.add_argument("--selected", action="store_true",
+                        help="floor + affected tests; the Node floor, or every web test when the lane's inputs "
+                             "change or with --each-commit or --defer-full")
     parser.add_argument("--base", help="Git base for --selected; defaults to HEAD")
     parser.add_argument("--extra-test", action="append", default=[], help="widen selection with a test module")
     parser.add_argument("--full-tests", action="store_true", help="widen --selected to the full battery")
     parser.add_argument("--test-reason", default="", help="reason for authored widening")
     parser.add_argument("--defer-full", action="store_true",
-                        help="with --selected: on a full escalation run the contract floor, the Node lane, the "
+                        help="with --selected: every web test; on a full escalation the contract floor, the "
                              "--extra-test modules and what the changes that do not escalate select by themselves, "
-                             "and say what is left to the landed matrix")
+                             "saying what is left to the landed matrix")
     parser.add_argument("--keep-going", action="store_true",
                         help="with --selected: a red lane does not skip the next one (the post-merge check "
                              "wants every failure of the run, not the first)")

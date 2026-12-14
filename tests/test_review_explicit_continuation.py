@@ -200,6 +200,9 @@ def test_a_chosen_stopped_seat_continues_once_in_the_same_wave_from_its_original
     assert seat["outcome"]["usage_ref"]["continuity"] == [{"carrier": "native", "cause": "pool_exhausted"}]
     record = load_record(ledger_root(a.ctx), record_id)
     assert record["revision"] > revision and record["cost"] == review_ledger.record_cost(record["rows"])
+    from ouroboros.review_price import retained_bill
+
+    assert continued["cost"] == retained_bill(record, {decision["operation_id"]})  # the successor's own share only
     assert any(ref.get("role") == "failure" for ref in seat.get("historical_source_refs") or [])
     attempt_row = next(row for row in load_state(a.data).attempts[-1].triad_raw_results if row["slot_id"] == "second")
     assert attempt_row["operation_id"] == decision["operation_id"]
@@ -208,6 +211,7 @@ def test_a_chosen_stopped_seat_continues_once_in_the_same_wave_from_its_original
     again = _call(a, review_reference=reference, continue_seats=[
         {"seat_id": "second", "operation_id": stopped["operation_id"]}])
     assert again["continuation"]["continued"][0]["rejoined"] is True
+    assert again["cost"] == {"usd": 0.0, "unknown": False}  # the repeated choice sent, and so bills, nothing
     assert len(a.engine.posts) == 2 and load_record(ledger_root(a.ctx), record_id)["revision"] == record["revision"]
     refused = _call(a, review_reference=reference, continue_seats=[
         {"seat_id": "first", "operation_id": _seat(a, record_id, "first")["operation_id"]}])
@@ -391,17 +395,22 @@ def test_a_successor_is_sent_only_into_the_store_that_admitted_its_stopped_run(s
     assert delegate_custody.replay(a.data)[successor].daemon_store_id == serving  # its own receipt's store
 
 
-@pytest.mark.parametrize("reissue", [False, True], ids=["reference", "identical-round"])
+@pytest.mark.parametrize("reissue,mail", [(False, True), (True, True), (False, False), (True, False)],
+                         ids=["reference", "identical-round", "reference-completed", "identical-round-completed"])
 def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends_that_key_once(
-        stopped_wave, monkeypatch, reissue):
+        stopped_wave, monkeypatch, reissue, mail):
     """Real transitions on one synthetic wave: the choice records its successor START never handed off, then the
     deciding task enters a budget pause before the first POST. Nothing is sent and the START is held with its exact key
-    and bytes. After Resume and a process restart a collection sends that same START once; while it is being sent, a
-    competing reader already finds it handed off. A new owner message must return that author while the run is held."""
+    and bytes. After Resume and a process restart a call sends that same START once; while it is being sent, a
+    competing reader already finds it handed off, so no pause could claim it unsent any more. With ``mail`` a new owner
+    message returns that author while the run is held. The successor's price is the sending call's, which handed it off
+    first: known once its run returned, unknown while it may still pay; never the choice's that only recorded it, nor a
+    later read's, which shows the purchase's whole bill at $0."""
     import threading
 
     from ouroboros import budget_pause, review_session_custody
     from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
+    from ouroboros.review_price import retained_bill
     from ouroboros.task_results import load_task_result
     from tests.test_receptive_commit_review import TASK
 
@@ -415,8 +424,9 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
         return real(*args, **kwargs)
     monkeypatch.setattr(review_session_custody, "prepare_continuation_send", pause_then_prepare)
     monkeypatch.setattr(budget_pause, "dispatch_fenced", lambda task: pausing["on"] and task == a.ctx.task_id)
-    _call(a, review_reference=reference, continue_seats=[
+    chose = _call(a, review_reference=reference, continue_seats=[
         {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert chose["cost"] == {"usd": 0.0, "unknown": False}, "recording and carrying a START hands nothing off"
     decision = _seat(a, record_id)["continuations"][0]
     token = decision["invocation_id"]
     held = delegate_custody.invocation_record(a.data, token)
@@ -444,25 +454,38 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
 
     a.engine.start = competing_reader_then_send
     a.engine.detail = delayed_answer
+    if not mail:
+        release.set()  # the resumed run answers while its sending call still waits
     thread = _change(a, outcome, **(INDEX_REVIEW if reissue else {"review_reference": reference}))
     try:
-        assert running.wait(30), outcome
-        pointers = load_task_result(a.data, TASK).get("review_operations", {}).values()
-        assert any(p["operations"] == {"second": decision["operation_id"]} for p in pointers)
-        mail = "Can I answer while this reviewer works?"
-        write_owner_message(a.data, mail, TASK)
-        thread.join(10)
-        assert not thread.is_alive(), "the author remained blocked on its own resumed review_change"
-        pending = _review_json(outcome["result"])
-        assert pending["state"] == "pending" and pending["record_id"] == record_id, pending
-        assert [entry["text"] for entry in drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)] == [mail]
+        if mail:
+            assert running.wait(30), outcome
+            pointers = load_task_result(a.data, TASK).get("review_operations", {}).values()
+            assert any(p["operations"] == {"second": decision["operation_id"]} for p in pointers)
+            message = "Can I answer while this reviewer works?"
+            write_owner_message(a.data, message, TASK)
+            thread.join(10)
+            assert not thread.is_alive(), "the author remained blocked on its own resumed review_change"
+            pending = _review_json(outcome["result"])
+            assert pending["state"] == "pending" and pending["record_id"] == record_id, pending
+            assert pending["cost"]["unknown"] is True, "its own run has not returned: what it pays is not known yet"
+            assert [entry["text"] for entry in drain_owner_entries(
+                a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)] == [message]
     finally:
         release.set()
+    _join(thread)
+    sent = _review_json(outcome["result"])
     collected = _call(a, review_reference=reference)
     assert collected["state"] == "settled" and SESSION_ANSWER in json.dumps(_seat(a, record_id)), collected
     assert [key for _body, key in a.engine.posts[1:]] == [token] and a.engine.posts[1][0] == held["request"]
     assert during == ["entered"], "handed off before the transport call"
     assert _seat(a, record_id)["continuations"] == [decision]
+    record = load_record(ledger_root(a.ctx), record_id)
+    share = retained_bill(record, {decision["operation_id"]})  # the successor alone, not the stopped run it continues
+    assert share == {"usd": 0.5, "unknown": False} and collected["wave_cost"] == retained_bill(record), collected
+    if not mail:  # the call that handed the START off first, its run returned
+        assert sent["cost"] == share and sent["wave_cost"] == retained_bill(record), sent
+    assert collected["cost"] == {"usd": 0.0, "unknown": False} and len(a.engine.posts) == 2  # a later read sends nothing
 
 
 def _interrupt_before_start(*_args, **_kwargs):
@@ -1582,10 +1605,17 @@ def test_unchanged_commit_continuation_can_leave_the_wait_without_leaving_its_re
             assert len(a.engine.posts) == 1, "the old worker sent its first POST after the author resumed"
             saved = delegate_custody.invocation_record(a.data, choice["invocation_id"])
             assert (saved["state"], saved["handoff"]) == ("pending", HANDOFF_UNSENT)
+            first = outcome["result"]  # the first pending reply advised the re-issue that sends this start: it may charge
+            assert "may send an unsent review and incur a charge" in first and "(no second dispatch)" not in first, first
             # The closed wait's custody notice reaches the author's next round before it collects.
             until(lambda: drain_owner_entries(a.data, TASK, set(a.ctx._loop_mailbox_seen_ids), 1), timeout=15)
             [notice] = drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)
             assert (notice["kind"], notice["provenance"], notice["source_task_id"]) == ("task_message", "system", TASK)
+            # The saved handoff is unsent; collection below exercises the possible send.
+            text = notice["text"]
+            assert "saved verdict costs $0" in text, text
+            assert "may send an unsent review and incur a charge" in text, text
+            assert "first Light reading may also cost" in text, text
         else:
             held.may_post.set()  # mail alone must not fence the physical send
             assert held.running.wait(30), outcome

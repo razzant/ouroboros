@@ -1,7 +1,7 @@
 """The price of one review by one reviewer row, measured from the usage ledger.
 
 A review is not one model call: a reading reviewer makes many calls in one wave, a packet
-reviewer one, and every seat's verdict extraction adds a light call. The usage ledger records
+reviewer one, and a seat's verdict extraction can add a separate Light call. The usage ledger records
 each physical attempt with its wave (``review_wave_id``) and its row (``review_slot_id``), so
 the price of one review by a row is the median, over that row's recent waves on its current
 model, of what the seat cost in one wave — every attempt summed (``usage_store.review_seat_costs``) — with how many reviews it
@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Context, Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Tuple
 
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
 from ouroboros.utils import machine_json, read_text_across_replace, write_owner_only_bytes
@@ -46,6 +46,9 @@ COST_UNKNOWN = "cost unknown"
 RECENT_REVIEWS = 20
 _SCAN_LIMIT = 5000
 _TABLE_TTL_SEC = 1800.0
+# The published table's own version: 2 since a change wave's legacy retry-key seats left the selection, so a table an
+# older selection published (its round's purchases merged into one sample) is no table; the ledger keeps every row.
+_TABLE_SCHEMA = 2
 
 
 @dataclass(frozen=True)
@@ -92,7 +95,7 @@ def _read_shared(path: pathlib.Path, category: str) -> Optional[Tuple[float, _Ta
     """The published ``(computed at, table)``, or ``None``: an absent, torn, foreign or malformed file is no table."""
     try:
         payload = json.loads(read_text_across_replace(path))
-        if payload.get(SCHEMA_VERSION_KEY) != 1 or payload["category"] != category or not isinstance(payload["prices"], list):
+        if payload.get(SCHEMA_VERSION_KEY) != _TABLE_SCHEMA or payload["category"] != category or not isinstance(payload["prices"], list):
             return None
         table: _Table = {}
         for row_id, model, usd, reviews, low, high in payload["prices"]:
@@ -111,7 +114,7 @@ def _publish(path: pathlib.Path, category: str, computed: float, table: _Table) 
     """The file only spares other processes a scan. A failed write leaves the local result usable."""
     try:
         write_owner_only_bytes(path, machine_json({
-            SCHEMA_VERSION_KEY: 1, "category": category, "published_at": computed, "prices": [
+            SCHEMA_VERSION_KEY: _TABLE_SCHEMA, "category": category, "published_at": computed, "prices": [
                 [*pair, price.usd, price.reviews, price.low, price.high] for pair, price in table.items()],
         }).encode("utf-8"))
     except Exception:
@@ -125,7 +128,9 @@ def _seat_selection(category: str) -> Tuple[str, tuple]:
         # A wave resumed across the category change may have older calls whose
         # subject wasn't recorded. Do not price the new calls as a whole review.
         # A single, lossless pair key lets SQLite probe the exclusion set even for a miss.
-        return ("category=? AND COALESCE(review_skill, '')='' AND json_array(review_wave_id, review_slot_id) NOT IN "
+        # A change wave's legacy retry key (``review:``) may join several purchases of its round, as a skill's did.
+        return ("category=? AND COALESCE(review_skill, '')='' AND review_wave_id NOT GLOB 'review:*' AND "
+                "json_array(review_wave_id, review_slot_id) NOT IN "
                 "(SELECT json_array(old.review_wave_id, old.review_slot_id) FROM attempts old WHERE old.category=? "
                 "AND COALESCE(old.review_skill, '')='' AND old.state!='released' "
                 "AND old.review_wave_id IS NOT NULL AND old.review_slot_id IS NOT NULL)"), (category, LEGACY_PANEL_CATEGORY)
@@ -291,6 +296,72 @@ def skill_record_cost(drive_root: Any, record: dict, *, prior: dict | None = Non
     usage = skill_result_usage(billing_root, skill, record, custody_root=drive_root)
     usd = usage.get("total_usd")
     return {"usd": usage.get("priced_usd") if usd is None else usd, "unknown": usd is None}
+
+
+# The verdict readings that call no Light model (``review_verdict_extraction.canonicalize_session_verdict``).
+_NO_LIGHT_READING = frozenset({
+    "report", "plan_reply", "schema", "strict", "parse_unavailable", "extraction_incomplete"})
+
+
+def retained_bill(record: dict, operations: Optional[Collection[str]] = None) -> dict:
+    """The purchase's retained bill, or the seat subtotal for the selected physical operations.
+
+    A selected share uses only the amounts those operations retain; ``continued_bill`` accounts for what else this
+    caller may have spent. The whole purchase has no caller-local evidence: a verdict that Light may have read
+    makes that bill a subtotal. A whole skill record already holds its ledger bill (``skill_record_cost``)."""
+    from ouroboros.review_ledger import record_cost
+
+    sent = [(seat, operation) for seat in record.get("rows") or () if isinstance(seat, dict)
+            for operation in (seat, *(seat.get("prior_operations") or ()))
+            if operations is None or str(operation.get("operation_id") or "") in operations]
+    bill = (dict(record.get("cost") or {}) if operations is None
+            else record_cost([{"usd": operation.get("usd")} for _, operation in sent]))
+    if bill and operations is None and record.get("surface") != "skill" and any(
+            (seat.get("requested") or {}).get("delivery") == "retrieving"
+            and operation.get("operation_state") != "not_dispatched"
+            and (operation.get("effective") or {}).get("verdict_method") not in _NO_LIGHT_READING
+            for seat, operation in sent):
+        bill["unknown"] = True
+    return bill
+
+
+def note_send(sends: Any, operation_id: Any, first: bool) -> None:
+    """One call's own ledger (``ctx._review_continuation_sends``, read by ``review_collection.continued_bill``):
+    ``True`` once that call handed an operation's proven-unsent continuation START off first, priced by its record;
+    ``False`` while anything else its workers did for it may have paid what no record prices for that call. First
+    stays first; each write is one atomic dict step, so a worker's late first handoff is never lost."""
+    if isinstance(sends, dict) and operation_id:
+        if first:
+            sends[str(operation_id)] = True
+        else:
+            sends.setdefault(str(operation_id), False)
+
+
+def observe_light_dispatch(sends: Any):
+    """Observe a delegated answer's Light send in this call's ledger, independently of its engine START.
+
+    A release withdraws only its own attempt's mark. A lost reply leaves it in place, even if no verdict is returned.
+    """
+    from ouroboros.physical_attempt_context import observe_dispatch
+
+    def observe(capture):
+        key = ("light", capture.attempt_id)
+        if capture.state == "released":
+            sends.pop(key, None)
+        else:
+            sends[key] = False  # the seat's retained amount does not price this attempt
+
+    return observe_dispatch(observe if isinstance(sends, dict) else None)
+
+
+def note_left_workers(sends: Any, entries: Any) -> None:
+    """Keep a gap for this call's own unfinished workers or workers with an unknown physical outcome.
+
+    Relays and replays are not its workers. Light sends are observed where the delegated answer is read.
+    """
+    for entry in entries:
+        if not entry.returned.is_set() or getattr(entry.actor, "failure_code", "") == "provider_outcome_unknown":
+            note_send(sends, entry.operation_id, False)
 
 
 def review_price(drive_root: Any, row_id: str, model: str, *,

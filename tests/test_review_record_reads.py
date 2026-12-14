@@ -292,7 +292,7 @@ def _seen_at_paid_stamp(monkeypatch, root, seen):
     monkeypatch.setattr(review_state, "mark_review_attempt_paid", stamp)
 
 
-def _first_wave(surface, tmp_path, monkeypatch):
+def _first_wave(surface, tmp_path, monkeypatch, *, change_answer=None):
     """One real wave of ``surface`` through its own entry (the tool for change and result, ``review_skill`` for a skill),
     over the fake physical transport under real custody; ``reference`` is what that entry returned."""
     import ouroboros.review_substrate as substrate
@@ -324,7 +324,11 @@ def _first_wave(surface, tmp_path, monkeypatch):
             project = pathlib.Path(ctx.workspace_root)
             (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
             shared.git(project, "add", "app.py")
-            monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+            if change_answer is not None:
+                from functools import partial
+
+                change_answer = partial(change_answer, ctx)
+            monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=change_answer))
             ask = {"subject": "index", "goal": "Bump", "scope": "app.py"}
         else:
             _produced_answer_protocol(monkeypatch)
@@ -1637,6 +1641,65 @@ def test_a_record_that_cannot_be_opened_withdraws_its_reservation_as_a_zero_send
     assert len(sends) == 3 and again["review_reference"]["record_id"] != failed[0], "the next identical request reviews"
 
 
+def test_a_paid_verdict_whose_ledger_write_failed_is_collected_by_the_identical_call_never_bought_again(
+        tmp_path, monkeypatch):
+    """A paid change wave answered, then replacing its pending reservation with the verdict failed. Its paid
+    row stays the open custody of what its producers saved, so the identical warm call rejoins that purchase: the
+    original record settles from the saved answers, with no send, attempt or cycle more and a $0 share of its own.
+    Before the repair the row closed as reviewed and the identical call bought and sent the whole wave again."""
+    from ouroboros import delegate_custody as custody
+    from ouroboros.review_state import _attempt_has_active_review_custody, load_state
+    from ouroboros.tools.review_change import _handle_review_change
+
+    def answer(ctx, request, slot, actor, *, retry_state, pending_invocation_checkpoint):
+        if slot.slot_id == "t2":
+            # Recovery needs this session's own start, not the unrelated run in the golden transcript.
+            root = custody.custody_root(ctx)
+            token, run_id = f"inv-{actor.operation_id}", f"run-{actor.operation_id}"
+            pending_invocation_checkpoint(token)
+            assert custody.record_started(root, custody.RunCustody(
+                run_id=run_id, task_id=request.task_id, invocation_id=token, idempotency_key=token,
+                root_task_id=actor.recovery_binding.get("root_task_id") or request.task_id))
+            assert custody.emit(root, custody.SETTLED, {"run_id": run_id, "state": "succeeded"})
+            actor.usage.update(delegated_run_id=run_id, delegated_run_started=True)
+        return actor
+
+    real, failed = review_ledger.write_text_atomic, []
+
+    def verdict_unwritten(path, text, *args, **kwargs):
+        payload = json.loads(text) if str(path).endswith(".json") else None
+        replacing = isinstance(payload, dict) and payload.get("state") == "settled" and pathlib.Path(path).is_file()
+        if not failed and replacing:
+            failed.append(payload["record_id"])  # the pending reservation is about to be replaced
+            raise OSError(28, "No space left on device")
+        return real(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(review_ledger, "write_text_atomic", verdict_unwritten)
+    wave = _first_wave("change", tmp_path, monkeypatch, change_answer=answer)
+    monkeypatch.setattr(review_ledger, "write_text_atomic", real)
+    record_id, sent = wave.reference["record_id"], len(wave.sends)
+    pending = review_ledger.load_record(wave.root, record_id)
+    assert failed == [record_id] and pending["revision"] == 0 and sent == 3
+    expected = {seat["operation_id"]: _producer_words(custody.custody_root(wave.ctx), wave.ctx.task_id, seat)
+                for seat in pending["rows"]}
+    assert set(expected) == {send["operation_id"] for send in wave.sends}
+    rows = load_state(wave.root).attempts
+    [row] = [row for row in rows if row.review_record_id == record_id]
+    assert row.paid and _attempt_has_active_review_custody(row), row
+    again = _json(_handle_review_change(wave.ctx, subject="index", goal="Bump", scope="app.py"))
+    settled = review_ledger.load_record(wave.root, record_id)
+    assert (again["record_id"], again["state"], again["durable"]) == (record_id, "settled", True), again
+    assert settled["state"] == "settled" and settled["verdict"]["aggregate"] == again["aggregate"], settled["verdict"]
+    assert {seat["operation_id"] for seat in settled["rows"]} == set(expected)
+    for seat in settled["rows"]:
+        [source] = [ref for ref in seat["source_refs"] if ref["role"] == "response"]
+        assert review_ledger.read_source(wave.root, wave.ctx.task_id, source) == expected[seat["operation_id"]]
+    assert len(wave.sends) == sent, "nothing was sent again"
+    after = load_state(wave.root).attempts
+    assert len(after) == len(rows) and [item.review_record_id for item in after if item.paid] == [record_id], after
+    assert again["cost"] == {"usd": 0.0, "unknown": False}, again["cost"]
+
+
 def test_a_collectors_revision_before_the_waves_write_keeps_the_checkout_it_retained(tmp_path, monkeypatch):
     """#3418 R4 (2): a collector revised the wave's record before the wave wrote its own pending outcome. The
     wave's write keeps the identity the seats read, every answer already in, and the checkout its open seat still
@@ -1733,8 +1796,8 @@ def test_a_skill_review_read_offers_a_stopped_seat_only_to_the_author_who_can_co
 
     b, ctx = reviewed_b, reviewed_b.ctx
     real, stop = review_change.review_result, {"seat_id": "t1", "operation_id": "op-stopped", "run_id": "run-stopped"}
-    monkeypatch.setattr(review_change, "review_result",
-                        lambda record, *, reused: {**real(record, reused=reused), "continuable_seats": [dict(stop)]})
+    monkeypatch.setattr(review_change, "review_result", lambda record, *, reused, cost=None: {
+        **real(record, reused=reused, cost=cost), "continuable_seats": [dict(stop)]})
     _no_lifecycle(monkeypatch)
     ctx.task_id = "successor-task"
     _head, payload = _read_payload(skill_exec._handle_review_skill(ctx, skill="alpha", review_reference=b.reference))
