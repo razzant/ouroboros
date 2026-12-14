@@ -1,5 +1,5 @@
 # Isolated diagnostics. Runs only on this branch and does not publish.
-name: Check idle job costs and the return to a task that moved
+name: Verify timed SQLite opens and ordered card updates
 on:
   push:
     branches: ['qa/release-wheel-and-process-20261214']
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 65
     defaults:
@@ -21,16 +21,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: 304bfbd25850010fc997a7edae3bedbb51240962
+          ref: 73e6a5d87fb3ff13b17adf4bd9673b4b46ceb5c9
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
           install-project: 'false'
-      - name: Check cold idle jobs on the bundled interpreter
+      - name: Check SQLite deadlines and cold costs on shipped Python
+        id: stores
         run: |
-          .venv/bin/python -I -S scripts/safe_test.py --timeout 900 -- "$PWD/.venv/bin/python" -m pytest -vv --tb=short -o addopts="" \
-            tests/test_child_duty_rest.py tests/test_store_connections.py tests/test_store_timing.py \
-            tests/test_maintenance_child.py::test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_hold
+          py=.venv/bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then py=.venv/Scripts/python.exe; fi
+          exe="$("$py" -c 'import sys; print(sys.executable)' | tr -d '\r')"
+          "$py" -I -S scripts/safe_test.py --timeout 1700 -- "$exe" -m pytest -vv --tb=short -p no:cacheprovider \
+            tests/test_store.py::test_cold_open_cost_is_independent_of_the_time_spent_opening \
+            tests/test_store_connections.py tests/test_store_capture_readers.py tests/test_child_duty_rest.py \
+            tests/test_maintenance_child.py::test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_hold \
+            tests/test_projection_boundaries.py tests/test_hot_facts.py tests/test_recurring_pass_cost.py \
+            tests/test_cost_contract.py::test_a_restored_stand_measures_what_its_build_measured
       - name: Install both engines using the locked environment
         id: engines
         if: ${{ !cancelled() && runner.os == 'Linux' }}
