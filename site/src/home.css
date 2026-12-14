@@ -319,7 +319,8 @@ section[tabindex="-1"]:focus { outline: none; }
   .follow { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 900px) {
-  .bar { top: 10px; width: calc(100vw - 20px); grid-template-columns: auto 1fr auto; gap: 8px; padding: 6px 6px 6px 12px; }
+  /* without its links the bar is a mark and one button: here it stays at the top of the page and scrolls away with it */
+  .bar { position: absolute; top: 10px; width: calc(100vw - 20px); grid-template-columns: auto 1fr auto; gap: 8px; padding: 6px 6px 6px 12px; }
   .bar-links { display: none; }
   .pill.ghost:not(.big) { display: none; }
   .hero { padding-top: 110px; }
