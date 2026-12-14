@@ -98,6 +98,13 @@ button { font: inherit; color: inherit; }
 
 /* tooltip over a scatter */
 .plot { position: relative; }
+/* The line a script-drawn part starts with: it shows only when the drawing has not come within a few seconds, at once
+   when the part failed (.now) and at once without scripts. The drawing replaces it. */
+.late { margin: 0; list-style: none; opacity: 0; animation: late-in .3s ease 4s forwards; }
+.late.now { opacity: 1; animation: none; }
+.late a { color: inherit; }
+.late small { display: block; margin-top: 8px; font-size: 13px; opacity: .6; }
+@keyframes late-in { to { opacity: 1; } }
 .plot svg.scatter { display: block; width: 100%; height: auto; overflow: visible; }
 .plot .pt { cursor: pointer; }
 .tip { position: absolute; z-index: 5; pointer-events: none; display: grid; gap: 3px; min-width: 200px; padding: 12px 14px; border-radius: 14px; opacity: 0; transform: translateY(4px); transition: opacity .12s ease, transform .12s ease; font: 500 13px/1.35 var(--font); }
@@ -164,7 +171,7 @@ body { background: var(--black); color: #fff; }
 /* bar */
 .bar-nav { position: fixed; z-index: 50; top: 14px; left: 50%; transform: translateX(-50%); width: min(1240px, calc(100vw - 24px)); display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 18px; padding: 8px 8px 8px 14px; border-radius: 999px; background: rgba(11,11,12,.82); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); box-shadow: 0 2px 8px rgba(0,0,0,.35), 0 18px 44px rgba(0,0,0,.35); color: #fff; }
 .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 800; font-size: 16px; letter-spacing: -0.02em; }
-.brand .mk { border-radius: 8px; }
+.brand img { width: 28px; height: 28px; border-radius: 8px; }
 .bar-links { display: flex; justify-content: center; gap: 22px; font-size: 14px; font-weight: 600; color: var(--night-muted); }
 .bar-links a { text-decoration: none; } .bar-links a:hover, .bar-links a[aria-current] { color: #fff; }
 .pill { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 0 18px; border-radius: 999px; text-decoration: none; font-size: 14px; font-weight: 800; letter-spacing: -0.01em; white-space: nowrap; border: 0; cursor: pointer; }

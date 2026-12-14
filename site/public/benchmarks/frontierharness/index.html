@@ -22,10 +22,11 @@
 <meta name="twitter:image:alt" content="Ouroboros is #1 of 23 harnesses on FrontierHarness Eval v1.1 and cheaper than Claude Code: 63.79% of tasks passed, $0.77 per task, 97.2% prompt cache hits">
 <link rel="icon" href="/assets/icon_1024.png" type="image/png">
 <link rel="stylesheet" href="/benchmarks/frontierharness/fh.css">
+<noscript><style>.late { opacity: 1; animation: none; }</style></noscript>
 </head>
 <body>
 <header class="bar-nav">
-  <a class="brand" href="/" aria-label="Ouroboros home"><span id="brandmark"></span><span>Ouroboros</span></a>
+  <a class="brand" href="/" aria-label="Ouroboros home"><img src="/assets/icon_1024.png" alt="" width="28" height="28"><span>Ouroboros</span></a>
   <nav class="bar-links" aria-label="Site"><a href="/install/">Install</a><a href="/benchmarks/" aria-current="true">Benchmarks</a><a href="/paper/">Paper</a><a href="/llm-rating/">LLM rating</a><a href="/about/">About</a></nav>
   <div class="bar-actions"><a class="pill ghost gh" href="https://github.com/razzant/ouroboros">GitHub</a><a class="pill white" href="/install/">Download</a></div>
 </header>
@@ -47,23 +48,22 @@
     <div class="head2"><h2 id="t2" class="display">Same models.<br><span class="red">Every harness.</span></h2></div>
     <p class="lede">Every harness ran the same 62 tasks on the same five open models. Pick a model to see the race on it alone.</p>
     <div class="controls light"><ul class="caps" id="caps1"></ul><p class="verdict" id="verdict1"></p></div>
-    <div class="board-wrap light"><ul class="board" id="board1"></ul></div>
+    <div class="board-wrap light"><ul class="board" id="board1"><li class="lede late">This part is drawn in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</li></ul></div>
     <button type="button" class="pill ghost more" id="more1" hidden>Show all 23</button>
-    <noscript><p class="lede">The comparison is drawn in the browser. Without JavaScript, the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></noscript>
   </section>
 
   <section class="frame black" id="cost" aria-labelledby="t3">
     <h2 id="t3" class="display second">Highest pass rate.<br><span class="red">On the cost frontier.</span></h2>
     <p class="lede">Up and to the left is better. The red step line marks the harnesses no other harness beats on both pass rate and cost per task.</p>
     <div class="controls dark"><ul class="caps" id="caps2"></ul><p class="verdict" id="verdict2"></p></div>
-    <div class="plot dark" id="plot2"></div>
+    <div class="plot dark" id="plot2"><p class="lede late">This part is drawn in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
     <ul class="legend" id="legend2" hidden><li><i></i>Cost frontier</li><li>Hover or tap a point for its numbers</li></ul>
   </section>
 
   <section class="frame white" id="models" aria-labelledby="t6">
     <h2 id="t6" class="display second">Model by model.</h2>
     <p class="lede">Top three on four of the five open models, and ahead of Claude Code on four of five. Pick a model to see all 23 on it.</p>
-    <div class="light mcards" id="mcards"></div>
+    <div class="light mcards" id="mcards"><p class="lede late">This part is drawn in your browser. If it stays empty, <a href="/benchmarks/frontierharness/">load the page again</a>; the same numbers are in the <a href="https://huggingface.co/datasets/razzant/ouroboros-frontierharness-v1.1">public dataset</a>.</p></div>
   </section>
 
   <section class="frame red" aria-labelledby="t4">
@@ -94,43 +94,5 @@
 <script src="/benchmarks/frontierharness/data.js"></script>
 <script src="/benchmarks/frontierharness/marks.js"></script>
 <script src="/benchmarks/frontierharness/fh.js"></script>
-<script>
-(function () {
-  const X = FHX;
-  document.getElementById('brandmark').innerHTML = X.mark('ouroboros', 28);
-  const st = { model: 'all', sort: 'p', all: false };
-  const more = document.getElementById('more1');
-  more.hidden = false;
-  function verdict(m) {
-    const s = X.standing(m);
-    if (s.rank === 1) return `Ouroboros: <b>#1 of 23</b>, ${X.pts(s.lead)} over ${X.esc(s.best.h.label)}`;
-    return `Ouroboros: <b>${s.text}</b> on ${X.esc(X.modelLabel(m))}`;
-  }
-  function draw() {
-    X.renderCaps(document.getElementById('caps1'), st.model, pick, false);
-    X.renderCaps(document.getElementById('caps2'), st.model, pick, false);
-    document.getElementById('verdict1').innerHTML = verdict(st.model);
-    X.renderBoard(document.getElementById('board1'), { model: st.model, limit: st.all ? 0 : 10, keep: ['ouroboros', 'claude-code', 'codex'], sort: st.sort, onSort: (k) => { st.sort = k; draw(); } });
-    more.textContent = st.all ? 'Show fewer' : 'Show all 23';
-    const host = document.getElementById('plot2');
-    const sc = X.fitScatter(host, { model: st.model, w: 1240, h: 640, theme: 'dark', frontier: 'steps', shade: true, ui: 1.05, ouroSize: 44 });
-    host.innerHTML = sc.svg;
-    X.bindTips(host, st.model, 'dark');
-    const o = X.ouroRow(st.model), cc = X.rows(st.model).find((r) => r.h.id === 'claude-code');
-    const onFront = sc.front.some((p) => p.h.id === 'ouroboros');
-    document.getElementById('t3').innerHTML = o.rank === 1 && !o.tied
-      ? 'Highest pass rate.<br><span class="red">On the cost frontier.</span>'
-      : `Pass rate against cost.<br><span class="red">${X.esc(X.modelLabel(st.model))}.</span>`;
-    document.getElementById('legend2').hidden = false;
-    document.getElementById('verdict2').innerHTML = onFront
-      ? `Ouroboros is <b>on the frontier</b> · ${X.usd(o.s.cost)} vs Claude Code ${X.usd(cc.s.cost)}`
-      : `${X.usd(o.s.cost)} per task · Claude Code ${X.usd(cc.s.cost)}`;
-  }
-  function pick(m) { st.model = m; draw(); }
-  X.modelCards(document.getElementById('mcards'), (m) => { st.model = m; st.all = true; draw(); document.getElementById('board').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); });
-  more.addEventListener('click', () => { st.all = !st.all; draw(); });
-  X.fontsReady().then(draw); X.onResize(draw);
-})();
-</script>
 </body>
 </html>

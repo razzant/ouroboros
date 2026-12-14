@@ -1,8 +1,11 @@
-/* FrontierHarness results page: ranking, formatting, brand marks, the leaderboard and the scatter.
-   Data: window.FH (data.js), marks: window.MARKS (marks.js). No network, no dependencies. */
+/* FrontierHarness results page: ranking, formatting, brand marks, the leaderboard, the scatter and the page's start.
+   Data: window.FH (data.js), marks: window.MARKS (marks.js). No network, no dependencies. The data is needed; the
+   marks are not: without marks.js every harness shows the plain mark. */
 (function () {
-  const FH = window.FH, MARKS = window.MARKS;
+  const FH = window.FH, MARKS = window.MARKS || {};
   const X = (window.FHX = {});
+  if (!FH) { X.missing = 'data.js'; return; }
+  const PLAIN = { viewBox: '0 0 24 24', path: 'M12 2 22 12 12 22 2 12Z' }; // the diamond of a harness without a vendor mark
   X.FH = FH;
   X.models = FH.models;
   X.ouro = FH.harnesses[0];
@@ -44,9 +47,9 @@
   /* A mark: a vendor's own mark in its own colours (marks.js; source and license in LICENSE-brand-marks.txt), the
      Ouroboros app icon as a tile, and a plain diamond where no vendor mark is known (never a letter or an invented logo). */
   X.mark = function (key, size, cls) {
-    const m = MARKS[key] || MARKS.generic;
+    const m = MARKS[key] || MARKS.generic || PLAIN;
     cls = cls || '';
-    if (key === 'ouroboros') {
+    if (key === 'ouroboros' && m.body) {
       return `<svg class="mk mk-ouro ${cls}" width="${size}" height="${size}" viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="236" fill="${m.bg}"/><path d="${m.body}" fill="${m.ink}"/><circle cx="${m.eye[0]}" cy="${m.eye[1]}" r="${m.eye[2]}" fill="${m.red}"/></svg>`;
     }
     const k = MARKS[key] ? key : 'generic';
@@ -62,7 +65,7 @@
     }
     return `<path d="${m.path}" fill="${ink}" fill-rule="evenodd"/>`;
   };
-  X.hasBrand = (h) => h.mark !== 'generic';
+  X.hasBrand = (h) => h.mark !== 'generic' && !!MARKS[h.mark];
   X.name = (h) => h.label.replace('DeepSeek Harness: ', 'DeepSeek ');
 
   /* ---------------- leaderboard (HTML rows) ---------------- */
@@ -181,7 +184,9 @@
     order.forEach((p) => {
       const x = fx(p.s.cost), y = fy(p.s.p), id = p.h.id;
       const tip = `data-id="${id}" data-x="${x.toFixed(1)}" data-y="${y.toFixed(1)}"`;
-      if (id === 'ouroboros') {
+      if (id === 'ouroboros' && !MARKS.ouroboros) {
+        pg += `<g class="pt pt-ouro" ${tip}><circle cx="${x}" cy="${y}" r="${ouroSize / 3}" fill="${C.red}"/></g>`;
+      } else if (id === 'ouroboros') {
         const z = ouroSize;
         pg += `<g class="pt pt-ouro" ${tip}><svg x="${x - z / 2}" y="${y - z / 2}" width="${z}" height="${z}" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="236" fill="${MARKS.ouroboros.bg}"/><path d="${MARKS.ouroboros.body}" fill="${MARKS.ouroboros.ink}"/><circle cx="${MARKS.ouroboros.eye[0]}" cy="${MARKS.ouroboros.eye[1]}" r="${MARKS.ouroboros.eye[2]}" fill="${MARKS.ouroboros.red}"/></svg></g>`;
       } else if (X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(id))) {
@@ -320,11 +325,17 @@
   };
 })();
 
-/* Text is measured for label placement, so every Inter weight is loaded before anything is drawn; a font that fails to load
-   leaves the fallback face, never an empty page. */
+/* Text is measured for label placement, so the page draws again once every Inter weight is in. It never waits for them:
+   a font that is slow, blocked or missing leaves the fallback face, not an empty page. */
+const FH_WEIGHTS = ['500', '600', '700', '800', '900'];
+window.FHX.fontsLoaded = function () {
+  try { return !document.fonts || !document.fonts.check || FH_WEIGHTS.every((w) => document.fonts.check(w + ' 16px Inter')); } catch (e) { return true; }
+};
 window.FHX.fontsReady = function () {
-  if (!document.fonts || !document.fonts.load) return Promise.resolve();
-  return Promise.all(['500', '600', '700', '800', '900'].map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready).catch(() => {});
+  try {
+    if (!document.fonts || !document.fonts.load) return Promise.resolve();
+    return Promise.all(FH_WEIGHTS.map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready).catch(() => {});
+  } catch (e) { return Promise.resolve(); }
 };
 
 /* A scatter sized to its host: a phone gets a taller frame, larger type and fewer labels. There a label has no room beside
@@ -338,7 +349,8 @@ window.FHX.fitScatter = function (host, o) {
 };
 window.FHX.onResize = function (fn) {
   let w = window.innerWidth, t = 0;
-  matchMedia('(max-width: 760px)').addEventListener('change', fn); // the board loses its sort header at this width
+  const mq = matchMedia('(max-width: 760px)'); // the board loses its sort header at this width
+  if (mq.addEventListener) mq.addEventListener('change', fn); else if (mq.addListener) mq.addListener(fn);
   window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(() => { if (Math.abs(window.innerWidth - w) > 40) { w = window.innerWidth; fn(); } }, 180); });
 };
 
@@ -358,4 +370,63 @@ window.FHX.onResize = function (fn) {
     }).join('')}</div>`;
     el.querySelectorAll('.mcard').forEach((c) => c.addEventListener('click', () => onPick(c.dataset.m)));
   };
+})();
+
+/* The page's start. It draws with what has arrived and draws again when the fonts land. A part that cannot be drawn
+   keeps its waiting line and says why, so the page is never an empty field without a word. */
+(function () {
+  const X = window.FHX, $ = (id) => document.getElementById(id);
+  if (!$('board1')) return;
+  const waiting = {}; ['board1', 'plot2', 'mcards'].forEach((id) => { waiting[id] = $(id).innerHTML; });
+  const fail = (id, why) => {
+    const el = $(id); el.innerHTML = waiting[id];
+    const line = el.querySelector('.late'); if (!line) return;
+    line.classList.add('now');
+    const note = document.createElement('small'); note.textContent = why; line.appendChild(note);
+  };
+  const part = (id, fn) => { try { fn(); } catch (e) { fail(id, 'Reason: ' + ((e && e.message) || e)); } };
+  if (X.missing) { Object.keys(waiting).forEach((id) => fail(id, 'Reason: ' + X.missing + ' did not arrive.')); return; }
+
+  const st = { model: 'all', sort: 'p', all: false };
+  const more = $('more1');
+  function verdict(m) {
+    const s = X.standing(m);
+    if (s.rank === 1) return `Ouroboros: <b>#1 of 23</b>, ${X.pts(s.lead)} over ${X.esc(s.best.h.label)}`;
+    return `Ouroboros: <b>${s.text}</b> on ${X.esc(X.modelLabel(m))}`;
+  }
+  function pick(m) { st.model = m; draw(); }
+  function draw() {
+    part('board1', () => {
+      X.renderCaps($('caps1'), st.model, pick, false);
+      $('verdict1').innerHTML = verdict(st.model);
+      X.renderBoard($('board1'), { model: st.model, limit: st.all ? 0 : 10, keep: ['ouroboros', 'claude-code', 'codex'], sort: st.sort, onSort: (k) => { st.sort = k; draw(); } });
+      more.textContent = st.all ? 'Show fewer' : 'Show all 23';
+      more.hidden = false;
+    });
+    part('plot2', () => {
+      X.renderCaps($('caps2'), st.model, pick, false);
+      const host = $('plot2');
+      const sc = X.fitScatter(host, { model: st.model, w: 1240, h: 640, theme: 'dark', frontier: 'steps', shade: true, ui: 1.05, ouroSize: 44 });
+      host.innerHTML = sc.svg;
+      X.bindTips(host, st.model, 'dark');
+      const o = X.ouroRow(st.model), cc = X.rows(st.model).find((r) => r.h.id === 'claude-code');
+      const onFront = sc.front.some((p) => p.h.id === 'ouroboros');
+      $('t3').innerHTML = o.rank === 1 && !o.tied
+        ? 'Highest pass rate.<br><span class="red">On the cost frontier.</span>'
+        : `Pass rate against cost.<br><span class="red">${X.esc(X.modelLabel(st.model))}.</span>`;
+      $('legend2').hidden = false;
+      $('verdict2').innerHTML = onFront
+        ? `Ouroboros is <b>on the frontier</b> · ${X.usd(o.s.cost)} vs Claude Code ${X.usd(cc.s.cost)}`
+        : `${X.usd(o.s.cost)} per task · Claude Code ${X.usd(cc.s.cost)}`;
+    });
+  }
+  part('mcards', () => X.modelCards($('mcards'), (m) => {
+    st.model = m; st.all = true; draw();
+    $('board').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  }));
+  more.addEventListener('click', () => { st.all = !st.all; draw(); });
+  const fontsIn = X.fontsLoaded();
+  draw();
+  if (!fontsIn) X.fontsReady().then(draw);
+  X.onResize(draw);
 })();
