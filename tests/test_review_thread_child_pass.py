@@ -237,20 +237,33 @@ def test_a_pass_whose_task_read_failed_keeps_it_waiting_and_is_logged(real, monk
     _own_thread(real.root, R, R, real.record_id)
     _row(real.root, R, "completed")
     _attach(real, monkeypatch)
-    _jobs(monkeypatch, "delegate_capture", "runtime_retirement")
-    monkeypatch.setattr(rt, "seat_threads", lambda *_a, **_kw: (_ for _ in ()).throw(store.StoreBusy("held")))
+    late = []
+
+    def publish_after_capture_pass(_root, _stop):
+        late.clear()
+        _capture_request(real, monkeypatch)
+        return {"state": "done", "items": 1}
+
+    _jobs(monkeypatch, "delegate_capture", "subagent_metrics", "runtime_retirement",
+          subagent_metrics=(lambda *_args: bool(late), publish_after_capture_pass))
     _publish_queue(real.root)
     retirement.record_startup(real.root, gaps=False)
-    maintenance.run(real.root)
+    with monkeypatch.context() as refused:
+        refused.setattr(rt, "seat_threads", lambda *_a, **_kw: (_ for _ in ()).throw(store.StoreBusy("held")))
+        maintenance.run(real.root)
     assert _step(real.root)["waiting"] == [R] and _events(real.root)[-1]["errors"] == ["review_threads"]
     assert "StoreBusy" in _events(real.root)[-1]["reports"]["review_threads"]["errors"][0]
     assert not real.release() and real.engine.calls == []
-    monkeypatch.undo()
-    _attach(real, monkeypatch)
-    _jobs(monkeypatch, "delegate_capture", "runtime_retirement")
+    count = len(_events(real.root))
+    late.append(True)
+    maintenance.run(real.root)  # capture arrives after the capture pass, before the retry judges R
+    assert _step(real.root)["waiting"] == [R] and not real.engine.calls
+    assert _facts(real.root)["errors"] == ["review_threads"]
+    assert all(event["errors"] == ["review_threads"] for event in _events(real.root)[count:])
     _publish_queue(real.root)
     maintenance.run(real.root)
     assert real.release()["state"] == "accepted" and _step(real.root)["waiting"] == []
+    assert _facts(real.root)["errors"] == [] and _events(real.root)[-1]["errors"] == []
 
 
 def test_a_pass_that_changes_nothing_writes_nothing(real):

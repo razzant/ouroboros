@@ -85,7 +85,7 @@ test('a frame runs after the code that asks for it, by a handle that cancels it;
         let first = 0;
         first = requestAnimationFrame(() => {
             ran.push(['first', first]);
-            cancelAnimationFrame(third);  // eslint-disable-line no-use-before-define
+            cancelAnimationFrame(third);
             requestAnimationFrame(() => ran.push('next'));
         });
         const second = requestAnimationFrame(() => ran.push('second'));

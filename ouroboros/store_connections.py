@@ -25,9 +25,9 @@ class StoreError(RuntimeError):
 class StoreBusy(StoreError):
     """Contention or exhausted process resources: retry; never a new store."""
 
-    def __init__(self, message: str, *, reason: str = "unknown") -> None:
+    def __init__(self, message: str, *, reason: str = "unknown", lock_name: Optional[str] = None) -> None:
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.lock_name = reason, lock_name
 
 
 class _Inode:

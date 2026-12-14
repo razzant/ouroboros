@@ -522,6 +522,18 @@ def resolve_docker_output(executor: ExecutorRef, requested: str,
     return DockerOutputPath(requested, resolved, source, lexical, overlays)
 
 
+def docker_output_request(executor: ExecutorRef, cwd: str, text: str) -> str | None:
+    """Select the backend spelling, not a resolved path. None keeps the host output path."""
+    if not text or text.startswith("~"):
+        return None
+    if "\0" in text:
+        raise ValueError("declared output contains NUL")
+    if text.startswith("/"):
+        return text if any(_under_backend(text, m.backend_path) for m in executor.mappings) else None
+    # A Windows host absolute address is still an explicit host address.
+    return None if pathlib.PureWindowsPath(text).is_absolute() else cwd.rstrip("/") + "/" + text
+
+
 def prepare_docker_outputs(executor: ExecutorRef | None, work_dir: pathlib.Path,
                            outputs: list[str] | None) -> DockerOutputContext | None:
     """Select only the Docker execution route; pin its identity before any effect.
@@ -540,18 +552,6 @@ def prepare_docker_outputs(executor: ExecutorRef | None, work_dir: pathlib.Path,
     paths = {}
     for item in outputs:
         text = str(item or "").strip()
-        if not text or text.startswith("~"):
-            continue
-        if "\0" in text:
-            raise ValueError("declared output contains NUL")
-        if not text.startswith("/"):
-            # A Windows host absolute address is still an explicit host address.
-            if pathlib.PureWindowsPath(text).is_absolute():
-                continue
-            requested = cwd.rstrip("/") + "/" + text
-        elif any(_under_backend(text, m.backend_path) for m in executor.mappings):
-            requested = text
-        else:
-            continue
-        paths[text] = resolve_docker_output(executor, requested, mounts)
+        if (requested := docker_output_request(executor, cwd, text)) is not None:
+            paths[text] = resolve_docker_output(executor, requested, mounts)
     return DockerOutputContext(executor, cwd, paths)

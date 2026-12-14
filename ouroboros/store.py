@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import contextvars
 import errno
 import json
 import logging
@@ -967,6 +968,19 @@ def _typed(exc: sqlite3.Error) -> StoreError:
     return StoreError(f"current store unavailable: {exc}")
 
 
+_NAME_LOCK_REFUSAL = contextvars.ContextVar("store_name_lock_refusal", default=None)
+
+
+@contextlib.contextmanager
+def observe_name_lock_refusals(observe: Callable[[StoreBusy], Any]) -> Iterator[None]:
+    """Observe actual name-lock refusals in this scope before readers mask or rewrap them."""
+    token = _NAME_LOCK_REFUSAL.set(observe)
+    try:
+        yield
+    finally:
+        _NAME_LOCK_REFUSAL.reset(token)
+
+
 @contextlib.contextmanager
 def name_lock(root: Any, filename: str, *, timeout_sec: float, stale_sec: float = 90.0) -> Iterator[None]:
     """The owner-aware name lock under ``state/`` (the name tier's one lock, the import lock)."""
@@ -978,8 +992,11 @@ def name_lock(root: Any, filename: str, *, timeout_sec: float, stale_sec: float 
     fd = acquire_exclusive_file_lock(path, timeout_sec=timeout_sec, stale_sec=stale_sec,
                                      owner_aware_stale=True, outcome=outcome)
     if fd is None:
-        error = StoreBusy(f"current store lock unavailable: {path}", reason=outcome.get("reason", "unknown"))
+        error = StoreBusy(f"current store lock unavailable: {path}", reason=outcome.get("reason", "unknown"), lock_name=filename)
         error.rollback_confirmed = True  # No connection/transaction opened behind this name lock.
+        if (observe := _NAME_LOCK_REFUSAL.get()) is not None:
+            with contextlib.suppress(Exception):  # a diagnostic must not replace the refusal
+                observe(error)
         raise error
     try:
         yield
