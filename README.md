@@ -49,7 +49,7 @@ Files named `SHA256SUMS`, `release-evidence.json`, `release-smoke-*.json`, and `
 On macOS 12 the app runs, but its browser tools refuse Chromium: the patched build they pin needs macOS 13 or later, and Ouroboros never falls back to an older Chromium. WebKit stays a separate choice where Playwright supports it.
 
 <p align="center">
-  <img src="assets/install-macos.png" width="760" alt="Ouroboros DMG window with a large arrow from Ouroboros.app to the Applications shortcut and Install CLI.command below">
+  <img src="assets/install-macos.png" width="760" alt="In the open DMG, drag Ouroboros.app onto the Applications shortcut. Install CLI.command is optional.">
 </p>
 
 ### Homebrew on macOS
