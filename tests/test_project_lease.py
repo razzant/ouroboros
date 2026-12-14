@@ -149,21 +149,22 @@ def test_a_read_only_helper_neither_keeps_nor_takes_back_its_sleeping_roots_fold
     returning root waits for B before and after it does. A writing helper still keeps its root's lane as before."""
     shared, sleep = "/work/shared", {"reason": "sleep", "sleep": {"any_mail": True}}
     lane = ("folder", shared)
+    acting = lane + ("acting",)
     a, b = _in("pa", "a", shared, _budget_pause=sleep), _in("pb", "b", shared, _budget_pause=sleep)
     back = {**{k: v for k, v in a.items() if k != "_budget_pause"}, "_budget_pause_resume": {"pause": sleep}}
     writer = _in("pb", "b-writer", shared, role="subagent", root="b")
     reader = _in("pa", "a-reader", shared, role="subagent", root="a", task_constraint={
         "mode": "local_readonly_subagent", "allow_enable": False, "allow_review": False})
     before = lane_holders([_meta(writer)], [back, b, reader])
-    assert before == {lane: {"b"}} and not candidate_is_leasable(back, before), "B keeps F: A's root waits"
+    assert before == {lane: {"b"}, acting: {"b"}} and not candidate_is_leasable(back, before), "B keeps F: A's root waits"
     assert candidate_is_leasable(reader, before), "the reader waits for no folder"
     after = lane_holders([_meta(writer), _meta(reader)], [back, b])
-    assert after == {lane: {"b"}} and not candidate_is_leasable(back, after), "A's running reader keeps A nothing"
+    assert after == {lane: {"b"}, acting: {"b"}} and not candidate_is_leasable(back, after), "A's running reader keeps A nothing"
     assert lane_holders([_meta(reader)], [a]) == {}, "a reader alone keeps its sleeping root nothing"
     assert lane_holders([], [a, reader]) == {}, "nor does a queued one take it back"
     third, a_writer = _in("pc", "c", shared), _in("pa", "a-writer", shared, role="subagent", root="a")
     kept = lane_holders([_meta(a_writer)], [a, third])
-    assert kept == {lane: {"a"}} and not candidate_is_leasable(third, kept), "a writing helper keeps it as before"
+    assert kept == {lane: {"a"}, acting: {"a"}} and not candidate_is_leasable(third, kept), "a live writer keeps the lane"
     assert lane_holders([], [a, a_writer]) == {lane: {"a"}}, "and a queued one takes it back once it is free"
 
 
