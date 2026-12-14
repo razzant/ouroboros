@@ -583,7 +583,7 @@ def test_a_cursor_chat_without_its_socket_gets_the_letter_at_its_next_turn_throu
                                                                                             monkeypatch):
     service = _service(skill)
     c, store = skill.common, skill.store
-    monkeypatch.setattr(skill.cursor, "target", lambda session_id: (None, "", "Cursor's agent socket is absent"))
+    monkeypatch.setattr(skill.cursor, "target", lambda session_id, *_: (None, "", "Cursor's agent socket is absent"))
     monkeypatch.setattr(skill.cursor, "local_session", lambda session_id: "")
     monkeypatch.setattr(skill.cursor, "_meta", lambda session_id: {"title": "Example chat",
                                                                    "workspacePaths": ["/example/project"]})
@@ -610,7 +610,7 @@ def test_a_socket_that_cannot_take_the_letter_reports_why_the_hook_road_is_close
     service = _service(skill)
     c = skill.common
     socket = "SendMessage refused: 404 unimplemented"
-    monkeypatch.setattr(skill.cursor, "send", lambda target, text: (c.PROTOCOL_UNSUPPORTED, socket, True, {}))
+    monkeypatch.setattr(skill.cursor, "send", lambda target, text, **_: (c.PROTOCOL_UNSUPPORTED, socket, True, {}))
     monkeypatch.setattr(skill.cursor, "local_session", lambda session_id: "")
     monkeypatch.setattr(skill.cursor, "_meta", lambda session_id: {"title": "Example chat", "workspacePaths": []})
 
@@ -1075,6 +1075,231 @@ def test_a_waiting_letter_that_is_over_never_refuses_a_new_one_and_a_live_one_ke
     assert service._chat_holds_letter(SID) is True
     service.outbox.transition(held, state=store.REPLIED)  # ended durably; its claim was left behind
     assert service._chat_holds_letter(SID) is False and service.outbox.cursor_slot(SID, claimed=True) is None
+
+
+def test_a_legacy_cursor_letter_without_keys_or_with_nulls_still_holds_its_chat(skill, seam):
+    """The shapes an earlier version could leave — a waiting letter without its ``status``, with it null, without
+    its receipt, with the receipt's ids null, or with the receipt alone and no watermark naming the turn — and an
+    ``unknown`` letter with no readable ``expires_at`` all hold the chat for an ordinary letter and for one sent
+    now: a missing or null fact is never read as the proven ``QUEUE`` receipt of the very turn a letter sent now
+    names. Only facts present and equal release the chat."""
+    c, store = skill.common, skill.store
+    box = store.Outbox(skill.state)
+    shapes = [({"state": store.WAITING}, {}),
+              ({"state": store.WAITING}, {"status": None}),
+              ({"state": store.WAITING}, {"delivered_as": None, "pre_send_watermark": {"sent_turn_id": None}}),
+              ({"state": store.WAITING}, {"delivered_as": c.QUEUE_DELIVERY, "pre_send_watermark": None}),
+              ({"state": store.UNKNOWN}, {})]
+    for index, (shape, changes) in enumerate(shapes):
+        sid = f"cursor-legacy-{index}"  # each shape its own chat: the shapes are what hold, not each other
+        held = box.begin(check_queue=True, program="cursor", session_id=sid,
+                         **({"expires_at": _later()} if shape["state"] != store.UNKNOWN else {}))["corr_id"]
+        assert box.transition(held, states={store.PENDING_SEND}, **shape, **changes)
+        for now_for in ("", "t-run"):
+            refused = box.begin(check_queue=True, program="cursor", session_id=sid, expires_at=_later(),
+                                **({"send_now_for": now_for} if now_for else {}))
+            assert refused["corr_id"] == held, (shape, changes)  # held under the one lock: nothing was written
+    released = box.begin(check_queue=True, program="cursor", session_id="cursor-legacy-released",
+                         expires_at=_later())["corr_id"]
+    assert box.transition(released, states={store.PENDING_SEND}, state=store.WAITING, status=c.QUEUED_NEXT_TURN,
+                           delivered_as=c.QUEUE_DELIVERY, pre_send_watermark={"sent_turn_id": "t-run"})
+    began = box.begin(check_queue=True, program="cursor", session_id="cursor-legacy-released", expires_at=_later(),
+                      send_now_for="t-run")
+    assert began["corr_id"] != released  # the one proven exception: an ordinary letter whose receipt named that turn
+
+
+@pytest.mark.parametrize("origin, claimed, allowed", [
+    ("gone", False, True), ("gone", True, False), ("held", False, False), (OSError("unreadable"), False, False),
+])
+def test_a_cursor_socket_send_withdraws_only_an_unclaimed_letter_from_a_gone_origin(
+        skill, seam, masker, monkeypatch, origin, claimed, allowed):
+    c, store, sent = skill.common, skill.store, []
+    service = _service(skill, origin=_raises(origin) if isinstance(origin, Exception) else lambda record: origin)
+    old = _hook_letter(service, skill)
+    _waiting(service, skill, old)
+    _queue(service, SID, old)
+    if claimed:
+        _claim(service, SID, loop=3)
+    monkeypatch.setattr(skill.cursor, "target", lambda sid, now_for: ({"sessionId": sid}, "", ""))
+    monkeypatch.setattr(skill.cursor, "watermark", lambda row: {})
+    monkeypatch.setattr(skill.cursor, "send", lambda row, text, **kw: sent.append(text) or (
+        c.DELIVERED_WAITING, "accepted", False, {}))
+    result = service.send(_ctx(), "cursor", SID, ASK, wait_sec=0)
+    slot = service.outbox.cursor_slot(SID, claimed=claimed)
+    if allowed:
+        assert len(sent) == 1 and result["correlation_id"] != old and slot is None
+        assert service.outbox.get(old)["state"] == store.EXPIRED
+    else:
+        assert result["status"] == c.FAILED and "correlation_id" not in result and sent == []
+        assert service.outbox.get(old)["state"] == store.WAITING and slot["corr_id"] == old
+
+
+def test_two_sends_racing_for_one_cursor_chat_are_decided_under_the_outboxs_one_write_lock(skill, seam):
+    """Both senders begin under the database's write lock, the same one transaction that looks for a holder:
+    exactly one letter is written, and the other is shown the very record that holds the chat."""
+    store = skill.store
+    box = store.Outbox(skill.state)
+    box.get("not-yet-sent")  # create the WAL database first; this race concerns admission, not initialization
+    begun, barrier = [], threading.Barrier(2, timeout=10)
+
+    def begin():
+        barrier.wait()
+        begun.append(box.begin(check_queue=True, program="cursor", session_id=SID, expires_at=_later()))
+
+    threads = [threading.Thread(target=begin) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(begun) == 2 and len({record["corr_id"] for record in begun}) == 1  # one began, one was shown the holder
+    assert len(box.pending()) == 1  # one letter, written whole in one transaction
+
+
+def test_a_read_shows_the_looks_state_and_keeps_the_transport_receipt_as_history(skill, seam, monkeypatch):
+    """A letter queued yesterday whose chat now shows nothing of it: the read's look — ``unconfirmed``, with its
+    reason, or ``taken`` once the chat was seen taking it — is the letter's current state, and the transport's own
+    record (yesterday's queue placement and its detail) stays whole as ``receipt``, history never presented as
+    where the letter is now. A taken letter whose turn's end nobody showed is not an answer and nothing is
+    forwarded; the watch window's end says the observation ended, never that the letter was lost. The look only
+    looks: without one (``check_reply=False``) the record stands as it is."""
+    c, store = skill.common, skill.store
+    service = _service(skill)
+    letter = _letter(service, skill, "cursor", SID)
+    queued = service.outbox.transition(
+        letter, states={store.PENDING_SEND}, state=store.WAITING, carrier="watcher", status=c.QUEUED_NEXT_TURN,
+        transport_status=c.QUEUED_NEXT_TURN, transport_detail="turn t-1 waits in the chat's queue",
+        delivered_as=c.QUEUE_DELIVERY, model_default=True,
+        pre_send_watermark={"sent_turn_id": "t-1", "letter_sha256": "d"},
+        expires_at=_later())
+    why = "the chat's store shows nothing newer than before the send"
+    monkeypatch.setattr(skill.cursor, "read", lambda session_id, last_n: {"state": "idle", "turns": []})
+    monkeypatch.setattr(skill.cursor, "progress",
+                        lambda session_id, mark, corr_id: ("unconfirmed", None, {**mark, "why": why}))
+    seen = service.read(correlation_id=letter, ctx=_ctx())["correlation"]
+    assert (seen["observed"], seen["observed_why"]) == ("unconfirmed", why)
+    assert seen["status"] == c.SENT_UNCONFIRMED and seen["model_default"] is True
+    assert seen["receipt"] == {"status": c.QUEUED_NEXT_TURN, "detail": "turn t-1 waits in the chat's queue"}
+    assert "last_error" not in seen and service.outbox.get(letter) == queued  # a look writes nothing
+    plain = service.read(correlation_id=letter, ctx=_ctx(), check_reply=False)["correlation"]
+    assert plain["status"] == c.QUEUED_NEXT_TURN and "receipt" not in plain and "observed" not in plain
+    assert plain["model_default"] is True
+    monkeypatch.setattr(skill.cursor, "progress", _raises(OSError("unreadable")))
+    seen = service.read(correlation_id=letter, ctx=_ctx())["correlation"]
+    assert (seen["observed"], seen["observed_why"], seen["status"]) == (
+        "unread", "check failed: OSError", c.SENT_UNCONFIRMED)
+    assert seen["receipt"]["status"] == c.QUEUED_NEXT_TURN and service.outbox.get(letter) == queued
+    monkeypatch.setattr(skill.cursor, "progress",
+                        lambda session_id, mark, corr_id: (
+                            "taken", None, {**mark, "took": True, "seen": "t-1", "why": "an indexed turn cannot be "
+                            "read yet"}))
+    seen = service.read(correlation_id=letter, ctx=_ctx())["correlation"]
+    assert (seen["observed"], seen["observed_why"], seen["letter_taken"]) == (
+        "taken", "an indexed turn cannot be read yet", True)
+    assert seen["status"] == c.DELIVERED_WAITING  # taken, its end unknown: not an answer, nothing forwarded
+    assert "observed_reply" not in seen and "reply_text" not in seen
+    service.outbox.transition(letter, states={store.WAITING}, expires_at=PAST)
+    ended = service._check(service.outbox.get(letter), carrier="watcher")
+    assert (ended["state"], ended["at_expiry"], ended["status"]) == (store.EXPIRED, "taken", c.DELIVERED_WAITING)
+    assert "an indexed turn cannot be read yet" in ended["last_error"] and not ended.get("reply_text")
+
+
+def test_cursor_take_does_not_erase_hold_or_queue_and_ambiguous_keeps_its_reason(skill, seam, masker, monkeypatch):
+    cu, c, store = skill.cursor, skill.common, skill.store
+    posted, sent, latest = [], [], {"state": "held"}
+    service = _service(skill, late_result=lambda report: posted.append(report) or (200, {"ok": True}))
+    monkeypatch.setattr(cu, "target", lambda sid, now_for: ({"sessionId": sid}, "", ""))
+    monkeypatch.setattr(cu, "watermark", lambda row: {})
+    monkeypatch.setattr(cu, "read", lambda sid, last_n: {"turns": []})
+    monkeypatch.setattr(cu, "send", lambda row, text, **kw: sent.append(text) or (
+        c.QUEUED_NEXT_TURN, "original queue receipt", False,
+        {"turn_id": "t-own", "message_id": "m-own", "receipt": {"model_default": True}}))
+    monkeypatch.setattr(cu, "progress", lambda sid, mark, corr_id: (
+        latest["state"], latest.get("reply"), {**mark, "took": True, **latest.get("mark", {})}))
+    monkeypatch.setattr(skill.service.time, "sleep", lambda seconds: None)
+
+    result = service.send(_ctx(call_ref="ref-queue"), "cursor", SID, ASK, wait_sec=1)
+    assert (result["status"], result["letter_taken"], result["model_default"]) == (c.QUEUED_HELD, True, True)
+    assert "original queue receipt" not in result["detail"]
+    letter = result["correlation_id"]
+    for state, status in (("held", c.QUEUED_HELD), ("queued_held", c.QUEUED_HELD), ("queued", c.QUEUED_NEXT_TURN),
+                          ("running", c.DELIVERED_WAITING)):
+        latest["state"] = state
+        found = service.read(correlation_id=letter, ctx=_ctx())["correlation"]
+        assert (found["status"], found["observed"], found["letter_taken"]) == (status, state, True)
+        assert found["receipt"] == {"status": c.QUEUED_NEXT_TURN, "detail": "original queue receipt"}
+        assert service._check(service.outbox.get(letter), carrier="watcher")["status"] == status
+    reason = "a separate completed turn displaced this letter's interrupted turn"
+    latest.update(state="ambiguous", reply=ANSWER, mark={"why": reason})
+    found = service.read(correlation_id=letter, ctx=_ctx())["correlation"]
+    assert (found["status"], found["observed_why"]) == (c.REPLY_AMBIGUOUS, reason) and ANSWER not in json.dumps(found)
+    done = service._check(service.outbox.get(letter), carrier="watcher")
+    assert (done["state"], done["status"]) == (store.FAILED, c.REPLY_AMBIGUOUS)
+    assert posted == [] and len(sent) == 1 and reason in done["last_error"] and not done.get("reply_text")
+    next_result = service.send(_ctx(call_ref="ref-next"), "cursor", SID, "A different letter", wait_sec=1)
+    assert next_result["correlation_id"] != letter and next_result["status"] == c.REPLY_AMBIGUOUS
+    assert reason in next_result["detail"] and "original queue receipt" not in next_result["detail"]
+    assert next_result["late_answer"] is None and posted == [] and len(sent) == 2
+
+
+@pytest.mark.parametrize("state, status_key", [("queued", "QUEUED_NEXT_TURN"), ("unconfirmed", "SENT_UNCONFIRMED")])
+def test_cursor_watch_expiry_does_not_turn_queue_or_uncertainty_into_a_failed_send(
+        skill, seam, monkeypatch, state, status_key):
+    cu, c, store = skill.cursor, skill.common, skill.store
+    service = _service(skill)
+    letter = _letter(service, skill, "cursor", SID)
+    reason = "no exact turn identified"
+    record = _waiting(service, skill, letter, expires_at=PAST, transport_status=c.QUEUED_NEXT_TURN)
+    monkeypatch.setattr(cu, "progress", lambda sid, mark, corr_id: (state, None, {**mark, "why": reason}))
+    ended = service._check(record, carrier="watcher")
+    assert (ended["state"], ended["status"]) == (store.EXPIRED, getattr(c, status_key))
+    assert reason in ended["last_error"] and "nothing was resent" in ended["last_error"]
+
+
+@pytest.mark.parametrize("now_for, refused", [("t-run", False), ("", False), ("t-run", True)])
+def test_cursor_service_sends_once_through_the_adapter_and_keeps_its_receipt(skill, seam, monkeypatch, now_for, refused):
+    """Drive Service.send through Cursor's target and wire adapter. Empty is ordinary; only an exact turn id
+    asks for NOW. The inline answer keeps the transport's receipt and does not make a second send."""
+    cu, c, store = skill.cursor, skill.common, skill.store
+    current, calls = ({"status": cu.BUSY, "runningTurnId": now_for} if now_for else {"status": cu.IDLE}), []
+    delivery = cu.INTERRUPTED_DELIVERY if now_for else cu.QUEUE_DELIVERY
+    monkeypatch.setattr(cu, "session_row", lambda sid: ({"sessionId": sid, **current}, ""))
+    monkeypatch.setattr(cu, "_meta", lambda sid: {})
+    monkeypatch.setattr(cu, "_look", lambda *args, **kwargs: {"held": {}, "turn": None, "root": b"", "error": ""})
+
+    def send_wire(method, payload, **kwargs):
+        calls.append((method, payload))
+        if refused:
+            return 404, {}  # the ordinary socket path can use the hook on a bare 404; Send Now must not
+        current.update(status=cu.BUSY, runningTurnId="t-new")
+        return 200, {"turnId": "t-new", "deliveredAs": delivery}
+
+    monkeypatch.setattr(cu, "_call", send_wire)
+    monkeypatch.setattr(cu, "progress", lambda sid, mark, corr_id: ("replied", ANSWER, {**mark, "took": True}))
+    monkeypatch.setattr(cu, "read", lambda sid, last_n: {"turns": []})
+    monkeypatch.setattr(skill.service.time, "sleep", lambda seconds: None)
+    service = _service(skill, late_result=lambda report: (200, {"ok": True}))
+    monkeypatch.setattr(service, "_cursor_hook_target", _raises(AssertionError("no second road")))
+    result = service.send(_ctx(call_ref="ref-example-9"), "cursor", SID, ASK, wait_sec=1, cursor_send_now_for=now_for)
+    [(method, payload)] = calls
+    assert payload["sessionId"] == SID
+    if now_for:
+        assert (method, payload["delivery"]) == ("SendAction", cu.NOW_DELIVERY)
+        assert payload["action"]["userMessageAction"]["userMessage"]["text"].endswith(ASK)
+    else:
+        assert method == "SendMessage" and payload["text"].endswith(ASK) and "interrupted" not in result
+    if refused:
+        assert result["status"] == c.PROTOCOL_UNSUPPORTED and result["late_answer"] is None
+        assert service.outbox.get(result["correlation_id"])["state"] == store.FAILED
+        return
+    if now_for:
+        assert "last seen as t-run" in result["interrupted"]
+    assert result["status"] == c.DELIVERED_REPLIED and result["late_answer"]["text"] == ANSWER
+    assert result["delivered_as"] == delivery and result["letter_taken"] is True and result["model_default"] is True
+    letter = result["correlation_id"]
+    record = service.outbox.get(letter)
+    assert (record["state"], record["proof"], record.get("send_now_for", "")) == (
+        store.POSTING, c.CURSOR_REPLY_PROOF, now_for)
+    assert service.read(correlation_id=letter, ctx=_ctx())["correlation"]["model_default"] is True
 
 
 def test_a_letter_without_a_reference_goes_only_while_the_project_or_main_that_sent_it_is_still_that_room(skill,
@@ -1818,8 +2043,10 @@ def test_a_pointer_goes_only_to_the_unchanged_project_or_main_room_that_asked_an
     assert _service(skill)._pointer(record) == "none" and notes == []  # and a service with no notice door
 
 
-def test_a_deferred_codex_pointer_requires_a_kept_proved_answer_after_restart(skill, seam):
+@pytest.mark.parametrize("program, legacy_proof", [("codex", None), ("cursor", "turn")])
+def test_a_deferred_pointer_requires_a_kept_proved_answer_after_restart(skill, seam, monkeypatch, program, legacy_proof):
     store, notes = skill.store, []
+    monkeypatch.setattr(getattr(skill, program), "read", lambda sid, last_n: {"turns": []})
     answer = {"now": (503, {"retry_after_s": 1})}
 
     def notify(project_id, key, text, incarnation):
@@ -1828,10 +2055,11 @@ def test_a_deferred_codex_pointer_requires_a_kept_proved_answer_after_restart(sk
 
     service = _service(skill, notify=notify)
     main = {"chat_id": 1}
-    old = _letter(service, skill, return_to=main, origin_task_id="main0000")
-    good = _letter(service, skill, return_to=main, origin_task_id="main0000")
+    old = _letter(service, skill, program, return_to=main, origin_task_id="main0000")
+    good = _letter(service, skill, program, return_to=main, origin_task_id="main0000")
     other = _letter(service, skill, "antigravity", "example", return_to=main, origin_task_id="main0000")
-    for corr_id, proof in ((old, None), (good, "turn"), (other, None)):
+    current = skill.common.CURSOR_REPLY_PROOF if program == "cursor" else "turn"
+    for corr_id, proof in ((old, legacy_proof), (good, current), (other, None)):
         record = service.outbox.transition(corr_id, state=store.REPLIED, status=skill.common.DELIVERED_REPLIED,
                                            reply_text=ANSWER, proof=proof, delivered_by="kept_for_read")
         assert service._keep(record, "not returned: 409")["pointer"].startswith("not noted yet:")
@@ -1850,6 +2078,24 @@ def test_a_deferred_codex_pointer_requires_a_kept_proved_answer_after_restart(sk
     assert projection["status"] == skill.common.REPLY_AMBIGUOUS
     assert projection.keys().isdisjoint({"reply_text", "pointer", "delivered_by", "late_delivery"})
     assert restarted.outbox.get(old) == kept  # removing a false notice does not rewrite its historical record
+
+
+def test_an_old_cursor_answer_never_becomes_an_inline_or_late_reply(skill, seam, monkeypatch):
+    store, c, posted = skill.store, skill.common, []
+    project = {"project_id": "p1", "incarnation": "i1"}
+    service = _service(skill, room=lambda task: project if task == "abcd1234" else {"chat_id": 1},
+                       late_result=lambda report: posted.append(report) or (200, {"ok": True}))
+    monkeypatch.setattr(skill.cursor, "read", lambda sid, last_n: {"turns": []})
+    letter = _letter(service, skill, "cursor", SID, return_to=project, call_ref="ref-old")
+    old = service.outbox.transition(letter, state=store.POSTING, carrier="watcher", proof="turn",
+                                    status=c.DELIVERED_REPLIED, reply_text=ANSWER,
+                                    late_report={"report_id": letter, "text": ANSWER, "label": "old reply"})
+    for ctx in (_ctx(project_id="p1"), _ctx("other-room")):
+        visible = service.read(correlation_id=letter, ctx=ctx)
+        assert visible["correlation"]["status"] == c.REPLY_AMBIGUOUS and ANSWER not in json.dumps(visible)
+    assert service._answered(old, "")["status"] == c.REPLY_AMBIGUOUS and service.outbox.get(letter) == old
+    held = service._check(old, carrier="watcher")
+    assert posted == [] and held["state"] == store.FAILED and held["unproved"]["reply_text"] == ANSWER
 
 
 @pytest.mark.parametrize("halt", ["panic", "old_run"])
