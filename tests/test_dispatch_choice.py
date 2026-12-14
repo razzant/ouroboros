@@ -155,6 +155,29 @@ def test_one_free_slot_walks_a_held_prefix_in_memory_and_reads_only_the_row_it_t
     assert workers.RUNNING["eligible"]["worker_id"] == 0
 
 
+def test_a_claimed_folder_is_checked_off_lock_only_once_another_writer_can_run(assigning, monkeypatch):
+    from ouroboros import workspace_admission
+
+    held, other = (str(assigning.root / name) for name in ("Shared", "other-name"))
+    identities = {held: (1, 1), other: (1, 1)}
+    reads = []
+
+    def observe(path):
+        assert not queue._queue_lock._is_owned()
+        reads.append(str(path))
+        return identities.get(str(path))
+
+    monkeypatch.setattr(workspace_admission, "directory_file_id", observe)
+    workers.PENDING.append(task("claimed", workspace_mode="external", workspace_root=held,
+                                _launch_claim={"token": "reserved"}))
+    assert dispatch_choice.choose(queue, 100) == [] and not reads
+    waiting = task("waiting", workspace_mode="external", workspace_root=other)
+    workers.PENDING.append(waiting)
+    assert dispatch_choice.choose(queue, 100) == [] and held in reads
+    identities[held] = (1, 2)
+    assert dispatch_choice.choose(queue, 100) == [waiting], "a replaced directory releases the old file ID"
+
+
 @pytest.mark.parametrize("control", ["none", "pause_before", "pause_between", "latch_between", "resume_between",
                                      "resume_elsewhere"])
 def test_a_pause_or_fence_between_the_chooser_read_and_the_handoff_refuses_the_launch(env, monkeypatch, control):

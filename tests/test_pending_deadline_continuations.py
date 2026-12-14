@@ -295,3 +295,356 @@ def test_owner_restart_never_started_hold_also_respects_calendar_expiry(host, ex
     expiry.reap()
     assert not queue.PENDING and not queue.RUNNING and not host.attempts
     assert load_task_result(host.root, task["id"])["reason_code"] == "deadline"
+
+
+@pytest.mark.parametrize("edge", ["after-mark", "preflight-read", "racing-reaper", "no-commit", "unanswered",
+                                   "foreign-mark", "stop-before-reap", "pause-before-reap",
+                                   "lost-slot", "lost-slot-replaced", "lost-unreadable", "lost-before-projector",
+                                   "lost-after-projector", "lost-then-expired", "lost-then-healthy",
+                                   "lost-then-pause", "lost-then-pause-after-mark", "lost-then-pause-during-reap",
+                                   "lost-then-respawn-failed", "lost-then-dispatched-elsewhere"])
+def test_app_stop_helper_deadline_crossing_after_final_mark_reaches_its_reaper(tmp_path, monkeypatch, expiry, edge):
+    import datetime as dt
+    import time
+
+    from ouroboros.tools import join_ledger
+    from supervisor import events_budget as eb, task_admission, worker_assignment, workspace_preparation as prep
+    from tests.test_current_stop_readers import _app_stop_tree, _bridge, _root_ctx, _wake_app_stop_root, _worker
+
+    tree = _app_stop_tree(tmp_path, monkeypatch, already_asleep=True)
+    actor = _root_ctx(tmp_path)
+    actor.model_wait_context.task = _wake_app_stop_root(tree, tmp_path, monkeypatch)
+    [helper] = [row for row in workers.PENDING if row["id"] == "helper-a"]
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    helper["deadline_at"] = dt.datetime.fromtimestamp(clock[0] + 30, dt.timezone.utc).isoformat()
+    events, outcomes = [], []
+    actor.event_queue = SimpleNamespace(put_nowait=events.append)
+    monkeypatch.setattr(join_ledger, "_record_child_decision_beacon", lambda *_a, **_k: None)
+    assert "Resume requested" in join_ledger._resume_child_task(actor, helper["id"])
+    eb._handle_budget_resume_child(events.pop(), _bridge(tree, outcomes))
+    assert outcomes[-1]["ok"], outcomes
+    prior = load_task_result(tmp_path, helper["id"], strict=True)
+
+    if edge == "preflight-read":
+        real_read, refused_read = task_admission._working_resume_granted, []
+
+        def unreadable_once(row, root, **kwargs):
+            if row is helper and not refused_read:
+                refused_read.append(True)
+                raise OSError("single failed pre-mark deadline read")
+            return real_read(row, root, **kwargs)
+
+        monkeypatch.setattr(task_admission, "_working_resume_granted", unreadable_once)
+
+    lost_slot = edge.startswith("lost-")
+    later = edge.startswith("lost-then-")
+    redispatched = edge in {"lost-then-healthy", "lost-then-dispatched-elsewhere"}
+    no_commit = edge in {"no-commit", "lost-before-projector", "lost-after-projector"}
+    marks, proposed, real_mark = [], [], worker_assignment._mark_launch_row
+
+    def cross_deadline(row, projections):
+        marked = real_mark(row, projections)
+        if row is helper and marked and not redispatched:
+            claim = load_task_result(tmp_path, helper["id"], strict=True)
+            assert claim["status"] == "scheduled" and claim["admitted_dispatch_attempt"] == helper["_attempt"]
+            marks.append(claim["admitted_dispatch_mark"])
+            clock[0] += 31
+        return marked
+
+    monkeypatch.setattr(worker_assignment, "_mark_launch_row", cross_deadline)
+    monkeypatch.setattr(workers, "get_event_q", lambda: SimpleNamespace(put=expiry.frames.append))
+    count = len(tree.sent)
+    _worker(tree, 1)
+    raced = lost_slot or edge in {"racing-reaper", "no-commit", "unanswered"}
+    earlier_job = None
+    dead_job = None
+    unreadable = None
+    if raced:
+        import threading
+
+        entered, proceed = threading.Event(), threading.Event()
+        real_commit = task_admission.commit_dispatch_marks
+        if edge in {"lost-before-projector", "lost-after-projector"}:
+            real_write = task_admission.write_task_result
+
+            def lose_commit_reply(root, tid, status, **kwargs):
+                if tid == helper["id"] and kwargs.get("_field_projector"):
+                    if edge == "lost-before-projector":
+                        raise OSError("write outcome unavailable before the projector")
+
+                    def no_write(_txn, _current, document):
+                        proposed.append(document["admitted_dispatch_mark"])
+                        return None  # real store rejects the candidate after the projector built it
+
+                    kwargs["_last_word"] = no_write
+                return real_write(root, tid, status, **kwargs)
+
+            monkeypatch.setattr(task_admission, "write_task_result", lose_commit_reply)
+
+        def delayed_commit(row, projections):
+            nonlocal unreadable
+            if row is not helper:
+                return real_commit(row, projections)
+            assert not queue._queue_lock._is_owned()
+            entered.set()
+            assert proceed.wait(10)
+            if edge == "no-commit":
+                return False  # the write is known not to have happened; reaper's initial proof still holds
+            outcome = real_commit(row, projections)
+            if no_commit:
+                assert outcome is None
+                return outcome
+            assert outcome is True
+            marks.append(load_task_result(tmp_path, helper["id"], strict=True)["admitted_dispatch_mark"])
+            if edge == "lost-unreadable":
+                unreadable = unreadable_result(monkeypatch, helper["id"], root=tmp_path)
+            return None if edge in {"unanswered", "lost-unreadable"} else outcome
+
+        monkeypatch.setattr(task_admission, "commit_dispatch_marks", delayed_commit)
+        monkeypatch.setattr(prep, "_CURRENT", [None])
+        generation = prep.start_generation()
+        try:
+            workers.assign_tasks()
+            assert entered.wait(10) and workers.WORKERS[1].busy_task_id == helper["id"]
+            if not later:
+                clock[0] += 31
+                queue.enforce_task_timeouts()
+                earlier = helper["_terminalization_retry"]
+                assert earlier["trigger"] == "deadline" and "unsubmitted_launch" not in earlier
+                assert expiry.jobs.qsize() == 1
+                if edge == "lost-slot":
+                    from supervisor.queue_timeouts import _pending_deadline_jobs
+
+                    earlier_job = _pending_deadline_jobs[id(helper)]  # already owns the exact marker
+                else:
+                    if edge == "lost-slot-replaced":
+                        _worker(tree, 1)  # a free replacement does not retire the still-writing claim
+                    expiry.reap()  # the reaper relinquishes its reservation while the launch owns the slot
+            assert any(row is helper for row in queue.PENDING)
+            assert not any(frame.get("task_id") == helper["id"] for frame in expiry.frames)
+            if lost_slot and edge != "lost-slot-replaced":
+                monkeypatch.setattr(workers.WORKERS[1].proc, "is_alive", lambda: False)
+            if edge in {"lost-then-respawn-failed", "lost-then-dispatched-elsewhere"}:
+                from supervisor import worker_health
+
+                dead = workers.WORKERS[1]
+                monkeypatch.setattr(dead.proc, "exitcode", 1, raising=False)
+                monkeypatch.setattr(worker_health, "_DEATHS_RECORDED", {})
+                with queue._queue_lock:
+                    workers._ensure_workers_healthy_locked(queue)
+                dead_job = expiry.jobs.get_nowait()
+                assert dead.reaping and dead_job["worker"] is dead
+                assert dead_job["kind"] == "confirmed_dead_worker" and dead_job["task_id"] == helper["id"]
+                assert dead_job["meta"] is None  # this slot held a reservation, never a RUNNING task
+        finally:
+            proceed.set()
+            try:
+                assert generation.wait_idle(10)
+                if redispatched:
+                    assert not tree.sent[count:] and helper["id"] not in workers.RUNNING
+                    assert "_terminalization_retry" not in helper and worker_assignment._unsent(helper) is not None
+                    _worker(tree, 2 if dead_job else 1)
+                    workers.assign_tasks()
+                    assert generation.wait_idle(10)
+            finally:
+                prep.close_generation(generation)
+        if not later:
+            assert helper["_terminalization_retry"] is earlier
+    else:
+        workers.assign_tasks()
+    assert len(marks) == (0 if no_commit else 1)
+    if redispatched:
+        assert [row["id"] for row in tree.sent[count:]] == [helper["id"]]
+        assert helper["id"] in workers.RUNNING and worker_assignment._unsent(helper) is None
+        stored = load_task_result(tmp_path, helper["id"], strict=True)
+        assert stored["admitted_dispatch_mark"] == marks[0]  # same mark, not another commit
+        if dead_job:
+            _reap_old_slot_after_dispatch(monkeypatch, expiry, dead_job, lambda wid: _worker(tree, wid))
+            assert [row["id"] for row in tree.sent[count:]] == [helper["id"]]
+            assert load_task_result(tmp_path, helper["id"], strict=True) == stored
+        return
+    assert not tree.sent[count:] and helper["id"] not in workers.RUNNING
+    if dead_job is not None:
+        from supervisor import task_reaper, worker_health
+
+        attempts = []
+
+        def refuse_spawn(wid, *, expected_worker):
+            assert expected_worker is dead and wid == dead.wid
+            attempts.append(wid)
+            raise OSError("test: replacement did not start")
+
+        monkeypatch.setattr(workers, "respawn_worker", refuse_spawn)
+        monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda *_: None)
+        monkeypatch.setattr(task_reaper, "_RESPAWN_REFUSALS", {})
+        worker_health.recover_confirmed_dead_worker(dead_job)
+        expiry.jobs.task_done()
+        assert attempts == [dead.wid] and workers.WORKERS[dead.wid] is dead and not dead.reaping
+    else:
+        assert workers.WORKERS[1].busy_task_id is None
+    if edge.startswith("lost-then-pause"):
+        _pause_after_lost_slot(tmp_path, monkeypatch, expiry, helper, clock, edge)
+        assert not tree.sent[count:]
+        return
+    if later:
+        assert "_terminalization_retry" not in helper and worker_assignment._unsent(helper) is not None
+        clock[0] += 31
+        queue.enforce_task_timeouts()  # no replacement worker needed to see the late expiry
+    if edge != "lost-before-projector":
+        assert worker_assignment._unsent(helper) is None
+    marker = helper["_terminalization_retry"]
+    assert marker["trigger"] == "deadline" and not eb.budget_hold_fact(helper)
+    if marks:
+        proof = marker["unsubmitted_launch"]
+        assert proof["task_attempt"] == helper["_attempt"] and proof["source"] == helper["_working_recovery"]
+        assert proof["dispatch_mark"] == marks[0]
+    elif edge == "lost-after-projector":
+        from ouroboros.queue_observation import load_queue_document
+
+        assert len(proposed) == 1 and proposed[0] != prior.get("admitted_dispatch_mark")
+        assert marker["unsubmitted_launch"]["dispatch_mark"] == proposed[0]
+        assert queue.publish_queue_snapshot(reason="deadline-witness-test") is True
+        [saved] = [entry["task"] for entry in load_queue_document(tmp_path)["pending"]
+                   if entry["task"].get("id") == helper["id"]]
+        assert saved["_terminalization_retry"] == marker and "_launch_claim" not in saved
+    else:
+        assert "unsubmitted_launch" not in marker
+    if edge == "foreign-mark":
+        write_task_result(tmp_path, helper["id"], "scheduled", admitted_dispatch_mark="not-this-launch")
+    queue.enforce_task_timeouts()
+    assert expiry.jobs.qsize() == 1  # the queue submits this exact no-put decision, not another launch
+    if earlier_job is not None:
+        assert _pending_deadline_jobs[id(helper)] is earlier_job and earlier_job["marker"] is marker
+    if unreadable is not None:
+        expiry.reap()
+        assert any(row is helper for row in queue.PENDING) and helper["_terminalization_retry"] is marker
+        assert not any(frame.get("task_id") == helper["id"] for frame in expiry.frames)
+        unreadable["on"] = False
+        queue.enforce_task_timeouts()
+        assert expiry.jobs.qsize() == 1
+    if edge == "stop-before-reap":
+        from ouroboros.cancel_intents import request_cancel
+
+        request_cancel(tmp_path, helper["id"], source="test", reason="Stop after deadline proof")
+    elif edge == "pause-before-reap":
+        from supervisor.owner_pause_control import request_owner_pause
+
+        assert request_owner_pause("root-1", request_id="pause-after-deadline-proof")["ok"]
+    expiry.reap()
+    final = load_task_result(tmp_path, helper["id"], strict=True)
+    if edge in {"foreign-mark", "stop-before-reap", "pause-before-reap"}:
+        assert final.get("reason_code") != "deadline" and final["admitted_dispatch"] == "possible"
+        if edge == "foreign-mark":
+            assert any(row is helper for row in queue.PENDING) and final["status"] == "scheduled"
+        assert not tree.sent[count:]
+        return
+    assert final["status"] == "failed" and final["reason_code"] == "deadline"
+    if no_commit:
+        # A queued predecessor can have a queue witness only; do not invent a store mark for it.
+        keys = ("admitted_dispatch", "admitted_dispatch_attempt", "admitted_dispatch_mark")
+        assert {k: final[k] for k in keys if k in final} == {k: prior[k] for k in keys if k in prior}
+    else:
+        assert final["admitted_dispatch"] == "possible" and final["admitted_dispatch_mark"] == marks[0]
+    assert [row["id"] for row in workers.PENDING] == ["helper-b"] and not tree.sent[count:]
+
+
+def _reap_old_slot_after_dispatch(monkeypatch, expiry, job, install_worker):
+    from ouroboros import presence_carrier
+    from supervisor import task_reaper, worker_health
+
+    old, task_id = job["worker"], job["task_id"]
+    active, live = workers.WORKERS[2], workers.RUNNING[task_id]
+    assert old is workers.WORKERS[1] and old.busy_task_id is None and old.reaping
+    assert live["worker_id"] == 2 and active.busy_task_id == task_id
+    attempts, review_owners = [], []
+
+    def replace(wid, *, expected_worker):
+        assert wid == 1 and expected_worker is old
+        attempts.append(expected_worker)
+        if len(attempts) == 1:
+            raise OSError("test: replacement did not start")
+        with queue._queue_lock:
+            assert workers.WORKERS[wid] is expected_worker
+            install_worker(wid)
+
+    def unexpected_presence(*_args):
+        pytest.fail("an unsubmitted reservation never admitted a Presence turn")
+
+    monkeypatch.setattr(workers, "respawn_worker", replace)
+    monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", review_owners.append)
+    monkeypatch.setattr(task_reaper, "_RESPAWN_REFUSALS", {})
+    monkeypatch.setattr(presence_carrier, "settle_ended_turn", unexpected_presence)
+    worker_health.recover_confirmed_dead_worker(job)
+    expiry.jobs.task_done()
+    assert attempts == [old] and workers.WORKERS[1] is old and not old.reaping
+    with queue._queue_lock:
+        workers._ensure_workers_healthy_locked(queue)
+    retry = expiry.jobs.get_nowait()
+    assert retry["worker"] is old and retry["task_id"] == ""
+    worker_health.recover_confirmed_dead_worker(retry)
+    expiry.jobs.task_done()
+    replacement = workers.WORKERS[1]
+    assert replacement is not old and attempts == [old, old]
+    # Slot-number reuse must not let the old job act, even if its replacement also died.
+    monkeypatch.setattr(replacement.proc, "is_alive", lambda: False)
+    worker_health.recover_confirmed_dead_worker(job)
+    assert review_owners == [old.proc.pid, old.proc.pid] and workers.WORKERS[1] is replacement
+    assert workers.WORKERS[2] is active and active.busy_task_id == task_id and active.proc.is_alive()
+    assert workers.RUNNING[task_id] is live
+
+
+def _pause_after_lost_slot(root, monkeypatch, expiry, helper, clock, edge):
+    """An expired leaf keeps the same Close and parent reminder when Pause supersedes the launch."""
+    from ouroboros.owner_mailbox import drain_owner_entries
+    from ouroboros.owner_wait import set_owner_wait
+    from supervisor import expired_park_close as close, owner_pause_control as pause, workspace_preparation as prep
+
+    task_id, root_id = helper["id"], helper["root_task_id"]
+
+    def settle_pause():
+        assert pause.request_owner_pause(root_id, request_id="pause-lost-slot")["ok"]
+        workers.RUNNING[root_id]["owner_wait"] = set_owner_wait(
+            root, root_id, {"state": "waiting", "reason": "owner_pause"})
+        assert pause.refresh_owner_pause_tree(root_id) == "paused"
+
+    if edge != "lost-then-pause":
+        clock[0] += 31
+        queue.enforce_task_timeouts()
+        assert helper["_terminalization_retry"]["unsubmitted_launch"] and expiry.jobs.qsize() == 1
+        if edge == "lost-then-pause-during-reap":
+            monkeypatch.setattr(workers, "_audit_delegate_terminal_custody", lambda *_: settle_pause())
+        else:
+            settle_pause()
+        expiry.reap()
+    else:
+        settle_pause()
+        parked = close.observe(queue, task_id)
+        assert parked["limit"] > clock[0] and not parked.get("offer")
+        clock[0] += 31
+    offer = close.observe(queue, task_id)["offer"]
+    assert (offer["action"], offer["scope"], offer["target"]) == ("close", "single", task_id)
+    if edge != "lost-then-pause-during-reap":  # keep that path as a readable-result control
+        stored = load_task_result(root, task_id, strict=True)
+        with queue._queue_lock:
+            with monkeypatch.context() as fault:
+                unreadable_result(fault, task_id, root=root)
+                assert workers._drop_cancelled_pending()
+            workers._retry_terminalization_pending_for_assignment(queue)
+        assert any(row is helper for row in queue.PENDING)
+        assert load_task_result(root, task_id, strict=True) == stored
+        assert close.observe(queue, task_id)["offer"] == offer
+
+    reminders = []
+    generation = SimpleNamespace(launches_closed=lambda: False, submit=lambda job, lane: reminders.append(job) or True)
+    monkeypatch.setattr(prep, "current_generation", lambda: generation)
+    queue.enforce_task_timeouts()
+    assert expiry.jobs.empty() and close.observe(queue, task_id)["offer"] == offer
+    [remind] = reminders
+    remind()  # actual reminder delivery to the selected parent, not just invocation of the observer
+    queue.enforce_task_timeouts()
+    assert reminders == [remind]  # no duplicate reminder on the next pass
+    [message] = [entry for entry in drain_owner_entries(root, root_id) if entry["msg_id"].startswith("expired-park:")]
+    assert message["msg_id"] == f"expired-park:{offer['close_expired']}"
+    assert load_task_result(root, task_id, strict=True)["status"] == "scheduled"
+    assert close.request_close(queue, task_id, offer["close_expired"], parent_id=root_id)["ok"]

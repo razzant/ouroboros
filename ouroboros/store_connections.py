@@ -1,8 +1,9 @@
-"""Process-local leases of SQLite connections, including quiescence for a directory move.
+"""Process-local ownership of SQLite connections and POSIX raw descriptors.
 
 The pool lock orders lease registration, a subtree's move fence and idle-handle handoff;
 neither a disk close for handoff nor the guarded move holds it. The caller still owns
-cross-process quiescence and its filesystem move. Journal and inode rules live in ``store``.
+cross-process quiescence and its filesystem move. The inode guard orders native opens and
+raw closes even through aliases. No disk open or ordinary physical close holds that guard.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import os
 import pathlib
 import sqlite3
 import threading
+import time
 import weakref
 from typing import Callable, Dict, Iterator, Optional
 
@@ -23,9 +25,107 @@ class StoreError(RuntimeError):
 class StoreBusy(StoreError):
     """Contention or exhausted process resources: retry; never a new store."""
 
-    def __init__(self, message: str, *, reason: str = "unknown") -> None:
+    def __init__(self, message: str, *, reason: str = "unknown", lock_name: Optional[str] = None) -> None:
         super().__init__(message)
-        self.reason = reason
+        self.reason, self.lock_name = reason, lock_name
+
+
+class _Inode:
+    """SQLite connections (including their opens), raw readers and the files they share."""
+
+    __slots__ = ("conns", "readers", "files")
+
+    def __init__(self) -> None:
+        self.conns, self.readers, self.files = 0, 0, []
+
+
+_INODES: Dict[tuple[int, int], _Inode] = {}
+_INODE_GUARD = threading.Condition(threading.RLock())  # GC can return a borrow reentrantly
+_INODE_LOCAL = threading.local()
+_INODE_CLOSING: set[tuple[int, int]] = set()
+
+
+@contextlib.contextmanager
+def _inode_access() -> Iterator[None]:
+    """A finalizer can detach handles here, but only the outermost access may close them."""
+    if hasattr(_INODE_LOCAL, "closes"):
+        with _INODE_GUARD:
+            yield
+        return
+    _INODE_LOCAL.closes = closes = []
+    try:
+        with _INODE_GUARD:
+            yield
+    finally:
+        failure = None
+        try:
+            while closes:
+                key, entry, files = closes.pop()
+                for handle in files:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass  # FileIO invalidates the descriptor even when close reports an OS error.
+                    except BaseException as exc:
+                        failure = exc  # unwind the reservations even if disposal was interrupted
+                remaining = [handle for handle in files if not handle.closed]
+                with _INODE_GUARD:
+                    _INODE_CLOSING.remove(key)
+                    if remaining:
+                        entry.files.extend(remaining)
+                    else:
+                        _settle(key, entry)
+                    _INODE_GUARD.notify_all()
+            if failure is not None:
+                raise failure
+        finally:
+            del _INODE_LOCAL.closes
+
+
+def _settle(key: tuple[int, int], entry: _Inode) -> None:
+    if entry.conns or entry.readers or key in _INODE_CLOSING:
+        return
+    if entry.files:
+        _INODE_CLOSING.add(key)
+        _INODE_LOCAL.closes.append((key, entry, entry.files))
+        entry.files = []
+    else:
+        _INODES.pop(key, None)
+
+
+def reserve_sqlite_inode(key: tuple[int, int], deadline: float) -> None:
+    """Exclude raw closes before opening SQLite; wait only on this inode, never on our own deferred closes."""
+    reentrant = hasattr(_INODE_LOCAL, "closes")
+    with _inode_access():
+        # Count the prospective opener now, so another raw batch cannot overtake it.
+        _INODES.setdefault(key, _Inode()).conns += 1
+        try:
+            if key in _INODE_CLOSING and (reentrant or (left := remaining_wait(deadline)) <= 0
+                    or not _INODE_GUARD.wait_for(lambda: key not in _INODE_CLOSING, timeout=left)):
+                exc = sqlite3.OperationalError("database is locked: a raw descriptor is closing")
+                exc.rollback_confirmed = True  # no statement ran for this open
+                raise exc
+        except BaseException:
+            release_inode(key, sqlite=True)
+            raise
+
+
+def release_inode(key: tuple[int, int], *, sqlite: bool = False) -> None:
+    with _inode_access():
+        if (entry := _INODES.get(key)) is not None:
+            if sqlite:
+                entry.conns -= 1
+            else:
+                entry.readers -= 1
+            _settle(key, entry)
+
+
+def remaining_wait(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic()) if deadline else 0.0
+
+
+def set_busy_timeout(conn: sqlite3.Connection, deadline: float) -> None:
+    conn.execute(f"PRAGMA busy_timeout = {int(remaining_wait(deadline) * 1000)}")
 
 
 class _CachedConnection:
@@ -120,7 +220,7 @@ def first_touch(path: pathlib.Path) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def lease(path: pathlib.Path, tier: str, *, wait_sec: float, timeout_ms: int, identity: Optional[tuple],
+def lease(path: pathlib.Path, tier: str, *, deadline: float, timeout_ms: int, identity: Optional[tuple],
           opener: Callable[..., sqlite3.Connection]) -> Iterator[sqlite3.Connection]:
     key = str(path)
     with _admitting(key):
@@ -144,7 +244,8 @@ def lease(path: pathlib.Path, tier: str, *, wait_sec: float, timeout_ms: int, id
             for _, _, held in closing:
                 held.closing = True
     if nested:
-        with contextlib.closing(opener(path, tier, wait_sec=wait_sec)) as conn:
+        with contextlib.closing(opener(path, tier, _deadline=deadline)) as conn:
+            set_busy_timeout(conn, deadline if timeout_ms else 0.0)
             yield conn
         return
     try:
@@ -155,8 +256,10 @@ def lease(path: pathlib.Path, tier: str, *, wait_sec: float, timeout_ms: int, id
             entry.conn = None
         if entry.conn is None:
             entry.identity, entry.tier = identity, tier
-            entry.conn = opener(path, tier, wait_sec=wait_sec, shared=True)
-        entry.conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+            entry.conn = opener(path, tier, _deadline=deadline, shared=True)
+            set_busy_timeout(entry.conn, deadline if timeout_ms else 0.0)
+        else:
+            entry.conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
         yield entry.conn
     finally:
         try:
@@ -261,14 +364,23 @@ def before_fork() -> None:
         for entry in pool.entries.values():
             entry.conn.close()
         pool.entries.clear()
+    _INODE_GUARD.acquire()
+    while _INODE_CLOSING:
+        _INODE_GUARD.wait()  # FileIO can detach its fd before the close syscall ends.
 
 
 def after_fork_parent() -> None:
+    _INODE_GUARD.release()
     _CONNECTION_GUARD.release()
 
 
 def after_fork_child() -> threading.Condition:
-    global _CONNECTION_GUARD, _MOVING
+    global _CONNECTION_GUARD, _INODE_GUARD, _MOVING
+    for entry in _INODES.values():
+        for handle in entry.files:
+            handle.close()
+    _INODES.clear()
+    _INODE_GUARD = threading.Condition(threading.RLock())
     _MOVING = ()  # these are the parent's in-process fences, not a cross-process lease
     _CREATING.clear()
     _CONNECTION_GUARD = threading.Condition(threading.RLock())

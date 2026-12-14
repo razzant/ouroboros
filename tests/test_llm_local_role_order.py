@@ -759,10 +759,11 @@ def _users(body):
 @pytest.mark.parametrize("lane", ["/v1", "native Ollama"])
 def test_a_one_send_scope_sends_once_and_its_refusal_is_the_servers(tmp_path, monkeypatch, install_http, data_root,
                                                                     lane, scope, asynchronous):  # noqa: F811
-    """A strict one-send scope (a late result's letter, a timeout repeat, a restored round's Resume:
-    ``transport_custody.single_physical_send``) gets no second send on either lane that repairs after a refusal: a
-    strict route without a live record fails with its server's own refusal, as before this change, never with the
-    scope's accounting refusal; the route learns nothing (disclosed, #4774)."""
+    """A strict one-send scope (a late result's letter, a timeout repeat: ``transport_custody.single_physical_send``)
+    gets no second send on either lane that repairs after a refusal: a strict route without a live record fails with
+    its server's own refusal, as before this change, never with the scope's accounting refusal; the route learns
+    nothing (disclosed, #4774; an old round's Resume sends the alternating copy first,
+    ``test_legacy_resume_strict_template``)."""
     from ouroboros.transport_custody import single_physical_send
 
     rows = _first_request(tmp_path, monkeypatch)

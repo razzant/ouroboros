@@ -30,6 +30,7 @@ from starlette.responses import Response
 
 from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
 from ouroboros.server_auth import RECALL_CLOSED, RECALL_PEER
+from ouroboros.utils import machine_json
 
 PAGE_DEFAULT, PAGE_MAX = 20, 100  # rows per page: the physical bound of one answer, said in the request's terms
 CHAT_ID_LIMIT = 2**63  # a room address the store can hold: SQLite's signed 64-bit integer
@@ -253,14 +254,14 @@ def answer(root: pathlib.Path, items: Sequence[Tuple[str, str]]) -> Tuple[int, D
         return 503, {"error": "the conversation store could not be read", "code": "recall_source_unavailable"}, mode
 
 
-def _count(root: pathlib.Path, mode: str, status: int, body: Mapping[str, Any]) -> None:
+def _count(root: pathlib.Path, mode: str, outcome: str) -> None:
     """One content-free event per admitted call: no words, address, room or sender, only mode and outcome."""
     try:
         from ouroboros.utils import append_jsonl, utc_now_iso
 
         append_jsonl(root / "logs" / "supervisor.jsonl", {
             "ts": utc_now_iso(), "type": "dialogue_recall", "mode": mode,
-            "outcome": "ok" if status == 200 else str(body.get("code") or status)})
+            "outcome": outcome})
     except Exception:
         pass
 
@@ -275,8 +276,13 @@ def make_recall_endpoint(data_dir: pathlib.Path):
 
         def run() -> Tuple[int, bytes]:
             status, body, mode = answer(root, request.query_params.multi_items())
-            _count(root, mode, status, body)
-            return status, json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            outcome = "serialization_failed"
+            try:
+                content = machine_json(body).encode("utf-8")
+                outcome = "ok" if status == 200 else str(body.get("code") or status)
+            finally:
+                _count(root, mode, outcome)
+            return status, content
 
         status, content = await asyncio.to_thread(run)
         return Response(content, status_code=status, media_type="application/json", headers=_HEADERS)

@@ -164,7 +164,7 @@ def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
 
 
 def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None,
-                           last_execution: bool = True) -> None:
+                           last_execution: bool = True, record_id: str = "") -> None:
     """A seat publishes its actual execution when it settles, even after its drain left. ``last_execution`` False (an
     unattended collection of an old wave): Settings' last execution of the catalog seat is not overwritten by it."""
     from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
@@ -176,7 +176,8 @@ def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, 
         log.debug("review measurement unavailable", exc_info=True)
     try:
         if last_execution:
-            record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot}, keep_on=usage_ctx)
+            record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot},
+                                            keep_on=usage_ctx, record_id=record_id)
     except Exception:
         log.debug("reviewer-slot last-execution write failed", exc_info=True)
 

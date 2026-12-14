@@ -974,7 +974,8 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     # Step 0: before record_started (only an unbound pending invocation token) -> read-only no-op, zero dispatch/gateway.
     unbound = collect_commit_reference(ctx, ref)
     assert unbound.startswith("Review outcome collected read-only"), unbound
-    assert "no new reviewer was sent" in unbound and "still running" in unbound, unbound
+    assert "no new reviewer was sent" in unbound and "Review outcomes are pending" in unbound, unbound
+    assert "still running" not in unbound, unbound
     unbound_payload = _handback(unbound)
     assert unbound_payload["state"] == initial_state
     assert a1_said(unbound_payload) == ("pending", "op-a1", "scratch_unavailable", False)  # rendered, never written
@@ -992,7 +993,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     # Step 1: adviser still running on synthetic gateway -> stays live, pure no-op on record/attempt, zero dispatch.
     still_open = collect_commit_reference(ctx, ref)
     assert still_open.startswith("Review outcome collected read-only"), still_open
-    assert "no new reviewer was sent" in still_open and "still running" in still_open, still_open
+    assert "no new reviewer was sent" in still_open and "Review outcomes are pending" in still_open, still_open
     open_payload = _handback(still_open)
     assert open_payload["state"] == initial_state
     assert a1_said(open_payload) == ("pending", "op-a1", "scratch_unavailable", False)
@@ -1009,7 +1010,7 @@ def test_pending_additional_adviser_stays_live_for_readonly_collection_without_d
     }
     settled = collect_commit_reference(ctx, ref)
     assert settled.startswith("Review outcome collected read-only") and "no new reviewer was sent" in settled, settled
-    assert "still running" not in settled, settled
+    assert "Review outcomes are pending" not in settled, settled
     payload = _handback(settled)
     assert payload["state"] == "settled", payload
     a1_row = next(r for r in payload["rows"] if r["seat_id"] == "a1")

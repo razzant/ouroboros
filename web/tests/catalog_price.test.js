@@ -621,8 +621,10 @@ test('the window a route is sized with is said before the one its catalog publis
         apply(); // The first preview has not displayed the inherited number yet.
         releasePreview();
         await settle();
+        // An OpenRouter row with no tier where a Processing field stands (setup's roles, as a role's page): the workspace
+        // may apply another rate, so the catalog's is named as such.
         assert.equal(main.querySelector('[data-model-role-status]').textContent,
-            '$4 in / $20 out per 1M tokens · 400K window');
+            'Catalog rate · $4 in / $20 out per 1M tokens · 400K window');
         assert.equal(maximum.value, '3000');
         assert.match(note(), /3,000 tokens · previous cap kept; confirm for this server/);
         assert.deepEqual(acked, []);

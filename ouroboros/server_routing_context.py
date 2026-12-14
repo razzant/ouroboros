@@ -109,6 +109,30 @@ def _active_direct_roots(ctx: Any) -> list:
     return roots
 
 
+def admitted_project_roots(ctx: Any, project_ids: set[str]) -> list:
+    """Candidates with an admitted Project when the common root snapshot is unreadable.
+
+    Neither a room number nor an unavailable binding admits a work. The door still decides
+    which candidates read and rechecks the facts it needs before delivery.
+    """
+    from supervisor.active_activity import get_direct_activity_registry
+    from supervisor.workers import direct_chat_turn
+
+    rows = [{**task, "task_id": tid, "status": status} for tid, task, status in [
+        *((str(tid), entry.get("task") if isinstance(entry.get("task"), dict) else entry, "running")
+          for tid, entry in list((getattr(ctx, "RUNNING", None) or {}).items()) if isinstance(entry, dict)),
+        *((str(task.get("id") or ""), task, "pending")
+          for task in list(getattr(ctx, "PENDING", None) or ()) if isinstance(task, dict))]
+        if tid and task.get("delegation_role") != "subagent" and str(task.get("project_id") or "") in project_ids]
+    for entry in get_direct_activity_registry().actors():
+        if (lock := getattr(entry.actor, "_owner_message_admission_lock", None)) is not None:
+            with lock:
+                turn = direct_chat_turn(entry.activity_id)
+            if turn and str(turn.get("project_id") or "") in project_ids:
+                rows.append({**turn, "task_id": turn["id"], "status": "running", "direct_chat": True})
+    return rows
+
+
 def _moved_presence_readers(ctx: Any) -> list:
     """Live inline Presence authors a move bound to a Project, while their loop takes mail: addressable there like a
     direct turn. One in this process answers under its admission lock (``author_intake_open``); one its conversation

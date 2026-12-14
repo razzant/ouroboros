@@ -32,8 +32,9 @@ from ouroboros.task_status import (
 )
 from ouroboros.tools.registry import ToolContext, ToolEntry
 from ouroboros.utils import json_dumps_utf8, truncate_review_artifact
+from ouroboros.task_carrier import reader_dispatch
 from ouroboros.project_admission import holds_for_reader
-from ouroboros.work_stop import stop_for_reader, task_current_stop
+from ouroboros.work_stop import task_current_stop
 from ouroboros.cost_projection import current_cost, current_costs
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read, publish_no_effect
 
@@ -83,7 +84,7 @@ def _handoff_disclosures(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None, reader: str = "",
-                             task_id: str = "") -> str:
+                             task_id: str = "", *, dispatch: dict | None = None) -> str:
     from ouroboros.delegate_output import project_task_output_readers
     from ouroboros.owner_continue import offer_view
 
@@ -97,7 +98,7 @@ def _subtask_outcome_summary(data: Dict[str, Any], receipts: list | None = None,
         summary.update(finalization_recovery=dict(recovery), outcome_phase=outcome_phase(data, {}))
     if isinstance(data.get("execution_observation"), dict):
         summary["execution_observation"] = dict(data["execution_observation"])
-    summary.update(holds_for_reader(data, reader))  # what holds it now, beside the historical axes
+    summary.update(holds_for_reader(data, reader, reader_dispatch=dispatch))
     if offer is not None:  # a root's Continue, read afresh like current_stop; a child names none
         summary["continuation_offer"] = offer
     if isinstance(data.get("swarm_receipt"), dict):
@@ -496,7 +497,8 @@ def _get_task_result(
     except Exception:
         receipts = []
     reader = str(getattr(ctx, "task_id", "") or "")
-    outcome_summary = _subtask_outcome_summary(data, receipts=receipts, reader=reader, task_id=str(task_id))
+    dispatch = reader_dispatch(ctx)
+    outcome_summary = _subtask_outcome_summary(data, receipts=receipts, reader=reader, task_id=str(task_id), dispatch=dispatch)
     from ouroboros.tools.join_ledger import _child_result_sha256
 
     child_result_sha256 = _child_result_sha256(data)
@@ -519,7 +521,7 @@ def _get_task_result(
             outcome_summary=outcome_summary,
             capability_delta=disclosable_capability_delta(data),
             effort=disclosable_effort_fact(data), presence_scope=str(presence_scope or ""),
-            holds=holds_for_reader(data, reader),  # the same current facts the full view carries
+            holds=holds_for_reader(data, reader, reader_dispatch=dispatch),
         )
         if physical_child and selected_view == "answer":
             return _publish_whole_child(ctx, text, physical_child, child_result_sha256)
@@ -767,6 +769,7 @@ def _single_wait_result(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str
     result = body or _unsettled_wait_body(
         status_drive_root, tid, tasks.get(tid),
         known if view in {"", "full"} else "", reader=str(getattr(ctx, "task_id", "") or ""),
+        dispatch=reader_dispatch(ctx),
     )
     meta = {}
     if not result:
@@ -778,7 +781,8 @@ def _single_wait_result(ctx: Any, tid: str, waited: Dict[str, Any], *, view: str
     return f"{header} after {waited.get('elapsed_sec', 0):.1f}s.{extra}\n\n{result}", meta
 
 
-def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha256: str, *, reader: str = "") -> str:
+def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha256: str, *, reader: str = "",
+                         dispatch: dict | None = None) -> str:
     """The compact body of a wait_task that returned BEFORE the child settled
     (timeout, mailbox interrupt, attention beacon), or ``""`` when the full
     single-child handoff is due: a settled child, an unknown or admission-pending
@@ -796,8 +800,8 @@ def _unsettled_wait_body(drive_root: Path, tid: str, data: Any, known_result_sha
     sha = _child_result_sha256(data)
     if known_result_sha256 and known_result_sha256 != sha:
         return ""
-    projection = _compact_child_projection(tid, current_cost(data, drive_root), known_result_sha256 or None)
-    _reader_stop(projection, data, reader)
+    projection = _compact_child_projection(tid, current_cost(data, drive_root), known_result_sha256 or None,
+                                           reader=reader, dispatch=dispatch)
     projection["delegated_runs"] = _delegated_run_facts(drive_root, projection["task_id"])
     return (
         f"Task {tid} [{status}]\nchild_result_sha256={sha}\n\n[CHILD_PROJECTION]\n"
@@ -1205,14 +1209,15 @@ def _children_roster_projection(
             "outcome_axes": normalize_outcome_axes(row),
             **({"execution_observation": dict(row["execution_observation"])}
                if isinstance(row.get("execution_observation"), dict) else {}),
-            **holds_for_reader(row, my_id),
+            **holds_for_reader(row, my_id, reader_dispatch=reader_dispatch(ctx)),
         })
     return disclosed_list_projection(
         roster, key="children_roster", limit=max(1, int(limit)), item=lambda entry: entry,
     )
 
 
-def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -> Dict[str, Any]:
+def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any, *, reader: str = "",
+                              dispatch: dict | None = None) -> Dict[str, Any]:
     """ONE compact per-child field list, shared by the batch wait and an unsettled
     single wait: the semantic handoff, never the forensics of the full envelope."""
     from ouroboros.cost_projection import cost_projection
@@ -1234,7 +1239,7 @@ def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -
     }
     if isinstance(data.get("execution_observation"), dict):
         projected["execution_observation"] = dict(data["execution_observation"])
-    projected.update(holds_for_reader(data))  # current facts: they outlive result suppression
+    projected.update(holds_for_reader(data, reader, reader_dispatch=dispatch))
     # The result hash binds this limitation too; keep its host authorship
     # separate from the unchanged model answer, including an empty answer.
     from ouroboros.task_finalization import terminal_host_notice_text
@@ -1298,12 +1303,6 @@ def _compact_child_projection(tid: str, data: Dict[str, Any], known_hash: Any) -
         projected.pop("trace_summary", None)
         projected.update(unchanged)
     return projected
-
-
-def _reader_stop(projected: Dict[str, Any], data: Any, reader: str) -> None:
-    """The projection's ``current_stop`` as this reader may act on it (``work_stop.stop_for_reader``)."""
-    if projected.get("current_stop") and isinstance(data, dict):
-        projected["current_stop"] = stop_for_reader(projected["current_stop"], data, reader)
 
 
 def _held_return(ctx: ToolContext, early: Any) -> tuple:
@@ -1476,6 +1475,7 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
         # unsettled wait_task returns this same projection.
         public_tasks: Dict[str, Any] = {}
         reader = str(getattr(ctx, "task_id", "") or "")
+        dispatch = reader_dispatch(ctx)
         for tid, data in zip(tasks, current_costs(tasks.values(), status_drive_root)):
             if str(tid) in unknown_ids:
                 public_tasks[str(tid)] = {
@@ -1499,8 +1499,8 @@ def _batch_wait_payload(ctx: Any, waited: Dict[str, Any], normalized_ids: List[s
             if view and str(data.get("status") or "").strip().lower() in SETTLED_STATUSES:
                 public_tasks[str(tid)] = _settled_child_view(ctx, str(tid), data, view, known, complete=complete)
                 continue
-            row = public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known)
-            _reader_stop(row, data, reader)
+            row = public_tasks[str(tid)] = _compact_child_projection(str(tid), data, known,
+                                                                    reader=reader, dispatch=dispatch)
             if (complete is not None and (physical := whole_child_id(data, str(tid), reader, body=row.get("result")))
                     and row.get("task_id") == physical):
                 complete.add(str(tid))

@@ -514,7 +514,7 @@ _CTX_FIELDS = _WAVE_ONLY_FIELDS + COMMIT_REVIEW_CALL_FIELDS
 
 
 @contextlib.contextmanager
-def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[None]:
+def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[str]:
     from ouroboros.tools import git as git_mod
 
     missing = object()
@@ -540,9 +540,12 @@ def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[None]:
 
                 scope = current_usage_scope() or UsageScope()
                 stack.enter_context(usage_scope(dataclasses.replace(scope, review_wave_id=wave.usage_wave_id)))
+            gap = ""
             if wave.rejoin is not None:
-                stack.enter_context(review_pause.receptive_author(review_pause.rejoin_binding(ctx, wave.record_id)))
-            yield
+                arm_rejoin(ctx, wave)
+                binding, gap = review_pause.recorded_rejoin_binding(ctx)
+                stack.enter_context(review_pause.receptive_author(binding))
+            yield gap
     finally:
         left = getattr(ctx, "_review_detached_operations", None)  # the seats this wave's author left
         for name, value in saved.items():
@@ -566,7 +569,6 @@ def _dispatch(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
     from ouroboros.tools.review_helpers import goal_with_author_questions
 
     holder = install_paid_stamp(ctx, wave)
-    arm_rejoin(ctx, wave)
     goal = goal_with_author_questions(wave.request.goal, wave.request.author_questions)
     try:
         review_err, _coupling, block_reason, advisory = run_parallel_review(
@@ -1309,10 +1311,10 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
 def _run_change_wave(ctx, wave, retention, unfrozen):
     from ouroboros import review_pause
 
-    with _wave_context(ctx, wave):
+    with _wave_context(ctx, wave) as gap:
         outcome = _dispatch(ctx, wave)
         forensic = _forensic(ctx)
-        forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen]
+        forensic["degraded_reasons"] = [*forensic["degraded_reasons"], *unfrozen, *([gap] if gap else [])]
         retention.update(_checkout_custody(ctx, forensic))
         if not _checkout_custody(ctx, forensic):  # settled here: its delegated seats' history copies go
             review_frames.release_session_copies(ctx, (forensic.get("structured") or {}).get("retrieving_manifests"))

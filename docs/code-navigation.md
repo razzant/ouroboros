@@ -122,20 +122,19 @@ also applies scope before scoring and paging. Each request reads the current
 files again. Page order is deterministic for unchanged inputs, but edits between
 requests can move, add or remove rows; an offset is not an immutable snapshot.
 
-Inventory operations enumerate visible files, including nested Git repositories
-under their own ignore rules. References/callers start from admitted paths, parse
-token-matched current sources, and extract only matched-file facts for selector
-ordering after collecting rows, on the same deadline. Definition parses only admitted
-files whose current bytes can hold the name (Python identifiers after NFKC); others
-stay `name_absent`. Other outline/impact operations keep their eager preparation and
-cold cost. `structural` has its own bounded walk; architecture reads pinned carriers;
-their universes can differ.
-`search_code` has separate enumeration: long matches show a first-match window
-per matched reader line, with an exact `read_file(start_line, start_char)` range
-or a named translation gap. Translatable window rows use the reader's
-Unicode/universal-newline line model, not ripgrep's LF lines: one rg event may
-produce several rows, each charged to the result cap. Empty reader lines use the
-whole-line form. Short-line output and native delivery limits stay unchanged.
+Inventory includes visible nested Git repositories under their own ignore rules.
+References/callers start at admitted paths. Literal misses skip token-boundary
+checks; only token-matched sources are parsed and their facts used for selector
+ordering, on the same deadline. Definition parses admitted files that can hold
+the name (Python identifiers after NFKC); others stay `name_absent`. Other
+outline/impact operations keep eager preparation. `structural` has its own
+bounded walk and architecture reads pinned carriers: their universes can differ.
+`search_code` enumerates separately and reports time and file cutoffs even with no
+virtual hits. Long matches give one first-match window per reader
+line with a `read_file(start_line, start_char)` range or a translation gap.
+The reader uses Unicode/universal newlines, not ripgrep's LF lines: each reader
+line in an rg event spends a result slot. Empty lines use the whole-line form.
+Short-line output and native delivery limits stay unchanged.
 
 Replies state the actual method, scope and relevant coverage limits: skipped or
 oversized files, missing grammars, partial syntax trees, and applicable file,

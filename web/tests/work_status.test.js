@@ -12,7 +12,7 @@ import {
     TASK_CONTROL_LABELS, requestStopAll, taskControlTriggerLabel,
 } from '../modules/task_control_menu.js';
 import {
-    censusTaskPhase, desiredLiveCardPhase, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
+    censusTaskPhase, desiredLiveCardPhase, followRuns, mappedRuns, observeChildPhase, pausePhaseLabel, taskActivityPresentation,
 } from '../modules/task_phase_chip.js';
 import { markView } from '../modules/status_mark.js';
 import { clockTime } from '../modules/utils.js';
@@ -352,6 +352,35 @@ test('a held Continue with three helpers of its failed earlier attempt: one work
         text: 'Continue starts when 18 subagents of the earlier attempt finish' }] };
     assert.deepEqual(Object.keys(workRowView(many)), Object.keys(row));
     assert.equal(workRowView(many).tone, row.tone);
+});
+
+test('beside a standing map a root leaves its helpers to the map once it holds them all, its runs to its telemetry while its chip confirms its work', () => {
+    const tails = [{ code: 'helpers_running', text: '2 subagents still working', count: 2, ids: ['h-1', 'h-2'] },
+        { code: 'delegated_running', text: '1 external run still working', count: 1, ids: ['run-1'] }];
+    const view = cardWorkView({ ...work('working_call'), tails });
+    assert.deepEqual([view.secondary, view.beside, view.unmapped, view.helpers, view.runs],
+        ['2 subagents and 1 external run still working', '', '2 subagents still working', ['h-1', 'h-2'], '1 external run']);
+    // The telemetry line (chat_activity.js renderLiveCardMeta, which keeps what it said) counts the runs while the chip
+    // says the work's word, none while it says a word that confirms no work or a Stop on its way, and is painted again as
+    // the two part or meet. It reads the chip's typed phase, so a chip word in another language counts the same.
+    const chip = { dataset: { phase: view.phase }, lastChild: { nodeType: 3, data: 'Работает' } };
+    const record = { isSubagent: false, finished: false, root: { dataset: { taskMap: 'fork' } }, workView: view,
+        phaseEl: chip, paints: 0 };
+    record.paintMeta = () => { record.paints += 1; record.runsSaid = mappedRuns(record); };
+    const said = () => { followRuns(record); return [record.paints, record.runsSaid]; };
+    assert.deepEqual(said(), [1, '1 external run']);
+    assert.deepEqual(said(), [1, '1 external run'], 'nothing parted, nothing painted');
+    chip.dataset.phase = 'unknown';   // the connection lost: Activity unconfirmed
+    assert.deepEqual(said(), [2, '']);
+    chip.dataset.phase = view.phase;   // confirmed again: the same count says itself again
+    assert.deepEqual(said(), [3, '1 external run']);
+    record.cancelPendingPolicy = 'immediate';   // a Stop on its way says its own word on the same typed phase
+    assert.deepEqual(said(), [4, '']);
+    record.cancelPendingPolicy = '';
+    assert.deepEqual(said(), [5, '1 external run']);
+    for (const other of [{ ...record, root: { dataset: {} } }, { ...record, finished: true }, { ...record, isSubagent: true }]) {
+        assert.equal(mappedRuns(other), '');
+    }
 });
 
 test('a waiting Continue the server lets the owner check offers one Resume at its own card, in its menu beside Stop', () => {

@@ -1,5 +1,6 @@
 """Chronicle reads: lock-free while the index is current, the publisher's locked catch-up otherwise."""
 import contextlib
+import errno
 import json
 import os
 import pathlib
@@ -31,6 +32,33 @@ def _counted_locks(monkeypatch):
     monkeypatch.setattr(chronicle_store, "acquire_exclusive_file_lock",
                         lambda *args, **kwargs: taken.append(1) or real(*args, **kwargs))
     return taken
+
+
+@pytest.mark.skipif(os.name == "nt", reason="native inode checks are POSIX only")
+def test_chronicle_publisher_keeps_index_on_native_stat_refusal(tmp_path, monkeypatch):
+    from ouroboros import store
+
+    chronicle = ChronicleStore(tmp_path)
+    kept = _note(chronicle, "already published")
+    index = chronicle.index_path.stat()
+    stat, refused = os.stat, []
+
+    def fail_at_open(path, *args, **kwargs):
+        caller = sys._getframe(1)
+        if path in (chronicle.index_path, str(chronicle.index_path)) and (
+                caller.f_code.co_name == "counted_connect"
+                or (caller.f_back and caller.f_back.f_code.co_name == "_opening_identity")):
+            refused.append(1)
+            raise PermissionError(errno.EACCES, "refused native probe", str(path))
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(os, "stat", fail_at_open)
+        with pytest.raises(store.StoreOpenUnavailable, match="EACCES"):
+            with chronicle._publishing():
+                pytest.fail("the index was opened")
+    assert refused == [1] and os.path.samestat(index, chronicle.index_path.stat())
+    assert chronicle.get(kept["id"])["text"] == "already published"
 
 
 def _reads(store, record_id):

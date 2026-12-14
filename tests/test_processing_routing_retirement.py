@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 import pytest
 
@@ -311,8 +312,9 @@ def test_unrelated_settings_update_on_upgrading_install_does_not_trip_safety_gua
     _owner_update_settings(lambda live: {**live, "OWNER_NOTE": "ok"})
     saved = json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
     assert saved["OWNER_NOTE"] == "ok"
-    assert GLOBAL not in saved
-    assert json.loads(saved[ROLES]) == {"main": "economy", "light": "economy"}
+    # No tier map was chosen: the old tier stays, so a launch map later still comes first.
+    assert saved[GLOBAL] == "economy" and ROLES not in saved
+    assert json.loads(config.load_settings()[ROLES]) == {"main": "economy", "light": "economy"}
 
 
 def test_upgrade_migration_and_notice_preserve_unauthored_proposed_light_and_safety(isolated_runtime):  # noqa: F811
@@ -700,6 +702,608 @@ def test_round3_edge_hardening_split_stale_sibling_concurrent_race_torn_watermar
     )
     _owner_update_settings(lambda d: {**d, "OUROBOROS_MAX_WORKERS": 4}, drive_root=env_dir)
     saved_env_doc = json.loads((env_dir / "settings.json").read_text(encoding="utf-8"))
-    assert GLOBAL not in saved_env_doc and "OUROBOROS_MODEL_VISION" not in saved_env_doc
+    assert saved_env_doc[GLOBAL] == "standard" and ROLES not in saved_env_doc
+    assert "OUROBOROS_MODEL_VISION" not in saved_env_doc
     after = config.load_settings()
     assert resolve_processing_preference("vision", settings=after) == "standard"
+
+
+# --- Retained tier fills gaps in the launch map ----------
+
+
+def _pair(legacy, **extra):
+    """An old document: the retired global tier and no saved role map (Light on its own model)."""
+    document = {"OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_MODEL_LIGHT": OTHER_MODEL, GLOBAL: legacy, **extra}
+    config.SETTINGS_PATH.write_text(json.dumps(document), encoding="utf-8")
+    return document
+
+
+def _tiers(settings=None, roles=("main", "light", "consciousness")):
+    return tuple(resolve_processing_preference(role, settings=settings) for role in roles)
+
+
+def _on_disk():
+    return json.loads(config.SETTINGS_PATH.read_text(encoding="utf-8"))
+
+
+def _notice_links(text, *labels):
+    """Look for associated labels in one clause without requiring the notice's verbs or word order."""
+    return any(all(re.search(rf"\b{re.escape(label)}\b", clause, re.IGNORECASE) for label in labels)
+               for clause in re.split(r"[.;:!?\n]", text))
+
+
+@pytest.mark.parametrize("legacy,launch", [("fast", "standard"), ("standard", "fast")])
+def test_launch_map_beats_a_retained_tier_through_projection_sends_and_children(
+    isolated_runtime, monkeypatch, legacy, launch,  # noqa: F811
+):
+    import os
+
+    from ouroboros import settings_integrity as si
+    from ouroboros.transport_custody import apply_processing_preference
+
+    document = _pair(legacy)
+    launch_map = json.dumps({"main": launch})
+    monkeypatch.setenv(ROLES, launch_map)
+    expected = (launch, legacy, launch)  # Light breaks follow and keeps the old tier; Consciousness follows Main
+    effective = config.load_settings()
+    assert _tiers(effective) == expected
+    config.apply_settings_to_env(effective)  # the server's projection: our mirror now shadows the operator's map
+    assert os.environ[ROLES] != launch_map
+    for read in (config.load_settings(), si.skill_settings(), None):  # plain reload, a skill's view, a live send
+        assert _tiers(read) == expected
+    payload: dict = {}
+    apply_processing_preference({"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+                                 "processing_preference": resolve_processing_preference("main")}, payload)
+    assert payload["service_tier"] == {"standard": "default", "fast": "priority"}[launch]
+    with config.task_settings_scope(si.task_settings_snapshot(dict(effective), dict(os.environ))):
+        task_child = config.runtime_environ()
+    for child in (config.runtime_environ(), task_child):
+        with si.settings_read_environ(child):
+            assert _tiers(config.load_settings()) == expected
+    si.drop_projection(os.environ)
+    assert os.environ[ROLES] == launch_map  # the launch input comes back, never our mirror of it
+    assert _on_disk() == document  # reads and projections write nothing
+
+
+def test_writes_keep_a_retained_tier_until_one_chooses_a_role_map(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+
+    _pair("fast", OUROBOROS_MODEL_VISION=OTHER_MODEL)
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})  # one key, no launch map yet
+    config.save_settings({**config.load_settings(), "OUROBOROS_MAX_WORKERS": 4})  # a whole save of the view
+    assert (_on_disk()[GLOBAL], ROLES in _on_disk()) == ("fast", False)
+    # A launch map supplied, changed, blanked or removed later still comes first. One that does not read is
+    # refused at the read, as without the old tier: it is never read as that tier.
+    for launch, expected in (('{"main": "standard"}', ("standard", "fast")),
+                             ('{"main": "economy", "light": "standard"}', ("economy", "standard")),
+                             ('{"main": ""}', ("fast", "fast")), ("{not json", None), (None, ("fast", "fast"))):
+        if launch is None:
+            monkeypatch.delenv(ROLES)
+        else:
+            monkeypatch.setenv(ROLES, launch)
+        if expected is None:
+            with pytest.raises(ValueError):
+                config.load_settings()
+        else:
+            assert _tiers(config.load_settings(), ("main", "light")) == expected, launch
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 5})  # an echo of the map read is no choice
+    assert (_on_disk()[GLOBAL], ROLES in _on_disk()) == ("fast", False)
+    # A chosen map (the roles editor posts the map as read with its edit) retires the old tier for good; a role
+    # the edit leaves blank is not filled again. Light keeps its tier as read, so Safety's tier is unchanged.
+    edit = {**json.loads(config.load_settings()[ROLES]), "main": "economy", "vision": ""}
+    _owner_update_settings(lambda live: {**live, ROLES: json.dumps(edit)})
+    saved = _on_disk()
+    assert GLOBAL not in saved and json.loads(saved[ROLES]) == edit
+    for launch in ('{"main": "standard", "vision": "fast"}', None):  # the saved map stands as a unit
+        if launch is None:
+            monkeypatch.delenv(ROLES)
+        else:
+            monkeypatch.setenv(ROLES, launch)
+        assert _tiers(config.load_settings(), ("main", "light", "vision")) == ("economy", "fast", ""), launch
+
+
+@pytest.mark.parametrize("legacy,saved_map,expected", [("fast", "{}", ("fast", "fast")),
+                                                       ("", '{"light": "economy"}', ("", "economy"))])
+def test_a_saved_role_map_still_wins_over_the_launch_map_as_a_unit(
+    isolated_runtime, monkeypatch, legacy, saved_map, expected,  # noqa: F811
+):
+    _pair(legacy, **{ROLES: saved_map})
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    assert _tiers(config.load_settings(), ("main", "light")) == expected
+
+
+def test_launch_map_keeps_followers_fallbacks_and_concrete_main_chat_rules(isolated_runtime, monkeypatch):  # noqa: F811
+    _pair("economy", OUROBOROS_MODEL_LIGHT="", OUROBOROS_MODEL_FALLBACKS=OTHER_MODEL,
+          OUROBOROS_MAIN_CHAT_MODEL=OTHER_MODEL)
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    effective = config.load_settings()
+    assert json.loads(effective[ROLES]) == {"main": "standard"}  # followers stay empty; Fallbacks keep route defaults
+    assert _tiers(effective, ("light", "vision", "consciousness", "safety")) == ("standard",) * 4
+    assert effective["OUROBOROS_MAIN_CHAT_PROCESSING"] == "economy"  # a concrete Main Chat kept the old tier
+
+
+def test_safety_guard_judges_a_retained_tier_as_the_document_reads(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    _pair("fast")
+    monkeypatch.setenv(ROLES, '{"light": "standard"}')  # Safety follows Light: Standard in force, not the old Fast
+    effective = config.load_settings()
+    assert _tiers(effective, ("main", "light", "safety")) == ("fast", "standard", "standard")
+    config.save_settings({**effective, "OUROBOROS_MAX_WORKERS": 3})  # a non-owner write that changes no tier
+    with pytest.raises(SupervisorOwnerRefusal):  # one that moves Safety's tier is still the owner's
+        config.save_settings({**effective, ROLES: json.dumps({"main": "fast", "light": "economy"})})
+    assert _on_disk()[GLOBAL] == "fast"
+    edited = {**json.loads(effective[ROLES]), "consciousness": "economy"}
+    config.save_settings({**effective, ROLES: json.dumps(edited)})  # Safety stays on Standard: no refusal
+    assert GLOBAL not in _on_disk() and json.loads(_on_disk()[ROLES]) == edited
+
+
+def test_retired_notice_and_colab_respect_a_launch_map_and_a_retained_tier(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.colab_bootstrap import build_colab_settings
+
+    document = _pair("fast")
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    text = upgrade_notices.processing_preference_retired_notice(document, config.load_settings(), {})
+    assert _notice_links(text, "Light", "Fast") and not _notice_links(text, "Main", "Fast")
+    assert _notice_links(text, "Vision", "Main", "Standard")
+    monkeypatch.setenv(ROLES, '{"main": "standard", "consciousness": "economy"}')  # a follower with its own tier
+    text = upgrade_notices.processing_preference_retired_notice(document, config.load_settings(), {})
+    assert _notice_links(text, "Vision", "Main", "Standard") and "Consciousness" not in text
+    built = build_colab_settings({"OPENROUTER_API_KEY": "or-key"}, existing=document)
+    assert built[GLOBAL] == "fast" and ROLES not in built  # never a default '{}' that would save a role map
+    rows = {row["subagent_id"]: row for row in json.loads(built["OUROBOROS_SUBAGENTS"])["items"]}
+    assert rows["primary-builder"].get("processing_preference") == "standard"  # minted on Main's launch tier
+
+
+def test_retained_tier_fact_does_not_restore_a_mirrored_websearch_tier(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.settings_integrity import PROJECTED_SETTINGS_ENV, skill_settings
+
+    model_key = "OUROBOROS_WEBSEARCH_MODEL"
+    _pair("fast", **{model_key: OTHER_MODEL, ROLES: '{"websearch":"economy"}'})
+    projected: dict = {}
+    config.apply_settings_to_env(config.load_settings(), environ=projected)
+    assert projected[model_key] == OTHER_MODEL
+    for key in (model_key, ROLES, PROJECTED_SETTINGS_ENV):
+        monkeypatch.setenv(key, projected[key])
+
+    document = _pair("fast")  # both saved keys gone; the worker still has their projection
+    assert config.load_settings()[model_key] == OTHER_MODEL
+    live = skill_settings()
+    assert live[model_key] == "" and _tiers(live, ("websearch",)) == ("",)
+    assert config.retained_tier_fact(document) == {"tier": "fast", "launch": {}}
+
+
+def _settings_post(monkeypatch, body):
+    """One Settings save (``POST /api/settings``) and the settings it put in force for this process."""
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    from ouroboros.gateway import settings as gateway
+
+    projected: dict = {}
+    monkeypatch.setattr(gateway, "apply_runtime_provider_defaults", lambda values: (values, False, []))
+    monkeypatch.setattr(gateway, "_start_supervisor_if_needed_for_request", lambda *_a, **_k: False)
+    monkeypatch.setattr(gateway, "_apply_settings_save_side_effects", lambda *_a, **_k: None)
+    monkeypatch.setattr(gateway, "_apply_settings_to_env", projected.update)
+    app = Starlette(routes=[Route("/api/settings", endpoint=gateway.api_settings_post, methods=["POST"])])
+    app.state.drive_root, app.state.repo_dir = config.DATA_DIR, config.REPO_DIR
+    return TestClient(app).post("/api/settings", json=body), projected
+
+
+@pytest.mark.parametrize("launch_first", [False, True])
+def test_a_settings_save_keeps_a_retained_tier_and_puts_its_map_in_force_on_the_saved_routes(
+    isolated_runtime, monkeypatch, launch_first,  # noqa: F811
+):
+    _pair("fast")
+    if launch_first:
+        monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    reply, projected = _settings_post(monkeypatch, {"OUROBOROS_TOOL_TIMEOUT_SEC": 321})  # the page saves one field
+    assert reply.status_code == 200, reply.text
+    saved = _on_disk()
+    assert (saved[GLOBAL], ROLES in saved, float(saved["OUROBOROS_TOOL_TIMEOUT_SEC"])) == ("fast", False, 321)
+    assert json.loads(projected[ROLES]) == {"main": "standard" if launch_first else "fast", "light": "fast"}
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    # A route edit puts in force the map the saved document reads on the new routes: Vision now keeps the old tier.
+    reply, projected = _settings_post(monkeypatch, {"OUROBOROS_MODEL_VISION": OTHER_MODEL})
+    assert reply.status_code == 200, reply.text
+    assert (_on_disk()[GLOBAL], ROLES in _on_disk()) == ("fast", False)
+    assert json.loads(projected[ROLES]) == {"main": "standard", "light": "fast", "vision": "fast"}
+    assert _tiers(config.load_settings(), ("main", "light", "vision")) == ("standard", "fast", "fast")
+
+
+def test_settings_regenerates_the_automatic_catalog_on_the_final_tiers(isolated_runtime, monkeypatch):  # noqa: F811
+    roster = "OUROBOROS_SUBAGENTS"
+    _pair("fast", OPENROUTER_API_KEY="sk-or-test", OUROBOROS_MODEL_LIGHT=MAIN_MODEL,
+          OUROBOROS_MODEL_SAFETY=MAIN_MODEL)  # independently pinned Safety keeps Fast throughout
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    assert "fast-scout" in {row["subagent_id"] for row in json.loads(config.load_settings()[roster])["items"]}
+
+    reply, projected = _settings_post(monkeypatch, {"OUROBOROS_MODEL_LIGHT": ""})
+
+    assert reply.status_code == 200, reply.text
+    assert _on_disk()[GLOBAL] == "fast" and ROLES not in _on_disk() and roster not in _on_disk()
+    assert "fast-scout" not in {row["subagent_id"] for row in json.loads(projected[roster])["items"]}
+
+
+def test_unsetting_the_role_map_retires_a_retained_tier_unless_safety_would_move(
+    isolated_runtime, monkeypatch,  # noqa: F811
+):
+    from ouroboros.gateway.owner_settings import setting_tokens
+
+    document = _pair("fast")
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    # Safety follows Light, whose Fast came only from the old tier: the save may not move the Safety Supervisor.
+    refused, _ = _settings_post(monkeypatch, {"unset": [ROLES]})
+    assert refused.status_code == 400 and refused.json()["saved"] is False, refused.text
+    assert "Safety Supervisor" in refused.json()["error"] and _on_disk() == document
+    document = _pair("fast", OUROBOROS_MODEL_LIGHT="", OUROBOROS_MODEL_VISION=OTHER_MODEL)
+    prior = json.loads(config.load_settings()[ROLES])
+    assert prior == {"main": "standard", "vision": "fast"}
+    token = setting_tokens(document, [ROLES])[ROLES]
+    assert token != setting_tokens({**document, GLOBAL: "economy"}, [ROLES])[ROLES]
+    reply, projected = _settings_post(monkeypatch, {"unset": [ROLES]})
+    assert reply.status_code == 200, reply.text
+    change = reply.json()["changes"][ROLES]
+    assert change == {"withheld": "structure", "token": setting_tokens(_on_disk(), [ROLES])[ROLES]}
+    assert change["token"] != token
+    assert GLOBAL not in _on_disk() and ROLES not in _on_disk()  # the launch map alone, on every role
+    assert json.loads(projected[ROLES]) == {"main": "standard"}
+    assert _tiers(config.load_settings(), ("main", "vision", "safety")) == ("standard", "", "standard")
+
+    stale = {**prior, "consciousness": "economy"}
+    refused, _ = _settings_post(monkeypatch, {ROLES: stale, "if_unchanged": {ROLES: token}})
+    assert refused.status_code == 409 and refused.json()["code"] == "settings_changed_elsewhere", refused.text
+    reply, _ = _settings_post(monkeypatch, {"OUROBOROS_TOOL_TIMEOUT_SEC": 321})
+    assert reply.status_code == 200 and ROLES not in _on_disk(), reply.text
+    monkeypatch.setenv(ROLES, '{"main": "economy"}')
+    assert _tiers(config.load_settings(), ("main", "vision")) == ("economy", "")
+    fresh = {"main": "economy", "consciousness": "standard"}
+    before = config.SETTINGS_PATH.read_bytes()
+    refused, _ = _settings_post(monkeypatch, {
+        ROLES: {**fresh, "main": "fast"}, "if_unchanged": {ROLES: change["token"]},
+    })
+    assert refused.status_code == 400 and "Safety Supervisor" in refused.json()["error"], refused.text
+    assert config.SETTINGS_PATH.read_bytes() == before
+    reply, _ = _settings_post(monkeypatch, {ROLES: fresh, "if_unchanged": {ROLES: change["token"]}})
+    assert reply.status_code == 200 and json.loads(_on_disk()[ROLES]) == fresh, reply.text
+    assert _tiers(config.load_settings(), ("main", "safety")) == ("economy", "economy")
+
+
+def test_shared_guard_compares_a_launch_only_tier_with_the_map_to_be_saved(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    document = {"OUROBOROS_MODEL": MAIN_MODEL, "OUROBOROS_MODEL_LIGHT": ""}
+    config.SETTINGS_PATH.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setenv(ROLES, '{"main": "economy"}')
+    assert _tiers(config.load_settings(), ("main", "safety")) == ("economy", "economy")
+    before = config.SETTINGS_PATH.read_bytes()
+    fresh = {**document, ROLES: {"main": "economy", "vision": "standard"}}
+    for change in ({ROLES: {"main": "fast"}}, {"OUROBOROS_MODEL_SAFETY": OTHER_MODEL}):
+        with pytest.raises(SupervisorOwnerRefusal):
+            _owner_write_settings({**fresh, **change}, authored_keys=(ROLES,))
+        assert config.SETTINGS_PATH.read_bytes() == before
+
+    _owner_write_settings(fresh, authored_keys=(ROLES,))
+    assert json.loads(_on_disk()[ROLES]) == fresh[ROLES]
+    before = config.SETTINGS_PATH.read_bytes()
+    monkeypatch.delenv(ROLES)
+    with pytest.raises(SupervisorOwnerRefusal):  # an unset removes the map named in the staged write
+        _owner_write_settings(_on_disk(), unset=(ROLES,))
+    assert config.SETTINGS_PATH.read_bytes() == before
+
+
+def test_the_lower_writer_is_judged_as_its_write_lands_not_as_it_names_the_map(
+    isolated_runtime, monkeypatch,  # noqa: F811
+):
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    document = _pair("fast")  # Light on its own model: the old Fast is Light's, and so Safety's
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    read = config.load_settings()[ROLES]
+    assert _tiers(config.load_settings(), ("main", "light", "safety")) == ("standard", "fast", "fast")
+    before = config.SETTINGS_PATH.read_bytes()
+    # A whole document naming the map as read while unsetting it lands as the launch map alone: Safety loses Fast.
+    with pytest.raises(SupervisorOwnerRefusal):
+        _owner_write_settings({**document, ROLES: read}, unset=(ROLES,))
+    assert config.SETTINGS_PATH.read_bytes() == before
+
+
+def test_a_named_map_may_not_move_a_checker_whose_route_the_launch_sets(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    # OUROBOROS_MODEL_SAFETY is the document's alone. A launch Light gives the checker its own route where the
+    # document leaves Light out and a subscription Main would keep it empty, following Main.
+    config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": SUB_MAIN, GLOBAL: "fast"}), encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_MODEL_LIGHT", OTHER_MODEL)
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    assert _tiers(config.load_settings(), ("main", "light", "safety")) == ("standard", "fast", "fast")
+    before = config.SETTINGS_PATH.read_bytes()
+    # Without the launch Light, Safety would follow Main to the new Fast and seem unchanged; with it, it has no tier.
+    with pytest.raises(SupervisorOwnerRefusal):
+        _owner_update_settings(lambda live: {**live, ROLES: json.dumps({"main": "fast"})}, authored_keys=(ROLES,))
+    assert config.SETTINGS_PATH.read_bytes() == before
+
+
+@pytest.mark.parametrize("writer,cleared", [("owner", False), ("post", False), ("owner", True)])
+def test_a_role_map_its_write_names_retires_a_retained_tier_even_as_read(
+    isolated_runtime, monkeypatch, writer, cleared,  # noqa: F811
+):
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+
+    _pair("fast")
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    named = "{}" if cleared else config.load_settings()[ROLES]  # as read: {"main": "standard", "light": "fast"}
+    if writer == "owner":  # clearing takes Safety off Light's Fast, the owner's to allow
+        _owner_update_settings(lambda live: {**live, ROLES: named}, authored_keys=(ROLES,),
+                               allow_safety_lowering=cleared)
+    else:
+        reply, projected = _settings_post(monkeypatch, {ROLES: named})
+        assert reply.status_code == 200 and json.loads(projected[ROLES]) == json.loads(named), reply.text
+    assert GLOBAL not in _on_disk() and json.loads(_on_disk()[ROLES]) == json.loads(named)
+    monkeypatch.setenv(ROLES, '{"main": "economy"}')  # the saved map, a cleared one too, stands as a unit
+    assert json.loads(config.load_settings()[ROLES]) == json.loads(named)
+
+
+def test_launch_ultrafast_beside_a_retained_tier_is_never_saved_and_keeps_its_route_consent(
+    isolated_runtime, monkeypatch,  # noqa: F811
+):
+    from ouroboros.gateway.owner_effort import BindingRefused
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+
+    sol, astra = "claudexor::codex=gpt-6.1-sol", "claudexor::codex=gpt-6-astra"
+    _pair("fast", OUROBOROS_MODEL=sol)
+    monkeypatch.setenv(ROLES, '{"main": "ultrafast"}')
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})  # Main's route as it was: no consent
+    assert (_on_disk()[GLOBAL], ROLES in _on_disk()) == ("fast", False)
+    before = config.SETTINGS_PATH.read_bytes()
+    with pytest.raises(BindingRefused, match="Confirm Ultrafast"):  # the launch Ultrafast on another route
+        _owner_update_settings(lambda live: {**live, "OUROBOROS_MODEL": astra}, allow_safety_lowering=True)
+    assert config.SETTINGS_PATH.read_bytes() == before
+    read = config.load_settings()[ROLES]
+    _owner_update_settings(lambda live: {**live, ROLES: read}, authored_keys=(ROLES,))  # named on the same route
+    assert GLOBAL not in _on_disk() and json.loads(_on_disk()[ROLES]) == {"main": "ultrafast", "light": "fast"}
+    monkeypatch.delenv(ROLES)
+    assert json.loads(config.load_settings()[ROLES]) == {"main": "ultrafast", "light": "fast"}
+
+
+@pytest.mark.parametrize("launch", ["   ", "{not json", "[1]"])
+def test_a_launch_map_that_does_not_read_is_never_kept_beneath_our_mirror(
+    isolated_runtime, monkeypatch, launch,  # noqa: F811
+):
+    import os
+
+    from ouroboros import settings_integrity as si
+
+    _pair("", **{ROLES: '{"main": "economy"}'})
+    monkeypatch.setenv(ROLES, launch)
+    effective = config.load_settings()  # behind a saved map the launch text is never read
+    assert json.loads(effective[ROLES]) == {"main": "economy"}
+    config.apply_settings_to_env(effective)
+    assert si.operator_cap_inputs(os.environ)[ROLES] is None  # no launch input for a child to read
+    si.drop_projection(os.environ)
+    assert ROLES not in os.environ  # nor one that comes back from under our mirror
+
+
+def test_a_main_chat_route_saved_beside_a_retained_tier_starts_on_default_and_a_chosen_default_stays(
+    isolated_runtime, monkeypatch,  # noqa: F811
+):
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+
+    chat, chat_tier = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
+    _pair("fast")
+    monkeypatch.setenv(chat, SUB_MAIN)  # the composer alone saves the chat's route: its variable is never read
+    assert (config.load_settings()[chat], config.load_settings()[chat_tier]) == ("", "")
+    # A route the chat takes now lands on Default, as its owner saw it: the kept old tier never stamps it.
+    _owner_update_settings(lambda live: {**live, chat: OTHER_MODEL}, authored_keys=(chat,))
+    assert (_on_disk()[GLOBAL], _on_disk()[chat_tier]) == ("fast", "")
+    assert config.load_settings()[chat_tier] == ""
+    # A chat on its route before the retirement keeps the old tier until its owner chooses Default, which stays.
+    _pair("fast", **{chat: OTHER_MODEL})
+    assert config.load_settings()[chat_tier] == "fast"
+    _owner_update_settings(lambda live: {**live, chat_tier: ""}, authored_keys=(chat_tier,))
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})  # a later write of another key
+    assert (_on_disk()[GLOBAL], _on_disk()[chat_tier]) == ("fast", "")
+    assert config.load_settings()[chat_tier] == ""
+
+
+def test_explicit_main_chat_default_is_not_refilled_when_a_real_role_map_and_old_tier_coexist(isolated_runtime):  # noqa: F811
+    from ouroboros.gateway.owner_effort import write_main_chat_processing
+
+    chat, chat_tier = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
+    _pair("fast", **{chat: OTHER_MODEL, ROLES: '{"main": "standard"}'})
+    assert write_main_chat_processing(None, "") == ("fast", "")
+    assert GLOBAL not in _on_disk() and _on_disk()[chat_tier] == ""
+    assert config.load_settings()[chat_tier] == ""
+
+
+@pytest.mark.parametrize("saved_map", [False, True])
+def test_a_torn_watermark_refuses_only_a_role_map_choice_losing_the_rooms_old_tier(isolated_runtime, saved_map):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+    from ouroboros.settings_integrity import SettingsPublicationRefused
+
+    _pair("fast", **({ROLES: '{"main": "standard"}'} if saved_map else {}))
+    watermark = config.DATA_DIR / "state" / "migrations.json"
+    watermark.parent.mkdir(parents=True, exist_ok=True)
+    watermark.write_text("{torn", encoding="utf-8")  # the rooms' copy of the old tier cannot be recorded
+    chosen = {}  # drop the old tier on all roles: the owner's to do once the rooms' seed is safe
+
+    def choose():
+        _owner_update_settings(lambda live: {**live, ROLES: json.dumps(chosen)}, authored_keys=(ROLES,),
+                               allow_safety_lowering=True)
+
+    before = config.SETTINGS_PATH.read_bytes()
+    with pytest.raises(SettingsPublicationRefused) as refused:
+        choose()
+    assert refused.value.cause == "room_tier_unrecorded" and config.SETTINGS_PATH.read_bytes() == before
+    assert not str(refused.value).lower().startswith("not saved"), "the client says it once, before these words"
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})  # a write keeping the old tier lands
+    assert (_on_disk()[GLOBAL], _on_disk()["OUROBOROS_MAX_WORKERS"], ROLES in _on_disk()) == ("fast", 3, saved_map)
+    watermark.write_text("{}", encoding="utf-8")  # repaired: the choice lands, and nothing puts the old tier back
+    choose()
+    assert GLOBAL not in _on_disk() and json.loads(_on_disk()[ROLES]) == chosen
+    assert _tiers(config.load_settings(), ("main", "light", "safety")) == ("", "", "")
+
+
+@pytest.mark.parametrize("torn", [False, True])
+def test_an_incidental_write_never_authors_the_main_chats_tier(isolated_runtime, torn):  # noqa: F811
+    """A saved blank chat tier beside a saved map reads the old tier; a write about another key carries it (only a write
+    that decides the chat's tier chooses it), so with the rooms' watermark torn it still lands."""
+    from ouroboros.gateway.owner_settings import _owner_update_settings
+
+    chat, chat_tier = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
+    _pair("fast", **{ROLES: '{"main": "standard"}', chat: OTHER_MODEL, chat_tier: ""})
+    assert config.load_settings()[chat_tier] == "fast"
+    if torn:
+        watermark = config.DATA_DIR / "state" / "migrations.json"
+        watermark.parent.mkdir(parents=True, exist_ok=True)
+        watermark.write_text("{torn", encoding="utf-8")
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})
+    assert (_on_disk()["OUROBOROS_MAX_WORKERS"], _on_disk()[chat_tier]) == (3, "fast")
+    assert config.load_settings()[chat_tier] == "fast"
+    if torn:
+        assert _on_disk()[GLOBAL] == "fast"  # the rooms' old tier waits for the watermark
+
+
+@pytest.mark.parametrize("launch_light", [False, True], ids=["saved-light", "launch-light"])
+def test_a_role_map_token_follows_the_roles_a_retained_tier_fills(isolated_runtime, monkeypatch, launch_light):  # noqa: F811
+    """Clearing an independent Light elsewhere keeps the old tier but moves the map it reads: a token read before is
+    stale, and a write of another key leaves it fresh."""
+    from ouroboros.gateway.owner_settings import SettingsChangedElsewhere, _owner_update_settings, setting_tokens
+
+    light = "OUROBOROS_MODEL_LIGHT"
+    document = _pair("fast")
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    if launch_light:
+        document.pop(light)
+        monkeypatch.setenv(light, OTHER_MODEL)
+        config.SETTINGS_PATH.write_text(json.dumps(document), encoding="utf-8")
+    assert json.loads(config.load_settings()[ROLES]) == {"main": "standard", "light": "fast"}
+    token = setting_tokens(_on_disk(), [ROLES])[ROLES]
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MAX_WORKERS": 3})
+    assert setting_tokens(_on_disk(), [ROLES])[ROLES] == token
+    _owner_update_settings(lambda live: {**live, "OUROBOROS_MODEL_LIGHT": ""},
+                           authored_keys=("OUROBOROS_MODEL_LIGHT",), allow_safety_lowering=True)
+    assert _on_disk()[GLOBAL] == "fast" and ROLES not in _on_disk()
+    assert json.loads(config.load_settings()[ROLES]) == {"main": "standard"}
+    fresh = setting_tokens(_on_disk(), [ROLES])[ROLES]
+    assert fresh != token
+
+    def edit(live):
+        return {**live, ROLES: json.dumps({"main": "fast", "vision": "economy"})}
+
+    before = config.SETTINGS_PATH.read_bytes()
+    with pytest.raises(SettingsChangedElsewhere):
+        _owner_update_settings(edit, authored_keys=(ROLES,), if_unchanged={ROLES: token}, allow_safety_lowering=True)
+    assert config.SETTINGS_PATH.read_bytes() == before
+    _owner_update_settings(edit, authored_keys=(ROLES,), if_unchanged={ROLES: fresh}, allow_safety_lowering=True)
+    assert GLOBAL not in _on_disk() and json.loads(_on_disk()[ROLES]) == {"main": "fast", "vision": "economy"}
+
+
+def test_tier_guard_compares_coverage_before_and_after_an_explicit_unset(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros.gateway.owner_settings import _owner_write_settings
+    from ouroboros.safety_config import OWNER_COVERAGE_KEY, OWN_LIFE_COVERAGE_KEY, SupervisorOwnerRefusal
+
+    monkeypatch.setenv(OWNER_COVERAGE_KEY, "light")  # first save keeps the operator's level, not the fileless factory
+    monkeypatch.setenv(ROLES, '{"main": "standard"}')
+    assert not config.SETTINGS_PATH.exists()
+    _owner_write_settings({"OUROBOROS_MAX_WORKERS": 3})
+    assert OWNER_COVERAGE_KEY not in _on_disk() and _on_disk()[OWN_LIFE_COVERAGE_KEY] == "full"
+
+    document = _pair("fast", **{OWNER_COVERAGE_KEY: "full", OWN_LIFE_COVERAGE_KEY: "full"})
+    before = config.SETTINGS_PATH.read_bytes()
+    # The old guard gave BOTH sides the factory Light when the axis was named in unset.
+    with pytest.raises(SupervisorOwnerRefusal):
+        _owner_write_settings(document, unset=(OWNER_COVERAGE_KEY,))
+    assert config.SETTINGS_PATH.read_bytes() == before
+
+    # After removing the launch override, both the saved Full and the keyless existing document read Full.
+    monkeypatch.delenv(OWNER_COVERAGE_KEY)
+    _owner_write_settings(document, unset=(OWNER_COVERAGE_KEY,))
+    assert OWNER_COVERAGE_KEY not in _on_disk() and _on_disk()[GLOBAL] == "fast"
+
+
+def test_the_retired_notice_has_safety_follow_lights_own_launch_tier(isolated_runtime, monkeypatch):  # noqa: F811
+    document = _pair("fast", OUROBOROS_MODEL_LIGHT="")  # Light follows Main, Safety follows Light
+    monkeypatch.setenv(ROLES, '{"main": "standard", "light": "economy"}')
+    text = upgrade_notices.processing_preference_retired_notice(document, config.load_settings(), {})
+    assert _notice_links(text, "Vision", "Main", "Standard")
+    assert _notice_links(text, "Consciousness", "Main", "Standard")
+    assert _notice_links(text, "Safety", "Light", "Flex") and not _notice_links(text, "Safety", "Standard")
+
+
+def test_the_retired_notice_distinguishes_concrete_chat_default_from_following_main(isolated_runtime):  # noqa: F811
+    chat, tier = "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_MAIN_CHAT_PROCESSING"
+    document = _pair("fast", **{chat: OTHER_MODEL})
+    text = upgrade_notices.processing_preference_retired_notice(document, config.load_settings(), {})
+    assert _notice_links(text, "Main Chat", "Fast")
+    document = _pair("fast", **{chat: OTHER_MODEL, tier: ""})  # its own model on an explicit Default: not the old tier
+    text = upgrade_notices.processing_preference_retired_notice(document, config.load_settings(), {})
+    assert _notice_links(text, "Main Chat", "Default") and not _notice_links(text, "Main Chat", "Fast")
+
+
+def test_keeping_the_checker_beside_a_retained_tier_writes_no_role_map(isolated_runtime, monkeypatch):  # noqa: F811
+    from ouroboros import remote_recipients
+
+    document = _pair("fast")  # Safety follows Light, whose Fast is the old tier's
+    # Kept only where the pinned checker reads the tier it has now: the launch map is never frozen into the document.
+    for launch, kept in ((None, True), ('{"light": "standard"}', False),
+                         ('{"light": "standard", "safety": "standard"}', True)):
+        if launch is None:
+            monkeypatch.delenv(ROLES, raising=False)
+        else:
+            monkeypatch.setenv(ROLES, launch)
+        prepared = dict(document)
+        assert remote_recipients._keep_checker(prepared, remote_recipients._effective(document), set()) is kept, launch
+        assert ROLES not in prepared and prepared[GLOBAL] == "fast", launch
+
+
+def test_our_mirror_never_stands_in_for_a_checker_account_a_lower_write_drops(isolated_runtime):  # noqa: F811
+    from ouroboros.safety_config import SupervisorOwnerRefusal
+
+    _pair("fast", **{MODEL_ACCOUNTS_KEY: json.dumps({"safety": "acc-checker"})})
+    effective = config.load_settings()
+    config.apply_settings_to_env(effective)  # the server's projection mirrors the accounts map
+    before = config.SETTINGS_PATH.read_bytes()
+    with pytest.raises(SupervisorOwnerRefusal):  # judged as the document reads, never through our mirror
+        config.save_settings({key: value for key, value in effective.items() if key != MODEL_ACCOUNTS_KEY})
+    assert config.SETTINGS_PATH.read_bytes() == before
+
+
+def test_a_blank_launch_map_is_never_kept_as_an_empty_one_beneath_our_mirror(
+    isolated_runtime, monkeypatch,  # noqa: F811
+):
+    import os
+
+    from ouroboros import settings_integrity as si
+
+    config.SETTINGS_PATH.write_text(json.dumps({"OUROBOROS_MODEL": MAIN_MODEL}), encoding="utf-8")
+    monkeypatch.setenv(ROLES, "")
+    config.apply_settings_to_env(config.load_settings())
+    assert os.environ[ROLES] == "{}"  # our mirror of the map in force
+    assert si.operator_cap_inputs(os.environ)[ROLES] is None  # a blank launch names no map for a child to read
+    si.drop_projection(os.environ)
+    assert ROLES not in os.environ  # nor one that comes back from under our mirror
+
+
+def test_a_child_of_an_unprojected_process_reads_its_launch_map_beneath_the_document(
+    isolated_runtime, monkeypatch,  # noqa: F811
+):
+    from ouroboros import settings_integrity as si
+
+    launch_map = json.dumps({"main": "standard"})
+    document = _pair("fast")
+    monkeypatch.setenv(ROLES, launch_map)
+    for key in (si.PROJECTED_SETTINGS_ENV, si.PROJECTED_PROPOSALS_ENV):
+        monkeypatch.delenv(key, raising=False)  # no projection record tells a child our values from launch inputs
+    child = config.runtime_environ()
+    assert child[ROLES] == launch_map  # never the live map, which would stand there as a launch input
+    with si.settings_read_environ(child):
+        assert _tiers(config.load_settings()) == ("standard", "fast", "standard")
+    config.SETTINGS_PATH.write_text(json.dumps({k: v for k, v in document.items() if k != GLOBAL}), encoding="utf-8")
+    with si.settings_read_environ(child):  # an old tier the document retires later is gone for the child too
+        assert _tiers(config.load_settings(), ("main", "light")) == ("standard", "")

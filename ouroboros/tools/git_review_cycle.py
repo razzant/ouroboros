@@ -490,27 +490,26 @@ def _stage_candidate_for_review(
 
 
 def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only: bool) -> tuple:
-    """Bind receptive custody over frozen bytes; managed/read-only calls stay synchronous."""
+    """Bind fresh waits to a frozen checkout, and rejoining waits to their original readers."""
     from ouroboros import review_pause
     from ouroboros.review_wave import producers_reading
     from ouroboros.tools.review_subject import gate_reading_checkout
 
     binding = (None if review_only or _git()._authorized_managed_update_resolver(ctx)
                else review_pause.receptive_binding(ctx, state=getattr(ctx, "_review_wait_selection", None)))
-    if binding is not None and getattr(ctx, "_review_reconcile_only", False):
-        with review_pause.receptive_author(binding):
-            binding = review_pause.rejoin_binding(ctx, str(getattr(ctx, "_current_review_record_id", "") or
-                                                           getattr(ctx._pending_review_attempt, "review_record_id", "")))
     subject, unfrozen = None, ""
+    rejoining = getattr(ctx, "_review_reconcile_only", False)
+    if binding is not None and rejoining:
+        binding, unfrozen = review_pause.recorded_rejoin_binding(ctx, binding)
     try:
-        subject = wave.enter_context(gate_reading_checkout(
-            ctx, retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""), receptive=binding is not None,
+        subject = None if unfrozen else wave.enter_context(gate_reading_checkout(
+            ctx, retry_key=str(getattr(ctx, "_current_review_retry_key", "") or ""), receptive=binding is not None and not rejoining,
             retain=lambda: producers_reading(str(getattr(ctx, "task_id", "") or ""), str(getattr(subject, "checkout", "") or ""))
             or ({"review_custody_pending": True} if _git()._review_custody_pending(ctx) else {})))
     except Exception as exc:
         unfrozen = (f"receptive_wait_unavailable: the reviewed subject could not be frozen ({type(exc).__name__}: "
                     f"{exc}); this wave kept the synchronous wait on the live index")
-    wave.enter_context(review_pause.receptive_author(binding if subject is not None else None))
+    wave.enter_context(review_pause.receptive_author(binding if not unfrozen and (subject is not None or rejoining) else None))
     return subject, unfrozen
 
 
@@ -536,6 +535,7 @@ def _reset_commit_review_state(ctx, frames=None, stage_working_files=False):
     ctx._last_review_slot_executions = {}
     ctx._review_custody_lost = False
     ctx._current_review_attempt_number = None
+    ctx._review_continuation_seats = frozenset()  # only the successor operations explicitly chosen in this call
     ctx._collect_commit_source = ctx._review_collected_peer = None  # the reference or exact peer this call collects
     ctx._review_moved_peer = False
     ctx._author_commit_source = ctx._author_commit_scope = None  # the reference's reviewed subject (``author_scope``)

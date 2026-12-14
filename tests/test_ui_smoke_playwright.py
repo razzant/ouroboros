@@ -1095,8 +1095,7 @@ def test_ui_smoke_collapsed_activity_line_named_vs_unnamed(
                 assert "Doing things without a name" in unnamed.locator('[data-live-title]').text_content()
                 assert unnamed_activity.text_content().strip() == ""
                 assert not unnamed_activity.is_visible()
-                bands = page.evaluate(
-                    """() => Object.fromEntries(['named-act', 'unnamed-act', 'running-act'].map(id => {
+                measure_bands = """() => Object.fromEntries(['named-act', 'unnamed-act', 'running-act'].map(id => {
                         const card = document.querySelector(`.chat-live-card[data-task-id="${id}"]`);
                         const facts = selector => {
                             const node = card.querySelector(selector);
@@ -1115,7 +1114,7 @@ def test_ui_smoke_collapsed_activity_line_named_vs_unnamed(
                             reviews: card.querySelector('[data-live-review-summary]')?.textContent || '',
                         }];
                     }))"""
-                )
+                bands = page.evaluate(measure_bands)
                 assert bands["named-act"]["finished"] is True, bands
                 assert bands["unnamed-act"]["finished"] is False, bands
                 assert bands["running-act"]["finished"] is False, bands
@@ -1150,7 +1149,16 @@ def test_ui_smoke_collapsed_activity_line_named_vs_unnamed(
                 assert fold["display"] == "none", fold
                 running_height = running.evaluate("el => el.getBoundingClientRect().height")
                 assert fold["height"] <= running_height - 20, (fold, running_height)
-                assert all(bands[task_id]["meta"]["lines"] >= 0.9 for task_id in bands), bands
+                # An empty telemetry slot takes no space. Its first reported count must open a readable line.
+                assert bands["running-act"]["meta"]["display"] == "none", bands
+                assert bands["running-act"]["meta"]["height"] == 0, bands
+                _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {
+                    "type": "task_metrics_event", "task_id": "running-act", "tool_calls": 2,
+                    "ts": "2026-07-29T10:00:03+00:00",
+                }})
+                running.locator("[data-live-meta]").get_by_text("2 tool calls", exact=True).wait_for(state="visible")
+                populated = page.evaluate(measure_bands)
+                assert all(card["meta"]["lines"] >= 0.9 for card in populated.values()), populated
                 button_height = "el => el.getBoundingClientRect().height"
                 before_reviews = running.locator(":scope > [data-live-summary-button]").evaluate(button_height)
                 # Acceptance arrives through task-detail logs.

@@ -31,6 +31,12 @@ from ouroboros import store_bindings, store_checkpoint, store_connections, store
 from ouroboros.store_connections import (  # noqa: F401 -- store facade, including pool diagnostics
     StoreBusy, StoreError, _CONNECTION_GUARD, _CONNECTION_POOLS, _close_cached, close_connections,
     close_connections_under, drained_connections_under, thread_read_connections,
+    _Inode, _INODES, _inode_access, release_inode as _return,
+)
+from ouroboros.store_access import (
+    _ADMISSION_NO_WAIT as _ADMISSION_NO_WAIT, _WAIT_BUDGET as _WAIT_BUDGET, _PUBLISHED_ONLY,
+    acquisition_budget as acquisition_budget, admission_acquisition as admission_acquisition, bounded_wait,
+    physical_acquisition as physical_acquisition, published_transactions as published_transactions,
 )
 from ouroboros.swarm_rollup import retain_swarm_basis
 
@@ -110,50 +116,20 @@ class StoreLost(StoreError):
     """The store is missing beside its completed stamp, or unreadable; never replaced silently."""
 
 
-_WAIT_BUDGET = contextvars.ContextVar("current_store_wait_budget", default=None)
-_ADMISSION_NO_WAIT = contextvars.ContextVar("current_store_admission_no_wait", default=False)
+class StoreOpenUnavailable(sqlite3.OperationalError):
+    """The file could not be inspected at native open, independent of SQLite's locks and bytes."""
 
 
-@contextlib.contextmanager
-def acquisition_budget(seconds: float):
-    """Narrow nested store acquisitions; zero makes an interlocked probe nonblocking."""
-    prior = _WAIT_BUDGET.get()
-    token = _WAIT_BUDGET.set(min(prior, seconds) if prior is not None else seconds)
-    try:
-        yield
-    finally:
-        _WAIT_BUDGET.reset(token)
+def acquisition_deadline(wait_sec: float) -> float:
+    """One monotonic allowance for an open and its dependent waits; zero never waits."""
+    seconds = bounded_wait(wait_sec)
+    return time.monotonic() + seconds if seconds > 0 else 0.0
 
 
-def bounded_wait(wait_sec: float) -> float:
-    """The wait one acquisition may spend: none under ``admission_acquisition``, else narrowed by ``acquisition_budget``."""
-    if _ADMISSION_NO_WAIT.get():
-        return 0.0
-    budget = _WAIT_BUDGET.get()
-    return wait_sec if budget is None else min(wait_sec, budget)
-
-
-@contextlib.contextmanager
-def admission_acquisition():
-    """Probe/claim without waiting; this temporary guard is not the body's IO policy."""
-    token = _ADMISSION_NO_WAIT.set(True)
-    try:
-        yield
-    finally:
-        _ADMISSION_NO_WAIT.reset(token)
-
-
-@contextlib.contextmanager
-def physical_acquisition():
-    """At accepted handoff, copy only the caller's physical budget into its body.
-
-    Other ContextVars and explicit acquisition_budget scopes remain unchanged;
-    a nested physical start must acquire its own fresh admission guard."""
-    token = _ADMISSION_NO_WAIT.set(False)
-    try:
-        yield
-    finally:
-        _ADMISSION_NO_WAIT.reset(token)
+def narrow_busy_timeout(conn: sqlite3.Connection, wait_sec: float) -> None:
+    """A caller's enclosing clock may shorten, never refill, the handle's current allowance."""
+    current = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout = {min(current, max(0, int(wait_sec * 1000)))}")
 
 
 _PROCESS_LOCKS: Dict[str, threading.RLock] = {}
@@ -174,71 +150,7 @@ def file_identity(path: pathlib.Path) -> Optional[tuple]:
     return info.st_ino, info.st_dev
 
 
-class _Inode:
-    """One file's open uses in this process: SQLite connections from ``connect`` and raw readers,
-    with the unbuffered handles the readers opened (``files[0]`` serves every read)."""
-
-    __slots__ = ("conns", "readers", "files")
-
-    def __init__(self) -> None:
-        self.conns, self.readers, self.files = 0, 0, []
-
-
-_INODES: Dict[Tuple[int, int], _Inode] = {}
 _TIERS: Dict[tuple, Optional[str]] = {}  # (path, identity) -> its header's tier; a retier in place sets None: read each time
-# Reentrant: cyclic GC can return a borrow inside the collecting thread's guarded section.
-_INODE_GUARD = threading.Condition(threading.RLock())
-_INODE_LOCAL = threading.local()
-_INODE_CLOSING: set = set()
-
-
-@contextlib.contextmanager
-def _inode_access() -> Iterator[None]:
-    """A finalizer can detach handles here, but only the outermost access may close them."""
-    if hasattr(_INODE_LOCAL, "closes"):
-        with _INODE_GUARD:
-            yield
-        return
-    _INODE_LOCAL.closes = closes = []
-    try:
-        with _INODE_GUARD:
-            yield
-    finally:
-        failure = None
-        try:
-            while closes:
-                key, entry, files = closes.pop()
-                for handle in files:
-                    try:
-                        handle.close()
-                    except OSError:
-                        pass  # FileIO invalidates the descriptor even when close reports an OS error.
-                    except BaseException as exc:
-                        failure = exc  # unwind the reservations even if disposal was interrupted
-                remaining = [handle for handle in files if not handle.closed]
-                with _INODE_GUARD:
-                    _INODE_CLOSING.remove(key)
-                    if remaining:
-                        entry.files.extend(remaining)
-                    else:
-                        _settle(key, entry)
-                    _INODE_GUARD.notify_all()
-            if failure is not None:
-                raise failure
-        finally:
-            del _INODE_LOCAL.closes
-
-
-def _settle(key: Tuple[int, int], entry: _Inode) -> None:
-    """Detach under the guard; exclude same-inode connections until the physical close ends."""
-    if entry.conns or entry.readers or key in _INODE_CLOSING:
-        return
-    if entry.files:
-        _INODE_CLOSING.add(key)
-        _INODE_LOCAL.closes.append((key, entry, entry.files))
-        entry.files = []
-    else:
-        _INODES.pop(key, None)
 
 
 def _borrow(path: Any, dir_fd: Optional[int] = None) -> Tuple[Tuple[int, int], int]:
@@ -268,14 +180,6 @@ def _borrow(path: Any, dir_fd: Optional[int] = None) -> Tuple[Tuple[int, int], i
         return key, entry.files[0].fileno()
 
 
-def _return(key: Tuple[int, int]) -> None:
-    with _inode_access():
-        entry = _INODES.get(key)
-        if entry is not None:
-            entry.readers -= 1
-            _settle(key, entry)
-
-
 def _identity_key(info: os.stat_result) -> Tuple[int, int]:
     return info.st_dev, info.st_ino
 
@@ -297,31 +201,62 @@ class _StoreConnection(sqlite3.Connection):
         super().close()  # a close that raises leaves the connection counted: its lock may still be held
         key, self._store_key = self._store_key, None
         if key is not None:
-            with _inode_access():
-                entry = _INODES.get(key)
-                if entry is not None:
-                    entry.conns -= 1
-                    _settle(key, entry)
+            _return(key, sqlite=True)
 
 
-def counted_connect(target: str, path: Any, **kwargs: Any) -> sqlite3.Connection:
-    """``sqlite3.connect`` counted on PATH's inode before any statement can take a lock (``_borrow``)."""
-    conn = sqlite3.connect(target, factory=_StoreConnection, **kwargs)
+def counted_connect(target: str, path: Any, *, _deadline: Optional[float] = None,
+                    **kwargs: Any) -> sqlite3.Connection:
+    """Reserve before opening on POSIX, or before SQL when the open creates the inode.
+    The same deadline narrows SQLite's busy handler; an explicit zero VFS timeout stays zero."""
+    native_wait = max(0.0, kwargs.get("timeout", 5.0))
+    deadline = acquisition_deadline(native_wait) if _deadline is None else _deadline
+    key = None
     if os.name != "nt":
-        try:
-            key = _identity_key(os.stat(path))
-            with _inode_access():
-                entry = _INODES.setdefault(key, _Inode())
-                if key in _INODE_CLOSING:
-                    exc = sqlite3.OperationalError("database is locked: a raw descriptor is closing")
-                    exc.rollback_confirmed = True  # no statement ran on this connection
-                    raise exc
-                entry.conns += 1
-                conn._store_key = key
-        except (OSError, sqlite3.OperationalError):
-            conn.close()
-            raise
-    return conn
+        identity = _opening_identity(path)
+        key = identity[::-1] if identity is not None else None
+        if key is not None:
+            store_connections.reserve_sqlite_inode(key, deadline)
+    try:
+        kwargs["timeout"] = min(native_wait, store_connections.remaining_wait(deadline))
+        conn = sqlite3.connect(target, factory=_StoreConnection, **kwargs)
+    except BaseException:
+        if key is not None:
+            _return(key, sqlite=True)
+        raise
+    conn._store_key = key  # a failed native close must leave its reservation counted
+    try:
+        if os.name != "nt":
+            opened = _open_identity(path, expected=key)
+            if key is None:
+                store_connections.reserve_sqlite_inode(opened, deadline)
+                conn._store_key = opened
+                _open_identity(path, expected=opened)  # the name may have changed during that wait
+        ms = int(min(native_wait, store_connections.remaining_wait(deadline)) * 1000)
+        if ms != int(kwargs["timeout"] * 1000):
+            conn.execute(f"PRAGMA busy_timeout = {ms}")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _open_identity(path: Any, *, expected: Optional[tuple]) -> tuple:
+    """A missing or replaced name after native open is contention, before any SQL ran."""
+    identity = _opening_identity(path)
+    key = identity[::-1] if identity is not None else None
+    if key is None or (expected is not None and key != expected):
+        exc = sqlite3.OperationalError("database is locked: file identity changed during open")
+        exc.rollback_confirmed = True
+        raise exc
+    return key
+
+
+def _opening_identity(path: Any) -> Optional[tuple]:
+    try:
+        return file_identity(path)  # only ENOENT can be a new file, not ENOTDIR or another fault
+    except OSError as exc:
+        name = errno.errorcode.get(exc.errno, str(exc.errno))
+        raise StoreOpenUnavailable(f"cannot inspect SQLite file ({name}): {path}") from exc
 
 
 def _read_header(path: pathlib.Path, dir_fd: Optional[int] = None) -> bytes:
@@ -632,31 +567,19 @@ def _journal_mode(path: pathlib.Path, tier: str) -> str:
     return "WAL" if (fixed and tier == TIER_ENFORCED and _filesystem_type(path) in _LOCAL_FILESYSTEMS) else "PERSIST"
 
 
-def _set_journal_mode(conn: sqlite3.Connection, mode: str, wait_sec: float) -> str:
-    """``PRAGMA journal_mode``; a switch INTO WAL (a boot owner's choice: ``store_journal``) waits out
-    contention within ``wait_sec`` in all. Turning a rollback-journal file into WAL takes the write lock
-    from inside a read transaction, where SQLite skips the busy handler (two converters would deadlock),
-    so a connection writing then would fail it at once. A retry's busy handler gets only the time left,
-    and the open's own busy timeout (``wait_sec``) comes back afterwards. Leaving WAL is never retried:
-    every other open WAL connection keeps its shared lock for its life, so waiting would only delay the
-    same refusal."""
-    budget = max(0.0, wait_sec) if mode.upper() == "WAL" else 0.0
-    deadline, bounded = time.monotonic() + budget, False
+def _set_journal_mode(conn: sqlite3.Connection, mode: str, deadline: float) -> str:
+    """Retry a switch into WAL within the open's allowance: SQLite may skip its busy handler
+    on the read-to-write upgrade. Leaving WAL is not retried: other handles hold it for life."""
     while True:
+        store_connections.set_busy_timeout(conn, deadline)
         try:
-            actual = conn.execute(f"PRAGMA journal_mode = {mode}").fetchone()[0]
-            break
+            return conn.execute(f"PRAGMA journal_mode = {mode}").fetchone()[0]
         except sqlite3.OperationalError as exc:
-            if not busy(exc) or (left := deadline - time.monotonic()) <= 0:
+            if mode.upper() != "WAL" or not busy(exc) or (left := deadline - time.monotonic()) <= 0:
                 raise
             time.sleep(min(0.01, left))
-            if (left := deadline - time.monotonic()) <= 0:
+            if time.monotonic() >= deadline:
                 raise
-            conn.execute(f"PRAGMA busy_timeout = {max(1, int(left * 1000))}")
-            bounded = True
-    if bounded:
-        conn.execute(f"PRAGMA busy_timeout = {int(budget * 1000)}")
-    return actual
 
 
 def _kept_journal(conn: sqlite3.Connection, path: pathlib.Path, tier: str) -> str:
@@ -674,29 +597,35 @@ def _kept_journal(conn: sqlite3.Connection, path: pathlib.Path, tier: str) -> st
 
 
 def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: float = 0.0,
-            shared: bool = False, journal_mode: Optional[str] = None) -> sqlite3.Connection:
+            shared: bool = False, journal_mode: Optional[str] = None, _deadline: Optional[float] = None) -> sqlite3.Connection:
     """A connection with the tier's lock protocol (``sqlite3.Error`` is the caller's to type);
-    ``wait_sec`` is SQLite's busy wait on the enforced tier (the name tier's one lock is the
-    name protocol the caller holds). Pragmas are set once here. ``shared`` allows the store
+    ``wait_sec`` bounds inode acquisition and SQLite's busy wait on the enforced tier (the name
+    protocol keeps SQLite's wait zero). Pragmas are set once here. ``shared`` allows the store
     owner to close an idle cached connection from the export/fork thread. Only ``create`` (a private
     build) or a lifecycle owner's ``journal_mode`` chooses WAL versus rollback, else ``_kept_journal``;
     an empty one leaves the journal alone for the checkpoint/handoff owner."""
     query = "mode=rwc" if create else "mode=rw"
     if tier == TIER_NAME:
         query += "&vfs=" + ("win32-none" if os.name == "nt" else "unix-none")
+    deadline = acquisition_deadline(wait_sec) if _deadline is None else _deadline
+    sql_deadline = deadline if tier == TIER_ENFORCED else 0.0
     conn = counted_connect(f"{path.absolute().as_uri()}?{query}", path, uri=True, isolation_level=None,
-                           timeout=max(0.0, wait_sec) if tier == TIER_ENFORCED else 0.0, check_same_thread=not shared)
+                           timeout=store_connections.remaining_wait(sql_deadline), check_same_thread=not shared,
+                           _deadline=deadline)
     conn.row_factory = sqlite3.Row
     conn._store_kind = store_timing.kind_of(path)
     try:
         conn.execute("PRAGMA synchronous = FULL")
         if journal_mode is None:
+            store_connections.set_busy_timeout(conn, sql_deadline)
             journal_mode = _journal_mode(path, tier) if create else _kept_journal(conn, path, tier)
         if journal_mode:
-            actual = _set_journal_mode(conn, journal_mode, wait_sec if tier == TIER_ENFORCED else 0.0)
+            actual = _set_journal_mode(conn, journal_mode, sql_deadline)
             if actual != journal_mode.lower():
                 raise sqlite3.OperationalError(f"store journal mode {actual}, expected {journal_mode}")
+        store_connections.set_busy_timeout(conn, sql_deadline)
         store_checkpoint.limit(conn, path)  # the kept journal size; on a store its job passes, the inline ceiling
+        store_connections.set_busy_timeout(conn, sql_deadline)
     except BaseException as exc:
         exc.rollback_confirmed = not conn.in_transaction
         conn.close()
@@ -707,14 +636,16 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
 
 @contextlib.contextmanager
 def connection(path: pathlib.Path, tier: str, *, wait_sec: float = 0.0, identity: Optional[tuple] = None,
-               opener: Optional[Callable[..., sqlite3.Connection]] = None) -> Iterator[sqlite3.Connection]:
+               opener: Optional[Callable[..., sqlite3.Connection]] = None, _deadline: Optional[float] = None) -> Iterator[sqlite3.Connection]:
     """Lease this thread's connection; no transaction survives return. A nested lease opens an
     independent connection, never commits or rolls back its caller. A changed file identity or tier
     invalidates idle handles. Name-tier callers keep their lock throughout."""
     path = pathlib.Path(os.path.abspath(path))
+    wait_sec = bounded_wait(wait_sec)
     timeout_ms = max(0, int(wait_sec * 1000)) if tier == TIER_ENFORCED else 0
-    with store_connections.lease(path, tier, opener=opener or connect, wait_sec=wait_sec, timeout_ms=timeout_ms,
-                                 identity=file_identity(path) if identity is None else identity) as conn:
+    deadline = acquisition_deadline(wait_sec) if _deadline is None else _deadline
+    with store_connections.lease(path, tier, opener=opener or connect, deadline=deadline, timeout_ms=timeout_ms,
+                                 identity=_opening_identity(path) if identity is None else identity) as conn:
         yield conn
 
 
@@ -830,39 +761,23 @@ def _delete_journal(conn: sqlite3.Connection, *, keep_wal: bool = False) -> None
         raise StoreBusy("store journal still in use at handoff", reason="contention")
 
 
-def _before_fork() -> None:
-    # Fork callers are outside store transactions. Drain other threads before copying
-    # SQLite's native mutexes; the child must never inherit a reusable connection.
-    store_connections.before_fork()
-    _INODE_GUARD.acquire()
-    while _INODE_CLOSING:
-        _INODE_GUARD.wait()  # FileIO can detach its fd before the close syscall ends.
-
-
-def _after_fork_parent() -> None:
-    _INODE_GUARD.release()
-    store_connections.after_fork_parent()
-
-
 def _after_fork_child() -> None:
-    global _INODE_GUARD, _CONNECTION_GUARD, _PROCESS_LOCKS_GUARD, _IMPORTING_GUARD
-    for entry in _INODES.values():
-        for handle in entry.files:
-            handle.close()
-    _INODES.clear()
+    global _CONNECTION_GUARD, _PROCESS_LOCKS_GUARD, _IMPORTING_GUARD
+    _CONNECTION_GUARD = store_connections.after_fork_child()
     _PROCESS_LOCKS.clear()
     store_empty.forget()
-    _INODE_GUARD = threading.Condition(threading.RLock())
-    _CONNECTION_GUARD = store_connections.after_fork_child()
     _PROCESS_LOCKS_GUARD = threading.Lock()
     _IMPORTING_GUARD = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(before=_before_fork, after_in_parent=_after_fork_parent, after_in_child=_after_fork_child)
+    os.register_at_fork(before=store_connections.before_fork, after_in_parent=store_connections.after_fork_parent,
+                        after_in_child=_after_fork_child)
 
 
 def busy(exc: BaseException) -> bool:
+    if isinstance(exc, StoreOpenUnavailable):
+        return False  # a path can contain 'locked', which is not a kernel contention fact
     code = getattr(exc, "sqlite_errorcode", None)
     return code in {5, 6} or "locked" in str(exc).lower()
 
@@ -1053,6 +968,19 @@ def _typed(exc: sqlite3.Error) -> StoreError:
     return StoreError(f"current store unavailable: {exc}")
 
 
+_NAME_LOCK_REFUSAL = contextvars.ContextVar("store_name_lock_refusal", default=None)
+
+
+@contextlib.contextmanager
+def observe_name_lock_refusals(observe: Callable[[StoreBusy], Any]) -> Iterator[None]:
+    """Observe actual name-lock refusals in this scope before readers mask or rewrap them."""
+    token = _NAME_LOCK_REFUSAL.set(observe)
+    try:
+        yield
+    finally:
+        _NAME_LOCK_REFUSAL.reset(token)
+
+
 @contextlib.contextmanager
 def name_lock(root: Any, filename: str, *, timeout_sec: float, stale_sec: float = 90.0) -> Iterator[None]:
     """The owner-aware name lock under ``state/`` (the name tier's one lock, the import lock)."""
@@ -1064,8 +992,11 @@ def name_lock(root: Any, filename: str, *, timeout_sec: float, stale_sec: float 
     fd = acquire_exclusive_file_lock(path, timeout_sec=timeout_sec, stale_sec=stale_sec,
                                      owner_aware_stale=True, outcome=outcome)
     if fd is None:
-        error = StoreBusy(f"current store lock unavailable: {path}", reason=outcome.get("reason", "unknown"))
+        error = StoreBusy(f"current store lock unavailable: {path}", reason=outcome.get("reason", "unknown"), lock_name=filename)
         error.rollback_confirmed = True  # No connection/transaction opened behind this name lock.
+        if (observe := _NAME_LOCK_REFUSAL.get()) is not None:
+            with contextlib.suppress(Exception):  # a diagnostic must not replace the refusal
+                observe(error)
         raise error
     try:
         yield
@@ -1160,7 +1091,7 @@ def holds_facts(root: pathlib.Path) -> bool:
     return _holds(root)
 
 
-def _absent(root: pathlib.Path, *, write: bool, service: bool) -> bool:
+def _absent(root: pathlib.Path, *, write: bool, service: bool, published_only: bool) -> bool:
     """The typed answer for an absent store; a first-touch import when a public WRITE asks for
     one and nothing forbids it (the window, a nested open); ``True`` when a READ may answer
     empty because ROOT holds no facts to import (a read never imports: a root with facts is
@@ -1171,7 +1102,7 @@ def _absent(root: pathlib.Path, *, write: bool, service: bool) -> bool:
     if retired is not None:
         raise StoreRetired(f"current store retired by an export as {retired.name}: the files are the authority")
     entered = getattr(_FIRST_TOUCH, "roots", None) or set()
-    if _in_window(root) or str(root) in entered or (write and service):
+    if _in_window(root) or str(root) in entered or (write and (service or published_only)):
         raise StoreMigrating(f"current store not published yet: {store_path(root)}")
     if not write:
         if holds_facts(root):
@@ -1196,19 +1127,17 @@ def _absent(root: pathlib.Path, *, write: bool, service: bool) -> bool:
 
 @contextlib.contextmanager
 def open_store(root: Any, *, write: bool, wait_sec: float = STORE_WAIT_SEC, service: bool = False,
-               barrier: bool = False) -> Iterator["Txn"]:
+               barrier: bool = False, published_only: bool = False) -> Iterator["Txn"]:
     """One transaction on the published store: ``StoreMigrating`` while the lifespan imports or
     for a read of a never-imported root that holds facts (a read never imports; a root without
     facts, or one that does not exist, reads empty and creates nothing), a first-touch import
     when a public write reaches a never-imported root (a nested drive's first row), ``StoreLost``
     for a missing store beside its completed stamp, ``StoreRetired`` for one an export set aside
     (the files are the authority until the next import), ``StoreBusy`` on contention;
-    ``mode=rw``, never creating here.
-
-    The one write gate: a public write (``write`` without ``service``) refuses ``StoreMigrating``
-    while ROOT is in the import window and ``StoreRetired`` inside the transaction when the phase
-    is not PUBLISHED. ``service`` is the importer's, the exporter's and the seam's mode (also the
-    import owner thread's, ``service_thread``): their transactions pass both checks. A ``barrier``
+    ``mode=rw``, never creating here. Public writes refuse ``StoreMigrating`` in the import window and ``StoreRetired`` outside
+    the published phase; service writers bypass both. ``published_only`` (explicit or scoped by
+    ``published_transactions``) applies the phase gate to reads too, without preparing a handoff
+    or importing an absent store. A ``barrier``
     holds the write lock and the gate without writing (the evidence packer's phase gate) and ends
     in ROLLBACK, so its release never waits for readers to drain as a COMMIT would."""
     from ouroboros.install_identity import check_store_root
@@ -1216,10 +1145,12 @@ def open_store(root: Any, *, write: bool, wait_sec: float = STORE_WAIT_SEC, serv
     wait_sec = bounded_wait(wait_sec)
     root = pathlib.Path(root)
     service = service or bool(getattr(_SERVICE, "active", False))
-    if write and not service and _in_window(root):
+    published_only = published_only or _PUBLISHED_ONLY.get()
+    if (published_only or write and not service) and _in_window(root):
         raise StoreMigrating(f"current store not published yet: the import of {root} runs")
     state, tier = probe(root)
-    if state == "absent" and ((not write and not root.is_dir()) or _absent(root, write=write, service=service)):
+    if state == "absent" and ((not write and not root.is_dir()) or
+                              _absent(root, write=write, service=service, published_only=published_only)):
         with store_empty.empty_store(_SCHEMA) as conn, transaction(conn, write=False):
             yield Txn(conn, root)
         return
@@ -1228,20 +1159,25 @@ def open_store(root: Any, *, write: bool, wait_sec: float = STORE_WAIT_SEC, serv
         if state == "absent":
             raise StoreMigrating(f"current store not published yet: {store_path(root)}")
     with contextlib.ExitStack() as stack:
+        deadline = None
         if tier == TIER_NAME:
+            deadline = acquisition_deadline(wait_sec)
             stack.enter_context(name_lock(root, LOCK_NAME, timeout_sec=wait_sec))
         try:
-            conn = stack.enter_context(connection(store_path(root), tier, wait_sec=wait_sec))
+            conn = stack.enter_context(connection(store_path(root), tier, wait_sec=wait_sec, _deadline=deadline))
         except sqlite3.Error as exc:
             raise _typed(exc) from exc
         handoff = seam = completed = False
         try:
             changes = conn.total_changes
-            with transaction(conn, write=write, finish=(lambda: conn.execute("ROLLBACK")) if barrier else None):
+            with transaction(conn, write=write, finish=(lambda: conn.execute("ROLLBACK")) if barrier else None,
+                             commit_wait_sec=wait_sec if tier == TIER_ENFORCED and not barrier else None):
                 txn = Txn(conn, root)
                 phase = txn.phase()
-                handoff = seam = phase != PUBLISHED
-                if write and not service and handoff:
+                handoff = seam = phase != PUBLISHED and not published_only
+                if published_only and _in_window(root):
+                    raise StoreMigrating(f"current store not published yet: the import of {root} runs")
+                if (published_only or write and not service) and phase != PUBLISHED:
                     raise StoreRetired(f"current store phase is {phase}: the files are the authority")
                 yield txn
                 if barrier and conn.total_changes != changes:

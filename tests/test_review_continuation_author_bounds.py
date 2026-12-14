@@ -150,7 +150,7 @@ def test_a_continued_session_seat_rides_its_subscription_at_a_spent_budget(data_
                                  slot_id="second", retry_state={})
     with ua.usage_scope(_root_scope(data_root, "payer")):
         try:
-            _continuation_ended(invocation, None, {"prompt": "continue"}, "gpt-6.2-astra")
+            _continuation_ended(invocation, None)
             send = None
         except ReviewRouteUnavailable as refused:
             send = refused.code
@@ -662,7 +662,7 @@ def test_concurrent_first_send_handoff_is_serialized_by_actor_decision_lock(tmp_
 
     def racer():
         try:
-            continuation_send_admitted(invocation, None, {"prompt": "continue"}, "fixture", root)
+            continuation_send_admitted(invocation, None, root)
             with lock:
                 outcomes.append("admitted")
         except ReviewRouteUnavailable as exc:

@@ -460,8 +460,8 @@ RETIRED_SETTING_KEYS: tuple[str, ...] = (
     # pool-capacity WP5: delegate_wait is a sleep on runs (the body observes them); no window holds a slot.
     "OUROBOROS_DELEGATE_WAIT_SEC", "OUROBOROS_DELEGATE_WAIT_MAX_SEC",
     "OUROBOROS_MODEL_SLOT_MAX_WAIT_SEC",  # owner 13 Nov: a send waits in the install's own queue with no clock of its own
-    # Retired global processing tier (owner 8 Dec 2026): Main's tier is the root for following roles; valid values
-    # migrate on read into OUROBOROS_MODEL_PROCESSING_PREFERENCES (model_slots.migrate_retired_processing_preference).
+    # Retired global processing tier (owner 8 Dec 2026): Main's tier is the root for following roles; a valid value
+    # fills only the per-role tiers the role map leaves blank (model_slots.migrate_retired_processing_preference).
     "OUROBOROS_PROCESSING_PREFERENCE",
 )
 

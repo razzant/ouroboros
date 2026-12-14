@@ -206,7 +206,7 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
         owner, rw.assistant("Saved commands:\n\n```sh\nprintf 'evidence saved'\n```", 2),
         rw.progress("controls-work", "Checking the archive evidence.", 3, suggested_name="Archive evidence review")]})
     complete_history(page, transport)
-    update_status = {"available": True, "local_changes": "absent",
+    update_status = {"available": True, "local_changes": "absent", "checked_at": "2026-11-05T12:00:00Z",
                      "current_version": "1", "latest_version": "2"}
     page.route("**/api/update/status", lambda route: route.fulfill(json=update_status))
     room_ui["backend"]["downloads"] = {owner["attachments"][0]["url"]: b"archive evidence"}
@@ -407,11 +407,12 @@ def test_shared_controls_material_and_real_actions(room_ui, theme, width):
     assert update.get_attribute('data-tone') is None
     assert page.locator('.update-notice-close').count() == 1 and not page.locator('.update-notice-close').is_visible()
     # ... and with nothing newer to announce there is no capsule at all.
-    update_status['available'] = False
+    # Only a newer completed check can retire the standing offer on a passive read.
+    update_status.update(available=False, latest_version="1", checked_at="2026-11-05T12:01:00Z")
     transport.send({'type': 'update_progress_changed'})
     page.wait_for_function("document.querySelector('#update-pill')?.hidden===true")
     assert not [t for t in page.locator('.toast').all_inner_texts() if 'update' in t.lower()], 'a confirmed success announces nothing'
-    update_status['available'] = True
+    update_status.update(available=True, latest_version="2", checked_at="2026-11-05T12:02:00Z")
     # The capsule's destination: with a failure showing, pressing it opens Dashboard -> Updates, and hiding the notice
     # there changes nothing in the record.
     update_status['update_progress']['outcome'] = 'failed'

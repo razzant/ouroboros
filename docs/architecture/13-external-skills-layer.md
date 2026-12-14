@@ -40,9 +40,11 @@ ClawHub lands atomically by file hash. Direct review precedes `ensure_skill_depe
 
 ### Desktop actions and result views
 
-`skills/unix_computer_use/`: macOS quiet AX/exposure/same-window `until_text`, capture-only ScreenCaptureKit exact-window `macos_capture.py`/`macos_stream.py` and local/SSH `paste_chord.js`/`input_events.js` (targets/grants/receipts: `SKILL.md`). After a local System Events request, input requires a successful reply and a verified target in front. A successful targeted call reports any proven grant; without display bounds, the image is capture-only. An ordinary core Update cannot add the Automation declaration to an installed app.
+`skills/unix_computer_use/`: quiet AX/exposure/same-window `until_text`, exact-window ScreenCaptureKit (`macos_capture.py`/`macos_stream.py`) and local/SSH input (`paste_chord.js`/`input_events.js`; contracts in `SKILL.md`). Local System Events input requires a successful activation reply and verified front; SSH loss withholds new input even after a proven switch. `mac_input.py` fits the text budget within the original call deadline and preserves complete reports from either SSH stream, independent of transport completion. Only proven grants are reported. Missing display bounds mean capture-only; core Update cannot add a signed app's Automation declaration.
 
 Composition/`PRODUCER_RESULT_SOURCE_JSON` vs `FULL_RESULT_SOURCE_JSON`: `tools/tool_result.py`, `loop_tool_execution.py`.
+
+`skills/desktop_agents/lib/`: `codex.py` reads state and cursor together. A CLI receipt confirms queueing; rollout proof of a take is separate from an answer. `store.py` reserves the thread atomically; bounded take checks outside the lock never advance the reply cursor or renew retention. The sending room can read for a take after the watch ends without reopening attribution or changing the record. `notices.py` rechecks deferred pointers.
 
 ### Extension import and isolation
 

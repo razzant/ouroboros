@@ -50,7 +50,7 @@ def test_no_tool_name_or_path_is_exempt_from_the_measured_first_show():
     them is a head+tail view with its exact ranges and facts; without a measured
     allowance the compat renderer returns the whole text and invents no cap."""
     from ouroboros.loop_tool_execution import _truncate_tool_result
-    from ouroboros.tool_result_delivery import FULL_SOURCE_UNAVAILABLE, RESULT_VIEW_MARKER
+    from ouroboros.tool_result_delivery import FULL_SOURCE_UNAVAILABLE, PAGE_CUT_UNSAVED, RESULT_VIEW_MARKER
 
     big = "m" * 70_000 + "\nTAIL"
     for tool, args in (("read_file", {"path": "memory/scratchpad.md", "root": "runtime_data"}),
@@ -61,7 +61,8 @@ def test_no_tool_name_or_path_is_exempt_from_the_measured_first_show():
         assert _truncate_tool_result(big, tool, args) == big, tool
         view = _truncate_tool_result(big, tool, args, allowance_chars=2_000)
         assert len(view) < len(big) and "TAIL" in view, tool  # the tail is delivered, the bulk is not
-        assert view.startswith("m" * 1_000 + "\n... (truncated from 70005 chars"), tool
+        notice = PAGE_CUT_UNSAVED + "\n" if tool == "read_file" else ""
+        assert view.startswith(notice + "m" * 1_000 + "\n... (truncated from 70005 chars"), tool
         assert RESULT_VIEW_MARKER in view and "omitted 1000\u201369005" in view, tool
         assert FULL_SOURCE_UNAVAILABLE in view, tool  # no source was given: no readability claim
 

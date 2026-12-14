@@ -2775,6 +2775,7 @@ def test_nested_review_wave_restores_outer_retry_state(outer_has_state):
         "_review_open_peers": [object()],
         "_review_cyber_pending": "outer-pending",
         "_review_moved_peer": True,
+        "_review_continuation_seats": frozenset({"outer-op"}),
     } if outer_has_state else {}
     ctx = SimpleNamespace(**outer)
     wave = SimpleNamespace(
@@ -2786,7 +2787,7 @@ def test_nested_review_wave_restores_outer_retry_state(outer_has_state):
         assert ctx._current_review_retry_key == "inner-key"
         assert not ctx._review_resume_pending and not ctx._review_moved_peer
         assert ctx._pending_review_attempt is None and ctx._review_open_peers == []
-        assert ctx._review_cyber_pending == ""
+        assert ctx._review_cyber_pending == "" and not ctx._review_continuation_seats
     assert vars(ctx) == outer
 
 

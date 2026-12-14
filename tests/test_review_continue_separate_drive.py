@@ -1432,7 +1432,7 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
                 detached_text, s_receipt = call_with_receipt(
                     lambda: a.git._commit_reviewed(a.ctx, review_reference=ref, continue_seats=[_choice(offers["second"])]))
             wait_s = a.ctx._left_review_wait
-            assert "Its reviewers are still running" in detached_text
+            assert "Review outcomes are pending" in detached_text
             assert [r["reason"] for r in a.ctx._review_detached_operations] == [review_pause.REVIEW_EVENT]
             assert s_receipt and s_receipt["outcomes"]
         finally:

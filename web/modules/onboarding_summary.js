@@ -42,7 +42,8 @@ const noteHtml = (attr, text) => `<div class="wizard-inline-note" ${attr}${text 
  * Summary's lead where a first state is still to come); `localSlot(slot)`: the local runtime serves the role;
  * `accessLabel(mode)`: an Access level in words; `keyWords(key)`: a built-in key's choices in words; `reads()`: what the
  * wizard has read of this draft, `{ api, subscription, local, profile, connected, sources, draft, catalog, agents:
- * { snapshot, catalogKnown, seats }, mainBinding }`; `seats` maps an agent's id to its review seat (`reviewSeat`).
+ * { snapshot, catalogKnown, seats }, mainBinding, tiers }`; `seats` maps an agent's id to its review seat (`reviewSeat`);
+ * `tiers`: the kept old tier and the roles picked since (`{ tier, chosen }`), which Start fills as it shows (setupTiers).
  */
 export function createSummaryStep({ contract = {}, state, consciousness, localSlot, accessLabel, keyWords, reads }) {
     const slots = contract.modelSlots || [];
@@ -102,7 +103,7 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
             openaiKey: legacyAddress ? `configured for the legacy address ${legacyAddress}` : '' };
         const keys = KEY_ROWS.filter(([key]) => trim(state[key]))
             .map(([key, label]) => [label, [special[key] || 'configured', ...keyWords(key)].join(' · ')]);
-        const roles = resolveModelRoleAssignments(read.draft, slots, localSlot).filter((role) => role.local || role.model);
+        const roles = resolveModelRoleAssignments(read.draft, slots, localSlot, read.tiers).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
         const connections = apiConnections(read.draft, profiles);

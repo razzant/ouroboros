@@ -318,7 +318,7 @@ def test_finished_copy_captures_its_work_releases_every_ignored_entry_listed_and
         "source": {"kind": "git_tree", "parent": head_sha},
     }), encoding="utf-8")
     _git(repo, "worktree", "add", "--detach", str(seat_area))
-    (seat_area / "seat_note.txt").write_text("captured seat note\n", encoding="utf-8")
+    (seat_area / "seat_note.txt").write_bytes(b"captured seat note\n")
     res = wr.prepare_review_seat_release(data, "t-seat", seat_area, seat_home)
     assert res["ok"] is True
     assert rcp.seat_capture_owed(data, SimpleNamespace(execution_root=str(seat_area))) is False
@@ -406,7 +406,7 @@ def test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_igno
     (cand / ".gitignore").write_text("private-notes.txt\n", encoding="utf-8")
     _git(cand, "add", ".gitignore")
     _git(cand, "commit", "-m", "ignore private notes")
-    (cand / "private-notes.txt").write_text("ignored notes\n", encoding="utf-8")
+    (cand / "private-notes.txt").write_bytes(b"ignored notes\n")
     (cand / "scratch.tmp").write_bytes(b"excluded but not ignored\n")
     seed_result(data, "t-body", {"id": "t-body", "task_id": "t-body", "status": "completed"})
     row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body", "branch": "cand-b", "candidate_id": "c1"}
@@ -1251,13 +1251,16 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
     # 1. Windows trailing dot/space filename sanitization avoids illegal leaf names.
     wt_f1 = tmp_path / "wt_f1_dots"
     _git(parent_repo, "worktree", "add", "-b", "f1-dots-br", str(wt_f1), base_sha)
-    (wt_f1 / "trail.").write_bytes(b"trailing-dot-bytes")
-    (wt_f1 / "....").write_bytes(b"all-dots-bytes")
+    # Win32 cannot create these POSIX names. Give the stored 64-character
+    # prefix the same endings while keeping the real input files addressable.
+    trail, dots = ("trail".ljust(63, "x") + ".x", "." * 64 + "x") if os.name == "nt" else ("trail.", "....")
+    (wt_f1 / trail).write_bytes(b"trailing-dot-bytes")
+    (wt_f1 / dots).write_bytes(b"all-dots-bytes")
     w_f1 = wr.safe_checkout_work(wt_f1)
     cap_f1 = wr.capture_workspace_to_container(data, "t-blob-trail", wt_f1, w_f1, [], source_tag="f1-copy", commit_base=base_sha)
     man_f1 = json.loads(tss.get_source_bytes(data, "t-blob-trail", cap_f1["manifest"]).decode("utf-8"))
-    b_trail = man_f1["files"]["trail."]["blob"]
-    b_dots = man_f1["files"]["...."]["blob"]
+    b_trail = man_f1["files"][trail]["blob"]
+    b_dots = man_f1["files"][dots]["blob"]
     assert not b_trail.endswith(".") and not b_trail.endswith(" ")
     assert b_dots.endswith("-blob")
     assert tss.get_source_bytes(data, "t-blob-trail", b_trail) == b"trailing-dot-bytes"
@@ -1347,7 +1350,7 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
         mp.setattr(work_domain, "private_dir", _wd_private)
         mp.setattr(work_domain, "copy_file", _wd_copy)
         mp.setattr(work_domain, "discard", _wd_discard)
-        assert "trail." in wr.safe_checkout_work(wt_f1)["untracked"]
+        assert trail in wr.safe_checkout_work(wt_f1)["untracked"]
     assert wd_events[0] == f"private_dir:{wt_f1.name}" and wd_events[1] == "copy_file:index"
     assert wd_events[-1].startswith("discard:obo-residual-index-")
 
@@ -1440,7 +1443,11 @@ def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tm
     from ouroboros import utils
     wt_raw = tmp_path / "wt_posix_bytes"
     _git(repo, "worktree", "add", "-b", "posix-bytes-br", str(wt_raw), base_sha)
-    raw_rel_bytes = b"bad\xffname.txt"
+    # Even on Windows a saved POSIX path must survive a JSON round trip.
+    posix_bytes = b"bad\xffname.txt"
+    posix_rel = posix_bytes.decode("utf-8", "surrogateescape")
+    assert json.loads(utils.json_dumps_utf8({"path": posix_rel}))["path"] == posix_rel
+    raw_rel_bytes = os.fsencode("bad\u03bbname.txt") if os.name == "nt" else posix_bytes
     raw_rel_str = os.fsdecode(raw_rel_bytes)
     assert os.fsencode(raw_rel_str) == raw_rel_bytes
     encoded = utils.json_dumps_utf8({"path": raw_rel_str})
@@ -1448,7 +1455,6 @@ def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tm
     w_raw = wr.safe_checkout_work(wt_raw)
     w_raw["untracked"] = [raw_rel_str]
     try:
-        (os.fsencode(wt_raw) + b"/" + raw_rel_bytes)
         with open(os.fsencode(wt_raw) + b"/" + raw_rel_bytes, "wb") as fh:
             fh.write(b"raw-byte-payload")
         cap_raw = wr.capture_workspace_to_container(data, "t-posix-bytes", wt_raw, w_raw, [], source_tag="pb-real")
@@ -1620,7 +1626,7 @@ def test_sha256_repository_copy_is_released_clean_and_captured_dirty(tmp_path):
 
     dirty_wt, dirty_row = copy("dirty256")
     (dirty_wt / "tracked.txt").write_text("changed\n", encoding="utf-8")
-    (dirty_wt / "new.txt").write_text("untracked work\n", encoding="utf-8")
+    (dirty_wt / "new.txt").write_bytes(b"untracked work\n")
     dirty = wr.plain_copy_verdict(dirty_row, data, prepare=True)
     assert dirty["remove"] is True and dirty["reason"] == "auto_captured_residual", dirty
     rows = [r["path"] for r in tss.list_sources(data, "t-dirty256", category="workspace_residual")]

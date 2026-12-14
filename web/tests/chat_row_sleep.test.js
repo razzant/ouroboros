@@ -368,12 +368,14 @@ test('a row holding a part sized by the window\'s height never sleeps; its neigh
     const s = stand();
     createRowSleep({ feed: s.feed, win: s.win });
     s.show(390);
-    const chart = s.element(), plain = s.element();
-    chart.querySelector = (selector) => (selector.split(',').some((part) => part.trim() === '.widget-chart-canvas') ? {} : null);
+    const chart = s.element(), team = s.element(), plain = s.element();
+    const holding = (part) => (selector) => (selector.split(',').some((each) => each.trim() === part) ? {} : null);
+    chart.querySelector = holding('.widget-chart-canvas');
+    team.querySelector = holding('.task-map-roster:not([hidden]) > .task-map-list');  // an open team list (task_map_roster.js)
     plain.querySelector = () => null;
-    s.added(chart, plain);
+    s.added(chart, team, plain);
     s.run(40);
-    assert.deepEqual(s.laid(), [false, true], 'only the window\'s height changes the chart: a size kept asleep would go stale');
+    assert.deepEqual(s.laid(), [false, false, true], 'only the window\'s height changes the chart and the list: a size kept asleep would go stale');
 });
 
 test('a video sleeps only once its metadata has given it its size', () => {

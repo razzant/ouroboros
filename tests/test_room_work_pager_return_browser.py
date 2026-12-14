@@ -2,7 +2,7 @@
 "History edges").
 
 The real server, history endpoint, census, owner wait and SPA of ``direct_server_with_data``; only
-model judgment is scripted (``test_room_work_backend_browser.ScriptedModel``). A room holds several
+model judgment is scripted (``ScriptedModel`` of ``tests/_room_work_model.py``). A room holds several
 real history pages (150 conversation rows each); every page is read by the room's own
 ``Load more history`` and every release is the pager's own (``chat_history.createChatHistoryPager``
 keeps three pages and lets the farthest go; ``↓`` re-anchors on the newest page and lets the old
@@ -33,11 +33,11 @@ import pytest
 from ouroboros import dialogue_store
 from ouroboros.gateway.history_paging import _unpack_cursor
 from tests import test_ui_smoke_playwright as smoke
+from tests._room_work_model import ScriptedModel
 from tests.test_chat_history_paging_browser import _OBSERVE_HISTORY, _idle, _step
 from tests.test_room_work_backend_browser import (
     ASK,
     Evidence,
-    ScriptedModel,
     _decision_posts,
     _facts,
     _http,

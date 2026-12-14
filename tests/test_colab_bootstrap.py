@@ -97,6 +97,28 @@ def test_build_colab_settings_merges_existing_owner_choices():
     assert out["OPENROUTER_API_KEY"] == "k"
 
 
+@pytest.mark.parametrize("saved,expected", [(None, "standard"), ({}, ""), ({"main": "economy"}, "economy")],
+                         ids=["unset", "saved-empty", "saved-override"])
+def test_colab_rerun_preserves_tier_map_authorship_and_mints_at_the_effective_tier(monkeypatch, saved, expected):
+    from ouroboros import config
+    from ouroboros.colab_bootstrap import build_colab_settings
+    from ouroboros.configured_subagents import SUBAGENTS_SETTING
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers, resolve_processing_preference
+
+    monkeypatch.setenv(tiers, '{"main":"standard"}')
+    existing = {"OPENROUTER_API_KEY": "fixture", "OUROBOROS_MODEL": "openrouter::google/gemini-4-neon"}
+    if saved is not None:
+        existing[tiers] = saved
+    built = build_colab_settings({}, existing=existing)
+    if saved is None:
+        assert tiers not in built  # a Drive document that unset the map must not gain one on rerun
+    else:
+        assert json.loads(built[tiers]) == saved
+    assert resolve_processing_preference("main", settings=config.settings_of_document(built)) == expected
+    builder = next(row for row in json.loads(built[SUBAGENTS_SETTING])["items"] if row["subagent_id"] == "primary-builder")
+    assert builder.get("processing_preference", "") == expected
+
+
 @pytest.mark.parametrize("saved,expected", [
     ({}, {}),
     ({"GITHUB_REPO": ""}, {}),

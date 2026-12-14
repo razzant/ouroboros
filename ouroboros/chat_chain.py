@@ -30,8 +30,13 @@ _DIGEST = re.compile(r"[0-9a-f]{12,64}")
 _FULL_DIGEST = re.compile(r"[0-9a-f]{64}")
 _HINT_FIELDS = ("task_id", "client_message_id", "type")
 _ADDRESS_PAGE = 500  # rows whose ordinals and legacy hints one read looks up (``dp.ordinals_of`` pages at 500)
+_FIRST_ROWS = 32  # a filtered read's first page of bodies and of addresses; each next one doubles
 _LINEAGE_FIELDS = ("task_id", "parent_task_id", "root_task_id")
 _PROBES = 200  # candidates one read takes (``dialogue_store.iter_probes``' batch)
+_STAMPS = ("SELECT json_group_array(json_array(seq, ts)) FROM dialogue WHERE stream=? AND seq IN "
+           "(SELECT value FROM json_each(?))")
+_ORDERED_STAMPS = ("SELECT json_group_array(json_array(seq, ts, chat_id)) FROM (SELECT seq, ts, chat_id FROM dialogue "
+                   "WHERE stream=? AND seq>=? AND seq<? ORDER BY seq LIMIT ?)")
 
 
 def retain_memory_source(context: Any, source_id: str, data: bytes, extension: str = "md") -> Dict[str, Any]:
@@ -335,10 +340,11 @@ def paged_rows(root: Any, entries: Iterable[ds.Row], keep: Optional[Callable[[ds
     """Each row ``keep`` takes (every one without it), outside A2A, with its legacy hint and stream
     position, looked up a page at a time: the ordinals and the legacy hints of a page's rows in one read
     each, never one per row (every room's open rows come through here, and Main's view reads them each
-    turn). A page is ``_ADDRESS_PAGE`` source rows examined, kept or not, so a filtered reader that stops
-    early reads at most a page beyond what it used. A source that fails mid-page (a busy store between
-    its own pages) still answers the rows it read first, then fails, as the one-row lookups did."""
-    page, examined, source = [], 0, iter(entries)
+    turn). A page is ``_ADDRESS_PAGE`` source rows examined, kept or not; a filtered read's first is ``_FIRST_ROWS``
+    and each next one doubles, so a reader that stops early looks up few rows beyond what it used. A source that fails
+    mid-page (a busy store between its own pages) still answers the rows it read first, then fails, as the one-row
+    lookups did."""
+    page, examined, source, size = [], 0, iter(entries), _ADDRESS_PAGE if keep is None else _FIRST_ROWS
     while True:
         try:
             entry = next(source)
@@ -350,9 +356,9 @@ def paged_rows(root: Any, entries: Iterable[ds.Row], keep: Optional[Callable[[ds
         examined += 1
         if not is_a2a_chat_id(entry.row.get("chat_id", 1)) and (keep is None or keep(entry)):
             page.append(entry)
-        if examined == _ADDRESS_PAGE:
+        if examined == size:
             yield from _page(root, page)
-            page, examined = [], 0
+            page, examined, size = [], 0, min(size * 2, _ADDRESS_PAGE)
     yield from _page(root, page)
 
 
@@ -583,8 +589,7 @@ def room_holds(root: Any, room_id: Any, *, stream: str = "chat", keys: Optional[
         return keys if keys is not None else room_keys(root, chat, stream=stream, include_origin_rows=False)[0]
 
     def held(entries: Iterable[ds.Row], *, already_probed: bool = False) -> Iterator[ds.Row]:
-        source = iter(entries)
-        while page := list(islice(source, _PROBES)):
+        for page in _source_pages(entries, _FIRST_ROWS if stamp_matches is not None else _PROBES, _PROBES):
             seqs = {entry.seq for entry in page}
             reached = seqs
             if not already_probed:
@@ -641,14 +646,14 @@ def room_rows(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0,
     candidates alone (#3742): the partial lineage indexes hold every row carrying one, wherever written, and
     ``room_holds`` intersects their coordinates with the room's probes and checks matching bindings.
     An empty set selects nothing. Gaps describe the whole room. A period tests stored stamps before fetching
-    bodies (``_timed_probes``) and openings by their references' times (``room_keys``)."""
+    bodies (``_timed_probes``, ``_bodies``) and openings by their references' times (``room_keys``)."""
     room_probes, identities, admits, upper = room_keys(
         root, room_id, stream=stream, lower=lower, upper=upper, gaps=gaps,
         include_origin_rows=only_tasks is None, stamp_matches=stamp_matches)
     keys = room_probes if only_tasks is None else [
         (field, tid) for tid in sorted({str(task) for task in only_tasks}) for field in _LINEAGE_FIELDS]
-    candidates = (ds.iter_probes(root, stream, keys, lower=lower, upper=upper) if stamp_matches is None else
-                  _timed_probes(root, stream, keys, lower=lower, upper=upper, matches=stamp_matches))
+    candidates = (ds.iter_probes(root, stream, keys, lower=lower, upper=upper) if stamp_matches is None else _bodies(
+        root, stream, _timed_probes(root, stream, keys, lower=lower, upper=upper, matches=stamp_matches), _FIRST_ROWS))
     if only_tasks is not None:
         yield from room_holds(root, room_id, stream=stream, keys=room_probes,
                               stamp_matches=stamp_matches)(candidates)
@@ -663,22 +668,73 @@ def room_rows(root: Any, room_id: Any, *, stream: str = "chat", lower: int = 0,
 
 
 def _timed_probes(root: Any, stream: str, keys: list, *, lower: int, upper: int,
-                  matches: Callable[[str], bool]) -> Iterator[ds.Row]:
-    """``dialogue_store.iter_probes`` for a period read: each batch's candidate coordinates and stored ``ts`` column in
-    one short read, then the bodies of only the rows whose stamp ``matches`` accepts (the caller's parser, so zones,
-    fractions and unreadable stamps keep its rules; the writer derives the column from the body), in order. Every
-    candidate's coordinate and stamp is read, whatever the period."""
+                  matches: Callable[[str], bool]) -> Iterator[int]:
+    """``dialogue_store.iter_probes`` for a period read: the coordinates, in order, of the candidates whose stored
+    ``ts`` column ``matches`` accepts (the caller's parser, so zones, fractions and unreadable stamps keep its rules;
+    the writer derives the column from the body). Main's physical keys include the chat-less rows. It walks the
+    primary key in bounded pages, probing other keys only for rows outside the set and Telegram keys only for
+    their physical chats.
+    A sparse page hands off to the indexed probes; a full indexed page lets Main sample density again. Both paths
+    stream completed pages in coordinate order, never a time-ranked prepass over the suffix."""
+    chats = {value for column, value in keys if column == "chat_id"}
+    main = ordered = None in chats
+    if main:
+        bridges = {value for column, value in keys if column == "telegram_inbound_chat"}
+        other_keys = [key for key in keys if key[0] not in ("chat_id", "telegram_inbound_chat")]
     while lower < upper:
-        with ds.transaction(root, write=False) as conn:
-            seqs = heapq.nsmallest(_PROBES, ds._probe_seqs(conn, stream, keys, before=upper, lower=lower, limit=_PROBES))
-            stamps = conn.execute("SELECT json_group_array(json_array(seq, ts)) FROM dialogue WHERE stream=? AND seq IN "
-                                  "(SELECT value FROM json_each(?))", (stream, json.dumps(seqs))).fetchone()[0] if seqs else ""
-        chosen = [seq for seq, stamp in sorted(json.loads(stamps or "[]")) if matches(stamp)]
-        rows = ds.rows_at(root, stream, chosen) if chosen else {}
-        yield from (rows[seq] for seq in chosen if seq in rows)
+        if ordered:
+            with ds.transaction(root, write=False) as conn:
+                raw = conn.execute(_ORDERED_STAMPS, (stream, lower, upper, _PROBES)).fetchone()[0]
+            captured = sorted(json.loads(raw))
+            pending = {seq: chat for seq, _, chat in captured if chat not in chats}
+            reached = ()
+            if pending:
+                # Telegram probes constrain the written chat; appearances do not. Only captured coordinates
+                # can join the page, even if an import inserts rows in its range between the two leases.
+                page_keys = [("telegram_inbound_chat", chat) for chat in bridges.intersection(pending.values())]
+                page_keys.extend(other_keys)
+                if page_keys:
+                    with ds.transaction(root, write=False) as conn:
+                        reached = ds._probe_seqs(conn, stream, page_keys, before=max(pending) + 1,
+                                                 lower=min(pending), only=pending)
+            seqs = [seq for seq, _, _ in captured]
+            stamps = [(seq, stamp) for seq, stamp, chat in captured if chat in chats or seq in reached]
+            ordered = len(stamps) * 2 >= len(captured)
+        else:
+            with ds.transaction(root, write=False) as conn:
+                seqs = heapq.nsmallest(_PROBES, ds._probe_seqs(conn, stream, keys, before=upper, lower=lower, limit=_PROBES))
+                raw = conn.execute(_STAMPS, (stream, json.dumps(seqs))).fetchone()[0] if seqs else "[]"
+            stamps = sorted(json.loads(raw))
+            ordered = main  # the next iteration, if any, follows a full indexed batch
+        yield from (seq for seq, stamp in stamps if matches(stamp))
         if len(seqs) < _PROBES:
             return
         lower = seqs[-1] + 1
+
+
+def _source_pages(entries: Iterable[Any], size: int, cap: int) -> Iterator[list]:
+    """As with ``paged_rows``, offer the captured prefix before a source failure, then propagate it unchanged."""
+    source = iter(entries)
+    while True:
+        page = []
+        try:
+            page.extend(islice(source, size))
+        except Exception:
+            if page:
+                yield page
+            raise
+        if page:
+            yield page
+        if len(page) < size:
+            return
+        size = min(size * 2, cap)
+
+
+def _bodies(root: Any, stream: str, seqs: Iterable[int], size: int, cap: int = _PROBES) -> Iterator[ds.Row]:
+    """Read bodies for selected coordinates in order, outside the scalar read's lease."""
+    for page in _source_pages(seqs, size, cap):
+        rows = ds.rows_at(root, stream, page)
+        yield from (rows[seq] for seq in page if seq in rows)
 
 
 # The last key in each index range includes the implicit primary-key suffix, seq.
@@ -715,10 +771,7 @@ def dated_rows(root: Any, *, upper: int, matches: Callable[[str], bool]) -> Iter
             return True
 
     chosen = sorted(row[-1] for batch in _stamp_pages(root, upper) for row in batch if kept(row[-2]))
-    for start in range(0, len(chosen), 500):  # ``dialogue_store.iter_rows``' page
-        page = chosen[start:start + 500]
-        rows = ds.rows_at(root, "chat", page)
-        yield from (rows[seq] for seq in page if seq in rows)
+    yield from _bodies(root, "chat", chosen, 500, 500)  # ``dialogue_store.iter_rows``' page
 
 
 def _newest_first(root: Any, keys: list, upper: int) -> Iterator[list]:

@@ -40,6 +40,43 @@ def test_release_consumers_do_not_branch_on_hold_names():
     assert not offenders, offenders
 
 
+@pytest.mark.parametrize("reason, yields", [
+    (eb.HOLD_UNSAVED_PAUSE, True), (eb.HOLD_ROOT_FENCE_LIFTED, True),
+    (eb.HOLD_ROOT_FENCE_MEMBER_SELECTION, False), (eb.HOLD_PANIC, False), ("unknown_hold", False),
+])
+def test_pending_work_expiry_yields_to_a_pause_or_a_lifted_fence_only(tmp_path, monkeypatch, reason, yields):
+    """Both fence records say awaiting_selection. Only the lifted one gives up this pending expiry."""
+    from supervisor import queue_publication, queue_timeouts
+
+    q, _, _ = _install_queue(tmp_path, monkeypatch)
+    row = {"id": "child", "root_task_id": "root", "_working_recovery": {"source_task_id": "child"},
+           "_terminalization_retry": {"trigger": "deadline"}, eb.BUDGET_HOLD_KEY: {"reason": reason}}
+    dirty = []
+    monkeypatch.setattr(queue_publication, "mark_dirty_locked", dirty.append)
+    with q._queue_lock:
+        queue_timeouts._yield_deadline_to_pause(row, {"status": "running"})
+    assert ("_terminalization_retry" not in row) is yields
+    assert dirty == (["pending_deadline_yielded_to_pause"] if yields else [])
+
+
+def test_retained_warm_sleep_keeps_its_legacy_app_stop_door_but_no_other_stop():
+    from ouroboros.budget_pause import RAIL_MODEL_SLEEP
+    from ouroboros.work_stop import app_stop_child_hold
+    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY
+
+    pause = {"reason": "sleep", "scope": "task", "rail": RAIL_MODEL_SLEEP, "exact_continuation": True,
+             "auto_resume": False, "sleep": {"mode": "warm", "sleep_id": "wait"}}
+    hold = {"root_task_id": "root", "reason": HOLD_SAVED_SLEEP_RECOVERY}
+    row = {"id": "child", "root_task_id": "root", "_budget_pause": pause, eb.BUDGET_HOLD_KEY: hold}
+    assert app_stop_child_hold(row, "root")  # the old record has no door
+    hold["door"] = "app_stop"
+    assert app_stop_child_hold(row, "root")
+    assert not app_stop_child_hold({**row, "_budget_pause": {**pause, "sleep": None}}, "root")
+    assert not app_stop_child_hold({**row, "_owner_hold": True}, "root")
+    hold["door"] = "panic"
+    assert not app_stop_child_hold(row, "root")
+
+
 def test_refusal_and_stop_keep_distinct_snapshot_custody(tmp_path, monkeypatch):
     q, _state, workers = _install_queue(tmp_path, monkeypatch)
     task = {"id": "root", "_budget_pause": {"reason": "sleep", "checkpoint": {"pause_id": "p"}}}

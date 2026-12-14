@@ -494,7 +494,7 @@ def _is_own_child(ctx: ToolContext, status_drive_root: Path, tid: str, *, root_t
     """True if ``tid`` is a DIRECT child of the CURRENT task (D#7 safety): a parent
     decision may only describe the caller's OWN children, never an unrelated parent's
     join ledger. Resume alone may also select the caller's root tree, using
-    stored lineage rather than a supplied root id. Fail-CLOSED on any error."""
+    stored lineage (a verified current retry's logical root), never a supplied root id. Fail-CLOSED on any error."""
     try:
         from ouroboros.task_status import find_child_tasks
 
@@ -502,8 +502,10 @@ def _is_own_child(ctx: ToolContext, status_drive_root: Path, tid: str, *, root_t
         my_id = str(getattr(ctx, "task_id", "") or meta.get("task_id") or "")
         if not my_id or not tid:
             return False
+        from ouroboros.tools.control_events import child_resume_tree
         children = find_child_tasks(
-            Path(status_drive_root), parent_task_id=my_id, root_task_id=my_id if root_tree else "",
+            Path(status_drive_root), parent_task_id=my_id,
+            root_task_id=child_resume_tree(ctx, status_drive_root, my_id) if root_tree else "",
             exclude_task_id=my_id, materialize_artifacts=False,
         )
         return any(str(c.get("task_id") or c.get("id") or "") == tid for c in children)
@@ -574,6 +576,7 @@ def _peek_task(ctx: ToolContext, task_id: str, view: str = "summary") -> str:
     status = str(data.get("status") or "unknown")
     # SSOT cost projection (C2): a missing/unknown cost says "unknown", never a
     # confident $0.00, and an open amount is labelled as the upper bound it is.
+    from ouroboros.task_carrier import reader_dispatch
     from ouroboros.cost_projection import cost_display, current_cost
     from ouroboros.project_admission import holds_for_reader
 
@@ -582,9 +585,8 @@ def _peek_task(ctx: ToolContext, task_id: str, view: str = "summary") -> str:
         f"Task {tid} [{status}] cost={cost_display(data)} (peek — NOT absorbed)",
         f"child_result_sha256={_child_result_sha256(data)}",
     ]
-    # A queued status is no permission to run: what holds the task now, and who may release it.
-    parts += [f"{key}=" + json_dumps_utf8(fact, ensure_ascii=False, sort_keys=True)
-              for key, fact in holds_for_reader(data, str(getattr(ctx, "task_id", "") or "")).items()]
+    holds = holds_for_reader(data, str(getattr(ctx, "task_id", "") or ""), reader_dispatch=reader_dispatch(ctx))
+    parts += [f"{key}=" + json_dumps_utf8(fact, ensure_ascii=False, sort_keys=True) for key, fact in holds.items()]
     # Latest beacons this child posted to the shared ledger (partial_finding / blocker /
     # question / milestone), newest last.
     try:
@@ -924,17 +926,17 @@ def get_tools() -> list[ToolEntry]:
     return [
         ToolEntry("resume_child_task", {
             "name": "resume_child_task",
-            "description": "After the owner resumes your root from a pause or saved application-stop hold, select ONE held task: "
-                           "a root may select any of its descendants; an intermediate parent may select its "
-                           "own direct children. Continuation keeps the same task id. "
-                           "Nothing resumes automatically and no fan-out happens: you name each child you still "
-                           "need, with a reason. The supervisor validates money, Stop/cancel intent, deadline and "
-                           "finite lifetime through the same seam the owner's Resume uses; the typed outcome is "
-                           "recorded as a budget_resume_child_outcome event. A held child reads status scheduled "
-                           "with a current_stop whose door is this tool. A grant removes only that stop; "
-                           "peek_task names any remaining project_admission_hold. Cancelled, completed or otherwise-stopped "
-                           "children are never revived; a child under a root that is still paused is refused. "
-                           "A following voluntary cold sleep checks the original selection without resending it.",
+            "description": "Select ONE held task. After the owner resumes your root, a root may select any of its "
+                           "descendants and an intermediate parent its own direct children; a running root (or its "
+                           "retry) may also select its own helper held only by an ordinary application stop, even "
+                           "after waking from sleep. The task id stays the same. No automatic resume or fan-out: name "
+                           "each child you still need, with a reason. The supervisor checks money, Stop/cancel intent, "
+                           "deadline and finite lifetime as the owner's Resume does; the typed outcome is a "
+                           "budget_resume_child_outcome event. A held child reads status scheduled with a current_stop "
+                           "whose door is this tool. A grant removes only that stop; peek_task names any remaining "
+                           "project_admission_hold. Cancelled, completed or otherwise-stopped children never revive; "
+                           "one under a still-paused root is refused. A later voluntary cold sleep checks the original "
+                           "selection without resending it.",
             "parameters": {"type": "object", "properties": {
                 "task_id": {"type": "string"},
                 "reason": {"type": "string", "default": "", "description": "Why this child is still needed (recorded)."},

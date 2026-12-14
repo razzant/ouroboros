@@ -299,7 +299,7 @@ def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_dige
     import contextlib
     import sqlite3
 
-    from ouroboros import observability, task_source_store as tss
+    from ouroboros import observability, store, task_source_store as tss
 
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     helper = _registry(_contexts(planes)["helper"])
@@ -315,9 +315,8 @@ def test_a_damaged_or_busy_call_container_is_passed_over_and_never_breaks_a_dige
     assert waiting["reason"] == "damaged" and waiting["plane"] == "caller", waiting
     assert "canonical call body" not in json.dumps(waiting), "an unknown local answer never crosses planes"
     damaged.unlink()
-    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.05)  # only the wait is shortened
-    with contextlib.closing(sqlite3.connect(tss.call_container_path(planes["helper"], "z-healthy"),
-                                            isolation_level=None)) as holder:
+    with store.acquisition_budget(0.05), contextlib.closing(sqlite3.connect(
+            tss.call_container_path(planes["helper"], "z-healthy"), isolation_level=None)) as holder:
         holder.execute("BEGIN EXCLUSIVE")
         status, waiting = _query(helper, op="blob", sha256=owner["sha256"])
         holder.execute("ROLLBACK")
@@ -380,7 +379,7 @@ def test_a_loose_skeleton_whose_parts_are_call_container_rows_is_found_by_digest
     import contextlib
     import sqlite3
 
-    from ouroboros import headless, observability, task_source_store as tss
+    from ouroboros import headless, observability, store, task_source_store as tss
 
     parent, repo = tmp_path / "parent", tmp_path / "repo"
     child = headless.prepare_task_drive(parent, "child-1", "empty")
@@ -401,8 +400,8 @@ def test_a_loose_skeleton_whose_parts_are_call_container_rows_is_found_by_digest
 
     persist(1)
     promote()
-    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)  # only the wait is shortened
-    with contextlib.closing(sqlite3.connect(tss.call_container_path(child, "child-1"), isolation_level=None)) as read:
+    with store.acquisition_budget(0.1), contextlib.closing(sqlite3.connect(
+            tss.call_container_path(child, "child-1"), isolation_level=None)) as read:
         read.execute("BEGIN")
         read.execute("SELECT COUNT(*) FROM source").fetchone()
         expected = persist(2)

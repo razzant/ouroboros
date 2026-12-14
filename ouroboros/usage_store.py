@@ -49,6 +49,7 @@ from ouroboros.store import (
     process_lock as _process_lock,
 )
 from ouroboros.store_capture import Captured, capture
+from ouroboros.store_connections import remaining_wait
 from ouroboros.usage_ledger import (
     LEDGER_REL, LOCK_REL, QUARANTINE_REL, USAGE_LOCK_TIMEOUT_SEC, UsageAccountingError, UsageExportInProgress,
     UsageLedgerCorrupt, UsageLockUnavailable,
@@ -876,10 +877,10 @@ def hand_off(root: pathlib.Path | str) -> bool:
 
 
 def _connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: float = 0.0,
-             shared: bool = False) -> sqlite3.Connection:
+             shared: bool = False, _deadline: Optional[float] = None) -> sqlite3.Connection:
     """The shared connection with the money error vocabulary (``ouroboros.store.connect``)."""
     try:
-        return _core.connect(path, tier, create=create, wait_sec=wait_sec, shared=shared)
+        return _core.connect(path, tier, create=create, wait_sec=wait_sec, shared=shared, _deadline=_deadline)
     except sqlite3.Error as exc:
         raise _typed(exc) from exc
 
@@ -893,27 +894,47 @@ def _commit(conn: sqlite3.Connection) -> None:
         raise UsageAccountingError(f"usage store commit failed: {exc}") from exc
 
 
-def _remaining_wait(seconds, remaining_sec):
-    """A caller-owned deadline narrows admission; ordinary waits keep their contract."""
-    return min(seconds, remaining_sec()) if remaining_sec is not None else seconds
+def _acquisition_deadline(seconds, remaining_sec, deadline=None):
+    """Sample the caller's remaining time without refilling an existing deadline."""
+    local = _core.acquisition_deadline(min(seconds, remaining_sec()) if remaining_sec is not None else seconds)
+    return local if deadline is None else min(local, deadline)
+
+
+def _lease(stack, path, tier, seconds, remaining_sec, deadline=None):
+    if deadline is not None or tier == TIER_NAME or remaining_sec is not None:
+        deadline = _acquisition_deadline(seconds, remaining_sec, deadline)
+    if tier == TIER_NAME:
+        stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name, timeout_sec=remaining_wait(deadline), stale_sec=90.0))
+        deadline = _acquisition_deadline(seconds, remaining_sec, deadline)
+    wait = seconds if deadline is None else remaining_wait(deadline)
+    if path.name == STORE_REL.name:
+        lease = _core.connection(path, tier, opener=_connect, _deadline=deadline, wait_sec=wait)
+        conn = _store_io(stack.enter_context, lease, before_transaction=True)
+    else:  # retired copies must be closed before abandonment can rename them back
+        conn = stack.enter_context(contextlib.closing(_connect(path, tier, _deadline=deadline, wait_sec=wait)))
+    if tier == TIER_ENFORCED and deadline is not None:
+        _core.narrow_busy_timeout(conn, remaining_wait(_acquisition_deadline(seconds, remaining_sec, deadline)))
+    return conn
 
 
 def store_tier(root: pathlib.Path, *, wait_sec: float, migrate: bool = True, remaining_sec=None) -> str:
-    """The lock tier of the ready store. A missing store is migrated first
-    (``migrate_from_journal``; ``migrate=False`` reports it unavailable
-    instead). A caller that finds the import already running waits only its own
-    budget. A store file that exists is always a completed import (imports are
-    published by rename), so one that cannot be read is corruption, refused for
-    every caller and never replaced."""
+    """Resolve a ready tier; a missing store migrates unless ``migrate=False``.
+    A caller joining an import waits only its own acquisition allowance. Existing files
+    are published by rename; unreadable ones are refused as corrupt, never replaced."""
+    return _tier_for_hold(root, wait_sec, migrate, remaining_sec)[0]
+
+
+def _tier_for_hold(root, wait_sec, migrate, remaining_sec):
     path = pathlib.Path(root) / STORE_REL
     identity = _identity(path)
     cached = _READY.get(str(path))
     if cached is not None and identity is not None and cached[0] == identity:
-        return cached[1]
+        return cached[1], None  # a warm lease gets its ordinary per-use allowance
+    deadline = _acquisition_deadline(wait_sec, remaining_sec)
     if cached is not None:
         forget(root, before_transaction=True)
     lock = _process_lock(path)
-    if not lock.acquire(timeout=max(0.0, _remaining_wait(wait_sec, remaining_sec))):
+    if not lock.acquire(timeout=remaining_wait(deadline)):
         error = UsageLockUnavailable("usage store migration in progress", reason="contention")
         error.rollback_confirmed = True  # this caller acquired neither lock nor transaction
         raise error
@@ -923,39 +944,29 @@ def store_tier(root: pathlib.Path, *, wait_sec: float, migrate: bool = True, rem
                 raise UsageLockUnavailable("usage store not migrated yet", reason="contention")
             migrate_from_journal(root)
         identity, tier = _identity(path), _header_tier(path)
-        if identity is None or tier is None or (_stored_meta(path, tier, wait_sec, remaining_sec=remaining_sec).get("import") or {}).get("status") != "completed":
+        if identity is None or tier is None or (_stored_meta(path, tier, wait_sec, remaining_sec=remaining_sec,
+                                                             deadline=deadline).get("import") or {}).get("status") != "completed":
             raise UsageLedgerCorrupt(f"usage store unreadable or without a completed import: {path}")
         _READY[str(path)] = (identity, tier)
-        return tier
+        return tier, deadline
     finally:
         lock.release()
 
 
-def _stored_meta(path: pathlib.Path, tier: str, wait_sec: float, *, remaining_sec=None,
+def _stored_meta(path: pathlib.Path, tier: str, wait_sec: float, *, remaining_sec=None, deadline=None,
                  include_work_caps: bool = False) -> Dict[str, Any]:
     """``meta.import`` and ``meta.export`` of a store file (``{}`` for one that cannot be read)."""
     with contextlib.ExitStack() as stack:
-        if tier == TIER_NAME:
-            stack.enter_context(_named_lock(path.parent.parent, LOCK_REL.name,
-                                            timeout_sec=_remaining_wait(wait_sec, remaining_sec), stale_sec=90.0))
-        if path.name == STORE_REL.name:
-            conn = _store_io(stack.enter_context, _core.connection(path, tier, opener=_connect,
-                             wait_sec=_remaining_wait(wait_sec, remaining_sec)), before_transaction=True)
-        else:  # retired copies must be closed before abandonment can rename them back
-            conn = stack.enter_context(contextlib.closing(_connect(path, tier, wait_sec=_remaining_wait(wait_sec, remaining_sec))))
-        if remaining_sec is not None:
-            conn.execute(f"PRAGMA busy_timeout = {int(_remaining_wait(wait_sec, remaining_sec) * 1000)}")
+        conn = _lease(stack, path, tier, wait_sec, remaining_sec, deadline)
         try:
             records = conn.execute("SELECT key, value FROM meta WHERE key IN ('import', 'export')").fetchall()
             caps = (conn.execute("SELECT key, binding FROM bindings WHERE scope=?", (WORK_CAP_SCOPE,)).fetchall()
                     if include_work_caps else ())
-        except sqlite3.OperationalError as exc:
-            if _busy(exc):
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError) and _busy(exc):
                 error = UsageLockUnavailable(f"usage store busy: {exc}", reason="contention")
                 error.rollback_confirmed = not conn.in_transaction
                 raise error from exc
-            return {}
-        except sqlite3.DatabaseError:
             return {}
         out = {record["key"]: json.loads(record["value"]) for record in records}
         if include_work_caps:
@@ -974,23 +985,15 @@ def _sha256_file(path: pathlib.Path) -> Optional[str]:
 def hold(root: pathlib.Path | str, *, timeout_sec: float = USAGE_LOCK_TIMEOUT_SEC,
          write: bool = True, migrate: bool = True, exporting: bool = False, remaining_sec=None,
          inspect_only: bool = False) -> Iterator[Txn]:
-    """Bounded money acquisition (``_usage_wait``); timeout raises UsageLockUnavailable. Writes use BEGIN IMMEDIATE and
-    wait for readers at COMMIT. An export mark refuses writes with UsageExportInProgress; only export/abandonment use
-    exporting=True. Receipt callbacks run after the transaction and name lock have closed. ``remaining_sec`` optionally
-    narrows each acquisition to a caller's one deadline (query_data SQL); it never enlarges a wait or changes other
-    callers' defaults. ``inspect_only`` (an offline read) is refused while exporting, never in its handoff."""
+    """BEGIN IMMEDIATE for writes, separate reader drain at COMMIT; receipts follow transaction and lock release.
+    Contention is UsageLockUnavailable; ``remaining_sec`` narrows acquisition to the caller's deadline.
+    An export mark refuses writes and offline inspections; only export/abandonment pass ``exporting=True``."""
     if inspect_only and (write or migrate or exporting):
         raise ValueError("usage inspection cannot write, migrate or export")
     root = pathlib.Path(root)
-    tier = store_tier(root, wait_sec=timeout_sec, migrate=migrate, remaining_sec=remaining_sec)
+    tier, deadline = _tier_for_hold(root, timeout_sec, migrate, remaining_sec)
     with contextlib.ExitStack() as stack:
-        if tier == TIER_NAME:
-            stack.enter_context(_named_lock(root, LOCK_REL.name,
-                                            timeout_sec=_remaining_wait(timeout_sec, remaining_sec), stale_sec=90.0))
-        conn = _store_io(stack.enter_context, _core.connection(root / STORE_REL, tier, opener=_connect,
-                         wait_sec=_remaining_wait(timeout_sec, remaining_sec)), before_transaction=True)
-        if remaining_sec is not None:
-            conn.execute(f"PRAGMA busy_timeout = {int(_remaining_wait(timeout_sec, remaining_sec) * 1000)}")
+        conn = _lease(stack, root / STORE_REL, tier, timeout_sec, remaining_sec, deadline)
         txn = Txn(conn, root, write=write)
         handoff = completed = False
         try:  # the enforced tier's COMMIT waits for readers to drain
@@ -1033,22 +1036,20 @@ def _typed(exc: sqlite3.Error) -> UsageAccountingError:
 
 
 def read(root: pathlib.Path | str, *, allow_stale: bool = False):
-    """A read transaction: ``allow_stale`` is a display read (the short display wait, then
-    the fact is reported unavailable). The server imports at lifespan start, on every door,
-    before any request or worker. A display never imports: while a journal or a never-imported
-    pre-ledger event chain waits for that job it reports the store unavailable (never zero);
-    with neither it creates the empty store. A non-display reader that finds no store (a tool
-    or a test without a server) runs the one import itself; a reader arriving while it runs
-    waits only its own budget, then reports the store unavailable."""
+    """Display reads share a short acquisition deadline, then answer unavailable, never zero.
+    Lifespan imports before any request or worker. A display may create an empty store but never imports
+    pending history; an ordinary reader finding no store runs the one import itself (USAGE_STORE §6)."""
     from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
     from ouroboros.usage_journal import completed_legacy_watermark
 
     if allow_stale:
+        deadline = _core.acquisition_deadline(USAGE_DISPLAY_LOCK_TIMEOUT_SEC)
         root, events = pathlib.Path(root), pathlib.Path(root) / "logs" / "events.jsonl"
         waiting = _identity(root / STORE_REL) is None and ((root / LEDGER_REL).is_file() or (
             (_had_usage_export(root) or (events.is_file() and events.stat().st_size > 0))
             and completed_legacy_watermark(root) is None))
-        return hold(root, timeout_sec=USAGE_DISPLAY_LOCK_TIMEOUT_SEC, write=False, migrate=not waiting)
+        return hold(root, timeout_sec=USAGE_DISPLAY_LOCK_TIMEOUT_SEC, write=False, migrate=not waiting,
+                    remaining_sec=lambda: remaining_wait(deadline))
     return hold(root, timeout_sec=USAGE_LOCK_TIMEOUT_SEC, write=False)
 
 

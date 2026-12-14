@@ -197,8 +197,7 @@ def stated_local_engine(target, *, include_capacity: bool = True) -> bool:
         if not isinstance(record, dict):
             record = (ce._read(ce.canonical_evidence_root()).get("native_protocols") or {}).get(native_target_key(target))
         if isinstance(record, dict) and record.get("protocol") == "ollama":
-            fresh = target.get("ollama_local_model")
-            return (record.get("local_model") if fresh is None else fresh) is True
+            return target.get("ollama_local_model", record.get("local_model")) is True
         if checked_program(target) in {name for name, _path, _shaped in PROGRAM_DOCUMENTS}:
             return True
         if not include_capacity:

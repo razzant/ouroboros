@@ -230,6 +230,37 @@ def test_each_admitted_call_is_counted_once_without_content_and_a_failed_count_n
     assert response.headers["cache-control"] == "no-store"
 
 
+def test_recall_search_and_reopen_keep_posix_name_bytes(tmp_path):
+    texts = ("archive café-\udcff.txt", r"archive café-\udcff.txt")
+    for text in texts:
+        _say(tmp_path, "2026-11-01T10:00:00Z", text)
+    response = _call(tmp_path, "words=archive")
+    assert response.status_code == 200
+    wire = response.body.decode("utf-8")
+    assert r"-\udcff.txt" in wire and r"-\\udcff.txt" in wire and "café" in wire
+    rows = json.loads(wire)["rows"]
+    assert sorted(row["fields"][0]["text"] for row in rows) == sorted(texts)
+    assert len({row["address"] for row in rows}) == 2
+    for row in rows:
+        reopened = _call(tmp_path, urllib.parse.urlsplit(row["reopen"]["path"]).query)
+        assert reopened.status_code == 200
+        result = json.loads(reopened.body.decode("utf-8"))["row"]
+        assert result["address"] == row["address"] and result["fields"] == row["fields"]
+    assert [(event["mode"], event["outcome"]) for event in _events(tmp_path)] == [
+        ("search", "ok"), ("row", "ok"), ("row", "ok")]
+
+
+def test_recall_serialization_failure_is_counted_once_without_content(tmp_path, monkeypatch):
+    search = recall.search
+    monkeypatch.setattr(recall, "search", lambda *args: {**search(*args), "notes": ["unencodable \ud800"]})
+    with pytest.raises(UnicodeEncodeError):
+        _call(tmp_path, "words=archive")
+    event, = _events(tmp_path)
+    assert {key: value for key, value in event.items() if key != "ts"} == {
+        "type": "dialogue_recall", "mode": "search", "outcome": "serialization_failed"}
+    assert event["ts"]
+
+
 def test_a_request_without_the_raw_peer_admission_is_closed_before_any_read(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace

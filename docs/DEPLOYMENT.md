@@ -223,11 +223,10 @@ brings Pillow 13 and filelock 4.3.3. A locked source checkout on Python 3.10 kee
 Pillow 12.3 and filelock 3.32.2; recreating its environment on Python 3.12
 (`uv sync --locked --extra browser --group dev --python 3.12`) brings both.
 
-The move leaves what only the old app reads; delete it once that app is gone:
-`state/python-userbase/lib/python3.10` (Windows `Python310`; usually a few MB)
-and the managed container's `/ouroboros/body/venv` (the whole old lock, hundreds
-of MB). The `cpython-310` files in `state/pycache.noindex` are compiled bytecode,
-often hundreds of MB; deleting them, or the whole folder, is safe at any time.
+After retiring the old app, you can delete `state/python-userbase/lib/python3.10`
+(Windows `Python310`; a few MB) and the old container's `/ouroboros/body/venv`
+(whole lock, hundreds of MB). Ordinary sweeps reclaim aged earlier CPython bytecode (e.g. 3.10 on 3.12).
+Deleting `state/pycache.noindex` only costs recompilation.
 
 ## Containers
 

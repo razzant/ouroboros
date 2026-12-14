@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 log = logging.getLogger(__name__)
 _SESSION_ANSWER = "review_session_answer"
+REVIEW_START_LOOKUP_ONLY = "review_start_lookup_only"  # a new POST is fenced, not the original handoff
 
 
 def owned_started_review_custody(
@@ -380,7 +381,7 @@ def _legacy_capture(root: Any, entry: Any, invocation: Any, successor: Any, chec
 
 def lookup_recorded_continuation_start(root: Any, request: Any, slot: Any, row: Dict[str, Any],
                                        token: str) -> tuple[bool, Any]:
-    """Strictly non-creating lookup for a cold foreign continuation whose START is not proven unsent.
+    """Strictly non-creating lookup of an exact START whose replay is not authorized.
 
     Returns ``(True, None)`` once ``delegate_accepted.recover`` binds an accepted run (``STARTED``) so the caller
     joins and observes it without POSTing. On any miss, refusal or transport gap returns ``(False, actor)`` without
@@ -486,7 +487,7 @@ def continuation_send_source(invocation: Any) -> Any:
 
 
 def refuse_budget_pausing_send(invocation: Any, task_id: str, end: Optional[float] = None,
-                               request: Optional[Dict[str, Any]] = None, model: str = "", root: Any = None) -> None:
+                               root: Any = None) -> None:
     """Observation-only while the owning task pauses (#1196): a fresh start AND a pending-invocation replay are both a
     new POST, so neither is sent while ``task_id`` (a selected continuation's deciding task) enters an exact budget
     pause; the row stays pending. A selected continuation meets its other refusals first (``_continuation_ended``)
@@ -497,7 +498,7 @@ def refuse_budget_pausing_send(invocation: Any, task_id: str, end: Optional[floa
     if not dispatch_fenced(task_id):
         return
     if continuation_send(invocation):
-        _continuation_ended(invocation, end, request or {}, model)
+        _continuation_ended(invocation, end)
     raise ReviewRouteUnavailable("the owning task is entering an exact pause; no delegated review is started or "
                                  "re-posted while it pauses", code="budget_pausing_no_send",
                                  held_before_send=never_handed_off(root, invocation))
@@ -524,18 +525,26 @@ def never_handed_off(root: Any, invocation: Any) -> bool:
     return record.get("state") == "pending" and record.get("handoff") == HANDOFF_UNSENT
 
 
-def continuation_held(root: Any, invocation: Any, end: Optional[float], request: Dict[str, Any], model: str) -> bool:
-    """A pause that refused this send holds it for Resume only when no Stop, unreadable control, closed window or
-    reached budget fence also refuses it and its START is durably never handed off."""
+def paused_review_launch(exc, root, invocation, end, *, recovering):
+    """Classify a Pause at START registration or final launch separately from the earlier START's disposition.
+
+    An earlier handoff cannot be cancelled by refusing this replay. Preserve its key for lookup only.
+    Only a proven unsent continuation, with no other closed send rail, may still send after Resume.
+    """
     from ouroboros.review_execution import ReviewRouteUnavailable
 
-    if not never_handed_off(root, invocation):
-        return False
-    try:
-        _continuation_ended(invocation, end, request, model)
-    except ReviewRouteUnavailable:
-        return False
-    return True
+    pause_fenced = exc.held or str(exc) == "owner_pause_generation_unreadable"
+    held = pause_fenced and never_handed_off(root, invocation)
+    if recovering and pause_fenced and not held:
+        return ReviewRouteUnavailable("Pause or its unreadable generation fenced this replay. Its earlier start is unconfirmed; "
+                                      "only its recorded key can be looked up.", code=REVIEW_START_LOOKUP_ONLY)
+    if held:
+        try:
+            _continuation_ended(invocation, end)
+        except ReviewRouteUnavailable:
+            held = False
+    return ReviewRouteUnavailable("New delegated review start is fenced.", code=getattr(exc, "code", str(exc)),
+                                  held_before_send=held)
 
 
 def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[Dict[str, Any]], run_id: str) -> None:
@@ -543,12 +552,14 @@ def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[
     restart replay alike: the released read-only checkout its START names is put back from the START row's exact
     mapping (``review_continuation.RESTORE_KEY``, ``review_subject.restore_released_subject``), marked for the task now
     sending it (``continuation_send_source``), whose live operation the checkout pass keeps, else the recorded decider.
-    A failure raises before any POST, so the start stays pending, decided and unsent, for a later collection to
-    repair; a start with no mapping (a writable seat, a live root, an older row) is untouched."""
+    A failure leaves the start pending. A start with no mapping needs no restore; a live Git reader is checked
+    separately before final admission. An accepted run needs neither."""
     from ouroboros.review_continuation import RESTORE_KEY
 
+    if run_id or not continuation_send(invocation):
+        return
     mapping = (record or {}).get(RESTORE_KEY)
-    if run_id or not continuation_send(invocation) or not isinstance(mapping, dict) or not mapping.get("root"):
+    if not isinstance(mapping, dict) or not mapping.get("root"):
         return
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.tools.review_subject import restore_released_subject
@@ -559,6 +570,46 @@ def prepare_continuation_send(invocation: Any, data_root: Any, record: Optional[
     except ValueError as exc:
         raise ReviewRouteUnavailable(f"the reviewed checkout this continuation reads is unavailable: {exc}; its "
                                      "recorded start was not POSTed", code="review_subject_unavailable") from exc
+
+
+def prepare_live_review_reader(invocation: Any, data_root: Any, start: Optional[Dict[str, Any]], launch_source: Any) -> None:
+    """Prepare a recorded Git reader before handing a possible POST to the transport worker.
+
+    Change, commit and preflight share the panel transports with result/skill; their ledger subject is authoritative.
+    A plan thread has no Git review record to prove. An ordinary in-wave retry retains the active wave's preparation.
+    """
+    if not start or invocation.surface not in {"multi_model_review", "scope_review"}:
+        return
+    continuing = continuation_send(invocation)
+    if not (invocation.reconcile_only or continuing):
+        return
+    from ouroboros.owner_pause import remember_review_launch_fence
+    from ouroboros.review_continuation import RESTORE_KEY
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_ledger import load_record
+    from ouroboros.tools.review_subject import SUBJECT_KIND_INDEX, SUBJECT_KINDS, readonly_scope_root, require_live_index_reader
+
+    body, restore = start.get("request") or {}, start.get(RESTORE_KEY)
+    if not readonly_scope_root(body) or (continuing and isinstance(restore, dict) and restore.get("root")):
+        return  # writable and restored readers already have their own checking-copy proof
+    try:
+        record = load_record(data_root, invocation.review_record_id) if invocation.review_record_id else None
+        if record is None or record.get("task_id") != invocation.task_id:
+            raise ValueError("the start's original review record could not be verified")
+        if record.get("surface") in {"result", "skill"}:
+            return
+        subject = record.get("subject")
+        if (record.get("surface") not in {"commit_gate", "change", "preflight"}
+                or not isinstance(subject, dict) or subject.get("kind") not in SUBJECT_KINDS):
+            raise ValueError("the start's original Git subject could not be verified")
+        if subject["kind"] == SUBJECT_KIND_INDEX:
+            remember_review_launch_fence(launch_source)  # keep a quick Pause/Resume visible even to a synchronous reader
+            require_live_index_reader(subject, body)
+    except (ValueError, OSError, RuntimeError) as exc:
+        unsent = never_handed_off(data_root, invocation)
+        effect = "this start is still unsent" if unsent else "the earlier handoff can only be looked up"
+        raise ReviewRouteUnavailable(f"{exc}; nothing was POSTed now, {effect}", held_before_send=unsent,
+                                     code="review_subject_unavailable" if unsent else REVIEW_START_LOOKUP_ONLY) from exc
 
 
 def continuation_generation_end(invocation: Any, record: Optional[Dict[str, Any]], run_id: str) -> Optional[float]:
@@ -583,25 +634,29 @@ def continuation_generation_end(invocation: Any, record: Optional[Dict[str, Any]
     return end
 
 
-def continuation_send_admitted(invocation: Any, end: Optional[float], request: Dict[str, Any], model: str,
-                               root: Any = None) -> None:
-    """Admit the POST of an explicit continuation's start (``continuation_send``) in the send callback itself, after
-    its gateway, START, checkpoint and launch steps, since any POST of a start with no run bound may begin new paid
-    work: known spend is below every fence a session seat meets, as every review wave is admitted
-    (``review_wave_budget_gate``: the root and original-group fences, fail-open on an unknown; a reached global limit
-    refuses only paid admission), and its window (``end``,
-    ``continuation_generation_end``) has not closed. A refusal keeps its key and bytes: its outcome stays UNKNOWN,
+def continuation_send_admitted(invocation: Any, end: Optional[float], root: Any = None, *, replay_source: Any = None) -> None:
+    """After source preparation and launch admission, a continuation's callback checks its window and
+    known spend (``review_wave_budget_gate``: root and original-group fences, fail-open on unknown spend), since
+    a POST with no bound run could begin paid work. A refusal keeps its key and bytes: its outcome stays UNKNOWN,
     never a definite absence, and its other refusals precede the deciding task's own Pause or budget pause, which holds
     only a START never handed off. An admitted send marks its START handed off (``START_HANDOFF``, one way) before the
-    transport call; a mark that did not land sends nothing. Every other send, and every known run's collection,
-    passes untouched."""
+    transport call; a mark that did not land sends nothing. A replay without a deciding operation still meets its owning
+    task's durable Stop (``replay_source``).
+    Initial sends and observation of known runs keep their existing rails."""
+    if replay_source is not None:
+        from ouroboros.review_custody import review_retry_cancelled
+        from ouroboros.review_execution import ReviewRouteUnavailable
+
+        if review_retry_cancelled(replay_source):
+            raise ReviewRouteUnavailable("The owning task no longer admits this review start's replay.",
+                                         code="review_replay_author_fenced")
     if not continuation_send(invocation):
         return
     from ouroboros.budget_pause import dispatch_fenced
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import current_review_operation
 
-    _continuation_ended(invocation, end, request, model)  # never a hold: Stop, unknown control, window, budget
+    _continuation_ended(invocation, end)  # never a hold: Stop, unknown control, window, budget
     operation = current_review_operation()
     author = operation.continuation_author if operation is not None else None
     if author is not None and (operation.continuation_pause_seen or dispatch_fenced(author.task_id)):
@@ -634,7 +689,7 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], request: D
                                          code="review_continuation_handoff_unrecorded")
 
 
-def _continuation_ended(invocation: Any, end: Optional[float], request: Dict[str, Any], model: str) -> None:
+def _continuation_ended(invocation: Any, end: Optional[float]) -> None:
     """The refusals no pause turns into a hold, in order: the deciding task's Stop or unreadable control, the known
     spend at a budget fence, the original window closed."""
     from types import SimpleNamespace

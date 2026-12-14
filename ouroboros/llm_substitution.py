@@ -182,15 +182,14 @@ def plan_account(plan: Any, target: dict, role: str, *, require_window_proof: bo
             or not getattr(plan, "window_witness_bound", False) or getattr(plan, "stale", True)
             or (route["source"], route["model"]) != (target["source"], target["resolved_model"])):
         return {}
-    status = getattr(plan, "status", "")
     if not require_window_proof:
-        return route if status == "confirmed" else {}
-    from ouroboros.capability_evidence import route_fingerprint
+        return route if getattr(plan, "status", "") == "confirmed" else {}
+    from ouroboros.capability_evidence import is_known, route_fingerprint
 
     scope = route_fingerprint(provider="claudexor", model=plan.model, base_url=getattr(plan, "route_base_url", ""),
                               options=dict(zip(("source_id", "credential_profile_id", "account_fingerprint"),
                                                (route[key] for key in _ACCOUNT))))
-    return route if status in {"asserted", "confirmed"} and account_bounded_window(
+    return route if is_known(plan, require_fresh=True) and account_bounded_window(
         getattr(plan, "window_record", None), scope) is not None else {}
 
 

@@ -116,11 +116,47 @@ def rows(root):
     return ledger_rows(root)
 
 
+@pytest.mark.parametrize("stage", ["reserve", "dispatch"])
+def test_money_contention_yields_to_presend_owner_before_retry(root, monkeypatch, stage):
+    from ouroboros import _usage_wait, queue_observation, store
+
+    usage_store.migrate_from_journal(root)
+    opens, sleeps = [], []
+    with owner(root), contextlib.ExitStack() as holder:
+        pending = ua.reserve_attempt(request(root)) if stage == "dispatch" else None
+        holder.enter_context(held_lock(root))
+        original = ua._locked
+
+        @contextlib.contextmanager
+        def observed(*args, **kwargs):
+            assert not opens or sleeps, "the accounting probe retried before the outside owner could wait"
+            opens.append(1)
+            with original(*args, **kwargs) as txn:
+                yield txn
+
+        def outside_sleep(seconds):
+            assert store.bounded_wait(1.0) == 1.0  # the acquisition context has unwound
+            sleeps.append(seconds)
+            holder.close()  # the real writer unlocks before the next probe, without a timer
+
+        monkeypatch.setattr(ua, "_locked", observed)
+        monkeypatch.setattr(queue_observation, "_sleep", outside_sleep)
+        if pending is None:
+            pending = ua.reserve_attempt(request(root))
+        else:
+            ua.mark_dispatched(pending)  # a ledger claim, never a provider call
+
+    assert opens == [1, 1] and sleeps == [_usage_wait.ACQUISITION_SLICE_SEC]
+    assert [(row["attempt_id"], row["state"]) for row in rows(root)] == [
+        (pending.attempt_id, "reserved" if stage == "reserve" else "dispatched")]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(root, monkeypatch, cancel):
     from ouroboros import _usage_wait
     from ouroboros.llm_stream import consume_stream_async
     from ouroboros.openrouter_cost import binding_for_target
+    from ouroboros.transport_custody import _capture_on_chain
     from tests._openrouter_wire import WireResponse, chunk, sse, target
 
     usage_store.migrate_from_journal(root)  # ordinary store setup, before starting either bound
@@ -173,10 +209,20 @@ def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(ro
                 raise value
             return await consume_stream_async(wire)
 
+        cancelled_in_run = []
+
         async def run():
             req = ua.AttemptRequest(model="vendor/fixture", provider="openrouter", reservation_usd=2,
                                     drive_root=root, provider_receipt_binding=binding_for_target(target()))
-            response = await ua.execute_physical_attempt_async(req, send)
+            try:
+                response = await ua.execute_physical_attempt_async(req, send)
+            except asyncio.CancelledError as exc:
+                # CPython 3.10 can replace the exception when awaiting the Task.
+                capture = exc.physical_attempt_capture
+                assert isinstance(capture, ua.PhysicalAttemptCapture)
+                assert ua.last_physical_attempt_capture() is capture
+                cancelled_in_run.append(capture)
+                raise
             return response, ua.last_physical_attempt_capture()
 
         monkeypatch.setattr(ua, "bind_provider_generation", observe)
@@ -207,7 +253,9 @@ def test_async_first_generation_real_writer_contention_keeps_loop_and_custody(ro
             if cancel:
                 with pytest.raises(asyncio.CancelledError) as interrupted:
                     await task
-                capture = interrupted.value.physical_attempt_capture
+                assert task.cancelled()
+                [capture] = cancelled_in_run
+                assert _capture_on_chain(interrupted.value) is capture
             else:
                 response, capture = await task
                 assert response.model_dump()["choices"][0]["message"]["content"] == "answer"
@@ -824,7 +872,9 @@ def test_last_poll_name_release_race_recontends_and_sends_once(root, monkeypatch
     def acquire(*args, **kwargs):
         waits.append(1)
         if len(waits) == 1:
-            raise ledger.UsageLockUnavailable("observed last-poll race", reason=facts["reason"])
+            error = ledger.UsageLockUnavailable("observed last-poll race", reason=facts["reason"])
+            error.rollback_confirmed = True  # this _locked double failed before entering the transaction
+            raise error
         with original(*args, **kwargs) as beat:
             yield beat
     monkeypatch.setattr(ua, "_locked", acquire)

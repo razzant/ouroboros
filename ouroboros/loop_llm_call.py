@@ -1398,7 +1398,9 @@ def call_llm_with_retry(
             _emit_main_llm_call_state(event_queue, call_identity, "started")
             repeat = TIMEOUT_REPEAT_KEY in accumulated_usage
             if repeat or letter or resume_send is not None: kwargs["wait_for_resources"] = False
-            strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=not (repeat or letter)))
+            ordinary_resume = not (repeat or letter)
+            strict = (single_physical_send(LegacyResumeSend(resume_send, task_id, round_id, auth_reissue=ordinary_resume,
+                                                           prefer_alternating=ordinary_resume and not local_consideration))
                       if resume_send is not None else single_physical_send(lambda r: claim_timeout_repeat(accumulated_usage, call_ids, r)) if repeat
                       else single_physical_send(lambda _reservation: None) if letter else contextlib.nullcontext())
             physical_context = refresh_attempt_prefix(physical_context, accumulated_usage, model, use_local)  # a retry after its own answer

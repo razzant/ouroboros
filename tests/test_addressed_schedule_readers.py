@@ -55,9 +55,9 @@ def test_policy_scan_is_outside_q_and_unchanged_due_work_admits(world, monkeypat
     register(world)
     reads = []
     original = followup_policy.policy_view
-    def observe(*args):
+    def observe(*args, **kwargs):
         reads.append(queue._queue_lock._is_owned())
-        return original(*args)
+        return original(*args, **kwargs)
     monkeypatch.setattr(followup_policy, "policy_view", observe)
     schedules.check_scheduled_tasks()
     assert reads[0] is False  # scan
@@ -71,8 +71,8 @@ def test_control_landing_after_offlock_observation_blocks_admission(world, monke
     register(world)
     original = followup_policy.policy_view
     observed = []
-    def race(*args):
-        view = original(*args)
+    def race(*args, **kwargs):
+        view = original(*args, **kwargs)
         if not observed:
             assert not queue._queue_lock._is_owned()
             observed.append(True)
@@ -93,9 +93,9 @@ def test_row_edit_during_policy_read_is_never_overwritten(world, monkeypatch):
     from supervisor import followup_policy, queue, queue_schedules as schedules
     record = register(world)
     original = followup_policy.policy_view
-    def edit(root, data, row):
+    def edit(root, data, row, **kwargs):
         assert not queue._queue_lock._is_owned()
-        view = original(root, data, row)
+        view = original(root, data, row, **kwargs)
         with schedules.schedule_transaction(root):
             current = schedules.load_schedule_store(root)
             changed = next(r for r in current["tasks"] if r["id"] == record["id"])

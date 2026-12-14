@@ -190,7 +190,8 @@ def processing_preference_retired_notice(
     """
     from ouroboros.model_slots import (
         MODEL_PROCESSING_PREFERENCES_KEY, ROLE_FOLLOWS, _effective_slot_view, _follow_chain, _role_breaks_follow,
-        model_role_option, normalize_model_role_options, normalize_processing_preference, resolve_processing_preference,
+        chat_takes_retired_processing, model_role_option, normalize_model_role_options,
+        normalize_processing_preference, resolve_processing_preference,
     )
 
     tier_words = {"standard": "Standard", "fast": "Fast", "economy": "Flex"}
@@ -216,18 +217,23 @@ def processing_preference_retired_notice(
         # Judge which roles break follow on the same proposed-slot view the runtime routes with.
         eff = _effective_slot_view(document or {})
         eff.update(dict(settings or {}))
+        try:  # a role the launch map sets keeps that tier: neither the old one nor Main's
+            own = normalize_model_role_options(
+                MODEL_PROCESSING_PREFERENCES_KEY, eff.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
+        except ValueError:
+            own = {}
         kept: List[str] = []
         follow_main_ordinary: List[str] = []
         safety_follows: str = ""
-        if not raw_prefs.get("main"):
+        if not raw_prefs.get("main") and own.get("main") == saved:
             kept.append("Main")
         for role in (*ROLE_FOLLOWS, "websearch"):
             if _role_breaks_follow(role, settings=eff):
-                if not raw_prefs.get(role):
+                if not raw_prefs.get(role) and own.get(role) == saved:
                     kept.append(role_names[role])
-            elif role in ROLE_FOLLOWS and not raw_prefs.get(role):
+            elif role in ROLE_FOLLOWS and not raw_prefs.get(role) and not own.get(role):
                 chain = _follow_chain(role, settings=eff)
-                if role == "safety" and "main" not in chain:
+                if role == "safety" and ("main" not in chain or own.get("light")):  # Light's own tier ends it
                     try:
                         safety_tier = resolve_processing_preference("safety", settings=eff)
                     except ValueError:
@@ -236,10 +242,7 @@ def processing_preference_retired_notice(
                     safety_follows = f"Safety follows Light ({safety_label})"
                 else:
                     follow_main_ordinary.append(role_names[role])
-        main_chat_kept = bool(
-            str((document or {}).get("OUROBOROS_MAIN_CHAT_MODEL") or "").strip()
-            and not str((document or {}).get("OUROBOROS_MAIN_CHAT_PROCESSING") or "").strip()
-        )
+        main_chat_kept = chat_takes_retired_processing(document or {})
         if main_chat_kept:
             kept.append("Main Chat")
         try:
@@ -262,7 +265,11 @@ def processing_preference_retired_notice(
         if safety_follows:
             clauses.append(safety_follows)
         detail = "; ".join(clauses) if clauses else f"Main's tier ({main_label}) now drives roles that follow Main"
-        chat_hint = " Choose Default in Main Chat if you want it to follow Main." if main_chat_kept else ""
+        chat_hint = ""
+        if main_chat_kept:
+            chat_hint = " Choose Main's model reference and Default to follow Main's ordinary tier in Main Chat."
+        elif eff.get("OUROBOROS_MAIN_CHAT_MODEL") and not eff.get("OUROBOROS_MAIN_CHAT_PROCESSING"):
+            chat_hint = " Main Chat has its own model and Default uses that route's tier instead of the old global tier."
         return (f"⚙️ Global Processing ({label}) is retired. {detail}.{chat_hint} "
                 "Existing active concrete Project rooms kept their prior tier, while Web search on Auto, Fallback "
                 "models, and Subagents without their own tier keep their caller's or route default. "

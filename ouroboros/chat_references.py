@@ -54,8 +54,20 @@ def accepted_work_card(reference: Any) -> Dict[str, Any]:
     a reader holding the Reply's reference without its chat row; no task is read and nothing is granted. {} for any
     other reference, an unresolved ``task:`` address included: it captured no card to name."""
     reference = reference if isinstance(reference, Mapping) else {}
-    if not (str(reference.get("address") or "").startswith("task:") and reference.get("kind") == "work_card"
-            and not reference.get("unresolved")):
+    address = reference.get("address")
+    if not (isinstance(address, str) and address.startswith("task:") and reference.get("kind") == "work_card"
+            and reference.get("task_id", address[5:]) == address[5:] and reference.get("role", "assistant") == "assistant"
+            and not any(reference.get(key) for key in ("unresolved", "excerpt", "program_source", "card_id"))):
+        return {}
+    from ouroboros.task_results import validate_task_id
+
+    try:
+        if validate_task_id(address[5:]) != address[5:]:
+            return {}
+    except ValueError:
+        return {}
+    if any(key in reference and type(reference[key]) is not (int if key in ("chat_id", "chars") else str)
+           for key in WORK_CARD_FIELDS):
         return {}
     return {key: reference[key] for key in WORK_CARD_FIELDS if key in reference}
 
@@ -198,9 +210,19 @@ def _captured_source(reference: Mapping[str, Any], text: str) -> dict:
     return {}
 
 
+def corpus_reply_target(root: Any, reference: Any, *, held: Any = None) -> Dict[str, Any]:
+    """A host-accepted Reply's target for an owner corpus, not a rendered source or an authority check.
+
+    A rebuilt owner row can hold the card separately; an ordinary reference keeps its existing reader.
+    """
+    return accepted_work_card(reference or held) or reply_target(root, reference)
+
+
 def selected_reply_target(root, source, matching_deliveries):
-    """Use the selected row's retained target, or later deliveries of that same address and passage."""
+    """Keep the selected row's accepted card preview, else its retained target or a later copy of its passage."""
     held = source.get("_owner_reply_target")
+    if card := accepted_work_card(source.get("reply_to")) or accepted_work_card(held):
+        return card  # a card preview cannot take a body from another delivery
     target = held if isinstance(held, Mapping) and held else reply_target(root, source.get("reply_to"))
     if not target.get("address") or has_source(target):
         return target

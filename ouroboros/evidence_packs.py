@@ -239,7 +239,8 @@ def mark_if_damaged(root: Any, exc: Optional[BaseException]) -> None:
             (packs_dir(root) / DAMAGED_MARK).touch()
 
 
-def _index_valid(path: pathlib.Path, tier: str, *, wait_sec: float = INDEX_WAIT_SEC, reader: bool = False) -> bool:
+def _index_valid(path: pathlib.Path, tier: str, *, wait_sec: float = INDEX_WAIT_SEC, reader: bool = False,
+                 deadline: Optional[float] = None) -> bool:
     """The cache's O(1) facts: its header names ``tier`` and its meta row this schema version, which a file refusing
     that read itself (``_UNUSABLE``) fails; damage behind them shows at the read meeting it. Busy, I/O or a refused open
     propagates; only the builder acts on this runtime's tier or journal policy (a reader may be another runtime's)."""
@@ -250,9 +251,11 @@ def _index_valid(path: pathlib.Path, tier: str, *, wait_sec: float = INDEX_WAIT_
                                       reason="tier_mismatch")
         return False
     try:
-        with contextlib.closing(store.connect(path, tier, wait_sec=wait_sec)) as conn:
+        with contextlib.closing(store.connect(path, tier, wait_sec=wait_sec, _deadline=deadline)) as conn:
             version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
     except sqlite3.Error as exc:
+        if isinstance(exc, store.StoreOpenUnavailable):
+            raise  # a failed identity probe gives neither a schema verdict nor a journal conversion decision
         if store.busy(exc):
             raise store.StoreBusy("evidence index validation busy", reason="contention") from exc
         if _damaged(exc) or isinstance(exc, sqlite3.OperationalError) and str(exc) in _UNUSABLE:
@@ -304,7 +307,7 @@ def _index_rebuild_lock(root: pathlib.Path):
             yield
     except store.StoreBusy as exc:
         if not held and exc.reason == "contention" and (identity := index_retry.lock_state(root / "state" / INDEX_LOCK_NAME, _INDEX_LOCK_STALE_SEC)) is not None:
-            raise IndexRebuildBlocked({"kind": "lock", "identity": identity}) from exc
+            raise IndexRebuildBlocked({"kind": "lock", "identity": identity}, refusal=exc) from exc
         raise
 
 
@@ -412,18 +415,19 @@ def open_index(root: Any, *, write: bool = False, wait_sec: float = INDEX_WAIT_S
     root = pathlib.Path(root)
     path, tier = packs_dir(root) / INDEX_NAME, index_tier(root)
     wait_sec = _index_wait(wait_sec)
+    deadline = store.acquisition_deadline(wait_sec)
     try:
         with store.name_lock(root, INDEX_LOCK_NAME, timeout_sec=wait_sec):
             marked = (path.parent / DAMAGED_MARK).exists()
-            if marked or not _index_valid(path, tier, wait_sec=wait_sec, reader=not write):
+            if marked or not _index_valid(path, tier, deadline=deadline, reader=not write):
                 if not marked:
                     with contextlib.suppress(OSError):  # the job's due fact; a read-only root keeps the answer
                         (path.parent / DAMAGED_MARK).touch()
                 raise EvidenceUnavailable("evidence_unavailable: the evidence index awaits its rebuild by maintenance",
                                           reason="damaged")
             try:
-                with contextlib.closing(store.connect(path, tier, wait_sec=wait_sec)) as conn:
-                    with store.transaction(conn, write=write):
+                with contextlib.closing(store.connect(path, tier, _deadline=deadline)) as conn:
+                    with store.transaction(conn, write=write, commit_wait_sec=wait_sec if tier == store.TIER_ENFORCED else None):
                         yield conn
             except sqlite3.DatabaseError as exc:
                 mark_if_damaged(root, exc)  # SQLITE_CORRUPT, SQLITE_NOTADB; never a caller's mistyped or refused SQL
