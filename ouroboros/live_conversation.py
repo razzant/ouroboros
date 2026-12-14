@@ -15,7 +15,7 @@ import queue
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 
 from ouroboros import live_context_view
@@ -562,7 +562,7 @@ class ConversationHost:
     async def check(self):
         from ouroboros.live_usage import check_live_budget
         from ouroboros.store import StoreBusy, acquisition_budget
-        from ouroboros.usage_accounting import BudgetExceeded
+        from ouroboros.usage_accounting import BudgetExceeded, UsageLockUnavailable
 
         waiter = self.ctx.model_wait_context
         if waiter is None:
@@ -596,13 +596,12 @@ class ConversationHost:
                 await asyncio.shield(reading)
                 return
             except asyncio.CancelledError:
-                try:
+                with suppress(Exception):  # cancellation still owns this completed read, never a new effect
                     await joined(reading)
-                except Exception:
-                    pass  # cancellation still owns this completed read, never a new effect
                 raise
-            except StoreBusy as exc:
-                if exc.reason != "contention":
+            except (StoreBusy, UsageLockUnavailable) as exc:
+                if exc.reason != "contention" or (isinstance(exc, UsageLockUnavailable)
+                                                  and not getattr(exc, "rollback_confirmed", False)):
                     raise
                 await asyncio.sleep(.05)
             except BudgetExceeded as exc:

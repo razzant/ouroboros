@@ -6,7 +6,6 @@ never refuses a start a completed capture of the same state would fit: ``test_th
 """
 from __future__ import annotations
 
-import datetime
 import json
 import math
 import threading
@@ -17,6 +16,10 @@ import pytest
 
 from ouroboros import capability_evidence as ce, context, context_fit as fit, context_start_bound as bound
 from ouroboros.context_budget import NANO_MIN_HEADROOM_TOKENS
+from tests._context_start_testing import (
+    build, distinct_routes as _distinct_routes, refused_call_window_line as _refused_call_window_line,
+    route_at, witness as _witness,
+)
 from tests import _memory_scale_fixture as scale
 
 RESERVE = max(min(NANO_MIN_HEADROOM_TOKENS, 16_384), 10_000)  # Nano's reply reserve on these routes
@@ -44,13 +47,6 @@ def drive(tmp_path, monkeypatch):
     monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
     monkeypatch.setattr(context, "utc_now_iso", lambda: "2026-11-26T12:00:00+00:00")
     return scale.install(tmp_path / "drive")
-
-
-def build(drive, route_resolver, *, text="Continue in this room.", mode="nano", ctx=None, task=None, tool_registry=None):
-    env, memory = scale.env_on(drive)
-    task = task or {"id": "start", "type": "task", "chat_id": 1, "text": text, "_is_direct_chat": True}
-    return context.build_context_fit_plan(env, memory, task, preferred_mode=mode, ctx=ctx, tool_schemas=scale.tools(),
-                                          route_resolver=route_resolver, tool_registry=tool_registry)
 
 
 def test_start_prices_the_same_capped_catalog_and_notice_as_main(drive, monkeypatch):
@@ -179,26 +175,6 @@ def test_a_frame_just_under_the_window_reaches_the_ordinary_fit_unchanged(drive,
         with monkeypatch.context() as patch:
             patch.setattr(bound, "refuse_before_capture", lambda *_a, **_kw: None)
             assert outcome(window) == with_bound
-
-
-def _distinct_routes():
-    """The shipped call routes (``skills/*/plugin.py``) without rows that repeat one case, plus a hard 85k text route:
-    ``(label, provider, RouteFacts or None)``. Two models with the same provider and facts are one case."""
-    rows, seen = [], set()
-    for skill, model, facts in scale.call_routes():
-        key = (skill, facts.basis, facts.working_reserve_tokens)
-        if key not in seen:
-            seen.add(key)
-            rows.append((f"{skill}:{model}", skill, facts))
-    return rows + [("text:85k", "synthetic", None)]
-
-
-def route_at(provider, facts, window):
-    """The route of one row, answering ``window``: its provider, unit basis and working reserve from its facts."""
-    if facts is None:
-        return scale.route_resolver(window, "provider", None)
-    return scale.route_resolver(window, facts.basis, facts.working_reserve_tokens, provider=provider,
-                                facts=replace(facts, conversation_window_tokens=window, accepted_input_tokens=None))
 
 
 REVERSED = ('"' * 400_000, "a" * 400_100)  # the raw-shorter connections form is the one with more escaped characters
@@ -442,12 +418,6 @@ def test_marks_count_only_when_the_chronicle_is_already_active(tmp_path, monkeyp
     assert not activated
 
 
-def _witness(density, chars, *, hours, fp="synthetic-route", view="owner_turn"):
-    observed = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
-    return {"prompt_chars": chars, "prompt_tokens": int(density * chars / 4), "observed_at": observed.isoformat(),
-            "basis": ce.MAIN_DENSITY_BASIS, "route_fp": fp, "view_kind": view}
-
-
 def test_a_provider_route_uses_the_lowest_fresh_witness_capped_at_one(drive, monkeypatch, tmp_path):
     root = tmp_path / "evidence"
     path = ce._store_path(root)
@@ -562,19 +532,21 @@ def _keyless(monkeypatch, route):
 
 def test_a_key_less_text_route_is_refused_before_the_capture_on_the_fits_own_read(drive, monkeypatch):
     """DISPOSITIONS F06: the route's cached facts are read without fetching; a refusal stands on the second answer,
-    the fit's own read (``route_start_read``), and carries the serving program the fit's refusal would name (F08)."""
+    the fit's own read (``route_start_read``), and carries that read's Ollama locality and maximum (F08)."""
     calls = []
     plain = resolver(25_000, calls=calls)
 
     def ollama(task, *, allow_fetch):
         route, evidence = plain(task, allow_fetch=allow_fetch)
-        return {**route, "_resolved_target": {"ollama_record": {"protocol": "ollama"}}}, evidence
+        record = {"protocol": "ollama", "shown_at": ce.utc_now_iso(), "cloud_proxy": not allow_fetch,
+                  "local_model": allow_fetch, "maximum": 80_000 if allow_fetch else 40_000}
+        return {**route, "_resolved_target": {"ollama_record": record}}, evidence
     capture_spy(monkeypatch, fail=True)
     with pytest.raises(fit.MinimumViewUnfit) as raised:
         build(drive, _keyless(monkeypatch, ollama))
     assert raised.value.memory_measured is False and raised.value.window_tokens == 25_000
     assert calls == [(False, False, False), (True, True, False)]  # a cached read, then the fit's own read
-    assert raised.value.server_program == "ollama"
+    assert raised.value.ollama_may_run_locally is True and raised.value.ollama_maximum == 80_000
 
 
 def test_a_key_less_route_whose_own_read_holds_the_frame_is_not_refused_early(drive, monkeypatch):
@@ -599,7 +571,6 @@ def test_the_early_refusal_names_the_window_in_effect_with_its_own_source_and_da
     """Both directions on the early bound's raise site (no capture runs): the refusal carries the projection of the
     window it refused on; a call whose catalogue declares that number credits the catalogue (every shipped engine),
     one whose catalogue declares none names the window's own source and date, never "not recorded"."""
-    from tests.test_context_minimum_view_unfit import _refused_call_window_line
     from ouroboros.contracts.realtime import RouteFacts
 
     def dated(task, *, allow_fetch):
@@ -636,7 +607,6 @@ def test_a_refusal_names_the_window_record_of_the_mode_that_binds(drive, monkeyp
     Nano's record (Nano's reserve), whose binding limit can be another source than Max's; Details say that source
     in a person's words and whether its number is an input limit or a total. With one source (the other direction)
     the credit is that source, a total."""
-    from tests.test_context_minimum_view_unfit import _refused_call_window_line
     from ouroboros.contracts.realtime import RouteFacts
 
     record = _two_sources() if sources == "two" else replace(_two_sources(), input=None)

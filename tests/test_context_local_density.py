@@ -1184,6 +1184,152 @@ def _first_round(env, task, plan, monkeypatch):
     return message, passes, sent, call
 
 
+@pytest.mark.parametrize(("tokenizer", "role"), [
+    ("uniform", "main"), ("cyrillic", "main"), ("uniform", "lead"),
+], ids=["uniform", "cyrillic", "room-lead"])
+def test_the_local_limit_named_holds_at_both_tokenizers_without_a_new_count(routes, monkeypatch, tmp_path, tokenizer, role):
+    """The original minimum count includes the memory the sample underprices. Changing just the limit to the number
+    in the notice must admit the first actual request to the same stub server, without a recovery pass or pointer."""
+    from ouroboros import context_start_advice, response_limits
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.host_notice import notice_line
+    from tests._shared import saved_settings
+
+    local, _, _ = routes
+    def room_choice(_env, task):
+        task["metadata"] = {"lead": {"source": "room", "model": MODEL, "use_local": True}}
+
+    if role == "lead":
+        saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL="openai::cloud-main", USE_LOCAL_MAIN=False,
+                       OUROBOROS_MODEL_CONTEXT_WINDOWS={"main": 20_000})
+    env, core, task, _ = _seeded(tmp_path, mark_lines=1_800, shape=room_choice if role == "lead" else None)
+    counted, observed, route_reads = [], [], []
+    count = _uniform(counted, 1.5) if tokenizer == "uniform" else _cyrillic_dense(counted)
+    assert core.section_task_id == task["id"] and core.section_root
+
+    def start(window):
+        _instance(monkeypatch, _exact(count, window=window), window=window)
+        evidence = ce.CapabilityEvidence(window, "confirmed", ce.SOURCE_LOCAL_HEALTH, local, model=MODEL, provider="local",
+                                         ts=ce.utc_now_iso(), window_instance_id="7")
+
+        def resolve(task, *, allow_fetch):
+            route_reads.append(allow_fetch)
+            if role == "lead":
+                route, settings = context_fit._context_route(task)
+                assert (route["model_role"], route["provider"], route["model"]) == ("lead", "local", MODEL)
+                return route, response_limits.apply_context_role_window(evidence, route, settings)
+            return {"model": MODEL, "provider": "local", "use_local": True}, evidence
+
+        return build_context_fit_plan(env, core, task, preferred_mode="nano", tool_schemas=[], reasoning_effort="medium",
+                                      route_resolver=resolve)
+
+    def snapshot():
+        return (len(counted), len(route_reads),
+                sorted((p, p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*") if p.is_file()))
+
+    advise = context_start_advice.advise
+
+    def watched(*args, **kwargs):
+        before = snapshot()
+        advise(*args, **kwargs)
+        observed.append(before == snapshot())
+
+    monkeypatch.setattr(context_start_advice, "advise", watched)
+    with pytest.raises(context_fit.MinimumViewUnfit) as refused:
+        start(20_000)
+    unfit = refused.value
+    assert unfit.memory_measured and unfit.response_reserve_tokens == 5_000
+    text, usage, _ = _context_capacity_terminal(unfit)
+    row = usage["host_notice_row"]
+    displayed = row["notice"]["values"]["need"]
+    assert displayed in text and displayed in row["text"]
+    rendered = notice_line(row, "en")
+    assert row["notice"]["step"] == "retry_local_context" and "Settings › Models › Local model" in rendered
+    assert "Settings › Models › Main" not in rendered
+    assert observed == [True] and len(counted) >= 2  # original sample and minimum; no extra count or write in the forecast
+    named = int(displayed.replace(",", ""))
+    plan = start(named)
+    assert plan.window_record.total.tokens == named > 20_000 and plan.output_reserve_tokens > 5_000
+    assert (plan.model, plan.provider, plan.model_role) == (MODEL, "local", role)
+    before_send = len(counted)
+    message, passes, sent, _ = _first_round(env, task, plan, monkeypatch)
+    assert len(sent) == 1 and message["content"] == "Reply." and not passes
+    prompt = _flat(sent[0]["messages"])
+    assert "[CONTEXT_FACTS]" in prompt and "[Exact task input source]" not in prompt
+    assert json.loads(core.user_content_json) in prompt
+    assert any(payload["messages"] == sent[0]["messages"] for payload in counted[before_send:]), "counted the actual first input"
+
+
+@pytest.mark.parametrize(("mode", "evidence", "small"), [
+    pytest.param("low", "witnesses", False, id="low-witnesses"),
+    pytest.param("low", "cold", False, id="low-cold"),
+    pytest.param("nano", "no_exact_count", False, id="nano-no_exact_count"),
+    pytest.param("nano", "no_exact_count", True, id="nano-small-refusal"),
+])
+def test_retry_of_main_role_does_not_resize_the_builtin_serving_buffer(routes, monkeypatch, tmp_path, mode, evidence, small):
+    """An 80k Main role is independent of the loaded 262,144 buffer. An editable role window keeps its 65,536 output
+    ceiling, including when a larger role window enters another density band. With no witnesses: diagnosis only.
+    In Nano the sender can allocate a reply against the larger buffer even when the first request gets no exact count;
+    the advised role window must still hold that request at admission. For a small protected input, one extra
+    envelope at the refusal's Nano reserve was not enough to reach that first request's much larger reply."""
+    from dataclasses import asdict
+    from ouroboros.agent_dispatch import _context_capacity_terminal
+    from ouroboros.context_window import WindowLimit
+    from ouroboros.response_limits import apply_context_role_window
+    from tests import _memory_view_synthetic as syn
+    from ouroboros.memory_view_job import canonical_view
+
+    local, _, _ = routes
+    env, core, task, _ = _seeded(tmp_path, mark_lines=0)
+    initial, owner_chars, fixed_chars = (30_000, 24_000, 72_000) if small else (80_000, 86_000, 236_000)
+    words = {**syn.spoken(1, "human", owner_chars), "owner_side": True, "immune": True}
+    # Use only the relevant protected input, without _seeded's optional host sections or knowledge index.
+    core = context_fit.ContextCore(base_prompt="SYSTEM", bible_md="BIBLE", body_map="# Architecture", development_md="",
+        semi_stable_text="f" * fixed_chars, dynamic_text="", user_content_json=core.user_content_json,
+        memory_view=canonical_view(syn.snapshot(room_facts=syn.room("1", lane1=[words]))))
+    physical = 262_144
+    measure = _exact(_uniform([], 1.0), window=physical) if mode == "low" else lambda *_a, **_kw: {"supported": False}
+    _instance(monkeypatch, measure, window=physical)
+    if mode == "nano":
+        _one_notice(monkeypatch)  # this case is about the sender's estimated reply, not native paging
+    limit = WindowLimit(physical, "total", ce.SOURCE_LOCAL_HEALTH, ce.utc_now_iso(), instance_id="7")
+    observed = ce.CapabilityEvidence(physical, "confirmed", ce.SOURCE_LOCAL_HEALTH, local, model=MODEL,
+        provider="local", ts=limit.observed_at, window_instance_id="7", server_window=asdict(limit))
+    if evidence != "cold":
+        samples = ((22_000, 1.0), (45_000, 1.0)) if small else ((33_000, 1.5), (130_000, 1.0))
+        for raw, ratio in samples:
+            ce.record_token_density(tmp_path, "local-model", prompt_chars=raw * 4, prompt_tokens=int(raw * ratio),
+                                    route_fp=local, basis=ce.MAIN_DENSITY_BASIS, view_kind="owner_turn")
+    route = {"provider": "local", "model": MODEL, "use_local": True, "model_role": "main"}
+
+    def start(window):
+        settings = {"OUROBOROS_MODEL": MODEL, "USE_LOCAL_MAIN": True, "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": window}}
+        return build_context_fit_plan(env, core, task, preferred_mode=mode, tool_schemas=[], reasoning_effort="medium",
+            route_resolver=lambda *_a, **_kw: (route, apply_context_role_window(observed, route, settings)))
+
+    with pytest.raises(context_fit.MinimumViewUnfit) as raised:
+        start(initial)
+    unfit = raised.value
+    assert unfit.memory_measured and unfit.window["source"] == ce.SOURCE_USER_SETTING
+    if evidence == "cold":
+        assert unfit.retry_limit_tokens is None
+        return
+    row = _context_capacity_terminal(unfit)[1]["host_notice_row"]
+    assert row["notice"]["step"] == "retry_main_window"
+    window = int(row["notice"]["values"]["need"].replace(",", ""))
+    plan = start(window)
+    assert (initial if small else 115_000) < window < physical and plan.window_record.total.tokens == window
+    assert plan.output_reserve_tokens == 65_536 and plan.window_record.contradicted_by.tokens == physical
+    message, passes, sent, _ = _first_round(env, task, plan, monkeypatch)
+    assert message["content"] == "Reply." and len(sent) == 1 and not passes
+    if mode == "nano":
+        assert sent[0]["max_tokens"] == 65_536
+        assert window >= unfit.estimated_input_tokens + sent[0]["max_tokens"]
+    if small:
+        assert unfit.alternate_start_input and unfit.response_reserve_tokens < sent[0]["max_tokens"]
+        assert "[Exact task input source]" not in _flat(sent[0]["messages"])
+
+
 INTERRUPTED = ('- Interrupted project work "Fixture work" (fixturework001) in "Fixture project", 1 minute ago: '
                "provider_unavailable; project room answer unknown; Continue open (provider_unavailable); "
                "get_task_result(task_id='fixturework001')")
