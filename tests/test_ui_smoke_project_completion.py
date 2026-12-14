@@ -466,15 +466,39 @@ def test_ui_folded_completion_excludes_late_table_focus(direct_server_with_data,
             browser.close()
 
 
+# The held answer as laid out (#4700): its box, the stylesheet's clip, its content, the diagram still waiting with no
+# Copy of its own, and the row's fold marks. CUT is the experiment's condition, MARKED the app's answer to it.
+ANSWER = """row => { const message = row.querySelector(':scope > .message'), css = message && getComputedStyle(message);
+    return message && {connected: row.isConnected, folded: row.classList.contains('is-folded'),
+        clipped: message.hasAttribute('data-fold-clipped'), client: message.clientHeight, content: message.scrollHeight,
+        lineHeight: css.lineHeight, lines: css.getPropertyValue('--project-answer-lines').trim(), maxHeight: css.maxHeight,
+        enhanced: row.dataset.chatMarkdownEnhanced === 'true',
+        held: Boolean(message.querySelector('.md-mermaid[data-mermaid-source]:not(.is-rendered)')),
+        copies: message.querySelectorAll('[data-code-copy]').length,
+        resizing: Boolean(row.closest('[data-resizing]')), laid: row.hasAttribute('data-laid')}; }"""
+IS_CUT = "a => a?.connected && a.client > 0 && a.maxHeight !== 'none' && a.content > a.client + 1 && a.held && !a.copies"
+CUT = f"row => {{ const a = ({ANSWER})(row); return ({IS_CUT})(a) && a; }}"
+MARKED = f"""row => {{ const a = ({ANSWER})(row);
+    return !({IS_CUT})(a) ? 'lost' : a.folded && a.clipped && 'marked'; }}"""
+
+
 @pytest.mark.ui_browser
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
-def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_with_data, engine):  # noqa: F811
-    """A late real Mermaid load failure cannot add a hidden keyboard stop."""
+def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """A late real Mermaid load failure cannot add a hidden keyboard stop. Cold, with the diagram's script held: once
+    the answer is laid out cut at its fold, that same row is marked folded, the late fallback adds no keyboard stop, and
+    the Project shows the whole answer with an ordinary Copy."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-    import re
+    import json
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import expect, sync_playwright
     from ouroboros.projects_registry import create_project
 
+    from tests._shared import producer_evidence_dir
+
+    evidence = producer_evidence_dir(tmp_path / "evidence", "held-fold") / f"fold-{engine}.json"
+    facts = {}
     root = direct_server_with_data["data_dir"]
     project = create_project(root, f"late-diagram-{engine}", name="Diagram report")
     # The fallback is also an implicitly keyboard-focusable overflowing code box.
@@ -494,17 +518,34 @@ def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_wi
         page = browser.new_page(viewport={"width": 1146, "height": 792})
         page.add_init_script("""window.__copied = []; Object.defineProperty(navigator, 'clipboard', {configurable: true,
             value: {writeText: async text => { window.__copied.push(text); }}});""")
-        pending = []
+        pending, node = [], None
         page.route("**/mermaid.min.js", lambda route: pending.append(route))
         try:
             with page.expect_request("**/mermaid.min.js"):
                 page.goto(direct_server_with_data["url"], wait_until="domcontentloaded")
             row = page.locator('#chat-messages .project-answer[data-task-id="late-diagram"]')
-            expect(row).to_have_class(re.compile(r'\bis-folded\b'))
+            # The experiment's condition first, on one node: the answer laid out and cut while its diagram is held. Not
+            # met, the fixture or the page failed and the mark is not judged; met, that same node must be marked folded.
+            node = row.element_handle(timeout=10_000)
+            try:
+                facts["cut"] = page.wait_for_function(CUT, arg=node, timeout=10_000).json_value()
+            except PlaywrightTimeout:
+                facts["cut_timeout"] = node.evaluate(ANSWER)
+                raise AssertionError(f"the held answer was never laid out cut at its fold: {facts}") from None
+            assert len(pending) == 1, f"the diagram's script is requested once and held: {len(pending)} held"
+            try:
+                facts["mark"] = page.wait_for_function(MARKED, arg=node, timeout=5_000).json_value()
+            except PlaywrightTimeout:
+                facts["mark"] = "not observed"
+            facts["before_fallback"] = node.evaluate(ANSWER)
+            assert facts["mark"] == "marked" and len(pending) == 1, f"held cut was not marked folded: {facts}, {len(pending)} held"
+            assert row.evaluate("(n, held) => n === held", node), "the row the keyboard reads is the one cut and marked"
             assert row.locator('[data-code-copy]').count() == 0
             pending.pop().abort()
+            facts["fallback_requested"] = True
             button = row.locator('[data-code-copy]')
             expect(button).to_have_attribute('tabindex', '-1')
+            facts["after_fallback"] = {**node.evaluate(ANSWER), "copyTabIndex": button.get_attribute('tabindex')}
             row.locator('.sender').click()
             reference = row.locator('[data-intent="open-project"]')
             for _ in range(12):
@@ -513,20 +554,33 @@ def test_ui_folded_completion_excludes_delayed_diagram_fallback(direct_server_wi
                 if reference.evaluate('n => n === document.activeElement'):
                     break
             expect(reference).to_be_focused()
-            assert row.locator('.message').evaluate('n => n.scrollTop') == 0
+            facts["tab_reached_reference"] = True
+            facts["main_scroll_top"] = row.locator('.message').evaluate('n => n.scrollTop')
+            assert facts["main_scroll_top"] == 0
             page.unroute("**/mermaid.min.js")
             page.route("**/mermaid.min.js", lambda route: route.abort())
             reference.click()
             panel = page.locator(f'#panel-pchat-{project["id"]}')
             ordinary = panel.locator('[data-code-copy]')
             expect(ordinary).to_be_visible()
-            assert ordinary.evaluate('n => n.tabIndex') == 0
+            facts["project_copy_tab_index"] = ordinary.evaluate('n => n.tabIndex')
+            assert facts["project_copy_tab_index"] == 0
             ordinary.click()
             expect(ordinary).to_have_text('Copied')
             copied = page.evaluate('() => window.__copied.at(-1)')
             assert copied == panel.locator('.md-code-block pre > code').inner_text()
             assert copied.strip() == diagram_source
+            last = _LONG_ANSWER.rsplit('\n\n', 1)[-1].strip()
+            expect(panel.locator('.chat-bubble.assistant .message').get_by_text(last, exact=True)).to_be_visible()
+            facts["project_exact_copy_and_tail"] = True
         finally:
+            facts["pending"] = len(pending)
+            if node is not None:
+                try:
+                    facts["last_mirror"] = node.evaluate(ANSWER)
+                except PlaywrightError:
+                    facts["last_mirror"] = None  # a lost page is not a measurement of the mirror
+            evidence.write_text(json.dumps(facts, indent=2), encoding="utf-8")
             browser.close()
 
 

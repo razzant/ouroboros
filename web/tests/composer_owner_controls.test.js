@@ -965,6 +965,44 @@ test('closed, the capsules keep their names while the line holds them; a narrowe
     m.controls.destroy();
 });
 
+test('a feed lane fits closed names in the same turn without relaying out an open strip', async () => {
+    const m = mountPair();
+    const names = () => [m.contextEl.dataset.nameFit, m.effortEl.dataset.nameFit];
+    let width = 307;
+    m.row.getBoundingClientRect = () => ({ width });
+    m.contextEl.querySelector('.chat-capsule-name').getBoundingClientRect = () => ({ width: 52 });
+    m.effortEl.querySelector('.chat-capsule-name').getBoundingClientRect = () => ({ width: 40 });
+    m.effortEl.getBoundingClientRect = () => {
+        const top = width < 307 && m.contextEl.dataset.nameFit !== 'off' ? 40 : 0;
+        return { top, bottom: top + 32, width: 130 };
+    };
+    try {
+        m.controls.fit();
+        assert.deepEqual(names(), [undefined, undefined]);
+        width = 295; // only the inner line narrowed, with no box observer or state update
+        m.controls.fit();
+        assert.deepEqual(names(), ['off', undefined]);
+        assert.equal(m.effortEl.getBoundingClientRect().top, 0);
+
+        width = 307;
+        m.controls.fit();
+        await m.press(m.contextHead, 0);
+        assert.equal(m.contextHead.getAttribute('aria-expanded'), 'true');
+        const focus = m.doc.activeElement, fit = m.contextEl.dataset.fit;
+        let layouts = 0;
+        m.controls.context.capsule.relayout = () => { layouts++; };
+        width = 295;
+        m.controls.fit();
+        assert.deepEqual(names(), [undefined, undefined]);
+        assert.equal(layouts, 0, 'leave the open strip to its own geometry observer');
+        assert.equal(m.contextEl.dataset.fit, fit);
+        assert.equal(m.contextHead.getAttribute('aria-expanded'), 'true');
+        assert.equal(m.doc.activeElement, focus);
+    } finally {
+        m.controls.destroy();
+    }
+});
+
 test('closed names give way one at a time, the longest first: two equal values keep the words that tell them apart (U123)', () => {
     const m = mountPair();
     const name = (capsule) => capsule.querySelector('.chat-capsule-name');

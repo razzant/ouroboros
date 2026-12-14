@@ -9,6 +9,8 @@ The ordinary capsule suite independently covers opening/closing, gestures and RT
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests.test_composer_capsules_browser import LONG_VALUES, _observe_context, _record, _sent
@@ -22,7 +24,8 @@ PROBE = """() => {
     window.__composerPaint = { samples: [], errors: [], phase: 'mount' };
     const probe = window.__composerPaint;
     window.addEventListener('error', e => probe.errors.push(String(e.message)));
-    probe.sample = row => {
+    // `source`: 'ro', a delivery of the row's own observer, before paint; 'final', a read after the phase's frames.
+    probe.sample = (row, source) => {
         const r = row.getBoundingClientRect();
         if (!(r.width > 0 && r.height > 0)) return;
         // Latest stands outside the flow, in the reserved end pad or above the phone's line.
@@ -30,22 +33,26 @@ PROBE = """() => {
             && !n.matches('.chat-scroll-bottom-btn'));
         if (!kids.length) return;
         const boxes = kids.map(n => n.getBoundingClientRect()), css = getComputedStyle(row);
+        const line = Math.max(...boxes.map(b => b.height)) +
+            ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'].reduce((sum, key) => sum + parseFloat(css[key]), 0);
         probe.samples.push({
-            phase: probe.phase, room: row.closest('#page-chat, .chat-instance-panel')?.id,
-            width: r.width, height: r.height,
+            phase: probe.phase, source, room: row.closest('#page-chat, .chat-instance-panel')?.id,
+            width: r.width, height: r.height, line,
             oneLine: Math.max(...boxes.map(b => b.top)) - Math.min(...boxes.map(b => b.top)) < 2,
             contained: boxes.every(b => b.left >= r.left + parseFloat(css.paddingLeft) - 1 && b.right <= r.right - parseFloat(css.paddingRight) + 1),
             compact: row.dataset.ownerCompact || '', solo: row.dataset.ownerSolo || '',
+            // The feed's lane the row inherits (chat.js updateMessagesPadding) and the cap its values were given.
+            lane: css.getPropertyValue('--chat-feed-lane').trim(), cap: row.style.getPropertyValue('--capsule-value-cap'),
             known: row.querySelector('.chat-effort-range')?.dataset.known,
             names: [...row.querySelectorAll('.chat-capsule-name')].map(n => n.getBoundingClientRect().width > 0),
         });
     };
-    probe.sampleAll = () => rows.filter(r => r.isConnected).forEach(probe.sample);
+    probe.sampleAll = () => rows.filter(r => r.isConnected).forEach(row => probe.sample(row, 'final'));
     const mount = new MutationObserver(() => {
         for (const row of document.querySelectorAll('.chat-toolbar-row')) {
             if (seen.has(row) || row.querySelectorAll('.chat-capsule').length !== 4) continue;  // Model, Subagents, Context, Effort
             seen.add(row); rows.push(row);
-            const observer = new ResizeObserver(() => probe.sample(row));
+            const observer = new ResizeObserver(() => probe.sample(row, 'ro'));
             observer.observe(row); observers.push(observer);
         }
     });
@@ -66,16 +73,35 @@ def _phase(page, name):
     page.evaluate("name => { __composerPaint.phase = name; __composerPaint.samples = []; }", name)
 
 
-def _assert_phase(page, room, *, names=None):
+def _problems(page, room, *, names=None, observed=False, record=None):
+    """The phase just run, judged on every delivery of ``room``'s row observer and on its final read: what is wrong with
+    it, and its rows. Its samples go into ``record`` (keyed by phase) before anything is judged, so a failure keeps
+    them. ``observed``: a phase whose row certainly changes must be reported by that observer, not by the final read."""
     _frames(page)
     page.evaluate("__composerPaint.sampleAll()")
-    facts = page.evaluate("__composerPaint.samples")
+    phase, facts, errors = page.evaluate("[__composerPaint.phase, __composerPaint.samples, __composerPaint.errors]")
     rows = [row for row in facts if row["room"] == room]
-    assert rows, (room, facts)
-    assert all(row["oneLine"] and row["contained"] for row in rows), rows
-    if names is not None:
-        assert all(row["names"] == [names] * 4 for row in rows), rows
-    assert page.evaluate("__composerPaint.errors") == []
+    if record is not None:
+        record[phase] = {"rows": rows, "errors": errors}
+    if not rows:
+        return [{"phase": phase, "problem": f"no sample of {room}'s row", "rooms": sorted({row["room"] or "" for row in facts})}], rows
+    problems = []
+    if observed and not any(row["source"] == "ro" for row in rows):
+        problems.append({"phase": phase, "problem": "no observer delivery, only the final read", "final": rows[-1]})
+    bad = [row for row in rows if not (row["oneLine"] and row["contained"] and row["height"] <= row["line"] + 1)]
+    if bad:
+        problems.append({"phase": phase, "problem": "a row that does not fit", "first": bad[0], "count": len(bad), "of": len(rows)})
+    if names is not None and any(row["names"] != [names] * 4 for row in rows):
+        problems.append({"phase": phase, "problem": f"names other than {names}", "rows": rows})
+    if errors:
+        problems.append({"phase": phase, "problem": "window errors", "errors": errors})
+    return problems, rows
+
+
+def _assert_phase(page, room, *, names=None, observed=False, record=None):
+    """The phase's problems (``_problems``) as one readable message, a string pytest never shortens."""
+    problems, rows = _problems(page, room, names=names, observed=observed, record=record)
+    assert not problems, json.dumps(problems)
     return rows
 
 
@@ -148,16 +174,40 @@ def test_width_show_and_translation_do_not_wait_a_painted_frame(direct_server_wi
             browser.close()
 
 
+# A Project normally reserves its scrollbar from the first layout (style.css). Change only the feed's overflow to
+# isolate a lane write at a fixed panel width: 'hidden' removes the bar, 'scroll' shows it, '' restores the rule.
+# The capsule row narrows or widens by twice the lane (#5159). Resolve a frame later with the lane the feed draws.
+LANE = """([room, overflow]) => new Promise(resolve => requestAnimationFrame(() => {
+    const feed = document.querySelector(`#${room} .chat-messages`);
+    feed.style.overflowY = overflow;
+    requestAnimationFrame(() => resolve(feed.offsetWidth - feed.clientWidth));
+}))"""
+# The lane the room wrote, as its capsule row inherits it.
+LANE_WRITTEN = """([room, lane]) => getComputedStyle(document.querySelector(`#${room} .chat-toolbar-row`))
+    .getPropertyValue('--chat-feed-lane').trim() === `${lane}px`"""
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_restored_project_width_and_real_splitter_fit_before_paint(direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """The capsule row of a project restored at 340px fits at every delivery of its observer: on the cold open, when only
+    the feed's lane changes at that width (#5159), and along the real splitter both ways. Every phase runs and keeps its
+    samples, and the first problem found is the one reported."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
     from ouroboros.projects_registry import create_project
 
     create_project(direct_server_with_data["data_dir"], "first-frame", name="First frame")
     with sync_playwright() as pw:
-        browser, page = _launch(pw, engine, viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
-        facts = {}
+        browser, page = _launch(pw, engine, layout_scrollbars=True, viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+        facts, problems = {}, []
         room = "panel-pchat-first-frame"
+
+        def judge(observed=True):
+            problems.extend(_problems(page, room, observed=observed, record=facts)[0])
+
+        def panel():
+            return page.locator('#project-panel').bounding_box()["width"]
+
         try:
             response = page.request.post(direct_server_with_data["url"] + "/api/ui/preferences", data={"project_panel_width": 340})
             assert response.status == 200
@@ -165,21 +215,43 @@ def test_restored_project_width_and_real_splitter_fit_before_paint(direct_server
             _open_chat(page, direct_server_with_data["url"], width=1440)
             _phase(page, "restored-project")
             page.click('.nav-project-row[data-project-id="first-frame"]')
-            page.wait_for_selector(f"#{room} .chat-effort-range")
-            facts["restored-project"] = _assert_phase(page, room)
-            assert abs(page.locator('#project-panel').bounding_box()["width"] - 340) < 1
+            try:
+                page.locator(f'#{room} .chat-effort-range[data-known="true"]').wait_for()
+            finally:
+                # The observer was installed before navigation. Keep the first cold sample and every delivery while
+                # the Project's settings are still arriving; the separate lane change must use its actual controls.
+                judge()
+            assert abs(panel() - 340) < 1, json.dumps({"panel": panel(), "problems": problems})
+            lanes = facts["lanes"] = [page.evaluate("room => { const f = document.querySelector(`#${room} .chat-messages`); return f.offsetWidth - f.clientWidth; }", room)]
+            # No bar, then its bar (the narrowing #5159 met on the cold open, made alone), then the Project rule.
+            for overflow in ("hidden", "scroll", ""):
+                phase = f"lane-{overflow or 'auto'}"
+                _phase(page, phase)
+                lanes.append(page.evaluate(LANE, [room, overflow]))
+                try:
+                    page.wait_for_function(LANE_WRITTEN, arg=[room, lanes[-1]], timeout=5_000)
+                except PlaywrightTimeout:
+                    problems.append({"phase": phase, "problem": f"the room never wrote the lane its feed draws ({lanes[-1]}px)"})
+                judge(observed=lanes[-1] != lanes[-2])  # an unchanged lane leaves the row as it was: nothing to deliver
+            # Where scrollbars overlay the page the feed draws no lane and nothing narrows: a gap kept in the facts.
+            if not lanes[2] > lanes[1]:
+                facts["lane_gap"] = "the feed drew no lane of its own: no narrowing was made"
+            assert abs(panel() - 340) < 1, json.dumps({"panel": panel(), "lanes": lanes, "problems": problems})
             for target in (760, 340):
                 _phase(page, f"splitter-{target}")
                 handle = page.locator('#project-panel > .resize-handle-left').bounding_box()
-                current = page.locator('#project-panel').bounding_box()["width"]
+                current = panel()
                 x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
                 page.mouse.move(x, y)
                 page.mouse.down()
                 page.mouse.move(x + current - target, y)
                 page.mouse.up()
-                facts[f"splitter-{target}"] = _assert_phase(page, room)
+                judge()
+                assert abs(panel() - current) >= 1, json.dumps({"splitter": target, "panel": [current, panel()], "problems": problems})
             _shot(page, tmp_path, f"first-frame-project-{engine}")
+            assert not problems, json.dumps({"first": problems[0], "phases": [problem["phase"] for problem in problems]})
         finally:
+            facts["problems"] = problems
             _record(tmp_path, f"first-frame-project-{engine}", facts)
             browser.close()
 

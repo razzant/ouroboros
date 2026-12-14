@@ -364,11 +364,13 @@ def test_board_heights_width_and_show_all_restart_nothing(direct_server_with_dat
     with sync_playwright() as pw:
         browser, context = launch(pw, engine, viewport={"width": 1440, "height": 1000})
         page = context.new_page()
+        page.add_init_script(f"({MASONRY_INPUT})()")
         page.on("pageerror", lambda error: errors.append(str(error)))
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             enable(page)
             open_widgets(page)
+            _board_ready(page, "natural heights")
             board = facts(page)
             cards = board["cards"]
 
@@ -392,21 +394,38 @@ def test_board_heights_width_and_show_all_restart_nothing(direct_server_with_dat
             mark_frames(page)
             field = page.frame_locator(f"{card('long')} iframe").locator("#field")
             field.fill("kept text")
-            width_before = cards["long"]["width"]
+            # The card's width is read on a board that stands planned and still, right before the drag and again after
+            # it: read any earlier, the board's first plan may not have come yet (#4614).
+            before = _board_ready(page, "before the drag")
             before_counts = counts(page)
             assert all(before_counts.get(f"{tab}:mount") == 1 for tab in ("short", "long", "capped", "fixed", "scrollbar")), before_counts
 
             # The bottom edge sets the content's height; the width stays the author's.
-            drag(page, f"{card('long')} [data-widget-height-handle]", 0, -(natural - 420))
-            stored = saved(page)["widget_size"][f"{SKILL}:long"]
+            key = f"{SKILL}:long"
+            with page.expect_response(lambda response: response.url.endswith('/api/ui/preferences')
+                                      and response.request.method == 'POST'
+                                      and key in response.request.post_data_json.get('widget_size', {})) as written:
+                drag(page, f"{card('long')} [data-widget-height-handle]", 0, -(natural - 420))
+            assert written.value.ok, written.value.status
+            stored = saved(page)["widget_size"][key]
             assert stored["w"] == 0 and 380 <= stored["h"] <= 460, stored
             h = stored["h"]
             wait_frame_height(page, "long", h)
             bounded = child(page, "long")
             assert bounded["overflow"] == "" and bounded["scrollHeight"] > bounded["innerHeight"] + 100, bounded
             assert bounded["viewport"] >= 1, "the board told the frame its new ceiling"
+            after = _board_ready(page, "after the drag")
+            _assert_board_boxes(after["geometry"], "height-only drag")
+            widths = [_card_width(snapshot, "long") for snapshot in (before, after)]
+            if before["width"] == after["width"]:
+                assert abs(widths[0] - widths[1]) <= 1, ("a height never pins a width", widths)
+            else:
+                # The nine fixture cards have eight one-track requests and one author span of two (fixed).
+                # The planner's dense and lone-narrow rules require at least two wide requests, so neither applies.
+                expected = [_fixture_column(snapshot["width"], len(cards) + 1) for snapshot in (before, after)]
+                assert all(abs(w - want) <= 1 for w, want in zip(widths, expected)), \
+                    ("a height never pins a width", before["width"], after["width"], widths, expected)
             board = facts(page)
-            assert abs(board["cards"]["long"]["width"] - width_before) <= 1, "a height never pins a width"
             assert board["cards"]["long"]["more"].startswith("Show all"), board["cards"]["long"]
             hidden = int(board["cards"]["long"]["more"].split("·")[1].split("px")[0].replace(",", "").strip())
             assert abs(hidden - (natural - h)) <= 4, (hidden, natural, h)
@@ -473,8 +492,9 @@ def test_board_heights_width_and_show_all_restart_nothing(direct_server_with_dat
             page.locator(f"{card('table')} [data-widget-expand]").click()
 
             # The right edge sets the width and keeps the height; Natural height keeps the width; Reset clears both.
-            column = facts(page)["cards"]["short"]["width"]
+            page.locator(f"{card('table')} [data-widget-mount][data-widget-bounded]").wait_for(state="attached")
             page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'start'})", card("long"))
+            column = _card_width(_board_ready(page, "before the width drag"), "short")
             drag(page, f"{card('long')} [data-widget-resize-handle]", column + GAP_PX, 0, at="edge")
             # A second column for this card can change the board's column count, so the step nearest the edge is the
             # masonry's to say; what the owner asked for is a wider card, and its height stays.
@@ -2026,6 +2046,20 @@ BODY = """(key) => { const body = document.querySelector(`[data-widget-key="${ke
     return { client: body.clientHeight, scroll: body.scrollHeight, bounded: body.hasAttribute('data-widget-bounded'),
              frame: body.querySelector('iframe')?.getBoundingClientRect().height ?? null }; }"""
 
+# Hit, one trusted pointerdown, and capture are different facts. Record the browser's actual capture on this handle.
+PRESS = """([sel, x, y]) => {
+    const card = document.querySelector(sel), handle = card.querySelector('[data-widget-height-handle]');
+    const stop = new AbortController(), options = {signal: stop.signal};
+    const press = window.__press = {on: handle.contains(document.elementFromPoint(x, y)),
+        busy: Boolean(card.closest('.resizing')), downs: [], gained: [], lost: []};
+    window.__pressOff = () => stop.abort();
+    addEventListener('pointerdown', e => press.downs.push({id: e.pointerId, on: handle.contains(e.target),
+        trusted: e.isTrusted, resizing: card.classList.contains('resizing')}), options);
+    handle.addEventListener('gotpointercapture', e => press.gained.push(e.pointerId), options);
+    handle.addEventListener('lostpointercapture', e => press.lost.push(e.pointerId), options);
+    return press;
+}"""
+
 
 @pytest.mark.parametrize("engine", ("chromium", "webkit"))
 def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_height_of_its_own(direct_server_with_data, engine):
@@ -2035,6 +2069,7 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
     saved, and a reload keeps it. Paired: a bounded card whose content is taller, and a frame whose report outlived a
     change of its height, still catch their content's own height and go natural there."""
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
     from playwright.sync_api import sync_playwright
 
     from ouroboros.card_store import pin_card, write_card
@@ -2066,21 +2101,40 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
     def drag_height(key: str, dy: int, h: int) -> None:
         selector = f'[data-widget-key="{key}"]'
         handle = page.locator(f"{selector} [data-widget-height-handle]")
-        # A masonry box is not necessarily under the pointer yet. Hover waits for a stable,
-        # hit-testable grip; wait for the real preview before releasing the real pointer.
-        handle.hover(timeout=8_000)
-        box = handle.bounding_box()
+        handle.hover(timeout=8_000)  # scroll into reach and wait for a stable, hit-testable grip
+        _board_ready(page, key)
+        grip = handle.element_handle()
+        box = grip.bounding_box()
         assert box is not None, key
         x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
         page.mouse.move(x, y)
-        page.mouse.down()
+        press = page.evaluate(PRESS, [selector, x, y])
         try:
-            page.locator(f"{selector}.resizing").wait_for(state="attached", timeout=8_000)
-            page.mouse.move(x, y + dy, steps=8)
-            page.wait_for_function("([s, h]) => document.querySelector(s)?.dataset.widgetSizeChip === `Height: ${h} px`",
-                                   arg=[selector, h], timeout=8_000)
+            assert press["on"] and not press["busy"], f"{key}: not one free handle under the point to press: {press}"
+            page.mouse.down()
+            try:
+                page.wait_for_function("() => window.__press.downs.length", timeout=8_000)
+                press = page.evaluate("() => window.__press")
+                assert len(press["downs"]) == 1 and all(press["downs"][0][k] for k in ("on", "trusted", "resizing")), \
+                    f"{key}: one trusted press must start the height drag: {press}"
+                pointer = press["downs"][0]["id"]
+                assert grip.evaluate("(handle, pointer) => handle.hasPointerCapture(pointer)", pointer), \
+                    f"{key}: the height handle did not capture the pointer: {press}"
+                page.mouse.move(x, y + dy, steps=8)
+                page.wait_for_function("([s, h]) => document.querySelector(s)?.dataset.widgetSizeChip === `Height: ${h} px`",
+                                       arg=[selector, h], timeout=8_000)
+            finally:
+                page.mouse.up()
+            page.wait_for_function("() => window.__press.lost.length > 0", timeout=8_000)
+            press = page.evaluate("() => window.__press")
+            assert len(press["downs"]) == 1 and press["gained"] == press["lost"] == [pointer], \
+                f"{key}: one pointer was not captured and released once: {press}"
+            assert grip.evaluate("(handle, pointer) => !handle.hasPointerCapture(pointer)", pointer), \
+                f"{key}: the original grip still captures pointer {pointer} after release"
+        except PlaywrightTimeout as error:
+            raise AssertionError(f"{key}: one press on its handle, then the drag: {page.evaluate('() => window.__press')}") from error
         finally:
-            page.mouse.up()
+            report[f"{key}:{h}:press"] = page.evaluate("() => { window.__pressOff(); return window.__press; }")
 
     def ready() -> None:
         page.locator(f"{card('note')} .widget-callout").wait_for(state="attached", timeout=30_000)
@@ -2090,11 +2144,12 @@ def test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_hei
             page.wait_for_function("(s) => document.querySelector(`${s} iframe`)?.dataset.widgetContentHeight",
                                    arg=selector, timeout=30_000)
         page.locator(f"{card('table')} table tbody tr").nth(29).wait_for(state="attached", timeout=15_000)
-        page.wait_for_timeout(800)
+        _board_ready(page, "the restored height fixtures")
 
     with sync_playwright() as pw:
         browser, context = launch(pw, engine, viewport={"width": 1440, "height": 1000})
         page = context.new_page()
+        page.add_init_script(f"({MASONRY_INPUT})()")
         errors: list[str] = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         try:
@@ -3412,20 +3467,93 @@ GEOMETRY = """() => {
 }"""
 
 
-def _board_at_rest(page, rounds: int = 3, wait_ms: int = 250) -> dict:
-    """The board's geometry once it has laid its cards out and none moved or resized for `rounds` looks `wait_ms` apart
-    (fail with the last two samples after 20). A frame reports its content height after the board gives its card a width, and the board
-    places the cards again on the frame after one grows, so a look at a fixed time can come before the board's first
-    plan or between a card's growth and its new place (the Linux WebKit runner read both after 400 ms)."""
-    previous, last, same = None, None, 0
-    for _ in range(20):
-        current = page.evaluate(GEOMETRY)
-        same = same + 1 if current == last and current["layout"] else 0
-        previous, last = last, current
-        if same >= rounds:
-            return current
-        page.wait_for_timeout(wait_ms)
-    raise AssertionError(("board did not settle", previous, last))
+# Record the layout's inputs, not a width inferred from its output. masonry.js reads clientWidth, reads each card's
+# offsetHeight, then writes --masonry-h even if unchanged. Forward those reads/writes; the hook adds no layout reads.
+MASONRY_INPUT = """() => {
+    if (window.top !== window) return;
+    const probe = window.__masonryInput = {};
+    const observeRead = (proto, name, read) => {
+        const property = Object.getOwnPropertyDescriptor(proto, name);
+        Object.defineProperty(proto, name, {...property, get() {
+            const value = property.get.call(this);
+            read(this, value);
+            return value;
+        }});
+        return property.get;
+    };
+    const widthOf = observeRead(Element.prototype, 'clientWidth', (list, width) => {
+        if (list.id === 'widgets-list') probe.input = {list, width, rows: new Map()};
+    });
+    const heightOf = observeRead(HTMLElement.prototype, 'offsetHeight', (card, height) => {
+        const input = probe.input;
+        if (input && card.parentElement === input.list && card.matches('.widgets-card')) input.rows.set(card, height);
+    });
+    // A sampler must not provide inputs to the plan it is checking.
+    probe.measure = (list, cards) => [widthOf.call(list), cards.map(card => heightOf.call(card))];
+    const set = CSSStyleDeclaration.prototype.setProperty;
+    CSSStyleDeclaration.prototype.setProperty = function (...args) {
+        const result = set.apply(this, args);
+        const input = probe.input;
+        if (args[0] === '--masonry-h' && input?.list.style === this) {
+            probe.plan = input;
+            probe.input = null;
+        }
+        return result;
+    };
+}"""
+
+# Observe a plan for this list, its current input width, card identities and their current heights. Only after the
+# resulting boxes and the plan have stood still through two more renders do we read geometry for the assertions.
+BOARD_READY = """() => {
+    const list = document.getElementById('widgets-list'), probe = window.__masonryInput;
+    const plan = probe.plan;
+    const rest = window.__boardRest, cards = [...list.querySelectorAll(':scope > .widgets-card')];
+    const [width, heights] = probe.measure(list, cards);
+    rest.inputs = {width, keys: cards.map(card => card.dataset.widgetKey), heights, planWidth: plan?.width,
+        planKeys: plan && [...plan.rows.keys()].map(card => card.dataset.widgetKey), planSizes: plan && [...plan.rows.values()]};
+    const fresh = plan?.list === list && plan.width === width && width > 0 && cards.length > 0 &&
+        plan.rows.size === cards.length && cards.every((card, i) => plan.rows.get(card) === heights[i]);
+    if (!fresh || !list.dataset.widgetLayout || list.classList.contains('resizing')) { rest.still = 0; return false; }
+    const boxes = JSON.stringify([list.parentElement, list, ...cards].map(node => {
+        const b = node.getBoundingClientRect(); return [b.x, b.y, b.width, b.height];
+    }));
+    rest.still = rest.plan === plan && rest.boxes === boxes ? rest.still + 1 : 0;
+    Object.assign(rest, {plan, boxes});
+    return rest.still >= 2 && {width, geometry: (GEOMETRY)()};
+}""".replace("(GEOMETRY)", f"({GEOMETRY})")
+
+
+def _board_ready(page, label: str, limit: int = 15_000) -> dict:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    page.evaluate("() => { window.__boardRest = {still: 0}; }")
+    try:
+        return page.wait_for_function(BOARD_READY, polling="raf", timeout=limit).json_value()
+    except PlaywrightTimeout:
+        inputs = page.evaluate("() => ({inputs: window.__boardRest.inputs, still: window.__boardRest.still})")
+        raise AssertionError(f"{label}: no current masonry plan at rest: {inputs}") from None
+    finally:
+        page.evaluate("() => { delete window.__boardRest; }")
+
+
+def _fixture_column(width, tracks):
+    columns = min(tracks, max(1, (width + GAP_PX) // (280 + GAP_PX)))
+    return (width - GAP_PX * (columns - 1)) // columns
+
+
+def _card_width(snapshot, tab):
+    box = next(item for item in snapshot["geometry"]["cards"] if item["key"] == f"{SKILL}:{tab}")
+    return box["right"] - box["left"]
+
+
+def _assert_board_boxes(geometry, label):
+    assert geometry["overflowX"] <= 0 and geometry["scrollerOverflowX"] <= 0, (label, geometry)
+    boxes = geometry["cards"]
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            overlap = min(a["right"], b["right"]) - max(a["left"], b["left"]) > 1 and \
+                min(a["bottom"], b["bottom"]) - max(a["top"], b["top"]) > 1
+            assert not overlap, ("cards overlap", label, a["key"], b["key"])
 
 
 @pytest.mark.parametrize("engine", ("chromium", "webkit"))
@@ -3442,6 +3570,7 @@ def test_board_views_at_three_sizes_in_both_themes(direct_server_with_data, engi
     with sync_playwright() as pw:
         browser, context = launch(pw, engine, viewport={"width": 1100, "height": 750})
         page = context.new_page()
+        page.add_init_script(f"({MASONRY_INPUT})()")
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             enable(page)
@@ -3462,18 +3591,13 @@ def test_board_views_at_three_sizes_in_both_themes(direct_server_with_data, engi
                         page.evaluate("(theme) => window.ouroTheme?.set?.(theme)", theme)
                         page.reload(wait_until="domcontentloaded", timeout=30_000)
                         open_widgets(page, click=False)
-                        geometry = _board_at_rest(page)
                         label = f"{engine}-{name}-{width}x{height}-{theme}"
+                        geometry = _board_ready(page, label)["geometry"]
                         report[label] = geometry
                         page.screenshot(path=str(shots / f"{label}.png"))
                         page.screenshot(path=str(shots / f"{label}-full.png"), full_page=True)
-                        assert geometry["overflowX"] <= 0 and geometry["scrollerOverflowX"] <= 0, (label, geometry)
-                        boxes = geometry["cards"]
-                        for i, a in enumerate(boxes):
-                            for b in boxes[i + 1:]:
-                                overlap = min(a["right"], b["right"]) - max(a["left"], b["left"]) > 1 and \
-                                    min(a["bottom"], b["bottom"]) - max(a["top"], b["top"]) > 1
-                                assert not overlap, (label, a["key"], b["key"])
+                        _assert_board_boxes(geometry, label)
+                        for a in geometry["cards"]:
                             assert not (a["framed"] and a["bodyScrolls"]), ("a framed card's body scrolls", label, a)
                             assert a["bodyScrolls"] == a["bounded"] or not a["bodyScrolls"], ("an unbounded body scrolls", label, a)
                             assert a["toolsInside"], ("the head's tools leave the card", label, a)

@@ -719,6 +719,9 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             if (!values) return;
             context?.syncState(values); effort?.syncState(values); fitNames();
         },
+        // The closed line refit inside a room's own write that narrows or widens it (chat.js: its feed's lane), before
+        // that frame paints; an open or moving capsule leaves it to the observers, as fitNames always does.
+        fit: fitNames,
         hasPendingSave: () => controls.some((control) => control.hasPendingSave()),
         pendingSave: async () => (await Promise.all(controls
             .filter(control => control.hasPendingSave()).map(control => control.pendingSave()))).every(ok => ok !== false),
