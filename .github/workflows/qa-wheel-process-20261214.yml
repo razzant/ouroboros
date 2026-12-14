@@ -1,5 +1,5 @@
 # Standalone evidence for #5443. This branch only, no release authority.
-name: Check starter choices on Windows and Linux and observe deck completion
+name: Check gesture geometry and the combined tool map on both hosts
 on:
   push:
     branches: ['qa/release-wheel-and-process-20261214']
@@ -21,7 +21,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: 79d2c92024b340e3d4ff7cf5d9774ac70faf5127
+          ref: ad32f9b96d3bc66476cd4ca5858d62a876fd64fe
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
