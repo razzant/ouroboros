@@ -104,8 +104,12 @@ def test_current_controls_end_the_unsent_wait_without_post(start, tmp_path, monk
                 owner.closed = True
 
         monkeypatch.setattr(queue_observation, "_sleep", wait)
-        with pytest.raises((owner_pause.OwnerPauseRefused, PhysicalDispatchInterrupted)) as caught:
+        with pytest.raises(ReviewRouteUnavailable if control == "pause" else PhysicalDispatchInterrupted) as caught:
             start()
+        if control == "pause":
+            assert caught.value.code == "owner_pause"
+            assert isinstance(caught.value.__cause__, owner_pause.OwnerPauseRefused)
+            assert caught.value.__cause__.held and caught.value.delegated_start_unrequested
         if control in {"stop", "deadline"}:
             assert caught.value.control_reason == ("cancelled" if control == "stop" else "deadline")
     assert waited == [True] and len(events) == 1 and posts() == []

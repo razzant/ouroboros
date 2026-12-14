@@ -231,6 +231,36 @@ def pause_marker(task: dict) -> dict:
     return {key: value for key, value in point.items() if key != "refusal"} if isinstance(point, dict) else {}
 
 
+def saved_warm_sleep(pause: dict) -> bool:
+    """The retained warm sleep that needs an explicit choice after the application stops."""
+    from ouroboros.budget_pause import RAIL_MODEL_SLEEP
+
+    sleep = pause.get("sleep")
+    return (pause.get("reason") == "sleep" and pause.get("rail") == RAIL_MODEL_SLEEP
+            and pause.get("scope") == "task" and pause.get("exact_continuation") is True
+            and pause.get("auto_resume") is False and isinstance(sleep, dict)
+            and sleep.get("mode") == "warm" and bool(sleep.get("sleep_id")))
+
+
+def app_stop_child_hold(task: dict | None, root_id: str) -> bool:
+    """Only this root's saved child work or retained warm sleep can take the app-stop selection path."""
+    hold = hold_fact(task) or {}
+    if not (task and task.get("id") and task["id"] != root_id and task.get("root_task_id") == root_id
+            and hold.get("root_task_id") == root_id and record_policy(hold)["release"] == "resume"
+            and not task.get("_owner_hold")):
+        return False
+    pause = pause_marker(task)
+    if hold.get("reason") == "saved_work_hold":
+        return hold.get("door") == "app_stop" and not pause
+    return (hold.get("reason") == "saved_sleep_recovery" and hold.get("door") in (None, "app_stop")
+            and saved_warm_sleep(pause) and not continuation_refusal(task))
+
+
+def deadline_yields_to_pause(stop: dict) -> bool:
+    """A pending expiry yields to a Pause or its lifted fence, never to a member still under the fence."""
+    return stop.get("cause") == "pause" or stop.get("reason") == "root_fence_lifted_pending_selection"
+
+
 def current_stop(task: dict | None, fences: dict | None = None) -> dict:
     """Pure projection: installation, tree, member. Waiting is not a stop.
 
@@ -678,10 +708,9 @@ def _app_stop_reader_dispatch(snapshot: dict, task: dict, tree: dict | None) -> 
     if not actor or actor == root_id:
         return ""
     from ouroboros.conversation_lease import task_handoff
-    from supervisor.events_budget import _app_stop_child_hold
     from supervisor.worker_owner_wait import child_resume_dispatch_matches
 
-    if not _app_stop_child_hold(task, root_id):
+    if not app_stop_child_hold(task, root_id):
         return ""
     meta = next((row for row in snapshot.get("running") or () if isinstance(row, dict) and row.get("id") == actor), {})
     phase = task_handoff(meta.get("task"))

@@ -28,8 +28,8 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 from ouroboros.work_stop import hold_fact as budget_hold_fact  # noqa: F401
 from ouroboros.work_stop import (
-    SELECTION_KEY, clear_refusal, continuation_refusal, declare_stop, direct_selection, pause_marker,
-    record_policy, release_refusal, resume_selection, selection_record, stop_record, writer_wait,
+    SELECTION_KEY, app_stop_child_hold, clear_refusal, continuation_refusal, declare_stop, direct_selection, pause_marker,
+    record_policy, release_refusal, resume_selection, saved_warm_sleep, selection_record, stop_record, writer_wait,
 )
 
 log = logging.getLogger(__name__)
@@ -635,7 +635,7 @@ def _handle_budget_resume_child(evt: Dict[str, Any], ctx: Any) -> None:
             target is not None and requester
             and requester in (str(target.get("parent_task_id") or ""), root_id)
         )
-        retry = not lineage_ok and phase and parent.get("root_task_id") == root_id and _app_stop_child_hold(
+        retry = not lineage_ok and phase and parent.get("root_task_id") == root_id and app_stop_child_hold(
             target, root_id)
     root = pathlib.Path(parent.get("budget_drive_root") or ctx.DRIVE_ROOT)
     if retry:  # a retry acts for its root only as the verified current attempt, rechecked under Q
@@ -1068,7 +1068,7 @@ def _held_selection_authority(q: Any, task: Dict[str, Any]) -> Dict[str, Any]:
     root_state = _root_resume_state(q, root_id, result_root,
                                     actor_id=task_id if actor else None)
     requester, phase = child_request_dispatch(task_id)
-    app_stop_child = bool(requester and _app_stop_child_hold(task, root_id))
+    app_stop_child = bool(requester and app_stop_child_hold(task, root_id))
     stale = app_stop_child and bool(phase) and not child_resume_dispatch_matches(q.RUNNING.get(requester) or {}, phase)
     grant = _root_resume_grants(root_state)[0] if not actor else {}
     request_from_root = bool(app_stop_child and phase and not stale and not actor
@@ -1371,31 +1371,6 @@ def select_held_budget_row(q: Any, task: Dict[str, Any], hold: Dict[str, Any], *
             "selection": "budget_hold_released", "same_generation": True}
 
 
-def _app_stop_child_hold(task: Optional[dict], root_id: str) -> bool:
-    from supervisor.restart_retention import HOLD_SAVED_SLEEP_RECOVERY
-
-    hold = budget_hold_fact(task) or {}
-    if not (task and task.get("id") and task["id"] != root_id and task.get("root_task_id") == root_id
-            and hold.get("root_task_id") == root_id and record_policy(hold)["release"] == "resume"
-            and not task.get("_owner_hold")):
-        return False
-    pause = pause_marker(task)
-    if hold.get("reason") == HOLD_SAVED_WORK:
-        return hold.get("door") == "app_stop" and not pause
-    return (hold.get("reason") == HOLD_SAVED_SLEEP_RECOVERY and hold.get("door") in (None, "app_stop")
-            and _saved_warm_sleep(pause) and not continuation_refusal(task))
-
-
-def _saved_warm_sleep(pause: dict) -> bool:
-    from ouroboros.budget_pause import RAIL_MODEL_SLEEP
-
-    sleep = pause.get("sleep")
-    return (pause.get("reason") == "sleep" and pause.get("rail") == RAIL_MODEL_SLEEP
-            and pause.get("scope") == "task" and pause.get("exact_continuation") is True
-            and pause.get("auto_resume") is False and isinstance(sleep, dict)
-            and sleep.get("mode") == "warm" and bool(sleep.get("sleep_id")))
-
-
 def app_stop_sleep_selector(task: dict, handoff: dict) -> str:
     """An exact retained-sleep choice under the #4554 door, with or without a grant loan to a retry."""
     selector = handoff.get("selected_by")
@@ -1404,7 +1379,7 @@ def app_stop_sleep_selector(task: dict, handoff: dict) -> str:
                             task.get("root_task_id"), task.get("parent_task_id")))
                         and (handoff.get("by") or {}).get("task_id") == selector
                         and (handoff.get("root_resume_basis") or {}).get("actor_id") == selector
-                        and _saved_warm_sleep(handoff.get("pause") or {})) else ""
+                        and saved_warm_sleep(handoff.get("pause") or {})) else ""
 
 
 def _current_app_stop_requester(q, state, requester: str, root_id: str) -> bool:

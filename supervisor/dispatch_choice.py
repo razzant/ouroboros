@@ -391,8 +391,8 @@ def _repair(queue: Any, row: Dict[str, Any], prior_app_stop: Optional[dict] = No
 def _app_stop_recheck(queue, row, actor: str) -> Optional[dict]:
     """Under Q with read-ahead: only actor replacement can return a grantless choice to its former app stop."""
     from ouroboros.server_control import panic_termination_requested
-    from ouroboros.work_stop import continuation_refusal
-    from supervisor.events_budget import _app_stop_child_hold, _root_control_holds, _root_resume_state
+    from ouroboros.work_stop import app_stop_child_hold, continuation_refusal
+    from supervisor.events_budget import _root_control_holds, _root_resume_state
 
     selector = _app_stop_retry_selector(row)
     selection = row.get("_resume_selection") or {}
@@ -400,7 +400,7 @@ def _app_stop_recheck(queue, row, actor: str) -> Optional[dict]:
     if (not selector or selector != selection.get("selected_by") or selector == actor
             or not isinstance(hold, dict) or panic_termination_requested()
             or continuation_refusal(row)
-            or not _app_stop_child_hold({**row, "_budget_pause_hold": hold}, _root(row))):
+            or not app_stop_child_hold({**row, "_budget_pause_hold": hold}, _root(row))):
         return None
     try:
         state = _root_resume_state(queue, _root(row), _drive(queue, row), actor_id=actor)
@@ -482,11 +482,13 @@ def _refresh_lane_file_ids(queue: Any, remaining: float, invalid_ids: set, exclu
     with queue._queue_lock:
         pending = _pool().PENDING
         started = wa._started_projection()
+        observed = list(folders_to_refresh(started, pending))
+        if not observed:
+            return  # no folder evidence to refresh: only the chooser needs to test the queued rows
         if not any(not resumes_on_lane(row) and not wa._candidate_ineligible(
                 queue, row, remaining, started, refused=excluded, holders={},
                 unresolved_invalid_id_set=invalid_ids, stat=False) for row in pending):
             return
-        observed = list(folders_to_refresh(started, pending))
     file_ids = folder_file_ids(name for _, folders in observed for name in folders)
     with queue._queue_lock:
         for row, folders in observed:
