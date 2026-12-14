@@ -1454,6 +1454,16 @@ def _os_environ_isolation():
     yield from restored_os_environ()
 
 
+@pytest.fixture
+def monkeypatch(_os_environ_isolation, monkeypatch):
+    """Run pytest's own undo before restoring the whole environment.
+
+    A direct write followed by a patched delete records the written value for undo.
+    The outer snapshot must be in place even for the first autouse user of monkeypatch.
+    """
+    return monkeypatch
+
+
 @pytest.fixture(autouse=True)
 def _reset_executing_source_baseline_between_tests(monkeypatch):
     """``preflight_receipts`` pins the executing source once per process: a ``server`` import or a
