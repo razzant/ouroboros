@@ -135,8 +135,8 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     // A scroll is read on its frame, still before paint: laid out inside a scroller's scroll event (any scroller's, heard
     // here in capture), the page can lose WebKit's scroll anchoring for that scroller (a box that keeps its own).
     // A scroll is no reader's touch (the feed scrolls itself, and the owner's drag can be what put the keyboard away): it
-    // ends the watch once the room took a restore or the viewport is no keyboard short of the layout one. With a
-    // paired shrink both heights agree even behind the keyboard: a scroll at that same height proves no restore.
+    // ends the watch once the room took a restore or the viewport is no keyboard short of the layout one. When both
+    // heights shrink together they agree even halfway through a close. Look for the same rise that ends a quick refocus.
     let postBlurFrame = 0, pairedBlurHeight = 0;
     const onPostBlurInput = (event) => {
         if (event?.type !== 'scroll') { watchAfterBlur(false); updateVvh(); return; }
@@ -144,7 +144,8 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
             postBlurFrame = 0;
             if (!watchingAfterBlur) return;
             const h = viewportHeight();
-            if (updateVvh() || (h !== pairedBlurHeight && !keyboardShort(window.innerHeight || h, h))) watchAfterBlur(false);
+            const resized = updateVvh();
+            if (pairedBlurHeight ? keyboardShort(h, pairedBlurHeight) : resized || !keyboardShort(window.innerHeight || h, h)) watchAfterBlur(false);
         });
     };
 
