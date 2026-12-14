@@ -11,6 +11,7 @@ import { normalizePlacesResponse, readPlaces } from '../modules/consciousness_ap
 import { createContributionsStore } from '../modules/contributions.js';
 import { channelStatusWords, createOwnOuroboroses, ownRowHtml, reconnectAnswer } from '../modules/own_ouroboroses.js';
 import { introFailure, introView, openCodeCheck, openIntroduction, ruleSuggestion } from '../modules/peer_intro.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { confirmLink, connectSsh, normalizeChannel, normalizeLink, readLink, readRemoteCode, reconnectLink, revokeLink } from '../modules/peer_links_api.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
@@ -621,6 +622,30 @@ async function readyToConnect(t, view, options) {
     await view.press('[data-effort-value="private"]');
     return sheet;
 }
+
+test('guest Main dismisses a passive code check, but retains introduction edits and a pending Connect', async (t) => {
+    const view = sheetPage(t), { document } = view.env;
+    const check = openCodeCheck(pending({ ssh_auto: false }));
+    assert.equal(visitOverlaysHoldWork(document), false);
+    dismissVisitOverlays(document);
+    assert.equal(check.closed, true);
+    let settleConnect;
+    const write = new Promise((resolve) => { settleConnect = resolve; });
+    let calls = 0;
+    const intro = await readyToConnect(t, view, { api: { connectSsh: () => { calls += 1; return write; } } });
+    t.after(() => intro.close());
+    assert.equal(visitOverlaysHoldWork(document), true);
+    dismissVisitOverlays(document);
+    assert.equal(view.control('[data-intro-ssh]').getAttribute('value'), 'box-dev');
+    await view.press('[data-intro-go]');
+    dismissVisitOverlays(document);
+    assert.equal(intro.closed, false);
+    assert.equal(calls, 1);
+    settleConnect({ link: { linkId: 'pending', placeId: 'mock-place', code: '123456' } });
+    await settled();
+    intro.close();
+    assert.equal(visitOverlaysHoldWork(document), false);
+});
 
 for (const reply of ['lost reply', 'unreadable success', 'explicit unconfirmed remote removal']) {
     test(`D2-A2: local removal alone leaves a peer check after ${reply}`, async (t) => {

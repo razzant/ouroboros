@@ -1,6 +1,9 @@
 import { isPanicFrame, panicWithoutSocket } from './panic.js';
 import { openSignIn, readState } from './api_client.js';
-import { documentScope, provenScope, dropPaintedPreviews } from './chat_preview.js';
+import { clearChatPreviews, documentScope, provenScope, dropPaintedPreviews } from './chat_preview.js';
+import { replaceHistoryEntry } from './layers.js';
+import { bindOriginScope, hasPeerArrival, isNativeGuest } from './peer_door.js';
+import { PEER_VISIBILITY_EVENT } from './read_ahead.js';
 /** WebSocket manager; connect after modules register listeners.
  *
  * Outbound messages sent while the socket is down are queued in memory (at most
@@ -173,6 +176,21 @@ export class WS {
         // and the positive-mismatch flag it sets (#3294).
         this._servingScope = '';
         this._foreignProfile = false;
+        // A hidden native guest cannot navigate. Its one WS holds the winning decision until the host shows it.
+        const win = globalThis.window;
+        if (isNativeGuest(win)) {
+            this._peerAway = win.__ouroPeerAway === true;
+            const onVisibility = ({ detail }) => {
+                if (typeof detail?.away !== 'boolean') return;
+                this._peerAway = detail.away;
+                if (this._peerAway || this._peerNavigation == null) return;
+                const decision = this._peerNavigation;
+                this._peerNavigation = null;
+                this._refreshWindow(decision);
+            };
+            win.addEventListener?.(PEER_VISIBILITY_EVENT, onVisibility);
+            this._disposePeerVisibility = () => win.removeEventListener?.(PEER_VISIBILITY_EVENT, onVisibility);
+        }
     }
 
     /** While the socket is down: the core answered its state read, and a socket attempt started after that
@@ -240,7 +258,25 @@ export class WS {
     }
 
     _refreshWindow(reason = '') {
-        window.location.replace(this._freshWindowUrl(reason));
+        if (this._peerAway) {
+            // A refusal to sign in wins over any refresh; a proved profile change wins over an asset refresh.
+            if (this._peerNavigation !== 'sign-in' && (reason === 'sign-in' || this._peerNavigation !== 'profile-change')
+                && (reason !== 'socket-disconnect' || this._peerNavigation == null)) {
+                this._peerNavigation = reason;
+            }
+            return;
+        }
+        if (reason === 'sign-in') { openSignIn(); return; }
+        const win = window, url = this._freshWindowUrl(reason);
+        // Without Navigation entries, a visit needs this exact history state (including any layer entries below it)
+        // to find Home. Cache-bust the entry in place, then reload it. A different profile opens a clean document.
+        if (reason !== 'profile-change' && typeof win.navigation?.entries !== 'function'
+            && hasPeerArrival(win) && typeof win.location.reload === 'function'
+            && replaceHistoryEntry(win, url)) {
+            win.location.reload();
+        } else {
+            win.location.replace(url);
+        }
     }
 
     _applyServedDecision(state, previouslyConnected, storeServedSha) {
@@ -316,7 +352,13 @@ export class WS {
                 }
                 if (signedOut) {
                     this._serverAnswered(null);
-                    openSignIn();
+                    if (this._peerAway) {
+                        // Reset can also end the guest's session before a new socket ever proves its profile.
+                        this._clearReconnectTimer();
+                        bindOriginScope(globalThis.window, '', { blocked: true });
+                        clearChatPreviews();
+                    }
+                    this._refreshWindow('sign-in');
                     return;
                 }
                 if (healthy) {
@@ -411,7 +453,7 @@ export class WS {
     }
 
     _scheduleReconnect() {
-        if (this._reconnectTimer) return;
+        if (this._reconnectTimer || this._peerNavigation === 'sign-in') return;
         this._scheduleUiRecovery('socket-disconnect', 15000);
         const delay = this.reconnectDelay;
         this._reconnectTimer = setTimeout(() => {
@@ -446,33 +488,33 @@ export class WS {
         // as unknown below); a request or body that outlives the read's lifetime
         // is a non-answer and repeats like a failed request.
         readState().then(({ response: resp, state: served }) => {
-            if (this.ws !== socket) return;
+            if (this.ws !== socket || this._foreignProfile) return;
             if (!resp.ok) { retry(); return; }
             const decision = this._applyServedDecision(served, previouslyConnected, true);
             if (decision !== 'keep') this._reloadForDecision(decision);
         }, retry).catch(() => {});
     }
 
+    /** Chat frames in transport custody, including commands that do not await a chat echo. */
+    hasQueuedChat() { return this._pendingMessages.some(msg => msg.type === 'chat'); }
+
+    disposePeerVisibility() { this._disposePeerVisibility?.(); this._disposePeerVisibility = null; }
+
     _flushPendingMessages() {
-        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this._pendingMessages.length === 0) {
-            return;
-        }
-        const queued = [...this._pendingMessages];
-        this._pendingMessages = [];
-        for (const msg of queued) {
-            if (isPanicFrame(msg)) continue;
+        const socket = this.ws;
+        while (socket && this.ws === socket && socket.readyState === WebSocket.OPEN && this._pendingMessages.length) {
+            const msg = this._pendingMessages[0];
+            if (isPanicFrame(msg)) { this._pendingMessages.shift(); continue; }
             try {
-                this.ws.send(JSON.stringify(msg));
-                this.emit('outbound_sent', {
-                    clientMessageId: msg.client_message_id || '',
-                    queued: true,
-                    type: msg.type || '',
-                });
+                socket.send(JSON.stringify(msg));
             } catch {
-                this._pendingMessages.unshift(msg);
                 this._scheduleReconnect();
                 break;
             }
+            this._pendingMessages.shift();
+            this.emit('outbound_sent', {
+                clientMessageId: msg.client_message_id || '', queued: true, type: msg.type || '',
+            });
         }
     }
 
@@ -492,12 +534,17 @@ export class WS {
         if (!scope || this._servingScope) return false;
         this._servingScope = scope;
         const docScope = documentScope(globalThis.document);
-        if (!docScope) return true;
+        if (!docScope) {
+            bindOriginScope(globalThis.window, scope);
+            return true;
+        }
         if (scope === docScope) {
             this._flushPendingMessages();
             return true;
         }
         this._foreignProfile = true;
+        bindOriginScope(globalThis.window, '', { blocked: true });
+        this._clearPostOpenRetryTimer();
         dropPaintedPreviews();
         for (const queued of this._pendingMessages.splice(0)) {
             this.emit('outbound_dropped', {
@@ -510,12 +557,13 @@ export class WS {
     }
 
     connect() {
-        if (this.foreignProfile() || (this.ws && [WebSocket.OPEN, WebSocket.CONNECTING].includes(this.ws.readyState))) {
+        if (this._peerNavigation === 'sign-in' || this.foreignProfile() || (this.ws && [WebSocket.OPEN, WebSocket.CONNECTING].includes(this.ws.readyState))) {
             return;
         }
         const socket = new WebSocket(this._getUrl());
         this.ws = socket;
         this._servingScope = '';
+        bindOriginScope(globalThis.window, '');
         this._foreignProfile = false;
         const previouslyConnected = this._wasConnected;
         const attempt = ++this._attempts;
@@ -528,6 +576,7 @@ export class WS {
             if (this.ws === socket) {
                 this.ws = null;
                 this._servingScope = '';
+                if (!this._foreignProfile) bindOriginScope(globalThis.window, '');
                 this._profileWasDisconnected = true;
                 this._clearPostOpenRetryTimer();
             }
@@ -535,7 +584,7 @@ export class WS {
             // Only an attempt begun after the core's answer counts (an open clears the answer).
             if (this._answeredAtAttempt !== null && attempt > this._answeredAtAttempt) this._setServerAnswers(true);
             this.emit('close');
-            this._scheduleReconnect();
+            if (!this._foreignProfile) this._scheduleReconnect();
         };
 
         socket.onopen = () => {
@@ -554,6 +603,7 @@ export class WS {
             this._uiRecoveryProbeInFlight = false;
             this._recoveryHealthyProbes = 0;
             this._recoveryReloadFired = false;
+            if (this._peerNavigation === 'socket-disconnect') this._peerNavigation = null;
             this.reconnectDelay = 1000;
             this._startWatchdog(socket);
             // perf2 P4 [Gemini#3]: the CLIENT owns reconnect truth. A chat

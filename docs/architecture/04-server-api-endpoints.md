@@ -123,7 +123,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/owner/safety-mode` | |
 | POST | `/api/owner/safety-model` | |
 | POST | `/api/owner/safety-rules` | |
-| GET | `/api/places` | places, circles, connectors (`ouroboros/gateway/places_api.py`) |
+| GET | `/api/places` | places, circles, connectors (`places_api.py`); `peer_history=0` skips letter history (CLIENT_CONTRACT §11) |
 | POST | `/api/places` | connect place |
 | POST | `/api/places/{place_id}` | atomic owner choices |
 | GET | `/api/places/{place_id}/rooms` | captured canonical rooms (§12) |

@@ -3,7 +3,7 @@
 // with who wrote them and who placed the place there, the place's own notes in brief and its optional description;
 // its conversations follow. Connect is separate in place_connect.js; the body stays here for the place-room integration.
 import { disposeNotices } from './toast.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitOverlay } from './ui_interactions.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { shellLayers } from './layers.js';
 import { bindScrollFade } from './scroll_fade.js';
@@ -29,9 +29,9 @@ export function openSkillsFor(detail) {
     globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-skills', { detail }));
 }
 
-/** Ask the Circles page to show itself: `{}`, or `{circle, edit}` to land on one circle, in its edit state. */
-export function openCircles(detail = {}) {
-    globalThis.window?.dispatchEvent?.(new CustomEvent('ouro:open-circles', { detail }));
+/** Ask Circles to show itself, or land on a named `{place}` or `{circle, edit}`. */
+export function openCircles(detail = {}, win = globalThis.window) {
+    win?.dispatchEvent?.(new CustomEvent('ouro:open-circles', { detail }));
 }
 
 /** Ask the app for one Dashboard tab (`{tab}`): the page that holds what a line here only points at. */
@@ -377,23 +377,27 @@ export function sheetShell(titleHtml, metaText, modifier = '') {
 
 let sheetsShown = 0;
 
-export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shellLayers() }) {
+export function showSheet(dialog, { returnFocus, onClose, onBack, layers = shellLayers(), holdsGuestWork = () => true }) {
     const body = dialog.querySelector('[data-place-body]');
     const layer = `sheet:${++sheetsShown}`;
     let closed = false;
     let disposeFocus = null;
     const disposeFade = bindScrollFade(body);
-    const close = () => {
+    const close = ({ restoreFocus = true } = {}) => {
         if (closed) return;
         closed = true;
+        disposeVisit();
         layers?.remove(layer);
         disposeNotices(dialog);  // what a link pressed in the sheet answered (toast.js `modalNotice`) leaves with it
         if (dialog.open && typeof dialog.close === 'function') dialog.close();
         disposeFade();
-        disposeFocus?.();
+        disposeFocus?.({ restoreFocus });
         dialog.remove();
         onClose?.();
     };
+    const disposeVisit = bindVisitOverlay(dialog.ownerDocument, {
+        holdsWork: holdsGuestWork, dismiss: () => { if (!holdsGuestWork()) close({ restoreFocus: false }); },
+    });
     const back = () => { if (!onBack?.()) close(); };
     dialog.addEventListener('cancel', (event) => { event.preventDefault(); back(); });
     dialog.addEventListener('close', close);  // a native close (the shared Back's fallback) disposes the sheet too
@@ -511,7 +515,8 @@ export function openPlaceSheet(place, { returnFocus = document.activeElement, on
         circle: (ui.circles || []).find((entry) => entry.id === subject.circle?.id) || null, status: ui.connectorStatus });
     const dialog = sheetShell(`<span class="place-glyph" aria-hidden="true">${skillIconHtml(place.icon, 22)}</span><span data-place-label data-i18n-authored>${escapeHtml(titleOf(place))}</span>`,
         placeSheetMetaText(named(place), titleOf(place)));
-    const sheet = showSheet(dialog, { returnFocus, layers, onBack: () => { if (!history) return false; backToPlace(); return true; },
+    const sheet = showSheet(dialog, { returnFocus, layers, holdsGuestWork: () => ui.busy || Object.keys(ui.drafts).length > 0,
+        onBack: () => { if (!history) return false; backToPlace(); return true; },
         onClose: () => { abort.abort(); asking?.abort(); document.removeEventListener('settings-model-catalog:updated', onCatalog); disposeModels(); roomGeneration += 1; listGeneration += 1; roomController?.abort(); history?.close(); window.removeEventListener(PLACES_CHANGED_EVENT, onExternal); onClose?.(); } });
     const { body } = sheet;
     function onCatalog(event) {

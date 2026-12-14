@@ -11,6 +11,7 @@ import {
     placeRowHtml, placeRowsHtml, unassignedFoldHtml,
 } from '../modules/circles.js';
 import { normalizePlacesResponse } from '../modules/consciousness_api.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from '../modules/ui_interactions.js';
 import { setup, NodeStub } from './dashboard_dom_fixture.js';
 
 const strip = (html) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -405,7 +406,7 @@ test('an open circle says how many of its places keep a model of their own, sinc
 });
 
 function page(t, { response = RESPONSE, writes = {}, askConfirm = async () => true, openSheet = () => {}, openConnect = () => {},
-    readStatus = async () => ({}), readModels = async () => MODELS } = {}) {
+    readStatus = async () => ({}), readModels = async () => MODELS, initialPage = 'circles', readPlaces } = {}) {
     const cleanups = [];
     const env = setup({ after: (cleanup) => cleanups.push(cleanup) });  // restored after the page is destroyed
     // The shared header binder toggles its desk attribute; the stub DOM has no toggleAttribute of its own.
@@ -416,10 +417,18 @@ function page(t, { response = RESPONSE, writes = {}, askConfirm = async () => tr
     globalThis.CSS = { escape: (value) => value };
     t.after(() => { globalThis.CSS = priorCss; });
     env.mount.innerHTML = '<div id="content"></div>';
-    const state = { activePage: 'circles' };
+    const state = { activePage: initialPage };
     let reads = 0, current = response, gate = null;
     const opened = [], connects = [], confirms = [];
-    const controller = initCircles({ state, showPage: async () => true, read: async () => { reads += 1; await gate; return normalizePlacesResponse(current); },
+    const go = (next) => {
+        if (state.activePage === next) return;
+        state.activePage = next;
+        env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: next } }));
+    };
+    const controller = initCircles({ state, showPage: async (next, options) => {
+        if (options?.current?.() === false) return false;
+        go(next); options?.enter?.(); return true;
+    }, read: readPlaces || (async () => { reads += 1; await gate; return normalizePlacesResponse(current); }),
         readStatus, readModels, openSheet: (place, options) => opened.push([place.id, options]), askConfirm: async (options) => { confirms.push(options); return askConfirm(options); },
         openConnect: (options) => { connects.push(options); openConnect(options); },
         writes: { createCircle: async () => { throw new Error('unexpected'); }, updateCircle: async () => { throw new Error('unexpected'); },
@@ -437,9 +446,141 @@ function page(t, { response = RESPONSE, writes = {}, askConfirm = async () => tr
     };
     // hold(): the next reads wait until the returned release() (a read still in flight when the browser delivers events).
     const hold = () => { let release; gate = new Promise((resolve) => { release = resolve; }); return () => { gate = null; release(); }; };
-    return { env, state, controller, destroy, body, press, type, hold, opened, connects, confirms, reads: () => reads, serve: (next) => { current = next; } };
+    return { env, state, controller, destroy, body, press, type, hold, opened, connects, confirms, go, reads: () => reads, serve: (next) => { current = next; } };
 }
 const settled = () => new Promise((resolve) => setImmediate(resolve));
+
+const peer = (id, room) => raw(id, { connector: 'ouroboros', label: id, rooms: [],
+    link: { link_id: `link-${id}`, code_check: 'confirmed', peer_install_id: `install-${id}` },
+    peer_room: { room_chat_id: room } });
+
+test('Letters shares the page read, follows a newer invalidation and only opens the latest requested peer', async (t) => {
+    const reads = [];
+    const view = page(t, { initialPage: 'chat', readPlaces: ({ signal }) => {
+        const receipt = deferred(); reads.push({ ...receipt, signal }); return receipt.promise;
+    } });
+    const letters = (place) => view.env.window.dispatchEvent(new CustomEvent('ouro:open-circles', { detail: { place } }));
+    const answer = (i, room) => reads[i].resolve(normalizePlacesResponse({ ...RESPONSE, places: [peer('velm', 11), peer('nora', room)] }));
+    letters('velm');
+    await settled();
+    assert.equal(reads.length, 1, 'opening Circles and opening Letters use one full read');
+    letters('nora');
+    await settled();
+    assert.equal(reads.length, 1, 'a second click shares the outstanding read');
+    await changedElsewhere(view);
+    assert.equal(reads.length, 2, 'new invalidation buys a fresh observation');
+    assert.equal(reads[0].signal.aborted, true);
+    answer(1, 43);
+    await settled();
+    assert.deepEqual(view.opened.map(([id, options]) => [id, options.openRoom.room_chat_id]), [['nora', 43]]);
+    answer(0, 12);  // Deliberately ignores AbortSignal: the old response still cannot open or repaint.
+    await settled();
+    assert.equal(view.opened.length, 1);
+});
+
+test('Letters cannot use the cached room after a failed read or open on a later visit to Circles', async (t) => {
+    const reads = [];
+    const view = page(t, { readPlaces: () => { const receipt = deferred(); reads.push(receipt); return receipt.promise; } });
+    const answer = (i) => reads[i].resolve(normalizePlacesResponse({ ...RESPONSE, places: [peer('velm', 11)] }));
+    const letters = () => view.env.window.dispatchEvent(new CustomEvent('ouro:open-circles', { detail: { place: 'velm' } }));
+    await settled(); answer(0); await settled();
+    letters(); await settled();
+    reads[1].reject(new Error('Unavailable'));
+    await settled();
+    assert.equal(view.opened.length, 0, 'the old directory may stay visible but cannot route Letters');
+    letters(); await settled();
+    view.go('settings'); view.go('circles'); await settled();
+    answer(3); answer(2); await settled();
+    assert.equal(view.opened.length, 0, 'returning to the same page does not revive the earlier door');
+});
+
+test('native Home refreshes the shown primary Circles, but guest Main does not reread the page it leaves', async (t) => {
+    const view = page(t);
+    const show = (detail) => view.env.window.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail }));
+    await settled();
+    assert.equal(view.reads(), 1);
+    show({ away: true });
+    view.serve({ ...RESPONSE, circles: [{ ...RESPONSE.circles[0], name: 'Returned primary' }] });
+    show({ away: false });
+    await settled();
+    assert.equal(view.reads(), 2);
+    assert.match(view.body.textContent, /Returned primary/);
+    show({ away: true });
+    show({ away: false, main: true });
+    view.go('chat');
+    await settled();
+    assert.equal(view.reads(), 2, 'guest Main did not read the off-screen Circles directory');
+    view.go('circles');
+    await settled();
+    assert.equal(view.reads(), 3);
+});
+
+test('a face superseded while its Letters roster is pending does not open the old conversation', async (t) => {
+    const view = page(t, { response: { ...RESPONSE, places: [peer('velm', 11)] } });
+    await settled();
+    const release = view.hold();
+    let current = true;
+    view.env.window.dispatchEvent(new CustomEvent('ouro:open-circles', { detail: { place: 'velm', choiceCurrent: () => current } }));
+    await settled();
+    current = false;
+    release();
+    await settled();
+    assert.equal(view.opened.length, 0);
+});
+
+test('a committed circle change and the saving editor share the same full refresh', async (t) => {
+    const saved = { ...team, text: 'New words', revision: team.revision + 1 };
+    const view = page(t, { writes: { updateCircle: async () => {
+        view.serve({ ...RESPONSE, circles: [{ ...RESPONSE.circles[0], text: saved.text, revision: saved.revision }] });
+        view.env.window.dispatchEvent(new CustomEvent('ouro:places-changed', { detail: { circle: saved } }));
+        return saved;
+    } } });
+    await settled();
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    await view.type('team:text', saved.text);
+    const release = view.hold(), saving = view.press('[data-circles-act="save"][data-circle="team"]');
+    await settled();
+    assert.equal(view.reads(), 2, 'initial read plus one read for the committed write');
+    release(); await saving;
+    assert.match(view.body.textContent, /New words/);
+    assert.equal(view.reads(), 2);
+});
+
+test('the native replacement guard sees Circle drafts and pending writes even when the page is away', async (t) => {
+    const save = deferred();
+    const view = page(t, { writes: { createCircle: () => save.promise } });
+    const holds = () => visitOverlaysHoldWork(view.env.document);
+    await settled();
+    await view.press('[data-circles-act="new"]');
+    assert.equal(holds(), false, 'the empty form is not unsaved work');
+    await view.type('new:name', 'Work');
+    assert.equal(holds(), true);
+    await view.press('[data-circles-act="cancel-new"]');
+    assert.equal(holds(), false);
+    await view.press('[data-circles-act="edit"][data-circle="team"]');
+    await view.type('team:text', 'Pending edits');
+    assert.equal(holds(), true);
+    await view.press('[data-circles-act="cancel"][data-circle="team"]');
+    assert.equal(holds(), false);
+    await view.press('[data-circles-act="new"]');
+    await view.type('new:name', 'Work');
+    const creating = view.press('[data-circles-act="create"]');
+    await settled();
+    view.go('chat');
+    dismissVisitOverlays(view.env.document);
+    assert.equal(holds(), true);
+    view.serve({ ...RESPONSE, circles: [...RESPONSE.circles, { circle_id: 'work', name: 'Work', text: '', revision: 1 }] });
+    save.resolve({ id: 'work', name: 'Work', text: '', model: '', revision: 1 });
+    await creating;
+    assert.equal(holds(), false, 'committed input is no longer unsaved');
+    view.go('circles'); await settled();
+    assert.equal(view.controller.page.querySelector('[data-circle-new]'), null);
+    await view.press('[data-circles-act="new"]');
+    await view.type('new:name', 'Unsaved at teardown');
+    assert.equal(holds(), true);
+    view.destroy();
+    assert.equal(holds(), false, 'destroy releases registration');
+});
 
 test('the page reads places and circles once and opens the first circle; a row opens its sheet with the circles', async (t) => {
     const view = page(t);
@@ -1113,10 +1254,12 @@ test('Telegram setup draft survives leaving Circles while return refresh is in f
     const releaseStale = view.hold();
     view.state.activePage = 'circles';
     view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'circles' } }));
+    await settled();  // start the stale request before the next visit
     view.state.activePage = 'settings';
     const releaseFresh = view.hold();
     view.state.activePage = 'circles';
     view.env.window.dispatchEvent(new CustomEvent('ouro:page-shown', { detail: { page: 'circles' } }));
+    await settled();  // start the newer request before releasing either response
     releaseStale();
     await settled();
     assert.equal(view.connects.length, 2, 'stale return refresh must ignore superseded visit');

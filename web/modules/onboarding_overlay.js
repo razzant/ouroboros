@@ -1,6 +1,8 @@
 import { apiFetch, openSignIn } from './api_client.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { pageOwnedByCore } from './ws.js';
+import { isNativeGuest } from './peer_door.js';
+import { PEER_VISIBILITY_EVENT } from './read_ahead.js';
 
 export const OVERLAY_ID = 'onboarding-overlay';
 
@@ -177,6 +179,17 @@ export async function initOnboardingOverlay({ onReady } = {}) {
     let retryDelay = READINESS_RETRY_MS;
     let probing = false;
     let disposed = false;
+    const guest = isNativeGuest(window);
+    let away = guest && window.__ouroPeerAway === true, signInPending = false;
+    const onGuestVisibility = ({ detail }) => {
+        if (typeof detail?.away !== 'boolean') return;
+        away = detail.away;
+        if (!away && signInPending) {
+            signInPending = false;
+            openSignIn();
+        }
+    };
+    if (guest) window.addEventListener(PEER_VISIBILITY_EVENT, onGuestVisibility);
     const clearRetry = () => {
         clearTimeout(retryTimer);
         retryTimer = null;
@@ -202,7 +215,7 @@ export async function initOnboardingOverlay({ onReady } = {}) {
             // the app without signing in (a separately hosted interface, or an
             // expired session). Its sign-in returns to this page.
             if (response.status === 401) {
-                openSignIn();
+                if (away) signInPending = true; else openSignIn();
                 return;
             }
             if (response.status === 409 && (await response.json()).reason_code === 'reset_interrupted') {
@@ -230,5 +243,6 @@ export async function initOnboardingOverlay({ onReady } = {}) {
         disposed = true;
         clearRetry();
         window.removeEventListener('message', handleMessage);
+        if (guest) window.removeEventListener(PEER_VISIBILITY_EVENT, onGuestVisibility);
     };
 }

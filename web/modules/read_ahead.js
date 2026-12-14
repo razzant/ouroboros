@@ -45,9 +45,29 @@ export function captureObserverMode(where = globalThis.location, history = globa
     try { history.replaceState(history.state, '', address); } catch {}
 }
 
-/** Whether this view's automatic reads are the owner's: never in the observer mode. */
+// Away (owner 13.12.2026, №9; peer_door.js): while the desktop app shows another Ouroboros of the owner's in this window,
+// this page stays loaded out of sight and the app says so (`ouro-peer-visibility`, `{away}`); it reads nothing for the
+// owner until the app says they are back.
+// A native guest starts away before this or any other module runs. Ordinary tabs have no such marker.
+let away = globalThis.window?.__ouroPeerAway === true;
+export const PEER_VISIBILITY_EVENT = 'ouro-peer-visibility';
+export const peerAway = () => away;
+
+/** Follow the desktop app's word on whether this page is out of sight behind another installation. Returns the disposer. */
+export function captureAwayMode(win = globalThis.window, onVisibility = () => {}) {
+    away = win?.__ouroPeerAway === true;
+    const follow = ({ detail }) => {
+        if (typeof detail?.away !== 'boolean') return;
+        away = detail.away;
+        onVisibility(detail);
+    };
+    win?.addEventListener?.(PEER_VISIBILITY_EVENT, follow);
+    return () => { win?.removeEventListener?.(PEER_VISIBILITY_EVENT, follow); away = false; };
+}
+
+/** Whether this view's automatic reads are the owner's: never in the observer mode, nor while it is away. */
 export function ownerReads() {
-    if (observing) return false;
+    if (observing || away) return false;
     try { return globalThis.sessionStorage?.getItem(OBSERVER_KEY) !== '1'; } catch { return true; }
 }
 

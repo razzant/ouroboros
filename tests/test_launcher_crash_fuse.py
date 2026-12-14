@@ -217,6 +217,25 @@ def test_an_existing_window_gets_the_page_once_after_it_was_shown(tmp_path, orde
     assert renderer.refreshed == [window]
 
 
+def test_the_stopped_document_loads_after_native_home_without_a_renderer_result(tmp_path, monkeypatch):
+    fuse, window, renderer = CrashFuse("1.2.3", tmp_path, 120), Window(), Renderer()
+    background = SimpleNamespace(stopped="", shutdown=threading.Event())
+    pending = []
+
+    def leave(target, after_home, *, after_visibility, terminal):
+        assert target is window and not after_visibility and terminal
+        pending.append(after_home)
+        return True
+
+    monkeypatch.setattr(launcher_startup_failure, "leave_visit", leave)
+    fuse.attach(window, background, renderer)
+    fuse.trip(None, 5, True)
+    _settle(window)
+    assert len(pending) == 1 and not renderer.refreshed and not window.loaded
+    pending.pop()()  # native layout has returned; neither page evaluated JavaScript
+    assert len(window.loaded) == 1 and "Ouroboros stopped" in window.loaded[0]
+
+
 @pytest.mark.parametrize("case", ["quit or Panic", "renderer ended"])
 def test_no_page_loads_over_a_quit_a_panic_or_a_dead_renderer(tmp_path, case):
     fuse, window, renderer = CrashFuse("1.2.3", tmp_path, 120), Window(), Renderer(ended=case == "renderer ended")

@@ -73,6 +73,34 @@ def read_registry(root: Any) -> dict:
         raise PeerLinkError("peer_links_unreadable", f"state/peer_links.json needs repair: {exc}", 503) from exc
 
 
+def links_by_place(root: Any) -> dict[str, tuple[str, dict]] | None:
+    """One read for a place projection; preserve the first link per place. None means unreadable, not empty."""
+    try:
+        rows = read_registry(root)["links"]
+    except PeerLinkError:
+        return None
+    indexed = {}
+    for link_id, row in rows.items():
+        if not isinstance(row, dict):
+            return None
+        if isinstance(place_id := row.get("place_id"), str):
+            indexed.setdefault(place_id, (link_id, row))
+    return indexed
+
+
+def link_of_place(root: Any, place_id: str) -> tuple[str, dict] | None:
+    for link_id, row in read_registry(root)["links"].items():
+        if row.get("place_id") == place_id:
+            return link_id, row
+    return None
+
+
+def projected_link(root: Any, place_id: str, link_index: Any) -> tuple[str, dict] | None:
+    if link_index is None:
+        raise PeerLinkError("peer_links_unreadable", status=503)
+    return link_of_place(root, place_id) if link_index is ... else link_index.get(place_id)
+
+
 def _now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat()
 
