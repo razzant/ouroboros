@@ -497,6 +497,60 @@ def _seed_second_stack(root: Path) -> None:
         }, feed=True)
 
 
+_FIRST_PAINT = """async (feed, prior, closing, sample) => {
+    // The first frame belongs to the deck, including its clock start. Inspect before holding anything.
+    // A slow runner can paint the next frame after the entire flight (#4656). Let that first paint
+    // finish at the starting pose. Only the browser may produce an intermediate position.
+    const frame = () => new Promise(requestAnimationFrame);
+    const first = await frame();
+    sample?.(first);
+    const sheet = getComputedStyle(document.documentElement);
+    const duration = parseFloat(sheet.getPropertyValue(closing ? '--motion-close' : '--motion-open'));
+    const compact = text => text.replaceAll(' ', '').trim();
+    const ease = compact(sheet.getPropertyValue('--ease-sheet'));
+    // A reversed fold can still have ledges settling on the previous clock. Measure the rows and pictures.
+    const group = document.getAnimations().filter(a => !prior.has(a) && a.constructor.name === 'Animation'
+        && (a.effect.target.parentElement === feed || a.effect.target.parentElement?.classList.contains('chat-deck-pictures')));
+    if (!group.length) throw Error('no native deck flight');
+    let finished = 0;
+    for (const a of group) {
+        const timing = a.effect.getTiming();
+        if (a.playState !== 'running' || a.startTime === null || Math.abs(a.startTime - first) > 1
+            || Math.abs(a.currentTime) > 1 || a.playbackRate !== 1 || timing.duration !== duration || compact(timing.easing) !== ease)
+            throw Error('wrong deck clock ' + JSON.stringify([first, a.startTime, a.playState, timing, duration, ease]));
+        a.finished.then(() => { finished++; }, () => {});
+        a.pause();
+        a.currentTime = 0;
+    }
+    const paused = performance.now();
+    await frame();
+    const heldMs = performance.now() - paused;
+    for (const a of group) {
+        if (a.playState !== 'paused') throw Error('the glide ended before the first paint');
+        a.play();
+    }
+    return () => {
+        if (finished !== group.length) throw Error('the stack did not finish: ' + finished + '/' + group.length);
+        return heldMs;
+    };
+}"""
+
+
+def _press_to_open(page, selector, touch):
+    """For a real press, the deck's write schedules its clock before this observer schedules the first-paint check."""
+    page.evaluate("""() => {
+        const feed = document.querySelector('#chat-messages'), prior = new Set(document.getAnimations());
+        window.__flight = null;
+        const change = new MutationObserver(() => {
+            change.disconnect();
+            window.__flight = (""" + _FIRST_PAINT + """)(feed, prior, false).catch(error => () => { throw error; });
+        });
+        change.observe(feed, { subtree: true, attributeFilter: ['data-deck'] });
+    }""")
+    _press(page, selector, touch)
+
+
+_CHECK_FLIGHT = "async () => (await window.__flight)()"
 # Screen positions on both sides of a gesture, and painted-frame samples until the feed holds still.
 _TRACK = """async ({ names, act, delayFirstFrame, closing }) => {
     const feed = document.querySelector('#chat-messages');
@@ -524,41 +578,15 @@ _TRACK = """async ({ names, act, delayFirstFrame, closing }) => {
         const end = performance.now() + a.effect.getComputedTiming().duration / 2;
         while (performance.now() < end) { /* one simulated cold frame */ }
     }
-    // The first frame belongs to the deck, including its clock start. Inspect before holding anything.
-    // A slow runner can paint the next frame after the entire flight (#4656). Let that first paint
-    // finish at the starting pose. Only the browser may produce an intermediate position.
-    const start = performance.now(), frame = () => new Promise(requestAnimationFrame);
-    const first = await frame();
-    frames.push({ t: first, tops: tops() });
-    const sheet = getComputedStyle(document.documentElement);
-    const duration = parseFloat(sheet.getPropertyValue(closing ? '--motion-close' : '--motion-open'));
-    const compact = text => text.replaceAll(' ', '').trim();
-    const ease = compact(sheet.getPropertyValue('--ease-sheet'));
-    // A reversed fold can still have ledges settling on the previous clock. Measure the rows and pictures.
-    const group = document.getAnimations().filter(a => !prior.has(a) && a.constructor.name === 'Animation'
-        && (a.effect.target.parentElement === feed || a.effect.target.parentElement?.classList.contains('chat-deck-pictures')));
-    if (!group.length) throw Error('no native deck flight');
-    let finished = 0;
-    for (const a of group) {
-        const timing = a.effect.getTiming();
-        if (a.playState !== 'running' || a.startTime === null || Math.abs(a.startTime - first) > 1
-            || Math.abs(a.currentTime) > 1 || a.playbackRate !== 1 || timing.duration !== duration || compact(timing.easing) !== ease)
-            throw Error('wrong deck clock ' + JSON.stringify([first, a.startTime, a.playState, timing, duration, ease]));
-        a.finished.then(() => { finished++; }, () => {});
-        a.pause();
-        a.currentTime = 0;
-    }
-    await frame();
-    for (const a of group) {
-        if (a.playState !== 'paused') throw Error('the glide ended before the first paint');
-        a.play();
-    }
+    const start = performance.now();
+    const check = await (""" + _FIRST_PAINT + """)(feed, prior, closing, t => frames.push({ t, tops: tops() }));
     requestAnimationFrame(loop);
     await action;
     const moving = () => Boolean(feed.parentElement.querySelector(':scope > .chat-deck-pictures'))
         || document.getAnimations().some((a) => ['paused', 'running'].includes(a.playState) && a.effect?.target?.parentElement === feed);
     while (moving() && performance.now() - start < 3000) await new Promise((done) => requestAnimationFrame(done));
-    if (moving() || finished !== group.length) throw Error('the stack did not finish: ' + finished + '/' + group.length);
+    if (moving()) throw Error('the stack did not settle');
+    check();
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     stop = true;
     return { before, frames, after: tops(), presses, delayFirstFrame };
@@ -904,8 +932,9 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             }""")
             _press_and_hold(page, HEAD, touch, 0.2)
             assert page.evaluate(_CARRY) > 0, "the fold drew its leaving cards as pictures"
-            _press(page, ACT_A, touch)
+            _press_to_open(page, ACT_A, touch)
             page.evaluate(_SETTLED)
+            held_ms = page.evaluate(_CHECK_FLIGHT)
             carry = page.evaluate("() => { const w = window.__carry; w.stop = true; return w; }")
             flips = page.evaluate("() => window.__flips")
             open_ms = page.evaluate("() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-open'))")
@@ -919,7 +948,7 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             assert abs(carry["frames"][0]["front"] - carry["heldFront"]) <= 1.5, \
                 ("the folding front card set out where it was drawn", carry["heldFront"], carry["frames"][:2])
             for i, name in enumerate(carry["names"]):
-                assert carry["gone"][i] is not None and carry["gone"][i] - carry["clicked"] >= 0.6 * open_ms, \
+                assert carry["gone"][i] is not None and carry["gone"][i] - carry["clicked"] - held_ms >= 0.6 * open_ms, \
                     (name, "the picture went before the new gesture's clock ran", carry["gone"][i], carry["clicked"])
                 path = [frame["tops"][i] for frame in carry["frames"] if frame["tops"][i] is not None]
                 start, end, front = carry["atClick"][i]["top"], path[-1], carry["frames"][-1]["front"]
@@ -1702,8 +1731,9 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
             tracked = [row("question"), row("recent_front"), row("into")]
             page.evaluate(_READ_PROBE)
             page.evaluate(_RECORD, tracked)
-            _press(page, f'{row("recent_front")} .chat-relay-act', touch)
+            _press_to_open(page, f'{row("recent_front")} .chat-relay-act', touch)
             opened = page.evaluate(_RECORDED)
+            page.evaluate(_CHECK_FLIGHT)
             reads = page.evaluate("() => { const r = window.__reads; r.restore(); return { rows: r.rows, far: r.far, deck: r.deck }; }")
             flips = page.evaluate("() => window.__flips")
             (evidence / f"{tag}-opener-frames.json").write_text(json.dumps(dict(opened, rows=tracked, flips=flips, reads=reads)),
