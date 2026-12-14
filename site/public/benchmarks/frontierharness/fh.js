@@ -243,14 +243,17 @@
       lg += `<text x="${ax}" y="${y}" text-anchor="${anchor}" fill="${L.big ? C.redText : C.name}" ${edge} style="font:${L.nameF}">${X.esc(L.name)}</text>`;
       if (L.sub) lg += `<text x="${ax}" y="${y + 16 * ui}" text-anchor="${anchor}" fill="${L.big ? C.name : C.sub}" ${edge} style="font:${L.subF}">${L.sub}</text>`;
     };
-    if (named) write(mine, named);
+    /* Where the Ouroboros label found no place clear of the other points, it is drawn under the marks: a point it
+       crosses stays in sight and keeps its tip. */
+    let under = '';
+    if (named) { write(mine, named); if (others.some((q) => hit(named, q))) { under = lg; lg = ''; } }
     const rank = (p) => (frontIds.has(p.h.id) ? 1 : logo.has(p.h.id) ? 2 : 3);
     order.filter((p) => p !== me && labelIds.has(p.h.id)).sort((a, b) => rank(a) - rank(b) || b.s.p - a.s.p).forEach((p) => {
       const L = label(p, radius(p)), b = L.at.find((q) => inside(q) && !boxes.some((x) => hit(q, x)));
       if (!b) return; // no room: the point keeps its tip
       boxes.push(b); write(L, b);
     });
-    const svg = `<svg class="scatter" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Pass rate against cost per task for 23 harnesses, ${X.esc(X.modelLabel(m))}">${s}${pg}${lg}</svg>`;
+    const svg = `<svg class="scatter" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Pass rate against cost per task for 23 harnesses, ${X.esc(X.modelLabel(m))}">${s}${under}${pg}${lg}</svg>`;
     return { svg, front, fx, fy };
   };
 
@@ -357,9 +360,6 @@
 /* Text is measured for label placement, so the page draws again once every Inter weight is in. It never waits for them:
    a font that is slow, blocked or missing leaves the fallback face, not an empty page. */
 const FH_WEIGHTS = ['500', '600', '700', '800', '900'];
-window.FHX.fontsLoaded = function () {
-  try { return !document.fonts || !document.fonts.check || FH_WEIGHTS.every((w) => document.fonts.check(w + ' 16px Inter')); } catch (e) { return true; }
-};
 window.FHX.fontsReady = function () {
   try {
     if (!document.fonts || !document.fonts.load) return Promise.resolve();
@@ -462,8 +462,7 @@ window.FHX.onResize = function (fn) {
   const marks = $('marks'); // the marks load on their own: when they land, the logos replace the plain marks where they stand
   if (marks && !window.MARKS) marks.addEventListener('load', () => { X.useMarks(); cards(); draw(); });
   more.addEventListener('click', () => { st.all = !st.all; draw(); });
-  const fontsIn = X.fontsLoaded();
   draw();
-  if (!fontsIn) X.fontsReady().then(draw);
+  X.fontsReady().then(draw); // labels are measured: the plot is laid out again in the real face
   X.onResize(draw);
 })();
