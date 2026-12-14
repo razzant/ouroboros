@@ -1,55 +1,54 @@
-# Standalone evidence for #5443. This branch only, no release authority.
-name: Check gesture geometry and the combined tool map on both hosts
+# Selected diagnostics for this branch only. The release still requires its full matrix.
+name: Live controls with a rollback journal and history-edge replay
 on:
   push:
     branches: ['qa/release-wheel-and-process-20261214']
 permissions:
   contents: read
 jobs:
-  selected:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 65
-    defaults:
-      run:
-        shell: bash
+  calls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: cc36bd0a9899beb9c785e573c90e35b1a9535b44
           fetch-depth: 0
           persist-credentials: false
-          ref: ad32f9b96d3bc66476cd4ca5858d62a876fd64fe
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+      - name: Confirm the same SQLite journal selection as the quick lane
+        run: |
+          .venv/bin/python -c 'import pathlib, tempfile, sys; from ouroboros import store; p=pathlib.Path(tempfile.mkdtemp()) / "probe.sqlite"; p.touch(); mode=store._journal_mode(p,store.TIER_ENFORCED); print(sys.version,mode); assert mode=="PERSIST"'
+      - name: Check busy reads, real loopback calls and the reviewed Git surface
+        run: |
+          .venv/bin/python -I -S scripts/safe_test.py --timeout 1120 -- "$PWD/.venv/bin/python" -m pytest -vv --tb=short -o addopts="" \
+            tests/test_git_extraction.py tests/test_live_host_control_wait.py tests/test_live_host_budget.py \
+            tests/test_live_host_disable.py tests/test_live_host_joined.py tests/test_live_preparation_fit_refusal.py \
+            tests/test_live_handoff_obligations.py tests/test_live_input_truth.py
+  reading:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: cc36bd0a9899beb9c785e573c90e35b1a9535b44
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
           install-project: 'false'
-      - name: Verify startup, withdrawal, process lifetime and tool descriptions
-        run: |
-          py=.venv/bin/python
-          if [[ "$RUNNER_OS" == Windows ]]; then py=.venv/Scripts/python.exe; fi
-          exe="$("$py" -c 'import sys,pytest; assert sys.version_info[:2] == (3,12); print(sys.executable)' | tr -d '\r')"
-          "$py" -I -S scripts/safe_test.py --timeout 640 -- "$exe" -m pytest -o addopts="" -vv --tb=short \
-            tests/test_builtin_skill_platforms.py::test_unknown_dependency_readiness_stays_unknown_beside_source_receipt \
-            tests/test_reset_starter_landing.py::test_a_withdrawal_that_breaks_off_while_deciding_removes_nothing \
-            tests/test_vision.py::test_vision_query_with_timeout_returns_without_waiting_for_hung_worker \
-            tests/test_maintenance_child.py::test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_hold \
-            tests/test_tool_connections.py::test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes
-      - name: Install both engines using the locked environment
-        id: engines
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+      - name: Install the two browsers
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
         run: .venv/bin/python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Verify real presses, motion, finish and release of the pictures
-        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+      - name: Exercise both sessions that ask for older pages
         env:
           OUROBOROS_RUN_UI_SMOKE: "1"
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
           PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
         run: |
-          xvfb-run -a .venv/bin/python -I -S scripts/safe_test.py --timeout 1250 -- "$PWD/.venv/bin/python" -m pytest -vv --tb=short -o addopts="" -m ui_browser \
-            tests/test_main_background_deck_browser.py::test_main_group_head_outside_press_escape_and_motion \
-            tests/test_main_background_deck_browser.py::test_main_group_keeps_a_jump_and_the_reading_place
+          xvfb-run -a .venv/bin/python -I -S scripts/safe_test.py --timeout 700 -- "$PWD/.venv/bin/python" -m pytest -o addopts="" -vv --tb=short -m ui_browser \
+            tests/test_feed_session_replay_browser.py -k 'older_pages_and_photos or latest_while_the_present_is_slow'
