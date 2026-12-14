@@ -1,4 +1,4 @@
-name: Compare two failed context checks with the parent of 939f5df6
+name: Verify the combined local model changes in PR 5411
 on:
   push:
     branches: [qa/local-models-939f5df6]
@@ -9,32 +9,47 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 24
     env:
-      OURO_SIZE_RATCHET_BASE_REF: 8dc60e79794ec961f495197ca67aab59712234c0
+      OURO_SIZE_RATCHET_BASE_REF: cec80d89d6c2398abef118fdea5be5fa87e588a2
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 939f5df6c172ff3b59b43516930a4ec59a49f250
-          fetch-depth: 2
+          ref: bdacd22c7b1efacba1cd5a7d542d6c1217b63da8
+          fetch-depth: 4
           persist-credentials: false
       - name: Confirm product tree and base
         run: |
           git log -1 --format='%H %T %P'
-          test "$(git rev-parse HEAD)" = 939f5df6c172ff3b59b43516930a4ec59a49f250
-          test "$(git rev-parse HEAD^{tree})" = 41190c02604912ec219bdfdd168a8d625533409e
+          test "$(git rev-parse HEAD)" = bdacd22c7b1efacba1cd5a7d542d6c1217b63da8
+          test "$(git rev-parse HEAD^{tree})" = fb8496411c5d15670fea6bf2566fbde4fa66ea4c
           test "$(git rev-parse HEAD^)" = "$OURO_SIZE_RATCHET_BASE_REF"
+          test "$(git rev-parse HEAD^2)" = fd7ad8d4d9e8b1fc84db6ba3426da89049f2d5e5
           git diff --check HEAD^ HEAD
       - uses: ./.github/actions/setup-python-env
-      - name: Compare first contact and synthetic provider fixtures on the two trees
+      - name: Size including single-change checks against the first parent
+        run: env -u GITHUB_EVENT_NAME python -m pytest -p no:cacheprovider -o addopts= -vv --tb=short -rs -m size_ratchet tests/test_reference_book_budgets.py tests/test_smoke.py tests/test_repo_health_smoke.py
+      - name: Documents, module boundaries and generated inventories
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest -o addopts= -q --tb=short tests/test_docs_sync.py tests/test_architecture_facts.py tests/test_generated_inventories.py tests/test_domain_manifest.py tests/test_domain_report.py
+      - name: Offline inputs and first contact with a synthetic server
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest -p no:cacheprovider -o addopts= -vv -rs --tb=short tests/test_context_fit_report.py tests/test_context_fit_report_parity.py tests/test_context_fit_report_production_inputs.py tests/test_first_contact_local_server.py
+      - name: Check the protocol changes on the same tree
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pytest -p no:cacheprovider -o addopts= -q -rs --tb=short tests/test_local_template_tools.py tests/test_tools_optional_loop.py tests/test_llm_ollama_policy.py tests/test_llm_ollama_load_contract.py tests/test_llm_ollama_composition.py tests/test_legacy_resume_strict_template.py tests/test_local_tool_parsing.py
+      - name: Compare provider and freshness regressions on base and merge
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           python_bin=$(command -v python)
           parent=$(mktemp -d "$RUNNER_TEMP/parent-XXXXXXXX")
-          test "$(git rev-parse HEAD~1^{tree})" = 8786173a006444482d0aa8b3578d73bc0ffbad54
           git archive HEAD^ | tar -x -C "$parent"
           failed=0
           for dir in "$parent" "$GITHUB_WORKSPACE"; do
-            if [ "$dir" = "$parent" ]; then echo 8dc60e79; else echo 939f5df6; fi
-            (cd "$dir" && "$python_bin" -B -m pytest -p no:cacheprovider -o addopts= -vv --tb=short tests/test_first_contact_local_server.py::test_real_loop_first_contact_learns_native_window_without_server tests/test_llm_provider_golden.py) || failed=1
+            if [ "$dir" = "$parent" ]; then echo 'Base cec80d89d6c2398abef118fdea5be5fa87e588a2'; else echo 'Result bdacd22c7b1efacba1cd5a7d542d6c1217b63da8'; fi
+            (cd "$dir" && "$python_bin" -B -m pytest -p no:cacheprovider -o addopts= -vv --tb=short tests/test_llm_provider_golden.py tests/test_capability_evidence.py::test_no_surface_restates_the_freshness_predicate_it_does_not_own) || failed=1
           done
           exit "$failed"
