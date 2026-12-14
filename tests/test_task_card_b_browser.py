@@ -39,7 +39,9 @@ const handlers=new Map();
 const ws={ws:{readyState:1},on(type,fn){const rows=handlers.get(type)||new Set();rows.add(fn);handlers.set(type,rows);return()=>rows.delete(fn);},
     isConnected:()=>true,servingProfileScope:()=> 'card-fixture',send(frame){return {status:'sent',clientMessageId:frame.client_message_id||'cm'};}};
 window.emit=(type,row)=>[...handlers.get(type)||[]].forEach(fn=>fn(row));
-const stateSnapshots=createStateSnapshotSequencer((data,at)=>window.chat.hydrateStateSnapshot(data,at));
+// The fixture fixes the display clock. Order replies by generation and keep the default
+// snapshot barrier so a later census can still retire a card that spoke at the same clock time.
+const stateSnapshots=createStateSnapshotSequencer(data=>window.chat.hydrateStateSnapshot(data));
 window.giveState=data=>stateSnapshots.apply(stateSnapshots.begin(),data);
 window.chat=createChatInstance({ws:ws,state:{activePage:'chat',projectChatIds:new Set([7]),unreadCount:0},
     updateUnreadBadge(){},openSettings(){},openDashboardTab(){},chatId:1,
@@ -432,7 +434,7 @@ def test_root_cards_compose_head_whole_text_and_one_foot_band(engine, theme, wid
                                                       raw=ASKED, now=now, timezone=timezone) as room:
         page = room["page"]
         room["emit"](QUIET)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state, ASKED))
+        page.evaluate("giveState", with_work_fields(state, ASKED))
         _settle(page)
         shot = _evidence(f"quiet-{scene}.png")
         if shot:
@@ -515,7 +517,7 @@ def test_a_narrow_root_over_its_map_keeps_its_two_rows_before_any_telemetry():
                                                       raw=ASKED) as room:
         page = room["page"]
         room["emit"]([WORK[0], *WORK[2:]])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state, ASKED))
+        page.evaluate("giveState", with_work_fields(state, ASKED))
         _settle(page)
         page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').scroll_into_view_if_needed()
         _settle(page)
@@ -580,7 +582,7 @@ def test_root_card_live_terminal_and_reload_keep_one_composition(engine):
         live = room["facts"]("w-root")
         _assert_b_root(live, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
         room["state"].update(idle)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(idle, ASKED))
+        page.evaluate("giveState", with_work_fields(idle, ASKED))
         room["emit"](end)
         page.wait_for_function("""() => document.querySelector('#chat-messages > .chat-live-card[data-task-id="w-root"]')
             ?.dataset.finished === '1'""")
@@ -1078,7 +1080,7 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
         _settle(room["page"])
         unasked = room["facts"]("w-root")
         room["raw"]["w-root"] = {**named, **ASKED["w-root"]}
-        room["page"].evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], room["raw"]))
+        room["page"].evaluate("giveState", with_work_fields(room["state"], room["raw"]))
         _settle(room["page"])
         facts = _read_receipt(room, "w-root")
         _assert_b_root(facts, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
@@ -1434,7 +1436,7 @@ def test_a_place_born_card_says_the_place_what_called_it_and_who_under_its_name(
         assert live.locator(".chat-live-origin").count() == 1
         _shoot_card(page, f"{prefix}-card-details.png", "named")
         # Turned into a Project, the same card is its Main portal and keeps saying where its work came from.
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields({
+        page.evaluate("giveState", with_work_fields({
             "supervisor_ready": True, "active_chat_activities_complete": True,
             "task_bindings": {"live": {"project_id": "alpha", "chat_id": 7}},
             "projects": [{"id": "alpha", "name": "Project Alpha", "chat_id": 7}],
