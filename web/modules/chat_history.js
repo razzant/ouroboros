@@ -339,18 +339,25 @@ export function createChatHistoryPager({
         return failure?.direction === 'older' && !failure.anchorless
             && (failure.changed === true || failure.error?.body?.reason_code === 'history_view_changed');
     }
+    function noteEdge(edge, direction, phase, state, signal) {
+        const probe = edge && globalThis.__d21HistoryEdge;
+        if (probe) probe('pager', {edge, direction, phase, state, wire: probe.wireFor(signal)});
+    }
     // Load more goes on in the new view from where the reader is: the page around the window's topmost saved row (the
     // next one down, each asked once, while a row is no longer this room's) lands as a new chain, in place, under the
     // same gesture. A room left, ↓ or a navigation drops it (the next Load more re-anchors); a read that fails is told in
     // the refusal's place, and its Retry re-anchors again. When no row shown is this room's now, the present is the way back (Refresh history, chat.js).
-    async function reanchor(current, tags) {
+    async function reanchor(current, tags, edgeProbe) {
         const refusal = failure, refused = refusal.refused || refusal.error, began = moves;
         const wanted = () => moves === began && current();
         let result = { status: 'anchor' };
         for (const address of edgeRows().filter(address => String(address).startsWith('row:'))) {
-            if (!wanted() || !alive()) return { status: 'superseded' };
+            if (!wanted() || !alive()) {
+                noteEdge(edgeProbe, 'around', 'before-request', 'superseded-or-disposed');
+                return { status: 'superseded' };
+            }
             result = await request('around', 0, null, true, { query: { around: address }, stillWanted: wanted,
-                tags: { ...tags, decision: 'view_changed' } });
+                tags: { ...tags, decision: 'view_changed' }, edgeProbe });
             if (result.status === 'error' && failure === refusal) failure = { ...refusal, error: result.error, refused, told: true, changed: true };
             if (result.status !== 'anchor') return result;  // landed, failed, or dropped: no other row reads otherwise
         }
@@ -372,34 +379,60 @@ export function createChatHistoryPager({
     // `stillWanted` marks a read made for one intent (a navigation, ↓): it is dropped before it lands once the reader
     // moved on, and a newer navigation supersedes it while it loads. A navigation waits out a window read rather
     // than replacing it, and its failure is its own, never the window's Retry; ↓'s `latest` is the window's read.
-    function request(direction, index, cursor, newChain = false, { query = null, stillWanted = null, prepared = null, tags = null } = {}) {
-        if (!alive()) return Promise.resolve({ status: 'disposed' });
+    function request(direction, index, cursor, newChain = false, options = {}) {
+        const { query = null, stillWanted = null, prepared = null, tags = null, edgeProbe } = options;
+        if (!alive()) {
+            noteEdge(edgeProbe, direction, 'before-request', 'disposed');
+            return Promise.resolve({ status: 'disposed' });
+        }
         const navigation = navigates(direction);
-        const again = () => (stillWanted()
-            ? request(direction, index, cursor, newChain, { query, stillWanted, prepared, tags }) : { status: 'superseded' });
+        const again = () => {
+            if (stillWanted()) return request(direction, index, cursor, newChain, options);
+            noteEdge(edgeProbe, direction, 'after-wait', 'superseded');
+            return { status: 'superseded' };
+        };
         const newest = navigation && newestInFlight();
-        if (newest) return newest.then(again);
+        if (newest) { noteEdge(edgeProbe, direction, 'before-request', 'await-newest'); return newest.then(again); }
         if (pending && navigation && pending.stillWanted) { pending.abort.abort(); pending = null; }
-        if (pending && navigation) return pending.promise.then(again);
+        if (pending && navigation) {
+            noteEdge(edgeProbe, direction, 'before-request', 'await-pending');
+            return pending.promise.then(again);
+        }
         if (stillWanted && direction === 'latest') toPresent();
         // A read of the present already out serves this one too: it lands while its latest asker wants it (a ↓ by
         // its claim, not an earlier one's), and always once one without a claim joins.
         if (pending && direction === 'latest' && (stillWanted || pending.direction === 'latest')) {
             pending.stillWanted &&= stillWanted;
+            noteEdge(edgeProbe, direction, 'before-request', 'joined');
             return pending.promise;
         }
-        if (pending) return pending.direction === direction
-            ? pending.promise : Promise.resolve({ status: 'busy' });
+        if (pending) {
+            const joins = pending.direction === direction;
+            noteEdge(edgeProbe, direction, 'before-request', joins ? 'joined' : 'busy');
+            return joins ? pending.promise : Promise.resolve({ status: 'busy' });
+        }
         const operation = { direction, index, cursor, newChain, stillWanted, abort: new AbortController(), landed: landedArrivals,
             tags: { reason: 'navigate', mode: MODES[direction], ...tags } };
+        // Temporary qualifier: carry one decision through awaits, never in production attribution tags.
+        if (edgeProbe) globalThis.__d21HistoryEdge?.bindSignal(operation.abort.signal, edgeProbe, direction);
         if (!navigation) failure = null;
         pending = operation;
         operation.promise = Promise.resolve()
-            .then(() => alive() && pending === operation
-                ? prepared || fetchPage(cursor, { signal: operation.abort.signal, ...query, tags: why(operation.tags) }) : null)
+            .then(() => {
+                if (!alive() || pending !== operation) {
+                    noteEdge(edgeProbe, direction, 'before-fetch', 'superseded-or-disposed');
+                    return null;
+                }
+                if (prepared) noteEdge(edgeProbe, direction, 'before-fetch', 'prepared');
+                return prepared || fetchPage(cursor, { signal: operation.abort.signal, ...query, tags: why(operation.tags) });
+            })
             .then(data => {
-                if (!alive() || pending !== operation) return { status: 'disposed' };
+                if (!alive() || pending !== operation) {
+                    noteEdge(edgeProbe, direction, 'after-response', 'superseded-or-disposed', operation.abort.signal);
+                    return { status: 'disposed' };
+                }
                 const result = land(data, operation);
+                noteEdge(edgeProbe, direction, 'after-response', result.status, operation.abort.signal);
                 // Arrivals that landed meanwhile may lie past this newest page, which let
                 // them go: they are read again from its cursor, else on the newest page. A page around one
                 // place is not the present: the window's arrivals go on from their own cursor.
@@ -409,7 +442,11 @@ export function createChatHistoryPager({
                 return result;
             })
             .catch(error => {
-                if (!alive() || pending !== operation) return { status: 'disposed' };
+                if (!alive() || pending !== operation) {
+                    noteEdge(edgeProbe, direction, 'after-error', 'superseded-or-disposed', operation.abort.signal);
+                    return { status: 'disposed' };
+                }
+                noteEdge(edgeProbe, direction, 'after-error', 'error', operation.abort.signal);
                 // The window's read keeps its failure for Retry while it is wanted; one the reader left is no failure.
                 // A claim still on it at failure is ↓'s own (a read ↓ only joined is its asker's).
                 if (!navigation && operation.stillWanted?.() !== false) {
@@ -570,17 +607,24 @@ export function createChatHistoryPager({
                 return { status: 'error', error, cursor: null, ...(drawFailed ? { drawFailed: true } : {}) };
             }
         },
-        older(tags = null) {
-            if (!pages.length) return Promise.resolve({ status: 'unavailable' });
+        older(tags = null, edgeProbe) {
+            if (!pages.length) {
+                noteEdge(edgeProbe, 'older', 'before-request', 'no-pages');
+                return Promise.resolve({ status: 'unavailable' });
+            }
             // A cursor the changed view refused is never read again: a re-anchor (`edge`) or the present goes on from there.
             const refused = failure?.direction === 'older' && (failure.refused || failure.error);
-            if (refused?.body?.reason_code === 'history_view_changed') return Promise.resolve({ status: 'error', error: refused, cursor: null });
+            if (refused?.body?.reason_code === 'history_view_changed') {
+                noteEdge(edgeProbe, 'older', 'before-request', 'history-view-changed');
+                return Promise.resolve({ status: 'error', error: refused, cursor: null });
+            }
             const index = bounds().last + 1;
             const cursor = pages[index]?.requestCursor ?? pages[index - 1].nextCursor;
             if (index === pages.length && !pages[index - 1].hasMore) {
+                noteEdge(edgeProbe, 'older', 'before-request', 'no-older-cursor');
                 return Promise.resolve({ status: 'unavailable' });
             }
-            return request('older', index, cursor, false, { tags: { ...(pages[index] && { mode: 'page' }), ...tags } });
+            return request('older', index, cursor, false, { tags: { ...(pages[index] && { mode: 'page' }), ...tags }, edgeProbe });
         },
         newer(tags = null) {
             const index = bounds().first - 1;
@@ -592,12 +636,14 @@ export function createChatHistoryPager({
         // Old protected pages remain mounted until the reader unpins them. ↓ passes its claim (`stillWanted`):
         // pages still loading yield to it (`toPresent`), a read of the present already out is shared, and once the
         // reader has moved on its answer is dropped before it lands.
-        latest: (stillWanted = null, tags = null) => request('latest', 0, null, true, { stillWanted, tags }),
+        latest: (stillWanted = null, tags = null, edgeProbe) => request('latest', 0, null, true, { stillWanted, tags, edgeProbe }),
         // Load more reads older, ↓ the present (owner 2026-09-14, 10-05), past empty pages that cross the server's read ceiling.
         // Growth re-anchors unless the reader is walking the older chain. `current` guards each request.
-        async edge(direction, { current = () => true, tags = null } = {}) {
+        async edge(direction, { current = () => true, tags = null, edgeProbe } = {}) {
             if (direction === 'older' && current() && rebaseOlderEdge(getState())) {
-                const rebased = await pager.latest(null, { ...tags, decision: 'horizon_gap' });
+                noteEdge(edgeProbe, direction, 'horizon-rebase', 'before-await');
+                const rebased = await pager.latest(null, { ...tags, decision: 'horizon_gap' }, edgeProbe);
+                noteEdge(edgeProbe, direction, 'horizon-rebase', destroyed ? 'disposed' : rebased.status);
                 if (destroyed || rebased.status !== 'applied') return rebased;
             }
             // A refused view re-anchors once per call (`reanchor`); a refusal after that is told, once, as its Retry.
@@ -607,7 +653,16 @@ export function createChatHistoryPager({
                 do {
                     const anchor = anchoring && refusedView();
                     if (anchor) anchoredFrom = failure;
-                    result = !current() ? {} : anchor ? await reanchor(current, tags) : await pager[direction](tags);
+                    if (!current()) {
+                        noteEdge(edgeProbe, direction, 'before-request', 'intent-superseded');
+                        result = {};
+                    } else if (anchor) {
+                        noteEdge(edgeProbe, direction, 'reanchor', 'before-await');
+                        result = await reanchor(current, tags, edgeProbe);
+                        noteEdge(edgeProbe, direction, 'reanchor', destroyed ? 'disposed' : result.status);
+                    } else {
+                        result = await pager[direction](tags, edgeProbe);
+                    }
                     if (anchor) { anchoring = false; publish(); }
                 } while (!destroyed && current() && ((anchoring && refusedView())
                     || (result.status === 'applied' && !(result.above ?? result.messageCount)
@@ -616,6 +671,7 @@ export function createChatHistoryPager({
                 if (anchoring) { anchoring = false; publish(); }
             }
             if (!destroyed && anchoredFrom && refusedView() && failure !== anchoredFrom) { failure.told = true; publish(); }
+            noteEdge(edgeProbe, direction, 'edge-finished', destroyed ? 'disposed' : result.status || 'superseded');
             return result;
         },
         toPresent,

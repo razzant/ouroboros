@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 
 import pytest
 
@@ -144,6 +145,177 @@ BACK = """([sel, top]) => {
 }"""
 
 
+# One recorded replay. The event, product decision and fetch signal each carry their own identity.
+EDGE_INIT = """(feed, [x, y]) => {
+    const rows = [], stop = new AbortController(), origin = performance.now();
+    const signals = new WeakMap(), wheels = new WeakMap();
+    let wire = 0;
+    const add = window.__d21HistoryEdge = (kind, fields) => {
+        const id = `d21-edge-${rows.length}`;
+        rows.push({id, ms: performance.now() - origin, kind, ...fields});
+        return id;
+    };
+    add.wheel = (event, box) => box === feed ? wheels.get(event) : undefined;
+    add.bindSignal = (signal, edge, direction) => signals.set(signal, {edge, direction});
+    add.wireFor = signal => signals.get(signal)?.wire ?? null;
+    const {signal} = stop;
+    window.addEventListener('wheel', event => {
+        wheels.set(event, add('browser-wheel', {deltaY: event.deltaY, deltaMode: event.deltaMode,
+            x: event.clientX, y: event.clientY, trusted: event.isTrusted, inFeed: feed.contains(event.target)}));
+    }, {capture: true, passive: true, signal});
+    feed.addEventListener('scroll', () => add('browser-scroll', {top: feed.scrollTop}), {passive: true, signal});
+    const original = window.fetch;
+    window.fetch = (input, init) => {
+        const url = new URL(input?.url || input, location.href);
+        if (url.origin !== location.origin || url.pathname !== '/api/chat/history') return original(input, init);
+        const link = signals.get(init?.signal);
+        const request = {wire: String(++wire), room: Number(url.searchParams.get('chat_id') || 1),
+            cursor: url.searchParams.get('cursor'), around: url.searchParams.has('around'),
+            edge: link?.edge ?? null, operation: link?.direction ?? null,
+            attribution: Object.fromEntries(['reason', 'mode', 'decision', 'detail'].map(key => [key, url.searchParams.get(key)]))};
+        if (link) link.wire = request.wire;
+        add('sent', request);
+        const headers = new Headers(init?.headers);
+        headers.set('X-D21-Read', request.wire);
+        if (request.edge) headers.set('X-D21-Edge', request.edge);
+        const rejected = kind => add(kind, {wire: request.wire, aborted: init?.signal?.aborted ?? false});
+        return original(input, {...init, headers}).then(response => {
+            add('headers', {wire: request.wire, echo: response.headers.get('X-D21-Read'), status: response.status});
+            const json = response.json.bind(response);
+            response.json = async () => {
+                try {
+                    const data = await json();
+                    add('parsed', {wire: request.wire, pageCursor: data?.page_cursor,
+                        rows: Array.isArray(data?.messages) ? data.messages.length : null});
+                    return data;
+                } catch (error) { rejected('parse-rejected'); throw error; }
+            };
+            return response;
+        }, error => { rejected('fetch-rejected'); throw error; });
+    };
+    window.__d21Mark = name => add(name, {top: feed.scrollTop, height: feed.scrollHeight, client: feed.clientHeight,
+        connected: feed.isConnected,
+        first: feed.querySelector('[data-history-id]')?.dataset.historyId || null});
+    add('aim', {x, y, inFeed: feed.contains(document.elementFromPoint(x, y))});
+    window.__d21EdgeEnd = () => {
+        window.__d21Mark('last');
+        stop.abort(); window.fetch = original;
+        delete window.__d21HistoryEdge; delete window.__d21Mark; delete window.__d21EdgeEnd;
+        return rows;
+    };
+}"""
+
+
+def _finish_history_capture(page, probe):
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        probe['browser'] = page.evaluate('() => window.__d21EdgeEnd?.() ?? null')
+    except PlaywrightError:
+        probe['pageEvidence'] = 'page unavailable'
+    else:
+        probe['pageEvidence'] = 'recorded' if probe['browser'] is not None else 'probe unavailable'
+
+
+def _edge_coverage(browser, reads, server, room):
+    """Join recorded facts, without comparing clocks across processes or deciding the edge again."""
+    if browser is None:
+        return 'browser trace unavailable'
+    if server is None:
+        wheels = [event for event in browser if event['kind'] == 'browser-wheel' and event['trusted']]
+        if not wheels:
+            return 'no trusted browser wheel captured'
+        if not any(event['inFeed'] for event in wheels):
+            return 'captured wheels missed the feed'
+        return 'captured wheel hit the feed; no matching older request held'
+    wire, caught = server['wire'], server['request']
+    if not wire:
+        return 'stand held the request without a wire identity'
+    ordered = {row['id']: i for i, row in enumerate(browser)}
+    by_id = {row['id']: row for row in browser}
+    legs = {kind: [row for row in browser if row['kind'] == kind and row.get('wire') == wire]
+            for kind in ('sent', 'headers', 'parsed')}
+    if len(legs['sent']) != 1:
+        return 'stand held the request; its browser send is unconfirmed'
+    sent = legs['sent'][0]
+    decision = by_id.get(sent['edge']) or {}
+    if not decision:
+        return 'held read not tied to a wheel decision: ' + (sent['attribution']['reason'] or 'unlabelled')
+    wheel = by_id.get(decision.get('wheel')) or {}
+    positions = [event for event in browser if event['kind'] == 'product-position' and event.get('wheel') == wheel.get('id')]
+    if not (len(positions) == 1 and decision['kind'] == 'edge-decision' and decision['room'] == sent['room'] == room
+            and decision['older'] and wheel.get('kind') == 'browser-wheel' and wheel['trusted'] and wheel['inFeed']
+            and wheel['deltaY'] < 0 and positions[0]['fromStart'] == decision['fromStart']
+            and ordered[wheel['id']] < ordered[positions[0]['id']] < ordered[decision['id']] < ordered[sent['id']]
+            and sent['edge'] == server['edge'] and sent['attribution'] == server['attribution']
+            and sent['operation'] == 'older' and sent['cursor'] == caught['cursor'] and not sent['around']):
+        return 'transport does not join the recorded edge decision'
+    if len(legs['headers']) != 1 or len(legs['parsed']) != 1:
+        rejected = [e['kind'] for e in browser if e.get('wire') == wire and e['kind'] in ('fetch-rejected', 'parse-rejected')]
+        return 'browser response incomplete' + (': ' + ', '.join(rejected) if rejected else '')
+    headers, parsed = legs['headers'][0], legs['parsed'][0]
+    issued = any(fact['request']['chat_id'] == room and fact.get('status') == 200
+                 and fact.get('next_cursor') == caught['cursor'] and fact['responseReady'] <= server['received']
+                 for fact in reads)
+    if not issued or not (server.get('released') and server.get('releaseAt') is not None
+                          and server['received'] <= server['releaseAt'] <= server['responseReady']
+                          and headers['echo'] == wire and headers['status'] == server['status'] == 200
+                          and ordered[sent['id']] < ordered[headers['id']] < ordered[parsed['id']]
+                          and parsed['pageCursor'] == server['page_cursor'] and server['rows']
+                          and parsed['rows'] == server['rows']):
+        return 'cursor or held response not proven end to end'
+    landed = [row for row in browser if row['kind'] == 'pager' and row.get('wire') == wire
+              and row['edge'] == sent['edge'] and row['phase'] == 'after-response' and row['state'] == 'applied']
+    positions = {event['kind']: event for event in browser if event['kind'] in ('before', 'held', 'after', 'last')}
+    if set(positions) != {'before', 'held', 'after', 'last'}:
+        return 'request joined; replay did not reach its after position'
+    before, held, after = (positions[key] for key in ('before', 'held', 'after'))
+    if not (len(landed) == 1 and ordered[before['id']] < ordered[decision['id']] < ordered[held['id']] < ordered[headers['id']]
+            < ordered[parsed['id']] < ordered[landed[0]['id']] < ordered[after['id']]
+            and before['first'] and before['first'] == held['first'] != after['first']
+            and after['first'] in server['row_ids']):
+        return 'request joined; held and landed rows were not observed for this page'
+    return 'observed'
+
+
+def _save_history_edge(stand, dest, probe):
+    from copy import deepcopy
+    from hashlib import sha256
+
+    room = probe['room']
+    with stand.lock:
+        hold = probe.get('hold')
+        caught = hold['caught'] if hold else None
+        received = [i for i, row in enumerate(stand.d21_reads) if row.get('held') and row['request'] is caught
+                    and caught['chat_id'] == room and caught['kind'] == 'older']
+        reads = deepcopy(stand.d21_reads)
+    server = reads[received[0]] if len(received) == 1 else None
+    stamp = ('held for the replay room' if server else 'no held request' if not caught else
+             'held another room or kind' if caught['chat_id'] != room or caught['kind'] != 'older'
+             else 'held but receiving row not bound')
+    coverage = _edge_coverage(probe.get('browser'), reads, server, room)
+    report = {key: value for key, value in probe.items() if key != 'hold'}
+    report.update(coverage=coverage, standEvidence=stamp, caught=caught, standMonotonicSeconds=reads)
+
+    def cursor_refs(value):
+        if isinstance(value, list):
+            return [cursor_refs(row) for row in value]
+        if isinstance(value, dict):
+            return {key: sha256(item.encode()).hexdigest() if isinstance(item, str) and item
+                    and key in {'cursor', 'page_cursor', 'next_cursor', 'pageCursor'} else cursor_refs(item)
+                    for key, item in value.items()}
+        return value
+
+    dest.write_text(json.dumps(cursor_refs(report), indent=2), encoding='utf-8')
+
+
+def _reading_coordinates(facts):
+    if facts is None:
+        return None
+    points = {key: (facts.get(key) or {}).get('y') for key in ('first', 'place', 'word', 'wordThen')}
+    return {**points, **{key: facts.get(key) for key in ('scrollTop', 'scrollHeight', 'clientHeight', 'gap', 'rows')}}
+
+
 def _require_browser():
     if os.environ.get('OUROBOROS_RUN_UI_SMOKE') != '1':
         pytest.skip('Set OUROBOROS_RUN_UI_SMOKE=1 to run the browser flow')
@@ -157,6 +329,8 @@ class Player:
         self.page, self.stand, self.session, self.engine = page, stand, session, engine
         self.reader = Reader(session)
         self.trace: list[dict] = []
+        self.d21_edge = None
+        self.d21_steps = []
         self.started = False
         self.phone = bool(session.get('phone'))
         self.receipted = 0  # the stand's receipts already handed to the reader
@@ -197,17 +371,26 @@ class Player:
         self.page.evaluate(REST, [self.feed(room), held])
 
     def play(self):
-        for event in self.session['events']:
+        for index, event in enumerate(self.session['events'], 1):
+            kind = next(iter(event))
+            step = self._d21_step(index, kind)
             photo = f'Photo {event["image"]}' if 'image' in event else ''
             before = self.facts(self.reader.room, photo=photo)
+            if step is not None:
+                step.update(before=_reading_coordinates(before), phase='action')
             seen = dict(self.stand.seen)
             problems = len(self.reader.problems)
-            kind = next(iter(event))
             entry = {'event': event, 'before': _brief(before), 'step': kind}
             self.trace.append(entry)  # keep the attempted step even if an input/settle throws
             extra = getattr(self, f'_{kind}')(event)
             room = self.reader.room
+            if step is not None:
+                step['phase'] = 'reading after action'
             after = self.facts(room, (extra or {}).get('named', ''), photo)
+            if step is not None:
+                place = self.reader.place.get(room) or {}
+                step.update(after=_reading_coordinates(after), anchorY=place.get('y'),
+                            wordY=(place.get('word') or {}).get('y'), phase='checking reading and receipts')
             # A room with something unread is read once its reader is shown its newest reply, and not before: checked
             # where that can change (an opening, a reply here, ↓, a held read let go). A read room stays read, and
             # its row in the list keeps the unread mark exactly while the room is not read.
@@ -228,6 +411,22 @@ class Player:
                 extra = {**(extra or {}), 'receipts': receipts}
             self.reader.check(event, before, after, extra)
             entry.update(step='done', extra=extra, after=_brief(after), problems=self.reader.problems[problems:])
+            if step is not None:
+                step['phase'] = 'done'
+
+    def _d21_step(self, index, kind):
+        if self.d21_edge is None:
+            return None
+        step = {'index': index, 'event': kind, 'phase': 'before', 'violations': [], 'violationCount': 0}
+        self.d21_steps.append(step)
+
+        def violation(rule):
+            step['violationCount'] += 1
+            if len(step['violations']) < 12:
+                step['violations'].append(rule[:180])
+
+        self.reader.violation = violation
+        return step
 
     def _take_receipts(self):
         receipts = self.stand.receipts_since(self.receipted)
@@ -237,7 +436,10 @@ class Player:
     def finish_receipts(self):
         # The last screenshot can trigger a write. Observe the tail only after the stand joined its admitted handlers.
         late, start = self._take_receipts(), len(self.reader.problems)
+        step = self._d21_step(len(self.session['events']) + 1, 'after stand close')
         self.reader.receipts(late, None)
+        if step is not None:
+            step['phase'] = 'done'
         self.trace.append({'step': 'after browser and stand close', 'receipts': late,
                            'problems': self.reader.problems[start:]})
 
@@ -417,24 +619,40 @@ class Player:
 
     def _older(self, event):
         """One older page read at the reading edge: the passage read when it lands is held to stay."""
+        probe = self.d21_edge
         hold = self.stand.hold('older')
-        feed = self.page.locator(self.feed(self.reader.room))
-        start = feed.evaluate('el => el.scrollTop')
-        step = 800
-        x, y = self._box()
-        self.page.mouse.move(x, y)
-        # The same saved rows can wrap taller on another engine or font. Allow
-        # enough real wheel steps to reach the edge and send a gesture there.
-        for _ in range(max(40, math.ceil(start / step) + 2)):
-            if hold['caught']:
-                break
-            self.page.mouse.wheel(0, -step)
-            self.page.wait_for_timeout(80)
-        assert hold['caught'], f"the reading edge read no older page (scrollTop {start} to {feed.evaluate('el => el.scrollTop')})"
-        self.rest(self.reader.room, held=True)
-        self.reader.settle(self.reader.room, self.facts(self.reader.room))
-        self.stand.release()
-        self.rest(self.reader.room)
+        if probe is not None:
+            probe.update(hold=hold, room=self.stand.rooms[self.reader.room]['chat_id'])
+        try:
+            feed = self.page.locator(self.feed(self.reader.room))
+            start = feed.evaluate('el => el.scrollTop')
+            step = 800
+            x, y = self._box()
+            self.page.mouse.move(x, y)
+            if probe is not None:
+                feed.evaluate(EDGE_INIT, [x, y])
+                self.page.evaluate("() => window.__d21Mark('before')")
+            # The same saved rows can wrap taller on another engine or font. Allow
+            # enough real wheel steps to reach the edge and send a gesture there.
+            for _ in range(max(40, math.ceil(start / step) + 2)):
+                if hold['caught']:
+                    break
+                if probe is not None:
+                    probe['stepsAttempted'] += 1
+                self.page.mouse.wheel(0, -step)
+                self.page.wait_for_timeout(80)
+            assert hold['caught'], f"the reading edge read no older page (scrollTop {start} to {feed.evaluate('el => el.scrollTop')})"
+            self.rest(self.reader.room, held=True)
+            self.reader.settle(self.reader.room, self.facts(self.reader.room))
+            if probe is not None:
+                self.page.evaluate("() => window.__d21Mark('held')")
+            self.stand.release()
+            self.rest(self.reader.room)
+            if probe is not None:
+                self.page.evaluate("() => window.__d21Mark('after')")
+        finally:
+            if probe is not None:
+                _finish_history_capture(self.page, probe)
         return {'page': hold['caught']['kind']}  # which history read landed ('read' is the read receipt)
 
     def _quote(self, event):
@@ -490,7 +708,13 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
     data.mkdir()
     evidence = producer_evidence_dir(tmp_path / 'evidence', 'feed-sessions') / f'{name}-{engine}'
     stand = Stand(session, data)
+    probe_dir, edge = None, None
+    if sys.platform == 'linux' and name == 'older_pages_and_photos' and engine == 'webkit':
+        probe_dir = producer_evidence_dir(tmp_path / 'evidence', 'd21-qualification')
+        edge = {'room': stand.rooms['a']['chat_id'], 'stepsAttempted': 0, 'pageEvidence': 'not reached'}
+        stand.d21_reads = []
     player = None
+    errors = []
     try:
         with playwright.sync_playwright() as pw:
             browser = getattr(pw, engine).launch(headless=True)
@@ -501,7 +725,6 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
                                               is_mobile=phone and engine == 'chromium')
                 page = context.new_page()
                 page.set_default_timeout(15_000)
-                errors = []
                 page.on('pageerror', lambda error: errors.append(str(error)[:300]))
                 targets = {project: {revision: ts} for project, revision, ts in
                            (stand.receipt_target(room) for room in stand.rooms if room != 'main')}
@@ -512,17 +735,28 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
                     # moment (a phone page is laid out at its meta viewport's width only once that is parsed).
                     page.add_init_script("addEventListener('DOMContentLoaded', () => window.__viewport(innerHeight))")
                 player = Player(page, stand, session, engine)
+                player.d21_edge = edge
                 try:
                     player.play()
                 finally:
-                    page.screenshot(path=str(evidence.with_suffix('.png')))
+                    if probe_dir is None:
+                        page.screenshot(path=str(evidence.with_suffix('.png')))
             finally:
                 browser.close()
     finally:
-        stand.close()
-        if player is not None:
-            player.finish_receipts()
-            evidence.with_suffix('.json').write_text(json.dumps(player.trace, indent=1), encoding='utf-8')
+        try:
+            stand.close()
+            if player is not None:
+                player.finish_receipts()
+                evidence.with_suffix('.json').write_text(json.dumps(player.trace, indent=1), encoding='utf-8')
+        finally:
+            if probe_dir is not None:
+                _save_history_edge(stand, probe_dir / 'history-edge.json', edge)
+                steps = player.d21_steps if player is not None else []
+                (probe_dir / 'history-reader.json').write_text(json.dumps({
+                    'plannedSteps': len(session['events']), 'steps': steps, 'pageErrorCount': len(errors),
+                    'violationCount': len(player.reader.problems) if player is not None else None,
+                }, indent=2), encoding='utf-8')
     assert not errors, errors
     assert not player.reader.problems, '\n'.join([f'{name} in {engine}: {len(player.reader.problems)} broken rules',
                                                   *player.reader.problems, f'trace: {evidence.with_suffix(".json")}'])

@@ -802,7 +802,14 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         get resting() { return resting(); },
         /** How much of the feed's content lies above what it shows, a take-back drawn included: history reads older
          * rows once a gesture nears it (chat.js). */
-        get fromStart() { return reached() + owedShift; },
+        get fromStart() { return state.fromStartForEdge(); },
+        fromStartForEdge(wheel) {
+            const fromStart = reached() + owedShift;
+            if (wheel) globalThis.__d21HistoryEdge?.('product-position', {
+                wheel, topAfterRead: feed.scrollTop, owedShift, fromStart,
+            });
+            return fromStart;
+        },
         /** Whether the feed's box is the one the last reflow laid out; if not, the room owes it a reflow, also for a box no
          * ResizeObserver hears: a scrollbar come or gone whose lane the rows give back (chat.js updateMessagesPadding). */
         get settled() { return feedBox() === settledBox; },
@@ -1156,7 +1163,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     : event.type === 'keydown' ? (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey) ? -1 : 1)
                     : Math.sign((touchY ?? y) - y);
                 if (event.type === 'touchmove') touchY = y;
-                if (!direction) return;
+                const probe = event.type === 'wheel' ? globalThis.__d21HistoryEdge : null;
+                const wheel = probe?.wheel(event, feed);
+                const drop = reason => { if (wheel) probe('gesture-dropped', {wheel, reason, direction}); };
+                if (wheel) probe('gesture-entered', {wheel, direction});
+                if (!direction) { drop('no-vertical-delta'); return; }
                 stir();  // the reader moves: what the engine animates after it, too
                 // A browser keeps one wheel burst or touch on the scroller it began on,
                 // even once that box reaches its edge; so does this reading.
@@ -1185,6 +1196,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     gestures++; if (dragging !== 'held') dragging = '';
                     if (intent || approximate || state.returning || claimed === generation || arriving === generation) state.cancel(true);
                     absorb(nested);
+                    drop(continuing ? 'latched-nested-scroller' : 'nested-scroller');
                     return;
                 }
                 // Home (and Cmd+Up) lands on the feed's start whatever moves on its way: what is drawn is written first.
@@ -1194,14 +1206,21 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 if (owes(event.type, direction)) { dragging = 'owed'; owedBy = by; owedDir = direction; }
                 const token = generation, own = ++gestures, since = event.timeStamp;
                 requestAnimationFrame(() => {
-                    if (token !== generation || own !== gestures) return;
-                    if (!alive() || !visible()) { if (dragging === 'owed') { dragging = ''; pay(); } return; }
+                    if (token !== generation || own !== gestures) {
+                        drop(token !== generation ? 'generation-changed' : 'newer-gesture');
+                        return;
+                    }
+                    if (!alive() || !visible()) {
+                        drop('room-no-longer-active');
+                        if (dragging === 'owed') { dragging = ''; pay(); }
+                        return;
+                    }
                     // A browser may move the box before it reports the gesture: when the
                     // box under it scrolled, the gesture was that box's after all.
                     for (let box = origin; boxScrolled?.at >= since - 50 && box && box !== feed; box = box.parentElement) {
                         if (box === boxScrolled.box) {
                             if (dragging === 'owed') dragging = '';
-                            latched = box; absorb(box); return;
+                            latched = box; absorb(box); drop('nested-box-already-moved'); return;
                         }
                     }
                     state.stick = direction > 0 && feed.scrollHeight > feed.clientHeight && state.nearBottom();
@@ -1211,7 +1230,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                         if (dragging !== 'owed') { dragging = 'owed'; owedBy = by; owedDir = direction; }
                     } else if (dragging === 'owed') dragging = '';
                     state.top = reached();
-                    navigate(direction);
+                    navigate(direction, wheel);
                     // Following begun here, at the end with no scroll to read, hears the rows from this frame on.
                     if (state.stick) listen();
                 });

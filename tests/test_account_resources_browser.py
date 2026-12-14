@@ -1287,7 +1287,7 @@ def wait_at_y(page, selector, y):
     page.evaluate(SETTLED)
 
 
-def wheel_to(page, selector, *, bottom_edge=False, inset=None):
+def wheel_to(page, selector, *, bottom_edge=False, inset=None, trace=None):
     """Wheel inside the real scroller. The last row can only travel as far as its scroll range."""
     button = page.locator(selector)
     button.wait_for()
@@ -1301,10 +1301,13 @@ def wheel_to(page, selector, *, bottom_edge=False, inset=None):
         const aim = edge ? Math.min(innerHeight - 48, r.bottom - 24) : inset == null ? y : r.top + inset;
         const delta = Math.round(start - aim);
         const end = Math.max(0, Math.min(box.scrollHeight - box.clientHeight, box.scrollTop + delta));
-        return {x: (r.left + r.right) / 2, y, aim, delta, targetY: start - (end - box.scrollTop)};
+        return {x: (r.left + r.right) / 2, y, aim, delta, targetY: start - (end - box.scrollTop),
+            top: box.scrollTop, max: box.scrollHeight - box.clientHeight, startY: start};
     }""", [bottom_edge, inset])
     page.mouse.move(view["x"], view["y"])
     since = page.evaluate("performance.now()")
+    if trace is not None:
+        trace.append({"at": since, "target": selector, **view})
     page.mouse.wheel(0, view["delta"])
     try:
         wait_at_y(page, selector, view["targetY"])
@@ -1318,6 +1321,8 @@ def wheel_to(page, selector, *, bottom_edge=False, inset=None):
         }""", since)
         raise AssertionError((selector, view, center(button), after)) from error
     point = center(button)
+    if trace is not None:
+        trace[-1]["landedY"] = point[1]
     assert_at(button, point)
     if bottom_edge:
         assert point[1] == pytest.approx(view["aim"], abs=2)
@@ -1509,20 +1514,56 @@ def test_poll_wraps_metadata_above_pressed_more_on_phone(more_ui):
     assert_at(page.locator(selector), point)
 
 
-def test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it(more_ui):
+@pytest.fixture
+def d21_original_account_trace(more_ui, request, tmp_path):
+    """Collect synthetic coordinates and phases even when an original wheel or assertion fails."""
+    from playwright.sync_api import Error as PlaywrightError
+    from tests._shared import producer_evidence_dir
+
+    page, _ = more_ui
+    engine = page.context.browser.browser_type.name
+    case = 'passive-shrink' if request.function.__name__.startswith('test_passive_shrink') else 'growth-small-wheels'
+    dest = producer_evidence_dir(tmp_path / 'evidence', 'd21-qualification') / f'original-accounts-{case}-{engine}.json'
+    facts = {'phase': 'open', 'wheels': []}
+    try:
+        yield facts
+    finally:
+        try:
+            facts['page'] = page.evaluate("""sel => {
+                const b = document.querySelector(sel);
+                const anchors = ['account-19', 'account-09'].map(id => {
+                    const r = b?.querySelector(`[data-profile="${id}"] [data-resources]`)?.getBoundingClientRect();
+                    return [id, r ? (r.top + r.bottom) / 2 : null];
+                });
+                const names = ['preservePage', 'preserve', 'restore', 'place', 'page_places.js', 'account_resources.js'];
+                const stream = window.__stream;
+                return {at: performance.now(), top: b?.scrollTop, height: b?.scrollHeight, client: b?.clientHeight, anchors,
+                    stream: stream ? {frames: stream.frames, repaint: stream.repaint, wheels: stream.wheels} : null,
+                    writes: (window.__settingsWrites || []).map(([at, want, before, stack]) =>
+                        ({at, want, before, writers: names.filter(name => stack.includes(name))}))};
+            }""", PROVIDER)
+        except PlaywrightError:
+            facts['page'] = None
+        dest.write_text(json.dumps(facts, indent=2), encoding='utf-8')
+
+
+def test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it(more_ui, d21_original_account_trace):
     """What grows above the view while the owner's hand moves the box (a trackpad, a finger, momentum: small wheels,
     a move every frame) still leaves the row they read where it was: it moves only as the hand moves it (DESIGN "A
     repaint keeps the reading place")."""
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    trace = d21_original_account_trace
     budgets(ui, 18, number=19)  # room below for a long stream
     level = show_more_page(page, ui)
     for number in (19, 3):
+        trace['phase'] = f'opening-account-{number}'
         more = row(number) + " [data-resources]"
-        page.mouse.click(*wheel_to(page, more))
+        page.mouse.click(*wheel_to(page, more, trace=trace['wheels']))
         expect(page.locator(more)).to_have_attribute("aria-expanded", "true")
-    wheel_to(page, row(5) + " [data-resources]", inset=24)  # account 3's open panel now lies above the view
+    trace['phase'] = 'before-held-poll'
+    wheel_to(page, row(5) + " [data-resources]", inset=24, trace=trace['wheels'])  # account 3's panel now lies above the view
     poll = "**/api/claudexor/status?view=quota"
     pending = []
     page.route(poll, lambda route: pending.append(route), times=1)
@@ -1544,18 +1585,27 @@ def test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_
     page.mouse.move(view["x"] + view["width"] / 2, view["y"] + view["height"] / 2)
     budgets(ui, 12, number=3)  # the answer grows account 3's panel, above the view
     step = 2
+    trace['phase'] = 'small-wheels-with-held-poll'
     for wheel in range(300):
         page.mouse.wheel(0, step)
+        trace['wheelsSent'] = wheel + 1
         if wheel == 75:
             pending[0].fallback()
+            trace['releasedAtWheel'] = wheel + 1
     expect(page.locator(row(3))).to_contain_text("Workspace budget 11")
     frames, at = page.evaluate("[window.__stream.frames, window.__stream.repaint]")
+    trace['phase'] = 'checking-growth'
     (top_before, read_before, wheels_before), (top_after, read_after, wheels_after) = frames[at - 1], frames[at]
     grew = (read_after - read_before) + (top_after - top_before)
-    assert grew > level.evaluate("b => b.clientHeight"), ("the answer must grow above the view", frames[at - 2:at + 3])
+    height = level.evaluate("b => b.clientHeight")
+    trace['growth'] = {'growthPx': grew, 'viewPx': height, 'readingDeltaPx': read_after - read_before,
+                       'wheelDeltaPx': step, 'wheelsAcrossRepaint': wheels_after - wheels_before,
+                       'topAfterRepaint': top_after, 'finalTop': frames[-1][0]}
+    assert grew > height, ("the answer must grow above the view", frames[at - 2:at + 3])
     assert abs(read_after - read_before) <= step * max(1, wheels_after - wheels_before) + 1, (
         "the row read moves only with the hand", frames[at - 2:at + 3])
     assert frames[-1][0] > top_after, ("the hand still moves the box", frames[at:at + 3], frames[-1])
+    trace['phase'] = 'assertions-passed'
 
 
 def test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end(more_ui):
@@ -1793,33 +1843,43 @@ def test_more_press_survives_sign_in_reorder_to_first(more_ui):
     assert_at(page.locator(row(12) + " [data-resources]"), moved)
 
 
-def test_passive_shrink_keeps_last_reading_row_past_natural_end(more_ui):
+def test_passive_shrink_keeps_last_reading_row_past_natural_end(more_ui, d21_original_account_trace):
     from playwright.sync_api import expect
 
     page, ui = more_ui
+    trace = d21_original_account_trace
     page.set_viewport_size({"width": 1100, "height": 1080})
     ui["fixture"]["status"]["resources"][19]["resets"]["value"] = []
     budgets(ui, 18, number=19)
     level = show_more_page(page, ui)
     selector = row(19) + " [data-resources]"
     more = page.locator(selector)
-    page.mouse.click(*wheel_to(page, selector))
+    trace['phase'] = 'opening-last-row'
+    page.mouse.click(*wheel_to(page, selector, trace=trace['wheels']))
     expect(more).to_have_attribute("aria-expanded", "true")
-    point = wheel_to(page, selector, inset=160)
+    point = wheel_to(page, selector, inset=160, trace=trace['wheels'])
+    trace['anchorBeforeShrink'] = point
+    trace['phase'] = 'applying-passive-shrink'
     budgets(ui, 0, number=19)
     observe(page, ui, 61, number=19)
     expect(page.locator(row(19))).not_to_contain_text("Workspace budget")
     assert_at(more, point)
+    trace['phase'] = 'wheel-minus-32'
     page.mouse.wheel(0, -32)
     wait_at_y(page, selector, point[1] + 32)
+    trace['afterMinus32Y'] = center(more)[1]
     # Leave the borrowed range and measure that the formerly short panel has its natural end again.
     other = row(9) + " [data-resources]"
-    wheel_to(page, other)
+    trace['phase'] = 'wheel-to-account-09'
+    wheel_to(page, other, trace=trace['wheels'])
     natural = level.evaluate("b => b.scrollHeight")
-    end = wheel_to(page, selector, inset=160)
+    trace['phase'] = 'back-to-natural-end'
+    end = wheel_to(page, selector, inset=160, trace=trace['wheels'])
+    trace['naturalEnd'] = {'height': natural, 'landedY': end[1]}
     assert level.evaluate("b => b.scrollHeight") == natural
     assert level.evaluate("b => b.scrollHeight - b.clientHeight - b.scrollTop") <= 1
     assert end[1] > point[1] + 32
+    trace['phase'] = 'assertions-passed'
 
 
 def test_passive_growth_keeps_visible_budget_inside_resources(more_ui):

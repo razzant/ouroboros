@@ -19,7 +19,7 @@ from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401
 
 pytestmark = [pytest.mark.ui_browser]
 
-PROBE = """() => {
+PROBE = """(inFlowOnly = false) => {
     const seen = new WeakSet(), rows = [], observers = [];
     window.__composerPaint = { samples: [], errors: [], phase: 'mount' };
     const probe = window.__composerPaint;
@@ -30,7 +30,8 @@ PROBE = """() => {
         if (!(r.width > 0 && r.height > 0)) return;
         // Latest stands outside the flow, in the reserved end pad or above the phone's line.
         const kids = [...row.children].filter(n => n.getBoundingClientRect().width > 0 && getComputedStyle(n).display !== 'none'
-            && !n.matches('.chat-scroll-bottom-btn'));
+            && !n.matches('.chat-scroll-bottom-btn')
+            && (!inFlowOnly || !['absolute', 'fixed'].includes(getComputedStyle(n).position)));
         if (!kids.length) return;
         const boxes = kids.map(n => n.getBoundingClientRect()), css = getComputedStyle(row);
         const line = Math.max(...boxes.map(b => b.height)) +

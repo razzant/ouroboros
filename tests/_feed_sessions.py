@@ -39,6 +39,7 @@ import hashlib
 import json
 import struct
 import threading
+import time
 import zlib
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -256,22 +257,40 @@ class Stand:
         with self.lock:
             return self.receipts[start:]
 
-    def read_history(self, query: str) -> tuple[int, bytes]:
+    def read_history(self, query: str, wire: str | None = None, edge: str | None = None) -> tuple[int, bytes]:
         params = parse_qs(query)
         cursor = (params.get('cursor') or [''])[0]
         kind = 'around' if params.get('around') else _cursor_kind(cursor)
         read = {'kind': kind, 'chat_id': int((params.get('chat_id') or ['1'])[0]), 'cursor': cursor}
+        probe = getattr(self, 'd21_reads', None)
         with self.lock:
             self.reads.append(read)
             hold = next((h for h in self.holds if not h['caught'] and h['kind'] in (kind, 'any')
                          and h['chat_id'] in (None, read['chat_id'])), None)
+            fact = {'request': read, 'received': time.monotonic(), 'held': hold is not None, 'wire': wire, 'edge': edge,
+                    'attribution': {key: (params.get(key) or [None])[0] for key in ('reason', 'mode', 'decision', 'detail')}
+                    } if probe is not None else None
+            if fact is not None:
+                probe.append(fact)
             if hold:
                 hold['caught'] = read
                 hold['started'].set()
-        if hold:
-            hold['event'].wait(30)
+        released = hold['event'].wait(30) if hold else None
         with self.lock:
             response = self.history.get(f'/api/chat/history?{query}')
+            if fact is not None:
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = None  # a non-JSON response must still be sent unchanged to the browser
+                data = data if isinstance(data, dict) else {}
+                messages = data.get('messages')
+                rows = messages if isinstance(messages, list) else None
+                fact.update(released=released, releaseAt=hold.get('d21_release_at') if hold else None,
+                            responseReady=time.monotonic(), status=response.status_code,
+                            page_cursor=data.get('page_cursor'), next_cursor=data.get('next_cursor'),
+                            has_more=data.get('has_more'), rows=len(rows) if rows is not None else None,
+                            row_ids=[str(row['history_id']) for row in rows or [] if row.get('history_id')])
         return response.status_code, response.content
 
     def hold(self, kind: str, room: str | None = None) -> dict:
@@ -284,6 +303,9 @@ class Stand:
     def release(self):
         with self.lock:
             holds, self.holds = self.holds, []
+            if hasattr(self, 'd21_reads'):
+                for hold in holds:
+                    hold['d21_release_at'] = time.monotonic()
         for hold in holds:
             hold['event'].set()
 
@@ -326,20 +348,27 @@ class _Handler(SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def _json(self, body, status=200):
+    def _json(self, body, status=200, *, wire=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
+        if wire is not None:
+            self.send_header('X-D21-Read', wire)
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):  # noqa: N802 - the stdlib's handler names
         url = urlsplit(self.path)
         if url.path == '/api/chat/history':
-            status, body = self.stand.read_history(url.query)
-            return self._json(body, status)
+            tag = self.headers.get('X-D21-Read', '') if hasattr(self.stand, 'd21_reads') else ''
+            wire = tag if tag.isascii() and tag.isdigit() and len(tag) <= 6 else None
+            edge = self.headers.get('X-D21-Edge', '') if wire is not None else ''
+            prefix, serial = 'd21-edge-', edge.removeprefix('d21-edge-')
+            decision = edge if edge.startswith(prefix) and serial.isascii() and serial.isdigit() and len(serial) <= 6 else None
+            status, body = self.stand.read_history(url.query, wire, decision)
+            return self._json(body, status, wire=wire)
         if url.path.startswith('/api/tasks/feed-photos/artifacts/'):
             name = next((n for n in self.stand.photos if photo_url(n) == url.path), None)
             if name is None:
@@ -610,10 +639,13 @@ class Reader:
         self.place: dict[str, dict] = {}  # room -> the row at the band's top when last at rest
         self.room = ''
         self.problems: list[str] = []
+        self.violation = None  # optional synthetic replay projection of the rule, never of its private detail
         self.buried_revisions: set[tuple[str, int]] = set()
 
     def note(self, rule: str, ok: bool, facts: dict, detail: str = ''):
         if not ok:
+            if self.violation is not None:
+                self.violation(rule)
             self.problems.append(f'{rule}: {detail} | facts {json.dumps(_brief(facts))}')
 
     def following(self, after: dict) -> bool:
@@ -730,6 +762,8 @@ class Reader:
         kind = next(iter(event))
         room = self.room
         if after is None:
+            if self.violation is not None:
+                self.violation(f'{kind}: the room shows no feed')
             self.problems.append(f'{kind}: the room {room!r} shows no feed')
             return
         self.note('a row shows once', not after['twice'], after, f'rows shown twice: {after["twice"]}')

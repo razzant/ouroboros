@@ -2851,12 +2851,24 @@ export function createChatInstance({
         if (pendingLiveEvictions.size) withStableViewport(releaseLiveOverflow);
         if (pendingHistoryEvictions.size) withStableViewport(() => releaseHistoryIds([...pendingHistoryEvictions]));
     }
-    function navigateHistoryAtEdge(direction) {
-        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) return;
+    function navigateHistoryAtEdge(direction, wheel) {
+        if (destroyed || reading.pending || !historyLoaded || !isInstanceVisible()) {
+            if (wheel) globalThis.__d21HistoryEdge?.('room-blocked', {wheel, room: Number(chatId), direction, destroyed,
+                pending: reading.pending, historyLoaded, shown: isInstanceVisible()});
+            return;
+        }
         settleHistoryViewport();
         const snapshot = historyPager.getState();
-        if (snapshot.loading || snapshot.error || !snapshot.initialized) return;
-        if (direction < 0 && reading.fromStart < 80 && snapshot.canOlder) void historyPager.edge('older');
+        if (snapshot.loading || snapshot.error || !snapshot.initialized) {
+            if (wheel) globalThis.__d21HistoryEdge?.('pager-blocked', {wheel, room: Number(chatId), direction, loading: Boolean(snapshot.loading),
+                error: Boolean(snapshot.error), initialized: snapshot.initialized});
+            return;
+        }
+        const fromStart = direction < 0 ? reading.fromStartForEdge(wheel) : null;
+        const older = direction < 0 && fromStart < 80 && snapshot.canOlder;
+        const decision = wheel && globalThis.__d21HistoryEdge?.('edge-decision', {wheel, room: Number(chatId),
+            direction, fromStart, limit: 80, canOlder: snapshot.canOlder, older});
+        if (older) void historyPager.edge('older', decision ? { edgeProbe: decision } : undefined);
         else if (direction > 0 && snapshot.canNewer) {
             // Only an unambiguous page-owned island has a physical edge. A
             // mixed card has no chronological boundary: use the same button.
@@ -2865,9 +2877,9 @@ export function createChatInstance({
         }
     }
     // Only the owner's own move toward older messages puts a phone keyboard away.
-    const disposeReadingGestures = reading.bindGestures(direction => {
+    const disposeReadingGestures = reading.bindGestures((direction, wheel) => {
         if (direction < 0 && document.activeElement === input && document.body.classList.contains('keyboard-open')) input.blur();
-        navigateHistoryAtEdge(direction);
+        navigateHistoryAtEdge(direction, wheel);
     });
     // One compact Markdown binding, released with the column.
     bindCompactMarkdown(messagesDiv);

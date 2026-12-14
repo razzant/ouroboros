@@ -1,0 +1,433 @@
+# Temporary, keyless Ubuntu qualification. Never merge or use as release proof.
+# Commit the combined P (including refine.patch) on the integration base, then Q as its only child.
+name: D21 readiness probes
+on:
+  push:
+    branches: [qual/readiness-probes]
+permissions:
+  contents: read
+jobs:
+  probes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Identify the two subjects and freeze the addressed cases
+        id: subjects
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux
+          tip=$(git rev-parse HEAD)
+          permanent=$(git rev-parse HEAD~1)
+          base=$(git rev-parse HEAD~2)
+          test "$tip" = "$GITHUB_SHA"
+          test "$base" = 12ba7c643eacd9c182990e3fc62e663ac7e79844
+          test "$(git rev-parse "$permanent^{tree}")" = 32060b7cd3155c1ee575342e6d6d669cd823be51
+          test -z "$(git rev-list --merges "$base..$tip")"
+          echo "QUAL=$RUNNER_TEMP/d21" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/ui-browsers" >> "$GITHUB_ENV"
+          root="$RUNNER_TEMP/d21"
+          mkdir -p "$root"/{permanent,diagnostics,replay}
+          printf '%s\n' "$tip" > "$root/tip"
+          printf '%s\n' "$permanent" > "$root/permanent-sha"
+          printf '%s\n' "$base" > "$root/base"
+          printf '%s\n' "$permanent" > "$root/permanent/sha"
+          printf '%s\n' "$tip" | tee "$root/diagnostics/sha" > "$root/replay/sha"
+          cat > "$root/permanent/nodes" <<'NODES'
+          tests/test_composer_first_frame_browser.py::test_restored_project_width_and_real_splitter_fit_before_paint[chromium]
+          tests/test_composer_first_frame_browser.py::test_restored_project_width_and_real_splitter_fit_before_paint[webkit]
+          tests/test_composer_resize_loop_browser.py::test_window_narrowing_refits_without_a_resize_observer_error[chromium]
+          tests/test_composer_resize_loop_browser.py::test_window_narrowing_refits_without_a_resize_observer_error[webkit]
+          tests/test_composer_resize_loop_browser.py::test_a_container_only_narrowing_refits_the_row_without_a_resize_observer_loop_error[chromium]
+          tests/test_composer_resize_loop_browser.py::test_a_container_only_narrowing_refits_the_row_without_a_resize_observer_loop_error[webkit]
+          tests/test_task_card_b_browser.py::test_a_receipt_alone_keeps_its_foot_and_takes_one_line[chromium]
+          tests/test_task_card_b_browser.py::test_a_receipt_alone_keeps_its_foot_and_takes_one_line[webkit]
+          tests/test_ui_image_preview_browser.py::test_owner_files_and_photos_read_in_place_with_a_head_that_wraps[chromium]
+          tests/test_ui_image_preview_browser.py::test_owner_files_and_photos_read_in_place_with_a_head_that_wraps[webkit]
+          tests/test_ui_smoke_project_completion.py::test_ui_folded_completion_excludes_delayed_diagram_fallback[chromium]
+          tests/test_ui_smoke_project_completion.py::test_ui_folded_completion_excludes_delayed_diagram_fallback[webkit]
+          tests/test_ui_smoke_project_completion.py::test_ui_folded_completion_excludes_late_table_focus[chromium]
+          tests/test_ui_smoke_project_completion.py::test_ui_folded_completion_excludes_late_table_focus[webkit]
+          tests/test_widgets_ui_browser_heights.py::test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_height_of_its_own[chromium]
+          tests/test_widgets_ui_browser_heights.py::test_a_small_drag_keeps_the_owners_exact_height_where_the_content_has_no_height_of_its_own[webkit]
+          tests/test_widgets_ui_browser_heights.py::test_board_heights_width_and_show_all_restart_nothing[chromium]
+          tests/test_widgets_ui_browser_heights.py::test_board_heights_width_and_show_all_restart_nothing[webkit]
+          tests/test_widgets_ui_browser_heights.py::test_board_views_at_three_sizes_in_both_themes[chromium]
+          tests/test_widgets_ui_browser_heights.py::test_board_views_at_three_sizes_in_both_themes[webkit]
+          tests/test_task_card_b_browser.py::test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band[chromium-light-1100-short]
+          tests/test_task_card_b_browser.py::test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band[webkit-light-1100-short]
+          tests/test_task_card_b_browser.py::test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band[webkit-dark-1100-long]
+          tests/test_task_card_b_browser.py::test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band[webkit-dark-390-long]
+          tests/test_task_card_b_browser.py::test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band[chromium-light-390-short]
+          NODES
+          cat > "$root/diagnostics/nodes" <<'NODES'
+          tests/test_account_resources_browser.py::test_passive_shrink_keeps_last_reading_row_past_natural_end[chromium]
+          tests/test_account_resources_browser.py::test_passive_shrink_keeps_last_reading_row_past_natural_end[webkit]
+          tests/test_account_resources_browser.py::test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it[chromium]
+          tests/test_account_resources_browser.py::test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it[webkit]
+          tests/test_d21_qualification_browser.py::test_d21_widgets_tablet_rtl[chromium]
+          tests/test_d21_qualification_browser.py::test_d21_widgets_tablet_rtl[webkit]
+          tests/test_d21_qualification_browser.py::test_d21_open_capsule_through_project_lane[effort]
+          tests/test_d21_qualification_browser.py::test_d21_open_capsule_through_project_lane[context]
+          NODES
+          for variant in unchanged changed; do
+            for site in first-down-19 shrink-minus32 shrink-up-09; do
+              for arm in moving rest; do
+                printf 'tests/test_d21_qualification_browser.py::test_d21_accounts_single_quota_reply[webkit-%s-%s-%s]\n' \
+                  "$arm" "$site" "$variant"
+              done
+            done
+          done >> "$root/diagnostics/nodes"
+          printf '%s\n' 'tests/test_feed_session_replay_browser.py::test_a_recorded_session_keeps_the_reading_rules[older_pages_and_photos-webkit]' > "$root/replay/nodes"
+          # Same pytest controller and isolation as before. Keep locations before a kill, never exception text.
+          # This file stays beside the workflow's driver so it can also observe P without changing P's bytes.
+          cat > "$root/pytest-cases.py" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          import pytest
+
+          lane = Path(sys.argv[1])
+          nodes = set((lane / 'nodes').read_text().splitlines())
+          root = Path.cwd()
+          sys.path.insert(0, str(root))
+
+          class FailureSites:
+              @pytest.hookimpl(hookwrapper=True)
+              def pytest_runtest_makereport(self, item, call):
+                  report = (yield).get_result()
+                  if not report.failed or item.nodeid not in nodes or call.excinfo is None:
+                      return
+                  site = None
+                  for entry in reversed(call.excinfo.traceback):
+                      path = Path(entry.path).resolve()
+                      if path.is_relative_to(root) and path.suffix == '.py':
+                          site = [path.relative_to(root).as_posix(), entry.lineno + 1]
+                          break
+                  try:
+                      with (lane / 'failure-sites.jsonl').open('a', encoding='utf-8') as stream:
+                          stream.write(json.dumps([item.nodeid, report.when, site]) + '\n')
+                  except OSError:
+                      print('D21 failure site could not be recorded', file=sys.stderr)
+
+          raise SystemExit(pytest.main(sys.argv[2:], plugins=[FailureSites()]))
+          PY
+          cat > "$root/run-cases" <<'SH'
+          set -euo pipefail
+          phase="$QUAL/$1"
+          sha=$(<"$phase/sha")
+          test "$(git rev-parse HEAD)" = "$sha"
+          mapfile -t nodes < "$phase/nodes"
+          status=0
+          OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit \
+            PLAYWRIGHT_NODEJS_PATH="$GITHUB_WORKSPACE/node-standalone/bin/node" \
+            xvfb-run -a python -I -S scripts/safe_test.py --timeout "$2" --evidence-dir "$phase/private" -- \
+            env GITHUB_SHA="$sha" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \
+            python "$QUAL/pytest-cases.py" "$phase" -o addopts= -m ui_browser -q --tb=no --show-capture=no --timeout=300 \
+              --ci-evidence-dir="$phase/outcomes" "${nodes[@]}" || status=$?
+          printf '%s\n' "$status" > "$phase/exit"
+          exit "$status"
+          SH
+      - uses: ./.github/actions/setup-python-env
+        id: deps
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the keyless UI lane engines and Node
+        id: engines
+        timeout-minutes: 65
+        run: |
+          python -I -S scripts/ci_browser_install.py --pinned-node --pinned-chromium chromium webkit
+          node-standalone/bin/node --version
+          python - <<'PY'
+          from importlib.metadata import version
+          import sys
+          assert sys.platform == 'linux' and sys.version_info[:2] == (3, 12)
+          assert version('playwright') == '1.62.0'
+          print(f'Python {sys.version.split()[0]}, Playwright {version("playwright")}')
+          PY
+      - name: Home Node, structure, books and explicit-base size comparison on P
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(<"$QUAL/base")
+          trap 'git checkout --detach "$(<"$QUAL/tip")"' EXIT
+          git checkout --detach "$(<"$QUAL/permanent-sha")"
+          mapfile -t python_files < <(git diff --name-only "$base" HEAD -- '*.py')
+          python -m ruff check --select F "${python_files[@]}"
+          node-standalone/bin/node --test --test-concurrency=1 \
+            web/tests/{capsule_fit,composer,composer_owner_controls,chat_history_integration,chat_history_pager,chat_reading_position,project_answer_fold,masonry,account_resources}.test.js
+          python -I -S scripts/safe_test.py -- env -u GITHUB_EVENT_NAME OURO_SIZE_RATCHET_BASE_REF="$base" \
+            python -m pytest -o addopts= -m size_ratchet -q --ci-evidence-dir="$QUAL/size" \
+              tests/test_smoke.py tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py
+          python - "$QUAL/size/results.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          tests = ('the_body_map', 'bible_or_the_prompts', 'first_request_low_max', 'first_request_nano')
+          reports = json.loads(Path(sys.argv[1]).read_text())['reports']
+          for name in tests:
+              case = f'tests/test_reference_book_budgets.py::test_a_change_does_not_grow_{name}'
+              assert [r['outcome'] for r in reports if r['nodeid'] == case and r['phase'] == 'call'] == ['passed'], case
+          PY
+          python -I -S scripts/safe_test.py -- python -m pytest -o addopts= -q \
+            tests/test_docs_sync.py tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_generated_inventories.py tests/test_widgets_ui_static.py
+      - name: Permanent browser cases on exact P
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        timeout-minutes: 48
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'git checkout --detach "$(<"$QUAL/tip")"' EXIT
+          git checkout --detach "$(<"$QUAL/permanent-sha")"
+          git diff --exit-code HEAD --
+          bash "$QUAL/run-cases" permanent 2700
+      - name: Accounts, tablet RTL and open capsules on P web bytes
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        timeout-minutes: 49
+        shell: bash
+        run: |
+          set -euo pipefail
+          tip=$(<"$QUAL/tip")
+          permanent=$(<"$QUAL/permanent-sha")
+          test "$(git rev-parse HEAD)" = "$tip"
+          trap 'git restore --source="$tip" --worktree -- web/' EXIT
+          git restore --source="$permanent" --worktree -- web/
+          git diff --exit-code "$permanent" -- web/
+          bash "$QUAL/run-cases" diagnostics 2760
+      - name: One recorded history replay with the temporary hooks
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          bash "$QUAL/run-cases" replay 390
+      - name: Select synthetic observations and receipts, including after a red
+        id: evidence
+        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+
+          sys.path.insert(0, os.getcwd())
+          from ouroboros.test_evidence import run_diagnostics
+          from tests.ci_verdicts import final, journal_rows, valid
+
+          root = Path(os.environ['QUAL'])
+          selected = root / 'selected'
+          selected.mkdir()
+          engines, themes = ('chromium', 'webkit'), ('dark', 'light')
+          widgets = {f'{e}-{layout}-{size}-{theme}.png' for e in engines for theme in themes
+                     for layout in ('wide-cards', 'mixed') for size in ('1100x750', '1920x1080', '390x844')}
+          widgets.update(f'{e}-{name}' for e in engines for name in ('views.json', 'small-drags-exact.json',
+                         'small-drags-exact.png', 'natural.png', 'long-bounded.png', 'long-show-all.png', 'after-sizing.png'))
+          ui = {f'{name}-{e}.json' for e in engines for name in ('composer-window', 'composer-container', 'first-frame-project')}
+          ui.update(f'first-frame-project-{e}.png' for e in engines)
+          ui.update(f'{e}-{w}-{t}-{kind}-head.png' for e in engines for t in themes for w in (1473, 621, 390)
+                    for kind in ('owner-md', 'owner-photo'))
+          ui.update(f'{e}-{name}' for e in engines for name in ('owner-reader-geometry.json',
+                    '390-dark-owner-photo-hidden-160-open.png', '390-dark-owner-photo-after-close.png',
+                    '390-dark-tiny-view-from-menu.png', '390-light-touch-tiny-view.png'))
+          cards = {'chromium-light-1100-short', 'webkit-light-1100-short', 'webkit-dark-1100-long',
+                   'webkit-dark-390-long', 'chromium-light-390-short'}
+          stems = {f'swarm-{case}' for case in cards} | {f'swarm-receipt-alone-{e}-light-1100' for e in engines}
+          ui.update(f'{stem}.{ext}' for stem in stems for ext in ('png', 'json'))
+          permanent = ({('ui', name) for name in ui} | {('ui', 'widgets-heights', name) for name in widgets}
+                       | {('ui', f'table-focus-{e}', name) for e in engines for name in ('focus.json', 'project-table.png')}
+                       | {('held-fold', f'fold-{e}.json') for e in engines})
+          names = {f'accounts-{site}-{arm}-{variant}.json' for site in ('first-down-19', 'shrink-minus32', 'shrink-up-09')
+                   for arm in ('moving', 'rest') for variant in ('unchanged', 'changed')}
+          names.update(f'original-accounts-{case}-{e}.json' for case in ('passive-shrink', 'growth-small-wheels') for e in engines)
+          names.update(f'open-capsule-{kind}-webkit.{ext}' for kind in ('effort', 'context') for ext in ('json', 'png'))
+          names.update(f'{e}-tablet-{size}-{theme}-rtl.png' for e in engines for theme in themes for size in ('768x1024', '1024x768'))
+          names.update(f'engine-{e}.json' for e in engines)
+          diagnostic = {('d21-qualification', name) for name in names}
+          expectations = {'permanent': permanent, 'diagnostics': diagnostic,
+                          'replay': {('d21-qualification', f'history-{kind}.json') for kind in ('edge', 'reader')}}
+
+          def case_reports(lane, want, identity):
+              outcomes = lane / 'outcomes'
+              receipt, unavailable = final(outcomes)
+              journal = journal_rows(outcomes) if unavailable else None
+              source = ('results.json' if not unavailable else 'partial journal' if journal is not None else 'unavailable')
+              by_case = {node: [] for node in want}
+              reports = receipt['reports'] if not unavailable else (
+                  row for row in journal or [] if row.get('event') == 'report' and valid(row))
+              extra = False
+              for row in reports:
+                  if row['nodeid'] not in by_case:
+                      extra = True
+                      continue
+                  outcome = row['outcome'] if row['outcome'] in ('passed', 'failed', 'skipped') else 'unknown'
+                  phase = row['phase'] if row['phase'] in ('setup', 'call', 'teardown', 'crash') else 'unknown'
+                  by_case[row['nodeid']].append([phase, outcome, 'wasxfail' in row,
+                                                bool(row.get('is_subtest'))])
+              try:
+                  exit_code = int((lane / 'exit').read_text())
+              except (OSError, ValueError):
+                  exit_code = None
+              environment, selected = receipt.get('environment'), receipt.get('selected_nodeids')
+              failed, skipped = receipt.get('collection_failures'), receipt.get('collection_skips')
+              passed = (not unavailable and not extra and exit_code == receipt.get('session_exit_code') == 0
+                        and receipt.get('format') == 1 and receipt.get('github') == identity
+                        and isinstance(environment, dict) and environment.get('platform') == 'Linux'
+                        and receipt.get('tests_collected') == len(want) == len(by_case)
+                        and failed == skipped == [] and isinstance(selected, list)
+                        and all(isinstance(node, str) for node in selected) and sorted(selected) == sorted(want)
+                        and all(all(row[1:3] == ['passed', False] for row in rows)
+                                and sorted(row[0] for row in rows if not row[3]) == ['call', 'setup', 'teardown']
+                                for rows in by_case.values()))
+              files = {node.split('::', 1)[0] for node in want}
+              collection_scope = {'failed': sorted({r.get('nodeid') for r in failed if isinstance(r, dict)
+                                                    and isinstance(r.get('nodeid'), str)} & files)
+                                  if isinstance(failed, list) else None,
+                                  'skipped': sorted({node for node in skipped if isinstance(node, str)} & files)
+                                  if isinstance(skipped, list) else None}
+              result = {'exit': exit_code, 'exact_cases_passed': passed, 'case_report_source': source,
+                        'final_export_gap': unavailable or None, 'cases': by_case, 'collection_scope': collection_scope}
+              if journal is not None:
+                  result['partial_starts'] = sorted({r['nodeid'] for r in journal
+                                                    if r['event'] == 'start' and r['nodeid'] in by_case})
+                  result['partial_finishes'] = sorted({r['nodeid'] for r in journal
+                                                      if r['event'] == 'finish' and r['nodeid'] in by_case})
+              return result
+
+          def failure_sites(lane, want):
+              sites = []
+              try:
+                  with (lane / 'failure-sites.jsonl').open(encoding='utf-8') as stream:
+                      for line in stream:
+                          try:
+                              node, phase, site = json.loads(line)
+                          except (TypeError, ValueError):
+                              continue  # a killed producer can tear its last row
+                          if node in want and phase in ('setup', 'call', 'teardown'):
+                              sites.append({'node': node, 'phase': phase, 'site': site})
+              except FileNotFoundError:
+                  pass  # no location is proof of neither success nor failure
+              return sites
+
+          bad = False
+          phase_lines = []
+          for phase, expected in expectations.items():
+              lane = root / phase
+              want = (lane / 'nodes').read_text().splitlines()
+              identity = {'sha': (lane / 'sha').read_text().strip(), 'run_id': os.environ['GITHUB_RUN_ID'],
+                          'run_attempt': os.environ['GITHUB_RUN_ATTEMPT']}
+              result = case_reports(lane, want, identity)
+              observed = result['exact_cases_passed']
+              output = selected / phase
+              output.mkdir()
+              seen, problems, gaps_in_measurement = set(), [], []
+              measurement_facts = {}
+              try:
+                  result['failure_sites'] = failure_sites(lane, want)
+              except OSError:
+                  problems.append('failure locations unreadable')
+              for run in (lane / 'private').glob('run-*'):
+                  try:
+                      files, _, gaps = run_diagnostics(run)
+                  except OSError:
+                      problems.append('producer diagnostic run unreadable')
+                      continue
+                  problems.extend('unreadable producer diagnostic' for _ in gaps)
+                  for file in files:
+                      parts = file.relative_to(run).parts
+                      key = (parts[0], parts[2]) if len(parts) == 3 and parts[0] in ('d21-qualification', 'held-fold') else parts
+                      if key not in expected or not file.stat().st_size:
+                          continue
+                      if key in seen:
+                          problems.append(f'duplicate: {"/".join(key)}')
+                          continue
+                      target = output.joinpath(*key)
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      try:
+                          shutil.copyfile(file, target)
+                      except OSError:
+                          problems.append(f'unreadable: {"/".join(key)}')
+                          target.unlink(missing_ok=True)
+                          continue
+                      seen.add(key)
+                      lane_fact = file.name.startswith('first-frame-project-') and file.suffix == '.json'
+                      measured_fact = key[0] == 'd21-qualification' and file.suffix == '.json' and file.name.startswith(
+                          ('accounts-', 'open-capsule-'))
+                      edge_fact = key == ('d21-qualification', 'history-edge.json')
+                      reader_fact = key == ('d21-qualification', 'history-reader.json')
+                      if not (lane_fact or measured_fact or edge_fact or reader_fact):
+                          continue
+                      try:
+                          doc = json.loads(file.read_text())
+                          if not isinstance(doc, dict):
+                              raise ValueError('not a diagnostic object')
+                      except (OSError, ValueError):
+                          problems.append(f'not readable as a diagnostic object: {file.name}')
+                          continue
+                      if lane_fact:
+                          lanes = doc.get('lanes') or []
+                          if len(lanes) < 3:
+                              problems.append(f'{file.name}: scrollbar measurements missing')
+                          elif doc.get('lane_gap') or lanes[2] <= lanes[1]:
+                              gaps_in_measurement.append([file.name, 'no independent scrollbar-width change'])
+                      elif edge_fact:
+                          measurement_facts[file.name] = {key: doc.get(key) for key in ('coverage', 'standEvidence', 'pageEvidence')}
+                          if doc.get('coverage') != 'observed':
+                              gaps_in_measurement.append([file.name, doc.get('coverage') or 'edge coverage missing'])
+                      elif reader_fact:
+                          measurement_facts[file.name] = {key: doc.get(key) for key in ('plannedSteps', 'violationCount', 'pageErrorCount')}
+                          if observed and (doc.get('violationCount') != 0 or doc.get('pageErrorCount') != 0):
+                              problems.append('Reader projection contradicts the passing case')
+                      else:
+                          status = doc.get('measurement')
+                          measurement_facts[file.name] = {key: doc[key] for key in (
+                              'phase', 'subject', 'measurement', 'originalTargetGap') if key in doc}
+                          if file.name.startswith('accounts-'):
+                              for key in ('replyWindowWrites', 'competingReads'):
+                                  measurement_facts[file.name][key] = len(doc[key]) if isinstance(doc.get(key), list) else None
+                          if status == 'gap':
+                              gaps_in_measurement.append([file.name, doc['gaps']])
+                          elif status != 'observed':
+                              problems.append(f'{file.name}: measurement check not completed')
+              missing = sorted('/'.join(key) for key in expected - seen)
+              complete = observed and not (missing or problems or gaps_in_measurement)
+              summary = {'phase': phase, 'event_tip': os.environ['GITHUB_SHA'], 'evidence_commit': identity['sha'],
+                         'web_commit': identity['sha'] if phase == 'replay' else (root / 'permanent-sha').read_text().strip(),
+                         **result, 'qualification_complete': complete, 'missing': missing,
+                         'diagnostic_problems': problems, 'measurement_gaps': gaps_in_measurement,
+                         'measurements': measurement_facts}
+              (output / 'selected-cases.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+              line = (f'{phase}: {"COMPLETE" if complete else "INCOMPLETE"}; {len(seen)} selected synthetic files; '
+                      f'exact cases passed={observed}; {len(missing)} missing, {len(problems)} problems, '
+                      f'{len(gaps_in_measurement)} measurement gaps')
+              print(line)
+              phase_lines.append(line)
+              if gaps_in_measurement:
+                  print(f'::warning title=D21 incomplete measurement::{phase}: see measurement_gaps in selected-cases.json')
+              bad |= not observed or bool(missing or problems)
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as summary:
+              summary.write('## D21 one-time synthetic qualification (not release proof)\n\n'
+                            + ''.join(f'- {line}\n' for line in phase_lines)
+                            + '\nAn incomplete measurement is not a passing qualification even if all cases ran.\n')
+          raise SystemExit(1 if bad else 0)
+          PY
+      - name: Upload selected synthetic evidence even if a case was red
+        if: ${{ !cancelled() && steps.evidence.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: d21-readiness-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/d21/selected/
+          if-no-files-found: error
+          retention-days: 14
