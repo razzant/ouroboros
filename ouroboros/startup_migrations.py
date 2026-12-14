@@ -262,9 +262,10 @@ def _saved_settings_document():
 
 
 def boot_admissions(root) -> dict:
-    """Owner-held rows no document derives: a drive directory present on disk owes its terminal
-    files (a terminal result can land in the drive before the canonical start/result did), and
-    the one-time upgrade notice receipts are imported from chat once."""
+    """Admit locations once, not handoffs: a terminal child may predate the canonical row.
+
+    The importer overlays already recorded obligations on these discovery candidates.
+    """
     from ouroboros.notice_receipts import import_upgrade_receipts
     from ouroboros.task_custody import own_child_drives
 
@@ -275,7 +276,8 @@ def boot_admissions(root) -> dict:
             for path in base.iterdir():
                 if path.is_dir() and not path.is_symlink():
                     tid = path.name
-                    pending[tid] = {"task_id": tid, "drives": [str(child) for child in own_child_drives(root, tid)]}
+                    pending[tid] = {"task_id": tid, "discovery_only": True,
+                                    "drives": [str(child) for child in own_child_drives(root, tid)]}
     return {"pending_drives": pending, "upgrade_notices": import_upgrade_receipts(root)}
 
 

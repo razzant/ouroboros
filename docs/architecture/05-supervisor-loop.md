@@ -38,7 +38,7 @@ Admission names use no model; `task_named` never titles by status. Authored `tit
 
 ### Completion, owner waits and restarts
 
-Workers prepare files before `task_done`, whose stamp never replaces CURRENT readiness (`headless.terminal_task_files_ready`). Capture needs `ARTIFACT_TERMINAL_STATUSES` (blank/unknown stays owed; failed/missing grants no PASS); readers and prep share `task_requires_workspace_capture` (no workspace, readonly subagents and inline executors exempt after terminal-source check and split adoption; cancellation wins). `CustodyBusy` keeps RUNNING and `pending_drives` for health/startup recovery without prompt replay or history scans.
+Before `task_done`, `headless.terminal_task_files_ready` checks CURRENT. After source/adoption checks, `task_requires_workspace_capture` exempts workspace-free, readonly helper and inline work. Stop wins. Blank/unknown stays owed; failed/missing never earns PASS. `pending_drives`: discovery, handoff (drive, generation) or `capture_started` (`capture_only` if new). Boot rechecks owner/debt at publication; gaps keep ambiguous debt. `CustodyBusy` keeps RUNNING for health/boot without replay or history scans.
 
 Answer first: `agent_task_pipeline.emit_task_results` owes and live-enqueues the root final BEFORE cost reconstruction, review capture and `_store_task_result` (`task_done` follows store; `task_finalization_timing`, `basis: post_answer_store`: `finalization_timing.emit_post_answer_timing`). Timeout/dead-worker recovery adopts owed, exhausted, delivered or unreadable registrations (direct boot fence needs readable registration: `working_checkpoint.adopt_registered_answer`), keeping the answer with `failed`/`infra_failed`/`finalization_incomplete` and a host notice without prompt replay.
 

@@ -1,4 +1,4 @@
-"""Wrap up's saved material through the real SPA Files row and artifact gateway.
+"""Saved task material through the real SPA Files row and artifact gateway.
 
 The bridge, terminal receipt, history, detail and download handlers are real; all
 work and model outputs are synthetic. No server runtime, provider or controls run.
@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import json
 import os
+import zipfile
 from collections import deque
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import pytest
 
@@ -22,24 +24,16 @@ subscription_ui = setup.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
 
 
-@pytest.mark.parametrize("theme", ["light", "dark"])
-def test_saved_work_download_and_receipt_survive_real_chat_reload(subscription_ui, tmp_path, monkeypatch, theme):
-    from playwright.sync_api import expect
-
-    from ouroboros.artifacts import collect_task_artifact_records, store_task_artifact_bytes
-    from ouroboros.task_finalization import prepare_terminal_send_event
-    from ouroboros.task_results import write_task_result
+def _files_ui(ui, root, monkeypatch, theme, task_id, *, viewport=(1100, 750)):
     from supervisor import events_chat_delivery, message_bus
-    from tests.test_owner_stop_retained_work import _capture, _child, _client, _retained_long, _wrap_up
+    from tests.test_owner_stop_retained_work import _client
 
-    ui, page = subscription_ui, subscription_ui["page"]
-    out = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path)
-    out.mkdir(parents=True, exist_ok=True)
-    bridge, frames = _host(tmp_path, monkeypatch)
+    page = ui["page"]
+    _bridge, frames = _host(root, monkeypatch)
     monkeypatch.setattr(events_chat_delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
-    client = _client(tmp_path)
+    client = _client(root)
     ui["backend"]["task_gateway"] = client  # downloads use the fixture's HTTP server and real handler
-    _serve_history(page, tmp_path, setup.PREVIEW_SCOPE)
+    _serve_history(page, root, setup.PREVIEW_SCOPE)
 
     def task_response(route):
         url = urlsplit(route.request.url)
@@ -50,11 +44,43 @@ def test_saved_work_download_and_receipt_survive_real_chat_reload(subscription_u
         route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
 
     page.route("**/api/tasks/**", task_response)
-    mounted = mount_sidebar(ui, 1100, theme, True, ROOM, [activity("parent1")])
-    page.set_viewport_size({"width": 1100, "height": 750})
-    sender = SimpleNamespace(DRIVE_ROOT=tmp_path, task_registry={}, RUNNING={},
+    width, height = viewport
+    mounted = mount_sidebar(ui, width, theme, True, ROOM, [activity(task_id)])
+    page.set_viewport_size({"width": width, "height": height})
+    sender = SimpleNamespace(DRIVE_ROOT=root, task_registry={}, RUNNING={},
                              send_with_budget=message_bus.send_with_budget, append_jsonl=lambda *_a: None,
                              load_state=lambda: {"owner_chat_id": 1})
+    return mounted, frames, sender, client
+
+
+def _open_files(page, task_id):
+    from playwright.sync_api import expect
+
+    card = page.locator(f'.chat-live-card[data-task-id="{task_id}"]')
+    card.wait_for()
+    if card.get_attribute("data-expanded") != "1":
+        card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
+    expect(card).to_have_attribute("data-expanded", "1")
+    # Files is not another disclosure. Its body becomes available on the card's Details.
+    files = card.locator(":scope > [data-live-timeline] > [data-result-files]")
+    expect(files).to_be_visible()
+    return files
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_saved_work_download_and_receipt_survive_real_chat_reload(subscription_ui, tmp_path, monkeypatch, theme):
+    from playwright.sync_api import expect
+
+    from ouroboros.artifacts import collect_task_artifact_records, store_task_artifact_bytes
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_chat_delivery, message_bus
+    from tests.test_owner_stop_retained_work import _capture, _child, _retained_long, _wrap_up
+
+    ui, page = subscription_ui, subscription_ui["page"]
+    out = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path)
+    out.mkdir(parents=True, exist_ok=True)
+    mounted, frames, sender, _client = _files_ui(ui, tmp_path, monkeypatch, theme, "parent1")
     write_task_result(tmp_path, "parent1", "running", chat_id=1, result="working")
     _child(tmp_path, result="A saved helper answer.", terminal_origin="model_final")
     tail = "WRAP-UP-BROWSER-TAIL: all saved words are available."
@@ -80,14 +106,7 @@ def test_saved_work_download_and_receipt_survive_real_chat_reload(subscription_u
     page.get_by_text("Stopped with saved work.", exact=True).wait_for()
 
     def check(phase):
-        page.wait_for_selector('.chat-live-card[data-task-id="parent1"]', state="attached")
-        for card in page.locator(".chat-live-card").all():
-            disclosure = card.locator(":scope > [data-live-summary-button] [data-live-disclosure]")
-            if card.get_attribute("data-expanded") != "1" and disclosure.is_visible():
-                disclosure.click()
-        files = page.locator("[data-result-files]").first
-        if files.get_attribute("data-expanded") != "1":
-            files.locator(".chat-live-line-head").click()
+        files = _open_files(page, "parent1")
         receipt_line = page.locator('.chat-live-line').filter(
             has=page.get_by_text("Work saved at Wrap up:", exact=True)).first
         expect(receipt_line).to_be_visible()
@@ -127,3 +146,254 @@ def test_saved_work_download_and_receipt_survive_real_chat_reload(subscription_u
     (out / f"wrap-up-{theme}-checks.json").write_text(json.dumps({
         "bytes": len(first), "lines": 110_000, "tail": tail, "replay_equal": first == second,
         "theme": theme, "viewport": "1100x750"}), encoding="utf-8")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize("export_fails", [True, False], ids=["export-failed", "blank-explanation"])
+def test_startup_history_download_survives_real_chat_reload(subscription_ui, tmp_path, monkeypatch, theme, export_fails):
+    from playwright.sync_api import expect
+
+    from ouroboros import headless
+    from ouroboros.startup_task_files import recover_terminal_task_files
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_store import patch_document
+    from supervisor import events_chat_delivery, message_bus
+
+    page = subscription_ui["page"]
+    root, workspace, task_id = tmp_path.resolve(), tmp_path.resolve() / "shared-work", "earlier-files"
+    out = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path)
+    out.mkdir(parents=True, exist_ok=True)
+    # Same layout proxy as the interface-size suite; this does not exercise the desktop bridge.
+    page.add_init_script("addEventListener('DOMContentLoaded', () => { document.documentElement.style.zoom = '1.1'; }, {once: true})")
+    mounted, frames, sender, client = _files_ui(subscription_ui, root, monkeypatch, theme, task_id,
+                                                viewport=(1000, 681))
+    workspace.mkdir()
+    (workspace / "answer.txt").write_text("Another task now writes here.", encoding="utf-8")
+    base = headless.task_artifacts_dir(root, task_id)
+    archive, manifest = base / "workspace-files.zip", base / "workspace_patch.json"
+    with zipfile.ZipFile(archive, "w") as earlier:
+        earlier.writestr("answer.txt", "Earlier work, not the folder as it stands now.")
+    original = archive.read_bytes()
+    missing = base / "workspace-files.manifest.json"
+    manifest.write_text(json.dumps({"schema_version": 1, "status": "ready_with_changes", "workspace_root": str(workspace),
+        "file_outputs": [{"kind": "workspace_file_outputs", "name": archive.name, "path": str(archive),
+                          "size": len(original), "sha256": sha256(original).hexdigest()},
+                         {"kind": "workspace_file_outputs_manifest", "name": missing.name, "path": str(missing),
+                          "size": 2, "sha256": sha256(b"{}").hexdigest()}]}), encoding="utf-8")
+    original_manifest = manifest.read_bytes()
+    versions = []
+    for digit, text in (("1", "Earlier broken version."), ("2", "Earlier intact version.")):
+        directory = base / "captures" / (digit * 32)
+        directory.mkdir(parents=True)
+        member = directory / archive.name
+        with zipfile.ZipFile(member, "w") as saved:
+            saved.writestr("answer.txt", text)
+        data = member.read_bytes()
+        capture = json.loads(original_manifest)
+        capture["file_outputs"] = [{**capture["file_outputs"][0], "path": str(member),
+                                     "size": len(data), "sha256": sha256(data).hexdigest()}]
+        (directory / manifest.name).write_text(json.dumps(capture), encoding="utf-8")
+        versions.append((member, data))
+    reply = "The earlier work is saved."
+    task = {"workspace_root": str(workspace), "workspace_mode": "external", "task_attempt": 1, "chat_id": 1}
+    write_task_result(root, task_id, "completed", result=reply, terminal_origin="model_final", **task)
+    if export_fails:
+        child = headless.prepare_task_drive(root, task_id, "empty")
+        assert child is not None
+        write_task_result(child, task_id, "completed", result=reply, terminal_origin="model_final", **task)
+        assert headless.adopt_child_drive(root, child, task_id)["artifact_status"] == "finalizing"
+
+        def fail_export(*_args):
+            raise OSError(f"cannot read {child}/private-memory")
+
+        monkeypatch.setattr(headless, "build_memory_export", fail_export)
+    recovery = recover_terminal_task_files(root, set())
+    assert recovery["recovered"] == [task_id], recovery
+    assert archive.read_bytes() == original and manifest.read_bytes() == original_manifest
+    assert {path.name for path in base.iterdir()} == {archive.name, manifest.name, "captures"}
+    assert {path.name for path in (base / "captures").iterdir()} == {file.parent.name for file, _ in versions}
+    ordinary = []
+    for index in range(12):
+        report = base / f"report-{index:02}.txt"
+        report.write_text(f"Report {index}", encoding="utf-8")
+        ordinary.append(headless._file_artifact("task_artifact", report))
+
+    def with_ordinary_files(row):
+        row["artifacts"] = [*ordinary, *row["artifacts"]]
+        if not export_fails:
+            # Exercise an older/sparse result through the gateway, not a fabricated SPA response.
+            row["artifact_error"] = ""
+            row["artifact_bundle"] = {**row["artifact_bundle"], "errors": []}
+        return row
+
+    patch_document(root, task_id, with_ordinary_files)
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "completed"
+    assert detail["artifact_bundle"]["status"] == ("failed" if export_fails else "missing")
+    assert detail["workspace_capture"]["status"] == "missing" and not detail["workspace_capture"]["manifest"]
+    assert bool(detail["artifact_error"]) is export_fails
+    assert [row["name"] for row in detail["artifacts"][:12]] == [row["name"] for row in ordinary]
+    historic = {row.get("relpath") or row["name"]: row for row in detail["artifacts"]
+                if row["kind"] == "workspace_capture_history"}
+    assert historic[archive.name]["sha256"] == sha256(original).hexdigest()
+    assert historic[manifest.name]["measured"] is False
+    assert historic[missing.name]["status"] == "missing"
+    assert detail["artifact_archives"]["captures"]["files"] == 4
+    for member, data in versions:
+        relpath = member.relative_to(base).as_posix()
+        assert historic[relpath]["sha256"] == sha256(data).hexdigest()
+
+    message_bus.send_with_budget(1, "Restoring saved files.", is_progress=True, task_id=task_id, narration=True)
+    sent = _push(mounted, frames)
+    event = prepare_terminal_send_event(
+        root, {"id": task_id, "chat_id": 1}, reply, {"terminal_origin": "model_final"},
+        {"type": "send_message", "task_id": task_id, "chat_id": 1, "text": reply,
+         "progress_meta": {"task_terminal_status": "completed"}}, presence=False)
+    events_chat_delivery._handle_send_message(event, sender)
+    _push(mounted, frames, sent)
+    mounted["refresh"](active_chat_activities=[])
+    page.get_by_text(reply, exact=True).wait_for()
+
+    engine = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
+    case = "export-failed" if export_fails else "blank-explanation"
+
+    def check(phase):
+        expect(page.locator("html")).to_have_attribute("data-theme", theme)
+        assert page.viewport_size == {"width": 1000, "height": 681}
+        assert float(page.locator("html").evaluate("el => getComputedStyle(el).zoom")) == pytest.approx(1.1)
+        files = _open_files(page, task_id)
+        prefix = f"earlier-files-{engine}-{theme}-{case}-{phase}"
+        gap = files.get_by_text("The shared folder was not captured again.", exact=False)
+        expect(gap).to_contain_text("may be incomplete")
+        export_note = files.get_by_text("memory export could not be saved", exact=False)
+        expect(export_note).to_have_count(int(export_fails))
+        earlier_manifest = files.get_by_role("link", name=manifest.name, exact=True)
+        expect(earlier_manifest.locator("xpath=..")).to_contain_text("earlier capture, unverified")
+        expect(files.get_by_text(missing.name, exact=False)).to_contain_text("earlier capture, missing")
+        expect(files.get_by_role("link", name=missing.name, exact=True)).to_have_count(0)
+        expect(files.get_by_text("+4 more files", exact=True)).to_be_visible()
+        assert str(root) not in files.inner_html() and "private-memory" not in files.inner_html()
+        link = files.get_by_role("link", name=archive.name, exact=True)
+        expect(link).to_have_attribute("href", f"/api/tasks/{task_id}/artifacts/{archive.name}")
+        expect(link.locator("xpath=..")).to_contain_text("earlier capture, checked on download")
+
+        files.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+        page.evaluate(FRAMES)
+        page.screenshot(path=str(out / f"{prefix}.png"), animations="disabled")
+        expect(files).to_be_in_viewport(ratio=0.98)
+        expect(files.locator(".chat-live-line-title")).to_be_in_viewport(ratio=0.95)
+        expect(files.get_by_text("+4 more files", exact=True)).to_be_in_viewport(ratio=0.95)
+        link.scroll_into_view_if_needed()
+        page.evaluate(FRAMES)
+        expect(gap).to_be_in_viewport(ratio=0.95)
+        expect(link).to_be_in_viewport(ratio=0.95)
+        page.screenshot(path=str(out / f"{prefix}-links.png"), animations="disabled")
+
+        with page.expect_download() as download:
+            link.click()
+        assert download.value.failure() is None
+        assert download.value.path().read_bytes() == original
+        return files
+
+    check("live")
+    ui = subscription_ui
+    ui["errors"].watch(page)
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("() => window.__ouroWs?.ws?.readyState === WebSocket.OPEN")
+    page.get_by_text(reply, exact=True).wait_for()
+    files = check("replay")
+    (broken, before), (intact, intact_bytes) = versions
+    broken.write_bytes(bytes([before[0] ^ 1]) + before[1:])  # stat still agrees; the digest does not
+    zip_link = files.get_by_role("link", name="captures/", exact=True)
+    refused_zip = page.request.get(zip_link.evaluate("link => link.href"))
+    assert refused_zip.status == 404 and refused_zip.json()["reason_code"] == "artifact_archive_unverified"
+    assert refused_zip.json()["member"] == broken.relative_to(base).as_posix()
+    disclosure = files.locator("details.ui-disclosure")
+    summary = disclosure.locator("summary")
+    expect(summary).to_have_text("Files from earlier captures")
+    expect(disclosure.locator("[download]").first).to_be_hidden()
+    summary.scroll_into_view_if_needed()
+    page.evaluate(FRAMES)
+    expect(summary).to_be_in_viewport(ratio=0.95)
+    prefix = f"earlier-files-{engine}-{theme}-{case}-members"
+    page.screenshot(path=str(out / f"{prefix}-closed.png"), animations="disabled")
+    summary.press("Enter")
+    relpath = intact.relative_to(base).as_posix()
+    member_link = disclosure.get_by_role("link", name=relpath, exact=True)
+    expect(member_link).to_be_visible()
+    expect(member_link).to_have_attribute("href", f"/api/tasks/{task_id}/artifacts/{intact.name}?relpath={quote(relpath, safe='')}")
+    expect(member_link.locator("xpath=..")).to_contain_text("earlier capture, checked on download")
+    member_link.scroll_into_view_if_needed()
+    page.evaluate(FRAMES)
+    expect(member_link).to_be_in_viewport(ratio=0.95)
+    page.screenshot(path=str(out / f"{prefix}-open.png"), animations="disabled")
+    with page.expect_download() as member_download:
+        member_link.click()
+    assert member_download.value.failure() is None
+    assert member_download.value.path().read_bytes() == intact_bytes != original
+    # A stable size does not corroborate the old digest: only the download checks it.
+    archive.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    refused = client.get(f"/api/tasks/{task_id}/artifacts/{archive.name}")
+    assert refused.status_code == 404 and refused.json()["reason_code"] == "artifact_unverified"
+    assert not ui["errors"].unexpected(), ui["errors"].report()
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_files_details_explains_a_retired_capture_source_even_when_no_files_remain(
+        subscription_ui, tmp_path, monkeypatch, theme):
+    from playwright.sync_api import expect
+
+    from ouroboros import headless, task_custody
+    from ouroboros.startup_task_files import recover_terminal_task_files
+    from ouroboros.task_finalization import prepare_terminal_send_event
+    from ouroboros.task_results import write_task_result
+    from supervisor import events_chat_delivery, message_bus
+
+    root, task_id = tmp_path.resolve(), "lost-workspace-capture"
+    page = subscription_ui["page"]
+    mounted, frames, sender, client = _files_ui(subscription_ui, root, monkeypatch, theme, task_id, viewport=(1000, 681))
+    workspace = root / "shared-work"
+    workspace.mkdir()
+    reply = "The work ended before the restart."
+    task = {"workspace_root": str(workspace), "workspace_mode": "external", "task_attempt": 1, "chat_id": 1}
+    write_task_result(root, task_id, "completed", result=reply, terminal_origin="model_final", **task)
+    child = headless.prepare_task_drive(root, task_id, "empty")
+    assert child is not None
+    write_task_result(child, task_id, "completed", result=reply, terminal_origin="model_final", **task)
+    assert headless.adopt_child_drive(root, child, task_id)["artifact_status"] == "finalizing"
+    promotion = headless.retry_child_task_refs(root, child, task_id)["child_ref_promotion"]
+    assert promotion["status"] == "complete" and not promotion["pending_refs"], promotion
+    retired = task_custody.settle_child_drive(root, task_id, child, live=lambda _: False)
+    assert retired["status"] == "removed" and not child.exists(), retired
+    patch = headless.task_artifacts_dir(root, task_id) / "workspace.patch"
+    patch.write_bytes(b"old file without a manifest")
+    assert recover_terminal_task_files(root, set())["recovered"] == [task_id]
+    patch.unlink()  # a subsequent read has no files at all; the gap is still the completed task's own fact
+    detail = client.get(f"/api/tasks/{task_id}").json()
+    assert detail["status"] == "completed" and detail["workspace_capture_gap"] == "retired_source"
+    assert not detail["artifacts"] and not detail["workspace_capture"]["manifest"]
+
+    message_bus.send_with_budget(1, "Restoring saved files.", is_progress=True, task_id=task_id, narration=True)
+    sent = _push(mounted, frames)
+    event = prepare_terminal_send_event(
+        root, {"id": task_id, "chat_id": 1}, reply, {"terminal_origin": "model_final"},
+        {"type": "send_message", "task_id": task_id, "chat_id": 1, "text": reply,
+         "progress_meta": {"task_terminal_status": "completed"}}, presence=False)
+    events_chat_delivery._handle_send_message(event, sender)
+    _push(mounted, frames, sent)
+    mounted["refresh"](active_chat_activities=[])
+    page.get_by_text(reply, exact=True).wait_for()
+    files = _open_files(page, task_id)
+    gap = files.get_by_text("The shared folder was not captured again.", exact=False)
+    expect(gap).to_be_visible()
+    gap.scroll_into_view_if_needed()
+    expect(gap).to_be_in_viewport(ratio=0.95)
+    expect(files.get_by_role("link")).to_have_count(0)
+    expect(files.locator(".chat-live-line-time")).to_have_text("")
+    assert str(root) not in files.inner_html()
+    out = Path(os.environ.get("OUROBOROS_UI_EVIDENCE_DIR") or tmp_path)
+    out.mkdir(parents=True, exist_ok=True)
+    engine = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
+    page.screenshot(path=str(out / f"retired-capture-source-{engine}-{theme}.png"), animations="disabled")
+    assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()

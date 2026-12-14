@@ -89,6 +89,7 @@ _ARTIFACT_LIFECYCLE_FIELDS: frozenset[str] = frozenset({
     "artifact_error",
     "artifact_bundle",
     "artifact_finalized_at",
+    "workspace_capture_gap",
 })
 
 

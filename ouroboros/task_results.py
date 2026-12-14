@@ -519,6 +519,7 @@ def write_task_result(
     _terminal_observed_at: Optional[str] = None,
     _cancel_observed: bool = False,
     _terminal_time_source: Optional[Dict[str, Any]] = None,
+    _refresh_swarm_receipt: bool = True,
     **fields: Any,
 ) -> Dict[str, Any]:
     """Merge-write a task result inside one store write transaction.
@@ -738,8 +739,9 @@ def write_task_result(
             note_task_terminal_transition(results_drive_root, task_id)
         except Exception:
             log.debug("task scope cleanup could not be started for %s; the sweep owns it", task_id, exc_info=True)
-    from ouroboros.swarm_receipt import refresh_for_task
-    refresh_for_task(results_drive_root, stored)
+    if _refresh_swarm_receipt:
+        from ouroboros.swarm_receipt import refresh_for_task
+        refresh_for_task(results_drive_root, stored)
     return stored
 
 

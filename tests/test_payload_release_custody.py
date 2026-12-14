@@ -199,6 +199,23 @@ def _collision_store(real_finished, *, first_publisher="copyback"):
 
 
 @pytest.mark.parametrize("publisher", ["copyback", "settlement"])
+def test_retirement_reuses_only_the_recorded_collision_of_a_missing_child_file(real_finished, publisher):
+    root, canonical, drive, child, chosen, original, selected = _collision_store(real_finished, first_publisher=publisher)
+    saved = _chosen_row(root, chosen)
+    independent = canonical / "independent.bin"
+    separate = _chosen_row(root, independent)
+    Path(child["path"]).unlink()
+    # The real copy-back or interrupted retirement already decided a collision address. An
+    # independent file with identical bytes does not get to stand in for it on another pass.
+    result = _settle(root, drive)
+    assert result["status"] == "removed" and not drive.exists(), result
+    assert _chosen_row(root, chosen) == saved and _chosen_row(root, independent) == separate
+    assert chosen.read_bytes() == independent.read_bytes() == selected
+    assert (canonical / "snapshot.bin").read_bytes() == original
+    assert set(canonical.glob("snapshot*")) == {chosen, canonical / "snapshot.bin"}
+
+
+@pytest.mark.parametrize("publisher", ["copyback", "settlement"])
 @pytest.mark.parametrize("proof", ["same", "changed", "unproved"])
 @pytest.mark.parametrize("release_original", [False, True])
 def test_copyback_collision_release_is_not_revived_under_either_name(real_finished, publisher, proof, release_original):
