@@ -497,7 +497,7 @@ def _seed_second_stack(root: Path) -> None:
         }, feed=True)
 
 
-_FIRST_PAINT = """async (feed, prior, closing, sample) => {
+_FIRST_PAINT = """async (feed, prior, closing, sample, rate = 1) => {
     // The first frame belongs to the deck, including its clock start. Inspect before holding anything.
     // A slow runner can paint the next frame after the entire flight (#4656). Let that first paint
     // finish at the starting pose. Only the browser may produce an intermediate position.
@@ -528,26 +528,34 @@ _FIRST_PAINT = """async (feed, prior, closing, sample) => {
     await frame();
     const heldMs = performance.now() - paused;
     const lost = group.some(a => a.playState !== 'paused');
-    for (const a of group) if (a.playState === 'paused') a.play();
+    for (const a of group) {
+        if (a.playState !== 'paused') continue;
+        if (rate !== 1) a.playbackRate = rate;
+        a.play();
+    }
     if (lost) throw Error('the glide ended before the first paint');
     return () => {
         if (finished !== group.length) throw Error('the stack did not finish: ' + finished + '/' + group.length);
-        return heldMs;
+        if (group.some(a => a.playbackRate !== rate)) throw Error('the deck changed speed mid-flight');
+        return { heldMs, rate };
     };
 }"""
 
 
 def _press_to_open(page, selector, touch):
     """For a real press, the deck's write schedules its clock before this observer schedules the first-paint check."""
-    page.evaluate("""() => {
+    # Geometry on real presses: a 25px trip on the sheet curve can already be within 2px of its
+    # target at the second paint. After checking the real clock, sample the same native flight at
+    # quarter speed. _TRACK still runs at the published speed. No intermediate position is set.
+    page.evaluate("""rate => {
         const feed = document.querySelector('#chat-messages'), prior = new Set(document.getAnimations());
         window.__flight = null;
         const change = new MutationObserver(() => {
             change.disconnect();
-            window.__flight = (""" + _FIRST_PAINT + """)(feed, prior, false).catch(error => () => { throw error; });
+            window.__flight = (""" + _FIRST_PAINT + """)(feed, prior, false, null, rate).catch(error => () => { throw error; });
         });
         change.observe(feed, { subtree: true, attributeFilter: ['data-deck'] });
-    }""")
+    }""", 0.25)
     _press(page, selector, touch)
 
 
@@ -945,11 +953,11 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             assert page.evaluate(_CARRY) > 0, "the fold drew its leaving cards as pictures"
             _press_to_open(page, ACT_A, touch)
             page.evaluate(_SETTLED)
-            held_ms = page.evaluate(_CHECK_FLIGHT)
+            clock = page.evaluate(_CHECK_FLIGHT)
             carry = page.evaluate("() => { const w = window.__carry; w.stop = true; return w; }")
             flips = page.evaluate("() => window.__flips")
             open_ms = page.evaluate("() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-open'))")
-            (evidence / f"{tag}-carried-pictures.json").write_text(json.dumps(dict(carry, flips=flips, open_ms=open_ms, held_ms=held_ms)),
+            (evidence / f"{tag}-carried-pictures.json").write_text(json.dumps(dict(carry, flips=flips, open_ms=open_ms, clock=clock)),
                                                                    encoding="utf-8")
             assert carry["atClick"] and all(carry["atClick"]), ("the pictures were drawn as the opening began", carry)
             for name, held, at_click in zip(carry["names"], carry["held"], carry["atClick"]):
@@ -959,7 +967,9 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             assert abs(carry["frames"][0]["front"] - carry["heldFront"]) <= 1.5, \
                 ("the folding front card set out where it was drawn", carry["heldFront"], carry["frames"][:2])
             for i, name in enumerate(carry["names"]):
-                assert carry["gone"][i] is not None and carry["gone"][i] - carry["clicked"] - held_ms >= 0.6 * open_ms, \
+                assert carry["gone"][i] is not None, (name, "picture still present")
+                elapsed = (carry["gone"][i] - carry["clicked"] - clock["heldMs"]) * clock["rate"]
+                assert elapsed >= 0.6 * open_ms, \
                     (name, "the picture went before the new gesture's clock ran", carry["gone"][i], carry["clicked"])
                 path = [frame["tops"][i] for frame in carry["frames"] if frame["tops"][i] is not None]
                 start, end, front = carry["atClick"][i]["top"], carry["landed"][i], carry["frames"][-1]["front"]

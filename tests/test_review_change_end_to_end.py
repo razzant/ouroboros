@@ -655,6 +655,9 @@ def test_a_rerun_of_a_pending_round_rejoins_its_operation_and_passes_a_reached_c
     rerun = run_review_change(ctx, **ask)
     assert (rerun["state"], rerun["aggregate"], rerun["reused"]) == ("settled", "PASS", False), rerun
     assert rerun["record_id"] == first["record_id"]
+    # The first call bought the wave; collecting it costs $0, beside the same purchase's whole bill.
+    assert (rerun["cost"], rerun["review_wave_id"]) == ({"usd": 0.0, "unknown": False}, first["review_wave_id"])
+    assert first["cost"]["usd"] == rerun["wave_cost"]["usd"] == 0.0325
     record = review_ledger.load_record(ctx.drive_root, rerun["record_id"])
     assert record["revision"] == 2 and record["dispatch_refusal"] is None
     assert rerun["subject"]["checkout"] == str(checkout)  # the round's path, not a new one
@@ -995,12 +998,17 @@ def test_commit_gate_interruption_before_first_seat_keeps_frozen_reading_only(st
     assert not any(checkouts.iterdir()), "no seat registered, so the frozen checkout went with the caller"
     assert not any(attempt.paid for attempt in load_state(ctx.drive_root).attempts)
 
-    [row] = load_state(ctx.drive_root).attempts[0].triad_raw_results
+    reserved = load_state(ctx.drive_root).attempts[0]
+    [row] = reserved.triad_raw_results
     assert (row["slot_id"], row["late_result_pending"]) == ("s1", True), "its reserved roster stays recorded"
 
     # Pre-dispatch is not proven by a typed cause, so the same call collects; it never sends again.
     again = git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
-    assert not sends and "no second dispatch" in again
+    assert not sends, again
+    payload = json.JSONDecoder().raw_decode(again, again.index("\n{") + 1)[0]
+    assert payload["review_reference"]["attempt"] == reserved.attempt, payload
+    outcome = payload["review_outcome"]
+    assert (outcome["review_retry_key"], outcome["late_result_pending"]) == (reserved.review_retry_key, True), outcome
     assert not any(attempt.paid for attempt in load_state(ctx.drive_root).attempts)
     assert shared.git(project, "rev-parse", "HEAD") == head
 

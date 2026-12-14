@@ -252,10 +252,18 @@ def test_an_open_predecessor_commit_read_checks_the_stopped_seats_window(stopped
 
 
 def test_commit_after_retaining_the_selected_outcome_checks_its_new_start(stopped_wave, monkeypatch):
-    from ouroboros import review_pause
+    from ouroboros import review_pause, usage_accounting
     from tests.test_receptive_commit_review import _git
 
     a = stopped_wave
+    real_chat = a.reviewer.chat
+
+    def priced_chat(*args, **kwargs):
+        with usage_accounting.capture_attempt_ids() as ids:
+            message, usage = real_chat(*args, **kwargs)
+        return message, {**usage, "cost": .01, "cost_final": True, "ledger_attempt_ids": list(ids)}
+
+    monkeypatch.setattr(a.reviewer, "chat", priced_chat)
     a.engine.fates["run-2"] = "stop"
     first = _commit_json(_commit_call(a))
     reference = first["review_reference"]
@@ -284,6 +292,9 @@ def test_commit_after_retaining_the_selected_outcome_checks_its_new_start(stoppe
         "second", seat["operation_id"], "run-2", "no_stopped_run")
     assert _seat(a, record_id, "first")["status"] == "responded" and len(a.engine.posts) == 2
     assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "write-tree") == index
+    # The first seat's known cent belongs to the wave, not this call's still-unpriced successor.
+    assert result["cost"] == {"usd": 0.0, "unknown": True}, result
+    assert result["wave_cost"] == {"usd": .01, "unknown": True}, result
 
 
 def test_an_older_store_without_the_operation_index_continues_through_the_run_its_record_names(stopped_wave):

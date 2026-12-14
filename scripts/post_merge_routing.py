@@ -480,9 +480,11 @@ def route(github, *, classification: dict, attribution: dict, head: str, run_url
             if call(f"comment on #{pr['number']}", github.post, f"issues/{pr['number']}/comments", {"body": text})[0]:
                 record["comments"].append(pr["number"])
     node_flaky = any(row["id"] == NODE_LANE for row in classification.get("flaky", []))
-    node_whole = not node_flaky and (classification.get("selection") or {}).get("node") == "success"
+    lane = classification.get("selection") or {}
+    node_whole = not node_flaky and lane.get("node") == "success" and lane.get("node_tests") is None
     # A Node lane that failed and then passed its retry is green for an issue, as it always was. It is no whole
-    # pass: while an earlier attempt's record of the lane is owed, it retires neither that record nor its issue.
+    # pass: while an earlier attempt's record of the lane is owed, it retires neither that record nor its issue;
+    # nor is a selected run's Node floor (`node_tests`, a list; a record without the key ran the whole lane).
     node_green = (NODE_LANE not in failed and (node_whole
                                                or node_flaky and NODE_LANE not in prior["ids"]))
     retry_passed = {row["id"] for row in classification.get("flaky", ()) if row.get("retry") == "passed"}

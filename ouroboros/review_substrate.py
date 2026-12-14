@@ -318,6 +318,9 @@ class ReviewCoordinator:
 
             self.drive_root = pathlib.Path(config.DATA_DIR)
         self.usage_ctx = usage_ctx
+        # This call's own ledger (``review_price.note_send``), held now with its stamp: a worker admitted later, after
+        # mail released its author or an identical reissue installed another, still notes into this call's.
+        self._continuation_sends = getattr(usage_ctx, "_review_continuation_sends", None)
         paid_stamp = getattr(usage_ctx, "_review_paid_stamp", None)
         self._review_paid_stamp = (
             paid_stamp
@@ -582,6 +585,7 @@ class ReviewCoordinator:
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))
+        executor._continuation_sends = self._continuation_sends  # this call's, held since its coordinator began
         executor._retry_cancelled = lambda: review_retry_cancelled(self.usage_ctx)  # the stop fence of any resend it makes itself
         # The physical session and the logical waiter must share this exact
         # mutable cell.  A fresh cell is normally empty, so ``state or {}``

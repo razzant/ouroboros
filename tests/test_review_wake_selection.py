@@ -89,7 +89,10 @@ def test_invalid_selectors_refuse_before_review(tmp_path, invalid):
 
 
 def test_counted_row_handles_freeze_all_asked_copies_and_exclude_additional(tmp_path, monkeypatch):
+    """A pin names the wave its seats bill: the purchase a wave's usage scope names (a review_change wave's record
+    id), else the paid-cycle key (the commit gate); a later key on the context never moves a frozen pin."""
     from ouroboros import reviewer_slot_config as slots
+    from ouroboros.usage_accounting import UsageScope, usage_scope
 
     ctx = _ctx(tmp_path)
     ctx._current_review_retry_key = "wave"
@@ -100,6 +103,10 @@ def test_counted_row_handles_freeze_all_asked_copies_and_exclude_additional(tmp_
     waiting.bind_panel(ctx, panel)
     waiting.bind_roster(ctx, [{"operation_id": op, "slot_id": "seat"} for op in ("copy1", "copy2")])
     assert ctx._review_wait_selection["selection"]["reviewers"] == [_pin(op) for op in ("copy1", "copy2")]
+    with usage_scope(UsageScope(review_wave_id="rl-purchase")):
+        waiting.bind_roster(ctx, [{"operation_id": "copy3", "slot_id": "seat"}])
+    ctx._current_review_retry_key = "a-later-command"
+    assert ctx._review_wait_selection["selection"]["reviewers"] == [_pin("copy3", wave="rl-purchase")]
     for name in ("critic", "missing"):
         waiting.select_helpers(ctx, {"reviewers": [name]})
         with pytest.raises(ValueError):

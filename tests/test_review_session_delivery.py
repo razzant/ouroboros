@@ -15,6 +15,7 @@ from ouroboros.review_execution import (
     REVIEW_SESSION_ROUTE_ENV,
 )
 from ouroboros.review_substrate import (
+    ReviewCoordinator,
     run_review_request,
 )
 from ouroboros.triad_review import empty_array_is_verified_clean
@@ -1381,12 +1382,18 @@ def test_a_preview_whose_whole_text_the_engine_cannot_verify_stays_a_named_gap(t
         assert [call[0] for call in engine.calls] == ["get_run_artifact", "close"]
 
 
-@pytest.mark.parametrize("plan", [False, True])
-def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_path, fake_route, monkeypatch, plan):
+@pytest.mark.parametrize("mode", ["plan", "strict", "settled", "released", "unresolved"])
+def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_path, fake_route, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from ouroboros import usage_accounting as ua
     from ouroboros.observability import read_call_payload
+    from ouroboros.tools.review_collection import continued_bill
+    from ouroboros.transport_custody import ProviderNotDispatched
     from tests._terminal_answer_pair import A, ANNOUNCED, B, LATCH, Light, meta
 
-    official = '{"prose":"Use the simple design.","objections":[],"withdrawn":[]}' if plan else B
+    plan = mode == "plan"
+    official = {"plan": '{"prose":"Use the simple design.","objections":[],"withdrawn":[]}', "strict": "[]"}.get(mode, B)
     original = _terminal_detail(official)
     original["lastSeq"] = 42
     fake_route.detail = original
@@ -1411,29 +1418,62 @@ def test_paired_terminal_reply_in_real_review_executor_and_saved_response(tmp_pa
     monkeypatch.setattr(FakeGateway, "operations", lambda _self, *, timeout_sec=None: (bounds.append(timeout_sec), ANNOUNCED)[1],
                         raising=False)
     monkeypatch.setattr(FakeGateway, "get_run_with_earlier_output", opted, raising=False)
-    llm = Light(json.dumps([LATCH]))
+    captures = []
+
+    class AccountedLight(Light):
+        def chat(self, **kwargs):
+            assert kwargs["model_role"] == "light" and A in kwargs["messages"][0]["content"]
+
+            def send():
+                if mode == "released":
+                    raise ProviderNotDispatched("the synthetic transport never submitted this request")
+                if mode == "unresolved":
+                    raise RuntimeError("the synthetic transport lost the reply after submission")
+                return super(AccountedLight, self).chat(**kwargs)
+
+            try:
+                request = ua.AttemptRequest(model=kwargs["model"], provider="test", reservation_usd=.01)
+                return ua.execute_physical_attempt(request, send, extractor=lambda reply: (reply[1], .01, True))
+            finally:
+                captures.append(ua.last_physical_attempt_capture().state)
+
+    llm = AccountedLight(json.dumps([LATCH]))
+    held = {}
+    ctx = SimpleNamespace(_review_continuation_sends=held)
     # The shared fixture supplies run detail, not the separate plan-thread API.
     request = _agent_request(surface="result_review", policy={"output_shape": "plan_reply"} if plan else {})
-    result = run_review_request(request, slots=[_agent_slot()], drive_root=tmp_path, llm=llm)
+    coordinator = ReviewCoordinator(llm=llm, drive_root=tmp_path, usage_ctx=ctx)
+    ctx._review_continuation_sends = {}  # an identical reissue's ledger, installed before this call's worker ran
+    result = coordinator.run(request, [_agent_slot()])
+    assert not any(isinstance(key, tuple) for key in ctx._review_continuation_sends), "Light spend is this call's"
     [actor] = result.actors
     from ouroboros.gateways.claudexor import _READ_TIMEOUT_SEC, SHORT_POLL_TIMEOUT_SEC
 
     assert bounds and all(SHORT_POLL_TIMEOUT_SEC <= bound <= _READ_TIMEOUT_SEC for bound in bounds)  # the seat's own bound
-    assert len(llm.calls) == (0 if plan else 1)
-    assert actor["usage"]["verdict_method"] == ("plan_reply" if plan else "light_model_extraction")
+    assert captures == ([] if mode in {"plan", "strict"} else [mode])
+    assert len(llm.calls) == (1 if mode == "settled" else 0)
+    assert continued_bill({"rows": []}, held) == {
+        "usd": 0.0, "unknown": mode in {"settled", "unresolved"},
+    }
+    assert actor["usage"]["verdict_method"] == {
+        "plan": "plan_reply", "strict": "strict", "settled": "light_model_extraction",
+        "released": "paired_verdict_unavailable", "unresolved": "paired_verdict_unavailable",
+    }[mode]
     provenance = actor["usage"]["verdict_provenance"]  # the record names both texts the verdict was read from
     assert provenance["earlier_transcript_chars"] == len(A) and provenance["raw_transcript_chars"] == len(official)
-    if not plan:
+    if mode == "settled":
         assert [d["reason"] for d in actor["usage"]["capability_delta"]
                 if d["reason"].endswith("instead_of_schema")] == ["paired_extraction_instead_of_schema"]
     response = actor["response_ref"]
     _, payload, _ = read_call_payload(tmp_path, task_id=request.task_id or "review", call_id=response["call_id"])
     assert payload["message"]["session_transcript"] == official
     assert payload["message"]["earlier_assistant_output"] == {"text": A}  # no identity beside a maskable copy
-    if plan:
+    if mode in {"plan", "strict"}:
         assert payload["message"]["content"] == official
-    else:
+    elif mode == "settled":
         assert json.loads(payload["message"]["content"]) == [LATCH]
+    else:
+        assert payload["message"]["content"] == ""
 
 
 def test_a_masked_earlier_answer_is_kept_and_read_back_as_the_copy_it_is(tmp_path, monkeypatch):
