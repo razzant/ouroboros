@@ -21,7 +21,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: e252fc03cc3fe45ec313db23101522738b108bd8
+          ref: 3f3b16e08296a811d79f86b49789ce2897435379
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
@@ -31,7 +31,7 @@ jobs:
           py=.venv/Scripts/python.exe
           exe="$("$py" -c 'import sys; print(sys.executable)' | tr -d '\r')"
           witness="$(cat <<'PYTHON'
-          REPETITIONS=20
+          REPETITIONS=30
           import os, sqlite3, time, pytest
           from ouroboros import usage_store, store
           from tests import test_vision_model_wait as suite
@@ -78,7 +78,7 @@ jobs:
                           rows = read(root)
                       except Exception as first:
                           start = time.monotonic()
-                          print("COLD_ERROR", error_info(first), sizes(root), flush=True)
+                          print("COLD_ERROR", error_info(first), "initial failures", seen, sizes(root), flush=True)
                           for delay in (0, 0.02, 0.1, 0.5, 1.0):
                               if delay:
                                   time.sleep(delay)
