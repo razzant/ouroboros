@@ -1306,6 +1306,34 @@ def readonly_scope_root(body: Dict[str, Any]) -> str:
     return str(scope.get("root") or "")
 
 
+def require_live_index_reader(subject: Dict[str, Any], body: Dict[str, Any]) -> None:
+    """A live read-only index fallback can send only while its recorded Git subject still matches.
+
+    Check the START's actual scope, not today's candidate or whether another checkout exists. Git checks
+    the base, staged tree and tracked working files; it does not freeze the folder. No claim about
+    ignored/untracked files or edits made externally after this check. Raises ValueError on drift or a gap.
+    """
+    read = readonly_scope_root(body)
+    if not read or subject.get("kind") != SUBJECT_KIND_INDEX:
+        return  # writable checking copies and non-index subjects keep their own custody
+    root, base, tree = (str(subject.get(key) or "") for key in ("root", "base", "tree_sha"))
+    try:
+        if not (pathlib.Path(root).is_absolute() and pathlib.Path(read).is_absolute()):
+            raise ValueError("the original index reader's root is not recorded")
+        if pathlib.Path(root).resolve() != pathlib.Path(read).resolve():
+            return  # the reader of a review checkout uses released_subject and the recorded restore mapping
+        args = ["--no-optional-locks", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"]
+        if not (base and tree and _rev_parse(read, "HEAD^{commit}") == base
+                and _git_bytes(read, [*args, "--cached", tree, "--"])[0] == 0):
+            raise ValueError("the live repository's base or staged tree no longer matches this review")
+        status, _, error = _git_bytes(read, [*args, "--"])
+        if status:
+            raise ValueError(error or "the live repository's tracked working files differ from the reviewed index")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"the recorded live reader cannot be continued now ({exc}); read the saved review "
+                         "or review the current files as a new subject") from exc
+
+
 def _source_ref(data_root: Any, task_id: str, digest: str, recorded: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """The exact store ref of one ``.review-drive/<task>/<sha>.txt`` view: the turn page the invocation recorded
     (``turn_sources``), else the content-addressed source of that task named by its digest (a brief page or evidence

@@ -235,6 +235,7 @@ def checked_offers(ctx: Any, custody: Any, record: Dict[str, Any], roster: Any) 
             if reason:
                 raise ContinuationRefused(reason, why)
             _checked_stopped_prerequisites(ctx, custody, start, decision, roster.task_id, named, original["request"])
+            _require_live_reader(record, original["request"])
         except (OSError, ValueError, RuntimeError) as exc:
             reason, message = ((exc.reason, str(exc)) if isinstance(exc, ContinuationRefused) else
                                ("offer_unreadable", "offer_unreadable: the seat's continuation cannot be read now"))
@@ -412,6 +413,15 @@ def continuation_prompt(seat_id: str, run_id: str, cause: str, stop: Dict[str, A
 RESTORE_KEY = "review_subject_restore"  # the START row's exact mapping of what a released checkout held (#2796)
 
 
+def _require_live_reader(record: Dict[str, Any], body: Dict[str, Any]) -> None:
+    from ouroboros.tools.review_subject import require_live_index_reader
+
+    try:
+        require_live_index_reader(record.get("subject") or {}, body)
+    except ValueError as exc:
+        raise ContinuationRefused("subject_unavailable", str(exc)) from exc
+
+
 def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, seat_id: str, named: str) -> _Choice:
     """Validate one choice and build its successor from retained sources; writes nothing."""
     from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
@@ -460,6 +470,7 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
     if surface == "plan_review" and not thread:
         raise ContinuationRefused("thread_unavailable", "the plan seat's original thread is not recorded")
     window_end, seconds, writable = _checked_stopped_prerequisites(ctx, custody, invocation, decision, roster.task_id, named, original)
+    _require_live_reader(record, original)
     from ouroboros.tools.review_subject import readonly_scope_root
 
     if not writable and (read := readonly_scope_root(original)) and not pathlib.Path(read).exists():  # put back before each send
@@ -751,6 +762,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
 
     restore = {}
     if record is not None and (read := readonly_scope_root(body)):  # an existing checkout is owned and mapped too
+        _require_live_reader(record, body)  # the choice may have been saved before this first START
         origin = custody_module.invocation_record(custody, str(decision.get("origin_invocation_id") or "")) or {}
         try:
             restore = released_subject(custody, record, read, origin, str(decision.get("decided_by_task") or task_id))

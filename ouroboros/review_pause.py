@@ -82,9 +82,29 @@ def receptive_binding(ctx: Any, wake_on: Any = None, *, state: Any = None, repor
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if not drive_root or not task_id:
         return None
+    from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
     from ouroboros.owner_mailbox import OwnerMailboxPeek
+    from ouroboros.owner_pause import _member_coordinates, awaits_tree_selection, fence_closed, read_fence
     from ouroboros.review_waiting import select_helpers
+    from ouroboros.store import StoreBusy, StoreError, acquisition_budget, admission_acquisition
 
+    source = _member_coordinates(ctx)
+    try:
+        try:
+            with admission_acquisition():
+                fence = read_fence(*source[:2])
+        except StoreBusy as exc:
+            if exc.reason != "contention" or getattr(exc, "rollback_confirmed", None) is False:
+                raise
+            # Still binding: no worker or wait has used this generation. Never refresh it later.
+            with acquisition_budget(ACQUISITION_SLICE_SEC):
+                fence = read_fence(*source[:2])
+        held = ((fence_closed(fence) and source[2] not in (fence.get("selected_members") or {}))
+                or awaits_tree_selection(fence, source[2], source[1]))
+        generation = int(fence.get("generation") or 0)
+    except (OSError, StoreError, TypeError, ValueError):
+        log.debug("Review launch generation unreadable; keep the observer, not a launch grant", exc_info=True)
+        generation, held = None, False
     return {**({"report_running_after": time.monotonic() + DETACH_POLL_SEC} if report_running else {}),
             "drive_root": pathlib.Path(drive_root), "task_id": task_id, "attempt": getattr(ctx, "task_attempt", None) or 1,
             "task_attempt": getattr(ctx, "task_attempt", None) or 1, "repo_dir": getattr(ctx, "repo_dir", None),
@@ -93,19 +113,58 @@ def receptive_binding(ctx: Any, wake_on: Any = None, *, state: Any = None, repor
             "_sleep_interaction_seen": copy.deepcopy(getattr(ctx, "_sleep_interaction_seen", None) or {}),
             "seen": frozenset(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()), "peek": OwnerMailboxPeek(),
             "budget_drive_root": getattr(ctx, "budget_drive_root", None),
+            "author_launch_fence": (source, generation, held),
             **(copy.deepcopy(state) if state is not None else select_helpers(ctx, wake_on))}
 
 
-def rejoin_binding(ctx: Any, record_id: str) -> Optional[Dict[str, Any]]:
+def rejoin_binding(ctx: Any, record_id: str, binding: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Restore the original selection before draining a repeated paid call."""
     from ouroboros.review_waiting import saved_selection
 
-    binding = _RECEPTIVE.get()
+    binding = _RECEPTIVE.get() if binding is None else binding
     if not binding:
         return binding
     selected = saved_selection(ctx, record_id)
     ctx._review_wait_selection = selected
     return {**binding, **selected}
+
+
+def recorded_rejoin_binding(ctx: Any, binding: Optional[Dict[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+    """For Git reviews, bind the wait only when the open readers belong to their round's frozen checkout.
+
+    The original assignment, which a continuation keeps, proves the reader even if the checkout
+    must be restored under its recorded spelling. An unrecognized or unreadable binding keeps a
+    synchronous mail wait; preparing another checkout now cannot change what that reader reads (#5017).
+    Result and skill reviews have their own delivery, not Git checkout geometry.
+    """
+    binding = _RECEPTIVE.get() if binding is None else binding
+    if binding is None:
+        return None, ""
+    from ouroboros.review_state_custody import _review_roster_row_is_pending
+    from ouroboros.tools.review_change_custody import recorded_commit_assignment
+    from ouroboros.tools.review_subject import round_checkout_repo
+    from ouroboros.unindexed import SUFFIX
+
+    attempt = getattr(ctx, "_pending_review_attempt", None)
+    unavailable = "receptive_wait_unavailable: the recorded reader is {}; this rejoin kept the synchronous wait"
+    readers = () if getattr(attempt, "tool_name", "") in {"review_result", "review_skill"} else _left_rows(attempt)
+    for surface, _slot, row in readers:
+        if not _review_roster_row_is_pending(row):
+            continue
+        try:
+            request, slot = recorded_commit_assignment(ctx, surface, row)
+            if not slot.retrieves:  # a packet has no checkout reader
+                continue
+            if not request.session_root:
+                return None, unavailable.format("unknown")
+            home = round_checkout_repo(ctx, request.retry_key, request.task_id).parent.resolve()
+            reader = pathlib.Path(request.session_root)
+            if not reader.is_absolute() or reader.resolve() not in (home / "repo", home / ("repo" + SUFFIX)):
+                return None, unavailable.format("outside its frozen checkout")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+            return None, unavailable.format("unknown")
+    record_id = str(getattr(attempt, "review_record_id", "") or getattr(ctx, "_current_review_record_id", ""))
+    return rejoin_binding(ctx, record_id, binding), ""
 
 
 def departed_binding(ctx: Any) -> Optional[Dict[str, Any]]:
@@ -165,14 +224,19 @@ def slot_episode(entry: Any, scope: Any):
             # The drain may detach before this worker even binds its marker.
             # Carry that refusal into the one marker, never replace an armed one.
             marker["pause_before_launch"] = entry.pause_before_launch
+            marker["author_launch_fence"] = entry.author_launch_fence
             entry.episode = marker
-        yield marker
+        try:
+            yield marker
+        finally:
+            if marker.get("pause_before_launch"):
+                entry.pause_before_launch = True
 
 
-def drain_slice(operation: Any, remaining: float) -> float:
-    """While its author may pause, the drain re-reads the author's fence each slice; a drain
-    with no window (``inf``) waits in the same finite slices, never an unbounded block."""
-    return min(remaining, DETACH_POLL_SEC) if operation is not None or remaining == float("inf") else remaining
+def drain_slice(remaining: float) -> float:
+    """Every drain waits in finite slices, never one unbounded block: each slice re-reads its author's fence and
+    its wave's shared detach, which a drain no operation of this author owns observes too (``ReviewWave.collect``)."""
+    return min(remaining, DETACH_POLL_SEC)
 
 
 def _author_coordinates(parent: Any) -> Tuple[str, str, str]:
@@ -207,6 +271,14 @@ def author_fence_closed(parent: Any) -> bool:
     return bool(member_fence(source))
 
 
+def operation_author_coordinates(operation: ReviewOperation) -> Tuple[str, str, str]:
+    """Pause belongs to the waiting author; an observation has no worker-side model wait."""
+    from ouroboros.owner_pause import _member_coordinates
+
+    return (_author_coordinates(operation.wait) if operation.wait is not None
+            else _member_coordinates(operation.continuation_author))
+
+
 def author_paused(operation: ReviewOperation) -> bool:
     """Whether the owner's Pause holds this operation's author now.
 
@@ -217,7 +289,7 @@ def author_paused(operation: ReviewOperation) -> bool:
     """
     from ouroboros.owner_pause import fence_closed, read_fence
 
-    root_drive, root_task_id, task_id = _author_coordinates(operation.wait)
+    root_drive, root_task_id, task_id = operation_author_coordinates(operation)
     try:
         fence = read_fence(root_drive or str(operation.result_root), root_task_id)
     except Exception:
@@ -253,27 +325,27 @@ def author_detaches(operation: Any, pending_entries: Iterable[Any]) -> bool:
             if entry is not None:  # read by ``detached_actor`` of this drain
                 entry.author_left_for = reason
         return True
-    root_drive, root_task_id, _ = _author_coordinates(operation.wait)
+    root_drive, root_task_id, _ = operation_author_coordinates(operation)
     with launch_lock(root_drive, root_task_id):
         if not author_paused(operation):
             return False
         if _RECEPTIVE.get() is not None:
             _RECEPTIVE.get()["_swarm_wait_outcome"] = "owner_pause"
         for entry in pending_entries:
-            if entry is not None:
-                entry.author_left_for = ""  # this detach is Pause's, whatever an earlier wait left for
-            if entry is None or episode_armed(entry.episode) or entry.event.is_set():
-                continue
-            # Fresh local work has started_at even before its first POST; its
-            # write-ahead token proves no handoff. Exact recovery leaves it empty.
-            if not entry.started_at and any(entry.retry_state.get(key) for key in ("pending_invocation_id", "delegated_run_id")):
-                if operation.continuation_author is not None:
-                    operation.continuation_pause_seen = True  # observation is still allowed; a new POST is not
-                continue
-            entry.pause_before_launch = True
-            if isinstance(entry.episode, dict):
-                entry.episode["pause_before_launch"] = True
+            hold_review_launch(entry)
         return True
+
+
+def hold_review_launch(entry: Any) -> None:
+    """Under the launch lock, hold the next local handoff, not a recovered run's observation."""
+    if entry is None:
+        return
+    entry.author_left_for = ""  # Pause, whatever an earlier wait left for
+    if episode_armed(entry.episode) or entry.event.is_set() or entry.retry_state.get("delegated_run_id"):
+        return
+    entry.pause_before_launch = True
+    if isinstance(entry.episode, dict):
+        entry.episode["pause_before_launch"] = True
 
 
 def left_wait_only(entry: Any) -> bool:
@@ -306,10 +378,18 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
         entry.detached = True
         if operation is not None:
             operation.author_detached = True
-    preparing = bool(entry.pause_before_launch)
+            if (getattr(operation, "continuation_author", None) is not None
+                    and entry.operation is None and entry.detached_custodian is None):
+                entry.detached_custodian = operation  # local retirement only; keep the original episode and send scope
+    fresh = bool(entry.started_at)  # recovery's local worker is not proof about an earlier handoff
+    preparing = entry.pause_before_launch and fresh
     left_for = getattr(entry, "author_left_for", "")
     yielded = left_wait_only(entry)
-    unsent = yielded and not episode_armed(entry.episode)
+    armed = episode_armed(entry.episode)
+    unsent = yielded and fresh and not armed
+    custody = pending_custody_facts(entry.retry_state)
+    activity = ("preparing its first launch, which still sends" if unsent else "handling its recorded run"
+                if custody.get("delegated_run_id") else "past its local launch boundary" if armed else "being reconciled")
     message = (
         "Nobody waits for this reviewer (the author's speech is never held): it finishes the same check "
         "separately and its outcome settles into the record and a late mark in the author's room. No verdict "
@@ -319,8 +399,8 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
         if yielded and left_for == PROGRESS_EVENT else
         ("A selected outcome or wake time was ready while this reviewer was " if left_for in {HELPER_EVENT, REVIEW_EVENT, TIME_EVENT} else
          "An addressed message reached the author while this reviewer was ")
-        + ("preparing its first launch, which still sends" if unsent else "running")
-        + ": the author left only its own wait and the reviewer finishes the same check separately. No verdict "
+        + activity
+        + ": the author left only its own wait; the recorded check remains in review custody. No verdict "
         "yet; nothing was committed or applied. The same unchanged request rejoins this attempt in this process; "
         "nothing is sent again automatically."
         if yielded else
@@ -328,8 +408,12 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
         "by this operation; no reviewer was sent. That preparation cannot send after Resume and must "
         "finish before its final refusal is known. No verdict yet; nothing was committed or applied."
         if preparing else
-        "The owner paused the author while this reviewer was already running: it finishes the "
-        "same check separately. No verdict yet; nothing was committed or applied. After Resume the "
+        "The owner paused the author while this reviewer's recorded start was being reconciled. The worker "
+        "may still observe earlier work, but cannot submit a new launch after this Pause. No verdict yet; "
+        "nothing was committed or applied. After Resume the same unchanged request rechecks its custody."
+        if not fresh and not armed and not custody.get("delegated_run_id") else
+        "The owner paused the author after the launch handoff: the same check stays in "
+        "review custody. No verdict yet; nothing was committed or applied. After Resume the "
         "same unchanged request rejoins this attempt in this process; nothing is sent again automatically.")
     actor = error_actor(slot, message, entry.operation_id, "pending_dispatch" if preparing or unsent else "in_flight")
     actor.late_result_pending = True
@@ -341,7 +425,7 @@ def detached_actor(slot: Any, entry: Any, error_actor: Callable[..., Any], *, us
         usage["owner_pause_detached"] = True
     if preparing:
         usage["owner_pause_preparing"] = True
-    usage.update(pending_custody_facts(entry.retry_state))  # its exact ids and its start's recorded gap
+    usage.update(custody)  # its exact ids and its start's recorded gap
     actor.usage = usage
     stamp_review_controller(actor, entry)
     if usage_ctx is not None:
@@ -412,15 +496,15 @@ def local_panel_seats(task_id: str) -> Tuple[set, set]:
     """This process's open panels of ``task_id``: ``(live seats, seats waiting for model
     access)``, each ``(owner_id, slot_id)`` as their wait rows name it. A settled seat is
     not live, whatever its panel's roster says."""
-    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK
+    from ouroboros.review_custody import _ACTIVE, _ACTIVE_LOCK, worker_custodian
 
     with _LOCK:
         operations = {id(op): op for op in _LIVE.values() if op.task_id == str(task_id) and not op.closed}
     with _ACTIVE_LOCK:
-        entries = list(_ACTIVE.values())
-    live = {(operations[id(entry.operation)].owner_id, str(getattr(entry.assignment[1], "slot_id", "") or ""))
-            for entry in entries if id(entry.operation) in operations and entry.assignment and not entry.event.is_set()}
-    waiting = {(op.owner_id, slot) for op in operations.values() for slot in op.wait.waiting_slots()}
+        live = {(operations[key].owner_id, str(getattr(entry.assignment[1], "slot_id", "") or ""))
+                for entry in _ACTIVE.values() if (key := id(worker_custodian(entry))) in operations
+                and entry.assignment and not entry.event.is_set()}
+    waiting = {(op.owner_id, slot) for op in operations.values() if op.wait is not None for slot in op.wait.waiting_slots()}
     return live, waiting
 
 
