@@ -432,16 +432,16 @@ function focusSnapshot(host, doc) {
     return {
         rowId: row?.dataset?.subagentRow || '', field: active.matches?.('[data-source-picker]') ? 'route' : active.dataset?.subagentField || '',
         summary: active.tagName === 'SUMMARY' ? disclosureKind(active.parentElement) : '',
-        action: ['data-subagent-remove', 'data-subagent-duplicate', 'data-editor-discard'].find(key => active.hasAttribute?.(key)),
+        action: ['data-subagent-remove', 'data-subagent-duplicate', 'data-editor-discard', 'data-editor-save'].find(key => active.hasAttribute?.(key)),
         start: typeof active.selectionStart === 'number' ? active.selectionStart : null, end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
     };
 }
 
 function restoreFocus(host, saved) {
-    if (!saved) return;
     const row = host.querySelector?.(`[data-subagent-row="${saved.rowId}"]`);
-    const field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
-        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : row?.querySelector?.(`[${saved.action || 'data-editor-save'}]`);
+    let field = saved.field ? row?.querySelector?.(`[data-subagent-field="${saved.field}"]`)
+        : saved.summary ? row?.querySelector?.(`[${DISCLOSURES[saved.summary]}] > summary`) : saved.action && row?.querySelector?.(`[${saved.action}]`);
+    if (saved.action === 'data-editor-discard' && field?.hidden) field = row.querySelector('[data-editor-save]');
     if (field?.focus) field.focus({ preventScroll: true });
     if (saved.start !== null && field?.setSelectionRange) field.setSelectionRange(saved.start, saved.end);
 }
@@ -1222,7 +1222,7 @@ export function createAvailableSubagentsEditor({
         const disposeModels = bindModelChoosers(container), disposeSources = bindSourcePickers(container);
         disposeChoosers = () => { disposeModels(); disposeSources(); };
         bindFullHints(container);
-        restoreFocus(container, focused);
+        if (focused) restoreFocus(container, focused);
         renderValidation();
         setResult(container.querySelector('[data-entry-result], [data-editor-result]'), state.result || {});
         const added = listView && reveal ? items.find((row) => row.subagent_id === reveal) : null;

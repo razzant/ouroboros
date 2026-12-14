@@ -382,6 +382,17 @@ def test_ui_smoke_agents_remove_asks_first_and_hands_the_caret_on(direct_server_
 
                     page.route("**/api/settings", hold_read, times=1)
                 editor = open_entry(page, agent_id)
+                if agent_id == "claude_builder":
+                    # Discard vanishes after the read. The adjacent Save takes its place in the tab order.
+                    description = editor.locator('[data-subagent-field="recommended_use"]')
+                    original = description.input_value()
+                    description.fill("Unsaved change")
+                    discard = editor.locator("[data-editor-discard]")
+                    discard.focus()
+                    page.keyboard.press("Enter")
+                    expect(description).to_have_value(original)
+                    expect(discard).to_be_hidden()
+                    expect(editor.locator("[data-editor-save]")).to_be_focused()
                 button = editor.locator("[data-editor-remove]")
                 button.focus()
                 if agent_id == "api_scout":
