@@ -27,7 +27,7 @@ import {
 import { assertWidgetsList, requestWidgetListPayload, widgetCardSignature, widgetKey, widgetListRequests } from './widget_list.js';
 import { boardFrameGeometry } from './widget_module.js';
 import { sortTabsByWidgetOrder } from './widget_reorder.js';
-import { forgetWidgetSessionState, mountTabInto } from './widgets.js';
+import { forgetWidgetSessionState, frameFitAfter, frameRequest, mountTabInto } from './widgets.js';
 
 export const COSTS_PAGE = 'costs';
 // A widget that waits for Start rests as its icon and title, not as tall as a frame it is not running.
@@ -83,7 +83,7 @@ async function readPlacements(client, controller) {
  */
 export function mountCostsWidgets(host, { ws = null, client = apiClient, holds = getHolds(), openWidgets = openSkillWidgets,
     mountTab = mountWidgetTab } = {}) {
-    const records = new Map();  // key -> {key, tab, node, signature, dispose, starting, visit, attempt, controller, natural, held, retired}
+    const records = new Map();  // key -> {key, tab, node, signature, dispose, starting, visit, attempt, controller, fit, retired}
     const stopping = new Map();  // key -> the settle of an ordered stop: the next frame of that key waits for it
     const mounting = new Map();  // key -> the start under way: the next start of that key begins once it ended (and stopped)
     const requests = widgetListRequests();
@@ -100,16 +100,19 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
     const live = (record, at = visit) => shown && !destroyed && at === visit && records.get(record.key) === record;
     const startsOnShow = (tab) => widgetStartsOnShow(tab, prefs, holds, stopKey(tab));
 
-    // A framed widget's frame here: as tall as its content under the author's ceiling (a fixed one as declared),
-    // measured anew in each document and remembered for this page session, so a return stands at the last height while
-    // its frame comes back. Its faults are reported as Costs', not the board's.
-    const geometry = (record) => boardFrameGeometry(record.tab.render, { natural: record.natural });
+    // A framed widget's frame here: as tall as its content under the author's ceiling (a fixed one as declared). Its card
+    // keeps what the frame's reports said for this page session, apart from the board's and as the board keeps it
+    // (widgets.js `frameFitAfter`), so a return stands at the last height while its frame comes back and its next
+    // document starts from there. Its faults are reported as Costs', not the board's.
+    const geometry = (record) => boardFrameGeometry(record.tab.render, { natural: record.fit?.natural || 0 });
     const framePolicy = (record, starting) => ({
         where: COSTS_PAGE,
         starting,
         geometry: () => geometry(record),
-        held: () => record.held,
-        measured(natural, held = 0) { record.natural = natural; record.held = held; },
+        asked: () => frameRequest(record.fit),
+        measured(natural, held = 0, at = 0, echoed = 0) {
+            record.fit = frameFitAfter(record.fit, { natural, held, at, echoed });
+        },
         attach: () => () => {},
     });
 
@@ -242,7 +245,7 @@ export function mountCostsWidgets(host, { ws = null, client = apiClient, holds =
         const node = template.content.firstElementChild;
         if (after) after.after(node); else host.append(node);
         return { key: widgetKey(tab), tab, node, signature: widgetCardSignature(tab), dispose: null, starting: null, visit: 0,
-            attempt: null, controller: null, natural: 0, held: 0, retired: false };
+            attempt: null, controller: null, fit: null, retired: false };
     }
 
     // While no card holds a frame, a stop or a start (a return, before any start), the cards also take the owner's
