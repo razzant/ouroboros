@@ -59,6 +59,18 @@ export function mapTree(list, rootName = 'Root') {
 /** The team whose fork is read for `sel`: its own when it leads one, else its parent's. */
 export const teamOwner = (T, sel) => (T.kids(sel.id).length ? sel : T.up(sel) || T.root);
 
+const frontWeight = (T, n, chosen) => (n.id === chosen ? 1000 : 0) + (n.view?.hue === 'owner' ? 100 : 0)
+    + T.busy(n.id) * 10 + (T.kids(n.id).length ? 5 : 0);
+
+/** Did any priority or position that decides the fork's four places change during a live update? */
+export function frontChanged(before, T, owner, chosen) {
+    const group = T.kids(owner);
+    if (!before || group.length <= ROWS) return false;
+    const prev = before.kids(owner);
+    return group.length !== prev.length || group.some((n, i) => n.id !== prev[i].id
+        || frontWeight(T, n, chosen) !== frontWeight(before, prev[i], chosen));
+}
+
 /** Which of `group` stand as rows: all that fit; else the chosen member, the owner's move, busy branches and leads
  *  first, each kept in the team's own order. `held`, the ids the fork drew last time: while they still stand they keep
  *  their places and only a free slot (a member gone, a team growing into room) takes the next by that order, so nothing
@@ -66,17 +78,18 @@ export const teamOwner = (T, sel) => (T.kids(sel.id).length ? sel : T.up(sel) ||
 export function front(T, group, chosen = '', held = null, count = ROWS) {
     if (group.length <= count) return group;
     const at = new Map(group.map((n, i) => [n.id, i]));
-    const weight = (n) => (n.id === chosen ? 1000 : 0) + (n.view?.hue === 'owner' ? 100 : 0) + T.busy(n.id) * 10
-        + (T.kids(n.id).length ? 5 : 0);
+    const weight = (n) => frontWeight(T, n, chosen);
     const keep = new Set((held || []).filter((id) => at.has(id)).slice(0, count));
     if (chosen && at.has(chosen) && !keep.has(chosen)) {
         // The chosen member always stands: it takes the slot of the quietest one kept.
         if (keep.size >= count) keep.delete([...keep].sort((a, b) => weight(T.by.get(a)) - weight(T.by.get(b)) || at.get(b) - at.get(a))[0]);
         keep.add(chosen);
     }
-    for (const n of [...group].sort((a, b) => weight(b) - weight(a) || at.get(a.id) - at.get(b.id))) {
-        if (keep.size >= count) break;
-        keep.add(n.id);
+    if (keep.size < count) {
+        for (const n of [...group].sort((a, b) => weight(b) - weight(a) || at.get(a.id) - at.get(b.id))) {
+            if (keep.size >= count) break;
+            keep.add(n.id);
+        }
     }
     return group.filter((n) => keep.has(n.id));
 }

@@ -371,7 +371,8 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
     over = bool(facts["map"] and facts["map"]["state"] in ("fork", "team") and not facts["beside"] and facts["modelBox"]
                 and facts["buttons"] and facts["buttons"][0]["name"].startswith("Team"))
     a2, band = over and _band_form(facts) == "rows", over and _band_form(facts) == "band"
-    for button in [] if band else facts["buttons"][1:] if a2 else facts["buttons"]:
+    # In a shared band a wrapping fact can be taller than a button. Check the two columns directly below.
+    for button in [] if over else facts["buttons"]:
         for part in facts["metaParts"]:
             assert part["b"] <= button["t"] + button["h"], ("a fact under a button", facts)
     for button in facts["buttons"]:
@@ -380,10 +381,14 @@ def _assert_b_root(facts, *, clock=None, reviews="", buttons=()):
         team, model, rest = facts["buttons"][0], facts["modelBox"], facts["buttons"][1:]
         assert abs((team["t"] + team["b"]) / 2 - (model["t"] + model["b"]) / 2) <= 2, ("Team off the model's row", facts)
         assert team["r"] >= facts["contentRight"] - 1 and team["l"] >= model["r"], facts
-        assert all(part["t"] >= model["b"] - 1 for part in facts["metaParts"]), facts
+        meta, parts = facts["metaBox"], facts["metaParts"]
+        assert meta and meta["t"] >= model["b"] - 1, ("telemetry off its own row", facts)
+        assert all(part["t"] >= meta["t"] and part["b"] <= meta["b"]
+                   and part["l"] >= meta["l"] and part["r"] <= meta["r"] for part in parts), ("telemetry overflow", facts)
         assert all(abs(button["t"] - rest[0]["t"]) <= 1 and button["t"] >= team["b"] - 1 for button in rest), facts
-        assert not rest or (rest[-1]["r"] >= facts["contentRight"] - 1
-                            and all(part["r"] <= rest[0]["l"] for part in facts["metaParts"])), facts
+        if rest:
+            assert rest[-1]["r"] >= facts["contentRight"] - 1 and meta["r"] <= rest[0]["l"], ("a fact under a button", facts)
+            assert abs((rest[0]["t"] + rest[0]["b"] - meta["t"] - meta["b"]) / 2) <= 1, ("commands off the telemetry row", facts)
     elif band:
         model, row, parts = facts["modelBox"], facts["buttons"], facts["metaParts"]
         assert all(abs(button["t"] - row[0]["t"]) <= 1 for button in row) and row[-1]["r"] >= facts["contentRight"] - 1, \

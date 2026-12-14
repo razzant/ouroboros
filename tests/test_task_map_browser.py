@@ -147,10 +147,11 @@ FLOOR = """() => { const f = document.querySelector('#chat-messages');
     return f.getBoundingClientRect().bottom - (parseFloat(getComputedStyle(f).scrollPaddingBottom) || 0); }"""
 # The Team list's own scroll: at its end, at its top.
 LIST = "document.querySelector('.task-map-roster:not([hidden]) > .task-map-list')"
-LIST_END = "() => { const b = " + LIST + "; return Boolean(b) && b.scrollHeight > b.clientHeight + 1 && b.scrollTop + b.clientHeight >= b.scrollHeight - 2; }"
+LIST_END = "() => { const b = " + LIST + "; return Boolean(b) && b.scrollHeight > b.clientHeight + 1 && b.scrollTop + b.clientHeight >= b.scrollHeight - 1; }"
 LIST_TOP = "() => { const b = " + LIST + "; return Boolean(b) && b.scrollTop <= 1; }"
 # What the list's jump says (Last or Top), for where its scroll stands.
-JUMP_SAYS = "w => document.querySelector('.task-map-roster:not([hidden]) [data-last]')?.textContent.trim() === w"
+JUMP_SAYS = "w => document.querySelector('.task-map-roster:not([hidden]) [data-last]:not([hidden])')?.textContent.trim() === w"
+TAB_STOPS = """() => [...(""" + LIST + """).querySelectorAll('.task-map-member[tabindex="0"]')].map(b => b.dataset.member)"""
 # Where the keyboard is: the page, the composer, a Team door, the map's Back, the fork's centre or a row by its member, a
 # card's Details by its card, the Team list's field.
 KEYS_AT = """() => { const a = document.activeElement;
@@ -160,6 +161,7 @@ KEYS_AT = """() => { const a = document.activeElement;
     if (a.matches('.task-map-hub')) return `centre ${a.dataset.hub || a.dataset.member}`;
     if (a.matches('.task-map-row, .task-map-member')) return `row ${a.dataset.member}`;
     if (a.matches('.task-map-find input')) return 'field';
+    if (a.matches('.task-map-jump')) return 'list jump';
     if (a.closest('.task-map [data-back]')) return 'Back';
     if (a.matches('[data-live-disclosure]')) return `Details ${a.closest('.chat-live-card').dataset.taskId}`;
     return a.tagName; }"""
@@ -248,6 +250,19 @@ def _whole(facts):
             assert node["meta"][-1].removeprefix("req. ") in node["label"], (member, node)
 
 
+WATCH_MAP_WRITES = """root => {
+    const writes = [], observer = new MutationObserver(records => writes.push(...records));
+    const opts = {attributes: true, childList: true, characterData: true, subtree: true};
+    observer.observe(document.querySelector(`.task-map[data-map-for="${root}"]`), opts);
+    observer.observe(document.querySelector(`[data-team="${root}"]`), opts);
+    window.readMapWrites = () => {
+        const records = [...writes, ...observer.takeRecords()];
+        observer.disconnect();
+        return records.map(r => [r.type, r.target.nodeName, r.attributeName]);
+    };
+}"""
+
+
 def test_a_clipped_team_ancestor_leaves_room_for_its_path_sign():
     playwright = _skip_without_smoke()
     state = _live("m-root")
@@ -282,7 +297,8 @@ def test_a_clipped_team_ancestor_leaves_room_for_its_path_sign():
     ("chromium", "dark", 1100, 900, False), ("webkit", "light", 390, 844, True)])
 def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine, theme, width, height, coarse):
     playwright = _skip_without_smoke()
-    state = _live("m-root")
+    later = [f"m-later-{i}" for i in range(6)]
+    state = _live("m-root", *later)
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state) as room:
         page = room["page"]
         frames = _team()
@@ -293,15 +309,28 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         door, roster = _door(page, "m-root"), page.locator('.task-map[data-map-for="m-root"] .task-map-roster')
         listed = lambda member: roster.locator(f'.task-map-member[data-member="{member}"]')  # noqa: E731
         way = lambda part: page.locator(f'.task-map[data-map-for="m-root"] .task-map-head > [data-{part}]')  # noqa: E731
+
+        def repeat_unchanged():
+            page.evaluate(WATCH_MAP_WRITES, "m-root")
+            room["emit"]([frames[-1]])  # g24, already completed
+            # Force the normal observer/render path even if chat deduplicates the replay at ingress. Its facts are unchanged.
+            page.locator('.chat-live-card[data-task-id="g24"]').evaluate(
+                "c => c.setAttribute('data-subagent', c.getAttribute('data-subagent'))")
+            _settle(page)
+            writes = page.evaluate("() => window.readMapWrites()")
+            assert not writes, writes
+
         fourth = _row(page, "m-root", "h03")
         fourth.scroll_into_view_if_needed()
         first = _map(page, "m-root")
         assert first["drawn"] == ["m-root", "h00", "h01", "h02", "h03"], first
         row = fourth.element_handle()
+        page.evaluate(WATCH_MAP_WRITES, "m-root")
         room["emit"](frames[5:] + [_done("h03", _at("22:53"))])
         # The fourth row's member now finishes: a fresh ranking would prefer another working helper.
         page.wait_for_function("() => (" + MAP + ")('m-root')?.door === 'Team, 63 subagents'")
         fourth.locator('.task-map-badge [data-hue="ok"]').wait_for(state="attached", timeout=5000)
+        assert ["attributes", "BUTTON", "aria-label"] in page.evaluate("() => window.readMapWrites()")
         facts = _map(page, "m-root")
         # The door counts the whole tree (its 38 helpers and 25 grandchildren); the fork names four of the root's own
         # team in its order, the lead whose team still works among them, its buds the first of that team.
@@ -312,6 +341,16 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         _whole(facts)
         if shot := _evidence(f"task-map/{engine}-{width}-held-fork.png"):
             page.screenshot(path=shot)
+        # A repeat away from the fork, then the same repeat with the reader back on its fourth row.
+        room["emit"]([_say(task, f"Later note {i}, about another part of the work. " * 8,
+                           _at(f"23:0{i}"), cancelable=True) for i, task in enumerate(later)])
+        page.locator(f'.chat-live-card[data-task-id="{later[-1]}"]').scroll_into_view_if_needed()
+        page.wait_for_function("() => (" + MAP + ")('m-root').map?.b <= (" + FEED + ")().t")
+        repeat_unchanged()
+        fourth.scroll_into_view_if_needed()
+        fourth.focus()
+        repeat_unchanged()
+        assert fourth.evaluate("(current, first) => current === first && current === document.activeElement", row)
 
         # The whole team by name, in the card's width: it opens at its first member, a grandchild saying the one place
         # it hangs from; Last takes it to the end and Top back again.
@@ -323,6 +362,8 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         # Its way down is its leads' words alone; style.css draws each step's › (no typed sign, #4373 item 8).
         assert listed("g00").locator(".task-map-from").text_content() == LEAD
         assert listed("g00").locator(".task-map-from > span").evaluate("s => getComputedStyle(s, '::after').content") == '" ›"'
+        _at_rest(page, "m-root")
+        repeat_unchanged()
         jump = roster.locator("[data-last]")
         press(jump)
         page.wait_for_function(LIST_END)
@@ -337,6 +378,7 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         page.wait_for_function(JUMP_SAYS, arg="Last")
         press(jump)
         page.wait_for_function(LIST_END)
+        page.wait_for_function(JUMP_SAYS, arg="Top")
         if shot := _evidence(f"task-map/{engine}-{width}-team-list.png"):
             page.screenshot(path=shot)
         # A finger in Safari leaves the keyboard where it was, where Playwright's WebKit takes it to the row: the phone
@@ -353,11 +395,25 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         press(way("back"))
         page.wait_for_function(LIST_END)
         facts = _at_rest(page, "m-root")
-        assert facts["state"] == "team" and facts["plate"] == "" and jump.text_content() == "Top", facts
-        assert page.evaluate(KEYS_AT) == "row h37"
+        assert facts["state"] == "team" and facts["plate"] == "", facts
+        end = page.evaluate("() => { const b = " + LIST + "; return [b.scrollTop, b.clientHeight, b.scrollHeight, "
+                            "(" + JUMP_SAYS + ")('Top'), (" + KEYS_AT + ")()]; }")
+        assert end[2] > end[1] + 1 and end[0] + end[1] >= end[2] - 1 and end[3:] == [True, "row h37"], end
+        assert jump.is_visible()
+        if shot := _evidence(f"task-map/{engine}-{width}-return-end.png"):
+            page.screenshot(path=shot)
+        page.wait_for_function("() => !(" + LIST + ").hasAttribute('data-scroll-below')")
+        assert page.evaluate(TAB_STOPS) == ["h37"]
+        repeat_unchanged()
 
-        # Its field finds by name, Enter picks the first found; Back gives the words and the keyboard back to it.
+        # Back keeps the Tab stop even after focus moves to Find and a live repaint arrives.
         field = roster.locator(".task-map-find input")
+        field.focus()
+        repeat_unchanged()
+        assert page.evaluate(TAB_STOPS) == ["h37"]
+        page.keyboard.press("ArrowDown")
+        assert page.evaluate(KEYS_AT) == "row h37"
+        # Find by name, Enter picks the first match; Back restores the query and the keyboard.
         press(field)
         page.keyboard.type("packet 2")
         page.wait_for_function("() => (" + MAP + ")('m-root').listed.length === 5")
@@ -384,6 +440,7 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         assert facts["door"] == "Team, 25 subagents" and facts["lead"] == LEAD and facts["sel"] == "h02", facts
         assert facts["drawn"] == ["h02", "g00", "g01", "g02", "g03"] and facts["nodes"]["h02"]["harness"], facts
         _whole(facts)
+        repeat_unchanged()  # Only a fork away from home paints the ways up.
         # Read under the map, a child keeps its identity row at every width (DESIGN §5, nested child cards).
         assert abs(facts["title"]["t"] - facts["chip"]["t"]) <= 4 and facts["title"]["r"] <= facts["head"]["r"] + 0.5, facts
         if shot := _evidence(f"task-map/{engine}-{width}-lead.png"):
@@ -414,6 +471,28 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         facts = _at_rest(page, "m-root")
         assert facts["sel"] == "m-root" and set(facts["places"].values()) == {"off"}, facts
 
+        # Leave the long list by a task reference while Top has the keyboard. An intervening short Team hides that
+        # control and resets scroll; two keyboard returns must land on the original Top, even with reduced motion.
+        page.emulate_media(reduced_motion="reduce")
+        room["emit"]([_kid("h03-tail", "h03", "m-root", "One follow-up", "running", "Checking a route.", _at("23:06"))])
+        page.wait_for_function("() => (" + MAP + ")('m-root').door === 'Team, 64 subagents'")
+        press(door)
+        jump.press("Enter")
+        page.wait_for_function(LIST_END)
+        assert page.evaluate(KEYS_AT) == "list jump"
+        assert page.evaluate("async () => (await chat.revealSource('task:h03'))?.state") == "found"
+        _plate_is(page, "m-root", "h03")
+        press(door)
+        assert _at_rest(page, "m-root")["listed"] == ["h03-tail"]
+        assert not jump.is_visible()
+        page.keyboard.press("Escape")
+        _plate_is(page, "m-root", "h03")
+        way("back").press("Enter")
+        page.wait_for_function(LIST_END)
+        page.wait_for_function(JUMP_SAYS, arg="Top")
+        assert page.evaluate(KEYS_AT) == "list jump"
+        page.wait_for_function("() => !(" + LIST + ").hasAttribute('data-scroll-below')")
+
 
 # ---- 2. The member read under the map keeps its place ----------------------------------------------------------------
 READER_A = "Count reader A"
@@ -436,9 +515,13 @@ def _read_scene():
 HEAD = """id => document.querySelector(`.chat-live-card[data-task-id="${id}"] > .chat-live-summary-button`).getBoundingClientRect().top"""
 
 
-@pytest.mark.parametrize("engine,theme,width,height,coarse", [
-    ("chromium", "light", 1100, 750, False), ("webkit", "dark", 390, 844, True)])
-def test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_a_quote(engine, theme, width, height, coarse):
+@pytest.mark.parametrize("engine,theme,width,height,coarse,reading_line", [
+    pytest.param("chromium", "light", 1100, 750, False, False, id="chromium-light-1100-750-False"),
+    pytest.param("webkit", "dark", 390, 844, True, False, id="webkit-dark-390-844-True"),
+    pytest.param("chromium", "light", 1100, 750, False, True, id="chromium-line"),
+    pytest.param("webkit", "dark", 390, 844, True, True, id="webkit-line"),
+])
+def test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_a_quote(engine, theme, width, height, coarse, reading_line):
     playwright = _skip_without_smoke()
     state = _live("r-root", *(f"r-later-{i}" for i in range(6)))
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state) as room:
@@ -456,18 +539,36 @@ def test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_
             f.scrollTop += head.getBoundingClientRect().top - f.getBoundingClientRect().top - 40; }""")
         _settle(page)
         feed, facts = page.evaluate(FEED), _map(page, "r-root")
-        assert facts["plate"] == "r-a" and facts["fork"]["t"] < feed["t"], (feed, facts)
-        fork, head = facts["fork"]["h"], page.evaluate(HEAD, "r-a")
+        head, drawn = page.evaluate(HEAD, "r-a"), facts["drawn"]
+        assert facts["plate"] == "r-a" and facts["fork"]["t"] < feed["t"] < head < page.evaluate(FLOOR), (feed, facts)
+        # The feed holds its first readable block. If that's the heading, new facts below it may move the notes.
+        # Separately read a note at the edge: its position, not the heading above, must then survive the reflow.
+        if reading_line:
+            page.evaluate(UNDER_BAR, ["r-a", "Row block 9"])
+            _settle(page)
+            lines = page.evaluate(LINES, "r-a")
+            report_line = next((k for k in lines if k.startswith("Row block 9")), None)
+            assert report_line and page.evaluate(HEAD, "r-a") < feed["t"], lines
 
-        # A ends: its card and its row say so where they stand; the map, the pick and the reading row stay.
+        def assert_reader():
+            if reading_line:
+                current = page.evaluate(LINES, "r-a")
+                assert report_line in current and abs(current[report_line] - lines[report_line]) <= 1, (lines, current)
+            else:
+                assert abs(page.evaluate(HEAD, "r-a") - head) <= 1
+
+        # A ends: dropping the status word can unwrap a line. The same members stay and the reader's line holds.
         room["emit"]([_kid("r-a", "r-root", "r-root", READER_A, "completed", "All blocks match.", _at("22:45"),
                            model="kimi-k3.1", status="completed", result="All ten blocks match the ledger."),
                       _done("r-a", _at("22:45"), tool_calls=12, duration_sec=240, **_cost(1.07))])
         page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"r-a\"]').dataset.finished === '1'")
+        _row(page, "r-root", "r-a").locator('.task-map-badge [data-hue="ok"]').wait_for(state="attached")
         _settle(page)
         facts = _map(page, "r-root")
-        assert facts["plate"] == "r-a" and facts["plateExpanded"] and facts["fork"]["h"] == fork, facts
-        assert abs(page.evaluate(HEAD, "r-a") - head) <= 6
+        assert facts["plate"] == "r-a" and facts["plateExpanded"] and facts["drawn"] == drawn, facts
+        assert facts["nodes"]["r-a"]["meta"] == ["kimi-k3.1"], facts["nodes"]["r-a"]
+        assert_reader()
+        ended_fork = facts["fork"]["h"]
 
         # Three helpers arrive in the background: the door counts them, the fork keeps the member read and takes one into
         # its free row above the reader, whose line stays where it is.
@@ -477,7 +578,8 @@ def test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_
         _settle(page)
         facts = _map(page, "r-root")
         assert "r-a" in facts["drawn"] and len(facts["drawn"]) == 5 and facts["plate"] == "r-a", facts
-        assert abs(page.evaluate(HEAD, "r-a") - head) <= 6
+        assert facts["fork"]["h"] > ended_fork, facts
+        assert_reader()
 
         # An ordinary Reply quotes A; the reader then reads B; pressing the quote brings A back under the map.
         a.locator(":scope > .chat-live-summary-button [data-live-title]").click(button="right")
@@ -1949,9 +2051,10 @@ def test_a_late_parent_keeps_the_focused_centres_member_for_the_next_enter(selec
             assert received_fork == source_fork
 
 
-@pytest.mark.parametrize("later_pick,away", [(False, False), (True, False), (False, True)],
-                         ids=["only-pick", "returned-after-other-pick", "scrolled-away-from-keyboard"])
-def test_a_late_parent_carries_the_coordinators_open_team_list_its_words_and_keyboard(later_pick, away):
+@pytest.mark.parametrize("later_pick,away,jump", [(False, False, False), (True, False, False), (False, True, False),
+                                               (False, False, True)],
+                         ids=["only-pick", "returned-after-other-pick", "scrolled-away-from-keyboard", "jump-focused"])
+def test_a_late_parent_carries_the_coordinators_open_team_list_its_words_and_keyboard(later_pick, away, jump):
     """The coordinator's own Team list (every helper under it, each with its way down) stands open when its lineage
     arrives, its words finding one of its eight helpers and that helper's own helper, the keyboard on the nested one's
     row: the map that takes the coordinator in opens its whole tree, which holds them now, with the same words, the same
@@ -1962,7 +2065,7 @@ def test_a_late_parent_carries_the_coordinators_open_team_list_its_words_and_key
     playwright = _skip_without_smoke()
     state = _live("p-root")
     crew = [_kid(f"p-h{i}", "p-lead", "p-root", f"Helper {i}", "running", "Checking its part.", _at(f"22:22:{i * 3:02d}"),
-                 model="glm-5.3") for i in range(14 if away else 8)]
+                 model="glm-5.3") for i in range(14 if away or jump else 8)]
     crew.append(_kid("p-h6c", "p-h6", "p-root", "Helper 6 checker", "running", "Checking its part again.", _at("22:22:40"),
                      model="glm-5.3"))
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
@@ -1982,7 +2085,11 @@ def test_a_late_parent_carries_the_coordinators_open_team_list_its_words_and_key
             _plate_is(page, "p-root", "q-lead")
         roster = page.locator('.task-map[data-map-for="p-lead"] .task-map-roster')
         field = roster.get_by_role("searchbox")
-        if away:
+        if jump:
+            roster.locator("[data-last]").press("Enter")
+            page.wait_for_function(JUMP_SAYS, arg="Top")
+            assert page.evaluate(KEYS_AT) == "list jump"
+        elif away:
             field.focus()
             page.keyboard.press("ArrowDown")
             assert roster.locator('[data-member="p-h0"]').evaluate("b => b.matches(':focus-visible')")
@@ -1999,6 +2106,15 @@ def test_a_late_parent_carries_the_coordinators_open_team_list_its_words_and_key
         page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"p-lead\"]')"
                                ".parentElement.dataset.subagentsFor === 'p-root'")
         facts = _landed(page, "p-root")
+        if jump:
+            received = page.locator('.task-map[data-map-for="p-root"] .task-map-roster [data-last]')
+            assert facts["list"] and facts["listed"][0] == "p-lead", facts
+            assert received.is_visible() and received.evaluate("b => b === document.activeElement"), page.evaluate(KEYS_AT)
+            # New ancestry can change row heights. The name agrees with the end actually reached in the receiving list.
+            page.wait_for_function("() => (" + LIST + ").hasAttribute('data-scroll-below') === "
+                                   "(" + LIST + ").scrollHeight - (" + LIST + ").clientHeight - (" + LIST + ").scrollTop > 1")
+            assert page.evaluate(JUMP_SAYS, "Top" if page.evaluate(LIST_END) else "Last")
+            return
         if away:
             assert facts["list"] and facts["listed"][0] == "p-lead", facts
             moved = page.evaluate(ROW_AT, "p-h6")
@@ -2989,10 +3105,10 @@ def _grand(first, last):
 
 
 def test_the_team_list_keeps_its_readers_member_and_keyboard_through_arrivals_endings_and_back():
-    """With motion reduced (a gesture lands at once): the member at the list's top edge stays where it stands while
-    helpers join a lead above it, and Back gives the list back at that member, the keyboard on the row it was picked
-    from, though more joined above meanwhile. Keys that confirm or dismiss an input method's composition stay the
-    field's. The row the keyboard is on stays focused while a match before it ends and leaves the found rows. Near the
+    """The member at the list's top edge stays where it stands while helpers join a lead above it. An animated Back
+    returns the keyboard to its visible row through further batches, until the reader scrolls elsewhere. Keys that
+    confirm or dismiss an input method's composition stay the field's. A focused row stays focused while a match
+    before it ends and leaves the found rows. Near the
     list's end, matches above the member read that end in one live frame leave it where it stood, though the browser cut
     the scroll to the shorter list's end. A row whose own member ends leaves with it, the keyboard on the next match."""
     playwright = _skip_without_smoke()
@@ -3023,10 +3139,71 @@ def test_the_team_list_keeps_its_readers_member_and_keyboard_through_arrivals_en
         _at_rest(page, "m-root")
         assert abs(page.evaluate(ROW_AT, "h20") - at) <= 1 and page.evaluate(KEYS_AT) == "row h20"
 
+        # At Back the visible keyboard row is the bookmark. Later arrivals must keep it even after the browser
+        # reports the restoration's own scroll. Hold the actual transition so the first batch lands during it.
+        roster.get_by_role("searchbox").press("ArrowDown")
+        member = roster.locator('.task-map-member[data-member="h03"]')
+        team_list = roster.locator(".task-map-list")
+        member.focus()
+        member.evaluate("""row => {
+            const list = row.parentElement;
+            list.scrollTop += row.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom + 2.5;
+        }""")
+        _settle(page)
+        before = page.evaluate(ROW_AT, "h03")
+        scroll_before = team_list.evaluate("list => list.scrollTop")
+        assert member.evaluate("b => b.matches(':focus-visible')") and before > 0
+        assert page.evaluate(JUMP_SAYS, "Last") and not page.evaluate(LIST_TOP)
+        page.keyboard.press("Enter")
+        _plate_is(page, "m-root", "h03")
+        room["emit"](_grand(32, 33))
+        page.wait_for_function("() => (" + MAP + ")('m-root').door === 'Team, 71 subagents'")
+
+        page.emulate_media(reduced_motion="no-preference")
+        team_list.evaluate("""(list, before) => {
+            window.teamBackScrolled = false;
+            const returned = event => {
+                if (!event.isTrusted || list.scrollTop <= before + 1) return;
+                list.removeEventListener('scroll', returned);
+                window.teamBackScrolled = true;
+            };
+            list.addEventListener('scroll', returned);
+        }""", scroll_before)
+        page.evaluate(HOLD_NEXT, ["m-root", "click"])
+        page.locator('.task-map[data-map-for="m-root"] .task-map-head > [data-back]').press("Enter")
+        page.wait_for_function("() => window.teamBackScrolled")
+        assert abs(page.evaluate(ROW_AT, "h03") - before) <= 1
+        counted = "n => (" + MAP + ")('m-root').listed.length === n"
+        page.evaluate(AT_ONCE, _grand(33, 36))
+        page.wait_for_function(counted, arg=74)
+        assert page.evaluate(RESUME) > 0
+        _at_rest(page, "m-root")
+
+        page.evaluate(AT_ONCE, _grand(36, 38))
+        page.wait_for_function(counted, arg=76)
+        _settle(page)
+        assert page.evaluate(KEYS_AT) == "row h03" and page.evaluate(TAB_STOPS) == ["h03"]
+        after = page.evaluate(ROW_AT, "h03")
+        assert 0 < after < team_list.evaluate("list => list.clientHeight") and abs(after - before) <= 1, (before, after)
+        assert page.evaluate(JUMP_SAYS, "Last")
+        if shot := _evidence("task-map/return-mid.png"):
+            page.screenshot(path=shot)
+
+        # Moving the list without moving focus gives it a new reading anchor.
+        page.evaluate(TO_EDGE, ["h20", 12])
+        _settle(page)
+        manual = page.evaluate(ROW_AT, "h20")
+        assert abs(manual - 12) <= 1
+        page.evaluate(AT_ONCE, _grand(38, 39))
+        page.wait_for_function(counted, arg=77)
+        _settle(page)
+        assert abs(page.evaluate(ROW_AT, "h20") - manual) <= 1 and page.evaluate(KEYS_AT) == "row h03"
+        page.emulate_media(reduced_motion="reduce")
+
         field = roster.locator(".task-map-find input")
         field.click()
         page.keyboard.type("unconfirmed")   # the working helpers, whose runs no census row confirms here
-        page.wait_for_function("() => (" + MAP + ")('m-root').listed.length < 70")
+        page.wait_for_function("() => (" + MAP + ")('m-root').listed.length < 77")
         assert _map(page, "m-root")["listed"][:2] == ["h00", "h01"]
         for key in ("Enter", "Escape", "ArrowDown"):
             page.evaluate(COMPOSING, key)

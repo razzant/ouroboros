@@ -18,13 +18,15 @@ import { SHELL_ICONS, doorSignHtml, fluentIcon } from './page_icons.js';
 import { renderBackControl } from './page_header.js';
 import { isCoarsePointer } from './layout.js';
 import { reducedMotion } from './motion.js';
-import { bindScrollFade, restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
+import { measure } from './layout_batch.js';
+import { bindScrollFade, measureEdges, restoreFocusWithoutReveal, revealPastFade } from './scroll_fade.js';
 import { fmt, tr } from './i18n.js';
 import { escapeHtmlText } from './utils.js';
 
 const FIND_FROM = 5;   // a list this long has its field (and its Last)
 const BRANCH = fluentIcon('branch-fork', 14);
 const say = (el, attr, text) => { if (el.getAttribute(attr) !== text) el.setAttribute(attr, text); };
+const setHidden = (el, hidden) => { if (el.hidden !== hidden) el.hidden = hidden; };
 
 /** `act(kind, value, el)`: the reader's move the map answers — 'pick' a member id, 'back', 'all' — and the control it left
  *  from, where the way back returns the keyboard; `reveal(row)` brings a row the keyboard walked to up into the feed's view. */
@@ -47,11 +49,25 @@ export function createRoster({ act, reveal = () => {} }) {
     // What it shows; whether its list stands at its end; where its reader reads (`place`: the list's scroll and, once
     // scrolled, the member at its top edge and how far below that edge it starts), which `due` gives back at the next
     // settle whatever the scroll stands at (an opening, a way back).
-    let S = null, end = false, place = null, due = false;
+    let S = null, end = false, place = null, due = false, stop = null;
     const unfade = bindScrollFade(P.list);   // its edges fade where more rows wait (ui.css .scroll-fade-y)
     // Last or Top says where the list's own scroll stands, however it got there (a finger, a wheel, the jump, a way back).
-    const atEnd = (st = P.list.scrollTop) => { const h = P.list.scrollHeight, c = P.list.clientHeight; return h > c + 1 && st > 0 && st + c >= h - 2; };
+    const scrollMax = () => Math.max(0, P.list.scrollHeight - P.list.clientHeight);
+    const atEnd = (edge) => edge.scrolls && !edge.end;
     const said = (now) => { if (now !== end) { end = now; words(); } };
+    const jumpVisible = (edge) => setHidden(P.jump, !edge.scrolls || P.find.hidden);
+    function syncJump(edge = measureEdges(P.list)) {
+        jumpVisible(edge);
+        said(atEnd(edge));
+    }
+    function tabTo(row) {
+        if (stop === row) return;
+        if (stop) stop.tabIndex = -1;
+        stop = row;
+        if (stop) stop.tabIndex = 0;
+    }
+    const onFocus = (e) => { if (e.target.parentElement === P.list) tabTo(e.target); };
+    P.list.addEventListener('focusin', onFocus);
     // The member at the list's top edge (its rows stand in one column, so halving finds it in a few reads).
     function placeNow(px = P.list.scrollTop) {
         const kids = P.list.children;
@@ -61,12 +77,22 @@ export function createRoster({ act, reveal = () => {} }) {
         while (lo < hi) { const mid = (lo + hi) >> 1; if (kids[mid].getBoundingClientRect().bottom > edge) hi = mid; else lo = mid + 1; }
         return { px, id: kids[lo].dataset.member, off: kids[lo].getBoundingClientRect().top - edge };
     }
+    // A keyboard pick from a row in view returns to that row. A keyboard the reader scrolled away from does not
+    // become the scroll anchor: keep the passage and restore its focus independently.
+    function bookmark(from) {
+        if (from === document.activeElement && from?.parentElement === P.list && from.matches?.(':focus-visible')) {
+            const box = P.list.getBoundingClientRect(), row = from.getBoundingClientRect();
+            if (row.bottom > box.top && row.top < box.bottom) {
+                return { px: P.list.scrollTop, id: from.dataset.member, off: row.top - box.top };
+            }
+        }
+        return placeNow();
+    }
     // The scroll that keeps the reader's member where it stood (read once a paint is laid out): its row moved by what
     // came, went or grew above it; the scroll kept where that member is gone; none where the reader moved meanwhile. A
     // scroll the browser cut to the end of a list grown shorter than it (rows gone above) is no move of the reader's.
-    function aim() {
+    function aim(st, max) {
         if (!place) return null;
-        const st = P.list.scrollTop, max = Math.max(0, P.list.scrollHeight - P.list.clientHeight);
         const cut = place.px > max + 1 && Math.abs(st - max) < 1;
         if (!due && !cut && Math.abs(st - place.px) >= 1) { place = placeNow(); return null; }
         const row = place.id ? rows.get(place.id) : null;
@@ -77,13 +103,17 @@ export function createRoster({ act, reveal = () => {} }) {
         }
         return Math.max(0, Math.min(max, st + row.getBoundingClientRect().top - P.list.getBoundingClientRect().top - place.off));
     }
-    const onScroll = () => { if (!due) place = placeNow(); said(atEnd()); };
+    const onScroll = () => {
+        if (!S || el.hidden) return;
+        const st = P.list.scrollTop;
+        // settle() records the actual offset, including rounding. Keep its anchor until the reader moves the list.
+        if (!due && st !== place?.px) place = placeNow(st);
+        syncJump();
+    };
     P.list.addEventListener('scroll', onScroll, { passive: true });
     // Its height follows the window (style.css): a quiet list that comes to overflow, or stops, says Last or Top as it does.
     const sized = globalThis.ResizeObserver ? new ResizeObserver(() => {
-        if (!S || el.hidden) return;
-        P.jump.hidden = P.list.scrollHeight <= P.list.clientHeight + 1 || P.find.hidden;
-        said(atEnd());
+        if (S && !el.hidden) syncJump();
     }) : null;
     sized?.observe(P.list);
 
@@ -113,15 +143,15 @@ export function createRoster({ act, reveal = () => {} }) {
         // The root's own team is named by its card right above; a lead's team, or an earlier episode's, by its owner.
         const name = root ? (S.bare ? '' : T.root.title || T.root.name) : lead.name;
         if (P.owner.textContent !== name) P.owner.textContent = name;
-        P.owner.hidden = !name;
+        setHidden(P.owner, !name);
         const total = fmt(members.length === 1 ? '{n} subagent' : '{n} subagents', { n: members.length });
         if (P.total.textContent !== total) P.total.textContent = total;
         const states = teamCounts(members).map((c) => `<span class="task-map-state">${statusMarkHtml('', c.view)}<span>${escapeHtmlText(c.words)}</span></span>`).join('');
         if (P.states.dataset.sig !== states) { P.states.innerHTML = states; P.states.dataset.sig = states; }
-        P.all.hidden = root;
+        setHidden(P.all, root);
         if (!root) { const all = fmt('All {n}', { n: T.nodes.length - 1 }); if (P.all.textContent !== all) P.all.textContent = all; }
         // Its field stays while it holds words or the keyboard, so no query it hides filters the list (on Back too).
-        P.find.hidden = members.length < FIND_FROM && !P.input.value && !P.find.contains(document.activeElement);
+        setHidden(P.find, members.length < FIND_FROM && !P.input.value && !P.find.contains(document.activeElement));
         // A background handoff keeps the reading place. Use the nearest surviving row before removal, or the first
         // new match once mounted. Only an empty result sends the keyboard to Find or Back.
         const items = found.map((r) => ({ id: r.n.id, r })), ids = new Set(items.map((i) => i.id));
@@ -140,10 +170,11 @@ export function createRoster({ act, reveal = () => {} }) {
         rows.clear();
         for (const b of P.list.children) rows.set(b.dataset.member, b);
         if (lostAll || (lost && !next)) restoreFocusWithoutReveal(P.list.firstElementChild || (P.find.hidden ? P.back : P.input));
-        // One row is the list's tab stop: the one the keyboard is on, else the one read, else the first.
-        const on = document.activeElement, stop = (on?.parentElement === P.list ? on : null) || rows.get(sel) || rows.get(found[0]?.n.id);
-        for (const b of rows.values()) { const t = b === stop ? 0 : -1; if (b.tabIndex !== t) b.tabIndex = t; }
-        P.none.hidden = found.length > 0;
+        // Keep a surviving Tab stop even while the keyboard is in Find or elsewhere.
+        const on = document.activeElement;
+        tabTo((on?.parentElement === P.list ? on : null) || (stop?.parentElement === P.list ? stop : null)
+            || rows.get(sel) || P.list.firstElementChild || null);
+        setHidden(P.none, found.length > 0);
     }
     function made({ id }) {
         const b = document.createElement('button');
@@ -171,7 +202,7 @@ export function createRoster({ act, reveal = () => {} }) {
         if (!same) { for (const b of rows.values()) b.remove(); rows.clear(); }
         if (P.input.value !== query) P.input.value = query;
         place = at && typeof at === 'object' ? { ...at } : { px: Number(at) || 0 };
-        due = true; end = false;
+        due = true;
         words(); fill();
         el.hidden = false;
     }
@@ -185,21 +216,32 @@ export function createRoster({ act, reveal = () => {} }) {
     /** After a paint, in the measure's apply (`lie` its extent): the list's own scroll where its reader reads, Last where
      *  the list overflows, Top where that scroll stands at its end. */
     function settle(lie) {
-        if (el.hidden) return;
-        if (lie?.to != null && place) {
-            if (Math.abs(P.list.scrollTop - lie.to) >= 1) P.list.scrollTop = lie.to;
-            place.px = lie.to;
-        }
+        if (el.hidden || !lie) return;
+        const { st, edge, to } = lie, kept = place, restoring = due;
+        // The map resolves its landing in this round. The jump must already be focusable; its word can wait for readback.
+        jumpVisible(edge);
         due = false;
-        if (lie) said(lie.end);
-        P.jump.hidden = !lie?.over || !S || P.find.hidden;
+        if (to != null && kept) {
+            if (st !== to && (restoring || Math.abs(st - to) >= 1)) {
+                P.list.scrollTop = to;
+                // A bounded or rounded offset can differ from the request. Name the end the reader actually reached.
+                measure(() => ({ actual: P.list.scrollTop, edge: measureEdges(P.list) }), ({ actual, edge }) => {
+                    if (el.hidden || place !== kept) return;
+                    kept.px = actual;
+                    syncJump(edge);
+                });
+                return;
+            }
+            kept.px = st;
+        }
+        said(atEnd(edge));
     }
 
     // ---- the reader's moves ------------------------------------------------------------------------------------------
     const items = () => [...P.list.children];
     function walk(to) {
         if (!to) return;
-        for (const b of rows.values()) b.tabIndex = b === to ? 0 : -1;
+        tabTo(to);
         revealPastFade(P.list, to);
         try { to.focus({ preventScroll: true }); } catch { /* focus is a courtesy */ }
         reveal(to);
@@ -210,7 +252,7 @@ export function createRoster({ act, reveal = () => {} }) {
         if (t.closest?.('[data-all]')) { act('all', '', t.closest('[data-all]')); return; }
         if (t.closest?.('[data-last]')) {
             // It says the new end once the list stands there (onScroll), not while it travels.
-            const list = P.list, to = atEnd() ? 0 : list.scrollHeight - list.clientHeight;
+            const list = P.list, to = atEnd(measureEdges(list)) ? 0 : scrollMax();
             try { list.scrollTo({ top: to, behavior: reducedMotion() ? 'auto' : 'smooth' }); } catch { list.scrollTop = to; }
             return;
         }
@@ -219,10 +261,10 @@ export function createRoster({ act, reveal = () => {} }) {
     });
     P.input.addEventListener('input', () => {
         if (!S) return;
-        said(false); fill();
+        fill();
         P.list.scrollTop = 0;
         place = { px: 0 }; due = false;
-        P.jump.hidden = P.list.scrollHeight <= P.list.clientHeight + 1 || P.find.hidden;
+        syncJump();
     });
     el.addEventListener('keydown', (e) => {
         if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode === 229) return;
@@ -234,7 +276,7 @@ export function createRoster({ act, reveal = () => {} }) {
             return;
         }
         if (inField && e.key === 'Enter') { e.preventDefault(); if (list[0]) act('pick', list[0].dataset.member, P.input); return; }
-        if (inField && e.key === 'ArrowDown') { e.preventDefault(); walk(list.find((b) => b.tabIndex === 0) || list[0]); return; }
+        if (inField && e.key === 'ArrowDown') { e.preventDefault(); walk(stop || list[0]); return; }
         const b = e.target.closest?.('.task-map-member');
         if (!b) return;
         const i = list.indexOf(b), to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: list.length - 1 }[e.key];
@@ -246,15 +288,14 @@ export function createRoster({ act, reveal = () => {} }) {
 
     return {
         el, show, update, hide, settle,
-        /** How the list lies (read in the measure, before its settle): whether its rows overflow its height, the scroll
-         *  it gives back (`to`, where its reader reads) and whether that stands at their end. */
+        /** The measured offset and limit, and the offset that restores the reader's place. */
         extent() {
             if (el.hidden) return null;
-            const to = aim();
-            return { over: P.list.scrollHeight > P.list.clientHeight + 1, end: atEnd(to ?? P.list.scrollTop), to };
+            const st = P.list.scrollTop, max = scrollMax();
+            return { st, edge: measureEdges(P.list), to: aim(st, max) };
         },
         /** What the reader left here: the field's words and where they read in the list, kept for the way back. */
-        state: () => ({ query: P.input.value, at: el.hidden ? { px: 0 } : placeNow() }),
+        state: (from = document.activeElement) => ({ query: P.input.value, at: el.hidden ? { px: 0 } : bookmark(from) }),
         /** A shown control by the map's focus keys: `r:<id>` a row, `back`, `all`, `last`, `find`. */
         control(key) {
             const target = key?.startsWith('r:') ? rows.get(key.slice(2)) : { back: P.back, all: P.all, last: P.jump, find: P.input }[key];
@@ -274,8 +315,9 @@ export function createRoster({ act, reveal = () => {} }) {
         /** The map lets it go: its rows and its edges' observers with it. */
         dispose() {
             unfade(); sized?.disconnect(); P.list.removeEventListener('scroll', onScroll);
+            P.list.removeEventListener('focusin', onFocus);
             for (const b of rows.values()) b.remove();
-            rows.clear(); S = null; place = null;
+            rows.clear(); S = null; place = null; stop = null;
         },
     };
 }
