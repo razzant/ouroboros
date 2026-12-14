@@ -434,7 +434,9 @@ def test_maintenance_rebuild_defers_until_the_publication_blocker_moves(root, mo
         monkeypatch.setattr(packs, "list_sidecars", counted)
         monkeypatch.setattr(packs, "replace_atomic", publish)
         result = maintenance.run(root)
-        assert result["jobs"][JOB] == {"state": "done", "items": 0}
+        lock_fact = {"lock": packs.INDEX_LOCK_NAME, "reason": "contention"} if failure == "lock" else {}
+        assert result["jobs"][JOB] == {"state": "done", "items": 0, **lock_fact}
+        assert maintenance._report_fields(json.dumps(result).encode())["jobs"][JOB] == result["jobs"][JOB]
         assert index.read_bytes() == original and builds == [1]
         # Another real maintenance pass can complete without unblocking the index job.
         maintenance_jobs.record(root, "sqlite_analyze", state="pending")
@@ -459,6 +461,38 @@ def test_maintenance_rebuild_defers_until_the_publication_blocker_moves(root, mo
     assert builds == [1, 1] and _tasks(root) == {"archived"}
     assert not maintenance_jobs.job(root, JOB).get("retry") and not packs.index_owed(root)
     assert not _due(root)
+
+
+@pytest.mark.parametrize('released_before_stat', [False, True])
+def test_a_retained_child_index_reports_the_actual_lock_refusal_and_keeps_its_retry(root, monkeypatch, released_before_stat):
+    from ouroboros import evidence_index_retry as retry, obligations
+
+    child = (root / 'state/headless_tasks/child/data').resolve()
+    for drive in (root, child):
+        store_import.ensure_current_store(drive, with_children=False)
+    _publish(child, 'archived')
+    retry.owe_child_index(root, child)
+    monkeypatch.setattr(packs, '_index_wait', lambda *_: 0)
+    with ExitStack() as held:
+        held.enter_context(store.name_lock(child, packs.INDEX_LOCK_NAME, timeout_sec=0))
+        if released_before_stat:
+            state = retry.lock_state
+
+            def released(*args):
+                held.close()
+                return state(*args)
+
+            monkeypatch.setattr(retry, 'lock_state', released)
+        result = maintenance.run(root)
+        outcome = maintenance._report_fields(json.dumps(result).encode())['jobs'][JOB]
+        assert outcome == {'state': 'done', 'items': 0, 'lock': packs.INDEX_LOCK_NAME, 'reason': 'contention'}
+        [record] = obligations.members(root, retry.CHILD_INDEX).values()
+        if released_before_stat:
+            assert record == {}, 'a live refusal creates no retry witness after the lock disappears'
+        else:
+            assert record['retry']['kind'] == 'lock' and maintenance.run_job(root, JOB) is None
+    assert maintenance.run_job(root, JOB) == {'state': 'done', 'items': 1}
+    assert not obligations.members(root, retry.CHILD_INDEX) and _tasks(child) == {'archived'}
 
 
 @pytest.mark.parametrize("lifecycle", ["boot", "switch"])
@@ -703,6 +737,54 @@ def test_first_sha_lookup_enrolls_child_old_schema_without_reboot(tmp_path, monk
         assert packs.blob_bytes(tmp_path, ref) == raw and not _members(tmp_path)
 
 
+def test_index_reports_caught_obligation_refusals_without_changing_schedule(tmp_path, monkeypatch):
+    child = _owed_child(tmp_path)
+    address = "state/headless_tasks/child/data"
+    actual, read, reports = obligations.members, store.open_store, []
+    busy = store.StoreBusy("not a public path", lock_name=store.LOCK_NAME, reason="contention")
+
+    def refuse_members(root, name):
+        if name == CHILD_INDEX:
+            assert store.bounded_wait(10) == 0
+            raise busy
+        return actual(root, name)
+
+    unit = maintenance.MaintenanceChild('ordinary')
+    monkeypatch.setattr(maintenance, 'lane_jobs', lambda *_: (JOB,))
+    monkeypatch.setattr(maintenance, '_record', lambda _root, phase, **facts: reports.append((phase, facts)))
+    with monkeypatch.context() as patch:
+        patch.setattr(obligations, 'members', refuse_members)
+        patch.setattr(maintenance, 'spawn_maintenance_job', lambda *_a, **_kw: pytest.fail('refused read must not spawn'))
+        unit._run(tmp_path, tmp_path)
+        unit._run(tmp_path, tmp_path)
+    lock = {'lock': store.LOCK_NAME, 'reason': 'contention'}
+    assert reports == [('deferred', lock)] and _members(tmp_path) == {address: {}}
+
+    built = []
+    ensure = packs.ensure_index
+
+    def rebuild(drive):
+        result = ensure(drive)
+        built.append(drive)
+        return result
+
+    @contextlib.contextmanager
+    def refuse_save(root, *, write=False, **kwargs):
+        if write and pathlib.Path(root) == tmp_path and built:
+            raise busy
+        with read(root, write=write, **kwargs) as txn:
+            yield txn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, 'open_store', refuse_save)
+        patch.setattr(packs, 'ensure_index', rebuild)
+        report = maintenance._report_fields(json.dumps(maintenance.run(tmp_path)).encode())
+        assert report['jobs'][JOB] == {'state': 'done', 'items': 1, **lock}
+    assert built == [child] and _members(tmp_path) == {address: {}}
+    assert maintenance.run_job(tmp_path, JOB) == {'state': 'done', 'items': 0}
+    assert not _members(tmp_path) and _tasks(child) == {'kept'}
+
+
 def test_transient_child_rebuild_fault_returns_on_a_running_child_s_look_with_no_directory_change(tmp_path,
                                                                                                   monkeypatch):
     """A child's rebuild that fails for a transient cause keeps a fault witness on its record: the ordinary look
@@ -724,24 +806,29 @@ def test_transient_child_rebuild_fault_returns_on_a_running_child_s_look_with_no
     assert not _members(tmp_path)
 
 
-def test_a_record_of_unread_sidecars_that_cannot_be_read_now_is_a_fault_never_none(tmp_path, monkeypatch):
+@pytest.mark.parametrize('locked', [False, True])
+def test_a_record_of_unread_sidecars_that_cannot_be_read_now_is_a_fault_never_none(tmp_path, monkeypatch, locked):
     """After a child's rebuild the job reads what the new index records unread (``_missing``). An index that
     cannot answer now is a fault witness, never "none": the child's record stays, held from the ordinary look and
     asked again at the look of a running child, which retires it once the index answers. An index owed its rebuild
     (the mark) is that debt, never this witness."""
     child, address = _owed_child(tmp_path), "state/headless_tasks/child/data"
-    fault, real = {"kind": "fault", "class": "OperationalError"}, packs.open_index
+    fact = {"lock": packs.INDEX_LOCK_NAME, "reason": "permission"} if locked else {}
+    error = (store.StoreBusy("private index path", lock_name=fact["lock"], reason=fact["reason"]) if locked
+             else sqlite3.OperationalError("disk I/O error"))
+    fault, real = {"kind": "fault", "class": type(error).__name__}, packs.open_index
 
     @contextlib.contextmanager
     def refused(drive, **kwargs):
         if pathlib.Path(drive).resolve() == child.resolve():
-            raise sqlite3.OperationalError("disk I/O error")
+            raise error
         with real(drive, **kwargs) as conn:
             yield conn
 
     with monkeypatch.context() as patch:
         patch.setattr(packs, "open_index", refused)
-        assert maintenance.run_job(tmp_path, JOB) == {"state": "done", "items": 1}  # rebuilt; its record waits
+        result = maintenance.run(tmp_path, lane="ordinary")  # rebuilt; its record waits
+        assert maintenance._report_fields(json.dumps(result).encode())["jobs"][JOB] == {"state": "done", "items": 1, **fact}
         assert evidence_index_retry._missing(child) == fault
         (packs.packs_dir(child) / packs.DAMAGED_MARK).touch()
         assert evidence_index_retry._missing(child) is None
