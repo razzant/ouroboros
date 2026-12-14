@@ -1618,7 +1618,8 @@ BAND_GAP = """id => { const bar = document.querySelector('#page-chat .chat-page-
 def _set_state(page, room, state):
     room["state"].clear()
     room["state"].update(json.loads(json.dumps(state)))
-    page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], room["raw"]))
+    # Like a state read on the page, this snapshot supersedes a pending answer from before the move.
+    page.evaluate("giveState", with_work_fields(room["state"], room["raw"]))
 
 
 def _refused_after_move(page):
