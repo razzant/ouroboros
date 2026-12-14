@@ -2,15 +2,13 @@
 session that reaches each engine, and the authenticated gateway bound to it.
 
 A row is ``{"name", "label"?, "ssh_host", "engine_home"?, "remote_root"?, "enabled"?}`` and holds no secret.
-``ssh_host`` is a destination the owner's OpenSSH already reaches (a ``~/.ssh/config`` alias or ``user@host``: keys,
-agent, ``known_hosts`` and ProxyJump stay OpenSSH's). ``engine_home`` is the engine's configuration root on that host,
-whose ``daemon/control-api.json`` names ``{host, port, tokenPath}``: ``~/.claudexor/v3`` (the default) for a user's
-own engine, ``<data>/claudexor`` for an Ouroboros installation's owned engine. ``remote_root`` is the folder under
-which each staged run copy lives (``remote_workspace``); a connection without it serves model operations only. The
-binding is the engine's home, its store and the SSH principal its session proved (``remote_ssh``).
+OpenSSH owns destination resolution, keys, agent, known hosts and ProxyJump. The remote ``engine_home`` contains
+``daemon/control-api.json`` (``{host, port, tokenPath}``); default ``~/.claudexor/v3``, or use ``<data>/claudexor``
+for another installation's engine. Without ``remote_root`` for staged copies (``remote_workspace``), only model
+operations are available. The binding includes the home, store and proven SSH principal (``remote_ssh``).
 
-Attach-only. The installation holds one tunnel per connection: one supervised OpenSSH session (``remote_ssh``;
-process custody, daemon scope: it outlives the process that opened it, never the owner's Disconnect or Panic)
+Attach-only. The installation holds one tunnel per connection: a supervised OpenSSH session (``remote_ssh``;
+daemon-scope ledger, no launcher Job breakaway on Windows, §9)
 carries the reads of the running engine's descriptor and token, the API forward and every later SSH step, and a
 private loopback descriptor of the ordinary ``{host, port, tokenPath}`` shape is published under
 ``<data>/state/remote_engines/<name>/`` (the token file ``0600``, the custody the owned daemon's token has), so every
@@ -21,8 +19,7 @@ answer is ``remote_engine_not_running`` and starting one stays the host owner's 
 refusal, never answered here; the session is this process's own master (a user's ``ControlMaster`` is overridden and
 ``LocalCommand`` stays off), and the steps riding it (descriptor, token, a staged copy) are tracked children too.
 
-The bearer token never reaches a log, a status read, a UI or a model. Disconnecting stops the session only. No stop request goes to the engine or its runs.
-Stopping a run requires a separate request to its engine.
+The bearer token never reaches a log, status read, UI or model. Disconnect stops only the local tunnel.
 
 A new native run or model operation on a remote engine records ``engine_ref`` ``{"kind": "remote", "connection",
 "ssh_host", "engine_home", "store", "principal", "remote_root"}`` before its POST (``execution_domain``); every later
@@ -49,9 +46,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from ouroboros.gateways.claudexor import ClaudexorGateway, ClaudexorUnavailable, _is_loopback
 from ouroboros.execution_domain import REMOTE_ENGINE
 from ouroboros.remote_fact_mirror import FactMirror, fact_mirror_root, time_left
-from ouroboros.remote_ssh import (bound_endpoint, control_argv, control_path, handshaken, logged, master_options,
-                                  master_pid, observed_host_key, owned_files, principal, principal_refusal,
-                                  rider_options, session_target, with_target)
+from ouroboros.remote_ssh import (_serves, attach_deadline, attach_remaining, bound_endpoint, control_argv, control_path,
+                                  forward_spec, handshaken, logged, master_options, master_pid, observed_host_key,
+                                  owned_files, principal, principal_refusal, rider_options, session_target, with_target)
 
 log = logging.getLogger(__name__)
 
@@ -313,7 +310,8 @@ def run_ssh(host: Mapping[str, Any], script: str, *, timeout_sec: float, what: s
 
 
 def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optional[Callable[[Any], None]] = None,
-                sink: Any = None, check: bool = True) -> SshResult:
+                sink: Any = None, check: bool = True,
+                before_spawn: Optional[Callable[[], Optional[float]]] = None) -> SshResult:
     """One bounded local command, never through a shell: a tracked child (Panic and the generation's stop reach it),
     killed at ``timeout_sec``. ``feed(stdin)`` streams its input on a thread; ``sink`` receives its whole stdout
     (otherwise at most ``_OUTPUT_CAP`` bytes are kept, more is a typed overflow). A non-zero exit raises unless
@@ -324,6 +322,8 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
 
     try:
         with tracked_start() as publish:
+            if before_spawn is not None and (remaining := before_spawn()) is not None:
+                timeout_sec = min(timeout_sec, remaining)
             proc = publish(contained_popen(
                 subprocess.Popen, argv, stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, **merge_hidden_kwargs(subprocess_new_group_kwargs())))
@@ -553,10 +553,9 @@ def _stop_refusal(name: str, outcome: Dict[str, List[Any]], *, reason: str) -> O
                         "it stays in custody with its descriptor and no second one was opened; Disconnect it again.")
 
 
-def _open_tunnel(row: dict) -> dict:
-    """Attach: hold one supervised OpenSSH session (``remote_ssh``; daemon scope: it survives this process, not the
-    owner's Disconnect or Panic), read through it whom it reached and the running engine's descriptor and token, ask it
-    for the API's forward, publish the private loopback descriptor and prove the engine's store through it."""
+def _open_tunnel(row: dict, still: Any, start_source: Any, within: Any) -> dict:
+    """Own the SSH master and prove the engine's store through a private loopback forward. Forwarded Windows starts
+    recheck the saved target at birth, before using the master, and through publication."""
     from ouroboros import config
     from ouroboros.process_custody import spawn_supervised
     from ouroboros.runtime_limits import REMOTE_ENGINE_FORWARD_READY_SEC, REMOTE_ENGINE_SSH_COMMAND_SEC
@@ -567,23 +566,35 @@ def _open_tunnel(row: dict) -> dict:
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     session_log.unlink(missing_ok=True)  # ``-E`` appends: what is read below is this session's own log
     argv = [_ssh_executable(), *_SSH_OPTIONS, *master_options(host["control_path"], str(session_log)), row["ssh_host"]]
-    # An ordinary member of the installation's process scope (it inherits the marker): Panic's census ends it with
-    # every other local process, never after a network step. A stop Panic could not deliver through it is owed and
-    # delivered at the next start (``remote_stops``).
+    # The marker lets Panic stop the forward locally; daemon scope doesn't exempt it from the Windows launcher Job.
     with open(folder / "ssh.log", "ab") as diagnostics:
         start = diagnostics.tell()
+        within(0)
+        if start_source is None:
+            still("any earlier tunnel was stopped and none was opened")
+        else:
+            start_source.check_tunnel = still  # the server's final birth admission reads it, after preparation
         proc = spawn_supervised(argv, drive_root=pathlib.Path(config.DATA_DIR), purpose=tunnel_purpose(name),
-                                scope="daemon", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostics)
+                                scope="daemon", start_source=start_source, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=diagnostics)
     with _LOCK:
         _HELD[name] = proc
-    deadline = time.monotonic() + REMOTE_ENGINE_FORWARD_READY_SEC
+    ready_by = time.monotonic() + REMOTE_ENGINE_FORWARD_READY_SEC
+
+    def step(limit=REMOTE_ENGINE_SSH_COMMAND_SEC):
+        if start_source is not None:
+            still("this attach cannot continue")
+        return within(limit)
+
+    reason = "forward_not_ready"
     try:
-        while time.monotonic() < deadline and proc.poll() is None:  # its socket appears once OpenSSH authenticated
+        while time.monotonic() < ready_by and proc.poll() is None:  # its socket appears once OpenSSH authenticated
+            wait = step()  # re-check even when its socket has yet to appear
             if os.path.exists(host["control_path"]) and master_pid(run_tracked(
-                    control_argv(host, "check"), timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC, check=False,
+                    control_argv(host, "check"), timeout_sec=wait, check=False,
                     what=f"Checking the SSH session to {name}").stderr) == proc.pid:
                 break
-            time.sleep(0.1)
+            time.sleep(step(limit=0.1))
         else:
             failure = ssh_failure(255, logged(folder / "ssh.log", start) + logged(session_log),
                                   f"Opening the SSH session to {name}")
@@ -594,53 +605,57 @@ def _open_tunnel(row: dict) -> dict:
                                "foreground (ForkAfterAuthentication=no) and answers -O check on its own socket; "
                                "none was proven, so nothing was sent.")
         host["host_key"] = observed_host_key(logged(session_log, size=1 << 16).decode("utf-8", "replace"), name)
-        facts = _descriptor(host)
-        token = _token(host, facts["remote_token_path"])
-        local, address = _free_port(), facts["remote_host"]
-        target = f"[{address}]" if ":" in address else address
-        run_tracked(control_argv(host, "forward", "-L", f"127.0.0.1:{local}:{target}:{facts['remote_port']}"),
-                    timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC, what=f"Opening the forward to {name}")
-    except ClaudexorUnavailable as exc:  # a session that never served may still run: say so, never "failed and gone"
-        if refusal := _stop_refusal(name, _stop_tunnel(name), reason="forward_not_ready"):
-            raise refusal from exc
-        pathlib.Path(host["control_path"]).unlink(missing_ok=True)
-        raise
-    _write_private(folder / "token", token.encode("utf-8"))
-    published = {"host": "127.0.0.1", "port": local, "tokenPath": str(folder / "token"), "connection": name,
-                 "ssh_host": row["ssh_host"], "engine_home": row["engine_home"], "pid": proc.pid,
-                 "control_path": host["control_path"], "connected_at": utc_now_iso(),
-                 **{k: v for k, v in facts.items() if k != "remote_token_path"}}
-    atomic_write_json(folder / "control-api.json", published)
-    try:
+        facts = _descriptor(host, step())
+        token = _token(host, facts["remote_token_path"], step())
+        local = _free_port()
+        run_tracked(control_argv(host, "forward", "-L", forward_spec(local, facts)), timeout_sec=step(),
+                    what=f"Opening the forward to {name}", before_spawn=step)
+        reason = "publication_failed"
+        still("this attach cannot continue")
+        within(0)
+        _write_private(folder / "token", token.encode("utf-8"))
+        published = {"host": "127.0.0.1", "port": local, "tokenPath": str(folder / "token"), "connection": name,
+                     "ssh_host": row["ssh_host"], "engine_home": row["engine_home"], "pid": proc.pid,
+                     "control_path": host["control_path"], "connected_at": utc_now_iso(),
+                     **{k: v for k, v in facts.items() if k != "remote_token_path"}}
+        atomic_write_json(folder / "control-api.json", published)
+        reason = "handshake_failed"
+        step(0)
         client = RemoteEngineGateway(published)
         try:
-            client.handshake()
+            client.handshake(timeout_sec=step(None))
         finally:
             client.close()
         if not client._store_identity:
             raise _unavailable("remote_engine_identity_unproven", f"The engine on {name} did not prove its store "
                                "identity, so its answers could not be told apart from another engine's.")
-    except ClaudexorUnavailable as exc:  # unconfirmed: its descriptor stays as the evidence of what may still run
-        if refusal := _stop_refusal(name, _stop_tunnel(name), reason="handshake_failed"):
+        reason = "publication_failed"
+        published.update(store=client._store_identity, engine_version=client.engine_version,
+                         engine_build_sha=client.engine_build_sha)
+        still("this attach cannot continue")
+        within(0)
+        atomic_write_json(folder / "control-api.json", published)
+        step(0)
+        return published
+    except Exception as exc:  # including a busy control store after birth; unwind outside the caller's time bound
+        outcome = _stop_tunnel(name)
+        if not outcome["unconfirmed"] and proc.poll() is None:
+            outcome["unconfirmed"].append("the held SSH master has no exit proof")
+        if refusal := _stop_refusal(name, outcome, reason=reason):
             raise refusal from exc
-        _unpublish(name)
-        if exc.code == "daemon_unreachable":
+        if not _unpublish(name, generation=host):
+            raise _unavailable("remote_engine_unpublish_unconfirmed", f"The stopped tunnel to {name} could not be "
+                               "confirmed unpublished; this request will not use it.") from exc
+        if reason == "handshake_failed" and getattr(exc, "code", "") == "daemon_unreachable":
             raise with_target(_unavailable("remote_engine_not_running", f"The engine at {row['engine_home']} on "
                                            f"{name} does not answer through the forward; Ouroboros only attaches to "
                                            "a running engine and never starts or restarts one."), facts) from exc
         raise
-    published.update(store=client._store_identity, engine_version=client.engine_version,
-                     engine_build_sha=client.engine_build_sha)
-    atomic_write_json(folder / "control-api.json", published)
-    return published
 
 
 def _alive(published: dict) -> bool:
-    """Whether the forward ``published`` names is still the installation's own: the published pid is a live custody
-    row of its connection's tunnel purpose, by its measured birth and command (``process_custody``). No socket is
-    opened, so a status read touches no host, and a port another local process took after the forward died is never
-    mistaken for the tunnel (its next handshake would hand that process the engine's token). The process that spawned
-    it answers from its own child, whose pid no other process can hold until it is reaped: no measurement is needed."""
+    """Prove the live forward by held child or measured birth and command in the ledger. Never probe a port here:
+    a listener that reused it after the original exited must not receive the engine's token."""
     from ouroboros import config
     from ouroboros.process_custody import process_stop_snapshot
 
@@ -657,45 +672,100 @@ def _alive(published: dict) -> bool:
 
 
 def tunnel(name: str, *, new_work: bool = True, settings: Optional[Mapping[str, Any]] = None,
-           attach: bool = True) -> dict:
-    """The installation's live tunnel facts for ``name`` (no token), attaching once under the connection's lock
-    when none answers (never with ``attach=False``: a terminal path spawns nothing); a re-pointed row (another
-    destination or engine home) replaces the old tunnel."""
+           attach: bool = True, binding: Any = None, start_source: Any = None,
+           deadline: Optional[float] = None, control: Any = None) -> dict:
+    """Live tunnel facts, attaching under the connection's lock only when allowed. A new attach uses the target
+    the caller read (the gated worker's ``binding``); a confirmed re-point refuses it, never retargets it."""
     from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
     from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
+    from ouroboros.worker_starts import engine_attach_only, ensure_server_tunnel, server_starts
 
-    row = engine_connection(name, settings, new_work=new_work)
-    current = published(name)
-    if _matches(current, row) and _alive(current) and current.get("principal"):  # older tunnels are replaced
+    if start_source is not None:
+        deadline, control = getattr(start_source, "deadline", None), getattr(start_source, "check_active", None)
+
+    def step(limit):
+        if control is not None:
+            control()
+        return attach_remaining(deadline, limit)
+
+    def read_row():
+        return (_forwarded_row(name, new_work) if start_source is not None
+                else engine_connection(name, settings, new_work=new_work))
+
+    row = _bound(name, read_row(), binding)
+    expected = (row["ssh_host"], row["engine_home"])
+    def still(done: str) -> None:
+        _bound(name, read_row(), expected, done)
+
+    def open_fact(*, forwarded=False):
+        current = published(name)
+        if _serves(current, row):
+            if forwarded or start_source is not None:
+                _bound(name, _forwarded_row(name, new_work), expected, "this request will not use that forward")
+            step(0)  # the caller may have spent its allowance while reading an existing binding
+            return current
+        return None
+
+    if current := open_fact():
         return current
     if not attach:
         raise _unavailable("remote_engine_offline", f"No tunnel to {name} is open, and this path opens none.")
+    step(0)
+    if server_starts():  # a gated Windows worker's strict Job would end the forward with it (#5361)
+        forwarded = not engine_attach_only()
+        if forwarded:
+            ensure_server_tunnel(name, new_work, expected, deadline=deadline, control=control)
+        if current := open_fact(forwarded=forwarded):
+            return current
+        raise _unavailable("remote_engine_offline", f"No tunnel to {name} with this binding is open for this worker.")
     folder = _tunnel_dir(name)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 4,
+    held = acquire_exclusive_file_lock(folder / "attach.lock", timeout_sec=step(REMOTE_ENGINE_SSH_COMMAND_SEC * 4),
                                        stale_sec=REMOTE_ENGINE_SSH_COMMAND_SEC * 8)
     if held is None:
         raise _unavailable("remote_engine_busy", f"Another attach to {name} is still in progress; try again shortly.")
     try:
-        current = published(name)
-        if _matches(current, row) and _alive(current) and current.get("principal"):
+        if current := open_fact():
             return current
-        if refusal := _stop_refusal(name, _stop_tunnel(name), reason="reattach"):  # the earlier forward goes first
+        still("no tunnel was stopped or opened")
+        if refusal := _stop_refusal(name, _stop_tunnel(name, timeout_sec=step(3.0)), reason="reattach"):
             raise refusal
-        _unpublish(name)
+        if not _unpublish(name) and start_source is not None:
+            raise _unavailable("remote_engine_unpublish_unconfirmed", f"The earlier tunnel to {name} could not be "
+                               "confirmed unpublished; no replacement was opened.")
         _note(name, "connecting")
         try:
-            current = _open_tunnel(row)
-        except ClaudexorUnavailable as exc:
-            if exc.code != "remote_engine_stop_unconfirmed":  # that one was noted as what it is
-                _note(name, "needs_interaction" if exc.code in {"remote_ssh_needs_interaction",
-                                                                "remote_ssh_host_key_unverified"} else "failed",
-                      code=exc.code, message=str(exc)[:600])
+            current = _open_tunnel(row, still, start_source, step)
+        except Exception as exc:  # a start refused at its birth (``start_source``) included
+            code = str(getattr(exc, "code", "") or type(exc).__name__)
+            if code != "remote_engine_stop_unconfirmed":  # that one was noted as what it is
+                _note(name, "needs_interaction" if code in {"remote_ssh_needs_interaction",
+                                                            "remote_ssh_host_key_unverified"} else "failed",
+                      code=code, message=str(exc)[:600])
             raise
         _note(name, "connected", engine_version=current.get("engine_version", ""), store=current.get("store", ""))
         return current
     finally:
         release_exclusive_file_lock(folder / "attach.lock", held)
+
+
+def _bound(name: str, row: dict, binding: Any, done: str = "no tunnel was stopped or opened") -> dict:
+    """Accept only a matching address and home when a binding was read; ``done`` states this request's effect."""
+    if binding is not None and list(binding) != [row["ssh_host"], row["engine_home"]]:
+        raise _unavailable("remote_engine_changed", f"The engine connection {name!r} was re-pointed (another SSH "
+                           f"address or engine home) after this request read it; {done}.")
+    return row
+
+
+def _forwarded_row(name: str, new_work: bool) -> dict:
+    from ouroboros.remote_recipients import _saved_settings
+    from ouroboros.settings_integrity import SettingsDocumentUnknown, SettingsIntegrityError, skill_settings
+
+    try:  # strict, no wait behind the writer; no pinned route view or mirrored settings fallback
+        settings = skill_settings(_saved_settings)
+    except (SettingsDocumentUnknown, SettingsIntegrityError):
+        raise _unavailable("remote_engine_settings_unavailable", "The saved engine connection cannot be confirmed.") from None
+    return engine_connection(name, settings, new_work=new_work)
 
 
 def retire(name: str, *, reason: str = "disconnected") -> Optional[bool]:
@@ -1133,15 +1203,23 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
 
 def gateway(name: str, *, new_work: bool = True, timeout_sec: Optional[float] = None,
             settings: Optional[Mapping[str, Any]] = None, attach: bool = True) -> RemoteEngineGateway:
-    """An authenticated gateway to the remote engine ``name`` (attaching when needed), its handshake done; an
-    attaching caller first renews a forward its engine's restart rotated, within its time (``remote_ssh.handshaken``)."""
+    """An authenticated gateway within one time budget, including cold attach and a rotated forward's renewal."""
+    end = attach_deadline(timeout_sec)
     row = engine_connection(name, settings, new_work=new_work)
-    client = handshaken(row, tunnel(name, new_work=new_work, settings=settings, attach=attach), timeout_sec, attach)
+    return _gateway(row, end=end, attach=attach, new_work=new_work, settings=settings)
+
+
+def _gateway(row, *, end, attach, new_work=False, settings=None) -> RemoteEngineGateway:
+    name = row["name"]
+    facts = tunnel(name, new_work=new_work, settings=settings, attach=attach, deadline=end,
+                   binding=(row["ssh_host"], row["engine_home"]))
+    client = handshaken(row, facts, end=end, renew=attach)
     try:
         if client.engine_ref is None:
             raise _unavailable("remote_engine_identity_unproven", f"The engine on {name} did not prove its store.")
         if new_work:  # new work only for the store and SSH principal the owner trusted
             admit_new_work(name, str(client.store_identity or ""), str(client.tunnel["principal"]), settings=settings)
+        attach_remaining(end)
     except BaseException:
         client.close()
         raise
@@ -1157,6 +1235,7 @@ def bound_gateway(ref: Mapping[str, Any], *, timeout_sec: Optional[float] = None
     from ouroboros.execution_domain import engine_key
     from ouroboros.remote_deadline import proven_ref
 
+    end = attach_deadline(timeout_sec)
     name = str(ref.get("connection") or "")
     if not proven_ref(ref):
         raise _unavailable("remote_engine_unproven", "This work's record does not name its engine whole (connection, "
@@ -1167,7 +1246,7 @@ def bound_gateway(ref: Mapping[str, Any], *, timeout_sec: Optional[float] = None
         if row[key] != ref[key]:
             raise _unavailable("remote_engine_changed", f"The engine connection {name!r} now names another {key} than "
                                "the one this work was recorded on; the work is kept, not moved.")
-    client = gateway(name, new_work=False, timeout_sec=timeout_sec, attach=attach)
+    client = _gateway(row, end=end, attach=attach)
     if refusal := principal_refusal(client.engine_ref, ref, name):
         client.close()
         raise refusal

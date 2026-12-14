@@ -691,16 +691,17 @@ def adopt_saved_records(rows: Any, drive_root: Any) -> None:
             log.warning("Presence turn %s: its saved record was not adopted at restore", task.get("id"), exc_info=True)
 
 
-def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None) -> dict[str, Any]:
+def park_record(task: Mapping[str, Any], drive_root: Any, carried: Any = None, *, project_hold: bool = True) -> dict[str, Any]:
     """The row a Presence turn's park or restart keeps in the queue: its saved record, else (no complete
-    record) the row it had under a typed hold that never dispatches, so no seed runs wider than admitted."""
+    record) its seed under a typed hold that never dispatches. For an exact park, the park ticket projects
+    that hold after the queue claims it, never while this read is still provisional."""
     record = saved_turn_record(task, drive_root, carried=carried)
     if record is not None:
         return record
     from supervisor.events_budget import hold_budget_row
 
     held = dict(task)
-    hold_budget_row(held, reason="presence_record_unavailable", result_root=Path(drive_root),
+    hold_budget_row(held, reason="presence_record_unavailable", result_root=Path(drive_root) if project_hold else None,
                     detail="the turn's own saved record could not be read; it is held, never run from its seed")
     return held
 

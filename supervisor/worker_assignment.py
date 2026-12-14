@@ -453,14 +453,20 @@ def _launch_job(queue, candidate, worker, token: str, generation) -> None:
             _release_launch(queue, candidate, worker, token)
 
 
+def _running_rows() -> list:
+    """Under Q: RUNNING, and each row a timeout detached that its slot carries until its reaper proves the end
+    (``Worker.detached_row``): its tree keeps that row's folder lane and child places until then."""
+    return [*_pool().RUNNING.values(), *(row for slot in _pool().WORKERS.values()
+                                         if isinstance(row := getattr(slot, "detached_row", None), dict))]
+
+
 def _started_projection() -> list:
-    """Under Q: RUNNING plus launches reserved on the admission lane; caps and leases count both,
-    as when the inline launch bound RUNNING before the next choice (a returned turn's, as its lane's row)."""
+    """Under Q: the running rows (``_running_rows``) plus launches reserved on the admission lane; caps and leases
+    count both, as when the inline launch bound RUNNING before the next choice (a returned turn's, as its lane's)."""
     from supervisor.conversation_lane import resumes_on_lane
 
-    return list(_pool().RUNNING.values()) + [{"task": row, **({"lane": LANE_CONVERSATION} if resumes_on_lane(row)
-                                                               else {})}
-                                             for row in _pool().PENDING if row.get(_LAUNCH_CLAIM)]
+    return _running_rows() + [{"task": row, **({"lane": LANE_CONVERSATION} if resumes_on_lane(row) else {})}
+                              for row in _pool().PENDING if row.get(_LAUNCH_CLAIM)]
 
 
 def _release_launch(queue, candidate, worker, token: str) -> None:
@@ -564,7 +570,7 @@ def _launch_attempt(queue, candidate, worker, token: str, *, lane: bool, generat
                     return False
                 if lane and not (_launch_claim_held(queue, candidate, worker, token)
                                  and not _candidate_ineligible(queue, candidate, float("inf"),
-                                                               list(_pool().RUNNING.values()), own_claim=token)
+                                                               _running_rows(), own_claim=token)
                                  and resume_admits(queue, candidate, selection)):
                     return False
                 # Marks written while the generation was open complete their handoff, as at base: a

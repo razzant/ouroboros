@@ -1119,7 +1119,7 @@ class TaskCreateRequest(_TaskCreateRequestRequired, total=False):
     resource_policy: Dict[str, Any]
     disabled_tools: list[str]  # Declarative tool-policy denylist: tool names withheld from the agent (independent of allowed_resources).
     executor_ref: ExecutorRef
-    service_teardown: Literal["stop", "keep"]  # keep leaves services available to external verifiers; on Windows, a cancel or hard timeout still kills their task process tree.
+    service_teardown: Literal["stop", "keep"]  # keep leaves services available to external verifiers; a cancel or hard timeout spares them (on Windows their server holds them).
     deadline_at: str
     timeout_sec: float
     timeout: float

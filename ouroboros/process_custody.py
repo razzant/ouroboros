@@ -24,6 +24,7 @@ port sweeps, Windows Job Objects all stay).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -150,7 +151,8 @@ def record_process(
     birth (``scope_birth``): the identity its owned stop ends by, wherever the leader went. A kept
     launch (``launch_custody._kept_row``) also records its leader's validated kernel birth
     (``kernel_birth``, ``""`` when unreadable: unknown), the one identity a later worker kill or
-    Panic proves it by (``launch_custody._kept_leaders``)."""
+    Panic proves it by (``launch_custody._kept_leaders``), and, born in this Windows server, its
+    generation's facts (``platform_process_target.kept_job_birth``)."""
     if scope not in _VALID_SCOPES:
         raise ValueError(f"process custody scope must be one of {_VALID_SCOPES}, got {scope!r}")
     from ouroboros.install_identity import require_owned_root
@@ -177,9 +179,11 @@ def record_process(
     from ouroboros.launch_custody import _kept_row
 
     if _kept_row(entry):
+        from ouroboros.platform_process_target import kept_job_birth
         from ouroboros.process_identity import process_kernel_birth
 
         entry["kernel_birth"] = process_kernel_birth(pid) or ""
+        entry.update(kept_job_birth(scope_marker))
     if not append_jsonl(ledger_path(drive_root), entry):
         raise OSError("process custody record could not be written")
     from ouroboros.owned_shutdown import record_ledgered_process
@@ -205,6 +209,7 @@ def spawn_supervised(
     new_process_group: bool = True,
     on_spawn: Any = None,
     scope_marker: str = "",
+    start_source: Any = None,
     **popen_kwargs: Any,
 ) -> subprocess.Popen:
     """Popen + durable custody record (the single supervised chokepoint).
@@ -221,48 +226,77 @@ def spawn_supervised(
 
     drive_root = require_owned_root(drive_root)  # refuse before handoff or spawn
     if new_process_group:
-        merged = dict(subprocess_new_group_kwargs())
-        merged.update(popen_kwargs)
-        popen_kwargs = merged
+        popen_kwargs = {**subprocess_new_group_kwargs(), **popen_kwargs}
+    from ouroboros.launch_custody import worker_job_popen
     from ouroboros.owner_pause import operation_start
-
-    from ouroboros.tool_custody import external_handoff
+    from ouroboros.tool_custody import external_handoff, start_unborn
     confirmed = external_handoff("supervised_process")
-    proc = None
-    try:
-        with operation_start():
-            proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603 — callers pass vetted argv lists
-    except BaseException:
-        if proc is None:
-            confirmed()
+    proc, attempted = None, False
+    try:  # a gated worker's kept start is admitted here, its server's answer awaited off this lock (``server_popen``)
+        popen = worker_job_popen(purpose, scope, scope_marker, confirmed) or subprocess.Popen
+        with operation_start(start_source, wait=getattr(start_source, "admission_wait", True)):
+            getattr(start_source, "admit", bool)()  # a server's start for a worker's task re-checks that assignment
+            if not (gated := getattr(popen, "gates_itself", False)):
+                attempted = True  # before the call: a raise from inside it may follow a birth
+                proc = popen(cmd, **popen_kwargs)  # noqa: S603
+        if gated:
+            attempted = True
+            proc = popen(cmd, **popen_kwargs)  # noqa: S603
+    except BaseException as exc:
+        if proc is None and (not attempted or start_unborn(exc, popen)):
+            confirmed()  # proven: nothing started, so its duty is discharged
         raise
+    kept_job = "_launch_job" in vars(proc)  # only the server's native Popen owns the witness
     try:
+        if kept_job:
+            from ouroboros.launch_custody import name_kept_job
+
+            name_kept_job(proc, drive_root, getattr(start_source, "kept_consumer", None))
         if on_spawn is not None:
             on_spawn(proc)
-        proc._ouroboros_custody = record_process(
-            drive_root,
-            pid=proc.pid,
-            cmd=cmd,
-            purpose=purpose,
-            scope=scope,
-            owner_task_id=owner_task_id,
-            scope_marker=scope_marker,
-        )
+        if "_ouroboros_custody" not in vars(proc):  # a server-born start arrives in its server's custody
+            proc._ouroboros_custody = record_process(drive_root, pid=proc.pid, cmd=cmd, purpose=purpose, scope=scope,
+                                                     owner_task_id=owner_task_id, scope_marker=scope_marker)
     except Exception as exc:
         log.warning("process custody record failed for pid %s (%s)", proc.pid, purpose, exc_info=True)
-        kill_process_tree(proc)
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
-        ended = proc.poll() is not None
+        from ouroboros.platform_process_target import stop_held_child
+
+        ended, session = False, popen_kwargs.get("start_new_session") is True
+        with contextlib.suppress(Exception):  # a session is ended by measured identity while its leader is unreaped
+            ended = stop_held_child(proc, kill=(lambda held: _end_session(held, scope_marker)) if session
+                                    else kill_process_tree, session=session)
         if ended:
             confirmed()
         # The caller's report names why and whether its own handle ended the process.
         raise RuntimeError(f"spawned process could not enter durable custody: {exc}"
                            + ("" if ended else "; its end is not confirmed")) from exc
+    finally:
+        if kept_job:
+            proc._publication_pending = False
     confirmed()
     return proc
+
+
+def _end_session(proc: Any, marker: str) -> bool:
+    """A failed registration's own POSIX session, its leader seen unreaped under Popen's wait lock
+    (``stop_held_child``): one pass by measured identity (``process_scope.end_owned_processes``, KILL at once) from
+    the leader's birth read now, over its group, descendants in any group and its own launch marker. A shared
+    installation or task marker gives no authority over other processes. True only once the pass ended the live
+    leader and everything else it reached. A leader that exited first left its children to another parent, so their
+    end remains unknown. With no birth or no table its group alone gets the native kill, by the number its unreaped
+    leader still reserves and still leads (as ``peer_ssh_exec`` stops): unknown too."""
+    from ouroboros.process_census import birth_text, is_launch_marker
+    from ouroboros.process_scope import end_owned_processes
+
+    birth = birth_text(proc.pid)
+    markers = [marker] if is_launch_marker(marker) else []
+    judged = end_owned_processes([{"key": 0, "pid": proc.pid, "birth": birth, "markers": markers}],
+                                 graceful=False)[0] if birth else {"census_failed": True}
+    if judged["census_failed"]:
+        if process_group_id(proc.pid) == proc.pid:
+            kill_process_group_id(proc.pid)
+        return False
+    return judged["exit_confirmed"] is True and proc.pid in judged["ended"]
 
 
 def _legacy_start_matches(pid: int, recorded: str, current: str) -> bool:
@@ -432,6 +466,13 @@ def _service_group_survives_leader(entry: Dict[str, Any]) -> bool:
         and not (pgid == int(entry.get("pid") or 0) and measured_identity_mismatch(entry))
         and process_group_has_live_members(pgid)
     )
+
+
+def _exit_proven(pid: int) -> bool:
+    from ouroboros.platform_layer import pid_provably_gone
+
+    # A corpse its parent reaps between reads is gone by the last read. Unreadable is not absent.
+    return pid <= 0 or pid_provably_gone(pid) or pid_is_zombie(pid) or pid_provably_gone(pid)
 
 
 def custody_key(entry: Dict[str, Any]) -> tuple:
@@ -1304,90 +1345,10 @@ def stop_ledgered_processes(
 def quiesce_custodied_services(
     drive_root: pathlib.Path, *, timeout_sec: float = 5.0
 ) -> tuple[bool, List[str]]:
-    """Kill and verify every ledgered task/session service before repo replacement.
+    """Verify ledgered writers before repo replacement through the shared launch-custody selection."""
+    from ouroboros.launch_custody import quiesce_services
 
-    A row that recorded its launch identity (``_owned_service_row``) ends in ONE pass with the
-    others by that identity: group, descendants in any group and processes that kept its launch
-    marker, even after its leader died or its pid was reused, never an installation daemon root.
-    A measured stranger on that pid is recorded (``process_not_ours``) only once the launch's end
-    is confirmed: it refutes the leader, never the launch. Older rows keep their group or tree
-    kill. A target stays in custody and blocks the replacement until its end and the row's own
-    liveness both confirm; so does a store that cannot be read (``launch_custody.read_custody``)."""
-    from ouroboros.launch_custody import read_custody
-
-    drive_root = pathlib.Path(drive_root)
-    custody = read_custody(drive_root)
-    entries, previous = custody.rows, custody.previous
-    if not custody.readable:
-        return False, ["custody_ledger:unreadable"]
-    if custody.blind:  # it may name a live process: no replacement over what cannot be read
-        return False, [f"custody_ownership:unknown: {custody.blind}"]
-    targets: List[Dict[str, Any]] = []
-    survivors: List[Dict[str, Any]] = []
-    blockers: List[str] = []
-    for entry in entries:
-        purpose = str(entry.get("purpose") or "")
-        is_service = purpose.startswith(_LAUNCH_PURPOSES) or purpose == "maintenance"
-        in_scope = is_service and str(entry.get("scope") or "") in {"task", "session"}
-        if in_scope and _owned_service_row(entry):
-            targets.append(entry)  # whatever its leader pid names now: its own reach is read below
-            continue
-        leader_matches = _fingerprint_matches(entry)
-        if in_scope and (leader_matches or _service_group_survives_leader(entry)):
-            targets.append(entry)
-        elif leader_matches:
-            survivors.append(entry)
-        else:
-            mismatch = measured_identity_mismatch(entry)
-            if mismatch and not record_not_ours(drive_root, entry, mismatch):
-                survivors.append(entry)
-                blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
-
-    from ouroboros.platform_layer import kill_pid_tree
-
-    measured = [entry for entry in targets if _owned_service_row(entry)]
-    for entry in targets:
-        if not _owned_service_row(entry):
-            pid = int(entry.get("pid") or 0)
-            pgid = int(entry.get("pgid") or 0)
-            if pgid > 0:
-                kill_process_group_id(pgid)
-            else:
-                kill_pid_tree(pid)
-    ended = end_service_rows(drive_root, measured, retained=live_daemon_root_pids(drive_root)) if measured else {}
-    settled: List[Dict[str, Any]] = []
-    deadline = time.monotonic() + max(0.0, float(timeout_sec))
-    while targets and time.monotonic() < deadline:
-        if not any(
-            _fingerprint_matches(entry) or _service_group_survives_leader(entry)
-            for entry in targets
-        ):
-            break
-        time.sleep(0.05)
-    for entry in targets:
-        outcome = ended.get(id(entry))  # a launch row's answer; an older row's end is its liveness below
-        if ((outcome is not None and not outcome["exit_confirmed"])
-                or _fingerprint_matches(entry) or _service_group_survives_leader(entry)):
-            survivors.append(entry)
-            blockers.append(f"custody_service:{int(entry.get('pid') or 0)}")
-            continue
-        mismatch = measured_identity_mismatch(entry) if outcome is not None else {}
-        if mismatch and not record_not_ours(drive_root, entry, mismatch):
-            survivors.append(entry)  # its end is confirmed; the stranger on its pid is not recorded yet
-            blockers.append(f"custody_identity_unrecorded:{int(entry.get('pid') or 0)}")
-            continue
-        if outcome is not None:
-            settled.append(outcome.get("row") or {})
-        if outcome is None or outcome["ended"]:  # a launch with nothing left is only forgotten
-            append_jsonl(drive_root / "logs" / "supervisor.jsonl", {
-                "ts": utc_now_iso(),
-                "type": "process_reaped_for_update",
-                "pid": int(entry.get("pid") or 0),
-                "pgid": int(entry.get("pgid") or 0),
-                "purpose": entry.get("purpose"),
-            })
-    _rewrite_ledger(drive_root, survivors, previous=previous, settled=settled)
-    return not blockers, blockers
+    return quiesce_services(pathlib.Path(drive_root), timeout_sec)
 
 
 def reap_orphaned_processes(
@@ -1443,7 +1404,10 @@ def reap_orphaned_processes(
     # companion mass-reap by handing in an empty set.
     if live_owner_skills is not None and not live_owner_skills:
         live_owner_skills = None
-    from ouroboros.launch_custody import read_custody
+    from ouroboros.launch_custody import read_custody, retire_settled_jobs, windows_kept_row
+
+    if IS_WINDOWS:
+        retire_settled_jobs(drive_root)
 
     custody = read_custody(drive_root, strict=False)
     entries, previous = custody.rows, custody.previous
@@ -1465,6 +1429,11 @@ def reap_orphaned_processes(
     survivors: List[Dict[str, Any]] = []
     measured: List[Dict[str, Any]] = []
     for entry in entries:
+        if windows_kept_row(entry):  # only its Job's proof or a saved positive exit can release the record
+            named = id(entry) in custody.copies  # its saved proof stays until no record names the launch
+            if entry.get("windows_job_settled") is not True or named or id(entry) in custody.unknown:
+                survivors.append(entry)
+            continue
         pid = int(entry.get("pid") or 0)
         scope = str(entry.get("scope") or "task")
         same_session = str(entry.get("session_id") or "") == _SESSION_ID
@@ -1497,7 +1466,7 @@ def reap_orphaned_processes(
             continue
         leader_matches = _fingerprint_matches(entry)
         group_survives = not leader_matches and _service_group_survives_leader(entry)
-        launch = _owned_service_row(entry)  # custody of its marker outlives its leader and that leader's pid
+        launch = _owned_service_row(entry)
         if not leader_matches and not group_survives and not launch:
             mismatch = measured_identity_mismatch(entry)
             if mismatch and not record_not_ours(drive_root, entry, mismatch):

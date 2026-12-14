@@ -418,7 +418,7 @@ def _register_owed_terminal_delivery(
 
 def _settle_or_reopen_intent(
     q: Any, task_id: str, *, owed_ok: bool,
-    intent: Optional[Dict[str, Any]], outcome: str, detail: str,
+    intent: Optional[Dict[str, Any]], outcome: str, detail: str, detached: Optional[dict] = None,
 ) -> None:
     """GR4-1, the ONE registration-failure rule for every settle site: an
     answer that could not be durably owed leaves the intent OPEN — the fenced
@@ -428,6 +428,10 @@ def _settle_or_reopen_intent(
     publication themselves are never gated."""
     from supervisor.task_lifecycle import _release_intent_claim, _settle_intent
 
+    if outcome == "already_settled" and detached is not None:
+        from supervisor.worker_health import offer_detached_terminal
+
+        offer_detached_terminal(q.RUNNING, task_id, detail, expected_row=detached)
     if not owed_ok and intent and intent.get("request_id"):
         _release_intent_claim(
             q, task_id,
@@ -859,7 +863,7 @@ def live_presence_row(row: Any) -> bool:
 
 
 def _finalize_cancel_intent_on_miss(
-    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None,
+    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None, detached: Optional[dict] = None,
 ) -> str:
     """Neither queued nor running: settle an open cancel intent (or a legacy
     ``cancel_requested`` latch file) as cancelled with reconstructed cost.
@@ -972,7 +976,7 @@ def _finalize_cancel_intent_on_miss(
                 unreconciled_runs=unreconciled,
             )
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=settled)
+                                     outcome=SETTLED_ALREADY, detail=settled, detached=detached)
             return CANCEL_ALREADY_SETTLED
         existing = load_task_result(q.DRIVE_ROOT, task_id) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
@@ -993,6 +997,8 @@ def _finalize_cancel_intent_on_miss(
             with acquisition_budget(0), q._queue_lock:
                 retained = [job for job in _deferred_reap_jobs if str(job.get("task_id") or "") == task_id]
                 replaying = any(job.get("_replaying") for job in retained)
+                if detached is not None and q.RUNNING.get(task_id) is not detached:
+                    replaying = True  # the Pause/terminal moved that row; the next custody pass captures its owner
                 if not replaying and adopt:
                     adopted = adopt_registered_answer(q.DRIVE_ROOT, existing, task_id, cause="app_stop",
                                                       attempt=int(existing.get("task_attempt") or 0),
@@ -1009,6 +1015,9 @@ def _finalize_cancel_intent_on_miss(
                             result=_miss_lane_cancel_text(active),
                         ),
                     )
+                    if (detached is not None and (stored or {}).get("status") == STATUS_CANCELLED
+                            and ((stored or {}).get("cancel_origin") or {}).get("request_id") == active.get("request_id")):
+                        q.RUNNING.pop(task_id)  # this committed Stop owns task_done; the old word cannot consume it
         except StoreBusy:  # Q never waits on the store: the open intent returns to the watchdog
             _release_intent_claim(q, task_id, error="result store contended under the queue lock", intent=intent)
             return CANCEL_FAILED
@@ -1033,7 +1042,7 @@ def _finalize_cancel_intent_on_miss(
             owed_ok = _deliver_on_miss(q, task_id, stored or existing, stored_status,
                                        unreconciled_runs=unreconciled)
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=stored_status)
+                                     outcome=SETTLED_ALREADY, detail=stored_status, detached=detached)
             return CANCEL_ALREADY_SETTLED
         # GR2-4 ordering: the delivery seam registers the answer as OWED before
         # the intent settles — a crash between the two replays instead of losing

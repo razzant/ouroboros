@@ -182,7 +182,10 @@ def test_real_admission_hurry_and_pre_running_death_recover(pool, monkeypatch, o
     workers.ensure_workers_healthy()
     job = pool.jobs.get_nowait()
     assert job["kind"] == "confirmed_dead_worker"
-    worker_health.recover_confirmed_dead_worker(job)
+    with monkeypatch.context() as door:  # the death door reads this bus off Q: no word of the dead attempt waits there
+        door.setattr(workers, "get_event_q", lambda **_kw: pool.events)
+        door.setattr(pool.events, "delivery_outstanding", lambda _delivery_id: False, raising=False)
+        worker_health.recover_confirmed_dead_worker(job)
     assert task_id not in queue.RUNNING and pool.jobs.empty()
     assert pool.respawns == [0]
     row = results.load_task_result(pool.root, task_id, strict=True)

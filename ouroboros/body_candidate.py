@@ -424,7 +424,7 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
     leader pid is not the launch.
     """
     try:
-        from ouroboros.launch_custody import read_custody, unsettled_selection
+        from ouroboros.launch_custody import read_custody, unsettled_selection, windows_kept_row
         from ouroboros.platform_layer import pid_provably_gone
         from ouroboros.process_custody import (
             _fingerprint_matches, _owned_service_row, _service_group_survives_leader, custody_record_id,
@@ -451,11 +451,12 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
             return lineage[member] in owners
 
         custody = read_custody(root, every_drive=True)
+        launches = {custody_record_id(row): row for row in custody.rows if _owned_service_row(row) or windows_kept_row(row)}
         # The root each owner ``ours`` will ask about states in its own body, in one read (what its effective read
         # answers); ``ours`` reads whole only an owner that states none or is redirected by a retry.
         named = {str(entry.get("owner_task") or entry.get("task_id") or "") for entry in custody.records
                  if str(entry.get("root_task_id") or "") not in owners}
-        named.update(str(row.get("owner_task") or "") for row in custody.rows if _owned_service_row(row))
+        named.update(str(row.get("owner_task") or "") for row in launches.values())
         lineage.update(stated_roots(root, named - owners))
         active: List[int] = [-1] if custody.blind or not custody.readable else []
         stamped = set()
@@ -469,7 +470,8 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
                 continue
             ledger = entry.get("ledger_entry")
             if isinstance(ledger, dict):
-                if not _owned_service_row(ledger) and (_fingerprint_matches(ledger) or _service_group_survives_leader(ledger)):
+                if entry.get("record_id") not in launches and (
+                        _fingerprint_matches(ledger) or _service_group_survives_leader(ledger)):
                     active.append(pid or -1)
                 continue
             if entry.get("kind") not in {"foreground", "service"}:
@@ -480,7 +482,10 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
                 active.append(-1)  # a named record vanished or became unreadable/invalid
                 continue
             if record.get("executor_type") == "local":
-                if pid <= 0 or not pid_provably_gone(pid):
+                if windows_kept_row(launch := executor._launch_row(record)):
+                    # A legacy executor copy may be the only record of this launch; it is not a second PID target.
+                    launches.setdefault(custody_record_id(launch), launch)
+                elif pid <= 0 or not pid_provably_gone(pid):
                     active.append(pid or -1)  # identity mismatch is not proof of exit
             elif (record.get("record_type") == "foreground"
                   and record.get("backend_completed") is True and (pid <= 0 or pid_provably_gone(pid))):
@@ -491,10 +496,9 @@ def live_lineage_processes(results_root: Any, task_id: str) -> List[int]:
                 continue
             else:
                 active.append(pid or -1)  # Docker backend may live despite host_pid=0
-        launches = [row for row in custody.rows if _owned_service_row(row) and ours(str(row.get("owner_task") or ""))
-                    and custody_record_id(row) not in stamped]
+        owned = [row for rid, row in launches.items() if rid not in stamped and ours(str(row.get("owner_task") or ""))]
         active += [(int(row.get("pid") or 0) or -1) if state == "live" else -1
-                   for row, state in (unsettled_selection(root, launches, custody) if launches else ())]
+                   for row, state in unsettled_selection(root, owned, custody)]
         return active
     except Exception:
         log.debug("ownership set unavailable for %s", task_id, exc_info=True)

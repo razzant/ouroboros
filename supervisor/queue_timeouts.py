@@ -617,6 +617,8 @@ def _enforce_task_timeouts_locked(
     from supervisor.owner_stop import running_owner_stop_tasks
     from supervisor.restart_retention import RETAINED_FOR_BOOT
     from supervisor.worker_owner_wait import waiting_on_owner
+    from supervisor.worker_health import HELD_WORDS
+    from supervisor.worker_pool_lifecycle import stop_held
 
     owner_stop_held = running_owner_stop_tasks(
         _queue().DRIVE_ROOT, grace_sec=_queue().FINALIZATION_GRACE_SEC,
@@ -630,6 +632,10 @@ def _enforce_task_timeouts_locked(
     for task_id, meta in list(_queue().RUNNING.items()):
         if not isinstance(meta, dict) or meta.get(RETAINED_FOR_BOOT):
             continue  # a stop already ended this attempt; its saved work belongs to the next boot
+        worker = workers.WORKERS.get(meta.get("worker_id"))
+        ended_by_door = stop_held(worker) or getattr(worker, "reaping", False) is True  # a stop, custody, health
+        if ended_by_door and worker.busy_task_id == task_id or meta.get(HELD_WORDS):
+            continue  # that door owns this row until it moves it, or its carrier's last words do
         task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
         started_at = float(meta.get("started_at") or 0.0)
         if started_at <= 0:
@@ -830,11 +836,10 @@ def _enforce_task_timeouts_locked(
         if worker_id in workers.WORKERS:
             w = workers.WORKERS[worker_id]
             captured_worker = w
-            if w.busy_task_id == task_id:
-                w.busy_task_id = None
-            # Mark reaping under the lock so assign_tasks and the crash detector both skip
-            # this slot until the reaper installs a fresh worker.
-            w.reaping = True
+            # Mark reaping under the lock so assign_tasks and the crash detector both skip this slot until the
+            # reaper installs a fresh worker. Naming its task and carrying the row until the reaper proves its end,
+            # the slot stays that task's one owner: Stop and a cascade of its tree find it and wait.
+            w.reaping, w.detached_row = True, meta
             proc_handle = w.proc
 
         # Only independent hard bounds reach this memory-only reaper queue.

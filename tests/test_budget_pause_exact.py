@@ -117,7 +117,12 @@ def test_direct_turn_pause_event_parks_the_carried_record_in_pending(tmp_path, m
     persisted, pushed = [], []
     sctx = _supervisor_ctx(tmp_path, workers, queue, persisted, pushed)
     assert workers.RUNNING == {}  # this direct turn has no RUNNING row: its event carries its record
-    _handle_budget_pause(budget_pause.pause_event(task, raised.value.pause), sctx)
+    event = budget_pause.pause_event(task, raised.value.pause)
+    # A carrier's word (its slot stamp, 0 included, or a moved Presence turn's record) whose row is gone parks nothing.
+    for carrier in ({"worker_id": 0}, {"task": {**event["task"], "_presence_turn": True}}):
+        _handle_budget_pause({**event, **carrier}, sctx)
+    assert workers.PENDING == [] and persisted == [] and pushed == []
+    _handle_budget_pause(event, sctx)
     parked = workers.PENDING[0]
     assert parked["id"] == "direct-2" and parked["_is_direct_chat"] is True
     assert parked["_budget_pause"]["exact_continuation"] is True

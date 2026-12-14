@@ -954,7 +954,7 @@ def settled_status_of(row: Any) -> str:
 def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_runs: bool = True) -> bool:
     """Cheap liveness check the HTTP Stop asks only for a settled or row-less cascade target.
 
-    True when the task itself is queued/running, when it still has live
+    True when the task itself is queued/running, when a door still ends a carrier of its tree, when it still has live
     descendants in the queue, when THIS process still runs its paid post-task
     synthesis (the direct-chat turn's in-flight key), when its live review
     operation still owns paid work, when custody holds an open bound run of
@@ -977,9 +977,10 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     task_id = str(task_id or "").strip()
     if not task_id:
         return False
+    from supervisor.worker_pool_lifecycle import carrier_ending_in_tree
     with q._queue_lock:
         self_running = task_id in q.RUNNING
-        self_pending = any(
+        queued_or_ending = carrier_ending_in_tree(task_id) or any(
             isinstance(task, dict) and str(task.get("id") or "") == task_id
             for task in q.PENDING
         )
@@ -987,10 +988,10 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
             str(row.get("task_id") or "")
             for row in _live_descendants_locked(q, task_id, exclude_task_id=task_id)
         ]
-    if self_pending:
+    if queued_or_ending:
         return True
-    # A row whose DURABLE result already settled is a worker winding down, not
-    # live work: its own finalizer owns the removal, and counting it as live would
+    # A row whose DURABLE result already settled is a healthy worker winding down
+    # (one a door still ends counted above): its own finalizer owns the removal, and counting it as live would
     # make a cascade fail its postcondition and answer 503 for the documented
     # natural-completion race. The durable reads happen OUTSIDE the queue lock.
     if self_running and not _settled_status(q.DRIVE_ROOT, task_id):
@@ -1280,12 +1281,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
 
 def task_settlement_liveness(task_id: str) -> Optional[bool]:
     """The probe a destructive custody settlement asks (``task_custody.settle_child_drive``):
-    True while ``task_has_live_ownership`` holds or the id waits in PENDING, None while a
-    reap of this task (its slot or a queued/deferred reap job) makes absence inconclusive
+    True while ``task_has_live_ownership`` holds (a reaping slot names its task) or the id waits in PENDING,
+    None while a queued/deferred reap job of this task makes absence inconclusive
     or the queue cannot be read, False only for proven absence. StoreBusy retains the
     distinct busy cause. Callers without live maps cannot prove absence."""
     q = _queue_module()
-    from supervisor import task_reaper, workers
+    from supervisor import task_reaper
 
     task_id = str(task_id or "").strip()
     if not getattr(q, "INITIALIZED", False):
@@ -1310,9 +1311,8 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
                 return True
             with q._reap_queue.mutex:
                 jobs = [*q._reap_queue.queue, *task_reaper._deferred_reap_jobs]
-            if any(worker.reaping and worker.busy_task_id == task_id for worker in workers.WORKERS.values()) \
-                    or any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
-                return None  # a reap of this task is queued or holds its slot: its process may live
+            if any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
+                return None  # a reap of this task is queued: its process may live
         if not locked:
             settlement_reads(q.DRIVE_ROOT, task_id, locked=False, prepared=reads)
         return False

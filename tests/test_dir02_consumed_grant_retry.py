@@ -8,6 +8,7 @@ from ouroboros import budget_pause as bp, owner_pause, working_checkpoint as wc
 from supervisor import events_budget as eb, queue, worker_health, workers
 from supervisor.owner_pause_control import request_owner_pause
 from tests._budget_pause_exact_helpers import _loop_ctx
+from tests._worker_recovery_helpers import _pool_events
 from tests.test_execution_clock_resume_handover import _supervisor_events
 from tests.test_execution_clock_resume_handover import clock as clock  # pytest fixture export
 from tests.test_retry_pause_generations import _park, _running_actor
@@ -92,6 +93,7 @@ def test_consumed_g1_selection_after_recovery(
         "cost_accounting_status": "available", "cost_final": True})
     monkeypatch.setattr("ouroboros.headless.prepare_terminal_task_files",
                         lambda *_a, **_k: {"terminal_source_present": False})
+    _pool_events(workers, monkeypatch)  # the death door reads the dispatched attempt's bus off Q (``create=False``)
     workers.ensure_workers_healthy()
     job = jobs.get_nowait()
     assert job["kind"] == "confirmed_dead_worker" and job["meta"] is meta
