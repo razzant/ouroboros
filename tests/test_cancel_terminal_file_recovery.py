@@ -5,12 +5,13 @@ import pytest
 
 from ouroboros import cancel_intents, headless
 from ouroboros.task_results import load_task_result, write_task_result
-from tests._cancel_intents_shared import qenv, settled_off_loop  # noqa: F401
+from tests._cancel_intents_shared import qenv, settled_off_loop, stub_worker_retirement  # noqa: F401
 from tests._store_shared import read_result, result_signature
 
 
 @pytest.fixture
 def split(qenv, monkeypatch):  # noqa: F811 -- imported pytest fixture
+    stub_worker_retirement(qenv.q, qenv.workers, monkeypatch)
     task_id = "cancel-files"
     child = headless.prepare_task_drive(qenv.drive, task_id, "empty")
     write_task_result(qenv.drive, "parent", "completed")

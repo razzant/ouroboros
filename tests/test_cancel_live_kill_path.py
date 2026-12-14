@@ -22,7 +22,9 @@ from ouroboros.task_results import (
     write_task_result,
 )
 
-from tests._cancel_intents_shared import _CaptureQueue, _LiveProc, _live_split_drive_task, _seed_llm_response, settled_off_loop
+from tests._cancel_intents_shared import (
+    _CaptureQueue, _LiveProc, _live_split_drive_task, _seed_llm_response, settled_off_loop, stub_worker_retirement,
+)
 from tests._cancel_intents_shared import (  # noqa: F401  (autouse fixture applies on import)
     _reap_spawned_live_procs,
 )
@@ -39,8 +41,10 @@ def test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost(qenv, monkeypat
     """tool cancel → durable intent → custody kills a LIVE worker process →
     post-kill copy runs → settled cancelled result with reconstructed cost and
     salvage → intent settled → typed task_done."""
+    from ouroboros.task_custody import settle_child_drive
     from ouroboros.tools.join_ledger import _cancel_task
 
+    stub_worker_retirement(qenv.q, qenv.workers, monkeypatch)
     task_id = "e2e-cancel"
     task, child_drive, proc = _live_split_drive_task(qenv, task_id)
     write_task_result(qenv.drive, "parent-e2e", STATUS_COMPLETED)
@@ -79,7 +83,10 @@ def test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost(qenv, monkeypat
     assert stored["parent_decision"] == "cancelled"          # stamped at OUTCOME
     assert stored.get("cost_accounting_status") == "available"  # reconstructed
     assert ci.active_intent(qenv.drive, task_id) is None
-    assert not settled_off_loop(qenv.drive, task_id, child_drive), "unretained call history still owns the drive"
+    assert qenv.q.owns_live_queue(qenv.drive) and not qenv.workers.WORKERS
+    retained = settle_child_drive(qenv.drive, task_id, child_drive, live=lambda _: False)
+    assert retained["status"] == "retained" and retained["reason"] == "call_inventory_pending", retained
+    assert child_drive.is_dir()
     # task_done carries the reconstructed accounting — never a fabricated final $0
     # (an empty ledger reconstructs to a CONFIRMED zero, which is fine).
     (done,) = done_events
@@ -87,7 +94,8 @@ def test_e2e_tool_cancel_kills_live_worker_and_settles_with_cost(qenv, monkeypat
     assert done["cost_accounting_status"] == "available"
     from ouroboros.headless import retry_child_task_refs
 
-    retry_child_task_refs(qenv.drive, child_drive, task_id)
+    promoted = retry_child_task_refs(qenv.drive, child_drive, task_id)
+    assert not promoted["child_ref_promotion"]["pending_refs"], promoted["child_ref_promotion"]
     assert settled_off_loop(qenv.drive, task_id, child_drive), "background retention releases the cancelled drive"
 
 
@@ -104,6 +112,10 @@ def test_cancel_keeps_a_split_drive_until_its_detached_marked_process_exits(qenv
     write_task_result(drive, task_id, STATUS_RUNNING)
     (drive / "still-in-use").write_bytes(b"own data")
     monkeypatch.setattr(qenv.q, "_emit_cancel_task_done", lambda *_a, **_kw: None)
+    retire = stub_worker_retirement(qenv.q, qenv.workers, monkeypatch)
+    slots = []
+    monkeypatch.setattr(qenv.workers, "respawn_worker",
+                        lambda wid, *, expected_worker: slots.append((wid, expected_worker)))
 
     cleanup_claimed, release = threading.Event(), threading.Event()
     original = process_scope.end_scope
@@ -128,7 +140,11 @@ def test_cancel_keeps_a_split_drive_until_its_detached_marked_process_exits(qenv
         assert not worker.is_alive() and cleanup_claimed.wait(10)
         assert detached.poll() is None and unrelated.poll() is None
         outcome = task_custody.settle_child_drive(qenv.drive, task_id, drive, live=lambda _: False)
-        assert outcome["reason"] == "task_process_exit_unconfirmed" and (drive / "still-in-use").is_file()
+        assert outcome["reason"] == "related_work_active", outcome  # the queue still names the captured slot
+        [(wid, slot)] = slots
+        assert retire(wid, expected_worker=slot)  # only the exited fixture slot loses its queue claim
+        outcome = task_custody.settle_child_drive(qenv.drive, task_id, drive, live=lambda _: False)
+        assert outcome["reason"] == "task_process_exit_unconfirmed" and (drive / "still-in-use").is_file(), outcome
 
         release.set()
         process_scope.wait_for_cleanups()

@@ -1018,12 +1018,12 @@ class FreeSpace:
             done = self._read_git(root, cmd, purpose="storage_free_pins", cwd=where, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
             out = (done.stdout or "").strip()
-            return int(out) if done.returncode == 0 and out.isdigit() else None
+            size = int(out) if done.returncode == 0 and out.isdigit() else None
         except Exception:
             log.debug("Pins of %s not sized", row.get("snapshot_id"), exc_info=True)
-            return None
-        finally:
-            self._checkpoint()  # a signalled reader may still have returned a normal process result
+            size = None
+        self._checkpoint()  # a normal return can race Stop; do not replace an already witnessed _Stopped
+        return size
 
     @contextlib.contextmanager
     def _watch_command(self):

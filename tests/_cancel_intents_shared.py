@@ -9,6 +9,7 @@ upstream retry-race hardening reads it from both the mint suite and the custody 
 """
 
 from __future__ import annotations
+import os
 import pathlib
 import subprocess
 import sys
@@ -27,6 +28,23 @@ def settled_off_loop(drive, task_id: str, child) -> bool:
 
     return child.is_dir() and settle_child_drive(drive, task_id, child, live=lambda _task: False)["status"] == "removed" \
         and not child.exists()
+
+
+def stub_worker_retirement(queue, workers, monkeypatch):
+    """Model the respawn boundary without launching a replacement worker in this test."""
+    monkeypatch.setattr(queue, "INITIALIZED", True)
+    monkeypatch.setattr(queue, "OWNER_PID", os.getpid())
+
+    def retire(wid, *, expected_worker):
+        with queue._queue_lock:
+            if (workers.WORKERS.get(wid) is not expected_worker or expected_worker.proc.is_alive() is not False
+                    or any(meta.get("worker_id") == wid for meta in queue.RUNNING.values())):
+                return False
+            del workers.WORKERS[wid]
+            return True
+
+    monkeypatch.setattr(workers, "respawn_worker", retire)
+    return retire
 
 
 def _write_root_retry_pair(tmp_path, old_id: str, new_id: str, *, new_status="scheduled"):

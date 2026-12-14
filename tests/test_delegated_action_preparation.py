@@ -205,19 +205,23 @@ def test_a_prepared_capture_without_changes_closes_itself_in_one_call(tmp_path, 
 
 @pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
 def test_apply_shows_a_fresh_recovery_only_file_before_releasing_the_copy(tmp_path, monkeypatch):
-    from ouroboros.subagent_worktrees import find_execution_snapshot
+    from ouroboros.subagent_worktrees import _update_record, find_execution_snapshot
     from ouroboros.workspace_patch_rules import unapplied_file_rows
 
     target, ctx, root, rid, handle = _finished_unsettled(tmp_path, monkeypatch, state="cancelled", edit=False)
     name, contents = r"a\b", b"separately kept\x00"
     copy = pathlib.Path(handle.path)
+    # This is the older file-output capture, not the modern Git B..C patch.
+    _update_record(copy, lambda row: {**row, "file_baseline": {}}, op="test")
     (copy / name).write_bytes(contents)
     try:
         shown = _shown(_integrate_delegated_patch(ctx, rid, "apply", "first look"))
         assert shown["status"] == "ready_no_changes" and shown["has_unapplied_file_outputs"]
         assert not shown.get("head_moved") and not shown["patch_artifact"] and shown["manifest_read"]
         manifest = pathlib.Path(shown["manifest_artifact"])
-        [row] = unapplied_file_rows(json.loads(manifest.read_text(encoding="utf-8")))
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        assert not saved.get("result_commit") and not saved["file_output_changes"]
+        [row] = unapplied_file_rows(saved)
         retained = manifest.parent / row["unapplied_postimage"]["name"]
         assert row["path"] == name and retained.read_bytes() == contents
         assert not current.run(root, rid).patch_disposed and not _rows(root, custody.PATCH_APPLY_STARTED, rid)
