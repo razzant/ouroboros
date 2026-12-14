@@ -11,6 +11,7 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 log = logging.getLogger(__name__)
 
 _MAILBOX_DIR = "memory/owner_mailbox"
+PROJECT_REPLY_CONTEXT = "project_reply_context"  # only the observer root's confirmed, visible Project copy
 
 # Typed mailbox entry kinds. KIND_OWNER_TEXT entries are injected verbatim as
 # owner dialogue; control kinds carry supervisor->worker protocol signals and
@@ -218,15 +219,17 @@ def passive_mail(entry: dict) -> bool:
 
 def member_carriage(fact: dict) -> Optional[tuple]:
     """How a row its holder keeps under carriage ``fact`` reaches the holder's tree: ``(went_to, passive fact)``, or
-    None when it stays with the holder. Another work's context (``context_only``) stays. A row its source room
-    answered (``handled_by_source_room``) goes down as passive context: it wakes no one and owes nothing. Any other
-    row keeps its standing, my human's direct Reply the holder answers (``work_reply``) among them: it went to this
-    work, so its tree hears it as any row that reached the work, while only the holder owes the answer."""
+    None when it stays with the holder. A new ``PROJECT_REPLY_CONTEXT`` copy stays quiet at the observer but goes
+    down as ordinary room context, naming the other work or the source room's routing. Other ``context_only`` copies
+    stay local. The unavailable addressee's own copy stays passive down its tree; a direct Reply goes down as addressed."""
+    went = str(fact.get("went_to") or "")
     if fact.get("context_only") is True:
+        if fact.get(PROJECT_REPLY_CONTEXT) is True and went and not fact.get("delivery_unconfirmed"):
+            return went, {}
         return None
     if fact.get("handled_by_source_room") is True:
-        return str(fact.get("went_to") or ""), {"handled_by_source_room": True}
-    return str(fact.get("went_to") or ""), {}
+        return went, {"handled_by_source_room": True}
+    return went, {}
 
 
 def passive_carriage(ctx: Any) -> dict:

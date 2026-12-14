@@ -544,6 +544,7 @@ def inputs_text(predecessor_task_id: str, copied: List[Dict[str, Any]], authorit
 
 def restore_original_opening(root, original, snapshot, held_messages):
     """Identify a retained opening without a client id. A verified file placeholder counts as an opening with no words."""
+    from ouroboros.chat_references import corpus_reply_target
     from ouroboros.project_dialogue import (opening_input, opening_words, _text_sha256,
                                            owner_message_ref_is_valid, resolve_owner_message_source)
     from ouroboros.owner_relay import origin_files, owner_row_address
@@ -566,7 +567,7 @@ def restore_original_opening(root, original, snapshot, held_messages):
         item = retained_card_input(row, row.get("_owner_source_root") or root) if row else {}
         if row:
             address = owner_row_address(row)
-            if not item and not original.get("reply_to") and (target := reply_target(root, row.get("reply_to"))):
+            if not item and not original.get("reply_to") and (target := corpus_reply_target(root, row.get("reply_to"))):
                 original["reply_to"] = target
         if typed := opening_input(None, root, retained=snapshot.get("input")):
             if (retained_reads_more(item, typed) if has_living_card(typed) or has_living_card(item) else
@@ -720,6 +721,8 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
     the mailbox's receipt (``received``); a repeat shows only its writer's kind beside the listed row (``fill``). Returns
     what this pass alone produces: ``(exact rows by msg_id, entries whose staged files are ours, the chat uploads relays
     quoted, peer rows)``."""
+    from ouroboros.chat_references import corpus_reply_target
+
     exact, attached, quoted, peers = {}, [], [], []
     exact_seen, quoted_rows, agreed = set(), set(), {}
     for entry in rows:
@@ -762,7 +765,8 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
             row.update({} if living else copy_fields(entry))
             if mail_kind := mailbox_mail_kind(entry, living, source=row["source"]):
                 row["mail_kind"] = mail_kind
-            if target := row.get("reply_to") or reply_target(root, entry.get("reply_reference")):  # the message these words reply to
+            read_reply = corpus_reply_target if entry.get("kind") == "owner_text" else reply_target
+            if target := row.get("reply_to") or read_reply(root, entry.get("reply_reference")):
                 row["reply_to"] = target
             keep(carded(row, entry, root), msg_id)  # a live delivery's card, or a late answer's snapshot, beside the words
             if files:
@@ -1132,6 +1136,7 @@ def _opening_message(root, ref, text, metadata: dict) -> dict:
 def _relay_owner_inputs(root, entry: dict):
     """Yield the new owner inputs and their uploads from an explicit relay, verified against each source store."""
     from ouroboros.answer_facts import carried_form_reading
+    from ouroboros.chat_references import corpus_reply_target
     from ouroboros.owner_relay import origin_files, owner_row_identity, owner_text, row_attachments
     from ouroboros.work_reply import verified_relay_rows
 
@@ -1141,7 +1146,8 @@ def _relay_owner_inputs(root, entry: dict):
             item["reply_to"] = card_reference_view(item["reply_to"])
         if not item:
             carried = row.get("corpus_answer") or {}  # a rebuilt quote's card, rejoined by its address
-            target = card_reference_view(carried.get("reply_to") or {}) or reply_target(source_root, row.get("reply_to"))
+            target = card_reference_view(carried.get("reply_to") or {}) or corpus_reply_target(
+                source_root, row.get("reply_to"), held=row.get("_owner_reply_target"))
             item = {"source": row_source(row, "owner_mailbox", source_root), "content": owner_text(row),
                     **{k: carried[k] for k in ("source_task_id", "quiz_id") if carried.get(k)},
                     **({"reply_to": target} if target else {})}

@@ -60,7 +60,7 @@ from ouroboros.answer_facts import (
 from ouroboros.chat_references import _same_selection as _same_selection, accepted_work_card, reply_target as reply_target, selected_reply_target
 from ouroboros.chat_uploads import retained_attachments_note as attachments_line
 from ouroboros.delegated_owner_projection import (AUTHORED_SOURCE, CARD_FACTS, COPY_EVENT, COPY_WORDS, REPLY_ADDRESS, REPLY_FACTS,
-                                                  captured_reply_author, copy_facts, named_by_adjacency, reply_context)
+                                                  WORK_CARD_REPLY, captured_reply_author, copy_facts, named_by_adjacency, reply_context)
 from ouroboros.store import StoreError
 
 log = logging.getLogger(__name__)
@@ -269,7 +269,8 @@ def _deduped(rows: List[Dict[str, Any]], *, addressed: bool = False, form_readin
                 source, body = flat_answer_view(row["answer_input"], row["source"], row["text"],
                                                 historical=form_reading is not None)
                 first.update(text=body, source=source, answer_input=row["answer_input"])
-        first.update({k: row[k] for k in ("row_sha256", *REPLY_FACTS) if row.get(k) and k not in first})
+        card_facts = (WORK_CARD_REPLY,) if digest and digest == first.get("row_sha256") else ()
+        first.update({k: row[k] for k in ("row_sha256", *REPLY_FACTS, *card_facts) if row.get(k) and k not in first})
         if citation := _mapping(row.get("reply_citation")):
             prior = first.setdefault("reply_citation", citation)
             # Two carriers of the same reply can differ only in whether they could read the original.
@@ -449,7 +450,7 @@ def _words_rows(item: Mapping[str, Any], *, carrier: str, task_id: str, content:
                  ref=ref or row_ref(item), attachments=item.get("attachments") if attachments is None else attachments,
                  row_sha256=item.get("row_sha256"), mail_kind=item.get("mail_kind")) | copy_facts(item)]
     target = _mapping(item.get("reply_to"))
-    if card := accepted_work_card(target):  # a work card: its line beside the words, as a held row's
+    if not _card_input_row(item) and (card := accepted_work_card(target)):
         return reply_context(rows, card, None, None)
     if target.get("program_source") in PROGRAM_REPLY_SOURCES:
         target = {"address": target.get("address"), "author": "Program message"}  # its exact source is a separate data row
@@ -900,9 +901,11 @@ def task_governing_words(task: Mapping[str, Any], *, addressed: bool = False) ->
                    task_id=item.get("task_id"), ts=item.get("ts"), ref=item.get("ref"), author=item.get("author"),
                    attachments=item.get("attachments"), row_sha256=item.get("row_sha256"), mail_kind=item.get("mail_kind")) | copy_facts(item, *REPLY_FACTS)
         if _kept(row):
-            for key in ("answer_input", "reply_citation"):
-                if isinstance(fact := item.get(key), Mapping):
-                    row[key] = dict(fact)
+            row.update((key, dict(fact)) for key in ("answer_input", "reply_citation")
+                       if isinstance(fact := item.get(key), Mapping))
+            if (row["source"] in OWNER_WORD_SOURCES and not row.keys() & {"answer_input", "reply_citation", REPLY_ADDRESS}
+                    and (card := accepted_work_card(item.get(WORK_CARD_REPLY)))):
+                row[WORK_CARD_REPLY] = card
             if row["source"] == REPLY_TARGET and item.get("reply_view") in ("authored", "unread"):
                 row["reply_view"] = item["reply_view"]
             if addressed and isinstance(item.get("address"), str):
@@ -1152,7 +1155,7 @@ def _listed_refs(row: Mapping[str, Any]) -> set:
 def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "") -> List[Dict[str, Any]]:
     """The rows the Safety check reads for this run's work, shaped as its corpus rows (``source``, ``content``, ``msg_id`` =
     the row's reference, ``reply_to`` = the card or message it answers, ``ts`` = its time where one was recorded): the
-    corpus, the field it inherited (a reply target folded into its row; an answer's card by its own address, ``card_reference``),
+    corpus, its inherited field (the row's named target, its submitted card, or the accepted work-card reference),
     then the rows it holds that reached this work (a rebuilt answer with the card it carries), both shown ``carried`` (this
     copy's path, never whom my human wrote to); one row per source (``source_refs``), the first kept with the card and time
     a later copy adds, the opening dated by its door (``_opening``). Never a room, context or marked row: a permission my
@@ -1213,20 +1216,17 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "") -> List
             listed = add({**item, "row_sha256": next(iter(found))} if len(found) == 1 else item)
             if _opening(item, origin) and origin.get("ts") and not listed.get("ts"):
                 listed["ts"] = str(origin["ts"])
-    last: Dict[str, Any] | None = None  # the field row a following reply target belongs to
     bodies, came = _reply_bodies(fields), ({} if _private else {"carried": True})  # shown, never in an identity
     for row in fields:
-        if row["source"] == REPLY_TARGET:
-            if row.get("reply_view"):
-                continue  # selected targets are paired by their citation, never by adjacency
-            if last is not None and not last.get("reply_to"):
-                last["reply_to"] = {"address": row["ref"], "author": row.get("author") or "", "text": row["text"]}
-            last = None
+        if row["source"] == REPLY_TARGET or row["carrier"].startswith("went to "):
             continue
         fact = _mapping(row.get("answer_input"))  # an answer's own card: its address and the body the field kept there
         target = (_carried_selection(row.get("reply_citation"), bodies)
-                  or card_reference_view(card_reference(fact, bodies.get(_reply_body_key(fact.get("reply_address")), {}))))
-        last = None if row["carrier"].startswith("went to ") else add({"source": row["source"], "content": row["text"], "msg_id": row["ref"], **came,
+                  or card_reference_view(card_reference(fact, bodies.get(_reply_body_key(fact.get("reply_address")), {})))
+                  or row.get(WORK_CARD_REPLY))
+        if not target and (body := bodies.get(_reply_body_key(row.get(REPLY_ADDRESS)))):
+            target = {"address": body["ref"], "author": body.get("author") or "", "text": body["text"]}
+        add({"source": row["source"], "content": row["text"], "msg_id": row["ref"], **came,
                     **{key: row[key] for key in ("row_sha256", "mail_kind") if row.get(key)},
                     **({"ts": row["ts"]} if row["ts"] else {}), **({"reply_to": target} if target else {})})
     root = _data_root(ctx)

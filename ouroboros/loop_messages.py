@@ -353,6 +353,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
     metadata = getattr(ctx, "task_metadata", None)
     metadata = metadata if isinstance(metadata, dict) else {}
     from ouroboros.answer_facts import answer_source, card_input, unrecorded_entry_input
+    from ouroboros.chat_references import corpus_reply_target
     from ouroboros.delegated_owner_projection import COPY_EVENT, COPY_WORDS, door_words
     from ouroboros.dialogue_provenance import run_origin
     from ouroboros.owner_quiz import late_answer_ref, late_answer_owner_text
@@ -423,12 +424,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
             composed = isinstance(author, dict) and author.get("kind") == "ui_control"
             stamped = run_origin({"metadata": metadata})["owner_ingress"] and not composed
             root = getattr(ctx, "budget_drive_root", None) or getattr(ctx, "drive_root", None)
-            target = reply_target(root, metadata.get("reply_reference")) if stamped else {}
+            door = metadata.get("origin_message_ref") or {}
+            read_reply = corpus_reply_target if stamped and door.get("row_sha256") else reply_target
+            target = read_reply(root, metadata.get("reply_reference")) if stamped else {}
             # A late answer's head: my human's words with the card they answered, never the host's frame; a press
             # without words is their act, kept under the door's own message id and time.
             if stamped and (submitted := card_input(metadata, root, "initial_user")):
                 from ouroboros.safety_evidence import opening_card_mail_kind
-                door = metadata.get("origin_message_ref") or {}
                 opening_kind = opening_card_mail_kind(submitted)
                 _loop()._record_owner_directive(ctx, source=submitted["source"], content=submitted["content"],
                         reply_to=submitted.get("reply_to"), origin={**{key: door.get(key) for key in ("chat_id", "client_message_id", "ts", "row_sha256")},
@@ -442,14 +444,13 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Op
                 content = ""
             elif snapshot.get("attachments") and isinstance(metadata.get("origin_message_text"), str):
                 content = metadata["origin_message_text"]
-            door = metadata.get("origin_message_ref") or {}  # its hash proves where my human's words end in the content
             _loop()._record_owner_directive(ctx, source="initial_user" if stamped else "initial_text", content=content,
                                             origin={"row_sha256": door["row_sha256"], **door_words(door, content)}
                                             if stamped and door.get("row_sha256") else None,
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
-    return target
+    return {} if (target or {}).get("kind") == "work_card" else target  # the preview is not an authored source row
 
 
 def owner_source_sha256(ctx: Any) -> str:
