@@ -617,47 +617,6 @@ def test_describe_this_update_then_apply_read_the_description_as_prose(engine, w
         thread.join(timeout=5)
 
 
-# The door's destination, through the real producers and consumers: the gateway's admission and Main's
-# history read by the real router (``door``), the task's tool rows by the real tool-log writer, Main by
-# chat.js, and the navigation by app.js's own revealQuotedSource and ``ouro:open-task`` listener, read
-# from app.js verbatim. Only the shell stands in: ``showPage`` switches the page and announces it, and the page
-# navigation's ``capture`` names the place a jump leaves (app.js revealQuotedSource takes its origin there).
-MAIN_BOOT = """<script type="module">
-import {initDashboard} from '/static/modules/dashboard.js';
-import {initUpdates} from '/static/modules/updates.js';
-import {createChatInstance} from '/static/modules/chat.js';
-import {apiClient} from '/static/modules/api_client.js';
-import {tr} from '/static/modules/i18n.js';
-const state={activePage:'dashboard',dashboardActiveSubtab:'updates',projectChatIds:new Set(),unreadCount:0};
-const handlers=new Map();
-const ws={on(type,fn){(handlers.get(type)||handlers.set(type,new Set()).get(type)).add(fn);return()=>handlers.get(type).delete(fn);},
-    isConnected:()=>true,send(){}};
-window.emit=(type,payload)=>handlers.get(type)?.forEach(fn=>fn(payload));
-let generation=0;
-window.mainChat=createChatInstance({ws,state,chatId:1,stateSnapshots:{begin:()=>({generation:++generation,requestedAt:Date.now()}),
-    gate(){return Promise.resolve(this.begin());},isCurrent:()=>true,apply(){}}});
-mainChat.page.classList.remove('active');
-const dashboard=initDashboard({state}); dashboard.page.classList.add('active');
-initUpdates({mount:document.getElementById('dashboard-panel-updates'),state,ws});
-dashboard.activateTab('updates');
-window.appState=state; window.notices=[];
-const showPage=async(name)=>{
-    document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
-    document.getElementById(`page-${name}`).classList.add('active');
-    state.activePage=name;
-    window.dispatchEvent(new CustomEvent('ouro:page-shown',{detail:{page:name}}));
-    return true;
-};
-const app=await (await fetch('/static/app.js')).text();
-const door=app.slice(app.indexOf('async function revealQuotedSource('),app.indexOf('\\nfunction freshProjectRow'));
-const noProject=()=>{throw new Error('a Main task never reads Projects');};
-const pageNavigation={capture:()=>({key:state.activePage})};
-new Function('apiClient','mainChat','state','showPage','pageNavigation','showToast','tr','fetchJson','openProjectPanel',
-    'let projectNavigationGeneration = 0;\\n'+door)(apiClient,mainChat,state,showPage,pageNavigation,text=>notices.push(text),tr,noProject,noProject);
-window.ready=true;
-</script>"""
-
-
 def _successor(root, handle, task, lineage):
     """The request's current task after a host retry or an admitted Continue, recorded by their own writers
     as the backend tests record them: the first attempt spoke once, its successor has not spoken yet."""
@@ -691,17 +650,18 @@ def _successor(root, handle, task, lineage):
     ("webkit", 390, 844, None, "", "held"), ("chromium", 1044, 653, 1, "", "held"),
     ("chromium", 1044, 653, 1, "retry", "held"), ("chromium", 1044, 653, 1, "continue", "held")])
 def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monkeypatch, engine, width, height,
-                                                                      owner_chat, lineage, reply, tmp_path):
+                                                                      owner_chat, lineage, reply, tmp_path, request):
     """Describe this update pressed before any owner message (the binding known empty) or after the web owner bound
     Main, through the real gateway: the server admits the request as Main's work with no fetch, and the status frame
     it broadcasts reaches the window before the answer does, so the writer and its door show while the press is
     still unanswered; an answer that never arrives is said beside that writer, never taken for it. The request's
     current task (the first one, a host retry or an admitted Continue) calls a tool before it says anything, and
-    the note's door lands on the card Main draws for that task, focused under the header, without a history read
+    the note's door lands on the card Main draws for that task, focused under the header, without a second history read
     (around-history has no row of it yet and answers absent)."""
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
         pytest.skip("Set OUROBOROS_RUN_UI_SMOKE=1")
-    playwright = pytest.importorskip("playwright.sync_api")
+    monkeypatch.setenv("OUROBOROS_UI_BROWSER_ENGINE", engine)
+    ui = request.getfixturevalue("subscription_ui")
     from ouroboros import update_letter as ul
     from ouroboros.task_results import write_task_result
     from tests.test_update_description import _read_only
@@ -713,23 +673,7 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     reads = _read_only(monkeypatch, _checked(monkeypatch))  # the server reads what its last check recorded
     output = diagnostic_directory(tmp_path, "update-description-door", publish=True)
     case = {"key": _key(), "commits": 1, "version": "6.114.0", "qualification": None}
-    history_reads, held = [], []
-
-    class Handler(SimpleHTTPRequestHandler):
-        def log_message(self, *_args):
-            pass
-
-        def do_GET(self):
-            if self.path == "/fixture":
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                html = (WEB / "index.html").read_text(encoding="utf-8").replace(
-                    '<script type="module" src="/static/app.js"></script>', MAIN_BOOT)
-                self.wfile.write(html.encode("utf-8"))
-            else:
-                self.path = self.path.removeprefix("/static")
-                super().do_GET()
+    history_reads, held, sockets = [], [], []
 
     def respond(route):
         url = urlparse(route.request.url)
@@ -745,105 +689,141 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
             if url.path == "/api/update/description":
                 held.append((route, answer))  # the server has answered; the window has not heard it yet
                 return
-            route.fulfill(status=answer.status_code, content_type="application/json", body=answer.content)
+            route.fulfill(status=answer.status_code, json={**answer.json(), "profile_scope": PREVIEW_SCOPE})
+
+    page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 980, timezone_id="UTC")
+    page.route_web_socket("**/ws", lambda socket: (sockets.append(socket), _open_serving_socket(socket)))
+    for path in ("update/status", "update/description", "chat/history*"):
+        page.route("**/api/" + path, respond)
+    page.goto(ui["url"] + "/#dashboard")
+    page.click('[data-dashboard-tab="updates"]')
+    action = page.locator("#updates-letter-action")
+    assert action.inner_text() == "Describe this update"
+    action.click()
+    for _ in range(100):  # the gateway has admitted; its answer is held from the window
+        if held:
+            break
+        page.wait_for_timeout(100)
+    [task] = door.pending
+    assert task["chat_id"] == 1, "the panel's request is Main's work, even before any owner message"
+    assert json.loads(held[0][1].content)["status"] == "queued" and door.frames
+    task_id = task["id"]
+    assert reads == [False], "the press read the recorded check and fetched nothing"
+    # The server's status frame arrives first: the writer and its door show while the press is unanswered.
+    sockets[-1].send(SAVED)
+    door_button = page.locator("#updates-letter-task button")
+    door_button.wait_for()
+    assert task_id in page.locator("#updates-letter-note").inner_text()
+    assert page.locator("#btn-update-check").is_disabled() and action.is_hidden()
+    page.evaluate("window.heldDoor=document.querySelector('#updates-letter-task button')")
+    route, answer = held.pop()
+    if reply == "lost":
+        route.abort()
+    else:
+        route.fulfill(status=answer.status_code, content_type="application/json", body=answer.content)
+    page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
+    note = page.locator("#updates-letter-note").inner_text()
+    if reply == "lost":  # the writer is a status fact, not this press's answer
+        assert note.startswith("This press received no confirmation (")
+    else:
+        assert not note.startswith("This press received no confirmation")
+    assert task_id in note and len(door.pending) == 1, "nothing is asked again on its own"
+    assert page.evaluate("window.heldDoor===document.querySelector('#updates-letter-task button')"), (
+        "the door stayed the same node from the frame to the answer")
+
+    # The current task calls a tool before its first message (the real tool-log writer).
+    door.pending.clear()
+    write_task_result(door.root, task_id, "running")
+    if lineage:
+        task_id, task = _successor(door.root, task_id, task, lineage)
+    queue.RUNNING[task_id] = {"task": task}
+    call = {"task_id": task_id, "tool": "query_data", "args": {"kind": "update_material"},
+            **invocation_fields(new_invocation("door-read-1", {"execution_id": "door-exec",
+                                                               "round_id": "door-round", "llm_call_id": "door-llm"}, 1))}
+    meta = {"root_task_id": task_id, "delegation_role": "root"}
+    for row in ({"type": "tool_call_started", "ts": "2026-10-30T09:59:58Z"},
+                {"type": "tool_call", "status": "ok", "is_error": False, "elapsed_ms": 1,
+                 "result_preview": "material", "ts": "2026-10-30T09:59:59Z"}):
+        assert append_call_row(meta, door.root / "logs", {**call, **row})["task_log"] is True
+    around = door.client.get("/api/chat/history", params={"chat_id": 1, "around": f"task:{task_id}"}).json()
+    assert around["anchor"]["state"] == "absent", "around-history has no row of it before it speaks"
+    # Main is away, so its task is first drawn from the ordinary return read after the press.
+    card = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"]')
+    assert not card.count()
+    sockets[-1].send(SAVED)
+    page.wait_for_function(f"document.querySelector('#updates-letter-note').textContent.includes('{task_id}')")
+    before = len(history_reads)
+    shot = output / f"main-card-{engine}-{width}-{owner_chat}-{lineage or 'first'}.png"
+
+    door_button.click()
+    unavailable = page.get_by_text("This task is unavailable.", exact=True)
+    page.wait_for_function("document.querySelector('#page-chat .is-quote-target') || document.body.innerText.includes('This task is unavailable.')")
+    assert not unavailable.count(), history_reads
+    card.wait_for(state="attached")
+    landed = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"].is-quote-target')
+    landing = landed.evaluate("""el => {
+        const card = el.getBoundingClientRect(), feed = el.closest('#chat-messages').getBoundingClientRect();
+        return { focused: document.activeElement === el, top: card.top, feedTop: feed.top,
+                 feedBottom: feed.bottom, page: document.getElementById("page-chat").classList.contains("active"), address: el.dataset.rowAddress };
+    }""")
+    assert landing["focused"] and landing["page"] and landing["address"] == f"task:{task_id}", landing
+    assert landing["feedTop"] - 2 <= landing["top"] < min(height, landing["feedBottom"]), landing
+    assert not [read for read in history_reads if "around" in read], history_reads
+    assert [read.get("reason") for read in history_reads[before:]] == ["resume"], history_reads
+    page.screenshot(path=str(shot), full_page=False)
+    print(f"UPDATE_DESCRIPTION_SCREENSHOT={shot}")
+    assert ui["errors"].unexpected() == []
+
+
+@pytest.mark.parametrize("choice", ["missing", "leave", "write", "scroll"])
+def test_update_task_door_waits_for_a_return_without_stealing_a_later_choice(subscription_ui, door, choice):
+    """A genuinely absent task takes one exact lookup. Leaving, writing or reading while Main catches up cancels it."""
+    case = FIXTURE["small"]
+    page = subscription_ui["page"]
+    reads, held = [], []
+
+    def history(route):
+        query = dict(parse_qsl(urlparse(route.request.url).query))
+        reads.append(query)
+        answer = door.client.get("/api/chat/history", params=query)
+        payload = {**answer.json(), "profile_scope": PREVIEW_SCOPE}
+        if query.get("reason") == "resume":
+            held.append((route, payload))
         else:
-            route.fulfill(content_type="application/json", body="{}")
+            route.fulfill(status=answer.status_code, json=payload)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, directory=str(WEB)))
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with playwright.sync_playwright() as pw:
-            if engine == "webkit" and not Path(pw.webkit.executable_path).is_file():
-                pytest.skip(f"{engine} is not installed in the test interpreter")
-            browser = getattr(pw, engine).launch(headless=True)
-            try:
-                page = browser.new_page(viewport={"width": width, "height": height}, has_touch=width < 980,
-                                        timezone_id="UTC")
-                errors = PageErrors(page, engine)
-                page.route("**/api/**", respond)
-                page.goto(f"http://127.0.0.1:{server.server_port}/fixture")
-                page.wait_for_function("window.ready")
-                action = page.locator("#updates-letter-action")
-                assert action.inner_text() == "Describe this update"
-                action.click()
-                for _ in range(100):  # the gateway has admitted; its answer is held from the window
-                    if held:
-                        break
-                    page.wait_for_timeout(100)
-                [task] = door.pending
-                assert task["chat_id"] == 1, "the panel's request is Main's work, even before any owner message"
-                assert json.loads(held[0][1].content)["status"] == "queued" and door.frames
-                task_id = task["id"]
-                assert reads == [False], "the press read the recorded check and fetched nothing"
-                # The server's status frame arrives first: the writer and its door show while the press is unanswered.
-                page.evaluate("window.emit('update_progress_changed')")
-                door_button = page.locator("#updates-letter-task button")
-                door_button.wait_for()
-                assert task_id in page.locator("#updates-letter-note").inner_text()
-                assert page.locator("#btn-update-check").is_disabled() and action.is_hidden()
-                page.evaluate("window.heldDoor=document.querySelector('#updates-letter-task button')")
-                route, answer = held.pop()
-                if reply == "lost":
-                    route.abort()
-                else:
-                    route.fulfill(status=answer.status_code, content_type="application/json", body=answer.content)
-                page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
-                note = page.locator("#updates-letter-note").inner_text()
-                if reply == "lost":  # the writer is a status fact, not this press's answer
-                    assert note.startswith("This press received no confirmation (")
-                else:
-                    assert not note.startswith("This press received no confirmation")
-                assert task_id in note and len(door.pending) == 1, "nothing is asked again on its own"
-                assert page.evaluate("window.heldDoor===document.querySelector('#updates-letter-task button')"), (
-                    "the door stayed the same node from the frame to the answer")
-
-                # The current task calls a tool before its first message (the real tool-log writer).
-                door.pending.clear()
-                write_task_result(door.root, task_id, "running")
-                if lineage:
-                    task_id, task = _successor(door.root, task_id, task, lineage)
-                queue.RUNNING[task_id] = {"task": task}
-                call = {"task_id": task_id, "tool": "query_data", "args": {"kind": "update_material"},
-                        **invocation_fields(new_invocation("door-read-1", {"execution_id": "door-exec",
-                                                                           "round_id": "door-round", "llm_call_id": "door-llm"}, 1))}
-                meta = {"root_task_id": task_id, "delegation_role": "root"}
-                for row in ({"type": "tool_call_started", "ts": "2026-10-30T09:59:58Z"},
-                            {"type": "tool_call", "status": "ok", "is_error": False, "elapsed_ms": 1,
-                             "result_preview": "material", "ts": "2026-10-30T09:59:59Z"}):
-                    assert append_call_row(meta, door.root / "logs", {**call, **row})["task_log"] is True
-                around = door.client.get("/api/chat/history", params={"chat_id": 1, "around": f"task:{task_id}"}).json()
-                assert around["anchor"]["state"] == "absent", "around-history has no row of it before it speaks"
-                # Main reads its newest page as on any arrival and draws the task's card.
-                page.evaluate("mainChat.refreshHistory({revision: 1})")
-                card = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"]')
-                card.wait_for(state="attached")
-                page.evaluate("window.emit('update_progress_changed')")
-                page.wait_for_function(f"document.querySelector('#updates-letter-note').textContent.includes('{task_id}')")
-                before = [read for read in history_reads if "around" in read]
-                shot = output / f"main-card-{engine}-{width}-{owner_chat}-{lineage or 'first'}.png"
-
-                door_button.click()
-                page.wait_for_function("document.querySelector('#page-chat .is-quote-target') || notices.length")
-                assert page.evaluate("notices") == [], "the door lands; it never says the task is unavailable"
-                landed = page.locator(f'#page-chat .chat-live-card[data-task-id="{task_id}"].is-quote-target')
-                landing = landed.evaluate("""el => {
-                    const card = el.getBoundingClientRect(), feed = el.closest('#chat-messages').getBoundingClientRect();
-                    return { focused: document.activeElement === el, top: card.top, feedTop: feed.top,
-                             feedBottom: feed.bottom, page: window.appState.activePage, address: el.dataset.rowAddress };
-                }""")
-                assert landing["focused"] and landing["page"] == "chat" and landing["address"] == f"task:{task_id}", landing
-                assert landing["feedTop"] - 2 <= landing["top"] < min(height, landing["feedBottom"]), landing
-                assert [read for read in history_reads if "around" in read] == before == [], "no history read"
-                page.screenshot(path=str(shot), full_page=False)
-                print(f"UPDATE_DESCRIPTION_SCREENSHOT={shot}")
-                assert errors.unexpected() == []
-            finally:
-                browser.close()
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
+    page.route_web_socket("**/ws", _open_serving_socket)
+    page.route("**/api/update/status", lambda route: route.fulfill(json=_status(case, _letter(case, "writing"))))
+    page.route("**/api/chat/history*", history)
+    page.goto(subscription_ui["url"] + "/#dashboard")
+    page.click('[data-dashboard-tab="updates"]')
+    with page.expect_request(lambda r: "reason=resume" in r.url):
+        page.click("#updates-letter-task button")
+    page.wait_for_selector("#page-chat.active")
+    [(route, payload)] = held
+    if choice == "leave":
+        page.click('[data-nav-page="dashboard"]')
+        page.wait_for_selector("#page-dashboard.active")
+    elif choice == "write":
+        page.fill("#chat-input", "still writing")
+    elif choice == "scroll":
+        page.locator("#chat-messages").hover()
+        page.mouse.wheel(0, -120)
+        page.evaluate(FRAMES)
+    route.fulfill(json=payload)
+    unavailable = page.get_by_text("This task is unavailable.", exact=True)
+    if choice == "missing":
+        unavailable.wait_for()
+        assert [r.get("around") for r in reads if "around" in r] == [f"task:{TASK}"]
+    else:
+        if choice != "leave":
+            page.wait_for_selector('#chat-messages[data-history-hydrated="true"]')
+        page.evaluate(FRAMES)
+        assert not unavailable.count() and not any("around" in r for r in reads), reads
+        if choice == "write":
+            assert page.locator("#chat-input").evaluate("el => el === document.activeElement && el.value === 'still writing'")
+        if choice == "leave":
+            assert page.locator("#page-dashboard.active").is_visible()
 
 
 @pytest.mark.parametrize(("engine", "width", "height", "found"), [

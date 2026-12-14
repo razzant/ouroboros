@@ -2413,7 +2413,7 @@ export function createChatInstance({
         viewport: messagesDiv, header: pageHeader, composer: inputArea };
     const canRefreshRoom = () => !destroyed && isInstanceVisible() && !page.hidden;
     const sharedRead = createSharedReadTracker({ chatId, feed: messagesDiv, band,
-        shown: () => !destroyed && !leaving && !page.hidden && attended() });
+        shown: () => !destroyed && !page.hidden && attended() });
     const RECEIPT = { reason: 'read_receipt' };  // its reads and the pages its opening walks
     const readReceipt = createProjectReadReceipt({ onNote: sharedRead.sample, isConnected: wsUp, isUnopened: unopened,
         read: async (fresh, whole, why, current) => {
@@ -3333,6 +3333,7 @@ export function createChatInstance({
         revealQuestion,
         revealSource: replies.reveal,
         drawsSource: replies.draws,
+        forJump: () => catchUp.forJump(reading),
         search: replies.search,
         cancelHistoryPaint: readReceipt.cancel,
         // app.js offers each room its /api/state snapshots (it polls); a room away takes none, catching up on return.
