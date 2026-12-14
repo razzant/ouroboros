@@ -797,6 +797,7 @@ def retain_original_run_answers(ctx, attempt, record, result):
     review decision keeps its own sources and quorum."""
     from ouroboros import review_ledger as ledger
     from ouroboros.review_operation import retained_original_run_answer
+    from ouroboros.review_waiting import ReviewRecordUnreadable, revise_readable
 
     drive = ledger.ledger_root(ctx)
     subject = result.get("subject") or {}
@@ -869,7 +870,10 @@ def retain_original_run_answers(ctx, attempt, record, result):
         if not changed:
             raise ledger.RecordUnchanged()
         return current
-    return ledger.revise_record(drive, rid, append)
+    try:
+        return revise_readable(drive, rid, append)
+    except ReviewRecordUnreadable:  # nothing was written: the collected result stands, a later collection tries again
+        return None
 
 
 def _read_back(ctx, task, seat, words, role):

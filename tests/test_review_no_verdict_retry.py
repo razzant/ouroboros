@@ -9,6 +9,7 @@ same budget and cycle cap).
 from __future__ import annotations
 
 import contextlib
+import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ class ScriptedReviewer:
     answer is the reply text, or ``LOST``: the connection fails after the request left."""
 
     def __init__(self, drive: Path, answers):
-        self.drive, self.answers, self.sends = drive, list(answers), []
+        self.drive, self.answers, self.sends = drive, answers if callable(answers) else list(answers), []
 
     def __call__(self, *_args, **_kwargs):  # stands in for ``LLMClient()``
         return self
@@ -49,7 +50,10 @@ class ScriptedReviewer:
                                     root_task_id=str(getattr(scope, "root_task_id", "") or task))
 
         def send():
-            answer = self.answers.pop(0) if self.answers else ""
+            if callable(self.answers):
+                answer = self.answers(kwargs)
+            else:
+                answer = self.answers.pop(0) if self.answers else ""
             self.sends.append(answer)
             if answer is LOST:
                 raise LOST("the connection reset after the request left")
@@ -58,6 +62,17 @@ class ScriptedReviewer:
 
         response = ua.execute_physical_attempt(request, send)
         return response["choices"][0]["message"], dict(response.get("usage") or {})
+
+
+class LedgerReviewer(ScriptedReviewer):
+    """A production client's reply (``LLMClient.chat``): the physical attempts this call made and its settled final
+    price, which the seat's projection sums once per attempt (``ReviewAttemptCosts``), an empty answer's resend
+    included."""
+
+    def chat(self, **kwargs):
+        with ua.capture_attempt_ids() as ids:
+            message, usage = super().chat(**kwargs)
+        return message, {**usage, "cost_final": True, "ledger_attempt_ids": list(ids)}
 
 
 def _one_packet_seat(monkeypatch) -> None:
@@ -403,10 +418,20 @@ def project(tmp_path, monkeypatch):
 
 
 def test_a_plain_review_change_repeat_after_an_empty_answer_is_a_new_paid_attempt(project, monkeypatch):
-    from ouroboros.tools import review as review_mod
-    from ouroboros.tools.review_change import run_review_change
+    """Both purchases keep the round's retry key on their one paid row and bill every physical send to their own record
+    id (#3418): each record states its purchase's whole price once, as the ledger's seat does, and the price reads two
+    reviews. A change-only PASS (coupling not performed) is no reusable verdict, so at the cap the identical call is a
+    $0 refusal, while an explicit read of either reference returns that purchase at $0 beside its retained bill."""
+    import json
 
-    reviewer = ScriptedReviewer(project.drive, ["", "", CLEAN])
+    from ouroboros import usage_store
+    from ouroboros.review_price import REVIEW_USAGE_CATEGORY, _seat_selection
+    from ouroboros.review_state import load_state
+    from ouroboros.tools import review as review_mod
+    from ouroboros.tools.review_change import _handle_review_change, run_review_change
+
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    reviewer = LedgerReviewer(project.drive, ["", "", CLEAN])
     monkeypatch.setattr(review_mod, "LLMClient", reviewer)
     ask = dict(subject="index", goal="Bump the value", scope="app.py")
     first = run_review_change(project.ctx, **ask)
@@ -414,9 +439,149 @@ def test_a_plain_review_change_repeat_after_an_empty_answer_is_a_new_paid_attemp
     second = run_review_change(project.ctx, **ask)
     assert second["reused"] is False and second["record_id"] != first["record_id"]
     assert reviewer.sends == ["", "", CLEAN]
+    assert (second["aggregate"], second["per_question"]["change"]) == ("NOT_PERFORMED", "PASS"), second
     assert [(row["seat_id"], row["status"]) for row in second["rows"]] == [("t1", "responded")]
     assert second["rows"][0]["operation_id"] != first["rows"][0]["operation_id"]
     assert _attempts(project.drive, "review_change") == [(1, True, "reviewed"), (2, True, "reviewed")]
+    records = [review_ledger.load_record(project.drive, outcome["record_id"]) for outcome in (first, second)]
+    assert [record["review_wave_id"] for record in records] == [first["record_id"], second["record_id"]]
+    assert records[0]["fingerprints"]["retry_key"] == records[1]["fingerprints"]["retry_key"]
+    assert [(row.review_record_id, row.review_retry_key) for row in load_state(project.drive).attempts if row.paid] == [
+        (record["record_id"], record["fingerprints"]["retry_key"]) for record in records], "one payer per purchase"
+    # Two empty sends, then one answer, at $0.001 each: every send counted once, in its own purchase only.
+    bills = {first["record_id"]: 0.002, second["record_id"]: 0.001}
+    assert {record["record_id"]: record["cost"] for record in records} == {
+        record_id: {"usd": usd, "unknown": False} for record_id, usd in bills.items()}
+    with usage_store.read(project.drive) as txn:
+        seats = txn.review_seat_costs(*_seat_selection(REVIEW_USAGE_CATEGORY), limit=10)
+    assert sorted((seat["wave_id"], seat["row_id"], round(seat["usd"], 6), seat["priced"]) for seat in seats) == sorted(
+        (record_id, "t1", usd, 1) for record_id, usd in bills.items()), "two reviews, never one sample of both"
+    paid = [(1, True, "reviewed"), (2, True, "reviewed")]
+    third = run_review_change(project.ctx, **ask)
+    assert (third["reused"], third["aggregate"], third["dispatch_refusal"]["kind"]) == (
+        False, "NOT_DISPATCHED", "review_cycles_exhausted"), third
+    assert third["record_id"] not in bills and third["cost"] == {"usd": 0.0, "unknown": False}
+    assert len(reviewer.sends) == 3 and _attempts(project.drive, "review_change") == paid
+    for outcome in (second, first):
+        text = _handle_review_change(project.ctx, review_reference=outcome["review_reference"], read=True)
+        read = json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+        assert (read["record_id"], read["reused"], read["aggregate"]) == (
+            outcome["record_id"], True, outcome["aggregate"]), read
+        assert read["cost"] == {"usd": 0.0, "unknown": False}
+        assert (read["review_wave_id"], read["wave_cost"]) == (
+            outcome["record_id"], {"usd": bills[outcome["record_id"]], "unknown": False})
+    assert len(reviewer.sends) == 3 and _attempts(project.drive, "review_change") == paid
+
+
+@pytest.mark.parametrize("compacted", [False, True], ids=["row", "compacted_row"])
+def test_a_cyber_pro_adviser_repeat_after_empty_answers_sends_again_under_its_own_bill(project, monkeypatch, compacted):
+    """Cyber Pro, one unmarked packet adviser alone: it answers nothing twice (its send and the API rail's recovery),
+    so its settled wave forms no verdict and is no ``reusable_outcome``. The identical call with capacity left is a new
+    purchase: its seat's reserved operation is not the one custody cached (``review_custody``), so it sends one new paid
+    attempt billed to its own record id, never the old operation again, also when the first wave's row was compacted
+    first (#3418). Its full answer then repeats free at the cap, where a counted request of the counted pool beside it
+    is a $0 refusal."""
+    from ouroboros.review_state import load_state, update_state
+    from ouroboros.review_state_custody import _strip_attempt_heavy_payload
+    from ouroboros.tools import review as review_mod
+    from ouroboros.tools.review_change import run_review_change
+
+    set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/gpt-5.6-sol", effort="high", marked=False),
+                                             pool_seat("t2", "openai/gpt-5.6-sol", effort="high")))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    reviewer = LedgerReviewer(project.drive, ["", "", CLEAN])
+    monkeypatch.setattr(review_mod, "LLMClient", reviewer)
+    ask = dict(subject="index", goal="Bump the value", scope="app.py", reviewers=["t1"], reason="a second look only")
+    first = run_review_change(project.ctx, **ask)
+    assert (first["state"], first["aggregate"], first["per_row"]) == ("settled", "NOT_PERFORMED", {"t1": "unanswered"})
+    assert (first["panel"]["seats"], first["panel"]["additional"], len(reviewer.sends)) == (0, ["t1"], 2), first
+    first_seats = _seats(first["record_id"], project.drive)
+    if compacted:  # outside the newest fifty rows: the first wave's roster is gone from its row
+        update_state(project.drive, lambda state: _strip_attempt_heavy_payload(state.attempts[-1]))
+        assert load_state(project.drive).attempts[-1].raw_stripped
+    second = run_review_change(project.ctx, **ask)
+    assert (second["reused"], second["aggregate"], second["per_row"]) == (False, "NOT_PERFORMED", {"t1": "PASS"}), second
+    assert reviewer.sends == ["", "", CLEAN], "one new physical send, never the first wave's replay"
+    [(seat, status, state, operation)] = _seats(second["record_id"], project.drive)
+    assert (seat, status, state) == ("t1", "responded", "settled") and operation != first_seats[0][3]
+    assert (second["review_wave_id"], second["cost"]) == (second["record_id"], {"usd": 0.001, "unknown": False})
+    assert first["review_wave_id"] == first["record_id"] != second["record_id"]
+    assert _seats(first["record_id"], project.drive) == first_seats, "the first wave stays what it was"
+    paid = [(1, True, "reviewed"), (2, True, "reviewed")]
+    assert _attempts(project.drive, "review_change") == paid
+    repeat = run_review_change(project.ctx, **ask)
+    assert (repeat["record_id"], repeat["reused"], repeat["cost"]) == (second["record_id"], True, {"usd": 0.0, "unknown": False})
+    counted = run_review_change(project.ctx, subject="index", goal="Bump the value", scope="app.py")
+    assert (counted["aggregate"], counted["dispatch_refusal"]["kind"]) == ("NOT_DISPATCHED", "review_cycles_exhausted")
+    assert len(reviewer.sends) == 3 and _attempts(project.drive, "review_change") == paid
+
+
+def test_a_cyber_pro_purchase_that_asks_an_adviser_another_question_sends_its_seats_again(project, monkeypatch):
+    """#3418: two unmarked Cyber Pro advisers answered; the author keeps one and asks the other the coupling question
+    alone. The round's retry key omits the panel, so custody still caches both seats' answers under it, while the new
+    composition misses the ledger's exact reuse: a new purchase whose seats send their own reserved operations, never
+    the first purchase's answers to another question."""
+    from ouroboros.tools import review as review_mod
+    from ouroboros.tools.review_change import run_review_change
+
+    set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/gpt-5.6-sol", effort="high", marked=False),
+                                             pool_seat("t2", "openai/gpt-5.6-sol", effort="high"),
+                                             pool_seat("t3", "openai/gpt-5.6-sol", effort="high", marked=False)))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "3")
+    coupling = json.dumps({"coupling": shared._coupling_matrix("Synthetic coupling answer")})
+    coupling_role = None
+    reviewer = LedgerReviewer(project.drive, lambda call: coupling if call["model_role"] == coupling_role else CLEAN)
+    monkeypatch.setattr(review_mod, "LLMClient", reviewer)
+    ask = dict(subject="index", goal="Bump the value", scope="app.py", reason="second looks only")
+    first = run_review_change(project.ctx, **ask, reviewers=["t1", "t3"])
+    assert (first["state"], first["panel"]["seats"], len(reviewer.sends)) == ("settled", 0, 2), first
+    coupling_role = "reviewer:t3"  # Script the second purchase by seat, independently of worker order.
+    second = run_review_change(project.ctx, **ask, reviewers=["t1"], coupling_only=["t3"])
+    assert (second["reused"], second["state"], len(reviewer.sends)) == (False, "settled", 4), second
+    assert sorted(reviewer.sends[2:]) == sorted([CLEAN, coupling])
+    earlier = {operation for *_seat, operation in _seats(first["record_id"], project.drive)}
+    seats = _seats(second["record_id"], project.drive)
+    assert sorted(seat for seat, *_ in seats) == ["t1", "t3"] and not earlier & {row[3] for row in seats}, seats
+    assert {(status, state) for _seat, status, state, _operation in seats} == {("responded", "settled")}, seats
+    record = review_ledger.load_record(project.drive, second["record_id"])
+    assert {row["seat_id"]: row["parts_answered"] for row in record["rows"]} == {"t1": ["change"], "t3": ["coupling"]}
+    assert _attempts(project.drive, "review_change") == [(1, True, "reviewed"), (2, True, "reviewed")]
+
+
+@pytest.mark.parametrize("recorded, sent, billed", [
+    ("rl-purchase", "", "rl-purchase"),                  # its record names the purchase
+    ("review:legacy-round", "", "review:legacy-round"),  # an older record's retry-key id stays as written
+    (None, "rl-purchase", "rl-purchase"),                # crashed before its record: the sent request names it
+    (None, "", ""),                                      # neither names one: a rejoin mints none
+])
+def test_a_rejoined_change_wave_bills_the_purchase_it_collects(tmp_path, monkeypatch, recorded, sent, billed):
+    """Collecting an open wave buys nothing, so it never bills a new id, nor this call's: its record's, else the
+    one its sent request carried (with that request's exhibit), else none."""
+    from ouroboros import review_evidence
+    from ouroboros.review_body_fact import BodyFact
+    from ouroboros.reviewer_slot_config import ComposedPanel
+    from ouroboros.tools import review_change
+    from ouroboros.tools.review_subject import FrozenSubject, ReviewSubjectSpec
+
+    ctx = SimpleNamespace(drive_root=tmp_path / "data", task_id="task-rejoin", workspace_root=tmp_path)
+    wave = review_change._Wave(
+        request=review_change.ReviewChangeRequest(subject="index", surface="change"),
+        frozen=FrozenSubject(spec=ReviewSubjectSpec(root_kind="active_workspace", root=str(tmp_path), kind="index"),
+                             diff_text="", diff_sha="diff", tree_sha="tree", parent_sha="parent"),
+        panel=ComposedPanel((), False, {}), root=tmp_path, fact=BodyFact("unknown", "unknown"), layer="core", rules={},
+        enforcement="advisory", contract_fp="contract", rebuttal_sha="", retry_key="review:round", reuse_key="reuse",
+        root_task_id="", record_id="rl-this-call", label="rejoin", usage_wave_id="rl-this-call")
+    record = None if recorded is None else {"record_id": "rl-open", "review_wave_id": recorded,
+                                            "preflight_execution": {"status": "recorded"}}
+    monkeypatch.setattr(review_change, "load_record", lambda _root, _record_id: record)
+    monkeypatch.setattr(review_evidence, "pending_review_origin", lambda _reader: ({"status": "sent"}, sent))
+    monkeypatch.setattr(review_change.review_frames, "recorded_frames", lambda _reader: {})
+    attempt = SimpleNamespace(review_record_id="rl-open", review_retry_key="review:round")
+    rejoined = review_change._rejoin_wave(ctx, wave, attempt)
+    assert (rejoined.record_id, rejoined.usage_wave_id, rejoined.retry_key) == ("rl-open", billed, "review:round")
+    assert rejoined.execution == {"status": "recorded" if record else "sent"}
 
 
 @pytest.fixture

@@ -18,6 +18,7 @@ import pytest
 from ouroboros import memory_view as mv
 from tests import _memory_inventory_shared as shared
 from tests.test_place_focus import focus as focus
+from tests._chronicle_pages import read_everything
 
 NANNY_ROUTE = {"configured_subagent": {"id": "leaf", "route": {"kind": "agent_session", "harness": "claude"}}}
 API_ROUTE = {"configured_subagent": {"id": "researcher", "route": {"kind": "api_model", "model": "m"}}}
@@ -1740,7 +1741,7 @@ def test_standalone_host_notices_survive_f1_coalesce_interleaved_other_rooms_and
     repo = tmp_path / "repo"
     repo.mkdir(parents=True, exist_ok=True)
     registry = ToolRegistry(repo_dir=repo, drive_root=root)
-    registry.set_context(ToolContext(repo_dir=repo, drive_root=root, task_id="integrator-1", current_chat_id=1))
+    registry.set_context(read_everything(ToolContext(repo_dir=repo, drive_root=root, task_id="integrator-1", current_chat_id=1)))
     sealed = json.loads(registry.execute(
         "chronicle_write",
         {

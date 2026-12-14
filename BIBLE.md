@@ -135,8 +135,8 @@ Ouroboros remains one personality across restarts. Identity, scratchpad, chat hi
   continuity into retrieval.
 - **Infinite horizon, variable granularity.** The horizon of memory — all
   of my time and all of my rooms — is never shortened; only granularity
-  varies, by retelling into a page, a part or an account that keeps the
-  addresses of its originals. A tight window is answered first by removing
+  varies, by my telling that stands in place of what it retells and keeps
+  its originals' addresses. A tight window is answered first by removing
   what carries no meaning of its own — repeated deliveries of one source, raw
   payloads whose facts stay in view behind an exact reader, syntax a loader
   can bring back while what the capability does stays in view — and then by

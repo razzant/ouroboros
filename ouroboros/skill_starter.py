@@ -9,7 +9,7 @@ only absent/blank means defaults. Completing it installs once in the background;
 OUROBOROS_STARTER_SKILLS_TURN_ON (default true) decides first enablement. An install
 that never shows onboarding (headless, Colab, a preset) runs the same installer at its first start with
 the default list. ``state/skill_starter.json`` records the outcome so the installer never runs twice:
-built-ins work offline, and a hub skill that could not be fetched yet is retried at a later start. A confirmed
+built-ins need no network but wait for unreadable local sources; deferred choices retry at a later start. A confirmed
 Reset creates a new offer; the committed completion's choice survives an interrupted handoff to the installer. An
 existing install that upgrades gets only the bundled default-on built-ins, once (``skill_builtin``);
 Browse shows the recommended shelf instead. The marker's ``defaults_offered`` names the default-on
@@ -23,6 +23,7 @@ import logging
 import pathlib
 import threading
 import time
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional
 
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
@@ -280,25 +281,22 @@ def starter_groups(drive_root: pathlib.Path, *, rows: Optional[List[Dict[str, An
     }
 
 
-def record_defaults_offered(drive_root: pathlib.Path, names: List[str]) -> None:
-    """Default-on built-ins this install was offered: no later start offers them again. Never raises."""
-    try:
-        done = set(read_marker(drive_root).get("defaults_offered") or [])
-        if names and not set(names) <= done:
-            _write_marker(drive_root, defaults_offered=sorted(done | set(names)))
-    except Exception:
-        log.warning("Starter skill default offer could not be recorded", exc_info=True)
+def record_defaults_offered(drive_root: pathlib.Path, names: List[str], *, reset_id: str) -> None:
+    """Merge only completed offers under the writer; a failed save keeps the seed receipt owed."""
+    def change(marker: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if marker.get("reset_id", "") != reset_id:
+            raise MarkerUnreadable("The starter list changed during the built-in offer.")
+        done = set(marker.get("defaults_offered") or [])
+        return {"defaults_offered": sorted(done.union(names))} if set(names) - done else None
+
+    if names:
+        update_marker(drive_root, change, fsync=True)
 
 
 def _presented_defaults(repo_dir: Optional[pathlib.Path]) -> List[str]:
     from ouroboros.skill_builtin import bundled_skills_dir, default_on_names
 
     return default_on_names(pathlib.Path(repo_dir) / "skills" if repo_dir is not None else bundled_skills_dir())
-
-
-def _record_presented_defaults(drive_root: pathlib.Path, repo_dir: Optional[pathlib.Path]) -> None:
-    """A starter choice presented the default-on built-ins (ticked by default); an untick stands."""
-    record_defaults_offered(drive_root, _presented_defaults(repo_dir))
 
 
 def reset_builtin_card_consented(marker: Dict[str, Any], name: str, reset_id: str) -> bool:
@@ -309,7 +307,8 @@ def reset_builtin_card_consented(marker: Dict[str, Any], name: str, reset_id: st
 
 
 def _install_ticked(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str, Any]],
-                    repo_dir: Optional[pathlib.Path], turn_on: bool, reset_id: str = "") -> Dict[str, Any]:
+                    repo_dir: Optional[pathlib.Path], turn_on: bool, reset_id: str = "",
+                    name_check: Optional[Callable[[str, str], str]] = None) -> Dict[str, Any]:
     """One selected item in the install lane. An untouched switch may turn on; a recorded Off stays Off."""
     from ouroboros.skill_install_record import read_install_record, update_install_record
     from ouroboros.skill_loader import skill_state_dir_path
@@ -317,14 +316,12 @@ def _install_ticked(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str,
     from ouroboros.skill_sources import BUILTIN_ID, load_sources, source_by_id, source_key
     from ouroboros.skill_uninstall_state import starter_uninstall_recorded
 
-    marker = read_marker(drive_root)
+    marker = _writable_marker(drive_root)
     if (marker.get("reset_id", "") != reset_id
             or reset_id and (_confirmed_reset_id(drive_root, marker) != reset_id
                              or marker.get("state") != "running" or item_id not in (marker.get("requested") or []))):
         raise SkillInstallError("reset_changed", "This starter list no longer belongs to the confirmed Reset.")
-    uninstalled = SkillInstallError("owner_uninstalled", "The owner uninstalled this skill; the Reset does not "
-                                                         "install it again.")
-    if reset_id and (name := _withdrawn_choice(marker, item_id)):  # read inside the lane: a queued uninstall stands
+    if name := _withdrawn_choice(marker, item_id):  # read inside the lane: a queued uninstall stands
         outcome = _uninstalled_outcome(name, marker["withdrawn"][item_id])
         raise SkillInstallError(outcome["code"], outcome["error"])
     source_id, _, entry = item_id.partition("/")
@@ -334,19 +331,27 @@ def _install_ticked(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str,
     except Exception as exc:  # an unreadable policy decides nothing: the item stays pending
         raise SkillInstallError("source_unread", "The settings could not be read; the starter waits.") from exc
     current = source_by_id(current_rows, source_id)
-    if reset_id and starter_uninstall_recorded(drive_root, item_id, reset_id, source_key(current) if current else None):
-        raise uninstalled  # its durable mark: the marker's note was cut short or predates this queued choice
+    key = source_key(current) if current else None
+    if (reset_id or key == "builtin") and starter_uninstall_recorded(drive_root, item_id, reset_id, key):
+        outcome = _uninstalled_outcome(entry)  # the marker's note may have been interrupted
+        raise SkillInstallError(outcome["code"], outcome["error"])
     if (current or selected) and (not current or not selected or not source_key(selected)
                                   or source_key(current) != source_key(selected)
                                   or current.get("part") != selected.get("part")):
         raise SkillInstallError("source_unread", "The selected source changed while its starter list was being read.")
-    if reset_id and (refused := _identity_refusal(marker.get("selected_sources") or {}, current_rows, item_id)):
+    if refused := _identity_refusal(marker.get("selected_sources") or {}, current_rows, item_id):
         raise SkillInstallError(refused["code"], refused["error"])  # never from a source view the owner did not tick
     consented = source_id == BUILTIN_ID and reset_builtin_card_consented(marker, entry, reset_id)
     explicit = bool(reset_id and ((marker.get("origin") == "onboarding" and marker.get("reset_reselect") is True)
                                   or consented))
+    check_selected = None
+    if current and current["kind"] == "builtin":
+        from ouroboros.skill_builtin import automatic_name_check
+
+        check_selected = partial(name_check or automatic_name_check(drive_root), source_id)
     result = install_item(drive_root, item_id, actor="owner", reason="starter skills", turn_on_when_ready=turn_on,
-                          rows=current_rows, repo_dir=repo_dir, starter_reset_id=reset_id, starter_adopt=explicit)
+                          rows=current_rows, repo_dir=repo_dir, starter_reset_id=reset_id, starter_adopt=explicit,
+                          starter_name_check=check_selected)
     name = str(result.get("name") or "")
     if reset_id:
         result = {**result, "starter_reset_id": reset_id}
@@ -363,13 +368,14 @@ def _install_ticked(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str,
 
 
 def _install_one(drive_root: pathlib.Path, item_id: str, rows: List[Dict[str, Any]],
-                 repo_dir: Optional[pathlib.Path], reset_id: str = "") -> Dict[str, Any]:
+                 repo_dir: Optional[pathlib.Path], reset_id: str = "",
+                 name_check: Optional[Callable[[str, str], str]] = None) -> Dict[str, Any]:
     from ouroboros.config import get_starter_skills_turn_on
     from ouroboros.skill_source_install import SkillInstallError, run_in_lane, start_review
 
     try:
         result = run_in_lane(drive_root, "install", item_id, lambda: _install_ticked(
-            drive_root, item_id, rows, repo_dir, get_starter_skills_turn_on(), reset_id),
+            drive_root, item_id, rows, repo_dir, get_starter_skills_turn_on(), reset_id, name_check),
             message=f"Installing starter skill {item_id}")
     except SkillInstallError as exc:
         status = ("pending" if exc.code in _RETRY_CODES
@@ -400,14 +406,14 @@ def _uninstalled_outcome(name: str, fact: Optional[Dict[str, Any]] = None) -> Di
                 "error": "A copy of this skill was uninstalled during setup and its source was not recorded, so it is "
                          "not installed automatically. Install it from Extensions › Skills if you want it."}
     return {"status": "skipped", "code": "owner_uninstalled", "name": name,
-            "error": "The owner uninstalled this skill after setup; the Reset does not install it again."}
+            "error": "The owner uninstalled this skill; setup will not install it again."}
 
 
 def _withdrawn_choice(marker: Dict[str, Any], item_id: str) -> str:
-    """The folder name whose owner uninstall withdrew this Reset's unsettled choice ``item_id``, else ""."""
+    """The folder name whose owner uninstall withdrew the current starter's choice, else empty."""
     fact = (marker.get("withdrawn") or {}).get(item_id)
     return str(fact.get("name") or item_id) if isinstance(fact, dict) and fact.get("reset_id") == marker.get(
-        "reset_id") else ""
+        "reset_id", "") else ""
 
 
 def _keep_withdrawn(current: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -485,8 +491,8 @@ def _choices_removed(marker: Dict[str, Any], name: str, removed: Optional[Dict[s
                  if (results.get(item) or {}).get("status") not in {"installed", "skipped", "failed"}]
     if native_target:
         builtin_key = source_key({"kind": "builtin"})
-        return [item for item in unsettled if item == f"{BUILTIN_ID}/{native_target}"
-                and bound_key(item) in (None, builtin_key)], []
+        return [item for item in unsettled if item.partition("/")[2] == native_target and (
+            bound_key(item) == builtin_key or item == f"{BUILTIN_ID}/{native_target}" and bound_key(item) is None)], []
     items = [item for item in unsettled if not proven_other(item) and (
         item == named or same_view(item) or not (registry or kind) and (results.get(item) or {}).get("name") == name)]
     deferred = [item for item in unsettled
@@ -495,19 +501,19 @@ def _choices_removed(marker: Dict[str, Any], name: str, removed: Optional[Dict[s
 
 
 def _uninstall_reads(drive_root: pathlib.Path, removed: Optional[Dict[str, Any]]) -> tuple:
-    """The settings an uninstall's withdrawal reads under a Reset, outside the marker's lock, and their source rows
-    where the removed copy names an entry (``removed_identity``); settings that cannot be read, or that were not read
-    because no Reset showed yet, are None (unknown, never "no choice"), with no rows. So are they where the source list
-    cannot be read, whatever names the copy."""
+    """Read source views before locking the marker when a Reset or a pending built-in list can withdraw a choice."""
+    from ouroboros.skill_sources import load_sources, sources_problem
+    from ouroboros.skill_uninstall_state import removed_starter_view
+
     try:
-        if not read_marker(drive_root).get("reset_id"):
-            return [], None  # a Reset the strict read inside the lock finds was not read for: unknown
-    except Exception:  # noqa: BLE001 — the strict read inside the lock decides
-        return [], None
-    try:
-        from ouroboros.skill_sources import load_sources
+        marker = read_marker(drive_root)
+        if not marker.get("reset_id") and not (marker.get("state") in {"pending", "running"} and (
+                (removed or {}).get("native_target") or removed_starter_view(removed)[1] == "builtin")):
+            return [], None  # a newly opened choice the locked read finds was not read for: unknown
 
         settings = _current_settings()
+        if sources_problem(settings):
+            return [], None  # no withdrawal from the fallback source list
         return (load_sources(settings) if removed else []), settings
     except Exception:  # noqa: BLE001
         return [], None
@@ -538,15 +544,30 @@ def _fresh_choice(drive_root: pathlib.Path, marker: Dict[str, Any],
 
 def _withdrawal(drive_root: pathlib.Path, marker: Dict[str, Any], name: str, removed: Optional[Dict[str, Any]],
                 rows: List[Dict[str, Any]], settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """The Reset scope and withdrawn items for an owner uninstall. Withdraw unfinished items or the choice Finish
-    already committed, including while the marker is fresh. An unproven choice waits for the owner's own install;
+    """The scope and withdrawn items for an owner uninstall. Outside Reset this only covers pending built-ins.
+    Under Reset it also covers a choice Finish committed while the marker is fresh. An unproven choice waits for the owner's own install;
     ``{"unknown": True}`` means the choice could not be read, not that there was none."""
     reset_id, state = marker.get("reset_id"), marker.get("state")
+    if not reset_id:
+        from ouroboros.skill_uninstall_state import removed_starter_view
+
+        scope = {"scope": ("", False)}
+        if state not in {"pending", "running"} or not (
+                (removed or {}).get("native_target") or removed_starter_view(removed)[1] == "builtin"):
+            return scope
+        if settings is None:
+            return {"unknown": True}
+        configured = starter_ids(drive_root, settings) if settings.get(STARTER_SETTING, "") != "" else None
+        items, _ = _choices_removed(marker, name, removed, rows, configured=configured)
+        if items:
+            scope.update(items=items, withdrawn={**_withdrawn_kept(marker)["withdrawn"],
+                                                **dict.fromkeys(items, {"name": name, "reset_id": ""})})
+        return scope
     selection, known = _fresh_choice(drive_root, marker, settings)
     if not known or (reset_id and state in {"pending", "running"} and settings is None):
         return {"unknown": True}  # an unread choice, including configured defaults, cannot be withdrawn safely
     scope = (str(reset_id or ""), bool(reset_id and state == "fresh" and selection is None))
-    if not reset_id or (state not in {"pending", "running"} and selection is None):
+    if state not in {"pending", "running"} and selection is None:
         return {"scope": scope}
     configured = (starter_ids(drive_root, settings)
                   if settings is not None and settings.get(STARTER_SETTING, "") != "" else None)
@@ -561,22 +582,22 @@ def _withdrawal(drive_root: pathlib.Path, marker: Dict[str, Any], name: str, rem
 
 def withdraw_before_uninstall(drive_root: pathlib.Path, name: str,
                               removed: Optional[Dict[str, Any]] = None) -> Optional[tuple[str, bool]]:
-    """Before an owner uninstall removes any file: the choices of this Reset it removes are withdrawn durably (one
-    fsynced marker write, ``withdrawn``), so a stop between the removal and its uninstall mark
-    (``write_uninstall_tombstone``, the sweep's authority, written only once the payload is gone) never lets the Reset
-    install them again. ``removed``: what names the copy (``removed_identity``); the choices that may be an unproven
+    """Before any file goes, withdraw matching starter choices with a fsynced marker write. A stop before
+    ``write_uninstall_tombstone`` (which records only confirmed removal) cannot revive a withdrawn choice.
+    ``removed``: what names the copy (``removed_identity``); the choices that may be an unproven
     one are deferred. Outcomes, cards and the mark wait for the removal (``after_owner_uninstall``).
     Returns ``(reset_id, before_choice)`` from this read (empty id outside a Reset), or ``None`` if the choice or
     its durable withdrawal could not be established. In that case the caller removes nothing. An interrupted
     removal leaves the choice withdrawn but records no payload removal. Never raises."""
     try:
+        from ouroboros.skill_uninstall_state import removed_starter_view
+
         rows, settings = _uninstall_reads(drive_root, removed)  # before the marker's lock, as every writer
         with _MARKER_LOCK:
             marker = strict_marker(drive_root)
-            if marker is None:  # nothing is written over it
-                return None if _earlier_reset(pathlib.Path(drive_root)) else ("", False)
-            if not marker.get("reset_id"):
-                return "", False  # ordinary uninstall has no Reset choice to read or withdraw
+            if marker is None:  # a pending built-in choice or Reset may still stand; do not remove first
+                needs_choice = (removed or {}).get("native_target") or removed_starter_view(removed)[1] == "builtin"
+                return None if needs_choice or _earlier_reset(pathlib.Path(drive_root)) else ("", False)
             withdrawal = _withdrawal(drive_root, marker, name, removed, rows, settings)
             if withdrawal.get("unknown"):
                 return None
@@ -644,6 +665,11 @@ def _review_recorded(drive_root: pathlib.Path, name: str, digest: str, thread: t
     return review_job_recorded(drive_root, name, digest)
 
 
+def _builtin_choice_views(ids: List[str], builtin_ids: set[str]) -> Dict[str, Any]:
+    return {source_id: {"key": "builtin", "part": ""} for item in ids
+            if (source_id := item.partition("/")[0]) in builtin_ids}
+
+
 def _identity_refusal(views: Dict[str, Any], rows: List[Dict[str, Any]], item_id: str) -> Optional[Dict[str, Any]]:
     """The outcome of a chosen item whose source is not the view Finish bound (``selected_sources``), else None."""
     from ouroboros.skill_sources import source_by_id, source_key
@@ -656,6 +682,9 @@ def _identity_refusal(views: Dict[str, Any], rows: List[Dict[str, Any]], item_id
     if not isinstance(view, dict) or (row and not view.get("unresolved") and view.get("key") == source_key(row)
                                       and view.get("part", "") == (row.get("part") or "")):
         return None
+    if view.get("key") == "builtin":
+        return {"status": "pending", "code": "source_unread",
+                "error": "The selected built-in source is unavailable; the starter waits."}
     return {"status": "failed", "code": "source_unresolved", "error": "No source had this id when the skill was chosen "
             "at Finish; it is not installed automatically."} if view.get("unresolved") else {
         "status": "failed", "code": "source_changed", "error": "The source this skill was chosen from has changed."}
@@ -683,28 +712,50 @@ def run_starter(drive_root: pathlib.Path, ids: Optional[List[str]], *, origin: s
     ``None`` uses the configured list or resolves defaults as sources are read. A missing source leaves
     the run pending so a later start can add newly read defaults without revisiting settled voice choices.
     """
+    from ouroboros.skill_builtin import automatic_name_check
     from ouroboros.skill_source_catalog import read_snapshot, refresh_source
     from ouroboros.skill_sources import load_sources, source_by_id
 
     with _LOCK:
-        prior = read_marker(drive_root)
+        prior = _writable_marker(drive_root)
+        opened = prior
         reset_id = prior.get("reset_id", "")
         if expected_reset_id is not None and reset_id != expected_reset_id:
             return prior
-        if reset_id:
-            if _start_state(drive_root, prior) not in {"running", "pending"}:
-                return prior
+        retrying = _start_state(drive_root, prior) in {"running", "pending"}
+        if reset_id and not retrying:
+            return prior
+        if retrying and (reset_id or "requested" in prior):
             ids = None if prior.get("resolve_default") else list(prior.get("requested") or [])
             origin = str(prior.get("origin") or origin)
+
+        def begin(**fields: Any) -> tuple[Dict[str, Any], bool]:
+            wrote = False
+
+            def change(current: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                nonlocal wrote
+                keys = ("state", "reset_id", "origin", "requested", "resolve_default")
+                if any(current.get(key) != opened.get(key) for key in keys):
+                    return None  # Finish or another setup generation chose while the settings were being read
+                if "defaults_offered" in fields:
+                    fields["defaults_offered"] = sorted(set(current.get("defaults_offered") or [])
+                                                        .union(fields["defaults_offered"]))
+                wrote = True
+                return fields
+
+            marker = update_marker(drive_root, change, fsync=True)
+            return marker, wrote
+
         try:
             settings = _current_settings()
         except Exception:  # an unreadable policy: nothing is chosen from defaults; a later start reads it again
             log.warning("Starter skills wait: the settings could not be read", exc_info=True)
-            if reset_id:
-                return _write_marker(drive_root, expected_reset_id=reset_id, state="pending")
-            return _write_marker(drive_root, state="pending", origin=origin, requested=list(ids or []),
-                                 resolve_default=ids is None)
+            if retrying:
+                return begin(state="pending")[0]
+            return begin(state="pending", origin=origin, requested=list(ids or []), resolve_default=ids is None,
+                         defaults_offered=_presented_defaults(repo_dir))[0]
         rows = load_sources(settings)
+        prior_offers = prior.get("defaults_offered")
         defaults = ids is None and settings.get(STARTER_SETTING, "") == ""
         builtin_rows = [row for row in rows if row["kind"] == "builtin"]
         voice_defaults = defaults and origin == "onboarding"
@@ -723,31 +774,47 @@ def run_starter(drive_root: pathlib.Path, ids: Optional[List[str]], *, origin: s
         def save(**fields: Any) -> Dict[str, Any]:
             return _write_marker(drive_root, expected_reset_id=reset_id, **fields)
 
-        offered = sorted(set(prior.get("defaults_offered") or []) | set(_presented_defaults(repo_dir)))
+        # A frozen list only speaks for the bundle represented when it was chosen, never the bundle at retry.
+        offer = {}
+        if defaults or prior_offers is None:
+            presented = _presented_defaults(repo_dir)
+            if retrying and not defaults:  # an old frozen marker lacking an offer can prove only its own ticks
+                presented = [name for name in presented if f"builtin/{name}" in chosen]
+            offer = {"defaults_offered": sorted(set(prior_offers or []).union(presented))}
         # Until the refresh finishes, keep the prior defaults so a crash preserves outstanding choices.
         requested = list(dict.fromkeys([*chosen, *(prior.get("requested") or [])])) if defaults else chosen
-        marker = save(defaults_offered=offered, state="running", origin=origin, requested=requested,
-                      resolve_default=defaults,
-                      **({"voice_defaults_skipped": sorted(skipped)} if voice_defaults else {}))
-        if marker.get("reset_id", "") != reset_id:
+        builtin_ids = {row["id"] for row in builtin_rows}
+        views = _builtin_choice_views(requested, builtin_ids) if not defaults else {}
+        views.update(prior.get("selected_sources") or {})
+        if views:
+            offer["selected_sources"] = views
+        marker, began = begin(**offer, state="running", origin=origin, requested=requested, resolve_default=defaults,
+                              **({"voice_defaults_skipped": sorted(skipped)} if voice_defaults else {}))
+        if not began:
             return marker
         results = dict(marker.get("results") or {})
-        views = marker.get("selected_sources") or {} if reset_id else {}
+        views = marker.get("selected_sources") or {}
         for item_id in chosen:  # before any refresh: a source Finish never saw is neither read nor installed from
             if (results.get(item_id) or {}).get("status") not in {"installed", "skipped", "failed"} \
                     and (refused := _identity_refusal(views, rows, item_id)):
                 results[item_id] = refused
+        builtin_ids.update(source_id for source_id, view in views.items()
+                           if isinstance(view, dict) and view.get("key") == "builtin")
+        check_name = automatic_name_check(drive_root)
+
         def install(item_id: str) -> None:
             if (results.get(item_id) or {}).get("status") not in {"installed", "skipped", "failed"}:
-                results[item_id] = _install_one(drive_root, item_id, rows, repo_dir, reset_id)
+                results[item_id] = _install_one(drive_root, item_id, rows, repo_dir, reset_id,
+                                                check_name if item_id.partition("/")[0] in builtin_ids else None)
                 save(results=results)
 
         for item_id in chosen:
-            if any(item_id.startswith(row["id"] + "/") for row in builtin_rows):
+            if item_id.partition("/")[0] in builtin_ids:
                 install(item_id)
         fetched = {}
         outstanding = [item for item in chosen
-                       if (results.get(item) or {}).get("status") not in {"installed", "skipped", "failed"}]
+                       if item.partition("/")[0] not in builtin_ids
+                       and (results.get(item) or {}).get("status") not in {"installed", "skipped", "failed"}]
         for row in rows:
             # Only a row that can give a default (an Official Hub part) or holds a choice still to install is read.
             gives_default = defaults and row["kind"] == "hub" and row.get("part") == "official"
@@ -780,6 +847,8 @@ def run_starter(drive_root: pathlib.Path, ids: Optional[List[str]], *, origin: s
         for item_id in chosen:
             if (results.get(item_id) or {}).get("status") in {"installed", "skipped", "failed"}:
                 continue
+            if item_id.partition("/")[0] in builtin_ids:
+                continue  # these were already read/attempted before the network pass; pending means next retry
             row = source_by_id(rows, item_id.partition("/")[0])
             if row is not None and row["id"] in unread:
                 results[item_id] = {"status": "pending", "code": "source_unread",
@@ -1022,7 +1091,7 @@ def at_startup(drive_root: pathlib.Path, settings: Dict[str, Any], *, provider_r
             # The list and origin come from one locked read: a Finish that queued its choice after the first read
             # is retried as that choice, never as an earlier read's empty list.
             with _MARKER_LOCK:
-                marker = read_marker(drive_root)
+                marker = _writable_marker(drive_root)
                 state = _start_state(drive_root, marker)
             if marker.get("reset_id", "") != reset_id:
                 return state
@@ -1145,10 +1214,25 @@ def after_onboarding(drive_root: pathlib.Path, ids: Optional[List[str]], *,
         return state
     if not state and _earlier_reset(drive_root):
         return "upgrade"  # a Reset that minted no offer of its own (an older build's) opens none here either
-    if ids is not None and not ids:
-        _write_marker(drive_root, state="done", origin="onboarding", requested=[], results={})
-        _record_presented_defaults(drive_root, repo_dir)
-        return "done"
+    views = {}
+    if ids and reset_settings is not None:
+        from ouroboros.skill_sources import load_sources
+
+        # Use Finish's source view, not the settings the background installer will see later.
+        builtin_ids = {row["id"] for row in load_sources(reset_settings) if row["kind"] == "builtin"}
+        views = _builtin_choice_views(ids, builtin_ids)
+    with _MARKER_LOCK:
+        marker = _writable_marker(drive_root)
+        state = _start_state(drive_root, marker)
+        if marker.get("reset_id") or state in _LIST_RAN:
+            return state  # the owner or startup already bound a choice
+        state = "done" if ids == [] else "pending"
+        _publish_marker(drive_root, {**marker, "state": state, "origin": "onboarding", "requested": list(ids or []),
+                                    "resolve_default": ids is None, "results": {},
+                                    "defaults_offered": sorted(set(_presented_defaults(repo_dir))),
+                                    **({"selected_sources": views} if views else {})}, fsync=True)
+    if state == "done":
+        return state
     schedule_starter(drive_root, list(ids) if ids is not None else None, origin="onboarding", repo_dir=repo_dir)
     return "scheduled"
 

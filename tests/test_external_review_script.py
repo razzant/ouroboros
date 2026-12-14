@@ -35,6 +35,7 @@ from scripts.run_external_review import (
     _write_contributor_packet,
 )
 from tests import _contributor_packet_shared as shared
+from tests._socket_seal import block_network_except_socketpair
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -808,7 +809,7 @@ def test_pinned_contributor_launch_keeps_operator_keys_but_not_cleared_mirrors(t
 
     monkeypatch.setattr(module, "_openrouter_key_health", health)
     monkeypatch.setattr(LLMClient, "_make_no_proxy_async_client", transport)
-    monkeypatch.setattr("socket.socket.connect", lambda *_a: pytest.fail("unexpected network call"))
+    block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network call"))
     args = SimpleNamespace(contributor=True, drive_root="", run_cap_usd=5, attach_host_engine=False,
                            base_ref="base", head_ref="proposal")
     _, resolved, view, operator_env = module._prepare_review_configuration(args)

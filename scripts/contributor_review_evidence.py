@@ -284,7 +284,7 @@ def returned_judgment(result: dict, expected_subject: dict, *, task_id: str) -> 
         "record_id": record_id, "task_id": task_id, "surface": "change", "state": result["state"],
         "subject": subject, "verdict": verdict, "rows": result.get("rows") or [],
         "brief": {"checklist": _object(result.get("checklist"))}, "tests": result.get("tests"),
-        "cost": result.get("cost"),
+        "cost": result.get("wave_cost"),
     }
 
 

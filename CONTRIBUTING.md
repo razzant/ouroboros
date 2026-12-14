@@ -120,12 +120,13 @@ python scripts/run_tests.py            # or: make test
 This uses `safe_test`: isolated HOME/data, scrubbed owner/provider environment,
 durable logs/source/diagnostics in `<checkout>/../.test-evidence` by default.
 
-That is the one fast recipe (node lane, then every default-lane test in a single
-xdist run); a bare `pytest tests/` runs the same tests in one process and takes
-many times longer. Like CI's default lanes it leaves out the opt-in marker
-lanes (`size_ratchet`, `browser`, `ui_browser`, `portable_detail`,
-`skill_smoke`, `integration`). A change that touches repository size or a
-reference-book chapter also runs the size lane against its contribution base:
+That is the fast recipe: the Node lane (every web test), then the Python lane in
+one xdist pass and its `serial("exclusive")` tests alone; a bare `pytest tests/`
+skips Node and runs one process, many times slower. Like CI's
+default lanes it leaves out the opt-in marker lanes (`size_ratchet`, `browser`,
+`ui_browser`, `portable_detail`, `skill_smoke`, `integration`). A change that
+touches repository size or a reference-book chapter also runs the size lane
+against its contribution base:
 
 ```bash
 OURO_SIZE_RATCHET_BASE_REF=upstream/ouroboros python -m pytest -o addopts="" tests/ -m size_ratchet
@@ -135,18 +136,19 @@ Use the exact target-base SHA when verifying a frozen range. Without a base,
 the reference-book comparison is skipped. `python scripts/run_tests.py tests/test_x.py`
 forwards a focused run. Inside Ouroboros a reviewed commit (`commit_reviewed` /
 `vcs_commit_reviewed`) runs a selected set in its hermetic gate unless `skip_tests`
-is set: the contract floor, changed tests, direct importers of changed code, the
-interface's static tests when a file under `web/` changes and your `extra_tests`;
-`full_tests` asks for the whole battery. A selected pass is
-not the full battery. Ordinary PR/branch cloud CI is disabled: local verification
-and independent review remain.
+is set: the Python floor, changed tests, direct importers of changed code, a
+changed `web/` file's static tests, a changed book's named witnesses and your
+`extra_tests`, with the six-file Node floor (all web tests after a `web/` or
+other Node-input change). Verifier changes and `full_tests` run the whole
+battery (a selected pass is not); post-merge CI selects per commit.
+Ordinary PR/branch cloud CI is disabled: local verification and independent
+review remain.
 Maintainers may dispatch CI for a reviewed candidate; review outside code before
-that secret-bearing run. Release tags retain the full gate. If the full battery could
-not finish on your machine or within your budget, say so — `NOT_RUN` with the
-reason — and deliver the focused evidence; never report it as green.
+that secret-bearing run. Release tags retain the full gate.
 
-Record exact commands, outcomes, and producer exit codes. If a check could not
-run, record `NOT_RUN` and the reason instead of claiming it passed.
+Record exact commands, outcomes and producer exit codes. A check, the full battery
+included, that could not finish on your machine or budget is `NOT_RUN` with its
+reason, beside your focused evidence; never green.
 
 A test that owns its child, its private root and port 0 marks nothing;
 `@pytest.mark.serial("<resource>")` names the one host resource a test cannot

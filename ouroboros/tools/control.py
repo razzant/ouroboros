@@ -203,7 +203,7 @@ def _project_tool_entries() -> List[ToolEntry]:
     return [
         ToolEntry("close_project", {
             "name": "close_project",
-            "description": "Close a finished project with a note, or reopen it. Closing makes the note the room's last page over its open rows, from what I hold (name what I did not re-read); its room and history stay; a new owner message or task reopens it.",
+            "description": "Close a finished project with a note, or reopen it. Closing makes the note the room's last page over its open rows I was shown or read (the reply names the rest); its room and history stay; a new owner message or task reopens it.",
             "parameters": {"type": "object", "properties": {
                 "project_id": {"type": "string"},
                 "note": {"type": "string", "description": "Why I close or reopen this project; closing: also the room's page, so what it did, found and left open."},

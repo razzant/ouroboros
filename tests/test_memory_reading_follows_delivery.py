@@ -252,6 +252,141 @@ def test_a_record_longer_than_one_result_counts_once_its_windows_reach_its_end(t
     assert n > 2 and long_note in reading.record_of(ctx)["nodes"]
 
 
+def test_a_record_is_read_at_one_revision_and_its_windows_never_join_across_two(tmp_path, monkeypatch):
+    """A page of a record read before a correction and its later pages read after it are two partial reads; the
+    record remembers which revision a whole read was of, the one named or the one current then."""
+    import ouroboros.tools.chronicle as chronicle
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    long_note = store.write_note(room_id="1", task_id="t9", text="ab" * 2200, author=shared.MIND).record["id"]
+    short = store.write_note(room_id="1", task_id="t9", text="a short note", author=shared.MIND).record["id"]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="h1", current_chat_id=1)
+    read(ctx, call_id="s1", node_id=short)
+    assert reading.record_of(ctx)["revisions"][short] == short  # uncorrected: its own id is its revision
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 1000)
+
+    def to_the_end(call, start):
+        n = 0
+        while True:
+            n += 1
+            text = read(ctx, call_id=f"{call}{n}", node_id=long_note, start=start)
+            line = next(each for each in text.split("\n") if each.startswith("chars "))
+            if "next_start=" not in line:
+                return
+            start = int(line.split("next_start=")[1].split(" ")[0].rstrip(";"))
+
+    first = read(ctx, call_id="a1", node_id=long_note)
+    resume = int(first.split("next_start=")[1].split(" ")[0].rstrip(";").split("\n")[0])
+    fix = store.correct(long_note, "and one more fact", shared.MIND).record["id"]
+    to_the_end("b", resume)  # the rest, now of the corrected record: its first page was of the older revision
+    assert long_note not in reading.record_of(ctx)["nodes"]
+    to_the_end("c", 0)
+    record = reading.record_of(ctx)
+    assert long_note in record["nodes"] and record["revisions"][long_note] == fix
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 100_000)
+    assert store.correct(short, "corrected later", shared.MIND).ok
+    read(ctx, call_id="s2", node_id=short, revision=short)
+    assert reading.record_of(ctx)["revisions"][short] == short  # the revision the read named, not the current one
+
+
+def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_pages_it_drew_whole():
+    story = [{"id": "account", "kind": "account"}, {"id": "whole", "kind": "page"}, {"id": "counted", "kind": "page"},
+             {"id": "lead", "kind": "part"}, {"id": "told", "kind": "page", "told_by": "account"}]
+    snapshot = SimpleNamespace(room={}, story=story)
+    gone = {"F5a": ["story"], "F5": ["counted"], "F5l": ["lead"]}
+    assert reading._drawn_records(snapshot, gone) == ["account", "whole"]
+    assert reading._drawn_records(snapshot, {}) == ["account", "whole", "counted", "lead"]
+
+
+def test_a_finished_works_gist_counts_only_for_a_request_that_carried_it_whole(tmp_path):
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist),
+            shared.msg(_ts(22), "Still counting.", direction="out", task_id="open1", root_task_id="open1"))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    assert f"«{gist}»" in text
+    clipped = _ctx(snapshot)  # the same view with the gist cut to its first sentence: a work's line, not its telling
+    reading.note_view(clipped, None, [{"role": "system", "content": text.replace(gist, "The count is done.")}])
+    assert reading.record_of(clipped)["gists"] == {}
+    whole = _ctx(snapshot)
+    reading.note_view(whole, None, [{"role": "system", "content": [{"type": "text", "text": text}]}])
+    credited = reading.record_of(whole)["gists"]
+    assert set(credited) == {"done1"} and isinstance(credited["done1"]["pos"], int)  # a work with no gist earns none
+
+
+def test_a_wider_form_of_the_same_capture_is_searched_for_gists_again(tmp_path, monkeypatch):
+    """A narrower route answered first and drew the finished work's gist cut; the wider route then answered on the
+    same capture with other forms and carried the gist whole: it is credited. The same forms again are not searched."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    searched, real = [], reading._sent_gists
+    monkeypatch.setattr(reading, "_sent_gists", lambda *args: (searched.append(1), real(*args))[1])
+
+    def plan(*forms):
+        made = _ctx(snapshot, forms).context_fit_plan
+        made.core_sha256 = "a" * 64  # one capture, whatever form of it a route's window takes
+        return made
+
+    ctx = _ctx(snapshot)
+    ctx.context_fit_plan = plan(("F1", ("room",)))  # the narrow route's level of the same capture
+    reading.note_view(ctx, None, [{"role": "system", "content": text.replace(gist, "The count is done.")}])
+    assert reading.record_of(ctx)["gists"] == {} and len(searched) == 1
+    ctx.context_fit_plan = plan()  # the wider route returns: the same capture, its whole forms
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert set(reading.record_of(ctx)["gists"]) == {"done1"} and len(searched) == 2
+    ctx.context_fit_plan = plan()  # and its next round, the same forms: not searched again
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert len(searched) == 2
+
+
+def test_the_gist_credit_runs_once_a_captured_view_and_again_for_a_new_capture(tmp_path, monkeypatch):
+    """The guard is keyed on the plan's own identity (``core_sha256``), not on the object that happens to hold the
+    view: two rounds on one capture search once, whatever string or parsed view each round's plan carries; a new
+    capture is searched again and merges; a plan that carries no identity is credited every round."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    searched, real = [], reading._sent_gists
+    monkeypatch.setattr(reading, "_sent_gists", lambda *args: (searched.append(1), real(*args))[1])
+
+    def plan(view, identity=None):
+        made = _ctx(view).context_fit_plan  # each call serializes the view anew: another string, the same capture
+        if identity is not None:
+            made.core_sha256 = identity
+        return made
+
+    ctx = _ctx(snapshot)
+    ctx.context_fit_plan = plan(snapshot, "a" * 64)
+    clipped = [{"role": "system", "content": text.replace(gist, "The count is done.")}]
+    reading.note_view(ctx, None, clipped)
+    ctx.context_fit_plan = plan(snapshot, "a" * 64)  # the next round of the same capture
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert len(searched) == 1 and reading.record_of(ctx)["gists"] == {}  # one capture: searched once, not once a round
+    # A new capture is another identity: searched again, and what it carried whole is credited.
+    _append(tmp_path, shared.msg(_ts(22), "Weighed it.", direction="out", task_id="done2", root_task_id="done2"),
+            _finish(23, 1, "done2", wake_summary="The weighing is done. One crate was heavy."))
+    later, later_text = _view(tmp_path, MAIN_TASK)
+    ctx.context_fit_plan = plan(later, "b" * 64)
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 2 and set(reading.record_of(ctx)["gists"]) == {"done1", "done2"}
+    first = dict(reading.record_of(ctx)["gists"]["done1"])
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 2 and reading.record_of(ctx)["gists"]["done1"] == first  # the same capture again: not again
+    # A plan that carries no identity means "credit this round", never "already noted": every round searches.
+    ctx.context_fit_plan = plan(later)
+    assert not hasattr(ctx.context_fit_plan, "core_sha256")
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 4 and reading.record_of(ctx)["gists"]["done1"] == first  # and crediting again only merges
+
+
 def test_an_idle_request_does_no_reading_work(monkeypatch):
     record = {"pending": [], "rooms": {}, "windows": {}}
     monkeypatch.setattr(reading, "_tool_texts", lambda *a: 1 / 0)
@@ -282,8 +417,12 @@ def test_a_thread_snapshot_names_a_message_by_message_id_id_or_ts(tmp_path):
 
 
 def test_a_record_told_through_an_account_or_shown_as_a_room_count_is_not_drawn_whole():
-    story = [{"id": "whole"}, {"id": "told", "told_by": "acc1"}, {"id": "counted", "kind": "legacy", "room_id": "5"},
-             {"id": "other", "kind": "legacy", "room_id": "6"}]
+    story = [{"id": "whole"}, {"id": "told", "told_by": "acc1"},
+             {"id": "counted", "kind": "legacy", "room_id": "5", "text": "Counted with its room."},
+             {"id": "other", "kind": "legacy", "room_id": "6", "text": "A retold section with its words."},
+             # What the story's renderer prints as one pointer line is not drawn whole: a gap, a section without words.
+             {"id": "gap", "kind": "legacy", "room_id": "6", "gap": "the old cursor file is missing"},
+             {"id": "wordless", "kind": "legacy", "room_id": "6"}]
     snapshot = SimpleNamespace(room={}, story=story)
     assert reading._drawn_records(snapshot, {"F3": ["5"]}) == ["whole", "other"]
 
@@ -1123,3 +1262,29 @@ def test_helper_drafts_awaiting_my_decision_are_counted_with_their_rooms_and_dat
     assert facts["count"] == 3 and facts["in_rooms"] == 1 and facts["oldest"] != "unknown" and facts["rooms"] == [[room, 3]]
     assert "members=true" in waiting_text({"drafts": facts})
     assert "drafts" not in measure([], {}, ())
+
+
+def test_works_that_share_one_summary_are_credited_only_when_the_request_holds_a_gist_for_each(tmp_path):
+    """Two finished works, in two conversations, whose summaries are the same words. A request that carries the
+    gist of one and the other as its bare line does not credit both by that one text; which of them it was the
+    text cannot say, so neither is credited. A request that carries a gist for each credits both."""
+    rooms, _rows = _install(tmp_path)
+    alpha, gist = rooms["alpha"], "Done."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist),
+            shared.msg(_ts(22), "Weighed it.", chat_id=alpha, direction="out", task_id="done2", root_task_id="done2"),
+            _finish(23, alpha, "done2", wake_summary=gist),
+            shared.msg(_ts(24), "Packed it.", direction="out", task_id="done3", root_task_id="done3"),
+            _finish(25, 1, "done3", wake_summary="Packed. Nothing was short."))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    far = next(task for group in snapshot.conversations for room in group["rooms"] for task in room["tasks"]
+               if task.get("task") == "done2")
+    assert text.count(f"«{gist}»") == 2 and far["line"] in text and gist not in far["line_without_gist"]
+    both = _ctx(snapshot)
+    reading.note_view(both, None, [{"role": "system", "content": text}])
+    assert set(reading.record_of(both)["gists"]) == {"done1", "done2", "done3"}  # a gist for each: each credited
+    one = _ctx(snapshot)  # the far work as its bare line, as a form that leaves its telling out draws it
+    bare = text.replace(far["line"], far["line_without_gist"])
+    assert bare.count(f"«{gist}»") == 1
+    reading.note_view(one, None, [{"role": "system", "content": bare}])
+    assert set(reading.record_of(one)["gists"]) == {"done3"}  # one copy for two works: neither; the other work stands

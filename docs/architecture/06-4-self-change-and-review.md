@@ -74,7 +74,7 @@ An optional early look — `commit_reviewed(preflight_reviewer="<row>")` via `co
 
 ### Review stack
 
-`review_cycles.py` owns the shared paid-cycle cap `OUROBOROS_REVIEW_MAX_CYCLES` (§7) across three pools: per root task, paid `review_result` waves, counted independently of the mind's responses, plus free rewording reminders, and paid skill waves (manual lane: per content version); and paid code-review waves (`paid_review_pool`: `review_change` and the commit gate share one allowance per work, its tree and the roots it continues, in any checkout, copy or repository; `code_review_allowance` shows it), counted from attempt rows at dispatch so the cap counts money. What consumes capacity is DEVELOPMENT §5's. The last wave permits author reaction, and `unlimited` lifts only the count, not ordinary task rails (§10 invariant 17).
+`review_cycles.py` owns the shared paid-cycle cap `OUROBOROS_REVIEW_MAX_CYCLES` (§7) across three pools: per root task, paid `review_result` waves, counted independently of the mind's responses, plus free rewording reminders, and paid skill waves (manual lane: per content version); and paid code-review waves (`paid_review_pool`: `review_change` and the commit gate share one allowance per work, its tree and the roots it continues, in any checkout, copy or repository; `code_review_allowance` shows it). What consumes capacity and what `unlimited` lifts are DEVELOPMENT §5's; the last wave permits author reaction (§10 invariant 17).
 
 Review waiting has six independent axes:
 
@@ -97,22 +97,22 @@ Commit and change dispatch inherit caller context and reconcile stamps in `final
 
 #### Paid stamp and owner custody
 
-`review_dispatch.py` stamps one paid cycle per wave; the stamp survives caller exit. Packet/native: stamp before send. Session: persist replayable `START_REQUESTED`, stamp, then POST (ambiguous write: stamp, no POST). `ReviewPaidStamp` proves neither send nor bill. Prep, pre-stamp refusals, replay and rejoin are free. Seats share the write; failure stops commit and change/result/skill before send; other surfaces may proceed.
+`review_dispatch.py` stamps one paid cycle per wave on its reserved attempt row (retry key), surviving caller exit; the cap counts it there, where rejoin, crash recovery and $0 replay find it before any send. A new `review_change` panel purchase bills its record id, so a round's repeats price apart (USAGE_STORE). Packet/native: stamp before send. Session: persist replayable `START_REQUESTED`, stamp, then POST (ambiguous write: stamp, no POST). `ReviewPaidStamp` proves neither send nor bill. Seats share the write; failure stops commit and change/result/skill before send; other surfaces may proceed.
 
 Before seats start, lock and record roster, operation IDs, server session and PID; open revision 0 for change/preflight/result/skill. Save each delegated `pending_invocation_id` before POST. Failed opening starts no seats and closes a readable partial record `NOT_DISPATCHED` at $0. `review_operation.attempt_owner_controller` identifies live workers; `review_owner_custody` repairs only after proven death, even before a save. Unreached reservations aren't losses; other missing or mismatched operations are `custody_lost`, never resent. `review_status.wave_record` can show the verdict before advisers finish. Empty collection, late advisers and owner death neither change verdicts nor reopen settled records.
 
 Both commit gates check overlap under Git lock before staging and bind paid references only to matching staged bytes. Lock refusal leaves no attempt. `attempt_sent_nothing`: unpaid keyed row with empty roster (or the freeze's empty-roster seat), no index reader or precedence over settled verdicts. Only identical retries under today's panel without a collectable result wait, up to 32 minutes from original start (Cyber Pro too, frozen checkout or not). `AdvisoryReviewState.expire_stale_attempts` closes expired empty rows, including at final admission, without touching real or uncertain custody.
 
-Delivery is a catalog-row property (`reviewer_slot_config.review_pool_slots`, §7). `OUROBOROS_REVIEW_SESSION_ROUTE` (`review_execution.REVIEW_SESSION_ROUTE_ENV`) sets one shared `harness[=model][:effort]` session target (defaulting to `OUROBOROS_SUBAGENT_HARNESS` when unset); unparseable values disable review sessions with a warning, never re-route.
+Delivery is a catalog-row property (`reviewer_slot_config.review_pool_slots`, §7). `OUROBOROS_REVIEW_SESSION_ROUTE` (`review_execution.REVIEW_SESSION_ROUTE_ENV`) sets one shared `harness[=model][:effort]` session target (unset: `OUROBOROS_SUBAGENT_HARNESS`); unparseable values disable review sessions with a warning, never re-route.
 
 #### Surfaces and money admission
 
 The review surfaces:
 
 - Change review (`tools/review.py`) applies the layered Change Review Checklist (Body Layer joins the universal core on the body; `review_helpers.load_checklist_layers`) under `config.adaptive_quorum`: one wave, two questions, one quorum (§6 The coupling question).
-- Parallel orchestration (`tools/parallel_review.py`) builds/fits every brief before dispatch so assembly blocks cost $0. `tools/review_admission.py` discloses estimates by actual send; `review_wave_budget_gate(surface="commit_gate")` prechecks known spend against `TOTAL_BUDGET`, root and group (at a reached global limit it first reads the tariff of a seat it cannot price, as a plan ask does: 06-2; refusals record `$0 not_dispatched` per seat and `review_wave_budget_insufficient` with `binding_axis`; per-seat reservations enforce mid-wave; exceptions fail open with `review_wave_admission_unavailable`; session seats ride the owner's subscription, neither priced nor awaited).
+- Parallel orchestration (`tools/parallel_review.py`) builds/fits every brief before dispatch so assembly blocks cost $0. `tools/review_admission.py` discloses estimates by actual send; `review_wave_budget_gate(surface="commit_gate")` prechecks known spend against `TOTAL_BUDGET`, root and group (an unpriced seat's tariff at a reached global limit: 06-2; refusals record `$0 not_dispatched` per seat and `review_wave_budget_insufficient` with `binding_axis`; per-seat reservations enforce mid-wave; exceptions fail open with `review_wave_admission_unavailable`; session seats ride the owner's subscription, neither priced nor awaited).
 
-A $0 refusal stays a typed `not_dispatched` fact (`operation_state='not_dispatched'` in the denominator), never a synthetic actor or DEGRADED panel. Result (§6) and skill (§13) waves share quorum and transports with one question each; the result record binds to the task's delivered answer, the skill record projects into the skill's run gate.
+A $0 refusal stays a typed fact (`operation_state='not_dispatched'`, in the denominator), never a synthetic actor or DEGRADED panel. Result (§6) and skill (§13) waves share quorum and transports with one question each; the result record binds to the task's delivered answer, the skill record projects into the skill's run gate.
 
 One pool, many subjects — who calls the wave and what each seat is asked:
 

@@ -36,6 +36,7 @@ from scripts.contributor_review_evidence import (
 )
 from tests import _contributor_packet_shared as shared
 from tests._review_session_route_shared import FakeGateway, fake_route  # noqa: F401 - imported pytest fixture
+from tests._socket_seal import block_network_except_socketpair
 from tests.review_pool_rosters import pool_roster, pool_seat
 
 TASK, SURFACE, PROFILE, RUN = "review-task", "multi_model_review", "pinned", "run-1"
@@ -703,7 +704,7 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
 
     monkeypatch.setattr(review_helpers, "_run_review_preflight_tests", passing_tests)
     monkeypatch.setattr(runner, "_select_healthy_openrouter_key", lambda **kw: pytest.fail("unexpected paid probe"))
-    monkeypatch.setattr("socket.socket.connect", lambda *_args: pytest.fail("unexpected network call"))
+    block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network call"))
     from ouroboros import reviewer_window
     from ouroboros.tools import scope_window
 
@@ -928,6 +929,19 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
             assert review_ledger.load_record(drive, attempt.review_record_id)["state"] == "pending"
             task = "multi_model_review"
             manifest, payload, ref = read_call_payload(drive, task_id=task, call_id=f"{operation}_response")
+            if redacted:
+                assert report["review_record"]["cost"]["usd"] == 0.125
+                again_code, again, again_report = run()
+                again_verdict = again["review_verdict"]
+                assert (again_code, again["result"]) == (3, "INCOMPLETE"), again_report
+                assert again["outcome"]["block_reason"] == "review_settlement_unwritten"
+                assert again_verdict["record_id"] == verdict["record_id"]
+                assert again_verdict["aggregate"] == aggregate
+                assert again_verdict["source"] == "operation_result"
+                assert again_verdict["durable"] is False and not again_verdict["available"]
+                assert len(sends) == 1 and sends[0][2] == operation
+                assert again_report["cost_report"]["reported_actor_cost_usd"] == 0.125
+                assert again_report["review_record"]["cost"] == {"usd": 0.125, "unknown": True}
             # The paid producer holds the answer; removing the injected write fault must not buy it again.
             monkeypatch.setattr(review_change, "revise_record", revise)
             monkeypatch.setattr(review_ledger, "attach_tests_evidence", attach_tests)
@@ -951,6 +965,7 @@ def test_contributor_entrypoint_binds_the_final_session_and_reuses_only_the_same
                 assert shown["source_redacted"] is True and shown["source_provenance_verified"] is False
                 assert shown["chars"] == len(saved) and shown["sha256"] == hashlib.sha256(saved.encode()).hexdigest()
                 assert repeat_report["cost_report"]["reported_actor_cost_usd"] == 0.125
+                assert repeat_report["review_record"]["cost"]["usd"] == 0.125
                 with zipfile.ZipFile(out / "review-packet.zip") as packet:
                     output = packet.read("full-output.txt").decode("utf-8")
                 assert "Fixture?token=***REDACTED*** only" in output and marker not in output
@@ -1085,7 +1100,7 @@ def test_api_contributor_rereads_the_plan_and_probes_only_a_new_wave(tmp_path, m
     monkeypatch.setattr(runner, "REPO", repo)
     monkeypatch.setattr(runner, "isolate_review_data", lambda **kw: shared.isolation_record(Path(kw["drive_root"])))
     monkeypatch.setattr(review_helpers, "_run_review_preflight_tests", shared.passing_test_runner)
-    monkeypatch.setattr("socket.socket.connect", lambda *_a: pytest.fail("unexpected network call"))
+    block_network_except_socketpair(monkeypatch, lambda *_a, **_kw: pytest.fail("unexpected network call"))
 
     def full_window(model_id, **kwargs):
         return reviewer_window.ReviewerWindow(window_tokens=reviewer_window.REVIEWER_FULL_WINDOW,
