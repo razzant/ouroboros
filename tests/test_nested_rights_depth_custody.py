@@ -585,11 +585,11 @@ def test_assignment_skips_unresolved_invalid_depth_without_starving_healthy_rows
 def test_enqueue_normalizes_malformed_queue_order_metadata(raw_value, tmp_path, monkeypatch):
     from supervisor import queue
 
-    pending, running = [], {}
-    queue.init_queue_refs(pending, running, {"value": 0})
     monkeypatch.setattr(queue, "DRIVE_ROOT", tmp_path)
-    monkeypatch.setattr(queue, "PENDING", pending)
-    monkeypatch.setattr(queue, "RUNNING", running)
+    monkeypatch.setattr(queue, "QUEUE_SNAPSHOT_PATH", tmp_path / "state" / "queue_snapshot.json")
+    monkeypatch.setattr(queue, "PENDING", [])
+    monkeypatch.setattr(queue, "RUNNING", {})
+    monkeypatch.setattr(queue, "QUEUE_SEQ_COUNTER_REF", {"value": 0})
     monkeypatch.setattr(queue, "ADMISSION_RESERVATIONS", {})
 
     admitted = queue.enqueue_task({
