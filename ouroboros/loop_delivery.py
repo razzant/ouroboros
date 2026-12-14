@@ -1300,7 +1300,8 @@ def _no_tool_final_answer(
                 stage_whole_children(tools._ctx, getattr(handoff_msg, "complete_children", ()), messages[-1:])
                 note = "Subagent handoff status refreshed before final response." + (
                     " Pre-delivery facts shown with it." if notice else "")
-                emit_progress(note)
+                if not getattr(tools._ctx, "_nanny_route_dispatched", False):  # no nanny line in the owner's chat
+                    emit_progress(note)
                 llm_trace["reasoning_notes"].append(note)
                 _note_delivery_facts(tools, limit_ctx, llm_trace)
                 return held("subagent_handoff", (_hold_cause(tools._ctx) or "pre_delivery_notice") if notice else "")
@@ -1459,13 +1460,13 @@ def _no_tool_final_answer(
             messages.pop()
         if post_controls.get("finalize_now"):
             text, usage, forced_trace = _loop()._maybe_early_finalize(limit_ctx, tools, post_controls)
-            _loop()._merge_finalization_trace(llm_trace, forced_trace)
+            _merge_finalization_trace(llm_trace, forced_trace)
             return text, usage, llm_trace
         from supervisor.owner_stop import presence_stop_now
         if presence_stop_now(tools._ctx):  # Stop now met this Presence answer: kept on the row, never sent
             from ouroboros.loop_round_limits import _handle_direct_turn_hard_stop
             text, usage, forced_trace = _handle_direct_turn_hard_stop(limit_ctx)
-            _loop()._merge_finalization_trace(llm_trace, forced_trace)
+            _merge_finalization_trace(llm_trace, forced_trace)
             return text, usage, llm_trace
         if not stopping and (post_controls.get("agent_note") or extension_late_result.owed_letter(tools._ctx)):
             solving_again()  # context only; never release an owner seal or change the owner corpus

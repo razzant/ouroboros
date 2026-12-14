@@ -438,7 +438,7 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
         deliver = ("deliver your complete answer now citing what you already verified on the real surface "
                    "(commands, browser/vision, files or skills) and naming anything unchecked")
         lines += [
-            "Before delivery: no recorded check or result review followed the last tracked change.", *ask,
+            "Before delivery: no confirmed check run or result review followed the last tracked change.", *ask,
             f"Changed: {_changed_fact(llm_trace)}.",
             f"Recorded about it: {_recorded_fact(receipt_rows, red)}.",
             f"This answer is read by: {_reader_fact(tools._ctx)}.",

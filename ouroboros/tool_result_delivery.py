@@ -94,11 +94,12 @@ def persist_result_source(
 
 def compact_verification(fact: Any) -> Dict[str, Any]:
     """A check's recorded criterion verdict, compact: pass/fail, kind, match mode, the
-    evaluated match (absent when no comparison ran) and the claim it supports (#1585)."""
+    evaluated match or typed reason it is unconfirmed, and the claim it supports (#1585)."""
     if not isinstance(fact, Mapping):
         return {}
-    return {key: fact[key] for key in ("status", "contract_kind", "expected_match", "matched", "criterion_id", "criterion_source")
-            if key in fact}
+    return {**{key: fact[key] for key in ("status", "contract_kind", "expected_match", "matched", "comparison_cause",
+                                         "criterion_id", "criterion_source") if key in fact},
+            **({"check_unconfirmed": True} if fact.get("check_unconfirmed") is True else {})}
 
 
 def typed_result_facts(row: Mapping[str, Any], *, whole: bool = False) -> Dict[str, Any]:

@@ -361,7 +361,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_forced_fallback_result', '_forced_orphan_note', '_handle_text_response',
         '_latch_final_answer_marker', '_load_direct_child_results',
         '_maybe_early_finalize', '_maybe_inject_finalization_nudges',
-        '_merge_finalization_trace', '_no_tool_final_answer', '_project_child_result_dispositions',
+        '_no_tool_final_answer', '_project_child_result_dispositions',
         '_resolve_delivery_control',
         # The fold: the result review is its own tool, so the leaf reads no acceptance
         # decision, binding or review mode; the seal's owner follow-up names its new home.
@@ -435,7 +435,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_truncate_review_artifact", "_utc_now", "load_state", "update_state",
     })),
     "ouroboros/review_state_model.py": ("ouroboros/review_state.py", "_rs", frozenset({
-        "_DEFAULT_TOOL_NAME", "_LEGACY_CURRENT_REPO_KEY", "_MAX_ATTEMPT_HISTORY",
+        "_DEFAULT_TOOL_NAME", "_MAX_ATTEMPT_HISTORY",
         "_attempt_has_active_review_custody", "_attempt_history_evictable",
         "_attempt_identity_tuple", "_attempt_review_roster_rows",
         "_dedupe_strings", "_filter_lifecycle_records", "_filter_repo_scope",
