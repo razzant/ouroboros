@@ -573,9 +573,14 @@ def test_update_focus_refuses_a_failed_history_read_and_keeps_the_pages_quoting_
     assert read_result(tmp_path, "root")["focus"] == kept and len(retained) == 1 and len(reads) == 2
     page = project_workpad_path("alpha")
     page.parent.mkdir(parents=True, exist_ok=True)
-    prose = "(error reading history: quoted by my human)\n"
-    page.write_text(prose, encoding="utf-8")
-    assert pj._update_focus(ctx, "A page that starts with the words",
-                            {"reader": "workpad_read"}).startswith("OK: focus[")
-    assert retained[1:] == [prose]
-    assert read_result(tmp_path, "root")["focus"]["source_handle"] != kept["source_handle"]
+    # Workpad focus keeps the page's own line endings, independent of the host writing the fixture.
+    previous = kept["source_handle"]
+    pages = ["(error reading history: quoted by my human)" + ending for ending in ("\n", "\r\n")]
+    for prose in pages:
+        page.write_bytes(prose.encode("utf-8"))
+        assert pj._update_focus(ctx, "A page that starts with the words",
+                                {"reader": "workpad_read"}).startswith("OK: focus[")
+        current = read_result(tmp_path, "root")["focus"]["source_handle"]
+        assert current != previous
+        previous = current
+    assert retained[1:] == pages
