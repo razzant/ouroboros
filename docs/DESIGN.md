@@ -4211,21 +4211,22 @@ The shared disclosure caret (`.ui-caret` and `details.ui-disclosure`) uses Fluen
 ### Touch and containment
 
 Under a coarse pointer every target is at least 44 px
-(`--touch-target-min`); a control whose look is smaller keeps its look and gains
+(`--touch-target-min`); a control drawn smaller keeps its look and gains
 the invisible hit area of the one `.ui-hit-area` recipe in `web/ui.css`, which a
-link inside a sentence takes too so the sentence keeps its lines. A chevron is an
+link takes too so its sentence keeps its lines. A chevron is an
 element (the Reviews door's), so a control's `::after` stays the recipe's; a row
 that wraps on a phone (a question's recovery, an account's actions) and a strip of
 chips that scrolls gives its controls the minimum as their own height, so no
 reach covers a neighbour or is clipped (audit №4, owner 2026-10-28T22:09Z); so do a
-disclosure's summary and a field. One exception, the folded composer row's last step before Model is cut ("Composer
+disclosure's summary and a field; a filter chip takes it as its least width.
+One exception, the folded composer row's last step before Model is cut ("Composer
 owner controls"). In a capsule's open levels on a narrow phone a value
 keeps only its drawn height. Touch actions need no hover: hold a Project row for its menu. Lifting after a hold or swipe
 activates nothing under the finger; the next tap acts immediately.
-A page's strips may scroll sideways inside themselves with the shared fade; code, tables and a bar's
-Files location do too. Text wraps before it widens a column. A pinch only magnifies (owner 23.10): while it
-holds, the room keeps its size and a sideways finger pans the magnified page instead
-of moving the drawer.
+A page's strips, code, tables and a bar's Files location may scroll sideways inside
+themselves with the shared fade. Text wraps before it widens a column. A pinch only magnifies (owner 23.10): while it
+holds, the room keeps its size and a sideways finger pans the magnified page, not
+the drawer.
 
 ### Hints
 

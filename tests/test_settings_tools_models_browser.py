@@ -20,7 +20,8 @@ import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
 from tests.settings_browser_helpers import (
-    HOME, commit_row, go_back, open_entry, open_settings, press_editor_save, search_settings, setting_row, settings_page, top_path)
+    HOME, LANGUAGES, commit_row, go_back, install_language, open_entry, open_settings, press_editor_save, search_settings,
+    setting_row, settings_page, top_path, wait_language)
 from tests.settings_section_helpers import header_back, lead_name, show_card, show_page
 
 subscription_ui = setup_browser.subscription_ui
@@ -131,10 +132,14 @@ class FakeSettings:
         return [settings for posted, settings, _held in self.posts if posted == path]
 
 
-def _page(ui, width=1087, height=740, theme="dark", **values):
+def _page(ui, width=1087, height=740, theme="dark", language=None, **values):
+    """A Settings page over this file's fake. With `language` (an answer of GET /api/ui/i18n) the install is in that
+    language throughout (settings_browser_helpers.install_language)."""
     page = ui["new_page"](viewport={"width": width, "height": height}, has_touch=width < 720)
     server = FakeSettings(ui, **values)
     # The page's own routes answer before the fixture's catch-all.
+    if language:
+        install_language(page, language)
     page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query, server.answer)
     page.route("**/api/owner/safety-model", server.answer)
     page.route("**/api/mcp/status", server.answer)
@@ -146,6 +151,8 @@ def _page(ui, width=1087, height=740, theme="dark", **values):
                    {"legs": [{"source": "openai", "model": "gpt-search", "model_source": "provider_default"}], "unavailable": []})))
     page.goto(ui["url"] + "/#settings")
     page.wait_for_function("() => Boolean(window.__ouroSettings && window.ouroTheme)")
+    if language:
+        wait_language(page, language)
     page.evaluate("theme => window.ouroTheme.set(theme)", theme)
     return page, server
 
@@ -223,10 +230,9 @@ ENDS = """() => {
 def test_on_a_phone_a_servers_switch_after_its_sign_in_ends_the_row(both_engines_ui, direction):
     """On a phone a server that asks to sign in puts Sign in and its switch on a line of their own under its name: the
     switch still ends the row, in the column the other servers' switches make, and Sign in stays within reach at the
-    line's start (#4373 item 10: one control at the row's end), in either reading direction."""
-    page, _server = _page(both_engines_ui, 390, 844)
-    if direction == "rtl":
-        page.evaluate("document.documentElement.dir = 'rtl'")
+    line's start (#4373 item 10: one control at the row's end), in either reading direction, as an install's language
+    sets it."""
+    page, _server = _page(both_engines_ui, 390, 844, language=LANGUAGES[direction])
     page.locator(f'{HOME} [data-settings-open="page:skills"]').click()
     page.locator('#page-skills [data-extensions-open="tools"]').click()
     level = _settled(page, "tools")
@@ -299,6 +305,21 @@ def commit_row_quiet(page, row_id):
     page.wait_for_function("id => { const row = document.querySelector(`.page.active [data-setting-row=\"${id}\"]`);"
                            " return row && !row.querySelector('[aria-busy=\"true\"]'); }", arg=row_id)
     return row.locator("[data-setting-result]").inner_text().strip()
+
+
+def _save_held(page, editor, pending):
+    """Press the editor's Save and return once the route handler holds that very POST in `pending`, before anything is
+    typed: `expect_request` returns on the request's own event, and sync Playwright runs a route handler only inside a
+    later call (#4595)."""
+    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")) as saving:
+        editor.locator("[data-editor-save]").click()
+    return setup_browser.held_route(page, lambda: pending, saving.value)
+
+
+def _answer_save(pending, saving, answer):
+    assert pending == [saving], "only this Save may be held"
+    pending.remove(saving)
+    answer(saving)
 
 
 def test_a_tool_servers_page_saves_its_entry_keeps_typed_text_and_remove_asks_first(subscription_ui):
@@ -375,8 +396,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
     editor.locator(address).fill(first)
     pending = []
     page.route("**/api/settings", lambda route: pending.append(route) if route.request.method == "POST" else route.fallback())
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        editor.locator("[data-editor-save]").click()
+    saving = _save_held(page, editor, pending)
     editor.locator(address).fill(second)
     field, start = address, len("https://")
     if edit_header:
@@ -385,7 +405,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
         field, start = '[data-mcp-header-field="name"]', len("X-")
         editor.locator(field).fill("X-second")
     editor.locator(field).evaluate("(el, start) => el.setSelectionRange(start, start + 6, 'backward')", start)
-    server.answer(pending.pop())
+    _answer_save(pending, saving, server.answer)
 
     saved_page = settings_page(page, "tools/notes")
     expect(saved_page.locator("[data-editor-result]")).to_contain_text("unsaved")
@@ -398,6 +418,7 @@ def test_mcp_address_typed_after_save_belongs_to_the_next_save(subscription_ui, 
     page.keyboard.insert_text("final")
     final_url = second if edit_header else second.replace("second", "final")
     expect(current).to_have_value("X-final" if edit_header else final_url)
+    assert not pending, "there was no second write before the next Save"
     page.unroute("**/api/settings")
     assert press_editor_save(page) == "Saved"
     assert [(row["id"], row["url"]) for row in server.values["MCP_SERVERS"]] == [("notes", final_url)]
@@ -448,18 +469,18 @@ def test_mcp_draft_after_save_and_another_list_write(subscription_ui, external):
     editor.locator('[data-mcp-header-field="name"]').fill("X-Mode")
     editor.locator('[data-mcp-header-field="value"]').fill("submitted-fixture")
     save = editor.locator("[data-editor-save]")
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        save.click()
+    saving = _save_held(page, editor, pending)
     address = editor.locator('[data-mcp-field="url"]')
     latest = "https://next.example.test"
     address.fill(latest)
     if external == "overlapping-header":
         editor.locator('[data-mcp-header-field="value"]').fill("next-fixture")
-    server.answer(pending.pop())
+    _answer_save(pending, saving, server.answer)
     result = editor.locator("[data-editor-result]")
     expect(result).to_contain_text("latest edits are unsaved")
     expect(address).to_have_value(latest)
     expect(save).to_be_enabled()
+    assert len(server.writes()) == 1 and not pending, "one write before the next Save"
     if external in ("same-entry", "overlapping-header", "removed"):
         expect(result).to_contain_text("could not be confirmed")
         if external == "overlapping-header":
@@ -479,13 +500,14 @@ def test_mcp_draft_after_save_and_another_list_write(subscription_ui, external):
         else:
             expect(address).to_have_value("https://notes.example.test")
             assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Mode": "external-fixture"}
-        assert len(server.writes()) == 1
+        assert len(server.writes()) == 1 and not pending
     else:
         expect(editor.locator('[data-mcp-header-field="value"]')).to_have_value("***set***")
         assert press_editor_save(page) == "Saved"
         notes, other = server.values["MCP_SERVERS"]
         assert notes["url"] == latest and other["name"] == "Other updated"
         assert notes["headers"] == {"X-Mode": "external-fixture" if external == "masked-value" else "submitted-fixture"}
+        assert len(server.writes()) == 2 and not pending
         assert server.posts[-1][2] == {"MCP_SERVERS": "MCP_SERVERS#2"}
     page.close()
 
@@ -522,14 +544,14 @@ def test_mcp_header_stored_by_one_save_is_kept_by_the_next(subscription_ui):
     editor.locator("[data-mcp-more] > summary").click()
     values = editor.locator('[data-mcp-header-field="value"]')
     values.nth(0).fill("submitted-a-fixture")
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        editor.locator("[data-editor-save]").click()
+    saving = _save_held(page, editor, pending)
     values.nth(1).fill("next-b-fixture")
-    commit(pending.pop())
+    _answer_save(pending, saving, commit)
     expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
     expect(values.nth(0)).to_have_value("***set***")
     expect(values.nth(1)).to_have_value("next-b-fixture")
     expect(values.nth(1)).to_be_focused()
+    assert len(server.writes()) == 1 and not pending
     assert server.values["MCP_SERVERS"][0]["headers"] == {"X-A": "submitted-a-fixture", "X-B": "stored-b-fixture"}
 
     server.values["MCP_SERVERS"][0]["headers"]["X-A"] = "other-window-fixture"
@@ -579,12 +601,12 @@ def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(sub
     value.fill("first-fixture")
     remove = editor.locator("[data-mcp-header-remove]")
     expect(remove).to_have_text("Discard row")
-    with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/settings")):
-        editor.locator("[data-editor-save]").click()
+    saving = _save_held(page, editor, pending)
     value.fill("second-fixture")
-    server.answer(pending.pop())
+    _answer_save(pending, saving, server.answer)
     expect(editor.locator("[data-editor-result]")).to_contain_text("latest edits are unsaved")
     expect(value).to_have_value("second-fixture")
+    assert len(server.writes()) == 1 and not pending
     assert server.values["MCP_SERVERS"][0]["headers"] == {"X-Example": "first-fixture"}
     expect(remove).to_have_text("Remove")
     expect(remove).to_have_attribute("aria-label", "Remove header 1")
@@ -592,6 +614,7 @@ def test_mcp_header_a_save_stored_says_remove_while_its_value_is_typed_again(sub
     remove.click()
     editor.locator("[data-editor-save]").click()
     expect(editor.locator("[data-editor-result]")).to_have_text("Saved")
+    assert len(server.writes()) == 2 and not pending
     assert "X-Example" not in (server.values["MCP_SERVERS"][0].get("headers") or {})
     page.close()
 

@@ -17,7 +17,8 @@ import json
 import pytest
 
 from tests import test_subscription_setup_browser as setup_browser
-from tests.settings_browser_helpers import go_back, open_entry, open_settings, press_editor_save, settings_page, top_path
+from tests.settings_browser_helpers import (
+    LANGUAGES, go_back, install_language, open_entry, open_settings, press_editor_save, settings_page, top_path, wait_language)
 from tests.settings_section_helpers import lead_name
 
 subscription_ui = setup_browser.subscription_ui
@@ -118,11 +119,17 @@ class RosterServer:
         return page
 
 
-def _agents(ui, items, *, viewport, saved=True):
+def _agents(ui, items, *, viewport, saved=True, language=None):
+    """Settings › Agents over `items`; with `language` the install is in that language throughout
+    (settings_browser_helpers.install_language)."""
     page = ui["new_page"](viewport=viewport, has_touch=viewport["width"] < 720)
     server = RosterServer(ui, items, saved=saved)
     server.serve(page)
+    if language:
+        install_language(page, language)
     page.goto(ui["url"] + "/#settings")
+    if language:
+        wait_language(page, language)
     level = open_settings(page, "agents")
     level.locator("[data-entry-id]").first.wait_for(state="visible")
     return page, server, level
@@ -319,13 +326,15 @@ def engine_ui(request, monkeypatch):
 
 
 # Each of an unsaved agent's In use rows as the page draws it: whether its box has one label and it is the row, the
-# row's height against the touch minimum, how far the box stands from the row's inline end, and its name and description.
+# row's height against the touch minimum, its writing direction and how far the box stands from the row's inline end,
+# and its name and description.
 DRAFT_ROWS = """(page) => [...page.querySelectorAll('.agent-use')].map((row) => {
     const box = row.querySelector('input[data-subagent-field]'), r = row.getBoundingClientRect(), b = box.getBoundingClientRect();
     const style = getComputedStyle(row), px = (value) => parseFloat(value) || 0;
     const end = style.direction === 'rtl' ? b.left - r.left - px(style.borderLeftWidth) - px(style.paddingLeft)
         : r.right - px(style.borderRightWidth) - px(style.paddingRight) - b.right;
     return {name: box.dataset.subagentField, labels: box.labels.length, own: box.labels[0] === row, height: r.height,
+        direction: style.direction,
         minimum: px(getComputedStyle(document.documentElement).getPropertyValue('--touch-target-min')), end: Math.round(end),
         label: box.getAttribute('aria-label'), described: (box.getAttribute('aria-describedby') || '').split(' ')
             .includes(row.querySelector('.ui-row-meta').id),
@@ -338,10 +347,10 @@ def test_a_new_agents_boxes_are_pressed_by_their_rows(engine_ui, width, height, 
     """#4376: on an unsaved agent's page Available and Reviewer are boxes of the form with their own Save, and each row
     is its box's label: a press on the words or beside the box toggles that box and never its neighbour's, the box keeps
     the row's end where a saved agent's switch stands, under a finger the label is at least the touch minimum tall, Space
-    and Save work, and a saved agent's switch still writes at once."""
+    and Save work, and a saved agent's switch still writes at once. The direction is the install's language's, which
+    every dictionary read keeps, and each measure reads it."""
     ui = engine_ui
-    page, server, level = _agents(ui, SCENE, viewport={"width": width, "height": height})
-    page.evaluate("(dir) => { document.documentElement.dir = dir; }", direction)
+    page, server, level = _agents(ui, SCENE, viewport={"width": width, "height": height}, language=LANGUAGES[direction])
     level.locator("[data-subagent-add]").click()
     new = settings_page(page, "agents/new")
     boxes = {name: new.locator(f'[data-subagent-field="{name}"]') for name in ("enabled", "review_eligible")}
@@ -350,11 +359,12 @@ def test_a_new_agents_boxes_are_pressed_by_their_rows(engine_ui, width, height, 
     assert [row["name"] for row in rows] == ["enabled", "review_eligible"], rows
     for row, words in zip(rows, ("Available", "Reviewer")):
         assert row["labels"] == 1 and row["own"] and row["label"] == words and row["described"], row
-        assert row["height"] >= row["minimum"] and abs(row["end"]) <= 1, row
+        assert row["direction"] == direction and row["height"] >= row["minimum"] and abs(row["end"]) <= 1, row
         assert row["cursor"] == ["pointer"] * 3, row  # the whole row reads as its press, as the product's other label rows
 
     def press(locator, dx=0.0):
         """A finger's tap on a phone, the mouse on a desk: at the centre of `locator`, or `dx` px past its inline start."""
+        assert locator.evaluate("node => getComputedStyle(node).direction") == direction, "the install's direction holds"
         box = locator.bounding_box()
         x = box["x"] + box["width"] / 2 if not dx else (box["x"] + box["width"] + dx if direction == "rtl" else box["x"] - dx)
         (page.touchscreen.tap if width < 720 else page.mouse.click)(x, box["y"] + box["height"] / 2)

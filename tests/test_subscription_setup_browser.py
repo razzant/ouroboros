@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -375,6 +376,29 @@ def show_fallback(page):
     assert box['y'] + box['height'] <= footer['y'], (box, footer)
 
 
+def held_route(page, routes, request, method="POST"):
+    """The route holding `request`, the exact request a test awaited, among `routes()`, the routes its handler holds.
+    Sync Playwright dispatches route handlers only while inside its API. Yield to it in short intervals until the
+    actual route arrives, without busy page evaluations or a single sleep that assumes it has arrived."""
+    if request.method != method:
+        raise AssertionError(f"expected a held {method}, got {request.method} {request.url}")
+    deadline = time.monotonic() + 5
+    while True:
+        route = next((route for route in routes() if route.request is request), None)
+        if route is not None:
+            return route
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"no route holds {request.method} {request.url}")
+        page.wait_for_timeout(min(25, remaining * 1000))
+
+
+def _refresh_changed_inventory(page):
+    """Read the wizard's new status rather than joining a read started before the fixture changed."""
+    page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js'))"
+                  ".claudexorStatus.refresh({afterCurrent: true})")
+
+
 def summary_roles(page):
     """Summary's assignments, opened: one role's row by its label."""
     if not page.locator('[data-summary-assignments]').evaluate('el => el.open'):
@@ -487,7 +511,7 @@ def test_summary_local_artifact_and_late_review_pool_preserve_the_draft(subscrip
     preview_path = "**/api/onboarding/subagents/preview"
     held = []
     page.route(preview_path, lambda route: held.append(route))
-    with page.expect_request(preview_path):
+    with page.expect_request(preview_path) as asked:
         page.click("#next-btn")
     page.wait_for_selector(".summary-card")
     summary = page.locator(".summary-card")
@@ -511,18 +535,19 @@ def test_summary_local_artifact_and_late_review_pool_preserve_the_draft(subscrip
     original = language.element_handle()
     caret = language.evaluate("node => node.selectionStart")
 
-    def preview(*, packet, target):
+    def preview(request, *, packet, target):
+        """Answers every held preview once `request`, the one the step asked for, is among them."""
         reply = copy.deepcopy(ui["fixture"]["preview"])
         reply["available_subagents"] = {"enabled": True, "items": [{
             "subagent_id": "fixture-reviewer", "review_eligible": True, "delivery": "packet" if packet else "native",
             "route": {"kind": "api_model", "target_id": target}, "recommended_use": "Fixture review.",
         }]}
-        assert held
+        held_route(page, lambda: held, request)
         for route in held:
             route.fulfill(json=reply)
         held.clear()
 
-    preview(packet=True, target="openai::fixture-packet")
+    preview(asked.value, packet=True, target="openai::fixture-packet")
     expect(warning).to_be_visible()
     expect(warning).to_contain_text("Every reviewer is a Packet row")
     assert details.evaluate("node => node.open")
@@ -536,20 +561,19 @@ def test_summary_local_artifact_and_late_review_pool_preserve_the_draft(subscrip
     def new_status(label):
         harness = ui["fixture"]["status"]["harnesses"][0]
         harness["models_error"] = label
-        with page.expect_request(preview_path):
-            page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+        with page.expect_request(preview_path) as asked:
+            _refresh_changed_inventory(page)
+        return asked.value
 
     caption.press("Enter")
     assert not details.evaluate("node => node.open")
-    new_status("Fixture catalog changed")
-    preview(packet=True, target="openai::fixture-fresh-packet")
+    preview(new_status("Fixture catalog changed"), packet=True, target="openai::fixture-fresh-packet")
     expect(row("Reviewers")).to_contain_text("fixture-fresh-packet", use_inner_text=False)
     assert not details.evaluate("node => node.open")
     expect(caption).to_be_focused()
     caption.press("Enter")
     assert details.evaluate("node => node.open")
-    new_status("")
-    preview(packet=False, target="openai::fixture-reader")
+    preview(new_status(""), packet=False, target="openai::fixture-reader")
     expect(warning).to_be_hidden()
     expect(row("Reviewers")).to_contain_text("fixture-reader")
     assert details.evaluate("node => node.open")
@@ -613,8 +637,7 @@ def test_proposal_for_other_roles_keeps_the_mounted_vision_draft(subscription_ui
 
     def discover(model):
         ui['fixture']['status']['harnesses'][0]['models'].append({'id': model})
-        # This is the wizard's ordinary shared status read after a program/account change.
-        page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+        _refresh_changed_inventory(page)
 
     def wait_for_roster(label):
         page.wait_for_function("label => [...document.querySelectorAll('input, textarea')].some(node => node.value === label)", arg=label)
@@ -658,9 +681,10 @@ def test_proposal_for_other_roles_keeps_the_mounted_vision_draft(subscription_ui
 
     # This time the response was compiled before the next keystroke. Retire it, then get a new preview for
     # the edited draft, without a click or a wait for another status change.
-    with page.expect_request(lambda request: request.url.endswith('/subagents/preview')):
+    with page.expect_request(lambda request: request.url.endswith('/subagents/preview')) as asked:
         phase = 'hold'
         discover('gpt-current')
+    held_route(page, lambda: held, asked.value)  # the request is held when the person types
     page.keyboard.type('x')  # replace the still-selected substring
     assert len(held) == 1
     stale = copy.deepcopy(ui['fixture']['preview'])
@@ -726,12 +750,13 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
         body = preview(parse_qs(urlparse(route.request.url).query))
         route.fulfill(content_type='application/json', body=json.dumps(body))
     page.route(preview_pattern, lambda route: held_preview.append(route) if hold_preview else release_preview(route))
-    light.locator('[data-model-role-account]').select_option('work')
+    with page.expect_request(preview_pattern) as asked:
+        light.locator('[data-model-role-account]').select_option('work')
+    held_route(page, lambda: held_preview, asked.value, 'GET')
     main.locator('summary').click()
     light.locator('summary').click()
     assert light.locator('[data-model-context-note]').inner_text() == 'Context limit not known for this route.'
     page.wait_for_function("() => document.querySelector('[data-model-role=light] [data-model-role-account]').value === 'work'")
-    assert held_preview
     hold_preview = False
     for route in held_preview:
         release_preview(route)
@@ -911,8 +936,9 @@ def test_an_agent_only_subscription_reads_what_it_runs_and_retry_stays_wherever_
     # A later read that fails is named, and named failures keep their Retry.
     ui['backend'].update(catalog_status=500, catalog_response={'error': 'Raw model service unavailable.'})
     ui['fixture']['status']['profiles']['profiles'].pop()  # Cursor disconnects: the connected set changes, the catalog is read again
-    page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
-    page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Raw model service unavailable')")
+    _refresh_changed_inventory(page)
+    page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Raw model service unavailable')"
+                           " && document.querySelector('.wizard-error').textContent.trim().startsWith('Claude Code can run agents;')")
     assert retry.is_visible() and reason.inner_text().startswith('Claude Code can run agents;')
     ui['backend'].pop('catalog_status'), ui['backend'].pop('catalog_response')
     with page.expect_response('**/api/onboarding/model-catalog'):
@@ -1207,16 +1233,26 @@ def test_late_catalog_does_not_restore_access_after_the_account_disconnects(subs
     ui, page = subscription_ui, subscription_ui['page']
     ui['backend']['preview_error'] = 'Agent inventory unavailable.'
     held = []
-    page.route('**/api/model-catalog?view=sources', lambda route: held.append(route))
-    page.goto(ui['url'] + '/onboarding')
-    page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Checking model sources')")
-    assert held
+    sources_pattern = '**/api/model-catalog?view=sources'
+    page.route(sources_pattern, lambda route: held.append(route))
+    with page.expect_request(sources_pattern) as asked:
+        page.goto(ui['url'] + '/onboarding')
+    request = asked.value
+    held_route(page, lambda: held, request, 'GET')
+    # The fixture has two verified Codex profiles; the family row shows their count, not a single login.
+    page.wait_for_function("() => document.querySelector('#onboarding-access-note').textContent.includes('Checking model sources')"
+                           " && document.querySelector('[data-agent-family=codex] .agent-family-status')?.textContent === '2 accounts signed in'")
     ui['fixture']['status']['profiles']['profiles'] = []
-    page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
-    page.wait_for_function("() => !document.querySelector('[data-agent-family=codex]').textContent.includes('Signed in')")
-    for route in held:
-        route.fulfill(content_type='application/json', body=json.dumps(ui['fixture']['catalog']))
-    page.unroute('**/api/model-catalog?view=sources')
+    _refresh_changed_inventory(page)
+    page.wait_for_function("() => document.querySelector('[data-agent-family=codex] .agent-family-status')?.textContent === 'No account connected'")
+    assert 'Checking model sources' in page.locator('#onboarding-access-note').inner_text()
+    with page.expect_response(lambda response: response.request is request) as answered:
+        for route in held:
+            route.fulfill(content_type='application/json', body=json.dumps(ui['fixture']['catalog']))
+    assert answered.value.ok and answered.value.finished() is None
+    page.unroute(sources_pattern)
+    # The wizard's own discovery has settled; a fulfilled route alone does not mean it processed the answer.
+    page.wait_for_function("() => !document.querySelector('#onboarding-access-note').textContent.includes('Checking model sources')")
     assert page.locator('#next-btn').is_disabled()
     assert page.locator('#quick-start-btn').is_hidden()
 
@@ -1384,7 +1420,7 @@ def test_review_shortcut_reconciles_local_vision_before_preview(
                      'accountPools': [_pool('codex', {'kind': 'profile', 'profileId': 'personal'})]},
         'model_catalog': ui['fixture']['catalog']['items'],
     }
-    page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+    _refresh_changed_inventory(page)
     page.wait_for_selector('#quick-start-btn:not([hidden])')
     page.wait_for_selector('#onboarding-access-retry:not([disabled])')
     page.locator('[data-collapse="local-model"] > summary').click()
@@ -1736,27 +1772,56 @@ def test_a_late_main_proposal_leaves_a_window_typed_on_the_inherited_light_with_
     ui, page = subscription_ui, subscription_ui['page']
     own, remote = 'claudexor::codex=gpt-test', 'claudexor@studio-server::codex=gpt-remote'
     ui['fixture']['preview']['model_settings']['OUROBOROS_MODEL_LIGHT'] = ''  # Light follows Main
-    phase, held = 'initial', []
+    preview_url = '/api/onboarding/subagents/preview'
+    phase, initial, held = 'accounts', [], []
+    ready = 'Initial Models reviewer'
 
-    def respond(route):
-        if phase == 'hold':
-            held.append(route)
-            return
+    def preview_post(request):
+        return request.method == 'POST' and request.url.endswith(preview_url)
+
+    def edited_preview(request):
+        if not preview_post(request):
+            return False
+        payload = request.post_data_json or {}
+        return ((payload.get('OUROBOROS_MODEL_CONTEXT_WINDOWS') or {}).get('light') == 6553
+                and 'OUROBOROS_MODEL' in payload.get('propose_models', []))
+
+    def answer(route, stage):
         payload = route.request.post_data_json or {}
         body = copy.deepcopy(ui['fixture']['preview'])
-        if phase == 'late':
+        if stage == 'models':
+            body['available_subagents']['items'][0]['recommended_use'] = ready
+        elif stage == 'late':
             body['model_settings'] = {'OUROBOROS_MODEL': remote}
-        elif phase == 'quiet':
+        else:
             body['model_settings'] = {}
         # Like the server, a proposal only for a slot the request lets it fill.
         body['model_settings'] = {key: value for key, value in body['model_settings'].items()
                                   if key in payload.get('propose_models', [key])}
         route.fulfill(json=body)
 
-    page.route('**/api/onboarding/subagents/preview', respond)
-    page.goto(ui['url'] + '/onboarding')
+    def respond(route):
+        if phase == 'accounts':
+            initial.append(route)
+        elif phase == 'hold' and edited_preview(route.request):
+            held.append(route)
+        else:
+            answer(route, phase)
+
+    page.route(f'**{preview_url}', respond)
+    with page.expect_request(lambda request: preview_post(request)
+                             and (request.post_data_json or {}).get('subscriptionsConnected')) as accounts:
+        page.goto(ui['url'] + '/onboarding')
     page.wait_for_selector('#quick-start-btn:not([hidden])')
-    page.click('#next-btn')
+    held_route(page, lambda: initial, accounts.value)
+    # Force the delayed Accounts order. Next and the Models mount can both send before the click returns.
+    # No answer arrives until then: give all initial replies the same witness, and let the client discard old generations.
+    page.locator('#next-btn').click()
+    phase = 'models'
+    for route in initial:
+        answer(route, 'models')
+    page.wait_for_function("label => [...document.querySelectorAll('#onboarding-available-subagents input,"
+                           " #onboarding-available-subagents textarea')].some(node => node.value === label)", arg=ready)
     main = page.locator('[data-model-role="main"] [data-model-role-model]')
     vision = page.locator('[data-model-role="vision"] [data-model-role-model]')
     light = page.locator('[data-model-role="light"]')
@@ -1769,21 +1834,22 @@ def test_a_late_main_proposal_leaves_a_window_typed_on_the_inherited_light_with_
     neighbour = vision.input_value()
     window.fill('6553')  # Light is the person's now; Main still the proposal's
     # An edit invalidates an old preview; the ordinary catalog refresh asks for a new one.
-    with page.expect_request(lambda request: request.url.endswith('/subagents/preview'), timeout=5000):
+    with page.expect_request(edited_preview, timeout=5000) as asked:
         phase = 'hold'
         ui['fixture']['status']['harnesses'][0]['models'].append({'id': 'gpt-remote'})
-        page.evaluate("async () => (await import('/onboarding/static/modules/claudexor_status_store.js')).claudexorStatus.refresh()")
+        _refresh_changed_inventory(page)
+    late = held_route(page, lambda: held, asked.value)
     assert len(held) == 1
     assert window.evaluate("node => { window.typedWindow = node; return document.activeElement === node; }") is True
-    phase = 'late'
-    respond(held.pop())  # the proposal arrives now, moving Main to another computer's engine
+    answer(late, 'late')  # the proposal arrives now, moving Main to another computer's engine
     page.wait_for_function("document.querySelector('[data-model-role=main] [data-model-role-model]').value === 'gpt-remote'")
+    assert len(held) == 1
+    phase = 'quiet'
     capture(page, 'light-window-under-late-main')
     state = "node => ({ value: node.value, same: node === window.typedWindow, focused: document.activeElement === node })"
     assert window.evaluate(state) == {'value': '6553', 'same': True, 'focused': True}, 'the typed text, its field and focus stay'
     expect(source).to_have_value('inherit')
     assert vision.input_value() == neighbour, 'a neighbouring role is as it was'
-    phase = 'quiet'
     page.keyboard.type('6')  # the person types on, in the same field
     assert window.evaluate(state) == {'value': '65536', 'same': True, 'focused': True}
     window.blur()  # and leaves it before any other change

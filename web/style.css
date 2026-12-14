@@ -8849,8 +8849,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-category-strip { display: flex; flex-wrap: wrap; gap: 2px var(--space-1); min-width: 0; }
 /* On a phone the filters and the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe
    leaves it to the strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with
-   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges); under a
-   finger its chips take the touch minimum as their own height, since the strip clips a reach. */
+   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
 html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -8862,7 +8861,8 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
 }
 html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-webkit-scrollbar { display: none; }
 @media (pointer: coarse) {
-    html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
+    /* The scrolling strip clips reach, and the wrapping strip has neighbours above and below (DESIGN "Touch and containment"). */
+    :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
 }
 .skills-filter-strip { flex-basis: 100%; }
 html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
