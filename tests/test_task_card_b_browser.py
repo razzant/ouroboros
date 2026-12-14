@@ -34,15 +34,16 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 BOOT = """<script type="module">
 import {createChatInstance} from '/static/modules/chat.js';
 import {roomSocket} from '/static/modules/room_retire.js';
+import {createStateSnapshotSequencer} from '/static/modules/state_snapshots.js';
 const handlers=new Map();
 const ws={ws:{readyState:1},on(type,fn){const rows=handlers.get(type)||new Set();rows.add(fn);handlers.set(type,rows);return()=>rows.delete(fn);},
     isConnected:()=>true,servingProfileScope:()=> 'card-fixture',send(frame){return {status:'sent',clientMessageId:frame.client_message_id||'cm'};}};
 window.emit=(type,row)=>[...handlers.get(type)||[]].forEach(fn=>fn(row));
+const stateSnapshots=createStateSnapshotSequencer((data,at)=>window.chat.hydrateStateSnapshot(data,at));
+window.giveState=data=>stateSnapshots.apply(stateSnapshots.begin(),data);
 window.chat=createChatInstance({ws:ws,state:{activePage:'chat',projectChatIds:new Set([7]),unreadCount:0},
     updateUnreadBadge(){},openSettings(){},openDashboardTab(){},chatId:1,
-    mountEl:document.getElementById('content'),stateSnapshots:{begin:()=>({generation:1,requestedAt:Date.now()}),
-    gate(){return Promise.resolve(this.begin());},isCurrent:()=>true,
-    apply(request,data){window.chat?.hydrateStateSnapshot(data);}}});
+    mountEl:document.getElementById('content'),stateSnapshots});
 </script>"""
 
 # The feed's timestamps and the page's clock must not drift a day apart when collection and execution span midnight.
@@ -285,7 +286,7 @@ def card_room(pw, engine, theme, width, height, *, coarse=False, web=WEB, rows=N
         def load():
             page.goto(f"http://127.0.0.1:{server.server_port}/")
             page.wait_for_function("() => window.chat?.hasPaintedHistory()")
-            page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(chat["state"], chat["raw"], **chat["reads"]))
+            page.evaluate("giveState", with_work_fields(chat["state"], chat["raw"], **chat["reads"]))
 
         load()
         yield {**chat, "page": page, "emit": emit, "load": load, "errors": errors, "engine": engine, "theme": theme,
