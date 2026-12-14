@@ -120,8 +120,8 @@
                       : (v) => pad.l + ((v - x0) / (x1 - x0)) * (W - pad.l - pad.r);
     const fy = (v) => pad.t + (1 - (v - y0) / (y1 - y0)) * (H - pad.t - pad.b);
     const C = dark
-      ? { grid: 'rgba(255,255,255,0.07)', tick: 'rgba(255,255,255,0.52)', dot: 'rgba(255,255,255,0.34)', dotHi: 'rgba(255,255,255,0.62)', disc: '#f4f4f5', discInk: '#0b0b0c', name: 'rgba(255,255,255,0.94)', sub: 'rgba(255,255,255,0.56)', red: '#e0263c', redText: '#ff5a6a', shade: 'rgba(255,255,255,0.035)', axis: 'rgba(255,255,255,0.14)' }
-      : { grid: 'rgba(11,11,12,0.07)', tick: 'rgba(11,11,12,0.5)', dot: 'rgba(11,11,12,0.28)', dotHi: 'rgba(11,11,12,0.5)', disc: '#ffffff', discInk: '#0b0b0c', name: '#0b0b0c', sub: 'rgba(11,11,12,0.58)', red: '#e0263c', redText: '#c3202f', shade: 'rgba(11,11,12,0.035)', axis: 'rgba(11,11,12,0.14)' };
+      ? { grid: 'rgba(255,255,255,0.07)', tick: 'rgba(255,255,255,0.52)', dot: '#5e5e60', dotHi: '#a2a2a4', disc: '#f4f4f5', discInk: '#0b0b0c', name: 'rgba(255,255,255,0.94)', sub: 'rgba(255,255,255,0.56)', red: '#e0263c', redText: '#ff5a6a', shade: 'rgba(255,255,255,0.035)', axis: 'rgba(255,255,255,0.14)' }
+      : { grid: 'rgba(11,11,12,0.07)', tick: 'rgba(11,11,12,0.5)', dot: '#bbbbbc', dotHi: '#858586', disc: '#ffffff', discInk: '#0b0b0c', name: '#0b0b0c', sub: 'rgba(11,11,12,0.58)', red: '#e0263c', redText: '#c3202f', shade: 'rgba(11,11,12,0.035)', axis: 'rgba(11,11,12,0.14)' };
     const F = (wgt, size) => `${wgt} ${size * ui}px Inter, -apple-system, system-ui, sans-serif`;
     let s = '';
     const xt = o.xTicks || (useLog ? niceLogTicks(x0, x1) : niceLinTicks(x0, x1, 6));
@@ -160,8 +160,18 @@
       if (o.labels !== 'few') { ['antigravity-cli', 'copilot-cli'].forEach((id) => labelIds.add(id)); FH.harnesses.filter(X.hasBrand).forEach((h) => labelIds.add(h.id)); }
     }
     const dotR = (o.dotR || 5) * ui, brandR = (o.brandR || 15) * ui, ouroSize = (o.ouroSize || 40) * ui;
-    // points: plain harnesses first, brands next, Ouroboros last (on top)
-    const layer = (p) => (p.h.id === 'ouroboros' ? 3 : frontIds.has(p.h.id) && !X.hasBrand(p.h) ? 2 : X.hasBrand(p.h) ? 1 : 0);
+    /* Who keeps a logo. In turn (Ouroboros, the two harnesses the page compares it with, the frontier, then by pass rate)
+       a logo is drawn only where it does not sit on a logo already placed; a harness without a logo is a dot. Dots are
+       drawn last, over the logos, so no harness is hidden under another one's mark. */
+    const logo = new Set(), placed = [];
+    const turn = (p) => (p.h.id === 'ouroboros' ? 0 : p.h.id === 'claude-code' || p.h.id === 'codex' ? 1 : frontIds.has(p.h.id) ? 2 : 3);
+    pts.filter((p) => p.h.id === 'ouroboros' || X.hasBrand(p.h)).sort((a, b) => turn(a) - turn(b) || b.s.p - a.s.p).forEach((p) => {
+      const x = fx(p.s.cost), y = fy(p.s.p), r = p.h.id === 'ouroboros' ? ouroSize / 2 : brandR;
+      if (placed.some((q) => Math.hypot(x - q.x, y - q.y) < (r + q.r) * (o.logoGap || 1))) return;
+      placed.push({ x, y, r }); logo.add(p.h.id);
+    });
+    const radius = (p) => (p.h.id === 'ouroboros' ? ouroSize / 2 : logo.has(p.h.id) ? brandR : dotR);
+    const layer = (p) => (p.h.id === 'ouroboros' ? 1 : logo.has(p.h.id) ? 0 : frontIds.has(p.h.id) || labelIds.has(p.h.id) ? 3 : 2);
     const order = pts.slice().sort((a, b) => layer(a) - layer(b));
     const boxes = []; // occupied rectangles for label placement
     if (o.frontier) {
@@ -177,7 +187,7 @@
     }
     order.forEach((p) => {
       const x = fx(p.s.cost), y = fy(p.s.p);
-      const r = p.h.id === 'ouroboros' ? ouroSize / 2 : X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(p.h.id)) ? brandR : dotR;
+      const r = radius(p);
       boxes.push({ x0: x - r - 2, y0: y - r - 2, x1: x + r + 2, y1: y + r + 2 });
     });
     let pg = '';
@@ -189,7 +199,7 @@
       } else if (id === 'ouroboros') {
         const z = ouroSize;
         pg += `<g class="pt pt-ouro" ${tip}><svg x="${x - z / 2}" y="${y - z / 2}" width="${z}" height="${z}" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="236" fill="${MARKS.ouroboros.bg}"/><path d="${MARKS.ouroboros.body}" fill="${MARKS.ouroboros.ink}"/><circle cx="${MARKS.ouroboros.eye[0]}" cy="${MARKS.ouroboros.eye[1]}" r="${MARKS.ouroboros.eye[2]}" fill="${MARKS.ouroboros.red}"/></svg></g>`;
-      } else if (X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(id))) {
+      } else if (logo.has(id)) {
         const mk = MARKS[p.h.mark], [, , vw, vh] = mk.viewBox.split(' ').map(Number), z = brandR * 1.08;
         pg += `<g class="pt" ${tip}><circle cx="${x}" cy="${y}" r="${brandR}" fill="${C.disc}" ${dark ? '' : `style="filter:drop-shadow(0 1px 2px rgba(28,33,51,.10)) drop-shadow(0 4px 10px rgba(28,33,51,.10))"`}/><svg x="${x - z / 2}" y="${y - z / 2}" width="${z}" height="${z}" viewBox="${mk.viewBox}">${X.markInner(mk, C.discInk)}</svg></g>`;
       } else {
@@ -199,14 +209,14 @@
     });
     // labels, Ouroboros first, then frontier, then brands, then the rest; each tries a few positions
     const lab = order.filter((p) => labelIds.has(p.h.id)).sort((a, b) => {
-      const w = (p) => (p.h.id === 'ouroboros' ? 0 : frontIds.has(p.h.id) ? 1 : X.hasBrand(p.h) ? 2 : 3);
+      const w = (p) => (p.h.id === 'ouroboros' ? 0 : frontIds.has(p.h.id) ? 1 : logo.has(p.h.id) ? 2 : 3);
       return w(a) - w(b) || b.s.p - a.s.p;
     });
     let lg = '';
     const W0 = pad.l, W1 = W - pad.r, H0 = pad.t, H1 = H - pad.b;
     lab.forEach((p) => {
       const id = p.h.id, x = fx(p.s.cost), y = fy(p.s.p), big = id === 'ouroboros';
-      const r = big ? ouroSize / 2 : X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(id)) ? brandR : dotR;
+      const r = radius(p);
       const nameF = big ? F(800, 19) : F(700, 14.5), subF = F(600, 12.5);
       const name = X.name(p.h);
       const sub = o.valueLabels === false ? '' : `${X.pct(p.s.p)} · ${X.usd(p.s.cost)}`;
@@ -253,15 +263,24 @@
       const rank = X.rows(m).find((r) => r.h.id === h.id).rank;
       tip.innerHTML = `<b>${X.esc(h.label)}</b><span>#${rank} · ${X.pct(st.p)} pass rate</span><span>${X.usd(st.cost)} per task · ${st.cache.toFixed(1)}% cache</span>`;
       const vb = svg.viewBox.baseVal, sc = svg.getBoundingClientRect().width / vb.width;
-      const x = +g.dataset.x * sc, y = +g.dataset.y * sc;
-      tip.style.left = Math.min(x + 14, svg.getBoundingClientRect().width - 230) + 'px';
-      tip.style.top = Math.max(0, y - 70) + 'px';
+      const x = +g.dataset.x * sc, y = +g.dataset.y * sc, reach = g.getBoundingClientRect().height / 2 + 10;
+      // beside nothing: the tip stands over its point, or under it where there is no room above, and never on it
+      tip.style.left = Math.max(0, Math.min(x - tip.offsetWidth / 2, svg.getBoundingClientRect().width - tip.offsetWidth)) + 'px';
+      tip.style.top = (y - reach - tip.offsetHeight >= 0 ? y - reach - tip.offsetHeight : y + reach) + 'px';
       tip.classList.add('on');
     };
-    svg.querySelectorAll('.pt').forEach((g) => {
-      g.addEventListener('pointerenter', () => show(g));
-      g.addEventListener('click', () => show(g));
-      g.addEventListener('pointerleave', () => tip.classList.remove('on'));
+    const marks = [...svg.querySelectorAll('.pt')];
+    marks.forEach((g) => {
+      g.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') show(g); });
+      g.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') tip.classList.remove('on'); });
+    });
+    /* A click or a tap picks the nearest point within reach, so a point beside a neighbour can still be read. */
+    svg.addEventListener('click', (e) => {
+      const box = svg.getBoundingClientRect(), k = svg.viewBox.baseVal.width / box.width;
+      const x = (e.clientX - box.left) * k, y = (e.clientY - box.top) * k;
+      let near = null, reach = 30 * k;
+      marks.forEach((g) => { const d = Math.hypot(+g.dataset.x - x, +g.dataset.y - y); if (d < reach) { reach = d; near = g; } });
+      if (near) show(near);
     });
   };
 
@@ -338,14 +357,19 @@ window.FHX.fontsReady = function () {
   } catch (e) { return Promise.resolve(); }
 };
 
-/* A scatter sized to its host: a phone gets a taller frame, larger type and fewer labels. There a label has no room beside
-   the tick column, so none may reach it, and the axis keeps room above the top point for the label that goes over it. */
+/* A scatter sized to its host. From 1000 px it is the wide picture. Below that it is drawn at the host's own width, so
+   type and marks keep their real size on a phone, a tablet and a narrow window alike; there a label has no room beside
+   the tick column, so none may reach it, and the axis keeps room above the top point for the label that goes over it.
+   Under 560 px the plot names few harnesses and its marks are smaller. */
 window.FHX.fitScatter = function (host, o) {
-  const cw = host.clientWidth || 1200, narrow = cw < 720;
-  const opts = Object.assign({}, o, narrow
-    ? { w: 720, h: 900, ui: 2.1, labels: 'few', ouroSize: 54, brandR: 15, dotR: 5, pad: { l: 150, r: 34, t: 36, b: 124 }, labelSlack: 0, headroom: 3 }
-    : {});
-  return window.FHX.scatter(opts);
+  const cw = host.clientWidth || 1200;
+  if (cw >= 1000) return window.FHX.scatter(o);
+  const phone = cw < 560;
+  return window.FHX.scatter(Object.assign({}, o, {
+    w: cw, h: Math.round(phone ? cw * 1.25 : Math.min(560, Math.max(420, cw * 0.72))), ui: 1,
+    labels: phone ? 'few' : 'auto', ouroSize: phone ? 40 : 44, brandR: phone ? 12 : 14, dotR: 5,
+    pad: { l: 72, r: 16, t: 18, b: 60 }, labelSlack: 0, headroom: phone ? 3 : 2,
+  }));
 };
 window.FHX.onResize = function (fn) {
   let w = window.innerWidth, t = 0;
