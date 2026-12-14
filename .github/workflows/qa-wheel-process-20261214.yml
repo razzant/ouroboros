@@ -1,5 +1,5 @@
 # Standalone evidence for #5443. This branch only, no release authority.
-name: Windows process and map qualification after environment selection
+name: Selected Linux wheel and deck tests on the integrated candidate
 on:
   push:
     branches: ['qa/release-wheel-and-process-20261214']
@@ -7,8 +7,12 @@ permissions:
   contents: read
 jobs:
   selected:
-    runs-on: windows-latest
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [wheel, deck]
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
     defaults:
       run:
         shell: bash
@@ -17,19 +21,31 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ee4003d8f01ede377e435a324adfddbb2b14886a
+          ref: 52d3a1a7d6c97a816a1bb69ea4f8f9635cc3838c
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
           install-project: 'false'
-      - name: Select the locked environment
+      - name: Install both engines using the locked environment
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: .venv/bin/python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Check wheel targets or actual deck gestures
+        env:
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+          CHECK: ${{ matrix.group }}
         run: |
-          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Verify the live wait and process retirement, dispatcher costs and chronicle maps
-        run: |
-          py="$(.venv/Scripts/python.exe -c 'import sys,pytest; assert sys.version_info[:2] == (3,12); print(sys.executable)' | tr -d '\r')"
-          .venv/Scripts/python.exe -I -S scripts/safe_test.py --timeout 550 -- "$py" -m pytest -o addopts="" -vv --tb=short \
-            tests/test_vision.py::test_vision_query_with_timeout_returns_without_waiting_for_hung_worker \
-            tests/test_maintenance_child.py::test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_hold \
-            tests/test_tool_connections.py::test_every_map_of_twelve_servers_with_instructions_keeps_its_recorded_bytes
+          case "$CHECK" in
+            wheel) cases=(
+              tests/test_history_continuity_browser.py::test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_it
+              tests/test_history_continuity_browser.py::test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge
+            ) ;;
+            deck) cases=(
+              tests/test_main_background_deck_browser.py::test_main_group_keeps_a_jump_and_the_reading_place
+              tests/test_main_background_deck_browser.py::test_main_group_head_outside_press_escape_and_motion
+            ) ;;
+            *) exit 2 ;;
+          esac
+          xvfb-run -a .venv/bin/python -I -S scripts/safe_test.py --timeout 1150 -- "$PWD/.venv/bin/python" -m pytest -vv --tb=short -o addopts="" -m ui_browser "${cases[@]}"
