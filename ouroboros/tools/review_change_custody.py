@@ -401,9 +401,11 @@ def settle_attempt(ctx: Any, wave: Any, outcome: Dict[str, Any], payload: Dict[s
         return False
 
 def _recorded_commit_identity(ctx, surface: str, row: dict, retry_key: str) -> dict:
+    from ouroboros.tools.review_multi_model import review_request_task_id
+
     attempt = getattr(ctx, "_pending_review_attempt", None)
     return dict(
-        task_id=str(getattr(attempt, "task_id", "") or getattr(ctx, "task_id", "") or ""),  # the wave's own custody
+        task_id=str(getattr(attempt, "task_id", "") or review_request_task_id(ctx)),  # physical receipt address
         surface=surface, row=row, retry_key=retry_key,
         root_task_id=str(getattr(attempt, "root_task_id", "") or ""),
         review_contract=str(getattr(attempt, "review_contract_fingerprint", "") or ""),
@@ -568,7 +570,7 @@ def collect_recorded_commit_actor(ctx, surface: str, slot_id: str, retry_key: st
                 return asdict(recovered)  # keep the receipt; a later explicit read can still find that run
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)
     continuation = live is None and chosen
-    foreign = identity["task_id"] != author
+    foreign = str(getattr(owner, "task_id", "") or author) != author  # logical owner, not the taskless receipt address
     if live is None and ((foreign and not continuation) or read_only
                          or not invocation or invocation.get("state") != "pending"):
         return collect_recorded_review_actor(root, **identity, usage_ctx=ctx, attempt=owner)

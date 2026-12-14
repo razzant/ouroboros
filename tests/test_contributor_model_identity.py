@@ -105,6 +105,7 @@ def _packet(root, actors, config, *, outcome=None, exit_code=0):
 
 @pytest.mark.parametrize("harness,requested,observed,verification,result", [
     ("cursor", MODEL, MODEL, "exact", "READY_FOR_INTEGRATION"),
+    ("cursor", MODEL, "", "absent", "INCOMPLETE"),
     ("cursor", MODEL, LABEL, "observed_display_label", "INCOMPLETE"),
     ("cursor", MODEL, "different-model", "mismatch", "INCOMPLETE"),
 ])
@@ -115,7 +116,7 @@ def test_legacy_identity_reaches_persisted_packet(tmp_path, harness, requested, 
 
     assert packet["result"] == result
     receipt = packet["review_execution"]["receipts"][0]
-    assert receipt["observed"]["model"] == observed
+    assert receipt["observed"]["model"] == (observed or None)
     assert receipt["model_verification"] == verification
     assert packet["review_execution"]["consistent"] is (verification == "exact")
 

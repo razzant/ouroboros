@@ -57,7 +57,7 @@ def test_operator_gateway_never_inherits_public_pool_key(tmp_path, monkeypatch, 
     args = SimpleNamespace(contributor=False)
     credential = {'OPENROUTER_API_KEY': gateway_key} if gateway_key else {}
     with patch.dict(os.environ, credential, clear=True):
-        _, _, view = module._prepare_review_configuration(args)
+        _, _, view, _ = module._prepare_review_configuration(args)
         target = dispatch_target('openrouter::vendor/example', view.settings)
         assert target['base_url'] == gateway
         assert (target['api_key'] or None) == gateway_key
@@ -135,7 +135,8 @@ def _operator_fixture(tmp_path: Path, monkeypatch, order: list | None = None, *,
     monkeypatch.setattr(module, "REPO", repo)
     monkeypatch.setattr(module, "_load_settings_into_env", lambda: None)
     monkeypatch.setattr(module, "_resolved_review_config",
-                        lambda *, profile="production_commit_gate", catalog=None, view=None: json.loads(json.dumps(shared.GOLDEN_CONFIG)))
+                        lambda *, profile="production_commit_gate", catalog=None, view=None, operator_env=None: json.loads(
+                            json.dumps(shared.GOLDEN_CONFIG)))
     monkeypatch.setattr(module, "_select_healthy_openrouter_key", lambda **_kwargs: False)
     # The gate's panel is the review pool; ``api-scout`` is the unmarked row the
     # ``--preflight-reviewer`` lane names (``tests.test_git_review_preflight_gate._roster``).

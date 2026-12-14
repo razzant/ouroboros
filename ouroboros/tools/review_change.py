@@ -1126,10 +1126,11 @@ def run_system_review(ctx: ToolContext, *, reviewer: str = "", effort: str = "",
     return result
 
 
-def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
+def run_review_change(ctx: ToolContext, *, _new_wave_scope=contextlib.nullcontext, **args: Any) -> Dict[str, Any]:
     """The tool's runtime entry, shared with the operator script: one subject, at
     most one paid wave, one ledger record. A deterministic call error raises
-    ``ReviewChangeArgumentError`` before any reviewer is paid."""
+    ``ReviewChangeArgumentError`` before any reviewer is paid. In-process callers
+    may scope fresh dispatch only, after exact reuse and rejoin and before reservation."""
     binding = args.pop("_resolved_binding", None)
     # In-process callers (the commit gate's look, the contributor lane) hand the test
     # execution they established; the tool surface has no such argument.
@@ -1304,7 +1305,8 @@ def run_review_change(ctx: ToolContext, **args: Any) -> Dict[str, Any]:
             from ouroboros.review_wave import producers_reading
 
             try:
-                return _run_change_wave(ctx, wave, retention, unfrozen)
+                with _new_wave_scope() if rejoin is None else contextlib.nullcontext():
+                    return _run_change_wave(ctx, wave, retention, unfrozen)
             finally:
                 # A seat that registered before an interruption still reads the frozen checkout.
                 retention.update(producers_reading(task_id, str(getattr(frozen, "checkout", "") or "")))

@@ -308,12 +308,15 @@ MEASURED_DELIVERY = [
                                      # 87c17e8df8: 274; 121f4a75bf before row 26's paragraph: 272; 9cb38a83a7: 264;
                                      # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
     (150, 254, 100_000, "diff"),     # whole design section still fits
-    # 7324fe6fa0 shortened the inlined chapter 10 on current facts: one more fixture line fits at each edge. Chapter
-    # 10's decision row and closed road for the telling (71 characters more in every body packet) take that line
-    # back: measured on the two together, the whole design section holds through 255, the last whole source is 261,
-    # the last reviewed size 564.
-    (150, 255, 100_000, "diff"),     # the last size with the whole design section
-    (150, 256, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+    # 7324fe6fa0 shortened the inlined chapter 10 on current facts: one more fixture line fits at each edge.
+    (150, 255, 100_000, "diff"),
+    (150, 256, 100_000, "diff"),
+    (150, 257, 100_000, "diff"),     # the previous principles-only case now holds the whole section
+    # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
+    # On 433b900226 with chapter 10 enlarged (#5364), the shorter chapter 05 moves the whole section
+    # from 255 to 261 and the last whole source from 261 to 268. The last diff still omits 05 at 564.
+    (150, 261, 100_000, "diff"),     # the last size with the whole design section
+    (150, 262, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
                                      # This pair moves with the inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
@@ -328,11 +331,14 @@ MEASURED_DELIVERY = [
                                      # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
                                      # 573 at af0af6411f; 572 on storage step 2)
     (150, 565, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (261, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+    (261, 0, 100_000, "full"),
+    (262, 0, 100_000, "full"),
+    (268, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
                                      # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
                                      # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
                                      # a7eaf8d6a1: 245; af0af6411f: 270; storage step 2: 269; a3f1f86e0f: 262;
-                                     # 262 gives the diff)
+                                     # 263 gave the diff on that tree)
+    (269, 0, 100_000, "diff"),
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -343,7 +349,10 @@ SELECTED = {
     (150, 253): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 254): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 255): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 261): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 564): _RULES,
 }
