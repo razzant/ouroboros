@@ -43,6 +43,7 @@ from starlette.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from tests.test_onboarding_complete_endpoint import _stub_setup_read
 
 # --------------------------------------------------------------------------
 # Fake pywebview: the real one is absent in the quick-test lane (same
@@ -1192,10 +1193,8 @@ def test_onboarding_page_is_served_without_a_provider_or_a_supervisor(monkeypatc
     """No provider configured, no supervisor in this process at all: the wizard
     host is still reachable, because a gateway without a supervisor is a normal
     runtime state (ARCHITECTURE §2)."""
-    from ouroboros.gateway import onboarding_host
-
     settings_path = tmp_path / "settings.json"
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
 
     with TestClient(_routes_app(tmp_path)) as client:
         response = client.get("/onboarding")
@@ -1210,16 +1209,12 @@ def test_onboarding_page_is_served_without_a_provider_or_a_supervisor(monkeypatc
 
 
 def test_onboarding_readiness_probe_still_gates_the_blocking_overlay(monkeypatch, tmp_path):
-    from ouroboros.gateway import onboarding_host  # the probe reads the one live Setup derivation
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: {})
+    _stub_setup_read(monkeypatch, {})
     with TestClient(_routes_app(tmp_path)) as client:
         unconfigured = client.get("/api/onboarding")
     assert unconfigured.status_code == 200
 
-    monkeypatch.setattr(
-        onboarding_host, "load_settings", lambda: {"OPENROUTER_API_KEY": "sk-or-v1-configured"}
-    )
+    _stub_setup_read(monkeypatch, {"OPENROUTER_API_KEY": "sk-or-v1-configured"})
     with TestClient(_routes_app(tmp_path)) as client:
         configured = client.get("/api/onboarding")
     assert configured.status_code == 204
@@ -1256,7 +1251,7 @@ def test_the_readiness_probe_never_authors_settings_json(monkeypatch, tmp_path):
     default are both gated on.
     """
     from ouroboros.config import SETTINGS_DEFAULTS
-    from ouroboros.gateway import onboarding_host, settings as gw_settings
+    from ouroboros.gateway import settings as gw_settings
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     settings_path = tmp_path / "settings.json"
@@ -1270,7 +1265,7 @@ def test_the_readiness_probe_never_authors_settings_json(monkeypatch, tmp_path):
     _normalized, changed, _keys = apply_runtime_provider_defaults(dict(fresh_local_first))
     assert changed is True
 
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: dict(fresh_local_first))
+    _stub_setup_read(monkeypatch, fresh_local_first)
     monkeypatch.setattr(
         gw_settings, "save_settings",
         lambda *a, **k: (saves.append(a), settings_path.write_text("{}", encoding="utf-8")),
@@ -1317,9 +1312,7 @@ def test_the_onboarding_page_route_serves_no_stored_credential(monkeypatch, tmp_
     gate at all — it always serves. On a supported non-loopback bind with no
     OUROBOROS_NETWORK_PASSWORD, anything in that page is readable by anyone on
     the LAN, so a stored credential must not be in it."""
-    from ouroboros.gateway import onboarding_host
-
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: dict(_SECRET_CANARIES))
+    _stub_setup_read(monkeypatch, _SECRET_CANARIES)
     with _onboarding_client(tmp_path) as client:
         response = client.get("/onboarding")
 
@@ -1334,10 +1327,8 @@ def test_the_readiness_probe_body_serves_no_stored_credential(monkeypatch, tmp_p
     stored credential reachable through its wizard body is one that does not
     satisfy that gate — an OpenAI-compatible KEY with no base URL. Same class,
     second route."""
-    from ouroboros.gateway import onboarding_host
-
     stored = {"OPENAI_COMPATIBLE_API_KEY": _SECRET_CANARIES["OPENAI_COMPATIBLE_API_KEY"]}
-    monkeypatch.setattr(onboarding_host, "load_settings", lambda: dict(stored))
+    _stub_setup_read(monkeypatch, stored)
     with _onboarding_client(tmp_path) as client:
         response = client.get("/api/onboarding")
 

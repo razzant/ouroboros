@@ -396,7 +396,7 @@ export const WRITERS = {
     async checker(row, value, { ifUnchanged = '', only = null, ask = openConfirmDialog } = {}) {
         const send = (allowEmptyReviewPool) => attempt(row, value, () => answered((answer) => saveCheckerSettings(
             bodyOf(row, value, only), { allowEmptyReviewPool, ifUnchanged: preconditionOf(row, ifUnchanged),
-                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer }), ask));
+                headers: APP_SETTINGS_ORIGIN, recipientConfirmation: answer, projectRetainedMainTier: row.projectRetainedMainTier }), ask));
         const outcome = await send(false);
         if (outcome.code !== 'empty_review_pool') return outcome;
         return (await CONFIRMS.emptyReviewPool(row, outcome, null, ask)) ? send(true) : unchanged(row);
@@ -496,6 +496,7 @@ export const CONFIRMS = {
 
 function patchSettings(row, value, outcome) {
     settingsEpoch += 1;
+    if (row.projectRetainedMainTier) return;  // the role page rereads the server-authored map, not the sent Main entry
     if (!lastSettings || !row.keys.length || CODECS[row.codec]?.host || row.control?.kind === 'secret' || outcome.withheld === 'secret') return;
     const landed = outcome.new !== undefined ? outcome.new : value;
     row.keys.forEach((key, i) => {

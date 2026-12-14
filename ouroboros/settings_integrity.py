@@ -81,16 +81,18 @@ def projected_proposals(environ: Mapping) -> dict:
 # lifetime of the process tree.
 PROJECTED_SETTINGS_ENV = "OUROBOROS_PROJECTED_SETTINGS"
 _SHADOWED_CAP_INPUTS = "_shadowed_cap_inputs"
+_TIER_MAP = "OUROBOROS_MODEL_PROCESSING_PREFERENCES"
 NETWORK_PASSWORD_KEY = "OUROBOROS_NETWORK_PASSWORD"
 LAUNCHER_RESET_PROTECTION_ENV = "OUROBOROS_LAUNCHER_RESET_PROTECTION"
 
 
 def _launch_input_keys() -> tuple[str, ...]:
-    """The live caps whose launch input a saved value can shadow: the two worker caps and the total budget, all
-    immediate settings, so removing the saved value (Undo, Reset) brings the operator's launch value back."""
+    """The keys whose launch input a saved value or our mirror can shadow: the two worker caps and the total budget
+    (immediate settings), so removing the saved value (Undo, Reset) brings the operator's launch value back, and the
+    tier map, whose launch roles a retained legacy tier only completes (``config.settings_of_document``)."""
     from ouroboros.settings_scales import OWNER_NUMBERS
 
-    return (*OWNER_NUMBERS, "TOTAL_BUDGET")
+    return (*OWNER_NUMBERS, "TOTAL_BUDGET", _TIER_MAP)
 
 
 def _projection_record(environ: Mapping) -> dict | None:
@@ -154,7 +156,10 @@ def _projected_text(key: str, value, *, named: bool = False) -> str | None:
     ``named``: ``None`` for a text naming no value of its type (a blank budget), whose projection is our fallback."""
     from ouroboros import config
 
-    typed = config._coerce_setting_value(key, value, fallback=config._NO_VALUE if named else None)
+    try:
+        typed = config._coerce_setting_value(key, value, fallback=config._NO_VALUE if named else None)
+    except ValueError:  # a role map that does not read: no value, no projection
+        return None
     return None if typed is config._NO_VALUE else config.setting_env_text(key, typed)
 
 
@@ -166,7 +171,7 @@ def projected_settings(environ: Mapping) -> dict:
 
 
 def operator_cap_inputs(environ: Mapping, *, record: Mapping | None = None, raw: Mapping | None = None) -> dict:
-    """Launch inputs for the live caps (``_launch_input_keys``), even while a saved number or blank shadows them.
+    """Launch inputs (``_launch_input_keys``), even while a saved value, a blank or our mirror shadows them.
 
     These non-secret inputs ride the existing projection record to child processes. A changed variable is
     independent; an unchanged mirror (including a projected absence) is not a launch choice of its own.
@@ -263,17 +268,25 @@ def note_proposal_projection(environ, before: Mapping, settings: Mapping) -> Non
                        or _left_to_operator(key, value, previous, before, settings, document, reading)))
         if not theirs:
             record[key] = _value_digest(value)
+    _note_launch_inputs(record, environ, caps)
+    environ[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
+
+
+def _note_launch_inputs(record: dict, environ: Mapping, caps: Mapping) -> None:
+    """Describe each launch-input key of ``environ`` in ``record`` against ``caps``, its launch inputs. One a
+    projection only respelled (5 as 5.0) stays the operator's, so an older body handed this environment reads it as
+    one; a value that shadows it, or our fallback for a text naming none, is our mirror, kept with the launch input.
+    A tier map's launch input is kept only as a map: a blank or unreadable one, which never stood as a choice, does
+    not come back from under our mirror."""
+    for key in (*_launch_input_keys(), _SHADOWED_CAP_INPUTS):
+        record.pop(key, None)
     for key, original in caps.items():
-        # A launch input the projection only respelled (5 as 5.0) stays the operator's, so an older body handed this
-        # environment reads it as one; a value that shadows it, or our fallback for a text naming none, is our
-        # mirror, kept with the launch input.
-        if (value := environ.get(key)) == original or (
-                None not in (value, original) and value == _projected_text(key, original, named=True)):
+        if (value := environ.get(key)) == original or (None not in (value, original) and (
+                key != _TIER_MAP or original.strip()) and value == _projected_text(key, original, named=True)):
             continue
         record[key] = _value_digest(value) if value is not None else None
-        if original is not None:
+        if original is not None and (key != _TIER_MAP or original.strip() and _projected_text(key, original)):
             record.setdefault(_SHADOWED_CAP_INPUTS, {})[key] = original
-    environ[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
 
 
 def _left_to_operator(key: str, value: str, previous: str, before: Mapping, settings: Mapping, document,
@@ -389,25 +402,34 @@ def runtime_environ() -> dict[str, str]:
     # against its own checkout.
     env.pop("OUROBOROS_MANAGED_BY_LAUNCHER", None)
     env.pop("OUROBOROS_MANAGED_REPO_DIR", None)
+    live_record = _projection_record(env)
+    caps = operator_cap_inputs(env, record=live_record)  # this process's launch inputs, beneath its own mirrors
     snapshot = _TASK_SETTINGS.get()
     if snapshot is not None:
-        live_record = _projection_record(env)
         for key in _projected_keys() | snapshot.settings.keys():
             if _next_task_setting(key):
                 if key not in snapshot.environ:
                     env.pop(key, None)
                 else:
                     env[key] = snapshot.environ[key]
-        if live_record is not None:
-            # Live cap strings do not take the task overlay; their provenance must follow the same generation.
-            cap_entries = (*_launch_input_keys(), _SHADOWED_CAP_INPUTS)
-            merged = {k: v for k, v in (_projection_record(env) or {}).items() if k not in cap_entries}
-            merged.update({k: live_record[k] for k in cap_entries if k in live_record})
-            env[PROJECTED_SETTINGS_ENV] = json.dumps(merged, sort_keys=True)
     from ouroboros.deployment_policy import effective_environ
     from ouroboros.route_choice import live_environ_overlay
 
+    found = env.get(_TIER_MAP)
     live_environ_overlay(env)  # a model call in a child (vision) uses the current model and key, never a cleared one
+    if live_record is not None:
+        # A launch input's provenance follows the string the child gets: a live cap's (no task overlay), and the tier
+        # map as the task and then the live route overlay left it, beside the input this process launched with.
+        record = _projection_record(env) or {}
+        _note_launch_inputs(record, env, caps)
+        env[PROJECTED_SETTINGS_ENV] = json.dumps(record, sort_keys=True)
+    elif env.get(_TIER_MAP) != found:
+        # Unrecorded, the live map would stand as the child's launch input. The map the task found, read with the
+        # same document, gives the child this map, and nothing of a retained tier the document retires later.
+        if found is None:
+            env.pop(_TIER_MAP, None)
+        else:
+            env[_TIER_MAP] = found
     effective_environ(env)
     return env
 

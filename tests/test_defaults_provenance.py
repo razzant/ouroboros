@@ -260,6 +260,26 @@ def test_a_compatible_server_keeps_unauthored_light_and_fallbacks_on_main_across
     assert save(OPENROUTER_API_KEY="sk-or-present-key") == (main, *SHIPPED[1:])
 
 
+def test_a_provider_save_beside_an_old_global_tier_lets_the_proposed_light_keep_the_checkers_tier(install, monkeypatch):
+    """A document with the retired global tier and no role map: adding OpenRouter proposes Light, which then takes the
+    old tier as its own, so the checker following it moves only by that proposal and the save is no Safety change."""
+    from ouroboros.model_slots import resolve_processing_preference
+
+    legacy, main = "OUROBOROS_PROCESSING_PREFERENCE", "openai-compatible::served-model"
+    monkeypatch.delenv(legacy, raising=False)
+    _write(install, {"OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OUROBOROS_MODEL": main, legacy: "fast"})
+    client = _settings_client(monkeypatch)
+    tier = lambda: resolve_processing_preference("safety", settings=cfg.load_settings())  # noqa: E731
+    assert tier() == "fast"
+    shown = client.get("/api/settings").json()
+    response = client.post("/api/settings", json={**{slot: shown[slot] for slot in SLOTS},
+                                                  "OPENROUTER_API_KEY": "sk-or-present-key"})
+    assert response.status_code == 200, response.text
+    saved = _saved(install)
+    assert saved[legacy] == "fast" and "OUROBOROS_MODEL_PROCESSING_PREFERENCES" not in saved
+    assert _slots(_task_start()) == (main, *SHIPPED[1:]) and tier() == "fast"
+
+
 @pytest.mark.parametrize("key, value, runs", [
     ("OUROBOROS_MODEL", "anthropic::claude-operator-main", "anthropic::claude-operator-main"),
     ("OUROBOROS_MODEL_LIGHT", "anthropic::claude-operator-light", "anthropic::claude-operator-light"),

@@ -479,13 +479,26 @@ OWNER_SETTING_WRITERS = {
 }
 
 
-def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = None) -> dict[str, str]:
-    """Hash stored presence and value, before compatibility seeds for coverage. Never hash a scalar secret."""
+def _receipt_tier_entry(document: dict, effective: dict) -> None:
+    """For receipt comparisons only, treat a retained legacy tier as an authored source of the effective map."""
+    from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as tiers, PROCESSING_PREFERENCE_KEY,
+                                       retained_processing_pair)
+
+    if legacy := retained_processing_pair(document):
+        document[tiers] = [PROCESSING_PREFERENCE_KEY, legacy, effective[tiers]]
+
+
+def setting_tokens(document: dict, keys: Sequence[str], *, raw: dict | None = None,
+                   retained: dict | None = None) -> dict[str, str]:
+    """Hash stored presence and value (raw for coverage), or the editable tier facts. Never hash a scalar secret."""
     from hashlib import sha256
-    from ouroboros.config import normalize_settings_raw
+    from ouroboros.config import normalize_settings_raw, retained_tier_fact, tier_edit_facts
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as tiers
 
     canonical = normalize_settings_raw(document)
     source = document if raw is None else raw
+    if tiers in keys and (retained := retained_tier_fact(canonical) if retained is None else retained):
+        canonical[tiers] = tier_edit_facts(canonical, settings_in_place_of(source), retained=retained)
     for key in SUPERVISOR_AXES:
         canonical.pop(key, None)
         if key in source:
@@ -599,6 +612,31 @@ def settings_in_place_of(document: dict) -> dict:
     from ouroboros.gateway.owner_authorship import in_force
 
     return in_force(document)
+
+
+def without_unset(document: dict, unset: Sequence[str]) -> dict:
+    """``document`` as a save's ``unset`` leaves it: unsetting the role tier map also retires the old tier a document
+    without a saved map keeps (``model_slots.retained_processing_pair``), so the launch map alone stands."""
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY
+
+    gone = {*unset, PROCESSING_PREFERENCE_KEY} if MODEL_PROCESSING_PREFERENCES_KEY in unset else set(unset)
+    return {key: value for key, value in document.items() if key not in gone}
+
+
+def read_retained_tiers(current: dict, document: dict, *, chosen: bool, unauthored=()) -> bool:
+    """A whole-document save that does not choose the role tier map (Settings names or unsets it; setup posts one
+    other than it read) keeps a document's old tier (``model_slots.retained_processing_pair``): ``current``, the
+    settings it puts in force, takes the map that saved document reads (the launch map, then that tier, on the routes
+    the save puts in force) for every judgement and projection after it, not the map the earlier routes read.
+    True when it read one."""
+    from ouroboros.model_slots import MODEL_PROCESSING_PREFERENCES_KEY as TIERS, PROCESSING_PREFERENCE_KEY
+    from ouroboros.model_slots import retained_processing_pair
+
+    if (legacy := retained_processing_pair(document)) and not chosen:
+        saved = {key: value for key, value in current.items() if key not in unauthored and key != TIERS}
+        current[TIERS] = settings_in_place_of({**saved, PROCESSING_PREFERENCE_KEY: legacy})[TIERS]
+        return True
+    return False
 
 
 def persisted_settings(effective: dict, document: dict, body: dict, unset: Sequence[str], kept: Sequence[str]) -> dict:
@@ -852,6 +890,7 @@ def _owner_update_settings(
     receipt_choices: Sequence[str] = (),
     commit_if_current: Optional[Callable[[Callable[[], None]], bool]] = None,
     drive_root: Optional[pathlib.Path] = None,
+    project_retained_main_tier: bool = False,
 ) -> Optional[Dict[str, Dict[str, Any]]]:
     """Read, change and persist ONE settings document inside ONE settings lock.
 
@@ -934,14 +973,32 @@ def _owner_update_settings(
         saved = saved_document(raw, document)
         to_write = dict(proposed)
         decided = set(authored_keys)
+        from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY as TIERS, PROCESSING_PREFERENCE_KEY,
+                                           retained_processing_pair)
+
         if not whole_document:
             decided.update(transform.changes if exact else changed_keys(proposed, view))
             if not present and not decided and not unset and commit_if_current is None:
                 return {}  # it changes nothing in force: no document is created for it
-            to_write = landed_document({**view, **proposed} if exact else proposed, view=view, saved=saved,
+            # A kept old tier is read with the document it stays in (an exact transform's holds it), so a key that
+            # reading moves (a new concrete Main chat's absent tier) lands as the owner saw it.
+            kept = {PROCESSING_PREFERENCE_KEY: saved[PROCESSING_PREFERENCE_KEY]} if (
+                not exact and retained_processing_pair(saved)) else {}
+            to_write = landed_document({**view, **proposed} if exact else {**kept, **proposed}, view=view, saved=saved,
                                        decided=decided, environ=environ)
-            authored_keys = tuple(to_write)  # the prologue keeps what the rule landed (a pinned default included)
+            if project_retained_main_tier:
+                if not retained_processing_pair(document):
+                    raise SettingsChangedElsewhere("The old processing tier no longer applies. Reload Settings before saving.")
+                # Leave automatic slots unauthored: the loader proposes them for the new route, then fills the old tier.
+                main_choice = to_write.pop(TIERS)
+                projected = in_force(to_write, environ=environ)
+                to_write[TIERS] = _config.normalize_model_role_options(TIERS, projected[TIERS])[0] | main_choice
+            # The prologue keeps what the rule landed (a pinned default included); a tier (map or chat) only as decided.
+            authored_keys = tuple(key for key in to_write
+                                  if key not in (TIERS, "OUROBOROS_MAIN_CHAT_PROCESSING") or key in decided)
             allow_context_lowering = allow_context_lowering or not present
+        if TIERS not in decided and TIERS not in document:
+            to_write.pop(TIERS, None)  # an unchosen projection never authors the map; the prologue keeps a legacy source
         if "OUROBOROS_CONTEXT_MODE" in authored_keys and "OUROBOROS_CONTEXT_MODE" in to_write:
             to_write.setdefault("OUROBOROS_CONTEXT_MODE_AUTO_LOW", "false")
             if "OUROBOROS_CONTEXT_MODE_AUTO_LOW" not in authored_keys:
@@ -1047,6 +1104,8 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
     from ouroboros.server_runtime import apply_runtime_provider_defaults
 
     held, put = config.coerce_settings_raw(dict(saved)), config.coerce_settings_raw(dict(written))
+    for entries, effective in ((held, before), (put, after)):
+        _receipt_tier_entry(entries, effective)
     old, new = (config.coerce_settings_raw(apply_runtime_provider_defaults(dict(view))[0]) for view in (before, after))
     prior = before_document or {}
     for key in SUPERVISOR_AXES:
@@ -1068,7 +1127,7 @@ def _committed_changes(saved: dict, written: dict, before: dict, after: dict, *,
             continue
         sides = {"old": old.get(key, _ABSENT), "new": new.get(key, _ABSENT)}
         if sides["old"] != sides["new"]:
-            old_document = prior if key in SUPERVISOR_AXES else saved
+            old_document = prior if key in SUPERVISOR_AXES else held
             changes[key] = {**{side: value for side, value in sides.items() if value is not _ABSENT},
                             **({"old_absent": True} if key not in old_document else {})}
     for key, token in setting_tokens(written, tuple(changes)).items():
