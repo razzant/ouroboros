@@ -1,0 +1,365 @@
+name: Selected proof for 4797ed3c312f
+
+on:
+  push:
+    branches: ['qa/selected-4797ed3c312f']
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT: '4797ed3c312fe57460b3f961b687b8ee797c5e7b'
+      BASE: '302aa1d1c2a0e784a37fde3e799d591d013ea90e'
+      TREE: 'c408e42cbcad195f91740f1f0965b7c3d342f365'
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: '2'
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      # Before pushing, inspect the entire public range. This check cannot undo a push.
+      - name: Bind the run to the one-file QA commit and detach at the product
+        id: bind
+        env:
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/qa/selected-4797ed3c312f ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$PUSH_AFTER" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git show -s --format=%P HEAD)" == "$PRODUCT" ]]
+          [[ "$(git show -s --format=%P "$PRODUCT")" == "$BASE" ]]
+          [[ "$(git rev-parse "$BASE^{commit}")" == "$BASE" ]]
+          [[ "$(git rev-parse "$PRODUCT^{tree}")" == "$TREE" ]]
+          [[ "$(git diff --no-renames --name-status "$PRODUCT" HEAD)" == $'A\t.github/workflows/selected-proof.yml' ]]
+          git checkout --detach "$PRODUCT"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT" && "$(git write-tree)" == "$TREE" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          mkdir -p "$RUNNER_TEMP/selected-proof-private"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/selected-proof-private/browsers" >> "$GITHUB_ENV"
+          git show -s --format='tested commit %H, tree %T, parent %P' HEAD
+
+      - uses: ./.github/actions/setup-python-env
+        id: python
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Stage the repository-pinned Node
+        id: node_setup
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/selected-proof-private"
+          rc=0
+          (
+            .venv/bin/python -I -S scripts/download_node_standalone.py &&
+            node-standalone/bin/node --version >"$d/node-version" &&
+            .venv/bin/python -c 'import json; print("v" + json.load(open("ouroboros/claudexor_runtime_pin.json"))["release"]["node_version"])' >"$d/pinned-node-version" &&
+            cmp -s "$d/node-version" "$d/pinned-node-version"
+          ) >"$d/node-setup.log" 2>&1 || rc=$?
+          echo "Node setup exit: $rc"
+          exit "$rc"
+
+      - name: Provision Chromium and WebKit from the locked Playwright package
+        id: browser_setup
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          rc=0
+          PLAYWRIGHT_NODEJS_PATH="$PWD/node-standalone/bin/node" \
+            .venv/bin/python -I -S scripts/ci_browser_install.py \
+              --python "$PWD/.venv/bin/python" --attempt-seconds 120 chromium webkit \
+              >"$RUNNER_TEMP/selected-proof-private/browser-setup.log" 2>&1 || rc=$?
+          echo "Browser setup exit: $rc"
+          exit "$rc"
+
+      - name: Run the independent lanes and keep each producer exit
+        id: tests
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' && steps.python.outcome == 'success' }}
+        env:
+          NODE_READY: ${{ steps.node_setup.outcome }}
+          BROWSERS_READY: ${{ steps.browser_setup.outcome }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/selected-proof-private"
+          py="$PWD/.venv/bin/python"
+          red=0
+          subject_clean() {
+            [[ "$(git rev-parse HEAD)" == "$PRODUCT" && "$(git write-tree)" == "$TREE" &&
+               -z "$(git status --porcelain)" ]]
+          }
+          capture() {
+            local lane="$1" rc=0
+            shift
+            if ! subject_clean; then
+              echo "$lane: not run (checkout no longer matches the product)"
+              red=2
+              return
+            fi
+            local start=$SECONDS
+            touch "$d/$lane.started"
+            "$@" >"$d/$lane.log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$d/$lane.exit"
+            echo "$lane: producer exit $rc, wall seconds $((SECONDS-start))"
+            if (( rc != 0 && red == 0 )); then red="$rc"; fi
+          }
+          pytest_lane() {
+            local lane="$1" seconds="$2"
+            shift 2
+            local -a inner=()
+            if [[ "$lane" == size ]]; then
+              # The QA branch is not a release push. Measure the explicit single-change base.
+              inner=(env -u GITHUB_EVENT_NAME -u GITHUB_REF
+                     "OURO_SIZE_RATCHET_BASE_REF=$BASE" OURO_BOOK_GROWTH_MODE=block)
+            fi
+            capture "$lane" "$py" -I -S scripts/safe_test.py \
+              --timeout "$seconds" --evidence-dir "$d/$lane-safe" -- \
+              "${inner[@]}" "$py" -m pytest -o addopts='' -q --timeout=300 \
+              --ci-evidence-dir="$d/$lane-results" "$@"
+          }
+
+          structures=(
+            tests/test_docs_sync.py tests/test_domain_manifest.py tests/test_domain_report.py
+            tests/test_architecture_facts.py tests/test_generated_inventories.py
+            tests/test_nano_reference_capacity.py tests/test_reference_book_pack_assembly.py
+            tests/test_review_governance_delivery.py tests/test_review_session_scope_wiring.py
+            tests/test_two_part_brief.py
+          )
+          printf '%s\n' "${structures[@]}" >"$d/structures.targets"
+          git diff --no-renames --name-only --diff-filter=AM "$BASE" "$PRODUCT" >"$d/changed-paths"
+          mapfile -t changed_tests < <(grep -E '^tests/test_[^/]+\.py$' "$d/changed-paths" |
+            grep -vxF tests/test_skills_card_head_browser.py)
+          (( ${#changed_tests[@]} > 0 ))
+          consumers=(
+            tests/test_contracts.py tests/test_gateway_parity.py
+            tests/test_packaging_sync.py tests/test_process_custody.py
+            tests/test_hermetic_data_root.py tests/test_preflight_process_containment.py
+            tests/test_smoke.py tests/test_safety_policy.py
+            tests/test_preflight_runner.py tests/test_preflight_receipts_consumers.py
+            tests/test_preflight_test_proof.py tests/test_commit_review_task_evidence.py
+            tests/test_review_reuse_identity.py tests/test_review_known_spend.py
+            tests/test_review_operation_collection.py tests/test_review_continuation_result_binding.py
+            tests/test_feed_sessions_cursor_kind.py tests/test_tool_description_schemas.py
+            tests/test_run_tests_script.py tests/test_git_review_pipeline.py
+          )
+          printf '%s\n' "${changed_tests[@]}" "${consumers[@]}" | LC_ALL=C sort -u >"$d/focused.targets"
+          mapfile -t focused <"$d/focused.targets"
+          mapfile -t changed_python < <(grep -E '\.py$' "$d/changed-paths")
+          (( ${#changed_tests[@]} == 32 && ${#changed_python[@]} > 0 ))
+          capture lint "$PWD/.venv/bin/ruff" check --select F -- "${changed_python[@]}"
+          pytest_lane size 720 -m size_ratchet tests/
+          pytest_lane structures 480 "${structures[@]}"
+
+          if [[ "$NODE_READY" == success ]]; then
+            export PATH="$PWD/node-standalone/bin:$PATH"
+            export OUROBOROS_PREFLIGHT_REQUIRE_NODE=1
+            pytest_lane focused 1200 \
+              -m 'not integration and not browser and not ui_browser and not ui_browser_docker and not portable_detail and not skill_smoke and not size_ratchet' \
+              "${focused[@]}"
+            capture node timeout --signal=INT --kill-after=45s 900s \
+              "$py" scripts/run_tests.py --node --evidence-dir "$d/node-results"
+          fi
+
+          feed=tests/test_feed_session_replay_browser.py::test_a_recorded_session_keeps_the_reading_rules
+          skills=tests/test_skills_card_head_browser.py
+          for engine in chromium webkit; do
+            width=1280
+            [[ "$engine" != webkit ]] || width=390
+            nodes=(
+              "$feed[older_pages_and_photos-$engine]"
+              "$feed[receipt_witnesses-$engine]"
+              "$skills::test_a_locked_publish_says_why_in_its_open_menu_and_opens_settings_for_the_named_key[$engine-$width]"
+              "$skills::test_a_press_on_a_locked_publish_brings_its_reason_into_a_short_menus_view[$engine]"
+              "$skills::test_sources_counts_are_facts_of_a_read_list_and_built_in_counts_what_is_installed[$engine-$width]"
+              "$skills::test_the_installed_list_arriving_counts_built_in_and_leaves_an_open_source_menu_on_its_trigger[$engine-$width]"
+              "$skills::test_refresh_on_sources_reads_the_installed_list_again_so_built_in_can_recover_its_count[$engine-$width]"
+              "$skills::test_the_first_start_question_names_no_count_its_sources_have_not_given[$engine-$width]"
+            )
+            printf '%s\n' "${nodes[@]}" >"$d/$engine.targets"
+            if [[ "$BROWSERS_READY" == success ]]; then
+              OUROBOROS_RUN_UI_SMOKE=1 OUROBOROS_EXPECT_BROWSER_ENGINES=chromium,webkit \
+              PLAYWRIGHT_NODEJS_PATH="$PWD/node-standalone/bin/node" \
+                pytest_lane "$engine" 360 -m ui_browser "${nodes[@]}"
+            fi
+          done
+          if ! subject_clean; then
+            echo 'The product checkout changed during verification.'
+            if (( red == 0 )); then red=2; fi
+          fi
+          exit "$red"
+
+      - name: Reconcile coverage and export an allowlisted proof
+        if: ${{ !cancelled() }}
+        env:
+          BIND: ${{ steps.bind.outcome }}
+          PY_SETUP: ${{ steps.python.outcome }}
+          NODE_SETUP: ${{ steps.node_setup.outcome }}
+          BROWSER_SETUP: ${{ steps.browser_setup.outcome }}
+          TEST_STEP: ${{ steps.tests.outcome }}
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -S - <<'PY'
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          import json
+          import os
+          import re
+          import shlex
+          import subprocess
+
+          private = Path(os.environ["RUNNER_TEMP"]) / "selected-proof-private"
+          public = private.parent / "selected-proof-public"
+          public.mkdir()
+          setup = {k.lower(): os.environ[k] for k in
+                   ("BIND", "PY_SETUP", "NODE_SETUP", "BROWSER_SETUP", "TEST_STEP")}
+          github = {k: os.environ[f"GITHUB_{k.upper()}"] for k in ("sha", "run_id", "run_attempt")}
+          product, base, tree = (os.environ[k] for k in ("PRODUCT", "BASE", "TREE"))
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          bound = setup["bind"] == "success"
+          clean = bound and git("rev-parse", "HEAD") == product and git("write-tree") == tree and not git("status", "--porcelain")
+          proof = {"github": github, "platform": "ubuntu-24.04", "tested_subject": (
+              {"sha": product, "base": base, "tree": tree} if bound else None
+          ), "final_checkout_clean": clean, "setup": setup, "lanes": {},
+              "out_of_scope": ["complete Python battery", "other operating systems", "live providers", "release CI"]}
+
+          def load(path):
+              return json.loads(path.read_text(encoding="utf-8"))
+
+          def lines(path):
+              return path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+
+          size_nodes = {"tests/test_reference_book_budgets.py::" + name for name in (
+              "test_a_change_does_not_grow_the_body_map", "test_every_book_chapter_fits_one_default_read",
+              "test_a_change_does_not_grow_bible_or_the_prompts",
+              "test_a_change_does_not_grow_first_request_low_max", "test_a_change_does_not_grow_first_request_nano",
+          )}
+
+          for lane in ("lint", "size", "structures", "focused", "node", "chromium", "webkit"):
+              target = lines(private / f"{lane}.targets")
+              browser = lane in {"chromium", "webkit"}
+              row = proof["lanes"][lane] = {"producer_exit": None, "state": "NOT_RUN"}
+              if target:
+                  row["targets"] = target
+              exit_file = private / f"{lane}.exit"
+              if not exit_file.is_file():
+                  started = (private / f"{lane}.started").is_file()
+                  row["state"] = "UNSETTLED" if started else "NOT_RUN"
+                  row["reason"] = (
+                      "producer started but did not leave an exit receipt" if started else
+                      "subject binding did not succeed" if not bound else
+                      "Python setup did not succeed" if setup["py_setup"] != "success" else
+                      "browser setup did not succeed" if browser and setup["browser_setup"] != "success" else
+                      "pinned Node setup did not succeed" if lane in {"focused", "node"} and setup["node_setup"] != "success" else
+                      "producer not reached; see test step and checkout status"
+                  )
+                  continue
+              rc = row["producer_exit"] = int(exit_file.read_text())
+              row["state"] = "FAIL" if rc else "EVIDENCE_INCOMPLETE"
+              try:
+                  if lane == "lint":
+                      row["targets"] = [p for p in lines(private / "changed-paths") if p.endswith(".py")]
+                      ok, partial = bool(row["targets"]), False
+                  elif lane == "node":
+                      expected = sorted(p.removeprefix("web/") for p in git(
+                          "ls-files", "--", "web/tests/*.test.js").splitlines()
+                          if re.fullmatch(r"web/tests/[^/]+\.test\.js", p))
+                      log = "\n".join(lines(private / "node.log"))
+                      argv = [shlex.split(line.removeprefix("=== node: ")) for line in log.splitlines()
+                              if line.startswith("=== node: ") and " --test --test-timeout=" in line]
+                      actual = [arg for arg in argv[0][1:] if not arg.startswith("-")] if len(argv) == 1 else []
+                      totals = {key: int(value) for key, value in re.findall(
+                          r"^(?:#|ℹ) (tests|pass|fail|cancelled|skipped|todo) (\d+)$", log, flags=re.M)}
+                      executed_pin = (len(argv) == 1 and Path(argv[0][0]).resolve() ==
+                                      (Path.cwd() / "node-standalone/bin/node").resolve())
+                      version = (private / "node-version").read_text().strip()
+                      row.update(expected_files=expected, executed_files=actual, node_totals=totals,
+                                 node_version=version, used_pinned_executable=executed_pin)
+                      result = load(private / "node-results/node.json")
+                      ok = (result["exit"] == rc and bool(expected) and actual == expected and executed_pin
+                            and totals.get("tests", 0) > 0 and totals.get("pass", 0) > 0
+                            and totals.get("fail") == 0 and totals.get("cancelled") == 0)
+                      partial = bool(totals.get("skipped", 0) or totals.get("todo", 0))
+                  else:
+                      result = load(private / f"{lane}-results/results.json")
+                      selected = result["selected_nodeids"]
+                      phases = defaultdict(list)
+                      for item in result["reports"]:
+                          if not item.get("is_subtest"):
+                              phases[item["nodeid"]].append(item)
+                      outcomes = {}
+                      for node in selected:
+                          items = phases[node]
+                          observed = Counter((p["phase"], p["outcome"]) for p in items)
+                          if any(p["outcome"] == "failed" or p["phase"] == "crash" for p in items):
+                              outcomes[node] = "failed"
+                          elif any(p.get("wasxfail") is not None for p in items):
+                              outcomes[node] = "expected_failure_or_xpass"
+                          elif any(p["outcome"] == "skipped" for p in items):
+                              outcomes[node] = "skipped"
+                          elif observed == Counter((p, "passed") for p in ("setup", "call", "teardown")):
+                              outcomes[node] = "passed"
+                          else:
+                              outcomes[node] = "unsettled"
+                      files = defaultdict(Counter)
+                      for node, outcome in outcomes.items():
+                          files[node.split("::", 1)[0]][outcome] += 1
+                      counts = Counter(outcomes.values())
+                      row.update(collected=len(selected), outcomes=dict(counts), by_file=dict(files),
+                                 pytest_exit=result["session_exit_code"],
+                                 exceptions=[dict(case=p["nodeid"].split("[",1)[0], phase=p["phase"],
+                                                  outcome=p["outcome"], error=p.get("error_type", ""))
+                                             for p in result["reports"] if p["outcome"] != "passed"],
+                                 collection_skips=len(result["collection_skips"]),
+                                 collection_errors=len(result["collection_failures"]))
+                      ok = (result["github"] == github and result["session_exit_code"] == rc
+                            and len(selected) == len(outcomes) == result["tests_collected"] > 0
+                            and not result["collection_failures"] and not counts["failed"] and not counts["unsettled"])
+                      partial = bool(counts["skipped"] or counts["expected_failure_or_xpass"] or result["collection_skips"])
+                      if browser:
+                          row["cases"] = {n: outcomes.get(n, "not_collected") for n in target}
+                          ok &= len(target) == 8 and set(selected) == set(target) and not partial
+                      elif lane == "size":
+                          row["book_cases"] = {n: outcomes.get(n, "not_collected") for n in sorted(size_nodes)}
+                          ok &= all(outcomes.get(n) == "passed" for n in size_nodes) and not partial
+                      else:
+                          row["files_without_pass"] = sorted(p for p in target if not files[p]["passed"])
+                          ok &= bool(target) and set(files) == set(target) and not row["files_without_pass"]
+                  if rc == 0 and ok:
+                      row["state"] = "PASS_WITH_SKIPS" if partial else "PASS"
+              except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+                  row["evidence_problem"] = type(exc).__name__
+
+          (public / "selected-proof.json").write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"Product `{product}`; base `{base}`; tree `{tree}`", file=summary)
+              for lane, row in proof["lanes"].items():
+                  print(f"- {lane}: {row['state']} (producer exit: {row['producer_exit']})", file=summary)
+
+          allowed = {"PASS", "PASS_WITH_SKIPS"}
+          raise SystemExit(0 if clean and setup["test_step"] == "success" and
+                           all(row["state"] in allowed for row in proof["lanes"].values()) else 1)
+          PY
+
+      - name: Upload only the summary
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: selected-proof-4797ed3c312f-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selected-proof-public/selected-proof.json
+          if-no-files-found: error
+          retention-days: 7
