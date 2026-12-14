@@ -283,26 +283,32 @@
       tip.style.top = (y - reach - tip.offsetHeight >= 0 ? y - reach - tip.offsetHeight : y + reach) + 'px';
       tip.classList.add('on');
     };
-    /* The pointer picks the nearest point: a mouse or a pen while it is on a mark, a click or a tap within reach of
-       one. Hover and click so name the same harness, and a point beside or under a neighbour can still be read. */
-    const half = new Map(marks.map((g) => [g, g.getBoundingClientRect().width / 2])); // each mark's radius on screen
-    const pick = (e, reach) => {
+    /* The pointer picks the nearest point: among the marks it is on, or, for a click or a tap that is on none, within
+       reach of one. Hover and click so name the same harness, and a point beside or under a neighbour can still be
+       read. The Ouroboros tile is a square: the pointer is on it up to its corners. */
+    const shape = new Map(marks.map((g) => [g, { r: g.getBoundingClientRect().width / 2, square: g.classList.contains('pt-ouro') && !!g.querySelector('svg') }]));
+    const on = (g, dx, dy, d) => { const m = shape.get(g); return (m.square ? Math.max(Math.abs(dx), Math.abs(dy)) : d) <= m.r + 2; };
+    const pick = (e, within) => {
       const box = svg.getBoundingClientRect(), k = svg.viewBox.baseVal.width / box.width;
       const x = (e.clientX - box.left) * k, y = (e.clientY - box.top) * k;
       let near = null, best = Infinity;
-      marks.forEach((g) => { const d = Math.hypot(+g.dataset.x - x, +g.dataset.y - y) / k; if (d < best && d <= reach(g)) { best = d; near = g; } });
+      marks.forEach((g) => {
+        const dx = (+g.dataset.x - x) / k, dy = (+g.dataset.y - y) / k, d = Math.hypot(dx, dy);
+        if (d < best && within(g, dx, dy, d)) { best = d; near = g; }
+      });
       return near;
     };
     let over = null, held = false; // the mark under the pointer; a tip opened by a click stays while the pointer is on no other mark
     svg.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'touch') return; // a finger taps
-      const g = pick(e, (q) => half.get(q) + 2);
-      if (g === over || (!g && held)) return;
-      over = g; held = false;
-      if (g) show(g); else tip.classList.remove('on');
+      const g = pick(e, on);
+      if (!g) { over = null; if (!held) tip.classList.remove('on'); return; }
+      if (g !== over) held = false;
+      if (g !== over || !tip.classList.contains('on')) show(g); // also after the tip was closed by a click elsewhere
+      over = g;
     });
     svg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { over = null; held = false; tip.classList.remove('on'); } });
-    svg.addEventListener('click', (e) => { const g = pick(e, () => 30); if (g) { over = g; held = true; show(g); } });
+    svg.addEventListener('click', (e) => { const g = pick(e, on) || pick(e, (q, dx, dy, d) => d <= 30); if (g) { over = g; held = true; show(g); } });
   };
 
   /* FLIP: animate rows from their old place to the new one after a re-render */
