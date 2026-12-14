@@ -473,31 +473,8 @@ figcaption span:first-child { color: var(--text-secondary); }
 .site-footer a { color: var(--text-secondary); text-decoration: none; }
 .site-footer a:hover { color: var(--text); }
 
-.motion-toggle {
-  position: fixed;
-  z-index: 60;
-  right: 18px;
-  bottom: 18px;
-  min-height: 40px;
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text-secondary);
-  background: rgba(13,11,15,.76);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  cursor: pointer;
-}
-.motion-toggle:hover { color: var(--text); border-color: rgba(232,93,111,.28); }
-.motion-toggle:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(201,53,69,.12); border-color: var(--focus); }
-.motion-label { font-size: 11px; }
-
 .has-js .reveal { opacity: 0; transform: translateY(18px); transition: opacity .7s ease, transform .7s cubic-bezier(.2,.7,.2,1); }
 .has-js .reveal.is-visible { opacity: 1; transform: translateY(0); }
-body.motion-paused *, body.motion-paused *::before, body.motion-paused *::after { animation-play-state: paused !important; }
 
 .not-found-page { min-height: 100svh; display: grid; place-items: center; }
 .not-found { position: relative; z-index: 1; width: min(760px,calc(100% - 40px)); padding: 70px 0; }
@@ -630,8 +607,6 @@ body.motion-paused *, body.motion-paused *::before, body.motion-paused *::after 
   .origin-chapter { min-height: 0; }
   .origin-mark img { width: min(330px,82vw); }
   figcaption, .site-footer { flex-direction: column; }
-  .motion-label { display: none; }
-  .motion-toggle { width: 40px; justify-content: center; padding: 9px; }
 }
 
 @media (max-width: 390px) {
@@ -648,5 +623,4 @@ body.motion-paused *, body.motion-paused *::before, body.motion-paused *::after 
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .001ms !important; }
   #matrix-rain { display: none; }
-  .motion-toggle { display: none; }
 }
