@@ -404,6 +404,37 @@ READ_BAND = """feed => {
     return {top, bottom, height: bottom - top, left: Math.max(0, box.left), right: Math.min(innerWidth, box.right)};
 }"""
 
+# Measure the same visible character in the same message after a width change. The time can be all that still
+# shows of a message whose earlier lines wrap behind the header (DESIGN "Resizing").
+READING_LINE = """root => {
+    const band = (READ_BAND), before = band(root);
+    const visible = (box, area) => box.width && box.height && box.bottom > area.top && box.top < area.bottom
+        && box.right > area.left && box.left < area.right;
+    const glyph = document.createRange();
+    for (const row of root.querySelectorAll('.chat-bubble[data-history-id]')) {
+        if (!visible(row.getBoundingClientRect(), before)) continue;
+        const id = row.dataset.historyId, words = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        for (let text = words.nextNode(); text; text = words.nextNode()) {
+            glyph.selectNodeContents(text);
+            if (!visible(glyph.getBoundingClientRect(), before)) continue;
+            for (let i = 0; i < text.length; i++) {
+                if (!text.data[i].trim()) continue;
+                glyph.setStart(text, i); glyph.setEnd(text, i + 1);
+                const box = glyph.getBoundingClientRect();
+                if (!visible(box, before)) continue;
+                const original = text.data;
+                return () => {
+                    if (!root.contains(row) || row.dataset.historyId !== id || !row.contains(text) || text.data !== original)
+                        return NaN;
+                    const now = glyph.getBoundingClientRect();
+                    return visible(now, band(root)) ? now.top - box.top : NaN;
+                };
+            }
+        }
+    }
+    throw new Error('No visible text at the reading position');
+}""".replace('READ_BAND', READ_BAND)
+
 # A standalone reply can earn credit as soon as its row intersects the band, before a full line fits. Full text
 # fragments remain a separate witness of readability; dispatch geometry is not a compositor timestamp.
 TEXT_VIEW = """(feed, row, band) => {
