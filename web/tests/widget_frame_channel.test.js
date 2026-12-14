@@ -123,7 +123,6 @@ test('a board frame takes no report from before its latest fit (Natural height, 
             starting() {},
             shown: () => shown,
             geometry: () => ({ auto: true, height: owner || natural || 320, ceiling: 8192, floor: 0, hidden: 0, expandable: false }),
-            held: () => 0,
             measured(height) { measured.push(height); natural = height; },
             attach(next) { refit = next; return () => {}; },
         };
@@ -157,10 +156,12 @@ test('a board frame takes no report from before its latest fit (Natural height, 
         const replies = own.replies.length;
         refit();
         assert.equal(own.replies.length, replies);
-        // While Widgets hides its page, what the frame measures is not its card's height (a zoom change meanwhile, or a
-        // window with no box): not taken.
+        // While Widgets hides its page, the frame may measure in a window the board does not give it (its box divided by a
+        // zoom changed meanwhile): a report is taken then only if it says it was measured at the height the host gives
+        // the frame (widgets_geometry_polling.test.js), not one that says another window, or none.
         shown = false;
         own.send({ type: 'ouro-widget-resize', height: 150, fit: 2 });
+        own.send({ type: 'ouro-widget-resize', window: 181, height: 150, fit: 2 });
         assert.deepEqual([measured, height()], [[197, 198, 199], '199px']);
         // Shown again, the frame hears so as the next fit, number 3: a report from before it, measured in the hidden page
         // and still on its way, is not taken either; the one it measures anew is.
@@ -201,14 +202,14 @@ test('a board frame takes no report from before its latest fit (Natural height, 
 });
 
 // A fit started before a kept frame's hello reached the page is started by the hello's first bounds, and what the
-// frame measured before it is not taken: Widgets shown again (sent while hidden, heard after), with the stop the card
-// keeps; Natural height, a fresh one, over a height given after it; a height given within the same bounds (an owner's
-// height at the author's ceiling, baked, cleared in another window), as on showing.
+// frame measured before it is not taken: Widgets shown again (sent while hidden, heard after); Natural height, a fresh
+// one, over a height given after it; a height given within the same bounds (an owner's height at the author's ceiling,
+// baked, cleared in another window), as on showing. The stop the card keeps is baked, never named in a word.
 for (const [name, baked, before, word] of [
     ['Widgets shows it again', { height: 352, ceiling: 8192 }, (refit) => refit({ shown: true }),
-        { floor: 0, ceiling: 8192, frame: 352, fit: 1, shown: true, held: 16 }],
+        { floor: 0, ceiling: 8192, frame: 352, fit: 1, shown: true }],
     ['Natural height, then a height given', { height: 352, ceiling: 560 }, (refit, page) => {
-        Object.assign(page, { height: 320, held: 0 });
+        page.height = 320;
         refit({ fresh: true });
         page.height = 560;
         refit();
@@ -216,7 +217,7 @@ for (const [name, baked, before, word] of [
     ['an owner\'s height at the ceiling cleared', { height: 560, ceiling: 560 }, (refit, page) => {
         page.height = 352;
         refit();
-    }, { floor: 0, ceiling: 560, frame: 352, fit: 1, shown: true, held: 16 }],
+    }, { floor: 0, ceiling: 560, frame: 352, fit: 1, shown: true }],
 ]) {
     test(`a fit started before a board frame's hello (${name}) is started with its first bounds`, async () => {
         const dom = installCardDom();
@@ -227,7 +228,7 @@ for (const [name, baked, before, word] of [
             card.setAttribute('data-widget-key', TAB.key);
             card.innerHTML = '<div data-widget-status hidden></div><div data-widget-mount></div>';
             const mount = card.querySelector('[data-widget-mount]');
-            const page = { ...baked, held: 16 };
+            const page = { ...baked };
             const measured = [];
             let refit = null;
             const board = {
@@ -235,7 +236,7 @@ for (const [name, baked, before, word] of [
                 shown: () => true,
                 geometry: () => ({ auto: true, height: page.height, ceiling: page.ceiling, floor: 0, hidden: 0,
                     expandable: false }),
-                held: () => page.held,
+                asked: () => ({ height: 352, window: 352, echoed: 0, held: 16 }),
                 measured(height) { measured.push(height); },
                 attach(next) { refit = next; return () => {}; },
             };
@@ -243,8 +244,7 @@ for (const [name, baked, before, word] of [
             dispose = await mountModuleWidget(mount, TAB, widget, null, new Set(), null, board);
             const frame = mount.querySelector('iframe');
             frame.contentWindow = { postMessage() { throw new Error('nothing is posted to the frame window'); } };
-            // Its document is baked with the stop where the host keeps it: at the height it gives the frame.
-            assert.ok(frame.srcdoc.includes(`let held = cardStop(${baked.height}, 16);`));
+            // What its document is baked with is read in what that document does (widgets_geometry_polling.test.js).
             before(refit, page);
             const own = joinFrame(frame, (event) => window.emit('message', event));
             assert.deepEqual(own.replies, [{ type: 'ouro-widget-viewport', ...word, nonce: own.nonce }]);
@@ -277,7 +277,6 @@ test('a fixed board frame hears no bounds, nor that Widgets shows it again', asy
             starting() {},
             shown: () => true,
             geometry: () => ({ auto: false, height: 300, ceiling: 300, floor: 300, hidden: 0, expandable: false }),
-            held: () => 0,
             measured() {},
             attach(next) { refit = next; return () => {}; },
         };

@@ -152,10 +152,11 @@ async function openRouteLease(tab, mountSignal) {
 // `board` is a Widgets card's frame policy (absent for a frame in a message), on the board or on the page its author
 // placed it (`where`: `costs`, which its fault reports name; `board` when absent): `starting()` records the start in the
 // ledger (holds.js) at the moment the frame gets its document, never during the downloads before it; `geometry()`
-// answers boardFrameGeometry for the card as it is now; `measured(natural, held, at)` hears each content height the
-// frame reports, whether its reporter stopped there (`held`, the extra its document keeps asking for) and the frame's
-// height when the report came (`at`); `held()` answers that remembered extra for a new document; `attach(refit)` hands
-// the board this mount's refit, which re-applies `geometry()` (`fresh` and `shown`: see attachFrameBridge), and
+// answers boardFrameGeometry for the card as it is now; `measured(natural, held, at, echoed)` hears each content height
+// the frame reports, whether its reporter stopped there (`held`, the extra its document keeps asking for), the window
+// it was measured in (`at`) and the extra of the echo it follows (`echoed`: widget_frame.js); `asked()` answers what it
+// keeps of them for a new document, `{height, window, echoed, held}` (widgets.js `frameRequest`); `attach(refit)`
+// hands the board this mount's refit, which re-applies `geometry()` (`fresh` and `shown`: see attachFrameBridge), and
 // returns the detach.
 export async function mountRouteIframeWidget(mount, tab, render, mountSignal = null, inline = null, messageHandlers = null,
     board = null) {
@@ -247,12 +248,12 @@ export async function mountModuleWidget(mount, tab, render, mountSignal = null, 
     const initialTheme = resolvedTheme();
     const bridge = moduleBridgeScript(nonce, `${window.location.origin}${expectedPrefix}`, initialTheme, assetBase, resourceBase);
     // A Widgets card bakes its frame's floor, ceiling and height as they are now (the owner's height is the ceiling)
-    // and the stop its card keeps at that height; a later change, and one made during the downloads above, reaches the
-    // frame once it says hello.
+    // and what its card keeps of the last document's reports; a later change, and one made during the downloads above,
+    // reaches the frame once it says hello.
     const placed = board ? board.geometry() : null;
     const resizeBridge = !autoHeight ? '' : placed
         ? moduleResizeScript(placed.floor, placed.ceiling, WIDGET_BOARD_FRAME_BORDER_RESERVE,
-            { wholeDocument: true, frame: placed.height, heldExcess: board.held() })
+            { wholeDocument: true, frame: placed.height, asked: board.asked?.() })
         : moduleResizeScript(WIDGET_FRAME_DEFAULT_HEIGHT, maxHeight, WIDGET_FRAME_BORDER_RESERVE);
     // The initial theme is carried inside the bridge bootstrap, not as a
     // document attribute: a module must explicitly subscribe before it gets
@@ -301,17 +302,18 @@ function attachFrameBridge(iframe, mount, tab, {
     let appliedHeight = initialHeight;
     // A Widgets card's frame follows the board's geometry: the host is the one writer of its height, and a
     // self-sizing module hears its floor and ceiling (`ouro-widget-viewport`), first baked into its document, then
-    // whenever they change. Messages travel on the port alone, so one that changed before the hello is sent with it.
+    // whenever they change, with the frame height the host gives it now (`frame`): its reporter measures only in the
+    // board's window, and the height new bounds lay out (Show all: the height the card remembers) is one its document
+    // cannot know. Messages travel on the port alone, so one that changed before the hello is sent with it.
     // Natural height or Reset (`fresh`) and Widgets showing a frame it kept running while its page was hidden (`shown`:
-    // the host took nothing it measured meanwhile, below) each start a fit, numbered, that names the frame height
-    // applied now: its reporter measures anew once its window has it, reports even an unchanged height and carries the
-    // number from then on, so a report still on its way from before it (an older number) is ignored. A frame shown
-    // again also hears the stop its card keeps at that height (`held`). Any other height the host gives it within the
-    // same bounds (as when an owner's height at the author's ceiling is set, or cleared in another window) is named as
-    // on showing: its reporter may be waiting for the height named before, which no longer comes. A height that
-    // answers the frame's own report (`echo`) needs no word, and new bounds end a wait by themselves. A fit started
-    // before the hello (`fitBeforeHello`, a fresh one over any other) is started with it: what its document baked
-    // (the frame, the stop) is older.
+    // the host took nothing it measured meanwhile in another window, below) each start a fit, numbered: its reporter
+    // measures anew once its window has that height and carries the number on every report from then on, so a report
+    // still on its way from before it (an older number) is ignored; its next measure is said whole. Any other height the
+    // host gives it within the same bounds (as when an owner's height at the author's ceiling is set, or cleared in
+    // another window) is named as on showing: its reporter may be waiting for the height named before, which no longer
+    // comes. A height that answers the frame's own report (`echo`) needs no word.
+    // A fit started before the hello (`fitBeforeHello`, a fresh one over any other) is started with it: what its
+    // document baked (the frame, the stop) is older.
     let sentViewport = baked ? `${baked.floor}/${baked.ceiling}` : '';
     let freshFits = 0;
     let fitBeforeHello = null;
@@ -335,10 +337,8 @@ function attachFrameBridge(iframe, mount, tab, {
         if (autoHeight && port && (fresh || given || viewport !== sentViewport)) {
             sentViewport = viewport;
             if (fresh || given) freshFits += 1;
-            const held = given ? board.held() : 0;
             post({ type: 'ouro-widget-viewport', floor: geometry.floor, ceiling: geometry.ceiling,
-                ...(fresh || given ? { frame: geometry.height, fit: freshFits } : {}),
-                ...(given ? { shown: true } : {}), ...(held > 0 ? { held } : {}) });
+                frame: geometry.height, ...(fresh || given ? { fit: freshFits } : {}), ...(given ? { shown: true } : {}) });
         }
     };
     // The fault a card shows also reaches the host's event log once per kind+message, under this mount's own
@@ -529,13 +529,18 @@ function attachFrameBridge(iframe, mount, tab, {
             if (!Number.isFinite(measured) || measured <= 0) return;
             if (inline) { inline.fit(measured + WIDGET_FRAME_BORDER_RESERVE); return; }
             if (board) {
-                // While its page is hidden a kept frame measures in a window the board no longer lays out (a zoom
-                // change meanwhile, or no box at all where the page lets it go): not the card's height. It reports
-                // again once shown.
-                if (board.shown?.() === false) return;
+                const natural = measured + WIDGET_BOARD_FRAME_BORDER_RESERVE;
+                const held = Number(msg.held) > 0 ? Number(msg.held) : 0;
+                const echoed = Number(msg.echoed) > 0 ? Number(msg.echoed) : 0;
+                // The window it was measured in, which a board frame's report says. While its page is hidden a frame
+                // may measure in one the board no longer lays out (its box divided by a zoom changed meanwhile): a
+                // report is the card's then only if measured at the height the host gives the frame, as one still on
+                // its way when Widgets was left is (a stop, or the request its next document goes on from).
+                const at = Number.isFinite(msg.window) && msg.window > 0 ? msg.window : 0;
+                if (board.shown?.() === false && !(at && Math.abs(at - appliedHeight) <= 1)) return;
                 if ((Number(msg.fit) || 0) < freshFits) return;
                 iframe.dataset.widgetContentHeight = String(measured);
-                board.measured(measured + WIDGET_BOARD_FRAME_BORDER_RESERVE, Number(msg.held) > 0 ? Number(msg.held) : 0, appliedHeight);
+                board.measured(natural, held, at || appliedHeight, echoed);
                 refit({ echo: true });
                 return;
             }

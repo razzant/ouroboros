@@ -1276,8 +1276,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 }
 .page.active { display: flex; }
 /* Widgets hidden with a frame in it (one the owner keeps running, `retain`) keeps its box, unseen and skipped: WebKit
-   draws a frame whose zoom or theme changed, or that was made, while it had no box at the square of the zoom
-   (safari-7624). Where content-visibility is unknown it hides as any other page. */
+   draws a frame that was made, or whose zoom or theme changed, while it had no box with the zoom applied twice once it
+   is shown again. Where content-visibility is unknown it hides as any other page. */
 @supports (content-visibility: hidden) {
     #content > #page-widgets:not(.active):not([data-leaving]):has(iframe.widgets-frame) {
         display: flex;
