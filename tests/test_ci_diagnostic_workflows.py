@@ -744,8 +744,6 @@ def test_the_ui_shard_count_is_one_number_wherever_the_workflow_states_it():
 
 
 def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path):
-    from tests.test_windows_signing_release import expression_value
-
     job = _workflow("ui-browser.yml")["jobs"]["ui-shard"]
     steps = _steps("ui-browser.yml", "ui-shard")
     assert job["needs"] == "scope" and job["if"] == FULL_LANE
@@ -756,6 +754,8 @@ def test_full_lane_runs_as_fourteen_guarded_shards_under_step_ceilings(tmp_path)
     assert order.index("install_browsers") < order.index("chromium_sandbox") < order.index("ui_tests")
     assert sandbox["if"] == "${{ !cancelled() && steps.install_browsers.outcome == 'success' }}"
     assert "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in sandbox["run"]
+    from tests.test_windows_signing_release import expression_value
+
     ready = {f"steps.{name}.outcome": "success" for name in ("fetch_plan", "install_caddy", "chromium_sandbox")}
     assert expression_value(lane["if"], ready) and not expression_value(lane["if"], {**ready, "cancelled": True})
     for dependency in ready:

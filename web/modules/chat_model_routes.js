@@ -91,7 +91,7 @@ export function modelContextNote(preview) {
     const source = role && window.source === 'user_setting' ? fmt('inherited from {role}', { role }) : sourceWords(window);
     return `Window ${tokenWords(window.tokens)} tokens (${source}) · ${tokenWords(usable)} usable for input`
         + (role && inheritance.limited_by_account ? ` · ${fmt(window.source === 'provider_metadata'
-            ? '{role} is set to {window}; this account lists a smaller window'
+            ? '{role} is set to {window}; this account has a smaller confirmed window'
             : '{role} is set to {window}; this account uses a smaller window', { role, window: tokenWords(inheritance.tokens) })}` : '')
         + (other ? ` · ${WINDOW_SOURCES[other.source]?.[1] || `${other.source} says`} ${tokenWords(other.tokens)}` : '')
         + (retired ? ` · old confirmation ${tokenWords(retired)} not used` : '');

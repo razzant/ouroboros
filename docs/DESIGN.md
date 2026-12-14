@@ -3024,11 +3024,12 @@ Keep), and only the primary's own accepted reply
 counts as a return.
 
 A pending action awaits application, shown separately from its Settings save.
-A losing press explains its refusal inline beside the winner. On resolution a
-failed or unconfirmed save gets one toast; leaving is silent. Retries keep the
-exact request and payload. Revisions reject older rows; resolved waits never
-reopen. An accepted, unapplied command offers Retry request after failed delivery
-or on a card that did not send it, except after an unconfirmed-save refusal.
+A losing press explains its refusal beside the winner until it applies or is retired;
+a retry's delivery error is separate. On resolution a failed or unconfirmed save
+gets one toast; leaving is silent. Retries keep the exact request and payload.
+Revisions reject older rows; resolved waits never reopen. An accepted, unapplied
+command offers Retry request after failed delivery or on a card that did not send
+it, except after an unconfirmed-save refusal.
 When an author ends, only exact live paid reviews retain controls, without
 reviving the author.
 The current task attempt selects live actions; a previous attempt's retained pause

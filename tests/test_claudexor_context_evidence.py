@@ -1063,6 +1063,252 @@ def test_settings_previews_the_own_catalog_window_and_output_without_storing_eit
     assert all(call == ("test-source", "account-b", "exact-model") for call in catalog["calls"])
 
 
+@pytest.mark.parametrize("case,expected,source", [
+    ("same-account", 500_000, "provider_metadata"),
+    ("expired", 1_200_000, "user_setting"),
+    ("new-account-identity", 1_200_000, "user_setting"),
+    ("new-positive-window", 400_000, "provider_metadata"),
+    ("smaller-main-window", 300_000, "user_setting"),
+    ("own-light-window", 700_000, "user_setting"),
+])
+def test_partial_claudexor_catalog_preserves_confirmed_window_across_preview_and_light_fit(
+        tmp_path, monkeypatch, catalog, case, expected, source):
+    from datetime import timedelta
+
+    from ouroboros import config, context_timing
+    from ouroboros.context_fit import resolve_context_fit_route
+    from ouroboros.response_limits import response_limit_preview
+
+    windows = {"main": 300_000 if case == "smaller-main-window" else 1_200_000}
+    if case == "own-light-window":
+        windows["light"] = 700_000
+    settings = {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_LIGHT": "",
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": windows}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    now = ce.utc_now()
+    first_seen = now - timedelta(hours=25 if case == "expired" else 2)
+    monkeypatch.setattr(ce, "utc_now", lambda: first_seen)
+    catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+    catalog["value"].update(observedAt=first_seen.isoformat())
+    catalog["value"]["models"][0]["maxOutputTokens"] = 4096
+    pin = ce.model_account_options(MODEL, role="light", settings=settings)
+    assert pin == {"source_id": "test-source", "credential_profile_id": "account-b"}
+    first = _probe(tmp_path, options=pin)
+    stored = ce._read(tmp_path)["probes"][first.route_fp]
+    assert (stored["window_tokens"], stored["ts"]) == (500_000, first_seen.isoformat())
+
+    monkeypatch.setattr(ce, "utc_now", lambda: now)
+    identity = "reauthorized-b" if case == "new-account-identity" else "identity-b"
+    row = {"id": "exact-model", "maxOutputTokens": 8192}
+    if case == "new-positive-window":
+        row["contextWindow"] = 400_000
+    catalog["value"].update(observedAt=now.isoformat(), accountFingerprint=identity, models=[row])
+    route = dict(model=MODEL, provider="claudexor", base_url="", use_local=False)
+
+    def preview():
+        before = ce._store_path(tmp_path).read_bytes()
+        shown = response_limit_preview(tmp_path, route, role="light", account="account-b", settings=settings)
+        assert ce._store_path(tmp_path).read_bytes() == before
+        assert (shown["window"]["tokens"], shown["window"]["source"]) == (expected, source)
+        assert shown["window_route"]["options"]["account_fingerprint"] == identity
+        assert shown["response_limit"]["max_output_tokens"] == 8192
+        assert shown["response_limit"]["observed_at"] == now.isoformat()
+        return shown
+
+    shown = preview()
+    with context_timing.measured_sections():
+        _, fitted = resolve_context_fit_route({"model": MODEL, "model_role": "light"}, allow_fetch=True)
+        work = context_timing.section_spans()["work"]
+    assert (fitted.window_tokens, fitted.source, fitted.account_fingerprint) == (expected, source, identity)
+    assert fitted.response_limit == shown["response_limit"]
+    data = ce._read(tmp_path)
+    assert data["response_limits"][fitted.response_limit["route_fp"]] == fitted.response_limit
+    if case in {"same-account", "smaller-main-window", "own-light-window"}:
+        # The one catalog answer writes output and separately dates the binding, not the cached window.
+        assert work == {"catalog_calls": 1, "evidence_writes": 2}
+        held = data["probes"][first.route_fp]
+        assert {key: val for key, val in held.items() if key != "kept_observation"} == stored
+        assert ce._observation(held)["observed_at"] == now.isoformat()
+        assert fitted.account_window == (first.route_fp, 500_000, "total", first_seen.isoformat())
+        assert fitted.read == "" and fitted.server_window["observed_at"] == first_seen.isoformat()
+        if case == "same-account":
+            with context_timing.measured_sections():
+                resolve_context_fit_route({"model": MODEL, "model_role": "light"}, allow_fetch=True)
+                assert context_timing.section_spans()["work"] == {"catalog_calls": 1}  # same observation: no rewrite
+    elif case == "new-positive-window":
+        assert fitted.read == "answered" and fitted.ts == now.isoformat()
+        assert data["probes"][first.route_fp]["window_tokens"] == 400_000
+    else:
+        assert fitted.account_window is None
+        assert data["probes"][fitted.route_fp]["window_tokens"] == 0
+        if case == "new-account-identity":
+            assert fitted.route_fp != first.route_fp and data["probes"][first.route_fp] == stored
+    assert preview()["window"] == shown["window"]
+    assert catalog["calls"] == [("test-source", "account-b", "exact-model")] * (4 + (case == "same-account"))
+
+
+@pytest.mark.parametrize("case", ["return-to-x", "expired-x-window", "late-partial", "concurrent-window"])
+def test_light_uses_the_latest_observed_account_not_the_latest_window_after_catalog_failure(
+        tmp_path, monkeypatch, catalog, case):
+    from datetime import timedelta
+
+    from ouroboros import config, context_timing
+    from ouroboros.context_fit import resolve_context_fit_route
+    from ouroboros.llm import LLMClient
+
+    settings = {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_LIGHT": "",
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    now = ce.utc_now()
+    first_at = now - timedelta(hours={"expired-x-window": 25, "concurrent-window": 26}.get(case, 4))
+    second_at, partial_at = now - timedelta(hours=2), now - timedelta(minutes=90)
+    clock = first_at
+    monkeypatch.setattr(ce, "utc_now", lambda: clock)
+    monkeypatch.setattr(ce, "utc_now_iso", lambda: clock.isoformat())
+    task = {"model": MODEL, "model_role": "light"}  # the settings pin a profile, not a fingerprint
+
+    def answer(at, fingerprint, **limits):
+        catalog["value"] = {**_catalog("account-b", fingerprint), "observedAt": at.isoformat(),
+                            "models": [{"id": "exact-model", **limits}]}
+        return resolve_context_fit_route(task, allow_fetch=True)[1]
+
+    first = answer(clock, "identity-x", contextWindow=500_000, maxOutputTokens=4096)
+    clock = second_at
+    second = answer(clock, "identity-y", contextWindow=900_000, maxOutputTokens=16_384)
+    assert (first.window_tokens, second.window_tokens) == (500_000, 900_000)
+    clock = partial_at
+    window_at = first_at
+    if case == "concurrent-window":
+        # A positive X answer, observed before Y, publishes while the outer read has its old baseline in hand.
+        window_at = second_at - timedelta(minutes=1)
+        catalog_fetch = LLMClient.claudexor_model_catalog
+
+        def overlapping(*args, **kwargs):
+            partial = catalog["value"]
+            with monkeypatch.context() as inner:
+                inner.setattr(LLMClient, "claudexor_model_catalog", staticmethod(catalog_fetch))
+                answer(window_at, "identity-x", contextWindow=500_000, maxOutputTokens=4096)
+            catalog["value"] = partial
+            return catalog_fetch(*args, **kwargs)
+
+        monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(overlapping))
+    returned = answer(clock, "identity-x", maxOutputTokens=8192)
+    assert (returned.account_fingerprint, returned.window_tokens, returned.ts) == (
+        "identity-x", 500_000, window_at.isoformat())
+    held = ce._read(tmp_path)["probes"][first.route_fp]
+    assert (held["window_tokens"], held["ts"]) == (500_000, window_at.isoformat())
+    assert (returned.response_limit["max_output_tokens"], returned.response_limit["observed_at"]) == (
+        8192, partial_at.isoformat())
+
+    if case == "late-partial":
+        # Finishes after the return to X but carries a timestamp older than even Y's. It may not roll X back.
+        before = ce._store_path(tmp_path).read_bytes()
+        answer(second_at - timedelta(minutes=1), "identity-x", maxOutputTokens=32_768)
+        assert ce._store_path(tmp_path).read_bytes() == before
+
+    def unavailable(source, profile=None, *, requested_model=None):
+        catalog["calls"].append((source, profile, requested_model))
+        raise TimeoutError("controlled catalog timeout")
+
+    clock = now
+    monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(unavailable))
+    _, after = resolve_context_fit_route(task, allow_fetch=True)
+    assert after.read == "failed"
+    if case == "expired-x-window":
+        # X still names the profile; the fit cannot borrow a now-expired X window or Y's fresh one.
+        assert (after.window_tokens, after.account_window, after.source) == (1_200_000, None, "user_setting")
+    else:
+        assert (after.account_fingerprint, after.window_tokens, after.ts) == (
+            "identity-x", 500_000, window_at.isoformat())
+        assert after.account_window == (first.route_fp, 500_000, "total", window_at.isoformat())
+        assert (after.response_limit["max_output_tokens"], after.response_limit["observed_at"]) == (
+            8192, partial_at.isoformat())
+        with context_timing.measured_sections():
+            _, hot = resolve_context_fit_route({**task, "model_route": _binding(first)}, allow_fetch=False)
+            assert context_timing.section_spans()["work"] == {}
+        assert (hot.window_tokens, hot.ts, hot.response_limit) == (after.window_tokens, after.ts, after.response_limit)
+    assert catalog["calls"] == [("test-source", "account-b", "exact-model")] * (
+        4 + (case in {"late-partial", "concurrent-window"}))
+
+
+@pytest.mark.parametrize("prior_x", ["expired", "absent"])
+@pytest.mark.parametrize("first_reply", ["partial-first", "window-first"])
+def test_overlapping_catalog_replies_keep_three_independent_dates(tmp_path, monkeypatch, catalog, prior_x, first_reply):
+    from datetime import timedelta
+
+    from ouroboros import config, context_timing, retention
+    from ouroboros.context_fit import resolve_context_fit_route
+    from ouroboros.llm import LLMClient
+
+    settings = {"OUROBOROS_MODEL": MODEL, "OUROBOROS_MODEL_LIGHT": "",
+                "OUROBOROS_MODEL_ACCOUNTS": {"main": "account-a", "light": "account-b"},
+                "OUROBOROS_MODEL_CONTEXT_WINDOWS": {"main": 1_200_000}}
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "runtime_settings", lambda: settings)
+    monkeypatch.setattr(retention, "get_gc_retention_days", lambda: 7)
+    now = ce.utc_now()
+    window_at, y_at, partial_at = (now - timedelta(minutes=minutes) for minutes in (30, 20, 10))
+    clock = now - timedelta(hours=26)
+    monkeypatch.setattr(ce, "utc_now", lambda: clock)
+    monkeypatch.setattr(ce, "utc_now_iso", lambda: clock.isoformat())
+    task = {"model": MODEL, "model_role": "light"}
+
+    def answer(at, fingerprint, **limits):
+        catalog["value"] = {**_catalog("account-b", fingerprint), "observedAt": at.isoformat(),
+                            "models": [{"id": "exact-model", **limits}]}
+        return resolve_context_fit_route(task, allow_fetch=True)[1]
+
+    if prior_x == "expired":
+        old = answer(clock, "identity-x", contextWindow=650_000, maxOutputTokens=2048)
+    clock = now
+    answer(y_at, "identity-y", contextWindow=900_000, maxOutputTokens=16_384)
+    if prior_x == "expired":
+        assert ce._read(tmp_path)["probes"][old.route_fp]["window_tokens"] == 650_000
+    full = (window_at, {"contextWindow": 500_000, "maxOutputTokens": 4096})
+    partial = (partial_at, {"maxOutputTokens": 8192})
+    early, late = (partial, full) if first_reply == "partial-first" else (full, partial)
+    fetch = LLMClient.claudexor_model_catalog
+
+    def overlapping(*args, **kwargs):
+        pending = catalog["value"]
+        with monkeypatch.context() as inner:
+            inner.setattr(LLMClient, "claudexor_model_catalog", staticmethod(fetch))
+            answer(early[0], "identity-x", **early[1])
+        catalog["value"] = pending
+        return fetch(*args, **kwargs)
+
+    with monkeypatch.context() as inner:
+        inner.setattr(LLMClient, "claudexor_model_catalog", staticmethod(overlapping))
+        latest = answer(late[0], "identity-x", **late[1])
+    assert (latest.window_tokens, latest.ts) == (500_000, window_at.isoformat())
+
+    def unavailable(source, profile=None, *, requested_model=None):
+        catalog["calls"].append((source, profile, requested_model))
+        raise TimeoutError("controlled catalog timeout")
+
+    monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(unavailable))
+    _, after = resolve_context_fit_route(task, allow_fetch=True)
+    assert (after.read, after.account_fingerprint, after.account_window) == (
+        "failed", "identity-x", (latest.route_fp, 500_000, "total", window_at.isoformat()))
+    assert (after.response_limit["max_output_tokens"], after.response_limit["observed_at"]) == (
+        8192, partial_at.isoformat())
+    with context_timing.measured_sections():
+        _, hot = resolve_context_fit_route({**task, "model_route": _binding(after)}, allow_fetch=False)
+        assert context_timing.section_spans()["work"] == {}
+    assert (hot.window_tokens, hot.ts, hot.response_limit) == (500_000, window_at.isoformat(), after.response_limit)
+
+    # Only X's window has passed 24 h; X's binding still displaces Y's live window even after write-side GC.
+    monkeypatch.setattr(retention, "get_gc_retention_days", lambda: 1)
+    clock = window_at + timedelta(days=1, minutes=1)
+    _, expired = resolve_context_fit_route(task, allow_fetch=True)
+    assert (expired.read, expired.window_tokens, expired.account_window) == ("failed", 1_200_000, None)
+    assert catalog["calls"] == [("test-source", "account-b", "exact-model")] * (5 + (prior_x == "expired"))
+
+
 @pytest.mark.parametrize("confirmed,listed", [(300_000, 500_000), (800_000, 500_000), (800_000, 0)])
 def test_inherited_window_uses_the_account_confirmation_in_fit_review_and_preview(tmp_path, monkeypatch, catalog,
                                                                                 confirmed, listed):

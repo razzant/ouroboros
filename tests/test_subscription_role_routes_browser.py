@@ -114,7 +114,7 @@ def test_settings_light_shows_the_smaller_window_without_saving_a_light_override
     note = row.locator('[data-model-context-note]')
     field = row.locator('[data-model-role-context]')
     expect(note).to_contain_text('Window 500k tokens (from the server)')
-    expect(note).to_contain_text('Main is set to 1.2M; this account lists a smaller window')
+    expect(note).to_contain_text('Main is set to 1.2M; this account has a smaller confirmed window')
     expect(field).to_have_value('')
     expect(row.locator('[data-model-role-status]')).to_contain_text('500K window')
     capture(page, f"settings-light-account-window-{os.environ.get('OUROBOROS_UI_BROWSER_ENGINE', 'chromium')}")
@@ -129,7 +129,7 @@ def test_settings_light_shows_the_smaller_window_without_saving_a_light_override
     account = row.locator('[data-model-role-account]')
     pattern = '**/api/settings?*account=personal&role=light&*'
     held = []
-    page.route(pattern, held.append)
+    page.route(pattern, lambda route: held.append(route))
     with page.expect_request(pattern) as pending:
         account.select_option('personal')
     query = parse_qs(urlparse(pending.value.url).query)

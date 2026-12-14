@@ -150,6 +150,9 @@ const requestIdentity = () => globalThis.crypto?.randomUUID?.()
 /** The wait card changes only the model. Moving Main's Ultrafast needs a confirmed destination. */
 export const MAIN_KEEPS_TIER = "Main keeps its tier. To move Ultrafast to another model or account, confirm it in Settings › Models. Uncheck this option to switch only this task.";
 
+const CHOICE_NOT_ACCEPTED = 'Your choice was not accepted.';
+const SENDING_CHOICE = 'Sending your choice…';
+
 const savedFor = (row, id, outcome) => id && row.saved_request_id === id ? true
     : id && outcome?.request_id === id ? outcome.saved : undefined;
 
@@ -167,12 +170,27 @@ function pendingChoice(row) {
     return action?.request_id && action.request_id !== row.applied_request_id ? action : null;
 }
 
+function competingChoiceWords(row, choice) {
+    const failure = choice.failure;
+    if (failure?.declined && !choice.persisted) return '';
+    if (choice.sending) return SENDING_CHOICE;
+    const saved = savedFor(row, choice.body.request_id, choice.persisted);
+    const refused = failure?.winnerId || failure?.refused;
+    return [refused ? CHOICE_NOT_ACCEPTED : saved == null && 'Your choice is unconfirmed.',
+        saved === true && 'Your choice was saved in Settings.',
+        saved === false && !refused && 'Your choice was not saved in Settings.',
+        refused && saved === null && 'Its Settings save is unconfirmed.',
+        refused && !failure.winnerId && failure.message].filter(Boolean).join(' ');
+}
+
 /** The live row owns what's owed; a POST failure speaks only for its own request and observed revision. */
 function decisionView(taskId, row, view) {
     const pending = pendingChoice(row);
-    const { lastRequest: sent, failure, persisted } = view;
+    const { choice, replay } = view;
+    const request = replay || choice;
+    const { body: sent, failure, persisted } = request || {};
     const same = pending && pending.request_id === sent?.request_id;
-    const sending = Boolean(view.sending && sent.request_id !== row.applied_request_id && (same || row.revision <= sent.revision));
+    const sending = Boolean(request?.sending && sent.request_id !== row.applied_request_id && (same || row.revision <= sent.revision));
     const currentFailure = failure && sent.request_id !== row.applied_request_id
         && (same || (!pending && row.revision <= failure.revision)) ? failure : null;
     const id = pending?.request_id || (currentFailure ? sent.request_id : '');
@@ -184,9 +202,15 @@ function decisionView(taskId, row, view) {
     const repeat = unconfirmed && saved !== true ? null
         : pending ? (!same ? pendingRequest(taskId, row) : currentFailure ? sent : null)
             : currentFailure?.retry && row.revision === sent.revision ? sent : null;
-    const shownFailure = pending && pending.request_id === failure?.supersededBy ? failure : currentFailure;
-    const warning = (unconfirmed && saved === true ? '' : shownFailure?.message) || view.error;
-    return { pending, repeat, sending, warning, saveWords };
+    // A conflict names the exact winner, even across revisions. Without it a snapshot can only
+    // relate a same-revision claim to this tab's choice, not prove a refusal.
+    const winnerId = choice?.failure?.winnerId;
+    const earlier = pending && choice && pending.request_id !== choice.body.request_id
+        && choice.body.request_id !== row.applied_request_id
+        && (winnerId ? pending.request_id === winnerId : pending.revision === choice.body.revision)
+        ? competingChoiceWords(row, choice) : '';
+    const warning = ((unconfirmed && saved === true) || currentFailure?.winnerId ? '' : currentFailure?.message) || view.error;
+    return { pending, repeat, sent, sending, warning, saveWords, earlier, retryingEarlier: earlier && same && sending };
 }
 
 export function isModelWaitReference(value) {
@@ -354,17 +378,21 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         // that has to be restored. For every row the old engine produced this says exactly what it said before.
         node.querySelector('[data-wait-auto-label]').textContent = quota
             ? 'Continue automatically when quota resets' : 'Continue automatically when access is restored';
-        const requested = decision.pending || (decision.sending ? view.lastRequest : null);
+        const requested = decision.pending || (decision.sending ? decision.sent : null);
         automatic.checked = pending && requested?.action === 'auto_continue'
             ? requested.auto_continue : row.auto_continue !== false;
         const auth = node.querySelector('[data-wait-login]');
         auth.hidden = reason !== 'auth' || !observesAccess;
         node.querySelector('[data-wait-settings]').textContent = mixedWait || keyOff ? 'Accounts' : 'Settings';
         const stateWords = decision.pending ? 'Request accepted; waiting for the task to apply it.'
-            : decision.sending ? 'Sending your choice…' : '';
+            : decision.sending ? SENDING_CHOICE : '';
         const notice = node.querySelector('[data-wait-notice]');
-        notice.textContent = [decision.saveWords, stateWords, decision.warning].filter(Boolean).join(' ');
-        notice.dataset.tone = decision.warning ? 'warn' : 'neutral';
+        notice.textContent = (decision.earlier
+            ? [decision.earlier, 'Earlier accepted request:', decision.saveWords,
+                'Waiting for the task to apply it.', decision.retryingEarlier ? 'Retrying the earlier request…'
+                    : decision.repeat && 'Retry resends the earlier request.', decision.warning]
+            : [decision.saveWords, stateWords, decision.warning]).filter(Boolean).join(' ');
+        notice.dataset.tone = decision.earlier || decision.warning ? 'warn' : 'neutral';
         node.querySelector('[data-wait-repeat]').hidden = !decision.repeat;
         node.querySelectorAll('button, input, select').forEach((el) => { el.disabled = pending; });
         node.querySelector('[data-wait-repeat]').disabled = decision.sending;
@@ -393,9 +421,11 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         if (!row || !sameWait(view.row, row)) return;
         view.ended ||= row.state === 'resolved'
             || (task.finished && row.task_attempt === task.attempt && !liveReviewWait(row));
-        if (view.sending) return;
-        const notice = unsavedPersistenceNotice(row, view.persisted, view.ended);
-        if (notice) { view.persisted = null; notify(notice, 'warn'); }
+        for (const request of [view.choice, view.replay]) {
+            if (!request || request.sending || (request.failure?.winnerId && request.persisted?.saved === false)) continue;
+            const notice = unsavedPersistenceNotice(row, request.persisted, view.ended);
+            if (notice) { request.persisted = null; notify(notice, 'warn'); }
+        }
     }
 
     function paint(taskId) {
@@ -482,59 +512,53 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         let body;
         try { body = retry ? decision.repeat : modelWaitAction(taskId, row, action, fields, requestIdentity()); }
         catch (error) { view.error = error.message; onDomWrite(() => paint(taskId)); return; }
-        view.lastRequest = body;
-        if (view.persisted?.request_id !== body.request_id) view.persisted = null;
+        // A fresh choice replaces the draft's previous outcome. An exact retry updates only its own request.
+        let request = retry && [view.choice, view.replay].find((entry) => entry?.body.request_id === body.request_id);
+        if (!request) {
+            request = { body, persisted: null };
+            if (retry) view.replay = request;
+            else { view.choice = request; view.replay = null; }
+        }
+        if (request.sending) return;
         const persisted = (saved) => {
-            if (body.persist_role !== true || view.persisted?.saved === true) return;
-            view.persisted = { request_id: body.request_id, saved: typeof saved === 'boolean' || saved === null
+            if (body.persist_role !== true || request.persisted?.saved === true) return;
+            request.persisted = { request_id: body.request_id, saved: typeof saved === 'boolean' || saved === null
                 ? saved : undefined }; // This attempt may have saved even if the prior attempt did not.
         };
-        const submission = view.sending = {};
+        request.sending = true;
         view.error = '';
-        view.failure = null;
+        request.failure = null;
         onDomWrite(() => paint(taskId));
         try {
-            const answer = await sendDecision(body, { send, confirm, remember: (sent) => {
-                if (view.sending === submission) view.lastRequest = sent;
-            } });
+            const answer = await sendDecision(body, { send, confirm, remember: (sent) => { request.body = sent; } });
             if (!stillHeld()) return;
             if (answer?.ok !== true || !answer.wait || !sameWait(row, answer.wait)) {
                 throw new Error('The request was not confirmed. Check the task state before retrying.');
             }
-            if (view.sending === submission) persisted(answer.saved);
+            persisted(answer.saved);
             adopt(taskId, { [answer.wait.wait_id]: answer.wait });
         } catch (error) {
             if (!stillHeld()) return;
             const failure = error?.body || error?.payload || {};
             const latest = failure.wait;
             const observed = latest && sameWait(row, latest) && Number.isInteger(latest.revision) && latest.revision >= 1;
-            if (view.sending === submission) {
-                const reason = failure.reason_code;
-                const winner = observed && reason === 'model_wait_action_pending' && pendingChoice(latest);
-                const supersededBy = winner && winner.request_id !== body.request_id ? winner.request_id : '';
-                // A proved losing non-save stays inline, even if its first reply was lost.
-                // Neither the rival's acceptance nor its save settles an unknown outcome for this press.
-                if (!error?.declined) {
-                    if (!supersededBy) persisted(failure.saved);
-                    else if (failure.saved === false && view.persisted?.saved !== true) view.persisted = null;
-                }
-                view.failure = { reason, supersededBy,
-                    message: supersededBy ? 'Another request was accepted first. Your choice was not accepted.'
-                        : reason === 'mailbox_write_failed' ? 'Delivery to the task could not be confirmed.'
-                        : reason === 'stale_model_wait' ? 'This wait has changed. Check its current state before trying again.'
-                            : String(error?.message || error),
-                    revision: observed ? latest.revision : body.revision, retry: !observed && !error?.declined,
-                };
-            }
+            const reason = failure.reason_code;
+            const winner = observed && reason === 'model_wait_action_pending' && pendingChoice(latest);
+            const declined = error?.declined === true;
+            if (!declined) persisted(failure.saved);
+            request.failure = { reason, declined, winnerId: winner && winner.request_id !== body.request_id ? winner.request_id : '',
+                refused: failure.applied === false && (reason === 'main_binding_invalid' || (error?.status >= 400 && error.status < 500)),
+                message: reason === 'mailbox_write_failed' ? 'Delivery to the task could not be confirmed.'
+                    : reason === 'stale_model_wait' ? 'This wait has changed. Check its current state before trying again.'
+                        : String(error?.message || error),
+                revision: observed ? latest.revision : body.revision, retry: !observed && !declined,
+            };
             if (observed) adopt(taskId, { [latest.wait_id]: latest });
         } finally {
-            // A newer row may have permitted another decision while this reply was in flight.
-            if (view.sending === submission) {
-                view.sending = false;
-                if (stillHeld()) {
-                    if (task.views.get(row.wait_id) !== view) tellUnsaved(task, view);
-                    onDomWrite(() => paint(taskId));
-                }
+            request.sending = false;
+            if (stillHeld()) {
+                if (task.views.get(row.wait_id) !== view) tellUnsaved(task, view);
+                onDomWrite(() => paint(taskId));
             }
         }
     }
@@ -579,8 +603,7 @@ export function createModelWaitController({ getRecord, onDomWrite = (fn) => fn()
         node.className = 'model-wait-row';
         node.dataset.waitId = row.wait_id;
         const editorId = `model-wait-editor-${++serial}-${requestIdentity()}`;
-        const view = { node, row, editorId, editor: null, sending: false, loading: false, ended: false,
-            error: '', failure: null, persisted: null, lastRequest: null };
+        const view = { node, row, editorId, editor: null, loading: false, ended: false, error: '', choice: null, replay: null };
         node.innerHTML = `<div class="model-wait-heading"><strong data-wait-role></strong><span class="ui-status" data-tone="neutral" data-wait-reason></span></div>
             <div class="model-wait-meta" data-wait-model></div><div class="model-wait-meta" data-wait-reset></div>
             <label class="model-wait-auto"><input class="ui-checkbox" type="checkbox" data-wait-auto> <span data-wait-auto-label></span></label>

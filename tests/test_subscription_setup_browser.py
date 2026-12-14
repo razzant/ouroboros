@@ -712,19 +712,23 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     read = _setup_state(onboarding)
     assert read['modelProcessingPreferences']['light'] == 'fast'
     ui['bootstrap']['initialState'].update({key: read[key] for key in ('modelProcessingPreferences', TIERS_READ_FIELD)})
+    partial_work_catalog = False
     def catalog(source, profile=None, **_kw):
         profile = profile or "personal"
         row = ui["fixture"]["catalog"]["items"][0]
+        maximum = 500000 if profile == "work" else row["max_context_window"]
+        model = {"id": row["id"], "maxOutputTokens": 8192 if profile == "work" else 4096}
+        if not partial_work_catalog or profile != "work":
+            model["maxContextWindow"] = maximum
         return {"source": source, "credentialProfileId": profile, "accountFingerprint": f"identity-{profile}",
-                "observedAt": ce.utc_now_iso(), "provenance": "fixture",
-                "models": [{"id": row["id"], "maxContextWindow": 500000 if profile == "work" else row["max_context_window"],
-                            "maxOutputTokens": 8192 if profile == "work" else 4096}]}
+                "observedAt": ce.utc_now_iso(), "provenance": "fixture", "models": [model]}
     monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(catalog))
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     # Discovery stores windows; each passive preview binds them through a fresh local catalog read.
     for profile in ("personal", "work"):
         ce.probe(tmp_path, provider="claudexor", model="claudexor::codex=gpt-test", base_url="",
                  options={"source_id": "codex", "credential_profile_id": profile})
+    partial_work_catalog = True  # The current read identifies the work account but no longer lists its window.
     before = ce._store_path(tmp_path).read_bytes()
     def preview(query):
         model = query["model"][0]
@@ -753,7 +757,7 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     def window_draft(request):
         query = parse_qs(urlparse(request.url).query, keep_blank_values=True)
         return tuple(query[key][0] for key in ('model', 'window', 'window_from', 'window_account'))
-    page.route(preview_pattern, held_preview.append)
+    page.route(preview_pattern, lambda route: held_preview.append(route))
     with page.expect_request(preview_pattern) as explicit:
         light_account.select_option('work')
     expect(light_note).to_have_text('Context limit not known for this route.')
@@ -784,7 +788,7 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     vision.locator('.model-role-details > summary').click()
     vision_note = vision.locator('[data-model-context-note]')
     expect(vision_note).to_contain_text('Window 500k tokens (from the server)')
-    expect(vision_note).to_contain_text('Main is set to 1M; this account lists a smaller window')
+    expect(vision_note).to_contain_text('Main is set to 1M; this account has a smaller confirmed window')
     expect(vision.locator('[data-model-role-context]')).to_have_value('')
     expect(light_note).to_contain_text('Window 500k tokens (from the server)')
     expect(light_note).not_to_contain_text('Main is set to')
