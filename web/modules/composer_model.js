@@ -535,6 +535,8 @@ export function createModelControl({
             onNewWork();  // another window's change of this room's model voids a pick made here (`newWork.armed`)
         },
         hasPendingSave: () => Boolean(state.saving || state.tierSaving),
+        // The token for the next New task lives only in this document. A model save may still arm it.
+        hasVolatileChoice: () => Boolean(state.saving || armed),
         /** Resolves once the saves settled: true unless a model save in flight was refused (a refused tier keeps the
          *  old one and says so; an earlier refusal already said its own). */
         pendingSave: async () => {

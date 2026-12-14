@@ -1191,6 +1191,7 @@ test('a pick saves at once for its room, the Main chat\'s included, asks nothing
             'unsaved, it is not shown as saved; no question stands before a pick');
         assert.equal(r.doc.activeElement, r.modelHead, 'the sheet closed with the pick, the focus is back on the capsule');
         r.controls.syncState(r.state());
+        assert.equal(r.controls.model.hasVolatileChoice(), true, 'an unsettled model save can still arm New task');
         answer({ ok: true, project_id: projectId, model_choice: { kind: 'model', model: GLM, use_local: false },
             previous_model_choice: { kind: 'main' }, choice_token: tokenOf(projectId, GLM) });
         assert.equal(await r.controls.pendingSave(), true);
@@ -1211,11 +1212,13 @@ test('a pick saves at once for its room, the Main chat\'s included, asks nothing
 test('a pick of another model arms this window\'s next message as new work, on the saved choice\'s token', async () => {
     const r = room({ storeOptions: { recents: [route(GLM), route(KIMI)] } });
     assert.equal(r.newWork.armed(), null, 'nothing picked: an ordinary message');
+    assert.equal(r.controls.model.hasVolatileChoice(), false);
     await r.open();
     const before = r.armings.count;
     await r.take(`route|${GLM}`);
     await r.controls.pendingSave();
     assert.deepEqual(r.newWork.armed(), { token: tokenOf('p7', GLM), model: 'glm-5.3', changed: false });
+    assert.equal(r.controls.model.hasVolatileChoice(), true, 'a cold replacement would lose the armed token');
     assert.ok(r.armings.count > before, 'the composer hears it: Send says so before the press');
     // Another pick moves the choice it names; the room it started from is still what it was before the first.
     await r.open();
@@ -1240,6 +1243,7 @@ test('a pick of another model arms this window\'s next message as new work, on t
     assert.equal(r.newWork.armed(), null);
     r.newWork.settled('msg-2', false);
     assert.equal(r.newWork.armed(), null, 'a spent choice does not come back');
+    assert.equal(r.controls.model.hasVolatileChoice(), false);
     r.controls.destroy();
 });
 

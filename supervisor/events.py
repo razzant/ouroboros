@@ -393,8 +393,17 @@ def _handle_peer_link_wake(evt: Dict[str, Any], ctx: Any) -> None:
     """Wake the server after a worker enqueue, exchange, task control, or link/place edit."""
     from ouroboros import peer_channel_queue
 
-    root = str(evt.get("drive_root") or getattr(ctx, "DRIVE_ROOT", "") or "")
+    server_root = str(getattr(ctx, "DRIVE_ROOT", "") or "")
+    root = str(evt.get("drive_root") or server_root)
     if not root:
+        return
+    if "place_id" in evt:
+        from ouroboros.place_projection import publish_place_change
+
+        place_id = evt["place_id"]
+        if (server_root and isinstance(place_id, str) and place_id
+                and os.path.normcase(os.path.normpath(root)) == os.path.normcase(os.path.normpath(server_root))):
+            publish_place_change(root, place_id)
         return
     lid = str(evt.get("link_id") or "")
     if evt.get("reconcile_ssh") is True:

@@ -8,8 +8,8 @@ the main thread, then the title band is measured again (``launcher_window_chrome
 Windows: the WebView2 control's ``ZoomFactor`` on the form's UI thread (a host value applies across navigations).
 Linux: WebKitGTK's zoom level on the GTK main loop. Another backend reports no capability, and the page says the
 window cannot change its size. On macOS the View menu carries Actual Size, Zoom In and Zoom Out (⌘0, ⌘+, ⌘−) as a
-browser's does; each runs the page's own step (``window.ouroInterfaceSize``), so one setter serves the menu, the keys
-and the slider.
+browser's does; the primary runs its own setter (``window.ouroInterfaceSize``). A linked guest has no bridge:
+its menu steps the visible native view only, keeping the primary's saved size untouched.
 
 The app keeps the size in ``state/desktop_page_zoom.json`` so the next window opens at it before its first paint
 (``before_show``): here the app's value is the setting, and the page reads it through ``shell_info`` and changes it
@@ -77,6 +77,7 @@ class PageZoom:
         self._order: tuple[float, int] = (-math.inf, 0)
         self._closed = False
         self._menu_actions: list[Any] = []  # a menu item does not retain its target
+        self._menu_items: list[tuple[Any, Any]] = []
 
     # -- lifecycle -------------------------------------------------------------------------------------------------
     def attach(self, window: Any) -> None:
@@ -117,6 +118,14 @@ class PageZoom:
         with self._lock:
             self._closed = True
             self._view = self._form = None
+            cocoa = self._kind == "cocoa"
+        if cocoa:
+            try:
+                from PyObjCTools import AppHelper
+
+                AppHelper.callAfter(self._remove_view_items)
+            except Exception:
+                log.debug("Could not detach the View menu for the closed window.", exc_info=True)
 
     # -- the View menu (macOS) -------------------------------------------------------------------------------------
     def _shown(self) -> None:
@@ -137,6 +146,8 @@ class PageZoom:
         try:
             import AppKit
 
+            if self._closed:
+                return
             menu = view_menu(main if main is not None else AppKit.NSApplication.sharedApplication().mainMenu())
             if menu is None or menu.itemWithTitle_(VIEW_MENU_ITEMS[0][0]) is not None:
                 return
@@ -145,17 +156,36 @@ class PageZoom:
                 item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action.selector, key)
                 item.setTarget_(action)
                 menu.insertItem_atIndex_(item, index)
+                self._menu_items.append((menu, item))
                 self._menu_actions.append(action)
-            menu.insertItem_atIndex_(AppKit.NSMenuItem.separatorItem(), len(VIEW_MENU_ITEMS))
+            separator = AppKit.NSMenuItem.separatorItem()
+            menu.insertItem_atIndex_(separator, len(VIEW_MENU_ITEMS))
+            self._menu_items.append((menu, separator))
         except Exception:
             log.info("The View menu keeps only its own items.", exc_info=True)
 
+    def _remove_view_items(self) -> None:
+        for menu, item in self._menu_items:
+            if menu.indexOfItem_(item) != -1:
+                menu.removeItem_(item)
+        self._menu_items.clear()
+        self._menu_actions.clear()
+
     def _run_page(self, command: str) -> None:
-        """A View item (main thread): the page takes the step through its own setter, as its keys do; a page without
-        one (an older page, the setup window) ignores it."""
+        """One main-thread menu action: the visible guest's native zoom, else the primary's page setter."""
         with self._lock:
             view = None if self._closed else self._view
         if view is not None:
+            from ouroboros.launcher_peer_mac import visible_guest
+
+            visiting, guest = visible_guest(self._window)
+            if visiting:
+                if guest is not None and hasattr(guest, "setPageZoom_"):
+                    percent = round(guest.pageZoom() * 100)
+                    value = {"reset": 100, "zoomIn": (percent // 10 + 1) * 10,
+                             "zoomOut": ((percent - 1) // 10) * 10}[command]
+                    guest.setPageZoom_(clamp_percent(value) / 100)
+                return  # during loading/failed visits don't change the hidden primary
             view.evaluateJavaScript_completionHandler_(
                 f"window.ouroInterfaceSize && window.ouroInterfaceSize.{command}()", None)
 

@@ -12,7 +12,7 @@ import { forgetSettingRows, readSettings, settingsRow } from '../modules/setting
 import { settingsPageFor } from '../modules/settings_pages.js';
 import { policyValueLabel } from '../modules/settings_policy.js';
 import { HOME_ROWS, ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
-import { forgetUnsavedRules, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
+import { forgetUnsavedRules, mountRulesPage, rulesSaveWords, spareWords } from '../modules/settings_safety.js';
 import { tunePermissionRows, voiceFacts } from '../modules/settings_ui.js';
 import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
@@ -536,6 +536,7 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     const result = page.container.querySelector('[data-editor-result]');
     const type = async (text) => { field.value = text; await field.fire('input', { target: field }); };
     assert.equal(field.value, 'Ask before paying.');
+    assert.equal(page.handle.unsaved(), false);
     assert.equal(page.row('OUROBOROS_SAFETY_OWNER_RULES').querySelector('.settings-card-lead').textContent,
         'Standing rules in your own words. Ouroboros reads them every time; the Safety Supervisor reads them when it checks an action.');
     assert.match(page.container.textContent, /Running work keeps the text it started with\./);
@@ -547,6 +548,7 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     assert.equal(result.textContent, 'Not saved. Rules are limited to 64,000 bytes.');
     assert.equal(result.dataset.tone, 'danger');
     assert.equal(field.value, 'Ask before paying.\nNever email my clients.', 'the refused text stays in the field');
+    assert.equal(page.handle.unsaved(), true);
     assert.equal(page.server.values.OUROBOROS_SAFETY_OWNER_RULES, 'Ask before paying.');
     // A refused text survives leaving the page, and says it is not saved.
     page.handle.unmount();
@@ -555,14 +557,43 @@ test('Your rules: its own Save, the server\'s refusal on the page with the text 
     await settle();
     assert.equal(again.querySelector('#settings-rules').value, 'Ask before paying.\nNever email my clients.');
     assert.equal(again.querySelector('[data-editor-result]').textContent, 'Not saved yet');
+    assert.equal(handle.unsaved(), true);
     await again.querySelector('[data-editor-save]').fire('click', {});
     await settle();
     assert.equal(again.querySelector('[data-editor-result]').textContent, 'Saved · applies from the next task or turn');
     assert.deepEqual(page.server.writes('/api/owner/safety-rules').at(-1), { rules: 'Ask before paying.\nNever email my clients.' });
+    assert.equal(handle.unsaved(), false);
     handle.unmount();
     // The words of every outcome: an unknown one is never called saved.
     assert.deepEqual(rulesSaveWords({ state: 'unknown', message: 'timeout' }), { text: 'Not confirmed yet', tone: 'warn', details: '' });
     assert.equal(rulesSaveWords({ state: 'saved_then_failed', message: 'The audit step failed afterwards.' }).text, 'Saved. The audit step failed afterwards.');
+});
+
+test('Your rules holds a pending Save and retains text edited back to the previous value during that Save', async (t) => {
+    setup(t);
+    forgetSettingRows();
+    forgetUnsavedRules();
+    t.after(forgetUnsavedRules);
+    const container = new NodeStub();
+    const pending = deferred();
+    const writes = [];
+    const handle = mountRulesPage(container, { ctx: { readSettings: async () => ({ OUROBOROS_SAFETY_OWNER_RULES: 'before' }) },
+        save: (_row, value) => { writes.push(value); return pending.promise; } });
+    t.after(handle.unmount);
+    await settle();
+    const field = container.querySelector('#settings-rules');
+    const type = async (text) => { field.value = text; await field.fire('input', { target: field }); };
+    await type('new rules');
+    const saved = container.querySelector('[data-editor-save]').fire('click');
+    assert.deepEqual(writes, ['new rules']);
+    await type('before');
+    assert.equal(handle.unsaved(), true, 'the write is still outstanding even though the field matches the old value');
+    pending.resolve({ state: 'saved' });
+    await saved;
+    assert.equal(field.value, 'before');
+    assert.equal(handle.unsaved(), true, 'the reverted typing is now a draft against the new value');
+    await type('new rules');
+    assert.equal(handle.unsaved(), false);
 });
 
 test('Notifications keeps the notifier\'s own switches, as switches that act at once, and its two status lines', async (t) => {

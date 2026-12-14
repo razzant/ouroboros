@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { bindTabStrip, renderTabStrip } from '../modules/page_header.js';
 import { bindScrollFade } from '../modules/scroll_fade.js';
-import { bindDialogFocus, bindEnterSubmit, bindMenu, bindPopoverPosition } from '../modules/ui_interactions.js';
+import { bindDialogFocus, bindEnterSubmit, bindMenu, bindPopoverPosition, dismissVisitOverlays } from '../modules/ui_interactions.js';
 
 // Small event/geometry double, following the existing DOM tests. Native Tab
 // traversal, hit testing and the real confirm markup are checked in the browser.
@@ -435,6 +435,19 @@ test('outside and owner teardown do not refocus the trigger or dispatch an actio
     const other = menuFixture();
     other.binding.destroy();
     assert.deepEqual(other.closed, []);
+});
+
+test('guest Main dismisses a portalled menu once through its owner without an action or focus jump', () => {
+    const { doc, menu, options, closed, binding } = menuFixture();
+    const other = menuFixture();
+    dismissVisitOverlays(doc);
+    dismissVisitOverlays(doc);
+    assert.deepEqual(closed, ['visit']);
+    assert.deepEqual(other.closed, [], 'a different document is not part of this visit');
+    assert.equal(doc.activeElement, options[0], 'the binding did not return focus to the trigger');
+    assert.equal(doc.listenerCount() + doc.defaultView.listenerCount() + menu.listenerCount(), 0);
+    binding.destroy();
+    other.binding.destroy();
 });
 
 test('scroll inside the menu stays open; scrolling the page closes without a focus jump', () => {

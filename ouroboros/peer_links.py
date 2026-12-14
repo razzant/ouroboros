@@ -34,8 +34,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from ouroboros.install_identity import recorded_id as _current_install_id
 from ouroboros.peer_link_store import (PeerLinkError, _drop_attempt_files, _drop_link_files, _live, _read_secret,
-                                       _sha256, _valid_link_id, _write_secret, read_registry, update_registry)
+                                       _sha256, _valid_link_id, _write_secret, link_of_place as link_of_place,
+                                       projected_link, read_registry, update_registry)
 from ouroboros.peer_tls import CERT_SHA256 as _KEY_SHA256  # one SHA-256 hex shape
 from ouroboros.utils import utc_now_iso
 
@@ -58,10 +60,6 @@ _EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 def _deadline(seconds: float) -> str:
     return (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=seconds)).isoformat()
-
-
-def _new_secret() -> str:
-    return base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
 
 
 def link_code(link_id: str, install_a: str, install_b: str, key_a: str, key_b: str, *, cert_a: str = "",
@@ -87,12 +85,6 @@ def _own_install_id(root: Any) -> str:
 
     with acting_as(root):
         return str(initialize_install()["id"])
-
-
-def _current_install_id(root: Any) -> str:
-    from ouroboros.install_identity import recorded_id
-
-    return recorded_id(root)
 
 
 def _text(value: Any, field: str, *, limit: int = 300, required: bool = True) -> str:
@@ -209,11 +201,12 @@ def effective_permissions(peer: Any, *, state: str, link: Any, switch: str = "")
     return {"messages": not reason, "assignments": not work, "reason": work}
 
 
-def place_permissions(root: Any, place: Any, peer: Any, *, work_hold: str | None = None) -> dict[str, Any]:
+def place_permissions(root: Any, place: Any, peer: Any, *, work_hold: str | None = None,
+                      link_index: Any = ...) -> dict[str, Any]:
     """Project link/place permission with the letter door's new-work veto, shared across a list read if supplied.
     An unreadable link registry leaves both permissions unknown; a work hold never stops messages."""
     try:
-        found = link_of_place(root, place.place_id)
+        found = projected_link(root, place.place_id, link_index)
     except PeerLinkError:
         return {"messages": None, "assignments": None, "reason": "unknown"}
     link = None if found is None else {"revoked_at": found[1].get("revoked_at"), "code_check": _code_check(found[1])}
@@ -336,10 +329,10 @@ def create_invite(root: Any, *, own_url: str = "", label: str = "", own_label: s
         door_dir, door_socket = peer_channel.require_door_running(root)
         where = {"door_dir": door_dir}
     else:
-        own_url = _url(own_url, "own_url")
+        where = {"url": _url(own_url, "own_url")}
     label, own_label = _label(label, "label"), _label(own_label, "own_label")
     note = _text(note, "note", limit=2000, required=False)
-    link_id, secret, token = uuid.uuid4().hex, _new_secret(), secrets.token_urlsafe(32)
+    link_id, secret, token = uuid.uuid4().hex, secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     install_id, expires_at, key = _own_install_id(root), _deadline(INVITE_TTL_SEC), uuid.uuid4().hex
     row = {"token_sha256": _sha256(token), "link_id": link_id, "expires_at": expires_at, "attempt": key,
            "own_key_sha256": _sha256(secret), "own_install_id": install_id, "label": label, "note": note,
@@ -355,17 +348,16 @@ def create_invite(root: Any, *, own_url: str = "", label: str = "", own_label: s
             with contextlib.suppress(PeerLinkError):
                 update_registry(root, lambda document: document["invites"].pop(key, None))
         raise
-    if remote:
-        invite = _encode_invite({"link_id": link_id, "install_id": install_id, **where,
-                                 "label": own_label or "Ouroboros", "key_sha256": row["own_key_sha256"],
-                                 "token": token, "may_start": may_start, "expires_at": expires_at},
-                                prefix=INVITE_V3_PREFIX if version == 3 else INVITE_V2_PREFIX)
-        return {"invite": invite, "link_id": link_id, "expires_at": expires_at, "remote": True, **where,
-                **({} if version == 3 else {"door_socket": door_socket})}
-    invite = _encode_invite({"link_id": link_id, "install_id": install_id, "url": own_url,
+    prefix = {1: INVITE_PREFIX, 2: INVITE_V2_PREFIX, 3: INVITE_V3_PREFIX}[version]
+    invite = _encode_invite({"link_id": link_id, "install_id": install_id, **where,
                              "label": own_label or "Ouroboros", "key_sha256": row["own_key_sha256"],
-                             "token": token, "may_start": may_start, "expires_at": expires_at})
-    return {"invite": invite, "link_id": link_id, "expires_at": expires_at}
+                             "token": token, "may_start": may_start, "expires_at": expires_at}, prefix=prefix)
+    result = {"invite": invite, "link_id": link_id, "expires_at": expires_at}
+    if remote:
+        result.update(remote=True, **where)
+        if version == 2:
+            result["door_socket"] = door_socket
+    return result
 
 
 def preview_invite(text: Any) -> dict:
@@ -473,7 +465,7 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
             raise PeerLinkError("unexpected_fields", "session and ssh_alias apply only to cross-machine invitations")
         own_url, peer_url = _url(own_url, "own_url"), _url(payload["url"], "url")
     label = label or _label(payload["label"], "the invitation's label") or "Ouroboros"
-    attempt, secret = uuid.uuid4().hex, _new_secret()
+    attempt, secret = uuid.uuid4().hex, secrets.token_urlsafe(32)
     place_id = ""  # bound before the attempt: a failure before the place is connected must not NameError
     key_sha256, pending_saved = _sha256(secret), False
 
@@ -703,23 +695,29 @@ def revoke(root: Any, link_id: str, *, expect_pending: bool = False, expect_no_s
     A code-check sheet's pending-link and SSH-step preconditions refuse in the update that marks the revoke; its
     retry of a removal already committed here finishes link cleanup without changing the place, then refuses."""
     from ouroboros import peer_channel, peer_channel_queue
+    from ouroboros.place_projection import publish_place_change
     from ouroboros.places import AUTHOR_OWNER, STATE_PAUSED, PlaceError, edit_place
 
     link_id = _valid_link_id(link_id)
 
     def mark(document: dict) -> tuple[dict | None, bool]:
         row = document["links"].get(link_id)
-        removed = bool(expect_pending and row and row.get("revoked_at"))  # a stop may cut its cleanup short
+        already_revoked = bool(row and row.get("revoked_at"))
+        removed = expect_pending and already_revoked  # a stop may cut its cleanup short
         if expect_pending and row is not None and row.get("code_confirmed_at") and not removed:
             raise PeerLinkError("link_not_pending", "This link is no longer awaiting code confirmation.", 409)
         if expect_no_ssh_step and row is not None and not removed and _ssh_pending_step(row):
             raise PeerLinkError("revoke_scope_changed", "Only removal on this computer is available during this pairing step.", 409)
-        if row is not None and not row.get("revoked_at"):
+        if row is not None and not already_revoked:
             row["revoked_at"] = utc_now_iso()
-        return (dict(row) if row is not None else None), removed
-    row, removed = update_registry(root, mark)
+        return (dict(row) if row is not None else None), already_revoked
+    row, already_revoked = update_registry(root, mark)
     if row is None:
         raise PeerLinkError("link_unknown", "no such link", 401)
+    removed = expect_pending and already_revoked
+    # The eligibility change has landed. Cleanup (including a possible SSH wait) cannot take it back.
+    if not already_revoked:
+        publish_place_change(root, row["place_id"])
     _drop_link_files(root, link_id)
     peer_channel_queue.retire_link_waits(root, link_id)
     peer_channel.remove_link_channel_sockets(root, link_id, row)
@@ -785,6 +783,7 @@ def read_ssh_connect_attempt(root: Any, attempt: str) -> dict:
 def confirm(root: Any, link_id: str, *, ssh_expected: tuple[Mapping[str, Any], int] | None = None) -> dict:
     """My human's check that this side shows the same six digits as the other: the link's place starts (Active) and
     its letters flow from here on. Confirming again changes nothing (a later pause stays my human's)."""
+    from ouroboros.place_projection import publish_place_change
     from ouroboros.places import AUTHOR_OWNER, STATE_ACTIVE, STATE_PAUSED, PlaceError, edit_place
 
     link_id = _valid_link_id(link_id)
@@ -803,22 +802,26 @@ def confirm(root: Any, link_id: str, *, ssh_expected: tuple[Mapping[str, Any], i
         place = edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE,
                            **({"expected_revision": ssh_expected[1]} if ssh_expected is not None else {}))
 
-        def mark(document: dict) -> bool:
+        def mark(document: dict) -> bool | None:
             current = document["links"].get(link_id)
             if (current is None or current.get("revoked_at") or
                     any(row.get(k) != current.get(k) for k in check_fields)):
-                return False
+                return None
+            changed = "code_confirmed_at" not in current
             current.setdefault("code_confirmed_at", utc_now_iso())
             current.pop("ssh_confirm_sent", None)
             current.pop("ssh_intro_unconfirmed", None)
-            return True
-        if not update_registry(root, mark):
+            return changed
+        changed = update_registry(root, mark)
+        if changed is None:
             # A revoke landed while this confirm ran, and its pause may have come before the start above: the place
             # of a revoked link ends Paused whichever of the two wrote last.
             with contextlib.suppress(PlaceError):
                 edit_place(root, row["place_id"], "set_state", author=AUTHOR_OWNER, state=STATE_PAUSED,
                            expected_revision=place.revision)
             raise PeerLinkError("link_unknown", "the link was revoked meanwhile", 401)
+        if changed:
+            publish_place_change(root, row["place_id"])
     from ouroboros import peer_ssh_manager
     peer_ssh_manager.notify_link_changed(root, link_id)
     return link_view(root, link_id)
@@ -848,39 +851,35 @@ def link_view(root: Any, link_id: str, *, records=None, switch: str | None = Non
     row = read_registry(root)["links"].get(link_id)
     if row is None:
         raise PeerLinkError("link_unknown", "no such link", 401)
-    from ouroboros import peer_channel, peer_ssh_manager
+    from ouroboros import peer_channel
     from ouroboros.places import place_records
 
     records = place_records(root, persist_import=False) if records is None else records
     place = records.places.get(row["place_id"])
-    is_chan = row.get("transport") == "channel"
-    return {"link_id": link_id, "place_id": row["place_id"], "peer_label": row.get("peer_label") or "",
-            "peer_url": peer_channel.CHANNEL_ADDRESS_LABEL if is_chan else (row.get("peer_url") or ""),
-            "peer_install_id": row.get("peer_install_id") or "",
-            "own_install_id": row.get("own_install_id") or "", "code": row.get("code") or "",
-            "code_check": _code_check(row), "created_at": row.get("created_at") or "",
-            "ssh_pending_step": _ssh_pending_step(row),
-            "revoked_at": row.get("revoked_at") or "", "remote_may_start": row.get("remote_may_start"),
-            "remote_unknown_at": row.get("remote_unknown_at") or "", "peer": records.peer(row["place_id"]),
-            "state": "removed" if row.get("revoked_at") else (place.state if place is not None else "disconnected"),
-            **peer_ssh_manager.channel_meta_for_link(root, link_id, row, records=records, switch=switch)}
+    return {**_link_card(root, link_id, row, records, switch), "place_id": row["place_id"],
+            "peer_label": row.get("peer_label") or "", "own_install_id": row.get("own_install_id") or "",
+            "peer_url": peer_channel.CHANNEL_ADDRESS_LABEL if peer_channel.is_channel_link(row) else (row.get("peer_url") or ""),
+            "peer": records.peer(row["place_id"]),
+            "state": "removed" if row.get("revoked_at") else (place.state if place is not None else "disconnected")}
 
 
 def _ssh_pending_step(row: Mapping[str, Any]) -> str:
     return "confirm" if row.get("ssh_confirm_sent") else "introduce" if row.get("ssh_intro_unconfirmed") else ""
 
 
-def link_card(root: Any, place_id: str, *, records=None, switch: str | None = None) -> dict | None:
+def link_card(root: Any, place_id: str, *, records=None, switch: str | None = None, link_index: Any = ...) -> dict | None:
     """What a linked place's card shows of its link: id, check code, when made or revoked, what the other side
     allows; None when no link names the place or the registry cannot be read (never a key or a hash)."""
     try:
-        found = link_of_place(root, place_id)
+        found = projected_link(root, place_id, link_index)
     except PeerLinkError:
         return None
-    if found is None:
-        return None
-    link_id, row = found
+    return _link_card(root, *found, records, switch) if found else None
+
+
+def _link_card(root, link_id, row, records, switch) -> dict:
     from ouroboros import peer_ssh_manager
+
     return {"link_id": link_id, "code": row.get("code") or "", "code_check": _code_check(row),
             "ssh_pending_step": _ssh_pending_step(row),
             "peer_install_id": row.get("peer_install_id") or "", "created_at": row.get("created_at") or "",
@@ -892,12 +891,19 @@ def link_card(root: Any, place_id: str, *, records=None, switch: str | None = No
 def mark_remote_unknown(root: Any, link_id: str) -> None:
     """The other side answered ``link_unknown`` to this side's key: it no longer knows the link (revoked there,
     or its data moved). The fact and its first time stay on the link until a new introduction replaces it."""
-    def mark(document: dict) -> None:
+    from ouroboros import peer_ssh_manager
+    from ouroboros.place_projection import publish_place_change
+
+    def mark(document: dict) -> str:
         row = document["links"].get(link_id)
         if row is not None and not row.get("remote_unknown_at"):
             row["remote_unknown_at"] = utc_now_iso()
-    update_registry(root, mark)
-    from ouroboros import peer_ssh_manager
+            if not row.get("revoked_at"):
+                return row.get("place_id") or ""
+        return ""
+
+    if place_id := update_registry(root, mark):
+        publish_place_change(root, place_id)
     peer_ssh_manager.notify_link_changed(root, link_id)
 
 
@@ -909,13 +915,6 @@ def has_outgoing_link(root: Any) -> bool:
     except PeerLinkError:
         return True
     return any(row.get("code_confirmed_at") and not row.get("revoked_at") for row in rows)
-
-
-def link_of_place(root: Any, place_id: str) -> tuple[str, dict] | None:
-    for link_id, row in read_registry(root)["links"].items():
-        if row.get("place_id") == place_id:
-            return link_id, row
-    return None
 
 
 def authenticate(root: Any, presented: Any) -> dict:

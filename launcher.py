@@ -102,6 +102,7 @@ from ouroboros.launcher_onboarding import (
 from ouroboros.launcher_background import (Background, DesktopApi, activate_running_instance, background_env, other_copy_line,
                                            request_panic_consciousness_start, request_tray_cleanup,
                                            restore_tray_after_handoff, stop_tray_before_exit, yield_to_panic_exit)
+from ouroboros.launcher_peer import DESKTOP_MARK
 from ouroboros.launcher_server_reaper import (PanicExit, QuitEngineStop, end_process, kill_runtime_orphans,
                                               reap_same_install_strays as _reap_same_install_strays_impl)
 from ouroboros.launcher_startup_failure import CrashFuse, FailurePageApi, StartOutput, StartupFailure, log_hint, show_git_required
@@ -1257,7 +1258,8 @@ def main(argv=()):
 
     # Listen before the long boot: a manual second launch meanwhile is kept and opens the window once it exists.
     background = _background = None if _headless else Background(_on_closing, _read_port_file, _shutdown_event,
-        panic_child=lambda: (_agent_proc, _agent_job), owner_exit=_quit.requested, panic_exiting=_panic_exiting)
+        panic_child=lambda: (_agent_proc, _agent_job), owner_exit=_quit.requested, panic_exiting=_panic_exiting,
+        open_external=_open_browser_detached)
     renderer = None
     if background is not None:
         background.renderer = renderer = RendererWatch(_ready_setup_endpoint, _open_browser_detached, background,
@@ -1556,11 +1558,12 @@ def main(argv=()):
         return _run_headless_main(url, actual_port, lifecycle_thread)
 
     hidden = _crash_fuse.failure is None and background.start_hidden(options.launch_intent)
+    desktop_url = f"{url}/?{DESKTOP_MARK}" if url else url
 
     def publish_main():
         global _webview_window
         _webview_window = webview.create_window(
-            f"Ouroboros v{APP_VERSION}", **_crash_fuse.document(url), js_api=MainApi(),
+            f"Ouroboros v{APP_VERSION}", **_crash_fuse.document(desktop_url), js_api=MainApi(),
             width=1100, height=750, min_size=(800, 500), background_color="#0f0f11", text_select=True,
             hidden=hidden and _crash_fuse.failure is None,
         )

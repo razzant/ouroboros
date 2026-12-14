@@ -2578,7 +2578,8 @@ Only me permits its work requests here, Other people too permits messages only. 
 the other side’s choice at introduction is not live permission. Its suggested rule is Ouroboros’s until edited;
 the later switch changes work requests without gating messages. A linked Ouroboros also appears in its assigned
 circle; the rule edit keeps the draft and shows the saved rule if it changed elsewhere. Open work opens the room the
-latest accepted work’s record names. Introduce has one optional SSH name: filled, it connects over
+latest accepted work’s record names. A locally confirmed link’s row in Your Ouroboroses is the only editor for its
+interface address (Navigation); this profile keeps the choice. Introduce has one optional SSH name: filled, it connects over
 the owner's own ssh and shows both computers' codes, They match confirming both only while they agree (a code it
 cannot read there holds They match); I have an invitation asks for it when the invitation comes from
 another computer. Either computer may run macOS, Linux or Windows. A cross-machine row adds Channel above Link,
@@ -3922,6 +3923,29 @@ leaves the room on screen and says so. A short window first compacts mouse rows,
 the version and its indicator. Find a project and Ouroboros's card stay in view if a Project fits below them; the rail stays if its own
 controls fit. One destination is chosen at a time, its fill alone with no stripe, rule or mark at its edge (under system
 colours its name is underlined, a rail glyph edged), and pressing it opens it, never closes it.
+
+**Your other Ouroboroses.** The linked installations sit beside Main, in Circles order. On a wide screen one
+other takes the seat to the right of Main, split 4 to 3 in both installations, faces at its ends; a loopback address
+shows its port. Names have their own first line, with what opens and any marks below. Several share a scrolling row
+above Main’s words, clear of its count and mark. On a phone a single face ends Main’s composer row, its name in its
+accessible label. Several fold there and unfold into a sideways-scrolling row with names, the drawer and latest-message
+controls within reach. An open composer capsule still has the line to itself. On touch, each face has its own 44 px
+target. Updates preserve scroll and focus while the targets remain. No More or separate Project picker.
+
+A face opens that installation’s own Main and ordinary Projects in the same window on macOS, Windows or Linux GTK,
+or the same browser tab on computer or phone, with a confirmed link and an address saved in Circles. With no usable
+address, or in the Android app or Telegram Mini App, the face opens Letters in Circles. An unsupported native
+backend refuses direct entry without navigating away. The other installation owns its sign-in.
+
+In a visit, the interface identifies its own address. A matching local link can give it the corresponding face
+and name the way Home; without that link, a known return is labelled Back. In a browser this goes back to the
+original page when the visit’s history can find it, even after sign-in; otherwise only a matching address saved
+on this side can offer a route. A plain arrival without such a visit has its ordinary controls. In the desktop
+app, the native strip also names the target and keeps Home and Panic for this computer available from sign-in on.
+Home immediately brings back the local view and its draft; choosing the same guest again opens its Main, with
+its own draft. Only replacing a different retained guest whose state is unsafe or unknown asks whether to risk
+losing unfinished input. Before leaving via a face in a browser, warn about active microphones, staged files and
+sends not yet settled; an unconfirmed send may already be saved. Each installation keeps its own typed drafts.
 
 ### A navigation row
 

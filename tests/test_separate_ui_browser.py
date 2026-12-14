@@ -39,6 +39,7 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -322,6 +323,80 @@ def test_an_empty_browser_signs_in_on_the_shared_origin_and_returns_with_http_an
     assert any(r["uri"] == "/ws" and r["status"] == 403 for r in routed)
     assert any(r["uri"] == "/ws" and r["status"] == 101 and r["role"] == "core" for r in routed)
     assert not [p for p in stack.interface_paths() if p.startswith(("/api", "/auth", "/ws", "/onboarding"))]
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+def test_separate_ui_preserves_peer_visit_on_its_first_gate_401(stack, browser_name):
+    """The static host answers the arrival, then a core 401 sends the SPA to sign-in in that same entry."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        session = _session(playwright, stack, browser_name)
+        page = session.page
+        home = "https://source.test/"
+        visit = "/?_ouro_visit=" + "a" * 32 + "&kept=1"
+        marked = stack.url + visit
+        try:
+            session.context.add_init_script("Object.defineProperty(window, 'navigation', { value: undefined });")
+            page.route(home, lambda route: route.fulfill(content_type="text/html",
+                       body=f'<a href="{marked}" rel="noreferrer">Enter Velm</a>'))
+            page.goto(home)
+            with page.expect_response(lambda r: r.url == marked and r.request.is_navigation_request()) as arrival:
+                page.get_by_role("link", name="Enter Velm").click()
+            assert arrival.value.status == 200 and not arrival.value.request.header_value("referer")
+            # Boot consumed the visit mark. The 401 handoff puts it back after the retained page parameters.
+            next_page = "/?kept=1&_ouro_visit=" + "a" * 32
+            page.wait_for_url(stack.url + "/auth/login?" + urlencode({"next": next_page}), timeout=30_000)
+            session.sign_in("not-the-password")
+            page.get_by_text("Invalid password.").wait_for()
+            assert not [c for c in session.context.cookies() if c["name"] == "ouroboros_auth"]
+            session.sign_in()
+            page.wait_for_url(stack.url + "/?kept=1")
+            page.wait_for_function(CONNECTED, timeout=60_000)
+            page.locator('button[data-peer-home][aria-label="Back"]:visible').first.click()
+            page.wait_for_url(home)
+            page.get_by_role("link", name="Enter Velm").wait_for()
+            assert session.unexpected_errors() == []
+        finally:
+            session.close()
+
+
+@pytest.mark.parametrize("browser_name", BROWSERS)
+def test_separate_ui_circles_saves_an_address_under_the_current_socket_profile(stack, browser_name):
+    """Use the real socket proof from the separate core; only the one eligible roster row is synthetic."""
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import sync_playwright
+
+    peer = {"place_id": "peer-test", "label": "Velm", "connector": "ouroboros", "provider": "ouroboros",
+            "state": "active", "account_id": "velm-installation", "peer": {"mine": True, "may_start": False},
+            "link": {"link_id": "a" * 32, "peer_install_id": "velm-installation", "code_check": "confirmed"}}
+    address = "https://velm.test:8443"
+    with sync_playwright() as playwright:
+        session = _session(playwright, stack, browser_name)
+        page = session.page
+        try:
+            for suffix in ("/api/places", "/api/places?peer_history=0"):
+                page.route(stack.url + suffix, lambda route: route.fulfill(json={"places": [peer], "circles": [], "connectors": []}))
+            session.open_signed_in()
+            assert page.locator('meta[name="ouroboros-chat-preview-scope"]').count() == 0
+            handle = page.wait_for_function("() => window.__ouroWs?.servingProfileScope() || ''")
+            scope = handle.json_value()
+            assert re.fullmatch(r"[a-f0-9]{16}", scope)
+            page.locator('[data-nav-page="circles"]').click()
+            row = page.locator('[data-own-row="peer-test"]')
+            row.locator("summary").click()
+            field = row.locator("input[data-peer-origin]")
+            field.fill(address)
+            field.press("Enter")
+            page.locator('[data-own-act="clear-origin"]').wait_for()
+            saved = page.evaluate("() => JSON.parse(localStorage.getItem('ouroboros.peer-ui.v1'))")
+            assert saved == {f'{scope}\x1f{peer["link"]["link_id"]}': {"peer": "velm-installation", "origin": address}}
+            face = page.locator('.sidebar-head button[aria-label="Open Velm here"]')
+            face.wait_for(state="attached")
+            assert session.unexpected_errors() == []
+        finally:
+            session.close()
 
 
 def test_a_rewritten_host_reports_the_failed_live_channel_and_recovers_in_place(stack):

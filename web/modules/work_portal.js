@@ -753,13 +753,16 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         if (btn) { btn.disabled = true; paintConvertDoor(record); }
         try {
             // The server owns the destination id, reuses a proven title or tries Light once; task controls stay independent.
-            const payload = await apiClient.projectFromTask(taskId);
-            const project = payload?.project;
-            if (!project?.id || payload?.binding?.project_id !== project.id) {
-                throw new Error('Project binding response is unconfirmed; check the Project list before retrying.');
-            }
+            const result = apiClient.projectFromTask(taskId).then(payload => {
+                if (!payload?.project?.id || payload?.binding?.project_id !== payload.project.id) {
+                    throw new Error('Project binding response is unconfirmed; check the Project list before retrying.');
+                }
+                return payload;
+            });
+            // At the press, not the reply: the shell captures which navigation may land this project.
+            window.dispatchEvent(new CustomEvent('ouro:project-conversion', { detail: { result } }));
+            const payload = await result, { project } = payload;
             showToast(`${payload.adopted ? 'Project opened' : 'Project created'}: ${project.name || project.id}`, 'ok');
-            window.dispatchEvent(new CustomEvent('ouro:project-created', { detail: { project } }));
             converted(record, payload);
             const notice = receiptNotice(payload.handoff_receipt);
             if (notice) showToast(notice, 'warn');

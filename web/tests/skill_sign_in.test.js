@@ -1,15 +1,16 @@
 // A skill's service sign-ins on its card and sheet (docs/DESIGN.md "Sign-ins on a skill's card"): the words of each
 // account state and failure, the floor sentence, the client preselection order, the secret never painted back, and
-// the card's one tray only while a sign-in needs the owner. DOM-free: the renderers are pure over the status shape.
+// the card's one tray only while a sign-in needs the owner. The mounted editor also checks native-visit retention.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-    accountState, clientFormHtml, clientsEditorHtml, confirmSentence, failureWords, floorShown, preselectedClient, signInEditorHtml,
+    accountState, clientFormHtml, clientsEditorHtml, confirmSentence, failureWords, floorShown, mountSkillSignIn, preselectedClient, signInEditorHtml,
     signInMetaHtml, signInRowsHtml, signInTray,
 } from '../modules/skill_sign_in.js';
 import { renderInstalledSkillCard } from '../modules/skill_card_renderer.js';
 import { shortDate } from '../modules/skill_presentation.js';
+import { NodeStub, setup } from './dashboard_dom_fixture.js';
 import { drawn, moreTriggerFaults } from './helpers/shared_parts.js';
 
 const EVENTS = 'https://www.googleapis.com/auth/calendar.events';
@@ -32,6 +33,105 @@ const service = (overrides = {}) => ({
 });
 const status = (...services) => ({ ok: true, services, return_address: RETURN });
 const REFUSED = { state: 'sign_in_required', reason: 'refresh_rejected', since: '2026-11-21T12:00:00+00:00' };
+
+test('native replacement releases a canceled or saved Clients draft without clearing a parent sign-in edit', async (t) => {
+    const { document, routes } = setup(t);
+    const createElement = document.createElement;
+    document.createElement = (tag) => {
+        const node = createElement(tag);
+        // dataset writes reflect to the attribute used by delegated click routing.
+        Object.defineProperty(node.dataset, 'signInGroup', {
+            get: () => node.getAttribute('data-sign-in-group') ?? undefined,
+            set: (value) => { node.attrs['data-sign-in-group'] = String(value); },
+        });
+        return node;
+    };
+    const { matches, querySelectorAll } = NodeStub.prototype;
+    t.mock.method(NodeStub.prototype, 'matches', function (selector) {
+        if (selector.endsWith(':checked')) return this.checked && this.matches(selector.slice(0, -8));
+        const radio = selector.match(/^(\[data-sign-in-editor[^\]]*\]) (input\[type="radio"\])$/);
+        if (radio) return this.matches(radio[2]) && Boolean(this.parentElement?.closest(radio[1]));
+        return matches.call(this, selector);
+    });
+    t.mock.method(NodeStub.prototype, 'querySelectorAll', function (selector) {
+        if (selector.startsWith(':scope > ')) return this.children.filter((node) => node.matches(selector.slice(9)));
+        return querySelectorAll.call(this, selector);
+    });
+    const container = new NodeStub();
+    document.body.appendChild(container);
+    const clients = [client()];
+    const snapshot = () => status(service({ clients: [...clients] }));
+    let finish;
+    const calls = [];
+    routes.set('/api/sign-in', (_url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body);
+        return new Promise((resolve) => { finish = () => {
+            const saved = client({ id: `c-${clients.length + 1}`, label: body.client.label });
+            clients.push(saved);
+            resolve({ ok: true, status: 200, json: async () => ({ ok: true, client: saved }) });
+        }; });
+    });
+    const dispose = mountSkillSignIn(container, 'calendar', { status: snapshot(), reload: async () => snapshot() });
+    t.after(dispose);
+    const click = async (action) => {
+        const target = container.querySelector(`[data-sign-in-act="${action}"]`);
+        assert.ok(target, action);
+        await container.fire('click', { target });
+        // The stub parses attributes but does not initialize new inputs' value/checked properties.
+        for (const input of container.querySelectorAll('input')) {
+            input.value ??= input.getAttribute('value') ?? '';
+            input.checked ??= input.hasAttribute('checked');
+        }
+    };
+    const type = async (selector, value) => {
+        const target = container.querySelector(selector);
+        assert.ok(target, selector);
+        target.value = value;
+        await container.fire('input', { target });
+    };
+    const typeClient = async () => {
+        await type('[data-client-field="label"]', `New client ${clients.length}`);
+        await type('[data-client-field="client_id"]', 'fake-client-id');
+        assert.equal(dispose.holdsGuestWork(), true);
+    };
+    const save = async () => {
+        finish = null;
+        const pending = click('client_save');
+        assert.ok(finish, 'the form reached its save transport');
+        assert.equal(dispose.holdsGuestWork(), true, 'until the save answers');
+        finish();
+        await pending;
+    };
+
+    await click('clients');
+    await click('client_new');
+    assert.equal(dispose.holdsGuestWork(), false, 'an untouched Clients form is clean');
+    await typeClient();
+    await click('client_cancel');
+    assert.equal(dispose.holdsGuestWork(), false);
+    await click('client_new');
+    await typeClient();
+    await save();
+    assert.equal(dispose.holdsGuestWork(), false);
+    await click('clients_done');
+    await click('begin');
+    await type('[data-sign-in-field="hint"]', 'owner@example.test');
+    await click('add_client');
+    await typeClient();
+    await click('client_cancel');
+    assert.equal(dispose.holdsGuestWork(), true, 'Cancel returns to the edited sign-in');
+    await click('add_client');
+    await typeClient();
+    await save();
+    assert.equal(dispose.holdsGuestWork(), true, 'successful Save also returns to the edited sign-in');
+    assert.equal(container.querySelector('[data-sign-in-field="hint"]').getAttribute('value'), 'owner@example.test');
+    assert.equal(container.querySelector('input[type="radio"]:checked')?.value, 'c-3', 'the newly saved client is selected');
+    assert.equal(container.querySelector('[data-sign-in-optional]:checked')?.value, GMAIL, 'the parent permissions survive the nested editor');
+    await click('close');
+    assert.equal(dispose.holdsGuestWork(), false);
+    assert.deepEqual(calls.map((body) => body.action), ['client_save', 'client_save']);
+});
 
 test('each account state says its own words, and only a state that needs the owner asks for a sign-in', () => {
     const signed = accountState(service(), account());

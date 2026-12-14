@@ -19,6 +19,7 @@ import { sectionHoldsTwoPanes } from './layout.js';
 import { renderPageHeader } from './page_header.js';
 import { fluentIcon } from './page_icons.js';
 import { pageLabel } from './pages.js';
+import { PEER_VISIBILITY_EVENT } from './read_ahead.js';
 import { bindScrollFade, revealPastFade } from './scroll_fade.js';
 import { createSectionLevels, isVisible as visible } from './section_levels.js';
 import { readSettings } from './settings_controls.js';
@@ -221,13 +222,13 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     }
 
     // skills.js hears which of its views is the page on screen; covered, left or put away, none is.
-    function syncViews() {
+    function syncViews(options) {
         const level = top();
         const want = shown() && level?.own ? level.path : '';
         if (want === viewOn) return;
         viewOn = want;
         if (want) views.show?.(want);
-        else views.hide?.();
+        else views.hide?.(options);
     }
 
     // Local levels share the shell's stack; a jump's landing stays below its return.
@@ -422,7 +423,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
         if (event.detail?.page !== PLACE) {
             railShown = false;
             placed = AWAY;
-            syncViews();
+            syncViews(event.detail);
             syncLayers();
             return;
         }
@@ -448,6 +449,11 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
     window.addEventListener('ouro:page-shown', onPageShown);
     window.addEventListener('ouro:mcp-status-updated', onTools);
     document.addEventListener('visibilitychange', onVisible);
+    // Native away (read_ahead.js, `ouro-peer-visibility`): the desktop app shows another installation in this window,
+    // so this page holds its revealed secrets no longer than Settings does on the same word. A pending reveal is put
+    // away with the rest: its own generation is bumped, so a late answer cannot disclose (settings_secrets.js).
+    const onPeerVisibility = ({ detail }) => { if (detail?.away === true) resetSecretReveals(page); };
+    window.addEventListener(PEER_VISIBILITY_EVENT, onPeerVisibility);
     const offReconnect = ws?.on?.('open', (event) => {
         retireMcpStatusRead(event);
         if (event?.previouslyConnected) onVisible();
@@ -506,6 +512,7 @@ export function createExtensions({ ctx = {}, viewsHtml = '', toolbarHtml = '', v
             shell.removeEventListener('scroll', onScroll, { capture: true });
             window.removeEventListener('ouro:page-shown', onPageShown);
             window.removeEventListener('ouro:mcp-status-updated', onTools);
+            window.removeEventListener(PEER_VISIBILITY_EVENT, onPeerVisibility);
             document.removeEventListener('visibilitychange', onVisible);
         },
     };

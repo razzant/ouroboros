@@ -170,6 +170,31 @@ def test_an_unreadable_store_reads_as_100(tmp_path):
     assert pz.PageZoom(data_dir=lambda: tmp_path)._load() == 100
 
 
+def test_view_menu_follows_visible_guest_then_returns_to_the_primary(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros import launcher_peer_mac as peer
+
+    primary, sizes = [], []
+    guest = SimpleNamespace(pageZoom=lambda: (sizes[-1] if sizes else 1.25), setPageZoom_=sizes.append)
+    window = _Window()
+    host = SimpleNamespace(_shown=True, _guest=SimpleNamespace(view=guest, committed=True, problem=""))
+    monkeypatch.setattr(peer, "_hosts", {window.uid: host})
+    zoom = pz.PageZoom(data_dir=lambda: tmp_path)
+    zoom._window = window
+    zoom._view = SimpleNamespace(evaluateJavaScript_completionHandler_=lambda script, *_: primary.append(script))
+    zoom._run_page("zoomIn")
+    zoom._run_page("zoomOut")
+    zoom._run_page("reset")
+    assert sizes == [1.3, 1.2, 1.0] and not primary
+    host._guest.committed = False  # loading strip with no document is not a reason to zoom the hidden primary
+    zoom._run_page("zoomIn")
+    assert sizes == [1.3, 1.2, 1.0] and not primary
+    host._shown = False  # native Home
+    zoom._run_page("zoomIn")
+    assert primary == ["window.ouroInterfaceSize && window.ouroInterfaceSize.zoomIn()"]
+    assert not (tmp_path / "state" / pz.STATE_NAME).exists()
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the View menu is macOS's")
 def test_the_view_menu_gets_the_size_items_once_and_each_runs_the_pages_own_step(tmp_path):
     AppKit = pytest.importorskip("AppKit")
@@ -198,3 +223,5 @@ def test_the_view_menu_gets_the_size_items_once_and_each_runs_the_pages_own_step
         action._call()
     assert Page.scripts == [f"window.ouroInterfaceSize && window.ouroInterfaceSize.{name}()"
                             for name in ("reset", "zoomIn", "zoomOut")]
+    zoom._remove_view_items()
+    assert [item.title() for item in view.itemArray()] == ["Enter Fullscreen"]

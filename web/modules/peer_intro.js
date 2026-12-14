@@ -14,7 +14,7 @@
 // never came is read the same way before anything is offered.
 import { escapeHtmlAttr as escapeHtml, setResult } from './ui_primitives.js';
 import { fmt, tr } from './i18n.js';
-import { bindDialogFocus } from './ui_interactions.js';
+import { bindDialogFocus, bindVisitDialog } from './ui_interactions.js';
 import { copyTextToClipboard } from './ui_helpers.js';
 import { failureText, readPlaces } from './consciousness_api.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -387,11 +387,12 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         const target = focus && backdrop.querySelector(focus);  // a held (disabled) control cannot take focus
         (target && !target.disabled ? target : backdrop.querySelector('[data-primary]:not([disabled])') || body).focus?.({ preventScroll: true });
     }
-    function close() {
+    function close(options) {
         if (closed) return;
         closed = true;
         watching.abort(); clearTimeout(watch); clearTimeout(previewTimer);
-        disposeFocus?.();
+        disposeVisit();
+        disposeFocus?.(options);
         disposeFade();
         backdrop.remove();
     }
@@ -900,6 +901,15 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     };
     backdrop.addEventListener('click', onClick);
     backdrop.addEventListener('input', onInput);
+    const disposeVisit = bindVisitDialog(document, close, () => {
+        const form = state.form;
+        // A code check opened from a pending link can be reopened from Circles. Keep a newly created invitation
+        // (its token is in this sheet), unresolved writes, and an editable introduction the owner has worked on.
+        return Boolean((state.busy && !backdrop.hidden) || state.removalUnconfirmed || ['invited', 'connect-unconfirmed'].includes(state.step)
+            || (state.step === 'confirm-unconfirmed' && state.confirmationUncertain)
+            || (['compose', 'resume'].includes(state.step)
+                && (form.name !== name || form.sshAlias || form.invite || form.ruleEdited || requestChoiceMade(form))));
+    });
     document.body.appendChild(backdrop);
     if (state.step === 'code' && link?.autoSsh) state.remoteRead = 'reading';
     paint();

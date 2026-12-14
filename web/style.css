@@ -261,7 +261,7 @@ html[data-layout="docked"]:not([data-telegram-fullscreen="active"]) :is(.chat-pa
     overscroll-behavior: contain;
     scrollbar-width: thin;
 }
-#primary-sidebar :is(.sidebar-head, .nav-projects, .nav-row-main) { grid-column: 2; }
+#primary-sidebar > :is(.sidebar-head, .nav-projects, .nav-row-main) { grid-column: 2; }
 #primary-sidebar > .sidebar-foot-meta { grid-area: 3 / 2; margin-block-start: var(--sidebar-foot-gap); }
 /* One maximum for a drag, a restored width and a narrowing window, the rail and active app insets included; the
    adjacent room keeps its composer. */
@@ -731,7 +731,8 @@ html[data-layout="stack"] .resize-handle { display: none; }
 /* Inside that voice on a dark room its own materials apply (ui.css "The dark voices' materials"): opaque lighter
    steps for capsules and trays, the voice's readable inks, its light crimson for a new message. A custom property
    resolves where it is declared, so the roles the card uses are restated here, as that rule restates them. */
-:root:not([data-theme="light"]) .nav-ouro {
+:root:not([data-theme="light"]) .nav-ouro,
+:root:not([data-theme="light"]) .sidebar-head > .peer-faces {
     --text-primary: #fcf9f9;
     --text-secondary: #ebd9da;
     --text-meta: #f2e4e5;
@@ -846,6 +847,240 @@ html[data-layout="stack"] .resize-handle { display: none; }
 /* Main's count on the cherry card is the voice's lighter step with its light crimson word, not the room's crimson
    laid on cherry. */
 :root:not([data-theme="light"]) .nav-ouro:not(.active) .unread-badge { background: var(--surface-capsule); color: var(--accent-light); }
+
+/* ---- The faces beside Main (peer_faces.js; owner 13.12.2026, №9; DESIGN "Navigation") ------------------------------
+   One face makes Ouroboros's card a pair: one calm object, the card's tint on its rest shadow, of two seats. This
+   installation's keeps the card's room (at least its picture and name); the face's hugs its words, its name over what a
+   press does. Where you are is the crimson seat, rounded whole inside the pair. The seam stays put, 4 to 3 in both
+   installations, and the faces keep the pair's ends: a page a face opened has Home on the left, its own face on the
+   right. Each seat is inset 8px at its face and 4px at the seam. Two or more faces lie in a row over the card's words,
+   from its picture to its end line, and scroll sideways; on the crimson card they wear its ink. A phone has them at
+   the end of Main's composer row. */
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) {
+    display: grid;
+    grid-template-columns: minmax(0, 4fr) minmax(0, 3fr);
+    row-gap: var(--space-1);
+}
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) > :not(.nav-ouro, .peer-faces) { grid-column: 1 / -1; }
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) > .peer-faces {
+    grid-area: 2 / 1 / 3 / 3;
+    display: grid;
+    grid-template-columns: subgrid;
+    border-radius: var(--radius-object);
+    background: var(--voice-ouroboros-note);
+    box-shadow: var(--elev-rest);
+}
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces] > .nav-ouro { z-index: 1; grid-area: 2 / 1; min-width: 0; }
+/* On the right the visited card's face ends the pair, as the seat's face does at home; its words stand before it. */
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="home"] > .nav-ouro { grid-column: 2; flex-direction: row-reverse; text-align: end; }
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) > .nav-ouro:not(.active) { box-shadow: none; }
+/* The paired Main seat is narrow even on desktop. Its name owns the first line; the place or work, count and
+   real mark share the second. With no count or mark there are no empty slots. A guest's address in the narrow
+   right seat stays whole in the button's text even when it has to ellipsize; a loopback's shows its port (below). */
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) > .nav-ouro {
+    gap: var(--space-1);
+    padding-inline-end: var(--space-1);
+}
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="home"] > .nav-ouro { padding-inline: var(--space-1) var(--space-2); }
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-text {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: 20px 18px;  /* the existing name line and the count's height (§10 Navigation) */
+    align-items: center;
+}
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-line1 { display: contents; }
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-name {
+    grid-area: 1 / 1 / 2 / -1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) :is(.nav-ouro-line1 > .nav-row-label, .nav-ouro-work) {
+    grid-area: 2 / 1;
+}
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-line1 > .nav-row-label {
+    position: var(--nav-ouro-place, static);
+    width: var(--nav-ouro-place-size, auto);
+    height: var(--nav-ouro-place-size, auto);
+    clip-path: var(--nav-ouro-place-clip, none);
+}
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-line1 > .unread-badge { grid-area: 2 / 2; }
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-line1 > .nav-mark-slot { grid-area: 2 / 3; }
+html:not([data-layout="stack"]) .sidebar-head:is([data-peer-faces="one"], [data-peer-faces="home"]) .nav-ouro-line1 > .nav-mark-slot:has(> .nav-mark[hidden]) { display: none; }
+.sidebar-head > .peer-faces { min-width: 0; color: var(--text-primary); }
+html[data-layout="stack"] .sidebar-head > .peer-faces { display: none; }
+/* A seat of the pair is geometry of the split card, not of a button: it shares the card's own floor (56px,
+   `.nav-ouro`'s — the sidebar card's height, a matched literal, not a control token) so the two seats read as one
+   object of equal halves, and its words, not a control default, make it taller when they must. */
+.peer-seat {
+    grid-column: 2;
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    min-height: 56px;
+    margin: 0;
+    padding-block: var(--space-2);
+    padding-inline: var(--space-1) var(--space-2);
+    border: 0;
+    border-radius: var(--radius-object);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: end;
+    cursor: pointer;
+    transition: background-color var(--motion-tone) ease;
+}
+.sidebar-head[data-peer-faces="home"] .peer-seat { grid-column: 1; flex-direction: row-reverse; text-align: start; padding-inline: var(--space-2) var(--space-1); }
+.peer-seat-text { display: flex; flex: 1 1 auto; flex-direction: column; gap: 1px; min-width: 0; }
+.peer-seat-name, .peer-seat-line, .peer-cell-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.peer-seat-name { color: var(--text-primary); font-size: var(--type-section); font-weight: 600; line-height: 20px; }
+.peer-seat-line { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+/* A loopback address with a port (peer_faces.js addressHtml: the seat's line at home, the visited card's name, the
+   phone's title) shows only its port, :49353, the part that tells installations on one computer apart. Its host stays
+   in the text, inline and drawn at no size (nor its line's height), so readers and titles keep the whole address. In
+   the pair's narrow visited card the port takes the body size, on the name's baseline and within its line, to stay
+   whole in a wide system face. Any other address ends in an ellipsis. */
+.peer-address-host { font-size: 0; line-height: 0; }
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="home"] .nav-ouro-name .peer-address-port { font-size: var(--type-body); line-height: 1; }
+/* Two or more: the row lies over the card's words, from after its picture to the end line, which keeps Main's count and
+   mark: the row gives way to a count as the label does. The words leave the view, not the card's name for readers. */
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="many"] { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: var(--space-1); }
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="many"] > .peer-faces {
+    z-index: 2;
+    grid-area: 2 / 1;
+    display: flex;
+    align-items: center;
+    margin-inline: calc(var(--space-2) + 36px + var(--space-2)) calc(var(--space-3) + 18px + var(--space-1) + var(--peer-rail-unread-clearance, 0px));
+    color: var(--text-secondary);
+}
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="many"]:has(> .nav-ouro[data-main-unread]) {
+    --peer-rail-unread-clearance: calc(32px + var(--space-1));  /* 32px holds 99+ */
+}
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="many"] > .nav-ouro .nav-ouro-line1 { justify-content: flex-end; }
+html:not([data-layout="stack"]) .sidebar-head[data-peer-faces="many"] > .nav-ouro :is(.nav-ouro-name, .nav-row-label, .nav-ouro-work) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+}
+.sidebar-head[data-peer-faces="many"] > .nav-ouro.active ~ .peer-faces {
+    color: var(--tone-crimson-ink);
+    --text-secondary: var(--tone-crimson-ink);
+    --focus-accent-border: var(--tone-crimson-ink);
+}
+.peer-cells, .peer-row {
+    display: flex;
+    flex: 1 1 0;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    --scroll-fade-inline-edge: var(--space-3);
+}
+.peer-cells { align-self: stretch; padding-inline: 2px; }
+:is(.peer-cells, .peer-row)::-webkit-scrollbar { display: none; }
+.peer-cell {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    margin: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: background-color var(--motion-tone) ease;
+}
+.peer-cells > .peer-cell { flex-direction: column; gap: 1px; min-width: 44px; max-width: 78px; height: 46px; padding: 2px 4px 0; border-radius: var(--radius-inner); }
+.peer-cells .peer-cell-name { max-width: 100%; font-size: var(--type-meta); font-weight: 500; line-height: 15px; }
+/* On a phone, faces with their words and without bodies, as the composer row's own picture (☰) stands; a few fold
+   into their faces over each other, unfolded the row covers the composer's line and the same place folds it. */
+.peer-strip { display: none; }
+/* An owner capsule fitted alone gets its whole line, just like when there are no peers. */
+html[data-layout="stack"] .chat-toolbar-row:not([data-owner-solo]) > .peer-strip {
+    order: 10; /* after the waiting-question pill (9), even when that pill appears later */
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    height: var(--composer-control-height);
+    margin-inline-start: auto;
+    color: var(--text-primary);
+}
+html[data-layout="stack"] .chat-toolbar-row > .peer-strip[data-open] { flex: 1 1 0; }
+html[data-layout="stack"] .chat-toolbar-row[data-peer-open]:not([data-owner-solo]) { flex-wrap: nowrap; }
+html[data-layout="stack"] .chat-toolbar-row[data-peer-open]:not([data-owner-solo]) > :not(.mobile-nav-toggle, .peer-strip, .chat-scroll-bottom-btn) { display: none; }
+/* The waiting chip (order 9) must own the free space before the face (order 10), whichever mounted first.
+   Ask only the strip about its siblings, not the row that holds them. Open faces hide the chip. */
+html[data-layout="stack"] .chat-toolbar-row > .chat-question-nav:not([hidden]) ~ .peer-strip:not([data-open]),
+html[data-layout="stack"] .chat-toolbar-row > .peer-strip:not([data-open]):has(~ .chat-question-nav:not([hidden])) { margin-inline-start: 0; }
+.peer-row { align-self: stretch; }
+.peer-row[hidden] { display: none; }
+/* A phone's faces are controls of the composer's own row, so they take that row's control height — the button
+   default is the reason (they stand as ☰ stands), not a leftover; a coarse pointer's shared touch floor (below)
+   then makes them the row's touch targets. */
+.peer-strip .peer-cell { gap: var(--space-1); max-width: 148px; height: var(--composer-control-height); padding: 0 var(--space-2); border-radius: var(--pill-radius); }
+/* One face, or the way home, is its face alone, as ☰ stands: its name is its label (peer_faces.js). */
+.peer-strip:is([data-mode="one"], [data-mode="home"]) .peer-cell { width: var(--composer-control-height); padding: 0; border-radius: 50%; }
+.peer-strip .peer-cell-name { font-size: var(--type-body); font-weight: 600; line-height: 20px; }
+.peer-toggle {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--composer-control-height);
+    height: var(--composer-control-height);
+    margin: 0;
+    padding: 0 6px 0 4px;
+    border: 0;
+    border-radius: var(--pill-radius);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: background-color var(--motion-tone) ease;
+}
+.peer-stack { display: inline-flex; align-items: center; }
+.peer-stack > .peer-face { box-shadow: 0 0 0 2px var(--bg-primary); border-radius: 50%; }
+.peer-stack > .peer-face + .peer-face { margin-inline-start: -8px; }
+.peer-fold { display: none; }
+.peer-fold > svg { width: 16px; height: 16px; }
+.peer-toggle[aria-expanded="true"] > .peer-stack { display: none; }
+.peer-toggle[aria-expanded="true"] > .peer-fold { display: inline-flex; }
+@media (pointer: coarse) {
+    /* Inside the rail, an enlarged hit halo would be clipped. Give each target its own box and let the extra
+       height use the air around the composer line, not a new line or a neighbour's touch area. */
+    .peer-strip :is(.peer-cell, .peer-toggle) { min-width: var(--touch-target-min); min-height: var(--touch-target-min); }
+    .peer-row { margin-block: calc((var(--composer-control-height) - var(--touch-target-min)) / 2); }
+    html[data-layout="stack"] .chat-toolbar-row[data-peer-open]:not([data-owner-solo]) {
+        column-gap: max(var(--composer-row-gap), calc((var(--touch-target-min) - var(--composer-control-height)) / 2));
+    }
+}
+@media (hover: hover) {
+    .peer-seat:hover { background: var(--voice-ouroboros-note-hover); }
+    .peer-cell:hover, .peer-toggle:hover { background: color-mix(in srgb, currentColor 12%, transparent); }
+}
+:is(.peer-seat, .peer-cell, .peer-toggle):active { filter: var(--press); }
+:is(.peer-seat, .peer-cell, .peer-toggle):focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
+:is(.peer-seat, .peer-cell)[aria-busy="true"] { cursor: progress; }
+/* A page a face opened wears the face its home draws for it (peer_faces.js markHere): its card's picture, the phone's ☰,
+   and before Main's title on a phone, where the bar shows it. */
+html[data-peer-here] .nav-ouro-ava,
+html[data-peer-here][data-layout="stack"] .mobile-nav-toggle > .places-face { background-image: var(--peer-here-face); }
+html[data-peer-here][data-layout="stack"] #page-chat .chat-page-header .app-page-title-row::before {
+    content: ""; flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--peer-here-face) center / cover;
+}
+@media (prefers-reduced-motion: reduce) { .peer-seat, .peer-cell, .peer-toggle { transition: none; } }
 .nav-row-words {
     position: absolute;
     width: 1px;
