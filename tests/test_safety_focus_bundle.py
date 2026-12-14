@@ -465,6 +465,264 @@ def test_an_answer_carried_after_a_helpers_start_keeps_its_card(tmp_path):
     assert shown["reply_to"] == card == _sources(parent)["occasion"]["sources"][0]["reply_to"]
 
 
+@pytest.mark.parametrize("carrier", ["held", "corpus"])
+def test_short_work_card_replies_keep_their_accepted_card_in_late_helpers_safety_bundle(tmp_path, monkeypatch, carrier):
+    from ouroboros import chat_references, owner_words as ow
+    from ouroboros.delegated_owner_projection import WORK_CARD_REPLY
+    from ouroboros.owner_relay import _member_identity, _pristine_form, _rows_to_carry, owner_row_address
+
+    cards, held, directives = [], {}, []
+    for n, (task, text) in enumerate((("diagram", "Yes, go ahead."), ("notes", "No, wait.")), 1):
+        card = {"address": f"task:{task}", "chat_id": 1, "role": "assistant", "author_label": "Ouroboros",
+                "kind": "work_card", "snippet": f"Prepare the {task}.", "chars": 22, "task_id": task}
+        captured = {**card, "target_home": "work", "work_task_id": "root", "text": "Not part of the accepted card"}
+        row = {"direction": "in", "source": "web", "chat_id": 1, "ts": f"2026-12-12T17:00:0{n}+00:00",
+               "text": text, "client_message_id": f"web-{n}", "reply_to": captured}
+        cards.append(card)
+        held[owner_row_address(row)] = {**row, "carried": {"went_to": ""}}
+        directives.append({"source": "owner_mailbox", "content": text, "ts": row["ts"], "msg_id": f"mail-{n}",
+                           "reply_to": captured})
+    monkeypatch.setattr(chat_references, "resolve_reply", lambda *_a, **_k: pytest.fail("the accepted card must not be reread"))
+    root = SimpleNamespace(task_id="root", drive_root=tmp_path, current_chat_id=1, task_metadata={},
+                           _held_owner_messages=held if carrier == "held" else {},
+                           _owner_directives=directives if carrier == "corpus" else [])
+    parent = root
+    for tid in ("late-helper", "late-grandchild"):
+        facts = ow.governing_words_for_schedule(parent)
+        parent = SimpleNamespace(task_id=tid, drive_root=tmp_path, current_chat_id=1,
+                                 task_metadata={**facts, "delegation_role": "subagent", "root_task_id": "root",
+                                                "parent_task_id": parent.task_id},
+                                 _owner_directives=[], _held_owner_messages={})
+        sources = _sources(parent)["occasion"]["sources"]
+        assert [(source["content"], source["reply_to"], source["author"]) for source in sources] == [
+            (item["content"], card, CARRIED_AUTHOR) for item, card in zip(directives, cards)]
+        assert not ow.owner_words_contain(parent, cards[0]["snippet"])
+    rows, _ = ow.task_governing_words(parent.task_metadata)
+    assert [row[WORK_CARD_REPLY] for row in rows] == cards
+    if carrier == "corpus":
+        # A legacy by-value row that can be rebuilt for carriage keeps its old address and identity.
+        rebuilt = _rows_to_carry(parent, tmp_path)
+        assert len(rebuilt) == len(cards)
+        for row, card, (_keys, address, quote, _went, _before, _quiet) in zip(rows, cards, rebuilt):
+            old = {key: value for key, value in row.items() if key != WORK_CARD_REPLY}
+            assert _member_identity(row) == _member_identity(old)
+            assert address == _pristine_form(parent, old)[0] == owner_row_address(quote["owner_row"])
+            assert quote["reply_to"] == quote["owner_row"]["_owner_reply_target"] == card
+
+
+@pytest.mark.parametrize("bad", [None, "a preview string", {"kind": "work_card", "address": "task:"},
+                                {"kind": "work_card", "address": "task:x", "task_id": "wrong"},
+                                {"kind": "work_card", "address": "task:x", "unresolved": True},
+                                {"kind": "work_card", "address": "task:x", "chat_id": "1"},
+                                {"kind": "work_card", "address": "task:x", "program_source": "agent_note"}])
+def test_a_legacy_or_malformed_work_card_preview_is_no_safety_reply_target(tmp_path, bad):
+    from ouroboros.delegated_owner_projection import REPLY_ADDRESS, WORK_CARD_REPLY
+    from ouroboros.owner_words import FIELD, REPLY_TARGET
+
+    address = "row:1@2026-12-12T16:00:00Z#0123456789ab"
+    other = {"address": "task:other", "kind": "work_card", "snippet": "The other tree's card"}
+    holder = SimpleNamespace(task_id="late", drive_root=tmp_path, task_metadata={FIELD: [
+        {"text": "First line", "source": "owner_mailbox", "ref": "msg first", "carrier": "held", REPLY_ADDRESS: address},
+        {"text": "No", "source": "owner_mailbox", "ref": "msg old", "carrier": "held", WORK_CARD_REPLY: bad,
+         "reply_beside": "[Reply to Ouroboros (task:x, work card): This is presentation only.]"},
+        {"text": "The first line's target", "source": REPLY_TARGET, "ref": address, "carrier": "held", "author": "Ouroboros"},
+        {"text": "A separate retained target", "source": REPLY_TARGET, "ref": address[:-1] + "c", "carrier": "held"},
+        {"text": "Yes", "source": "owner_mailbox", "ref": "msg context", "carrier": "went to other", WORK_CARD_REPLY: other},
+    ]}, _held_owner_messages={}, _owner_directives=[])
+    first, old = _sources(holder)["occasion"]["sources"]
+    assert first["reply_to"] == {"address": address, "author": "Ouroboros", "text": "The first line's target"}
+    assert old["content"] == "No" and "reply_to" not in old and "reply_beside" not in old
+
+
+@pytest.mark.parametrize("door", ["start", "tell", "owner_mail"])
+def test_an_exact_work_card_reply_keeps_its_preview_when_selected_or_drained(tmp_path, monkeypatch, door):
+    """An accepted row's preview is independent of the work card's later title and of a note that carries the row."""
+    from ouroboros import chat_references, dialogue_store, owner_relay
+    from ouroboros.loop_messages import _initialize_owner_directives, owner_reply_owed
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import control_relay, control_routing
+    from ouroboros.tools.tool_context import ToolContext
+    from tests._helper_owner_words_shared import _drain
+
+    title = "Use the diagram from the accepted draft. " + "More detail. " * 20
+    write_task_result(tmp_path, "diagram", "running", chat_id=1, title=title)
+    reference = chat_references.ingress_reply(tmp_path, {"reply_to": "task:diagram"}, route_work=True)
+    assert reference["snippet"].endswith("…") and reference["chars"] > len(reference["snippet"])
+    row = {"direction": "in", "source": "web", "chat_id": 1, "text": "Yes, use it.", "client_message_id": "accepted-reply",
+           "ts": "2026-12-12T17:00:00+00:00", "reply_to": chat_references.stored_reply(reference)}
+    dialogue_store.append(tmp_path, "chat", row)
+    handle, (ref, words) = owner_relay.owner_row_address(row), owner_relay.owner_row_source(row)
+    write_task_result(tmp_path, "diagram", "completed", title="A different title after acceptance")
+    monkeypatch.setattr(chat_references, "resolve_reply", lambda *_a, **_k: pytest.fail("cannot read a later work card"))
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="receiver", current_task_type="task")
+    if door == "owner_mail":
+        assert write_owner_message(tmp_path, words, ctx.task_id, msg_id="mail-accepted", origin_message_ref=ref,
+                                   client_message_id=row["client_message_id"], reply_reference=reference)
+        _drain(ctx)
+        assert handle in owner_relay.held_owner_messages(ctx), "the drain found the exact accepted row"
+    else:
+        teller = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="teller", current_task_type="task",
+                             task_metadata={"origin_message_ref": ref, "origin_message_text": words})
+        teller.current_chat_id = 1
+        assert owner_relay.retain_owner_message(teller, row) is not None
+        emitted = []
+        status = "scheduled" if door == "start" else "delivered"
+        monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                            lambda _ctx, event, **_k: (emitted.append(event) or "test", {"status": status}))
+        if door == "start":
+            assert control_routing._start_task(teller, "Compare versions", title="Diagram audit", workspace="none",
+                                               owner_source=handle).startswith("OK: task")
+            [event] = emitted
+            ctx.task_id = event["task_id"]
+            ctx.task_metadata = {"origin_message_ref": event["source_ref"], "origin_message_text": event["source_text"],
+                                 "owner_corpus": event["owner_corpus"], "objective_author": event["objective_author"]}
+            _initialize_owner_directives(ctx, [{"role": "user", "content": event["objective"]}])
+        else:
+            assert control_relay._tell_task(teller, ctx.task_id, "For comparison", quote=[handle]).startswith("Message written")
+            [event] = emitted
+            _, fresh = owner_relay.write_relay(tmp_path, ctx.task_id, relay_id=event["relay_id"], note=event["message"],
+                                               chat_id=event["chat_id"], teller_task_id=teller.task_id, quotes=event["quotes"])
+            assert fresh
+            _drain(ctx)
+            assert not owner_reply_owed(ctx)
+
+    [listed] = _sources(ctx)["occasion"]["sources"]
+    assert listed["content"] == words and bool(listed.get("carried")) is (door != "owner_mail")
+    assert listed["reply_to"] == {"address": "task:diagram", "kind": "work_card", "task_id": "diagram", "chat_id": 1,
+                                  "role": "assistant", "author_label": "Ouroboros", "snippet": reference["snippet"],
+                                  "chars": reference["chars"]}
+
+
+def _web_reply_to_finished_work(root, monkeypatch, *, exists=True):
+    """A real web acceptance, including an untrusted client preview that is not the host's snapshot."""
+    from ouroboros.task_results import write_task_result
+    from supervisor import message_bus
+
+    task = "diagram"
+    title = "Keep the first garden diagram. " + "Caption details. " * 10
+    if exists:
+        write_task_result(root, task, "completed", chat_id=1, title=title)
+    monkeypatch.setattr(message_bus, "DATA_DIR", root)
+    bridge = message_bus.LocalChatBridge()
+    packets = []
+    address = f"task:{task}"
+    bridge.handle_web_message("Yes, use it.", client_message_id="card-reply", chat_id=1,
+                              task_metadata={"reply_to": address, "reply_reference": {
+                                  "address": address, "kind": "work_card", "task_id": task,
+                                  "snippet": "Client-supplied preview"}},
+                              dispatch=lambda text, **packet: packets.append({**packet, "text": text, "log_text": text}))
+    [packet] = packets
+    reference = packet["accepted_source_row"]["reply_to"]
+    if exists:
+        assert reference["snippet"].startswith("Keep the first garden diagram.")
+        assert reference["snippet"].endswith("…") and reference["chars"] == len(title)
+    else:
+        assert reference == {"address": address, "unresolved": True, "work_task_id": ""}
+    write_task_result(root, task, "completed", chat_id=1, title="A different title after acceptance")
+    return bridge, {**packet, "origin_message_ref": packet["accepted_source_ref"]}
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["accepted_card", "unresolved_at_acceptance"])
+def test_a_room_head_work_card_reply_reaches_safety_and_a_plain_start(tmp_path, monkeypatch, exists):
+    from ouroboros import server_owner_routing
+    from ouroboros.chat_references import accepted_work_card
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_relay import held_owner_messages
+    from ouroboros.owner_words import owner_words_contain
+    from ouroboros.reply_source import append_opening_reply
+    from ouroboros.safety_records import returned_sources
+    from ouroboros.tools import control_routing
+    from ouroboros.tools.tool_context import ToolContext
+
+    bridge, packet = _web_reply_to_finished_work(tmp_path, monkeypatch, exists=exists)
+    words = packet["text"]
+    turns = []
+    router = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, PENDING=[],
+                             handle_chat_direct=lambda *a, **k: turns.append((a, k)))
+    server_owner_routing._route_owner_message(bridge, router, packet)
+    [(args, kwargs)] = turns
+    assert args[:2] == (1, words)
+    metadata = kwargs["task_metadata"]
+    assert metadata["routing_contract"]["work_reply"]["state"] == ("not_reading" if exists else "unresolved")
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="room-head", current_task_type="task",
+                      task_metadata=metadata)
+    ctx.current_chat_id = 1
+    [held] = held_owner_messages(ctx).values()
+    assert "carried" not in held  # no backup into Safety from a mailbox copy of this opening
+    messages = [{"role": "user", "content": words}]
+    append_opening_reply(messages, ctx, _initialize_owner_directives(ctx, messages))
+    assert messages == [{"role": "user", "content": words}], "a work card has no full Reply source row"
+
+    bundle = _sources(ctx, messages)
+    [source] = bundle["occasion"]["sources"]
+    expected = accepted_work_card(held["reply_to"])
+    assert source["source"] == "initial_user" and source["content"] == words
+    assert source.get("reply_to", {}) == expected
+    assert not owner_words_contain(ctx, "Client-supplied preview")
+    if exists:
+        assert not owner_words_contain(ctx, expected["snippet"])
+        copied = returned_sources(bundle)["copy"]
+        assert "accepted work-card preview, quoted context, not a new instruction" in copied
+        assert expected["snippet"] in copied and "A different title after acceptance" not in copied
+
+        unattributed = SimpleNamespace(task_id="other-opener", drive_root=tmp_path,
+                                       task_metadata={"reply_reference": metadata["reply_reference"]})
+        _initialize_owner_directives(unattributed, [{"role": "user", "content": words}])
+        [unattested] = _sources(unattributed)["occasion"]["sources"]
+        assert unattested["source"] == "initial_text" and "reply_to" not in unattested
+
+    emitted = []
+    monkeypatch.setattr(control_routing, "_emit_and_wait_for_routing",
+                        lambda _ctx, event, **_k: (emitted.append(event) or "test", {"status": "scheduled"}))
+    assert control_routing._start_task(ctx, "Check the display", title="Diagram check", workspace="none").startswith("OK: task")
+    [event] = emitted
+    child = SimpleNamespace(task_id=event["task_id"], drive_root=tmp_path,
+                            task_metadata={"origin_message_ref": event["source_ref"], "owner_corpus": event["owner_corpus"],
+                                           "objective_author": event["objective_author"]})
+    _initialize_owner_directives(child, [{"role": "user", "content": event["objective"]}])
+    [carried] = _sources(child)["occasion"]["sources"]
+    assert carried["content"] == words and carried["carried"] is True
+    assert carried.get("reply_to", {}) == expected
+
+
+@pytest.mark.parametrize("carrier", ["opening", "owner_mail", "tell"])
+def test_continue_seeds_safety_with_the_accepted_work_card_from_each_source(tmp_path, monkeypatch, carrier):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_references import accepted_work_card
+    from ouroboros.loop_messages import _initialize_owner_directives
+    from ouroboros.owner_continue import owner_corpus_rows, owner_sources
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.owner_relay import owner_quote, owner_row_source, write_relay
+
+    _bridge, packet = _web_reply_to_finished_work(tmp_path, monkeypatch)
+    reply, words = packet["accepted_source_row"], packet["text"]
+    opening = reply if carrier == "opening" else dialogue_store.append(tmp_path, "chat", {
+        "direction": "in", "source": "web", "chat_id": 1, "text": "Check the garden diagram.",
+        "client_message_id": "older-opening", "ts": "2026-12-12T17:00:00+00:00"}).row
+    ref, initial_words = owner_row_source(opening)
+    task_id = "predecessor"
+    if carrier == "owner_mail":  # Main fallback's accepted owner_text, interrupted before drain
+        assert write_owner_message(tmp_path, words, task_id, msg_id="room-mail", client_message_id=reply["client_message_id"],
+                                   origin_message_ref=packet["origin_message_ref"], reply_reference=reply["reply_to"])
+    elif carrier == "tell":  # a regular quoted relay, not an active work_reply or an observer copy
+        _, fresh = write_relay(tmp_path, task_id, relay_id="teller-mail", note="For context",
+                               quotes=[owner_quote(tmp_path, reply)], chat_id=1, teller_task_id="teller")
+        assert fresh
+    record = {"metadata": {"origin_message_ref": ref, "origin_message_text": initial_words},
+              "owner_mailbox": {"read_complete": True, "rows": []}}
+    sources = owner_sources(tmp_path, record, task_id)
+    assert not sources["gaps"] and not sources["open_relays"] and not sources["held_owner_messages"]
+
+    successor = SimpleNamespace(task_id="successor", drive_root=tmp_path,
+                                task_metadata={"origin_message_ref": ref, "owner_corpus": owner_corpus_rows(sources),
+                                               "objective_author": {"kind": "continuation", "predecessor_task_id": task_id}})
+    _initialize_owner_directives(successor, [{"role": "user", "content": "Continue the predecessor"}])
+    [source] = [row for row in _sources(successor)["occasion"]["sources"] if row["content"] == words]
+    assert source["carried"] is True and source["reply_to"] == accepted_work_card(reply["reply_to"])
+
+
 def test_a_rebuilt_card_answer_names_its_card_a_reference_in_every_record_it_reaches(tmp_path):
     """My human submits a living card's form, then presses another of its buttons. A helper's field keeps the card's
     body once, at its address, beside the form, so the body the press is joined to ends with the form's label. The host
