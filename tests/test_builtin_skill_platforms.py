@@ -730,6 +730,8 @@ def test_unknown_dependency_readiness_stays_unknown_beside_source_receipt(window
     def unreadable(*args, **kwargs):
         raise PermissionError("deps state unreadable")
 
+    assert boot() is None  # this bundle still owes the initial offer of its defaults
+    _starter(data, "done", defaults_offered=sorted(skill_builtin.default_on_names(SEEDS)))
     with monkeypatch.context() as broken:
         broken.setattr(deps, "auto_install_specs_for_skill", unreadable)
         assert deps.skill_deps_not_ready(data, find_skill(data, WINDOWS)) == ("", "")  # execution readers
