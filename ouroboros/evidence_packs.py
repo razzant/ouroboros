@@ -307,7 +307,7 @@ def _index_rebuild_lock(root: pathlib.Path):
             yield
     except store.StoreBusy as exc:
         if not held and exc.reason == "contention" and (identity := index_retry.lock_state(root / "state" / INDEX_LOCK_NAME, _INDEX_LOCK_STALE_SEC)) is not None:
-            raise IndexRebuildBlocked({"kind": "lock", "identity": identity}) from exc
+            raise IndexRebuildBlocked({"kind": "lock", "identity": identity}, refusal=exc) from exc
         raise
 
 

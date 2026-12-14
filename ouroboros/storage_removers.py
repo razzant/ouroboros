@@ -125,8 +125,8 @@ def _job(name: str, rows: Optional[Dict[str, Dict[str, Any]]], place: str) -> St
         since = sorted(str(hold["since"]) for hold in holds if hold.get("since"))
         if since:
             fact["held_since"] = since[0]
-        if row.get("errors"):
-            fact["errors"], fact["first_error"] = len(row["errors"]), str(row["errors"][0])
+    if row.get("errors") and ("holds" in fact or name == _RETIREMENT_JOB):
+        fact["errors"], fact["first_error"] = len(row["errors"]), str(row["errors"][0])
     return fact
 
 
@@ -291,6 +291,8 @@ def _not_ok_phrase(fact: StorageRemover) -> str:
         error = fact.get("last_error")
         if error:
             return f"{fact['id']}: last run threw {error['class']} at {error['at']}"
+        if fact["id"] == _RETIREMENT_JOB and state == "pending" and fact.get("errors"):
+            return f"{_RETIREMENT_JOB}: pending with errors"
         return f"{fact['id']}: {state}" if state in ("failed", "unavailable") else ""
     if state in ("none", "unavailable", "unsupported"):
         return f"engine retention: {state}"

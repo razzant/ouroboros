@@ -142,6 +142,49 @@ def test_a_repeated_start_of_a_running_kept_service_keeps_its_declaration_and_it
         services._stop_service(ctx, name="reporter")
 
 
+def test_ended_kept_service_can_still_save_an_aged_call_wire_output(tmp_path, monkeypatch):
+    from ouroboros import maintenance_retirement as retirement, subagent_worktrees, task_status
+    from tests.test_server_maintenance_housekeeping import _call_result, _wire
+
+    monkeypatch.setattr("ouroboros.safety.check_safety", lambda *a, **k: (True, ""))
+    ctx, workspace = _executor_ctx(tmp_path, task_id="producer")
+    (tmp_path / "system").mkdir(exist_ok=True)
+    drive, go = tmp_path / "data", tmp_path / "go"
+    target = _wire(drive, 'producer')
+    original = target.read_bytes()
+    cmd = [sys.executable, str(_writer(tmp_path)), str(go)]
+    started = json.loads(services._start_service(ctx, name="reporter", cmd=cmd, cwd=str(workspace),
+                                                 outputs=[str(target)], keep_alive=True, readiness=READY))
+    try:
+        assert started["executor"]["type"] == "local" and "kept_declaration_problem" not in started, started
+        record = workspace_executor._SERVICES["producer:reporter"]
+        local_proc = record.local_proc
+        assert local_proc is not None and local_proc.pid == int(started['backend_pid'])
+        (service,) = _kept_view(drive)["services"]
+        launch_id = service["launch_id"]
+        assert [item["lifecycle"] for item in stop_task_services(ctx)] == ["kept"]
+        _call_result(drive, 'producer')
+        go.write_text("go", encoding="utf-8")
+        _wait_report(workspace, REPORT)
+        assert local_proc.wait(timeout=_PATIENCE) == 0  # reap this child before proving its PID is gone
+        _wait_ended(drive, launch_id)
+        _queue_view(drive)
+        assert subagent_worktrees._task_proven_over(
+            'producer', drive, lambda task: task_status.task_has_live_queue_ownership(drive, task))
+        assert registered_task_artifact(drive, 'producer', target.name) is None
+        assert maintenance.run_job(drive, retirement.JOB)['state'] == 'done'
+        assert maintenance_jobs.job(drive, retirement.JOB)['call_wire_waiting'] == ['producer']
+        assert target.read_bytes() == original
+        receipt = stop_kept_service(drive, launch_id, reason="save call wire output", actor="owner:test")
+        assert receipt['outcome'] == 'not_found' and receipt['outputs']['state'] == 'captured', receipt
+        assert not declaration_path(drive, 'producer', launch_id).exists()
+        assert Path(registered_task_artifact(drive, 'producer', target.name)['path']).read_bytes() == original
+        assert maintenance.run_job(drive, retirement.JOB)['state'] == 'done' and target.read_bytes() == original
+        assert 'call_wire_waiting' not in maintenance_jobs.job(drive, retirement.JOB)
+    finally:
+        services._stop_service(ctx, name="reporter")
+
+
 def test_a_true_new_launch_declares_its_own_outputs_and_the_old_launchs_debt_stands(tmp_path, monkeypatch):
     """A start after the old launch exited is a new launch: its declaration is its own; the old one, still owed, is
     not overwritten and can still be captured."""

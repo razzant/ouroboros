@@ -19,7 +19,10 @@ retried when those inputs change, never by an elapsed-time or attempt-count rule
 
 from __future__ import annotations
 
+import contextlib
 import pathlib
+import re
+from contextvars import ContextVar
 from typing import Any, Dict, Iterable, List, Optional
 
 from ouroboros import store
@@ -27,6 +30,41 @@ from ouroboros.utils import utc_now_iso
 
 PREFIX = "job:"
 STATES = ("pending", "running", "done", "failed")
+_LOCK_NAME = re.compile(r"[a-z][a-z_]{0,47}\.lock")
+_LOCK_REFUSALS = ("contention", "permission", "kernel_refused", "identity_unreadable", "name_tier_refused", "unknown")
+_REFUSAL: ContextVar[Optional[Dict[str, str]]] = ContextVar("maintenance_lock_refusal", default=None)
+
+
+def lock_fact(lock: Any, reason: Any) -> Dict[str, str]:
+    """The named lock's basename and typed platform refusal, never a path, holder or SQLite wait."""
+    if isinstance(lock, str) and _LOCK_NAME.fullmatch(lock) and isinstance(reason, str) and reason in _LOCK_REFUSALS:
+        return {"lock": lock, "reason": reason}
+    return {}
+
+
+def observe_refusal(exc: BaseException) -> Dict[str, str]:
+    """Keep a caught refusal in this look's or job's report, independently of retry policy."""
+    fact = lock_fact(exc.lock_name, exc.reason) if isinstance(exc, store.StoreBusy) else {}
+    observed = _REFUSAL.get()
+    if observed is not None:
+        observed.update(fact)
+    return fact
+
+
+@contextlib.contextmanager
+def lock_observation():
+    """One ephemeral refusal pair per look or job, including those caught before returning."""
+    observed: Dict[str, str] = {}
+    token = _REFUSAL.set(observed)
+    try:
+        yield observed
+    finally:
+        _REFUSAL.reset(token)
+
+
+def contention(exc: BaseException) -> bool:
+    """A held store or lock leaves the maintenance job due, without recording failure."""
+    return isinstance(exc, store.StoreBusy) or getattr(exc, "reason", None) == "contention"
 
 
 def _key(name: str) -> str:
