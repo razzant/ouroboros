@@ -354,12 +354,14 @@ def transaction(root: Any, *, write: bool, wait_sec: float = WAIT_SEC,
             return
     tier = _tier(root, identity)
     with contextlib.ExitStack() as stack:
+        deadline = None
         if tier == TIER_NAME:
+            deadline = store.acquisition_deadline(wait_sec)
             stack.enter_context(store.name_lock(root, LOCK_NAME, timeout_sec=wait_sec))
         try:  # a name-tier lease states its file again, behind the lock it may have waited for
-            conn = stack.enter_context(store.connection(path(root), tier, wait_sec=wait_sec, opener=_open,
+            conn = stack.enter_context(store.connection(path(root), tier, wait_sec=wait_sec, opener=_open, _deadline=deadline,
                                                         identity=identity if tier == TIER_ENFORCED else None))
-            with store.transaction(conn, write=write):  # the lease set the wait a write's COMMIT spends
+            with store.transaction(conn, write=write, commit_wait_sec=wait_sec if tier == TIER_ENFORCED else None):
                 yield conn
         except sqlite3.Error as exc:
             raise _typed(exc) from exc

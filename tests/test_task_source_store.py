@@ -59,6 +59,292 @@ def test_lazy_creation_and_roundtrip_integrity(tmp_path):
         tss.get_source_bytes(data, tid, "source_handles/context_checkpoints/large.bin")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shares raw descriptors per inode")
+@pytest.mark.parametrize(("tier", "first_put", "zero"), [
+    pytest.param("enforced", False, False, id="enforced-read"),
+    pytest.param("name", False, False, id="name-read"),
+    pytest.param("enforced", True, False, id="first-put"),
+    pytest.param("enforced", True, True, id="first-put-zero"),
+])
+def test_source_read_waits_for_raw_descriptor_close(tmp_path, monkeypatch, tier, first_put, zero):
+    import threading
+
+    from ouroboros import store, store_connections
+
+    monkeypatch.setattr(evidence_packs, "index_tier", lambda _: tier)
+    tid, rel, payload = "task-review", "source_handles/review/request.json", b'{"request":"retained"}'
+
+    def put():
+        return tss.put_source(tmp_path, tid, rel, payload, category="review", source_id="request")
+
+    if not first_put:
+        put()
+    path = tss.container_path_for_task(tmp_path, tid)
+    closing, release, first_step, file_created = (threading.Event() for _ in range(4))
+    waits, opens, result, close_errors, handles, sql = [], [], [], [], [], []
+
+    class PausedClose:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def close(self):
+            closing.set()
+            if not release.wait(20):
+                close_errors.append("physical close was not released")
+            self.handle.close()
+
+    def close_raw():
+        try:
+            if first_put:
+                assert file_created.wait(10)
+            with store.open_for_read(path) as raw:
+                entry = store._INODES[raw._key]
+                handles.append(entry.files[0])
+                entry.files[0] = PausedClose(handles[0])
+        except BaseException as exc:
+            close_errors.append(exc)
+
+    # This is the actual per-inode condition, on either side of the change. A completion
+    # before waiting also signals first_step so the negative control fails on its real error.
+    guard = getattr(store, "_INODE_GUARD", None) or store_connections._INODE_GUARD
+    wait, connect = guard.wait, sqlite3.connect
+
+    def observe_wait(timeout=None):
+        if threading.current_thread() is reader:
+            waits.append(timeout)
+            first_step.set()
+        return wait(timeout)
+
+    def observe_open(target, *args, **kwargs):
+        if not str(target).startswith(path.as_uri() + "?"):
+            return connect(target, *args, **kwargs)
+        opens.append((bool(handles and handles[0].closed), kwargs.get("timeout")))
+        conn = connect(target, *args, **kwargs)
+        conn.set_trace_callback(sql.append)
+        if first_put:
+            file_created.set()
+            assert closing.wait(10), close_errors
+        return conn
+
+    def read():
+        try:
+            with store.acquisition_budget(0) if zero else contextlib.nullcontext():
+                result.append(put() if first_put else tss.get_source_bytes(tmp_path, tid, rel, lock_timeout_sec=20))
+        except BaseException as exc:
+            result.append(exc)
+        finally:
+            first_step.set()
+
+    closer, reader = threading.Thread(target=close_raw, daemon=True), threading.Thread(target=read, daemon=True)
+    monkeypatch.setattr(guard, "wait", observe_wait)
+    monkeypatch.setattr(sqlite3, "connect", observe_open)
+    closer.start()
+    try:
+        if not first_put:
+            assert closing.wait(10)
+        reader.start()
+        assert first_step.wait(10)
+        if zero:
+            assert not waits
+        else:
+            assert waits and 0 < waits[0] <= (30 if first_put else 20), result
+        assert not handles[0].closed and not sql
+        assert len(opens) == int(first_put)
+    finally:
+        release.set()
+        closer.join(10)
+        if reader.ident is not None:
+            reader.join(10)
+    assert not (closer.is_alive() or reader.is_alive()) and not close_errors
+    assert len(opens) == 1 and opens[0][0] is (not first_put)
+    if zero:
+        [error] = result
+        assert isinstance(error, sqlite3.OperationalError) and store.busy(error)
+        assert error.rollback_confirmed is True and not sql
+    elif first_put:
+        assert result and isinstance(result[0], dict), result
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert tss.get_source_bytes(tmp_path, tid, rel) == payload
+    else:
+        assert result == [payload]
+        if tier == "name":
+            assert opens[0][1] == 0  # time for the application fence, none for SQLite's busy handler
+
+
+def test_readonly_immutable_fallback_does_not_refill_the_open_allowance(tmp_path, monkeypatch):
+    import types
+
+    from ouroboros import store, store_connections
+
+    tid, rel = "task-unwritable", "source_handles/review/request.json"
+    tss.put_source(tmp_path, tid, rel, b"retained", category="review", source_id="request")
+    path = tss.container_path_for_task(tmp_path, tid)
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+    now, grants = [100.0], []
+    clock = types.SimpleNamespace(monotonic=lambda: now[0])
+    for module in (tss, store, store_connections):
+        monkeypatch.setattr(module, "time", clock)
+    verify, connect = tss._verify_container_identity, sqlite3.connect
+
+    def observe_open(target, *args, **kwargs):
+        grants.append((target, kwargs["timeout"]))
+        return connect(target, *args, **kwargs)
+
+    def verify_identity(conn, path, *args):
+        if len(grants) == 1:
+            now[0] += 1.25
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+        verify(conn, path, *args)
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
+
+    monkeypatch.setattr(sqlite3, "connect", observe_open)
+    monkeypatch.setattr(tss, "_verify_container_identity", verify_identity)
+    with contextlib.closing(tss._open_read_only(path, tier=store.TIER_ENFORCED, deadline=101.0)) as conn:
+        assert conn.execute("SELECT size FROM source").fetchone()[0] == len(b"retained")
+    assert grants == [(tss._file_uri(path, "ro"), 1.0), (tss._file_uri(path, "ro&immutable=1"), 0.0)]
+
+
+@pytest.mark.parametrize("with_wal_header", [False, True])
+def test_readonly_container_identity_contention_does_not_open_immutable(tmp_path, monkeypatch, with_wal_header):
+    from ouroboros import store, task_source_views
+
+    tid, rel = "task-busy-identity", "source_handles/review/request.json"
+    tss.put_source(tmp_path, tid, rel, b"retained", category="review", source_id="request")
+    path = tss.container_path_for_task(tmp_path, tid)
+    if with_wal_header:
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+    original, access, opens = sqlite3.connect, os.access, []
+    contended = []
+
+    class Contended(store._StoreConnection):
+        def execute(self, sql, *args):
+            if sql == "PRAGMA application_id" and "immutable=1" not in opens[-1]:
+                contended.append(opens[-1])
+                raise sqlite3.OperationalError("database is locked")
+            return super().execute(sql, *args)
+
+    def connect(target, /, *, uri, factory, **kwargs):
+        assert uri is True
+        assert factory is store._StoreConnection
+        opens.append(target)
+        return original(target, uri=uri, factory=Contended, **kwargs)
+
+    monkeypatch.setattr(os, "access", lambda candidate, *args: False if candidate == path.parent else access(candidate, *args))
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(tss, "_storage_tier", lambda *_: store.TIER_ENFORCED)
+    with pytest.raises(evidence_packs.EvidenceUnavailable) as caught:
+        task_source_views.container_handle_bytes(tmp_path, tid, rel)
+    assert caught.value.reason == "busy"
+    assert opens == [tss._file_uri(path, "ro")]
+    assert contended == opens
+
+
+@pytest.mark.parametrize("tier", ["enforced", "name"])
+def test_identity_reads_share_acquisition_but_source_commit_keeps_its_allowance(tmp_path, monkeypatch, tier):
+    from types import SimpleNamespace
+
+    from ouroboros import store, store_connections
+
+    tid, rel = "task-commit-budget", "source_handles/review/request.json"
+    monkeypatch.setattr(tss, "_storage_tier", lambda *_: tier)
+    tss.put_source(tmp_path, tid, rel, b"before", category="review", source_id="request")
+    now, grants = [100.0], {}
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    for module in (store, store_connections, tss):
+        monkeypatch.setattr(module, "time", clock)
+    original = sqlite3.connect
+
+    class Observed(store._StoreConnection):
+        def execute(self, sql, *args):
+            if sql in ("PRAGMA application_id", "SELECT value FROM meta WHERE key = 'schema_version'",
+                       "BEGIN IMMEDIATE", "COMMIT"):
+                grants[sql] = super().execute("PRAGMA busy_timeout").fetchone()[0]
+            result = super().execute(sql, *args)
+            if sql == "PRAGMA application_id":
+                now[0] += 29.5  # first statement waited, then got the lock; inspect the grant of the second
+            return result
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: original(*args, **{**kwargs, "factory": Observed}))
+    tss.put_source(tmp_path, tid, rel, b"after", category="review", source_id="request")
+    expected = [30000, 500, 500, 30000] if tier == "enforced" else [0, 0, 0, 0]
+    assert list(grants.values()) == expected
+    assert tss.get_source_bytes(tmp_path, tid, rel) == b"after"
+
+
+@pytest.mark.parametrize(("op", "tier", "spent"), [
+    pytest.param("put", "enforced", 24.0, id="put"),
+    pytest.param("batch", "enforced", 24.0, id="child-batch"),
+    pytest.param("reuse", "enforced", 24.0, id="reuse"),
+    pytest.param("retire", "enforced", 24.0, id="retire"),
+    pytest.param("put", "name", 24.0, id="name"),
+    pytest.param("put", "enforced", 30.0, id="expired-probe"),
+])
+def test_source_writer_shares_sidecar_wait_with_open_and_begin(tmp_path, monkeypatch, op, tier, spent):
+    from types import SimpleNamespace
+
+    from ouroboros import platform_layer, store, store_connections, task_custody
+
+    data = tmp_path / "task_drives" / "child" if op == "batch" else tmp_path
+    tid, rel, other = "task-shared-wait", "review/a.json", "review/b.json"
+    monkeypatch.setattr(tss, "_storage_tier", lambda *_: tier)
+    stored = tss.put_source(data, tid, rel, b"before", category="review", source_id="a")
+    sidecar = tss.container_path_for_task(data, tid).with_suffix(".sqlite.lock")
+    now, lock_grants, open_grants, txn_grants = [100.0], [], [], []
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    for module in (store, tss, store_connections):
+        monkeypatch.setattr(module, "time", clock)
+    real_lock, real_connect = platform_layer.acquire_exclusive_file_lock, store.counted_connect
+    native = sqlite3.connect
+
+    def spend_lock_time(path, **kwargs):
+        fd = real_lock(path, **kwargs)
+        if path == sidecar:
+            assert fd is not None
+            assert op != "batch" or task_custody.holds_task_custody_lock(tmp_path, tid)
+            lock_grants.append(kwargs["timeout_sec"])
+            now[0] += spent
+        return fd
+
+    def spend_open_time(target, path, **kwargs):
+        open_grants.append((store_connections.remaining_wait(kwargs["_deadline"]), kwargs["timeout"]))
+        now[0] += 1.0
+        return real_connect(target, path, **kwargs)
+
+    class Observed(store._StoreConnection):
+        def execute(self, sql, *args):
+            if sql in ("BEGIN IMMEDIATE", "COMMIT"):
+                txn_grants.append((sql, super().execute("PRAGMA busy_timeout").fetchone()[0]))
+            return super().execute(sql, *args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(platform_layer, "acquire_exclusive_file_lock", spend_lock_time)
+        mp.setattr(store, "counted_connect", spend_open_time)
+        mp.setattr(sqlite3, "connect", lambda *a, **k: native(*a, **{**k, "factory": Observed}))
+        if op == "batch":
+            assert len(tss.put_sources(data, tid, [{"path": other, "data": b"after", "category": "review", "source_id": "b"}])) == 1
+        elif op == "reuse":
+            assert tss.reuse_source_by_sha(data, tid, other, stored["sha256"], stored["size"],
+                                           category="review", source_id="b")["reused_from"] == rel
+        elif op == "retire":
+            assert tss.retire_source(data, tid, rel, reason="test")
+        else:
+            tss.put_source(data, tid, rel, b"after", category="review", source_id="a")
+
+    opens_left = 30.0 - spent
+    assert lock_grants == [30.0]
+    assert open_grants == [(opens_left, opens_left if tier == "enforced" else 0.0)]
+    assert txn_grants == [("BEGIN IMMEDIATE", int(max(0.0, opens_left - 1) * 1000) if tier == "enforced" else 0),
+                          ("COMMIT", 30000 if tier == "enforced" else 0)]
+    assert tss.get_source_bytes(data, tid, other if op in {"batch", "reuse"} else rel) == {
+        "put": b"after", "batch": b"after", "reuse": b"before", "retire": None,
+    }[op]
+
+
 _JOURNAL_SIDECARS = ("-wal", "-shm", "-journal")
 
 
@@ -279,6 +565,57 @@ def test_a_refused_checkpoint_write_is_satisfied_only_when_its_exact_bytes_are_a
     finally:
         os.chmod(source_handles, 0o700)
     assert artifacts.read_actor_source_bytes(data, tid, held_ref) == held
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the native open's inode stat is POSIX-only")
+@pytest.mark.parametrize("existing", ["loose", "packed", "wrong", "missing"])
+def test_checkpoint_save_can_reuse_only_exact_bytes_after_open_stat_refusal(tmp_path, monkeypatch, existing):
+    import errno
+    import sys
+
+    from ouroboros import store
+
+    tid = "task-stat-refused"
+    category, source_id, data = "context_checkpoints", "checkpoint", b'{"step":1}'
+    ref = artifacts.actor_source_reference(category=category, source_id=source_id, data=data, extension="json")
+    loose = artifacts.task_artifact_dir_path(tmp_path, tid, create=False) / ref["path"]
+    saved = None
+    if existing == "packed":
+        saved, _sidecar = legacy.write_pack(tmp_path, tid, 1, [legacy.member(data, path=ref["path"])])
+    elif existing != "missing":
+        loose.parent.mkdir(parents=True)
+        saved = loose
+        saved.write_bytes(data if existing == "loose" else b'{"step":2}')  # same size, wrong digest
+    original = (saved.read_bytes(), saved.stat().st_mtime_ns) if saved is not None else None
+    db = tss.container_path_for_task(tmp_path, tid)
+    real_stat, refused = os.stat, []
+
+    def stat_at_open(path, *args, **kwargs):
+        if path in (db, str(db)) and sys._getframe(1).f_code is store.file_identity.__code__:
+            refused.append(path)
+            raise PermissionError(errno.EACCES, "cannot stat the container at native open", str(db))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat_at_open)
+    with pytest.raises(store.StoreOpenUnavailable, match="EACCES") as typed:
+        tss.put_source(tmp_path, tid, ref["path"], data, category=category, source_id=source_id)
+    assert isinstance(typed.value.__cause__, PermissionError)
+
+    def save():
+        return artifacts.store_actor_source_bytes(tmp_path, tid, category=category, source_id=source_id,
+                                                  data=data, extension="json")
+
+    if existing in {"loose", "packed"}:
+        assert save() == ref and artifacts.read_actor_source_bytes(tmp_path, tid, ref) == data
+    else:
+        with pytest.raises(OSError, match="EACCES") as unavailable:
+            save()
+        assert unavailable.value.errno == errno.EIO
+        assert isinstance(unavailable.value.__cause__, store.StoreOpenUnavailable)
+    assert len(refused) == 2 and not db.exists()
+    assert loose.exists() is (existing in {"loose", "wrong"})
+    if saved is not None:
+        assert (saved.read_bytes(), saved.stat().st_mtime_ns) == original
 
 
 def test_the_rollback_export_writes_absent_and_damaged_checkpoints_keeps_intact_ones_and_skips_a_damaged_container(
@@ -1898,7 +2235,7 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     for sym in ("merge_child_container", "export_for_older_body"):
         assert not hasattr(tsv, sym)
 
-    # 2. TIER_NAME routes _open_sqlite through unix-none/win32-none with timeout=0.0 across write and read.
+    # 2. TIER_NAME opens through unix-none/win32-none with timeout=0.0 across write and read.
     name_root = tmp_path / "name_root"
     seen_opens: list[tuple[str, bool, float]] = []
     real_counted = store.counted_connect

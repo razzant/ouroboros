@@ -74,7 +74,13 @@
   obligation records), never by walking descendant drives. No reader walks the sidecars,
   opens another task's (a handle read confined to a retained physical root lists that root's pack
   names to find its own), checks the shared index whole or rebuilds it.
-  A reader on a different recognized lock tier refuses without marking the index for rebuild.
+  A different recognized lock tier or an unavailable native open does not mark
+  the index for rebuild. Its sidecar, validation and transaction entry share the
+  acquisition allowance. Source containers share the opening allowance across
+  identity checks; enforced writers still have up to 30 s at COMMIT, with zero
+  SQLite wait on the name tier. A busy read-only container is never opened
+  immutable to ignore the lock; the read-only WAL fallback still requires no
+  nonempty WAL and no rollback journal.
 
 ## 1. Root files
 

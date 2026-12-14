@@ -254,8 +254,10 @@ def _named_lock(
         refuse_name_tier_errnos=frozenset({errno.ENOLCK}), outcome=outcome,
     )
     if fd is None:
-        raise UsageLockUnavailable(f"usage accounting lock unavailable: {path}",
-                                   reason=outcome.get("reason", "unknown"), error_number=outcome.get("errno"))
+        error = UsageLockUnavailable(f"usage accounting lock unavailable: {path}",
+                                     reason=outcome.get("reason", "unknown"), error_number=outcome.get("errno"))
+        error.rollback_confirmed = True  # The lock did not yield; a caller's post-COMMIT handoff can override this.
+        raise error
     try:
         yield lambda: refresh_exclusive_file_lock(path, fd)
     finally:

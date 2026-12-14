@@ -466,19 +466,18 @@ def test_a_scope_that_is_no_task_keeps_loose_gzip_bodies(tmp_path, scope):
     assert read_blob_ref(tmp_path, refs["redacted_projection_ref"]) == _request_view(0)
 
 
-def test_a_call_container_that_refuses_the_write_leaves_the_call_recorded(tmp_path, monkeypatch, caplog):
+def test_a_call_container_that_refuses_the_write_leaves_the_call_recorded(tmp_path, caplog):
     import contextlib
     import logging
     import sqlite3
 
-    from ouroboros import task_source_store as tss
+    from ouroboros import store, task_source_store as tss
     from ouroboros.llm_observability import persist_observed_call
 
     persist_call(tmp_path, task_id="task-busy", call_id="c0", call_type="llm_response",
                  payload={"message": {"content": "first"}})
     container = tss.call_container_path(tmp_path, "task-busy")
-    monkeypatch.setattr(tss, "_remaining_timeout", lambda _deadline: 0.2)  # the busy timeout, shortened
-    with contextlib.closing(sqlite3.connect(str(container), isolation_level=None)) as reader:
+    with store.acquisition_budget(0.2), contextlib.closing(sqlite3.connect(str(container), isolation_level=None)) as reader:
         reader.execute("BEGIN")
         reader.execute("SELECT COUNT(*) FROM source").fetchone()  # a reader holds the file past the timeout
         with caplog.at_level(logging.WARNING, logger="ouroboros.observability"):

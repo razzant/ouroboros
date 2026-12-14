@@ -13,10 +13,8 @@ immediate Stop before the body leaves no worker-authored terminal (custody settl
 takes the pooled path (the ``budget_pause`` frame parks the RUNNING row). The ``lane`` fixture's
 ``consume`` is the supervisor's consumer for those frames.
 
-Each attempt on a held store still spends its whole busy wait before it reports contention: 10 s on the
-current store (``store.STORE_WAIT_SEC``), 45 s on the money store (``USAGE_LOCK_TIMEOUT_SEC``: its reads and the
-one question's deciding read). What the lane does next does not depend on that length, so ``short_waits`` cuts both
-to ``SHORT_WAIT_SEC`` through their call-time seams (``store.acquisition_budget``, the money store's read bound and
+Prestart contention is probed without waiting; the outside owner waits off locks. ``short_waits`` also bounds
+other store acquisitions inside the fixture (``store.acquisition_budget``, the money store's read bound and
 the deciding read's deadline); production keeps its own.
 """
 
@@ -1448,79 +1446,52 @@ def test_stop_after_accepted_prestart_pause_still_wins_while_storage_is_busy(lan
 @pytest.mark.parametrize("money", ["funded", "spent"])
 @pytest.mark.parametrize("control", ["stop", "pause", "none"])
 def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkeypatch, control, money):
-    """SQLite waits inside a successful read: no exception reaches retry_presend.
+    """The real ledger read succeeds with no retry. Accept a control before delivering its decision to the gate.
 
-    A real control door lands while the money file is locked under the gate's one question. The read then succeeds
-    once, and the final preparation probe must still observe that accepted control: a funded turn never starts its
-    body, and at the spent budget on a paid route the accepted Pause keeps the input (``scheduled``, owner pause) and
-    the Stop ends it as a Stop, neither concluded as a spent budget; with no control the refusal stands.
+    The final preparation probe must observe the accepted control before either running the funded turn's body or
+    concluding the spent-budget refusal of a paid route. Pause keeps the input; Stop ends it as a Stop. Without a
+    control the real money decision stands. Other cases hold a database to test the separate contention rail.
     """
-    import threading
-    import time
+    from contextvars import Context
 
-    from ouroboros import _usage_wait, usage_admission
+    from ouroboros import usage_admission
     from ouroboros.gateway.task_pause import api_task_pause
     from ouroboros.gateway.tasks import api_task_cancel
     from ouroboros.task_results import load_task_result, write_task_result
-    from ouroboros.usage_ledger import USAGE_LOCK_TIMEOUT_SEC
     from tests._usage_store_testing import fresh_tariff_reads
 
     write_task_result(lane.root, "S", "requested", billing_group=BINDING, chat_id=7)
     usage_store.migrate_from_journal(lane.root)
+    monkeypatch.setenv("TOTAL_BUDGET", "5")
     if money == "spent":
         monkeypatch.setenv("OUROBOROS_MODEL", "openai/gpt-5.2")
         monkeypatch.setenv("USE_LOCAL_MAIN", "")
-        monkeypatch.setenv("TOTAL_BUDGET", "5")
         fresh_tariff_reads(monkeypatch)  # no catalog answers its tariff: unknown, so paid
         _spend(lane.root, 5.0)
-    # Leave time for the real HTTP consumer to accept the control inside SQLite's
-    # bounded acquisition, without converting this into the already-covered retry:
-    # the read keeps production's wait (``short_waits`` would end it first).
-    monkeypatch.setattr(_usage_wait, "ACQUISITION_SLICE_SEC", 2.0)
-    monkeypatch.setattr(usage_store, "USAGE_LOCK_TIMEOUT_SEC", USAGE_LOCK_TIMEOUT_SEC)
-    monkeypatch.setattr(usage_admission, "USAGE_LOCK_TIMEOUT_SEC", USAGE_LOCK_TIMEOUT_SEC)  # the deciding read's
     monkeypatch.setenv("OUROBOROS_DIRECT_TURN_STOP_WAIT_SEC", "0.01")
-    entered = threading.Event()
-    reads, answers, failures = [], [], []
-    question = usage_admission.needs_paid_admission
+    reader = "_deciding_read" if money == "spent" else "_limit_may_be_reached"
+    real_read = getattr(usage_admission, reader)
+    expected = {"": True} if money == "spent" else False
+    decisions = []
 
-    def read(*args, **kwargs):
-        reads.append("entered")
-        entered.set()
-        result = question(*args, **kwargs)
-        reads.append("returned")
-        return result
+    def read_then_control(*args, **kwargs):
+        decided = real_read(*args, **kwargs)
+        assert decided == expected and not decisions and not lane.body
+        decisions.append(decided)
+        # The read has released SQLite; the gate has not consumed its result. A server request
+        # does not inherit the waiting worker's no-wait guard or model ownership ContextVars.
+        if control == "stop":
+            answer = Context().run(_press, lane, "/api/tasks/{task_id}/cancel", api_task_cancel, "/api/tasks/S/cancel")
+            assert answer.status_code == 202 and answer.json()["cancel_state"] == "pending", answer.text
+        elif control == "pause":
+            answer = Context().run(_press, lane, "/api/tasks/{task_id}/pause", api_task_pause, "/api/tasks/S/pause",
+                                   {"request_id": "inside-read", "actor": "owner"})
+            assert answer.status_code in (200, 202) and answer.json()["fence_id"], answer.text
+        return decided
 
-    monkeypatch.setattr(usage_admission, "needs_paid_admission", read)
-    _hold(lane, lane.root / usage_store.STORE_REL)
-
-    def control_then_unlock():
-        try:
-            assert entered.wait(5)
-            time.sleep(0.03)
-            assert reads == ["entered"] and not lane.body
-            if control == "stop":
-                answers.append(_press(lane, "/api/tasks/{task_id}/cancel", api_task_cancel, "/api/tasks/S/cancel"))
-            elif control == "pause":
-                answers.append(_press(lane, "/api/tasks/{task_id}/pause", api_task_pause, "/api/tasks/S/pause",
-                                      {"request_id": "inside-read", "actor": "owner"}))
-            elif control == "deadline":
-                lane.task["deadline_at"] = "2000-01-01T00:00:00Z"
-            assert reads == ["entered"] and not lane.body
-        except BaseException as exc:
-            failures.append(exc)
-        finally:
-            _release(lane)
-
-    controller = threading.Thread(target=control_then_unlock)
-    controller.start()
-    try:
-        result = lane.run()
-    finally:
-        controller.join(5)
-    assert not controller.is_alive() and not failures, failures
-    assert all(answer.status_code in (200, 202) for answer in answers)
-    assert reads == ["entered", "returned"] and not lane.sleeps
+    monkeypatch.setattr(usage_admission, reader, read_then_control)
+    result = lane.run()
+    assert decisions == [expected] and not lane.sleeps
     assert len(lane.body) == int(control == "none" and money == "funded")
     notices = [event for event in lane.events if event.get("type") == "send_message" and event.get("task_id") == "S"]
     if control == "pause":
@@ -1532,10 +1503,6 @@ def test_control_inside_successful_strict_budget_read_prevents_body(lane, monkey
         # An immediate Stop before the body: the carrier returns no terminal of its own; custody settles it.
         assert result and lane.errors == [] and not lane.workers.PENDING and notices == []
         assert load_task_result(lane.root, "S")["status"] == "requested"
-    elif control == "deadline":
-        assert not result and not lane.workers.PENDING
-        assert lane.errors[0].before_task_start and lane.errors[0].control_reason == "deadline"
-        assert load_task_result(lane.root, "S")["status"] == "failed", "the carrier's exception terminal"
     elif money == "funded":
         assert result and lane.body == [lane.task] and not lane.errors
     else:  # no control: the spent budget's refusal, returned by the carrier with the notice once
