@@ -568,8 +568,7 @@ def test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_
             conn.executemany("INSERT INTO import_ledger (stream, name, base, size, state) VALUES ('chat', ?, ?, 1, 'done')",
                              [(f"chat_{index:06d}.jsonl", index) for index in range(20 * scale)])
         store.close_connections()
-        # Include SQLite's once-per-process FTS5 probe in both first looks. Match MaintenanceChild._run's
-        # zero wait: a timed open may need another busy_timeout statement if the clock ticks during connect.
+        # Include SQLite's once-per-process FTS5 probe in both first looks and match MaintenanceChild._run's zero wait.
         monkeypatch.setattr(dialogue_word_index, "_FTS5", None)
         with CostMeter(root) as meter, store.acquisition_budget(0):
             token = BOUNDARY.set("look")
