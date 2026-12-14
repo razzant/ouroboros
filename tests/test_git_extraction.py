@@ -144,8 +144,10 @@ def test_git_catalog_schema_bytes_and_handler_owners_are_stable():
     # One list of named tasks (#4536, #5166): wake_on in both aliases ends this wait on a selected task's letter or
     # terminal (an older senders is read as tasks). That description is the only change from 316562f9….
     # Both aliases explain skipped tests and describe conditional rollback of newer working files (#5180).
+    # #5459 updates only review_reference on the two aliases: a linked record is required, and an unsent
+    # start or the first Light reading may cost.
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "5338f03d3f4ca19072589f0b0e9fd94dfa110d6457f430436135422eabf559cd"
+        "e1d1b0a2eac82c476edc9607d508ae1ff7eb80f774f07d84028be8eee52f94b1"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
