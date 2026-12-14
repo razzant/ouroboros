@@ -73,6 +73,203 @@ def test_a_stranger_with_a_valid_invitation_starts_no_work_until_my_human_confir
     assert gone.value.code == "link_unknown", "a revoked link is never confirmed back"
 
 
+@pytest.mark.parametrize("channel_role", [None, "receiver", "opener"])
+def test_link_mutations_publish_only_the_committed_place_change(tmp_path, monkeypatch, channel_role):
+    from ouroboros import peer_channel, peer_link_store
+    from ouroboros.gateway import ws
+    from ouroboros.gateway.peer_letters_api import peer_owner_routes
+    from ouroboros.gateway.places_api import places_routes
+
+    pair = introduce(tmp_path, monkeypatch, confirm=False)
+    if channel_role:
+        peer_link_store.update_registry(pair.root_b, lambda doc: doc["links"][pair.link_id].update(
+            transport="channel", channel_role=channel_role))
+    assert not peer_channel.door_status(pair.root_b)["listening"]
+    assert not peer_channel.door_status(pair.root_b)["tls"]["listening"]
+    actual = []
+
+    def publish(frame):
+        row = peer_link_store.read_registry(pair.root_b)["links"][pair.link_id]
+        actual.append((frame, bool(row.get("code_confirmed_at")), bool(row.get("revoked_at"))))
+        return True
+
+    monkeypatch.setattr(ws, "broadcast_ws_sync", publish)
+    notice = {"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
+              "data": {"place_id": pair.place_b}}
+    with receiver_client(pair, monkeypatch, routes=peer_owner_routes() + places_routes()) as client:
+        def view():
+            response = client.get("/api/places")
+            assert response.status_code == 200
+            return next(row for row in response.json()["places"] if row["place_id"] == pair.place_b)
+
+        # Treat an already open client's place list as stale until the live hint asks it to reread.
+        assert view()["link"]["code_check"] == "pending"
+        assert not actual
+        url = f"/api/peer-links/{pair.link_id}"
+        assert client.post(f"{url}/confirm", json={"code": "123456"}).status_code == 400
+        assert not actual
+        assert client.post(f"{url}/confirm", json={}).status_code == 200
+        assert actual == [(notice, True, False)]
+        assert view()["link"]["code_check"] == "confirmed"
+        assert client.post(f"{url}/confirm", json={}).status_code == 200
+        assert client.post(f"{url}/revoke", json={"expect_pending": True}).status_code == 409
+        assert actual == [(notice, True, False)]
+        assert client.post(f"{url}/revoke", json={}).status_code == 200
+        assert actual == [(notice, True, False), (notice, True, True)]
+        revoked = view()
+        assert revoked["link"]["revoked_at"] and revoked["state"] == "paused"
+        assert client.post(f"{url}/revoke", json={}).status_code == 200
+        assert len(actual) == 2
+
+
+def test_revoked_link_still_invalidates_when_its_cleanup_fails(tmp_path, monkeypatch):
+    from ouroboros import peer_link_store, peer_links
+    from ouroboros.gateway import ws
+    from ouroboros.install_identity import acting_as
+
+    pair = introduce(tmp_path, monkeypatch)
+    actual = []
+    monkeypatch.setattr(ws, "broadcast_ws_sync", actual.append)
+
+    def failed_cleanup(*_):
+        raise OSError("simulated cleanup failure")
+
+    monkeypatch.setattr(peer_links, "_drop_link_files", failed_cleanup)
+    with acting_as(pair.root_b), pytest.raises(OSError, match="simulated cleanup failure"):
+        peer_links.revoke(pair.root_b, pair.link_id)
+    assert peer_link_store.read_registry(pair.root_b)["links"][pair.link_id]["revoked_at"]
+    assert actual == [{"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
+                       "data": {"place_id": pair.place_b}}]
+
+
+@pytest.mark.parametrize("channel_role", [None, "receiver", "opener"])
+def test_remote_unknown_reaches_serving_views_from_a_worker(tmp_path, monkeypatch, channel_role):
+    from types import SimpleNamespace
+
+    from httpx import Response
+
+    from ouroboros import peer_channel, peer_channel_queue, peer_link_store, peer_links, peer_ssh_manager
+    from ouroboros.gateway import ws
+    from ouroboros.gateway.places_api import places_routes
+    from ouroboros.gateways.claudexor import ClaudexorUnavailable
+    from ouroboros.gateways.peer import PeerGateway
+    from supervisor.events import EVENT_HANDLERS
+
+    pair = introduce(tmp_path, monkeypatch)
+    if channel_role:
+        peer_link_store.update_registry(pair.root_b, lambda doc: doc["links"][pair.link_id].update(
+            transport="channel", channel_role=channel_role))
+    actual, wakes, durable_at_emit = [], [], []
+
+    def enqueue(wake):
+        wakes.append(wake)
+        durable_at_emit.append(peer_link_store.read_registry(pair.root_b)["links"][pair.link_id]["remote_unknown_at"])
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("a place invalidation cannot wake delivery or reconcile SSH")
+
+    monkeypatch.setattr(ws, "broadcast_ws_sync", actual.append)
+    monkeypatch.setattr(peer_channel_queue, "_WORKER_WAKE_QUEUE", SimpleNamespace(put=enqueue))
+    monkeypatch.setattr(peer_channel_queue, "trigger_link_flush", unexpected)
+    monkeypatch.setattr(peer_channel_queue, "wake_for_task_control", unexpected)
+    # Registry-to-view publication must not depend on the holder manager, even if a link could have a holder.
+    monkeypatch.setattr(peer_ssh_manager, "notify_link_changed", lambda *_: None)
+    monkeypatch.setattr(peer_ssh_manager, "sync_all", unexpected)
+    monkeypatch.setattr(peer_ssh_manager, "sync_link", unexpected)
+    monkeypatch.setattr(peer_channel, "peer_http_client", lambda **_: SimpleNamespace(close=lambda: None))
+    with receiver_client(pair, monkeypatch, routes=places_routes()) as client, PeerGateway(
+            peer_links.outgoing_link(pair.place_b, drive_root=pair.root_b)) as gateway:
+        assert not client.get("/api/places").json()["places"][0]["link"]["remote_unknown_at"]
+        with monkeypatch.context() as worker:
+            worker.setenv("OUROBOROS_IN_WORKER", "1")
+            with pytest.raises(ClaudexorUnavailable):
+                gateway._raise_refusal(Response(401, json={"error": "not_authorized"}))
+            assert not wakes
+            for _ in range(2):
+                with pytest.raises(ClaudexorUnavailable) as error:
+                    gateway._raise_refusal(Response(401, json={"refusal_code": "link_unknown"}))
+                assert error.value.refusal_code == "link_unknown"
+            assert not actual, "the worker cannot publish to the server's browser sockets"
+
+        assert len(wakes) == 1 and len(durable_at_emit) == 1 and durable_at_emit[0]
+        dispatch = EVENT_HANDLERS[wakes[0]["type"]]
+        dispatch(wakes[0], SimpleNamespace(DRIVE_ROOT=pair.root_a))
+        assert not actual, "another profile's hint is not broadcast here"
+        dispatch(wakes[0], SimpleNamespace(DRIVE_ROOT=pair.root_b))
+        assert actual == [{"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
+                           "data": {"place_id": pair.place_b}}]
+        view = client.get("/api/places").json()["places"][0]
+        assert view["link"]["remote_unknown_at"] == durable_at_emit[0]
+
+
+def test_disconnect_invalidates_the_linked_place_after_removal(tmp_path, monkeypatch):
+    from ouroboros import places
+    from ouroboros.gateway import ws
+    from ouroboros.gateway.places_api import places_routes
+
+    pair = introduce(tmp_path, monkeypatch)
+    actual = []
+
+    def broadcast(frame):
+        assert pair.place_b not in places.place_records(pair.root_b).places
+        actual.append(frame)
+
+    monkeypatch.setattr(ws, "broadcast_ws_sync", broadcast)
+    with receiver_client(pair, monkeypatch, routes=places_routes()) as client:
+        assert client.get("/api/places").json()["places"][0]["place_id"] == pair.place_b
+        url = f"/api/places/{pair.place_b}"
+        assert client.delete(url).status_code == 200
+        assert client.delete(url).status_code == 400
+        assert client.get("/api/places").json()["places"] == []
+        assert actual == [{"type": "extension_lifecycle", "skill": "ouroboros", "action": "place_changed",
+                           "data": {"place_id": pair.place_b}}]
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_owner_places_projects_link_cards_and_permissions_from_one_registry_read(tmp_path, monkeypatch, unreadable):
+    from ouroboros import peer_link_store, places
+    from ouroboros.gateway.places_api import places_routes
+    from ouroboros.install_identity import acting_as
+
+    pair = introduce(tmp_path, monkeypatch)
+    ids = [pair.place_b]
+    with acting_as(pair.root_b):
+        for n in range(3):
+            link_id = f"fixture-peer-{n}"
+            place = places.connect_place(pair.root_b, connector="ouroboros", provider="ouroboros",
+                                         conversation_id=link_id, account_id=f"fixture-peer-install-{n}", state="paused")
+            row = {"place_id": place.place_id, "peer_install_id": f"fixture-peer-install-{n}",
+                   "code_confirmed_at": "confirmed"}
+            peer_link_store.update_registry(pair.root_b, lambda doc: doc["links"].__setitem__(link_id, row))
+            ids.append(place.place_id)
+    reads = []
+    original = peer_link_store.read_registry
+
+    def read(root):
+        reads.append(root)
+        if unreadable:
+            raise peer_link_store.PeerLinkError("peer_links_unreadable", status=503)
+        return original(root)
+
+    monkeypatch.setattr(peer_link_store, "read_registry", read)
+    with receiver_client(pair, monkeypatch, routes=places_routes()) as client:
+        response = client.get("/api/places")
+    assert response.status_code == 200
+    assert reads == [pair.root_b]
+    view = {row["place_id"]: row for row in response.json()["places"]}
+    for pos, place_id in enumerate(ids):
+        row = view[place_id]
+        if unreadable:
+            assert row["link"] is None
+            assert row["peer_effective"] == {"messages": None, "assignments": None, "reason": "unknown"}
+        else:
+            link = row["link"]
+            assert link["link_id"] == (pair.link_id if pos == 0 else f"fixture-peer-{pos - 1}")
+            assert link["code_check"] == "confirmed"
+            assert row["peer_effective"]["messages"] is (pos == 0)
+            assert "inbound_key_sha256" not in link
+
+
 def test_configure_presence_lists_and_inspects_my_humans_facts_of_a_link(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

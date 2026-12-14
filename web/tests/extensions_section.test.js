@@ -7,10 +7,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createExtensions, extensionsPageOf, installedAnswer, mcpServersAnswer } from '../modules/extensions.js';
+import { apiClient } from '../modules/api_client.js';
 import { refreshStatus } from '../modules/mcp_settings.js';
 import { initSettings } from '../modules/settings.js';
 import { homeAnswers, searchEntries, searchSettings } from '../modules/settings_home.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
+import { bindSecretReveal } from '../modules/settings_secrets.js';
 import { HOME_ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { canLeavePage, capturePagePlace, createPageNavigation } from '../modules/page_navigation.js';
 import { settle, world } from './helpers/settings_dom.js';
@@ -623,3 +625,65 @@ for (const wide of [false, true]) {
         assert.equal(w.env.document.activeElement === doorRow, true);
     });
 }
+
+// Native away (read_ahead.js, `ouro-peer-visibility`): the desktop app shows another installation in this window.
+// Both secret-holding pages put their reveals away on that word, as each does when the page itself is left.
+test('native away puts the revealed secrets of Extensions and Settings away, a pending reveal with them', async (t) => {
+    const w = sectionWorld(t);
+    const doc = w.env.document;
+    const away = () => w.env.window.dispatchEvent(new CustomEvent('ouro-peer-visibility', { detail: { away: true } }));
+
+    // One typed reveal in each page, bound the way each page binds its own (settings_secrets.js).
+    const revealIn = (page, id, options = { saved: () => false }) => {
+        const row = doc.createElement('div');
+        row.className = 'secret-input-row';
+        const input = doc.createElement('input');
+        input.id = id;
+        input.value = `sk-${id}`;
+        const button = doc.createElement('button');
+        row.append(input, button);
+        page.appendChild(row);
+        bindSecretReveal(input, button, options);
+        // The fixture's dataset is not its attributes (dashboard_dom_fixture.js), so mark the input for the
+        // shared reset sweep the way the binder's own attribute would in a browser.
+        input.setAttribute('data-secret-reveal', '1');
+        return { input, button, preview: input.nextElementSibling };
+    };
+    const ext = revealIn(w.section.page, 'ext-away-secret');
+    const home = revealIn(w.settings.page, 'settings-away-secret');
+    await ext.button.fire('click');
+    await home.button.fire('click');
+    assert.equal(ext.preview.hidden, false);
+    assert.equal(ext.preview.textContent, 'sk-ext-away-secret');
+    assert.equal(home.preview.hidden, false);
+
+    away();
+    assert.equal(ext.preview.textContent, '', 'Extensions\' shown value left with the owner');
+    assert.equal(ext.preview.hidden, true);
+    assert.equal(ext.input.hidden, false);
+    assert.equal(home.preview.hidden, true, 'Settings keeps the same word');
+
+    // A pending saved read is put away with the rest: its generation is bumped, so its late answer cannot disclose.
+    let answer;
+    t.mock.method(apiClient, 'revealSettingsSecret', () => new Promise((done) => { answer = done; }));
+    const saved = revealIn(w.section.page, 'ext-away-saved', { saved: () => true, savedSelector: () => ({ key: 'EXT_AWAY_KEY' }) });
+    const pending = saved.button.fire('click');
+    assert.equal(saved.button.getAttribute('aria-busy'), 'true');
+    away();
+    assert.equal(saved.button.getAttribute('aria-busy'), null, 'the reset ends the busy state too');
+    answer({ value: 'sk-ext-away-saved' });
+    await pending;
+    assert.equal(saved.preview.textContent, '', 'a late saved answer cannot restore disclosure');
+    assert.equal(saved.input.hidden, false);
+
+    // Teardown pairs the listener (destroy): after the section ends, the same word leaves a later reveal alone,
+    // while the still-mounted Settings page keeps it.
+    w.section.destroy();
+    await ext.button.fire('click');
+    await home.button.fire('click');
+    assert.equal(ext.preview.hidden, false, 'the reveal opens again');
+    assert.equal(home.preview.hidden, false);
+    away();
+    assert.equal(ext.preview.hidden, false, 'the ended section no longer listens');
+    assert.equal(home.preview.hidden, true, 'the still-mounted Settings page does');
+});

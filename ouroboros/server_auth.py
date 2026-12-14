@@ -381,11 +381,85 @@ def _builtin_web_dir(served_ui: ServedUI | None) -> pathlib.Path:
 # Every sign-out (GET or POST /auth/logout) and every ended or refused session reaches the builtin form before the
 # interface can run again: it takes this browser's saved conversation text, every key of web/modules/chat_preview.js
 # PREVIEW_FAMILY (its record PREVIEW_KEY first, as that module's own eraser does), and nothing else the browser keeps.
-# A selected interface's own sign-in page owns its storage.
-_END_OF_SESSION_SCRIPT = ('try{var s=localStorage,k=[],i;s.removeItem("ouroboros.chat-preview.v1");'
-                          'for(i=s.length;i--;)k.push(s.key(i));'
-                          'for(i=k.length;i--;)if(String(k[i]).indexOf("ouroboros.chat-preview.")===0)s.removeItem(k[i])}'
-                          'catch(e){}')
+# A selected interface's own sign-in page owns its storage. Only when the page it returns to was opened by another
+# Ouroboros of the owner's (`next` carries `_ouro_visit`) does the form replace its history entry after JSON success.
+# A same-tab handoff from the SPA or selected form carries the proven Back distance, never a destination on another
+# origin (web/modules/peer_door.js and docs/examples/client_views/auth/login.js). While native Home hides the form,
+# hold the successful same-origin navigation in this document. Do not repeat the POST or store the password.
+_END_OF_SESSION_SCRIPT = """
+(() => {
+    try {
+        const storage = localStorage;
+        storage.removeItem('ouroboros.chat-preview.v1');
+        const keys = Array.from({length: storage.length}, (_, index) => storage.key(index));
+        for (const key of keys) if (key?.startsWith('ouroboros.chat-preview.')) storage.removeItem(key);
+    } catch {}
+    const form = document.querySelector('form.gate');
+    const next = form.elements.next.value;
+    const wanted = new URL(next, location.origin);
+    const link = wanted.searchParams.get('_ouro_visit');
+    if (!link) return;
+    const guest = wanted.searchParams.get('_ouro_guest') === '1';
+    const key = 'ouroboros.peer-sign-in';
+    let handoff;
+    try { handoff = JSON.parse(sessionStorage.getItem(key)); } catch {}
+    const resumed = handoff?.link === link && handoff.next === next && handoff.signedIn !== true
+        && Number.isSafeInteger(handoff.back) && handoff.back >= 0;
+    const index = window.navigation?.currentEntry?.index;
+    const back = resumed ? handoff.back : (!document.referrer && history.length > 1 && (index ?? 0) === 0 ? 1 : 0);
+    if (!guest && !resumed && document.referrer.startsWith(location.origin + '/')) return;
+
+    let away = false, destination = null;
+    const arrive = () => {
+        if (away || !destination) return;
+        const target = destination;
+        destination = null;
+        const next = target.pathname + target.search + target.hash;
+        try { sessionStorage.setItem(key, JSON.stringify({link, next, back, signedIn: true})); } catch {}
+        location.replace(target.href);
+    };
+    if (guest) window.addEventListener('ouro-peer-visibility', ({detail}) => {
+        if (typeof detail?.away !== 'boolean') return;
+        away = detail.away;
+        arrive();
+    });
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const password = form.elements.password, button = form.querySelector('button');
+        if (button.disabled) return;
+        button.disabled = true;
+        let message = 'Sign-in did not go through. Try again.';
+        try {
+            const response = await fetch('/auth/login', {method: 'POST', mode: 'same-origin', redirect: 'error',
+                headers: {'Content-Type': 'application/json'}, body: JSON.stringify({password: password.value, next})});
+            const receipt = await response.json();
+            if (response.ok && receipt.ok === true && typeof receipt.next === 'string') {
+                const target = new URL(receipt.next, location.origin);
+                if (target.origin === location.origin) {
+                    password.value = '';
+                    destination = target;
+                    arrive();
+                    return;
+                }
+            }
+            if (response.status === 401) {
+                password.value = '';
+                password.focus();
+                message = receipt.error || message;
+            }
+        } catch {}
+        let error = form.querySelector('.gate-error');
+        if (!error) {
+            error = document.createElement('p');
+            error.className = 'gate-error';
+            error.setAttribute('role', 'alert');
+            form.append(error);
+        }
+        error.textContent = message;
+        button.disabled = false;
+    });
+})();
+"""
 
 
 def _login_page(next_url: str, error: str = "", web_dir: pathlib.Path | None = None, head: str = "") -> str:

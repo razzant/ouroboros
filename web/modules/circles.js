@@ -16,7 +16,7 @@ import { bindPageHeader, renderPageHeader } from './page_header.js';
 import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { tr, fmt } from './i18n.js';
 import { chipHtml, relativeAge, skillIconHtml } from './skill_presentation.js';
-import { PLACES_CHANGED_EVENT, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
+import { PLACES_CHANGED_EVENT, announcePlacesChange, connectorKey, createCircle, deleteCircle, failureText, isOwnerBotPair, readPlaceConnector, readPlaces, updateCircle } from './consciousness_api.js';
 import { noKindChecked, placeInstance, placeModelWord, placeService, placeStateWord, placeTitle, sameWords, writtenByWord } from './consciousness_words.js';
 import { getContributions, isPlaceChange } from './contributions.js';
 import { bindModelChoosers, modelChooserHtml, updateModelChooser } from './model_chooser.js';
@@ -275,7 +275,7 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     // The owner's own Ouroboroses: a block of their own above the circles (own_ouroboroses.js); their places are its.
     // Its conversation opens where every place's does, in the place sheet, at its room when it has one: the one its
     // arrivals list, else the one the host names as where this side wrote first (`peerRoom`; a message sent is no arrival).
-    const introduced = (placeId) => { own.reveal(placeId); void refresh(); };
+    const introduced = (placeId) => { own.reveal(placeId); announcePlacesChange({ placeId }); };
     const own = createOwnOuroboroses(body, { places: () => view?.places || [], paint, refresh,
         openIntro: ({ returnFocus, again }) => openIntroduction({ returnFocus, name: again?.label || '', onChanged: introduced, refresh }),
         openCodeCheck: (place, options) => openCodeCheck(place, { ...options, onChanged: introduced, refresh }),
@@ -627,10 +627,12 @@ export function initCircles({ ws, state, showPage, openSettings, read = readPlac
     };
     const onVisibility = () => { if (behind && shown()) void refresh(); };
     // Another surface asks for this page ({}), or one circle ({circle}) in its edit state ({edit}): the place sheet's
-    // "Edit in circle ›". That circle opens (the open one closes) and the page scrolls to it.
+    // "Edit in circle ›". That circle opens (the open one closes) and the page scrolls to it. A face beside Main without
+    // an address asks for its Ouroboros ({place}): its row opens with its conversation (peer_faces.js).
     const onOpen = async (event) => {
-        const { circle = '', edit = false } = event?.detail || {};
+        const { circle = '', edit = false, place = '' } = event?.detail || {};
         if (!await showPage?.('circles')) return;
+        if (place) { await own.talk(place); return; }
         if (!circle) return;
         ui.open = circle; ui.opened = true;
         if (edit) { ui.editing = circle; void readSuggestions(); }

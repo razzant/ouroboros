@@ -32,6 +32,7 @@ import { extensionsPageOf, settingsPageFor } from './settings_pages.js';
 import { createSectionLevels, isVisible as visible } from './section_levels.js';
 import { HAND_WRITTEN, HOME_ROWS } from './settings_rows.js';
 import { resetSecretReveals } from './settings_secrets.js';
+import { PEER_VISIBILITY_EVENT } from './read_ahead.js';
 // The page modules: each registers its family when it is imported (settings_pages.js).
 import './settings_ui.js';
 import './settings_accounts.js';
@@ -444,6 +445,8 @@ export function initSettings(ctx = {}) {
     shell.addEventListener('scroll', onScroll, { capture: true, passive: true });
     window.addEventListener('ouro:page-shown', onPageShown);
     document.addEventListener('visibilitychange', onVisible);
+    const onPeerVisibility = ({ detail }) => { if (detail?.away === true) resetSecretReveals(page); };
+    window.addEventListener(PEER_VISIBILITY_EVENT, onPeerVisibility);
     // Leaving Settings puts every revealed secret away again.
     setBeforePageLeave?.(({ from }) => {
         if (from === 'settings') resetSecretReveals(page);
@@ -464,6 +467,7 @@ export function initSettings(ctx = {}) {
         sectionLevels.destroy();
         liveLevels.forEach((level) => level.off());
         window.removeEventListener('ouro:page-shown', onPageShown);
+        window.removeEventListener(PEER_VISIBILITY_EVENT, onPeerVisibility);
         document.removeEventListener('visibilitychange', onVisible);
         home.dispose();
     });

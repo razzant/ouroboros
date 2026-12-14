@@ -176,6 +176,15 @@ test('Escape closes the top layer unless something inside took the key or a nati
     w.layers.destroy();
 });
 
+test('the layer entry keeps the state it stands on and counts the layer entries there (a page a face opened, peer_door.js)', async () => {
+    const w = world();
+    w.win.history.state = { ouroPeerArrival: 'link-1', ouroLayers: 1 };  // a reload left one behind
+    w.layers.push({ id: 'drawer', el: w.sidebar, onClose: () => w.layers.remove('drawer') });
+    await tick();
+    assert.deepEqual(w.win.history.calls, [['push', { ouroPeerArrival: 'link-1', ouroLayers: 2 }, '']]);
+    w.layers.destroy();
+});
+
 test('one same-URL history entry while any layer is open; popstate pops one; a programmatic close consumes it', async () => {
     const w = world();
     const closed = [];

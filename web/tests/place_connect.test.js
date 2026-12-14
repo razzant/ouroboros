@@ -189,6 +189,30 @@ test('an unreadable Places response is an error; a known empty projection is emp
     assert.deepEqual((await readPlaces()).places, []);
 });
 
+test('only the explicit roster read opts out of letter history and accepts an older core response', async (t) => {
+    const { routes, calls } = setup(t);
+    const peer = { place_id: 'velm', connector: 'ouroboros', label: 'Velm',
+        link: { link_id: 'link-velm', code_check: 'confirmed' } };
+    const oldCore = { places: [{ ...peer, peer_work: { task_id: 'letter-1' }, peer_room: null }], connectors: [] };
+    const litePath = '/api/places?peer_history=0';
+    const answer = (data) => (_url, init) => {
+        assert.equal(init.cache, 'no-store');
+        return { ok: true, json: async () => data };
+    };
+    routes.set('/api/places', answer(oldCore));
+    routes.set(litePath, answer(oldCore));
+    const full = await readPlaces();
+    const options = { peerHistory: false };
+    assert.equal(full.places[0].peerWork.taskId, 'letter-1');
+    assert.deepEqual(await readPlaces({}, options), full, 'older cores can ignore the query');
+
+    routes.set(litePath, answer({ places: [peer], connectors: [] }));
+    const roster = await readPlaces({}, options);
+    assert.deepEqual(roster.places[0].link, full.places[0].link);
+    assert.equal(roster.places[0].peerWork, null);
+    assert.deepEqual(calls, ['/api/places', litePath, litePath]);
+});
+
 test('a failed status body never looks like an absent chooser, while an empty status object may omit it', async (t) => {
     const { routes } = setup(t);
     for (const data of [null, [], { error: 'not JSON' }, { ok: false, error: 'offline' }]) {

@@ -18,8 +18,8 @@
  * History: while at least one layer is open there is exactly one same-URL history entry (`pushState`), so Back
  * closes a layer before it leaves the app; `popstate` pops one layer; closing the last layer programmatically
  * consumes that entry (`history.back()`) and the popstate it causes is swallowed. The entry is reconciled once per
- * microtask, so "close the drawer, open the Project" never leaves a stray entry (the b2 mockup's finding). No URL is ever
- * written: the desktop shell and the Telegram mini app have no address bar.
+ * microtask, so "close the drawer, open the Project" never leaves a stray entry (the b2 mockup's finding). Layers do
+ * not change the address; only boot markers and the cache-refresh URL may update the current entry in place.
  *
  * Inert: a modal layer makes the rest of the shell inert (siblings along its ancestor path inside the shell's
  * container, never `<body>`'s other children, where dialogs, menus and toasts opened over the layer live; what the page
@@ -36,20 +36,28 @@
  * needs it (an opener inside the room it releases). A later commit supersedes a pending one. `push` and `remove`
  * outside a batch are a batch of their own with nothing to wait for. */
 
-const LAYER_STATE = { ouroLayers: 1 };
+// The layer entry keeps the state of the entry it stands on (a page a face opened keeps its arrival's mark, peer_door.js)
+// and counts the layer entries standing there: a reload on one leaves it behind, and the next layer stands above it.
+export const historyLayerDepth = (state) => (Number.isInteger(state?.ouroLayers) && state.ouroLayers > 0 ? state.ouroLayers : 0);
+const layerState = (state) => ({ ...(state && typeof state === 'object' ? state : {}), ouroLayers: historyLayerDepth(state) + 1 });
 
 // The shell's one stack (app.js makes it with `shell: true`), for an overlay opened from any door without being handed it.
 let shellStack = null;
 export const shellLayers = () => shellStack;
 
-/** Consume boot-only reload hints without changing the current layer's history state or any page address. */
+/** Update this entry in place, keeping its state by default. False if the view cannot write history. */
+export function replaceHistoryEntry(win, url, state = win.history?.state) {
+    try { win.history.replaceState(state, '', url); return true; } catch { return false; }
+}
+
+/** Consume boot-only reload hints without changing the current entry's state or its other address parts. */
 export function clearReloadParams(win = globalThis.window) {
     try {
         const url = new URL(win.location.href);
         if (!url.searchParams.has('_ouro_reason') && !url.searchParams.has('_ouro_refresh')) return;
         url.searchParams.delete('_ouro_reason');
         url.searchParams.delete('_ouro_refresh');
-        win.history.replaceState(win.history.state, '', url);
+        replaceHistoryEntry(win, url);
     } catch {}
 }
 
@@ -120,7 +128,7 @@ export function createLayerStack({ win = globalThis.window, doc = globalThis.doc
             if (hist.skip) return; // finish consuming the old sentinel before arming a newly opened layer
             try {
                 if (stack.length && !hist.armed) {
-                    history.pushState(LAYER_STATE, '');
+                    history.pushState(layerState(history.state), '');
                     hist.armed = true;
                 } else if (!stack.length && hist.armed) {
                     hist.armed = false;

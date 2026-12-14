@@ -360,7 +360,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
                 assert "url" not in kwargs and "Ouroboros stopped" in kwargs["html"]
                 assert callable(kwargs["js_api"].open_logs_folder) and callable(kwargs["js_api"].panic_stop)
             elif gesture == "browser_restart":
-                assert kwargs["url"] == "http://127.0.0.1:8125"
+                assert kwargs["url"] == "http://127.0.0.1:8125/?_ouro_desktop=1"
                 # Examine the real bridge resolver; don't start a download or write a file.
                 resolver, = (cell.cell_contents for cell in kwargs["js_api"].download_file_to_downloads.__closure__
                              if getattr(cell.cell_contents, "__name__", None) == "_resolve_bridge_file_url")
@@ -369,7 +369,11 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
                     resolver("http://127.0.0.1:8124/api/files/download")
             else:
                 assert (window, gesture) == ("setup", "close"), "no bare main page after dismissing the notice"
-                assert kwargs["url"] == "http://127.0.0.1:8124"
+                assert kwargs["url"] == "http://127.0.0.1:8124/?_ouro_desktop=1"
+            if "url" in kwargs:
+                api = kwargs["js_api"]
+                assert callable(api.open_peer_ui) and callable(api.panic_stop)
+                assert api._background is owners[0] and owners[0].open_external is launcher._open_browser_detached
             if gesture in {"browser_restart", "fused_quit_published"}:
                 return SimpleNamespace(**kwargs, events=SimpleNamespace(**{
                     name: _WindowEvent() for name in ("before_show", "shown", "closed")

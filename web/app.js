@@ -24,8 +24,10 @@ import { startVoice } from './modules/voice_controls.js';
 import { projectRoomOptions, startConversations } from './modules/conversation_controls.js';
 import { createNotificationActivation, getNotifier } from './modules/notifications.js';
 import { showToast } from './modules/toast.js';
-import { captureObserverMode, noteReadAhead, onReadAheadChange, ownerReads, readAheadFor, unreadCount } from './modules/read_ahead.js';
+import { captureObserverMode, noteReadAhead, onReadAheadChange, ownerReads, peerAway, readAheadFor, unreadCount } from './modules/read_ahead.js';
+import { mountPeerFaces } from './modules/peer_faces.js';
 import { openNewProjectDialog, openProjectRowMenu, repositionProjectRowMenu } from './modules/project_create.js';
+import { dismissVisitOverlays, visitOverlaysHoldWork } from './modules/ui_interactions.js';
 
 import { initLogs } from './modules/logs.js';
 import { initEvolution } from './modules/evolution.js';
@@ -79,7 +81,6 @@ const state = {
     activePage: 'chat',
     settingsPath: '',
     dashboardActiveSubtab: 'activity',  // the Dashboard's first page until one is chosen (dashboard.js DASHBOARD_TABS)
-    beforePageLeave: null,
     // Project-thread isolation SSOT for the live WS fan-out. Initialized to an
     // empty Set (never undefined) so chat.js::isMyThread is deterministic before
     // the first /api/state response; populated by renderProjectsNav.
@@ -279,6 +280,7 @@ function updateUnreadBadge() {
     const btn = document.querySelector('[data-nav-page="chat"]');
     let badge = btn?.querySelector('.unread-badge');
     const count = mainOnScreen() ? 0 : mainUnreadCount();
+    btn?.toggleAttribute('data-main-unread', count > 0);
     if (count > 0) {
         if (!badge) {
             badge = document.createElement('span');
@@ -366,7 +368,7 @@ function seedMainCursor() {
 let mainPaintRequest = null;
 async function acknowledgeMainAfterPaint() {
     const revision = state.mainVisibleRevision;
-    if (document.hidden || document.hasFocus?.() === false || !mainOnScreen() || mainChat?.archiveOpen?.()
+    if (!ownerReads() || document.hidden || document.hasFocus?.() === false || !mainOnScreen() || mainChat?.archiveOpen?.()
         || !mainChat?.refreshHistory || !Number.isSafeInteger(revision)) return;
     if (!Number.isSafeInteger(state.mainSeenRevision)) return seedMainCursor();
     if (revision <= state.mainSeenRevision) return;
@@ -630,6 +632,7 @@ if (navDrawerClose) {
 // While a Project panel paints, Main defers first hydration (bounded in chat.js).
 let projectPanelOpeningSince = 0;
 let mainChat;
+const roomInstances = () => [mainChat, ...projectInstances.values()];
 let evolution = null;  // Dashboard → Evolution, which takes every sequenced snapshot too (its campaign controls)
 const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generation, carried) => {
     data = data && typeof data === 'object' ? data : {};
@@ -649,7 +652,9 @@ const stateSnapshots = createStateSnapshotSequencer((data, requestedAt, generati
     forgetProjectPreviews(carried.filter(p => p?.lifecycle === 'deleting').map(p => p.id), registryScope());
     renderProjectsNav(data.projects || lastProjectRows, chatIds, projectActivityIndex,
         Array.isArray(data.projects) ? generation : 0);
-    if (data.task_bindings) applyTaskBindings(data.task_bindings);  // null: unchanged, never filled here
+    // Main draws a bound task as its Project portal from this same snapshot (`hydrateOpenChatsFromState` below);
+    // legacy readers need the truthy global gate. Null leaves the last bindings unchanged.
+    if (data.task_bindings) window.__ouroTaskBindings = data.task_bindings;
     hydrateOpenChatsFromState(data, requestedAt, generation);
     evolution?.hydrateStateSnapshot(data);
     projectHeader?.update(data);
@@ -682,12 +687,7 @@ const ctx = {
     },
 };
 
-// Notifications: ONE notifier and ONE subscription per client. Rooms are
-// destroyed as the owner navigates (closing a Project panel destroys its chat
-// instance), so the subscription cannot live inside a room — it would go silent
-// in exactly the case notifications exist for. app.js owns only the click
-// destination, the in-app fallback surface and which chats are the owner's;
-// every rule lives in modules/notifications.js.
+// Subscribe once on the shell socket: a room can be destroyed on navigation, but live notifications must still arrive.
 getNotifier().attach({
     ws,
     ownerVisibleChat: (chatId) => chatId === 1 || state.projectChatIds.has(chatId),
@@ -702,22 +702,19 @@ getNotifier().configure({
         },
         // A notification leads to what arrived (DESIGN "History edges"): it outranks the place a room was left at.
         openProject: (project, options) => {
-            closeNotificationReaders();
+            closeRoomReaders();
             return openProjectPanel(project, { ...options, latest: true });
         },
         unavailable: () => showToast('This notification’s destination is unavailable.'),
         openMain: async () => {
-            closeNotificationReaders();
+            closeRoomReaders();
             if (await showPage('chat')) enterMain('notification');
         },
     }),
 });
 
-function closeNotificationReaders() {
-    // A resolved notification leads to its message, with no document over it.
-    mainChat?.closeTransient?.();
-    for (const inst of projectInstances.values()) inst.closeTransient?.();
-}
+// A notification or warm re-entry must uncover the destination, even on a return to the same page.
+function closeRoomReaders() { roomInstances().forEach(room => room?.closeTransient?.()); }
 
 mainChat = initChat({ ...ctx, ws: roomSocket(ws) });
 // The start's opening ends at the reader's own first move in Main's feed or its ↓: a key, wheel, touch or press (DESIGN "Unread").
@@ -745,7 +742,7 @@ reportFoundHolds(getHolds(), (payload) => apiClient.reportUiHolds(payload));
 
 // Every room is offered the snapshot; a room away takes none and reads the state again on its return (chat.js).
 function hydrateOpenChatsFromState(data, snapshotRequestedAt) {
-    for (const room of [mainChat, ...projectInstances.values()]) room?.hydrateStateSnapshot?.(data, snapshotRequestedAt);
+    for (const room of roomInstances()) room?.hydrateStateSnapshot?.(data, snapshotRequestedAt);
 }
 
 // Project panels use registered chat_ids from /api/state. One navigation state owns page,
@@ -772,7 +769,8 @@ function syncMainLifetime(how = 'return') {
         enterMain(how, false);
     }
 }
-document.addEventListener('visibilitychange', () => {
+function onWindowVisibility() {
+    if (peerAway()) return;
     syncMainLifetime('window');
     if (document.hidden) return;
     // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden.
@@ -782,7 +780,8 @@ document.addEventListener('visibilitychange', () => {
     rooms.forgetShownSelections([mainChat], { keepCovered: true });
     // Hidden, the page reads no state; shown again it reads once.
     refreshProjectsNav(true);
-});
+}
+document.addEventListener('visibilitychange', onWindowVisibility);
 
 let projectNavigationGeneration = 0;
 function closeProjectPanel({ sync = true, reveal = false } = {}) {
@@ -1395,18 +1394,19 @@ async function setProjectPin(project, pinned) {
     }
 }
 
+let newProjectRefresh; // A parked dialog keeps its creation callback when reopened.
 document.getElementById('nav-projects-add')?.addEventListener('click', async (event) => {
     event.stopPropagation();
-    const project = await openNewProjectDialog({
-        apiClient,
-        onCreated: () => { knownProjectsJson = ''; refreshProjectsNav(); },
-    });
-    if (project?.id) {
-        // Fan-out learns the new thread immediately; then open its room.
-        if (Number(project.chat_id)) state.projectChatIds.add(Number(project.chat_id));
-        await refreshProjectsNav();
-        openProjectPanel(project);
-    }
+    const navigation = projectNavigationGeneration;
+    const project = await openNewProjectDialog({ apiClient, onCreated: (created) => {
+        // Fan-out learns the accepted thread even if this showing no longer owns a landing.
+        if (Number(created?.chat_id)) state.projectChatIds.add(Number(created.chat_id));
+        knownProjectsJson = '';
+        newProjectRefresh = refreshProjectsNav();
+    } });
+    if (!project?.id) return;
+    await newProjectRefresh;
+    if (!peerAway() && navigation === projectNavigationGeneration) void openProjectPanel(project);
 });
 
 // Callers that must observe a read taken AFTER their own change (or after a
@@ -1416,15 +1416,6 @@ document.getElementById('nav-projects-add')?.addEventListener('click', async (ev
 async function refreshProjectsNav(force = true) {
     const request = await stateSnapshots.gate(force);
     if (request) await readStateSnapshot(stateSnapshots, request);
-}
-
-// A task bound to a project is ALREADY a project task. Main's chat instance owns
-// what that means for its card (the card becomes the work's portal: chip, latest
-// line, meta, its controls and the Project reference footer); it reads the same
-// /api/state snapshot through hydrateStateSnapshot. The global stays for readers
-// that only need the truthy gate.
-function applyTaskBindings(bindings) {
-    window.__ouroTaskBindings = bindings || {};
 }
 
 window.addEventListener('ouro:project-created', async (event) => {
@@ -1528,10 +1519,10 @@ ws.on('projects_changed', (msg) => {
     refreshProjectsNav();
     projectsNav.refresh();
 });
-// The page's state read, only while the page is shown: every 3 s while a room is on screen (Main or a Project), every
-// 20 s on any other page; none while hidden, and once when shown again (the visibilitychange listener above).
-setInterval(function pollShownRoomState() { if (state.activePage === 'chat' && !document.hidden) refreshProjectsNav(false); }, 3000);
-setInterval(() => { if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(false); }, 20000);
+// While shown: poll rooms every 3 s, other pages every 20 s, and refresh once on return (onWindowVisibility).
+// Native hiding need not change document visibility, so it also needs the peer-away guard.
+setInterval(function pollShownRoomState() { if (state.activePage === 'chat' && !document.hidden && !peerAway()) refreshProjectsNav(false); }, 3000);
+setInterval(() => { if (!document.hidden && !peerAway() && state.activePage !== 'chat') refreshProjectsNav(false); }, 20000);
 settingsControls = initSettings({ ...ctx, layers });
 dashboardControls = initDashboard({ ...ctx, layers, places: restorePlaces });
 logsControls = initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs'), setControls: dashboardControls.setControls });
@@ -1545,6 +1536,19 @@ const disposeStorage = initStorage({ ...ctx, mount: document.getElementById('das
 skillsControls = initSkills({ ...ctx, layers });
 initWidgets(ctx);
 initCircles(ctx);
+const visitingRooms = () => [...roomInstances(), ...rooms.retiring.values()];
+const disposePeerFaces = mountPeerFaces({ ws, head: primarySidebar?.querySelector('.sidebar-head'),
+    unsent: () => visitingRooms().some(room => room?.hasPendingWork?.()),
+    guestEdits: () => visitOverlaysHoldWork() || visitingRooms().some(room => room?.composer?.hasVolatileDraft?.()),
+    editorDirty: () => state.filesState?.editorDirty, onVisibility: ({ away, main }) => {
+        if (main) {
+            projectNavigationGeneration += 1;
+            dismissVisitOverlays();
+            closeRoomReaders();
+            for (const room of roomInstances()) room?.search.close();
+            void showPage('chat', { map: true, current: () => !peerAway() }).then(onWindowVisibility);
+        } else if (!away) onWindowVisibility();
+    } });
 const updateStatus = initUpdateStatus({ ...ctx, onStatus: dashboardControls.noteUpdateStatus });
 // The interface size's one controller: the desktop keys work on every page, the slider lives in Settings.
 getInterfaceSize();
@@ -1565,6 +1569,7 @@ window.addEventListener('pagehide', (event) => {
     disposeDrawerDrag();
     disposeProjectRowGesture();
     projectsNav.destroy();
+    disposePeerFaces();
 });
 loadVersion();
 syncNavigationState();

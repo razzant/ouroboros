@@ -33,6 +33,7 @@ import { createStatusMark, paintStatusMark } from './status_mark.js';
 import { hangUnderCapsules } from './room_work.js';
 import { motionMs, reducedMotion } from './motion.js';
 import { bindScrollFade } from './scroll_fade.js';
+import { bindVisitOverlay } from './ui_interactions.js';
 import { noticesBelow } from './toast.js';
 
 export { allowanceText };
@@ -449,6 +450,7 @@ export function createConsciousnessStatus({ bar, ws = null, openDashboardTab = n
     }
 
     const disposers = [disposeShadeFade, noticesBelow(shade)];  // the page's notices stand below the open Shade
+    disposers.push(bindVisitOverlay(doc, { dismiss: () => close({ restoreFocus: false }) }));
     const listen = (target, type, fn, options) => {
         target.addEventListener(type, fn, options);
         disposers.push(() => target.removeEventListener(type, fn, options));

@@ -626,6 +626,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         releaseNewWork(id) { ownerControls.model?.newWork.released(id); },
         // Unsendable client-side state: staged File objects or an upload in flight.
         hasPendingWork: () => attachments.count > 0 || attachments.busy,
+        hasVolatileDraft: () => !savedDraft.survivesReplacement(input.value),
         destroy() {
             destroyed = true;
             handedBack?.disconnect();

@@ -1,6 +1,7 @@
 import './api_types.js';
 import { nextRevisionOrder } from './chat_timeline_order.js';
 import { clearChatPreviews, documentScope, provenScope } from './chat_preview.js';
+import { signInDestination } from './peer_door.js';
 
 /**
  * Single browser-side gateway client. Keep backend calls here so UI modules
@@ -108,16 +109,13 @@ export function readStateJson(init = {}) {
  * or failed to save is resent after signing in — the return is a fresh load. A
  * refused session takes this browser's saved conversation text with it (chat_preview.js).
  */
-export function signInUrl(href = window.location.href) {
-    const here = new URL(href);
-    here.searchParams.delete('_ouro_refresh');
-    here.searchParams.delete('_ouro_reason');
-    return `/auth/login?next=${encodeURIComponent(`${here.pathname}${here.search}${here.hash}`)}`;
+export function signInUrl(href = window.location.href, win = null) {
+    return `/auth/login?next=${encodeURIComponent(signInDestination(href, win))}`;
 }
 
 export function openSignIn() {
     clearChatPreviews();
-    window.location.replace(signInUrl());
+    window.location.replace(signInUrl(window.location.href, window));
 }
 
 export const isStoreMigrating = error => error?.status === 503 && error?.body?.reason_code === 'migrating';

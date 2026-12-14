@@ -10,16 +10,20 @@
 // never stops its other words. A link waiting for its code check, removed, or no longer known on the other
 // side says that first, with its one next step. The facts are the place's (`/api/places`); the writes are the place's
 // own (`updatePlace`) and the link doors (peer_links_api.js); each result is written beside its control (.ui-result).
+// An address saved for a link with no place in the current list that still holds a host name a listed place's address
+// needs is removed from the block (peer_door.js), locally, with no request.
 import { escapeHtmlAttr as escapeHtml, errorWords, SAVE_ACK_MS, setResult } from './ui_primitives.js';
 import { fmt, tr } from './i18n.js';
 import { relativeAge } from './skill_presentation.js';
-import { updatePlace } from './consciousness_api.js';
+import { announcePlacesChange, updatePlace } from './consciousness_api.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { renderSegmentedField } from './page_header.js';
 import { faceHtml } from './ouroboros_face.js';
 import { isPeerPlace, reconnectLink, revokeLink } from './peer_links_api.js';
 import { taskPresentation } from './log_events.js';
 import { PLACE_STATES } from './consciousness_words.js';
+import { ORIGINS_CHANGED, STORE, addressRefusal, eligibleLink, originChoice, originSnapshot, peerOrigin,
+    removeRetiredOrigin, retiredOriginHolders, storeOrigin } from './peer_door.js';
 
 /** This installation's own name in its interface (its card in the sidebar). */
 export const HERE = 'Ouroboros';
@@ -394,6 +398,68 @@ function directionRowsHtml(place, ui) {
         + '</div>';
 }
 
+// Why an address cannot open from here (peer_door.addressRefusal), and what to type instead.
+function originWords(reason) {
+    switch (reason) {
+        case 'self': return tr('peer.origin.self', 'That is the address of this Ouroboros.');
+        case 'same-host': return tr('peer.origin.same_host', 'In a browser it needs a host name of its own: sign-ins are kept by host name, so one would replace the other.');
+        case 'peer-host': return tr('peer.origin.peer_host', 'Another Ouroboros here has this host name. Use a different host name for this address. Changing only the port will not help. If the other address was saved by mistake, remove it.');
+        default: return tr('peer.origin.invalid', 'Type the address its interface opens at, like https://name.example, or http://127.0.0.1:port on this computer.');
+    }
+}
+
+/** The address of its interface, this device's own (peer_door.js; owner 13.12.2026, №9): with it, its face beside Main
+ *  opens it in this window. An old address remains removable when the link can no longer open. */
+function originHtml(place, ui, snapshot) {
+    if (snapshot.host === 'none') return '';
+    const { origin: saved, refusal } = originChoice(place, { snapshot });
+    const clear = saved ? act('clear-origin', place, tr('peer.origin.clear', 'Remove address'), 'btn-ghost') : '';
+    const result = resultHtml(`${place.id}:origin`);
+    if (!eligibleLink(place)) return clear ? `<div class="ui-action-row">${clear}${result}</div>` : '';
+    if (!snapshot.scope) return `<p class="own-line" data-i18n-skip>${escapeHtml(tr('peer.origin.profile_pending', 'Waiting for the current data profile before showing saved addresses.'))}</p>`;
+    const name = peerName(place), id = place.link.linkId;
+    const hint = refusal ? originWords(refusal) : saved ? fmt('Its face beside Main opens {name} here. Kept on this device.', { name })
+        : fmt('With the address of its interface, the face of {name} beside Main opens it here. Kept on this device.', { name });
+    return `<div class="own-origin"><label class="ui-field"><span class="peer-field-label" data-i18n-skip>${escapeHtml(fmt('Address of {name}', { name }))}</span>`
+        + `<input class="ui-control" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://"`
+        + ` data-peer-origin="${escapeHtml(id)}" data-place="${escapeHtml(place.id)}" value="${escapeHtml(ui.origins?.[id] ?? saved)}"></label>`
+        + `<p class="own-line" data-i18n-skip>${escapeHtml(hint)}</p><div class="ui-action-row">${act('save-origin', place, tr('peer.origin.save', 'Save'))}`
+        + `${clear}${result}</div></div>`;
+}
+
+/** The block's leftover addresses (peer_door.retiredOriginHolders): saved addresses no place in this list owns that
+ *  still hold a host name a listed place's address needs — the one typed in its row, else its saved one. Each is
+ *  offered for removal here because no row can clear it; a listed link's own entry is never here (its row clears it). */
+export function retiredOriginRows(places, ui, snapshot = originSnapshot()) {
+    if (!snapshot.scope || snapshot.host !== 'browser') return [];
+    const holders = [], seen = new Set();
+    for (const place of ownOrder((places || []).filter(isPeerPlace))) {
+        if (!eligibleLink(place) || !place.link?.linkId) continue;
+        const id = place.link.linkId, typed = ui?.origins?.[id];
+        // The address this row is working on: what Save would send (the typed draft), else the saved one.
+        const choice = typed === undefined ? originChoice(place, { snapshot }) : null;
+        const origin = typed === undefined ? choice.origin : peerOrigin(String(typed).trim());
+        const refusal = typed === undefined ? choice.refusal
+            : origin ? addressRefusal(place, origin, { snapshot }) : '';
+        if (refusal !== 'peer-host' || !origin) continue;
+        for (const holder of retiredOriginHolders(origin, places, { snapshot })) {
+            if (seen.has(holder.linkId)) continue;
+            seen.add(holder.linkId);
+            holders.push(holder);
+        }
+    }
+    return holders;
+}
+
+/** One leftover address: what it is, why it is here, and its removal — a row like the block's others. */
+const retiredRowHtml = (holder) => rowHtml(tr('peer.origin.retired', 'A leftover address'),
+    fmt('The Ouroboros it was saved for is no longer in this list, and its address still holds {host}.',
+        { host: new URL(holder.origin).hostname }),
+    `<button type="button" class="btn btn-ghost btn-sm" data-own-act="drop-retired-origin"
+        data-link="${escapeHtml(holder.linkId)}" data-peer="${escapeHtml(holder.peer)}"
+        data-origin="${escapeHtml(holder.origin)}">${escapeHtml(tr('peer.origin.clear', 'Remove address'))}</button>`,
+    resultHtml(`retired:${holder.linkId}`, true));
+
 function stateTextHtml(place, state) {
     const name = peerName(place), words = {
         check: fmt('The link with {name} starts after you check the code on both sides.', { name }),
@@ -405,7 +471,7 @@ function stateTextHtml(place, state) {
     return words ? `<p class="own-text" data-i18n-skip>${escapeHtml(words)}</p>` : '';
 }
 
-function bodyHtml(place, ui, state) {
+function bodyHtml(place, ui, state, snapshot) {
     const talk = (tone) => act('conversation', place, tr('places.rooms.open', 'Open conversation'), tone);
     const remove = act('remove', place, tr('peer.link.remove', 'Remove link'), 'btn-ghost place-danger', writing(place, ui, 'link') ? HELD : '');
     const again = act('introduce', place, tr('peer.link.again', 'Introduce again'));
@@ -423,13 +489,14 @@ function bodyHtml(place, ui, state) {
     // stands; the sentence above says letters wait for the check.
     const live = place.link?.channelRole === 'opener' && ['starting', 'up', 'waiting_owner', 'failed'].includes(place.link.channel?.state);
     const tunnel = state === 'check' && live ? channelRowHtml(place, ui) : '';
-    const parts = open ? [ruleHtml(place, ui, true), directionRowsHtml(place, ui), quiet, row]
-        : [stateTextHtml(place, state), tunnel && `<div class="own-rows">${tunnel}</div>`, row, ruleHtml(place, ui, false)];
+    const address = originHtml(place, ui, snapshot);
+    const parts = open ? [ruleHtml(place, ui, true), directionRowsHtml(place, ui), address, quiet, row]
+        : [stateTextHtml(place, state), tunnel && `<div class="own-rows">${tunnel}</div>`, row, address, ruleHtml(place, ui, false)];
     return `<div class="own-body">${parts.join('')}</div>`;
 }
 
 /** One row of the block: its head is the one control that opens it. */
-export function ownRowHtml(place, ui = { open: '', editing: '', drafts: {}, busy: '', pending: null }) {
+export function ownRowHtml(place, ui = { open: '', editing: '', drafts: {}, busy: '', pending: null }, snapshot = originSnapshot()) {
     place = withReconnectObservation(place, ui.results?.[`${place.id}:channel`]);
     const state = linkStateOf(place), view = STATES[state], open = ui.open === place.id, name = peerName(place);
     const direction = state === 'active' ? directionWords(place) : '';
@@ -456,18 +523,20 @@ export function ownRowHtml(place, ui = { open: '', editing: '', drafts: {}, busy
             <span class="own-pic">${faceHtml(place.accountId || place.link?.peerInstallId || place.id, 36)}</span>
             <span class="circle-head-main"><span class="own-name" data-i18n-authored>${escapeHtml(name)}</span><span class="own-line">${escapeHtml(line)}</span></span>
             <span class="own-state"><span class="ui-status" data-tone="${escapeHtml(tone)}">${escapeHtml(word)}</span>${direction ? `<span class="own-dir">${escapeHtml(direction)}</span>` : ''}</span>
-        </summary>${open ? bodyHtml(place, ui, state) : ''}</details></li>`;
+        </summary>${open ? bodyHtml(place, ui, state, snapshot) : ''}</details></li>`;
 }
 
-/** The block: its title, Introduce an Ouroboros, and a row for each Ouroboros of the owner's (or what it is for). */
-export function ownBlockHtml(places, ui) {
+/** The block: its title, Introduce an Ouroboros, a row for each Ouroboros of the owner's (or what it is for), and the
+ *  removal of a leftover address that holds a host name one of them needs. */
+export function ownBlockHtml(places, ui, snapshot = originSnapshot()) {
     const rows = ownOrder((places || []).filter(isPeerPlace));
-    const list = rows.length ? `<ul class="place-rows">${rows.map((place) => ownRowHtml(place, ui)).join('')}</ul>`
+    const retired = retiredOriginRows(places, ui, snapshot);
+    const list = rows.length ? `<ul class="place-rows">${rows.map((place) => ownRowHtml(place, ui, snapshot)).join('')}</ul>`
         : `<p class="consciousness-copy">${escapeHtml(tr('peer.none', 'None yet. Another Ouroboros of yours can write here and, if allowed, ask for work.'))}</p>`;
     return `<section class="ui-card consciousness-card" data-own-block aria-label="${escapeHtml(tr('peer.block', 'Your Ouroboroses'))}">
         <div class="consciousness-card-head"><h3 class="dashboard-card-title">${escapeHtml(tr('peer.block', 'Your Ouroboroses'))}</h3>
         <button type="button" class="btn btn-default btn-sm" data-own-act="introduce">${escapeHtml(tr('peer.introduce', 'Introduce an Ouroboros'))}</button></div>
-        ${list}</section>`;
+        ${list}${retired.length ? `<div class="own-rows">${retired.map(retiredRowHtml).join('')}</div>` : ''}</section>`;
 }
 
 const rowKey = (id) => `[data-own-row="${CSS.escape(id)}"] > summary`;
@@ -499,6 +568,8 @@ const CONTROL = 'a[href], button, input, select, textarea, summary, [tabindex], 
 export function ownFocusKey(node) {
     const draft = node?.closest?.('[data-own-draft]');
     if (draft) return `[data-own-draft="${CSS.escape(draft.dataset.ownDraft)}"]`;
+    const origin = node?.closest?.('[data-peer-origin]');
+    if (origin) return `[data-peer-origin="${CSS.escape(origin.dataset.peerOrigin)}"]`;
     const control = node?.closest?.('[data-own-switch]');
     if (control) return `[data-own-switch="${CSS.escape(control.dataset.ownSwitch)}"]`;
     const segment = node?.closest?.('[data-own-state] [data-effort-value]');
@@ -519,7 +590,7 @@ export function ownFocusKey(node) {
  */
 export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, openCodeCheck, openConversation, openWork = openConversation,
     askConfirm = openConfirmDialog, writes = { updatePlace, revokeLink, reconnectLink } } = {}) {
-    const ui = { open: '', editing: '', drafts: {}, busy: '', pending: null, results: {}, focusAfter: '', focusBack: '' };
+    const ui = { open: '', editing: '', drafts: {}, origins: {}, busy: '', pending: null, results: {}, focusAfter: '', focusBack: '' };
     // Places whose pending Reconnect was completed by a host notice that arrived before the response (write's say):
     // the response stores no `Checking…` ticket for a check that is already over.
     const settledChecks = new Set();
@@ -598,6 +669,7 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         await write(place, 'link', true, `${place.id}:links`, async () => {
             const outcome = await writes.revokeLink(place.link.linkId);
             if (!outcome?.revokedAt) throw new Error(tr('peer.link.remove.unconfirmed', 'Removal was not confirmed.'));
+            announcePlacesChange({ placeId: place.id });
         }, tr('peer.link.removed', 'Link removed.'));
     }
 
@@ -636,6 +708,37 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         }, tr('peer.rule.saved', 'Saved.'));
     }
 
+    // The address is this browser's own, written at once; what it opens is checked when the face is pressed.
+    const originKey = (id) => `[data-peer-origin="${CSS.escape(id)}"]`;
+    const win = globalThis.window;
+    let addressProfile = '';
+    function keepOrigin(place, origin) {
+        const id = place.link.linkId, slot = `${place.id}:origin`;
+        if (!storeOrigin(place, origin)) {
+            say(slot, { text: tr('peer.origin.unsaved', 'This browser did not keep it.'), tone: 'error' });
+        } else {
+            delete ui.origins[id];
+            say(slot, origin ? { text: tr('peer.rule.saved', 'Saved.'), tone: 'ok', ends: true }
+                : { text: tr('peer.origin.removed', 'Address removed.'), tone: 'ok', ends: true });
+            if (!origin) ui.focusAfter = originKey(id);
+        }
+        paint();
+    }
+    function saveOrigin(place) {
+        if (!eligibleLink(place)) return;
+        const snapshot = originSnapshot(win);
+        if (!snapshot.scope || snapshot.scope !== addressProfile || snapshot.host === 'none') return;
+        const id = place.link.linkId, typed = String(ui.origins[id] ?? body.querySelector(originKey(id))?.value ?? '').trim();
+        if (!typed) { if (originChoice(place, { win, snapshot }).origin) keepOrigin(place, ''); return; }
+        const origin = peerOrigin(typed), refusal = origin ? addressRefusal(place, origin, { win, snapshot }) : 'invalid';
+        if (refusal) {
+            say(`${place.id}:origin`, { text: originWords(refusal), tone: 'error' });
+            paint();
+            return;
+        }
+        keepOrigin(place, origin);
+    }
+
     const actions = {
         introduce: (place, button) => openIntro({ returnFocus: current(ownFocusKey(button), place?.id), again: place }),
         check: (place, button) => openCodeCheck(place, { returnFocus: current(ownFocusKey(button), place.id) }),
@@ -651,6 +754,23 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         },
         'cancel-rule': (place) => { closeEditor(place.id); paint(); },
         'save-rule': (place) => saveRule(place),
+        'save-origin': (place) => saveOrigin(place),
+        'clear-origin': (place) => {
+            const snapshot = originSnapshot(win);
+            if (snapshot.scope === addressProfile && originChoice(place, { win, snapshot }).origin) keepOrigin(place, '');
+        },
+        'drop-retired-origin': (place, button) => {
+            // A leftover address (peer_door.js): removed from the store this browser keeps, from the list as it
+            // stands; nothing is asked or sent.
+            const holder = { linkId: button.dataset.link, peer: button.dataset.peer, origin: button.dataset.origin };
+            const slot = `retired:${holder.linkId}`;
+            if (!removeRetiredOrigin(holder, places(), { win })) {
+                say(slot, { text: tr('peer.origin.retired.gone', 'That address is not there to remove any more.'), tone: 'warn' });
+            } else {
+                say(slot, { text: tr('peer.origin.removed', 'Address removed.'), tone: 'ok', ends: true });
+            }
+            paint();
+        },
         reconnect: (place) => {
             if (!place?.link?.linkId || !writes.reconnectLink) return;
             void write(place, 'channel', true, `${place.id}:channel`, () => writes.reconnectLink(place.link.linkId), reconnectAnswer,
@@ -690,12 +810,27 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
         void write(place, 'mayStart', mayStart, `${place.id}:from`,
             () => writes.updatePlace(place.id, { peer: { mine: place.peer.mine, may_start: mayStart }, expected_revision: place.revision }), tr('peer.rule.saved', 'Saved.'));
     };
+    // A typed address stays this view's draft until Save; an old result clears, as an edited rule's does.
+    const typedOrigin = (typed) => {
+        if (!typed) return;
+        ui.origins[typed.dataset.peerOrigin] = typed.value;
+        const slot = `${typed.dataset.place}:origin`;
+        if (ui.results[slot]) { delete ui.results[slot]; setResult(body.querySelector(`[data-own-result="${CSS.escape(slot)}"]`), {}); }
+    };
     const onInput = (event) => {
         const field = event.target.closest?.('[data-own-draft]');
-        if (!field) return;
+        if (!field) { typedOrigin(event.target.closest?.('[data-peer-origin]')); return; }
         const id = field.dataset.ownDraft;
         if (ui.drafts[id]) ui.drafts[id].value = field.value;
         if (ui.results[`${id}:rule`]) { delete ui.results[`${id}:rule`]; setResult(body.querySelector(`[data-own-result="${CSS.escape(`${id}:rule`)}"]`), {}); }
+    };
+    // Enter in the address saves it, as Save does.
+    const onKeydown = (event) => {
+        const field = event.target.closest?.('[data-peer-origin]');
+        if (!field || event.key !== 'Enter' || event.isComposing) return;
+        event.preventDefault();
+        const place = find(field.dataset.place);
+        if (place) saveOrigin(place);
     };
     // One row open at a time: opening one closes the other and draws its body; a fold inserted open echoes its own toggle.
     const onToggle = (event) => {
@@ -709,6 +844,11 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
     body.addEventListener('click', onClick);
     body.addEventListener('change', onChange);
     body.addEventListener('input', onInput);
+    body.addEventListener('keydown', onKeydown);
+    const onBinding = (event) => { if (event.detail?.binding && shown()) paint(); };
+    const onStorage = (event) => { if ((event.key === STORE || event.key === null) && shown()) paint(); };
+    win?.addEventListener?.(ORIGINS_CHANGED, onBinding);
+    win?.addEventListener?.('storage', onStorage);
     return {
         html(list) {
             for (const [key, { seen }] of Object.entries(ui.results)) {
@@ -719,7 +859,13 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
                 // is no longer a stale read to guard against, so a later return to it (Panic after a Reconnect) is news.
                 else if (seen.completed && seen.reply && sameChannel(link?.channel, seen.reply)) seen.before = null;
             }
-            return ownBlockHtml(list, ui);
+            const snapshot = originSnapshot(win);
+            if (snapshot.scope && snapshot.scope !== addressProfile) {
+                addressProfile = snapshot.scope;
+                ui.origins = {};
+                for (const key of Object.keys(ui.results)) if (key.endsWith(':origin') || key.startsWith('retired:')) delete ui.results[key];
+            }
+            return ownBlockHtml(list, ui, snapshot);
         },
         /** The host published a change of one place (a check ends with one even when the channel stayed as it was): that place's
          *  Reconnect still `Checking…` at its answer is over, so the read this notice asks for paints the channel without it. A
@@ -750,14 +896,28 @@ export function createOwnOuroboroses(body, { places, paint, refresh, openIntro, 
             const active = document.activeElement;
             if (!active || active === document.body) target.focus({ preventScroll: true });
         },
+        /** A face beside Main without an address (peer_faces.js): its row opens with its conversation, as Open
+         *  conversation opens it. False when the place is not one of the block's. */
+        async talk(placeId) {
+            let place = find(placeId);
+            if (!place) { await refresh(); place = find(placeId); }
+            if (!place) return false;
+            ui.open = placeId; ui.results = {}; ui.focusAfter = rowKey(placeId);
+            paint();
+            actions.conversation(place, null);
+            return true;
+        },
         /** After an introduction or its check: its row opens, and focus comes back to it. */
         reveal(placeId) { if (placeId) { ui.open = placeId; ui.results = {}; ui.focusAfter = rowKey(placeId); } },
         dispose() {
             hold?.release(); hold = null; ui.focusBack = '';
+            win?.removeEventListener?.(ORIGINS_CHANGED, onBinding);
+            win?.removeEventListener?.('storage', onStorage);
             body.removeEventListener('toggle', onToggle, true);
             body.removeEventListener('click', onClick);
             body.removeEventListener('change', onChange);
             body.removeEventListener('input', onInput);
+            body.removeEventListener('keydown', onKeydown);
         },
     };
 }

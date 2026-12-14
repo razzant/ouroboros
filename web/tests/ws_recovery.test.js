@@ -5,6 +5,8 @@ import {
     WS, decide, decideServedPage, pageOwnedByCore, RECOVERY_HEALTHY_PROBE_LIMIT, SERVER_ANSWERS_EVENT,
     WATCHDOG_CLOSE_CODE, watchdogCloseReason,
 } from '../modules/ws.js';
+import { ORIGINS_CHANGED, savedOrigin, storeOrigin } from '../modules/peer_door.js';
+import { PEER_VISIBILITY_EVENT } from '../modules/read_ahead.js';
 
 // Behavior coverage for the served-SHA reconciliation contract (netres Lane B):
 // one SSOT decision drives both the post-open refresh and the socket-down
@@ -1214,7 +1216,7 @@ test('a page whose socket never opened is not reloaded by the fuse; after its fi
 
 function installProfileEnv(docScope) {
     const env = installEnv([{ body: { sha: 'abc' } }]);
-    globalThis.document = {
+    globalThis.window.document = globalThis.document = {
         getElementById: () => null,
         querySelector: (sel) => (docScope && sel.includes('ouroboros-chat-preview-scope') ? { content: docScope } : null),
     };
@@ -1268,6 +1270,10 @@ test('the same profile releases the queued chat and delivers ordinary frames on 
 
 test('a confirmed successor drops the previous profile queue and reloads a clean document', async () => {
     const env = installProfileEnv(SCOPE_A);
+    const win = globalThis.window, written = new Map();
+    win.localStorage = { getItem: (key) => written.get(key), setItem: (key, value) => written.set(key, value) };
+    const place = { connector: 'ouroboros', link: { linkId: 'link', peerInstallId: 'peer', codeCheck: 'confirmed' } };
+    assert.equal(storeOrigin(place, 'https://original.example', { win }), true);
     const ws = new WS('ws://unused');
     const dropped = [];
     ws.on('outbound_dropped', (d) => dropped.push(d));
@@ -1283,9 +1289,156 @@ test('a confirmed successor drops the previous profile queue and reloads a clean
         assert.equal(ws._pendingMessages.length, 0, 'the queue was dropped, not kept');
         assert.equal(dropped.length, 1);
         assert.ok(dropped[0].clientMessageId, 'each dropped message is announced by its id');
+        sock.onclose();
+        assert.equal(savedOrigin(place, { win }), '', 'the old document cannot use its address even after this socket closed');
+        assert.equal(storeOrigin(place, 'https://replacement.example', { win }), false);
     } finally {
         await teardown(ws);
     }
+});
+
+test('a hidden native guest applies the proved clean profile reload when shown again', async () => {
+    const env = installProfileEnv(SCOPE_A);
+    const win = globalThis.window, visibility = [];
+    win.sessionStorage = { getItem: () => '{"link":"pair-guest","guest":true}' };
+    win.addEventListener = (event, handler) => { if (event === PEER_VISIBILITY_EVENT) visibility.push(handler); };
+    const show = (away, main = false) => visibility.forEach(fn => fn({ detail: { away, main } }));
+    const ws = new WS('ws://unused');
+    try {
+        ws.connect();
+        const first = FakeSocket.instances.at(-1);
+        first.readyState = FakeSocket.OPEN;
+        first.onopen();
+        servingProfile(first, SCOPE_A);
+        await settle();
+        assert.equal(visibility.length, 1);
+        show(true);
+        show(false, true);
+        assert.deepEqual(env.replaced, [], 'an ordinary warm re-entry does not reload');
+        show(true);
+        first.onclose();
+        assert.equal(ws.send({ type: 'chat', content: 'old profile words' }).status, 'queued');
+        const second = FakeSocket.instances.at(-1);
+        second.readyState = FakeSocket.OPEN;
+        second.onopen();
+        servingProfile(second, SCOPE_B);
+        await settle();
+        assert.equal(visibility.length, 1, 'reconnecting did not add a listener');
+        assert.deepEqual(second.sent, [], 'no old-profile frame reaches the replacement');
+        assert.equal(ws.foreignProfile(), true);
+        assert.deepEqual(env.replaced, [], 'hidden native presenters would cancel this navigation');
+        const readsBeforeReturn = env.fetchCalls();
+        show(false, true);
+        assert.equal(env.replaced.length, 1);
+        assert.match(env.replaced[0], /_ouro_reason=profile-change/);
+        assert.equal(env.fetchCalls(), readsBeforeReturn, 'the return did not require any extra probe');
+        show(false, true);
+        assert.equal(env.replaced.length, 1, 'a second show does not replay the profile navigation');
+    } finally { await teardown(ws); }
+});
+
+test('a hidden guest whose session ended opens sign-in on return, without retrying the refused session', async () => {
+    const env = installEnv([{ ok: false, status: 401 }]);
+    const win = globalThis.window;
+    win.location.href = 'https://peer.example/';
+    win.sessionStorage = { getItem: () => '{"link":"pair-guest","guest":true}' };
+    let show;
+    win.addEventListener = (event, handler) => { if (event === PEER_VISIBILITY_EVENT) show = handler; };
+    const ws = new WS('ws://unused');
+    try {
+        show({ detail: { away: true } });
+        ws._scheduleUiRecovery('socket-disconnect', 0);
+        await waitFor(() => env.fetchCalls() === 1 && !ws._uiRecoveryProbeInFlight, 'observed 401');
+        ws._refreshWindow('sha-change');
+        assert.deepEqual(env.replaced, [], 'the hidden native renderer cannot navigate');
+        ws.connect();
+        assert.deepEqual(FakeSocket.instances, [], 'the refusal is not evidence for a new connection attempt');
+        show({ detail: { away: false, main: true } });
+        assert.deepEqual(env.replaced, ['/auth/login?next=%2F%3F_ouro_visit%3Dpair-guest%26_ouro_guest%3D1']);
+        show({ detail: { away: false, main: true } });
+        assert.equal(env.replaced.length, 1);
+        assert.equal(env.fetchCalls(), 1);
+    } finally { await teardown(ws); }
+});
+
+test('a hidden native guest applies a proved same-profile revision or source refresh on one show', async () => {
+    for (const [state, reason] of [
+        [{ served_ui: { source: 'builtin', revision: 'new' } }, 'sha-change'],
+        [{ served_ui: { source: 'directory' } }, 'ui-source'],
+    ]) {
+        const env = installProfileEnv(SCOPE_A);
+        env.setFetch(async () => ({ ok: true, status: 200, json: async () => state }));
+        const win = globalThis.window;
+        win.location.href = 'https://peer.example/?_ouro_visit=pair-guest&_ouro_guest=1';
+        const selector = document.querySelector;
+        document.querySelector = (query) => query.includes('ouroboros-ui-owner')
+            ? { getAttribute: () => 'core' } : selector(query);
+        let visibility;
+        win.addEventListener = (event, handler) => { if (event === PEER_VISIBILITY_EVENT) visibility = handler; };
+        const ws = new WS('ws://unused');
+        try {
+            Object.assign(ws, { _wasConnected: true, _lastSha: 'old' });
+            visibility({ detail: { away: true } });
+            ws.connect();
+            const socket = FakeSocket.instances.at(-1);
+            socket.readyState = FakeSocket.OPEN;
+            socket.onopen();
+            servingProfile(socket, SCOPE_A);
+            await settle();
+            assert.equal(ws.foreignProfile(), false);
+            assert.equal(env.fetchCalls(), 1);
+            assert.deepEqual(env.replaced, [], 'the hidden guest cannot navigate');
+            visibility({ detail: { away: false, main: true } });
+            visibility({ detail: { away: false, main: true } });
+            assert.deepEqual(env.replaced.map((url) => new URL(url).searchParams.get('_ouro_reason')), [reason]);
+            assert.equal(env.fetchCalls(), 1, 'consuming the decision does not probe');
+        } finally { await teardown(ws); }
+    }
+});
+
+test('an unstamped page only uses addresses of the current socket profile, and not another window’s', async () => {
+    const env = installProfileEnv('');
+    const win = globalThis.window;
+    const written = new Map(), bindings = [];
+    win.localStorage = { getItem: (key) => written.get(key), setItem: (key, value) => written.set(key, value) };
+    win.CustomEvent = class { constructor(type, init) { Object.assign(this, { type, detail: init?.detail }); } };
+    win.dispatchEvent = (event) => { if (event.type === ORIGINS_CHANGED && event.detail?.binding) bindings.push(savedOrigin(place, { win })); };
+    const place = { connector: 'ouroboros', link: { linkId: 'same-link', peerInstallId: 'same-peer', codeCheck: 'confirmed' } };
+    const old = 'https://original.example', next = 'https://renamed.example';
+    const ws = new WS('ws://unused');
+    try {
+        ws.connect();
+        const first = FakeSocket.instances.at(-1);
+        first.readyState = FakeSocket.OPEN;
+        first.onopen();
+        servingProfile(first, 'not-proof');
+        assert.equal(storeOrigin(place, old, { win }), false);
+        servingProfile(first, SCOPE_A);
+        assert.equal(storeOrigin(place, old, { win }), true);
+        assert.equal(savedOrigin(place, { win }), old);
+        assert.equal(savedOrigin(place, { win: { ...win } }), '', 'proof belongs to its own document');
+        first.onclose();
+        assert.equal(savedOrigin(place, { win }), '', 'a disconnected socket proves nothing');
+        ws.connect();
+        const second = FakeSocket.instances.at(-1);
+        second.readyState = FakeSocket.OPEN;
+        second.onopen();
+        servingProfile(first, SCOPE_A);
+        assert.equal(savedOrigin(place, { win }), '', 'a late frame cannot re-bind the old socket');
+        servingProfile(second, SCOPE_B);
+        assert.equal(savedOrigin(place, { win }), '', 'exactly matching link and peer still do not reuse an old profile address');
+        assert.equal(storeOrigin(place, next, { win }), true);
+        assert.equal(savedOrigin(place, { win }), next);
+        second.onclose();
+        ws.connect();
+        const third = FakeSocket.instances.at(-1);
+        third.readyState = FakeSocket.OPEN;
+        third.onopen();
+        servingProfile(third, SCOPE_A);
+        assert.equal(savedOrigin(place, { win }), old, 're-binding does not overwrite the other profile');
+        assert.deepEqual(bindings, ['', '', '', '', old]);
+        assert.deepEqual(env.replaced, [], 'this unstamped browser still owns its page refresh');
+    } finally { await teardown(ws); }
 });
 
 test('a page that proves no profile scope flushes on open without any index read', async () => {

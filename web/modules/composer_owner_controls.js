@@ -15,6 +15,7 @@ import { createSubagentsControl } from './composer_subagents.js';
 import { CONTEXT_LABELS, CONTEXT_MODES, UNKNOWN_CONTEXT, contextShown, lowMissedOf, observeContext } from './context_observation.js';
 
 const N = OWNER_TIERS.length - 1;
+export const COMPOSER_ROW_REFIT = 'ouro:composer-row-refit';
 const HANDLES = ['min', 'rec', 'max'];
 const CONTEXT_MEANINGS = Object.freeze({
     nano: 'The compact owner window.', low: 'Aims for about 250K input tokens.', max: 'The full context window.',
@@ -594,7 +595,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
         return Math.max(0, Math.floor(cap));
     }
     function fitNames() {
-        if (destroyed || !row?.dataset || capsules.some((capsule) => !capsule.isSettled())) return;
+        if (destroyed || !row?.dataset || row.dataset.peerOpen || capsules.some((capsule) => !capsule.isSettled())) return;
         // Resetting a cap must reveal the full value at once, not the old width or margin mid-transition.
         // Flush the final fit before restoring motion, so the next observer delivery reads the same geometry.
         row.dataset.ownerFitting = 'true';
@@ -677,6 +678,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
     // One capsule is open at a time.
     for (const capsule of capsules) capsule.peers = capsules.filter((other) => other !== capsule);
     win?.addEventListener?.('resize', fitNames);
+    row?.addEventListener(COMPOSER_ROW_REFIT, fitNames);
     const stopObserving = observeLayout(win, [row], fitNames);
     // A draft that grows lifts the row with its open capsule: the capsule's hint finds its place again.
     const stopField = observeLayout(win, [row?.closest?.('.chat-input-wrap')?.querySelector?.('.chat-field')],
@@ -727,6 +729,7 @@ export function createComposerOwnerControls({ row, byId, apiFetch, saveEffortRan
             stopObserving();
             stopField();
             win?.removeEventListener?.('resize', fitNames);
+            row?.removeEventListener(COMPOSER_ROW_REFIT, fitNames);
             boxObserver?.disconnect();
             textObserver?.disconnect();
             for (const control of controls) control.destroy();
