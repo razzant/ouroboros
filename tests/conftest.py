@@ -2036,7 +2036,7 @@ def _isolate_direct_activities(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _memory_views_are_captured_in_the_test_process(monkeypatch):
+def _isolate_in_process_worker_state(monkeypatch):
     """A test that calls ``worker_main`` in this process makes it a pool worker (``memory_view_job.JOBS_SINCE``) for
     good: every test starts as no worker, unstopped and bound to no turn, and one that wants a job sets its own."""
     job = sys.modules.get("ouroboros.memory_view_job")
@@ -2048,3 +2048,9 @@ def _memory_views_are_captured_in_the_test_process(monkeypatch):
     if job is not None:  # imported, and perhaps made a worker, by this very test
         job.JOBS_SINCE, job._stopped, job._turn_owner = None, False, ""
         job.LAST_JOB.clear()
+    # worker_main binds the same output queue for chat and peer wakes. Its process normally exits
+    # with it. Here a later test on this worker must never send to that abandoned queue.
+    if lane := sys.modules.get("supervisor.worker_chat_lane"):
+        lane.bind_worker_bus(None)
+    if peer := sys.modules.get("ouroboros.peer_channel_queue"):
+        peer.bind_worker_event_queue(None)
