@@ -1,0 +1,288 @@
+name: Selected Python proof for 4797ed3c312f
+
+on:
+  push:
+    branches: ['qa/selected-python-4797ed3c312f']
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python (${{ matrix.group }})
+    if: github.repository == 'razzant/ouroboros'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 108
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        group: [structures, focused]
+    defaults:
+      run:
+        shell: bash
+    env:
+      QA_GROUP: ${{ matrix.group }}
+      UPSTREAM: '001dbe5be02df03561cb5c609013a080404f4a2d'
+      PRODUCT: '4797ed3c312fe57460b3f961b687b8ee797c5e7b'
+      BASE: '302aa1d1c2a0e784a37fde3e799d591d013ea90e'
+      TREE: '15775c8b9d06598ccc7c3e0ca98f2a18ee549fcd'
+      OUROBOROS_PREFLIGHT_TEST_WORKERS: '2'
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 4
+          persist-credentials: false
+
+      - name: Bind the QA commit to the exact integration tree
+        env:
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/qa/selected-python-4797ed3c312f ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$PUSH_AFTER" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          composition="$(git show -s --format=%P HEAD)"
+          [[ "$composition" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git show -s --format=%P "$composition")" == "$UPSTREAM $PRODUCT" ]]
+          [[ "$(git show -s --format=%P "$PRODUCT")" == "$BASE" ]]
+          [[ "$(git rev-parse "$BASE^{commit}")" == "$BASE" ]]
+          [[ "$(git rev-parse "$composition^{tree}")" == "$TREE" ]]
+          [[ "$(git diff --no-renames --name-status "$composition" HEAD)" == $'A\t.github/workflows/selected-python.yml' ]]
+          git checkout -q --detach "$composition"
+          [[ "$(git rev-parse HEAD)" == "$composition" && "$(git write-tree)" == "$TREE" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          printf 'COMPOSITION=%s\n' "$composition" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Stage the repository-pinned Node without installing browsers
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          rc=0
+          (
+            .venv/bin/python -I -S scripts/download_node_standalone.py &&
+            actual="$(node-standalone/bin/node --version)" &&
+            expected="$(.venv/bin/python -c 'import json; print("v" + json.load(open("ouroboros/claudexor_runtime_pin.json"))["release"]["node_version"])')" &&
+            [[ "$actual" == "$expected" ]]
+          ) >/dev/null 2>&1 || rc=$?
+          printf 'Pinned Node setup exit: %s\n' "$rc"
+          exit "$rc"
+
+      - name: Run and reconcile selected Python tests
+        id: tests
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -S - <<'PY'
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          sys.path.insert(0, os.getcwd())
+          from tests.ci_verdicts import final, journal_rows, valid
+
+          env = os.environ.copy()
+          group = env["QA_GROUP"]
+          private = Path(env["RUNNER_TEMP"]) / "selected-python-private"
+          private.mkdir()
+          public = private.parent / "selected-python.json"
+          py = str(Path(".venv/bin/python").absolute())
+          env["PATH"] = str(Path("node-standalone/bin").absolute()) + os.pathsep + env["PATH"]
+          env["PLAYWRIGHT_BROWSERS_PATH"] = str(private / "no-browsers")
+          identity = {key: env["GITHUB_" + key.upper()] for key in ("sha", "run_id", "run_attempt")}
+          proof = {"github": identity, "group": group, "platform": "ubuntu-24.04",
+                   "composition": env["COMPOSITION"], "tree": env["TREE"],
+                   "upstream": env["UPSTREAM"], "product": env["PRODUCT"], "base": env["BASE"],
+                   "batches": {}}
+
+          def save():
+              tmp = public.with_suffix(".tmp")
+              tmp.write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+              tmp.replace(public)
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL)
+
+          def clean():
+              return (git("rev-parse", "HEAD").strip() == env["COMPOSITION"]
+                      and git("write-tree").strip() == env["TREE"]
+                      and not git("status", "--porcelain"))
+
+          def file_of(node):
+              return node.split("::", 1)[0]
+
+          def modules(names):
+              return [f"tests/test_{name}.py" for name in names.split()]
+
+          restart = ("tests/test_review_explicit_continuation.py::"
+                     "test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends_that_key_once")
+          required = {
+              f"{restart}[{case}]" for case in
+              ("reference", "identical-round", "reference-completed", "identical-round-completed")
+          } | {
+              "tests/test_review_reference_collection.py::"
+              "test_a_wait_its_record_could_not_keep_returns_the_paid_wave_owed_and_collectable",
+              "tests/test_review_record_reads.py::"
+              "test_a_paid_verdict_whose_ledger_write_failed_is_collected_by_the_identical_call_never_bought_again"
+          }
+
+          save()
+          if group == "structures":
+              targets = modules("""
+                  docs_sync domain_manifest domain_report architecture_facts generated_inventories
+                  nano_reference_capacity reference_book_pack_assembly review_governance_delivery
+                  review_session_scope_wiring two_part_brief
+              """)
+              assert len(set(targets)) == 10
+              batches = [("structure", targets[:5], 1200, [], set(), set()),
+                         ("books", targets[5:-1], 1200, [], set(), set()),
+                         ("packets", targets[-1:], 1500, [], set(), set())]
+          else:
+              changed = git("diff", "--no-renames", "--name-only", "--diff-filter=AM", "-z",
+                            env["BASE"], env["PRODUCT"]).split("\0")
+              changed = sorted({p for p in changed if re.fullmatch(r"tests/test_[^/]+\.py", p)
+                                and p != "tests/test_skills_card_head_browser.py"})
+              consumers = modules("""
+                  contracts gateway_parity packaging_sync process_custody hermetic_data_root preflight_process_containment
+                  smoke safety_policy preflight_runner preflight_receipts_consumers preflight_test_proof
+                  commit_review_task_evidence review_reuse_identity review_known_spend review_operation_collection
+                  review_continuation_result_binding feed_sessions_cursor_kind tool_description_schemas
+                  run_tests_script git_review_pipeline
+              """)
+              targets = sorted(set(changed + consumers))
+              assert len(changed) == 32 and len(consumers) == 20 and len(targets) == 52
+              assert {file_of(n) for n in required} <= set(changed)
+              env["OUROBOROS_PREFLIGHT_REQUIRE_NODE"] = "1"
+              mark = ["-m", "not integration and not browser and not ui_browser and not ui_browser_docker"
+                            " and not portable_detail and not skill_smoke and not size_ratchet"]
+              batches = [
+                  ("recovery", sorted(required), 480, mark, required, set()),
+                  ("changed", changed, 3000, mark + [f"--deselect={n}" for n in sorted(required)], set(), required),
+                  ("consumers", consumers, 1800, mark, set(), set()),
+              ]
+
+          for name, paths, _, _, _, _ in batches:
+              proof["batches"][name] = {"targets": paths, "state": "NOT_RUN", "producer_exit": None}
+          save()
+
+          exits = []
+          for name, paths, limit, flags, must_pass, excluded in batches:
+              row = proof["batches"][name]
+              if not clean():
+                  row["reason"] = "checkout no longer matches the integration tree"
+                  exits.append(2)
+                  continue
+              directory = private / name
+              row["state"] = "STARTED"
+              save()
+              started = time.monotonic()
+              rc = subprocess.run(
+                  [py, "-I", "-S", "scripts/safe_test.py", "--timeout", str(limit),
+                   "--evidence-dir", str(private / "launcher"), "--",
+                   py, "-m", "pytest", "-o", "addopts=", "-q", "--timeout=300",
+                   f"--ci-evidence-dir={directory}", *flags, *paths],
+                  env=env, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+              ).returncode
+              rc = rc if rc >= 0 else 128 - rc
+              row.update(producer_exit=rc, seconds=round(time.monotonic() - started, 1))
+              save()
+
+              data, error = final(directory)
+              complete = not error and data.get("github") == identity
+              journal = journal_rows(directory)
+              events = journal or []
+              started_nodes = {r["nodeid"] for r in events if r.get("event") == "start"}
+              finished = {r["nodeid"] for r in events if r.get("event") == "finish"}
+              selected = data.get("selected_nodeids") if complete else None
+              if not isinstance(selected, list) or not all(isinstance(n, str) for n in selected):
+                  selected = None
+              reports = data["reports"] if complete else [
+                  r for r in events if r.get("event") == "report" and valid(r)
+              ]
+              by_node = defaultdict(list)
+              for r in reports:
+                  by_node[r["nodeid"]].append(r)
+              observed = set(by_node) | started_nodes | finished
+              nodes = dict.fromkeys([*(selected or []), *sorted(observed)])
+              cases, counts, ordinals = [], Counter(), Counter()
+              passed = set()
+              for node in nodes:
+                  reports = by_node[node]
+                  failure = next((r for r in reports if r["outcome"] == "failed" or r["phase"] == "crash"), None)
+                  phases = Counter((r["phase"], r["outcome"]) for r in reports if not r.get("is_subtest"))
+                  in_flight = node in started_nodes and node not in finished
+                  if failure:
+                      state = "failed"
+                  elif node in finished or complete:
+                      if any(r.get("wasxfail") is not None for r in reports):
+                          state = "xfail_or_xpass"
+                      elif any(r["outcome"] == "skipped" for r in reports):
+                          state = "skipped"
+                      elif phases == Counter((p, "passed") for p in ("setup", "call", "teardown")):
+                          state = "passed"
+                          passed.add(node)
+                      else:
+                          state = "unsettled" if node in observed else "not_run"
+                  else:
+                      state = "in_flight" if in_flight else "unsettled"
+                  stem, bracket, _ = node.partition("[")
+                  if not re.fullmatch(r"tests/test_[A-Za-z0-9_]+\.py(?:::[A-Za-z0-9_]+)+", stem):
+                      stem = "unavailable-source-name"
+                      bracket = "["
+                  ordinals[stem] += 1
+                  case_id = (node if node in required else f"{stem}[{ordinals[stem]}]" if bracket else stem)
+                  cases.append({"id": case_id, "state": state, "in_flight": in_flight,
+                                **({"failed_phase": failure["phase"]} if failure else {})})
+                  counts[state] += 1
+
+              files = {file_of(n) for n in passed}
+              missing = sorted(set(map(file_of, paths)) - files)
+              skips = len(data.get("collection_skips", [])) if complete else None
+              errors = len(data.get("collection_failures", [])) if complete else None
+              collected = len(selected) if selected is not None else None
+              exact = (set(selected or []) == must_pass if must_pass else
+                       {file_of(n) for n in selected or []} == set(paths)
+                       and not excluded.intersection(observed | set(selected or [])))
+              ok = (rc == 0 and complete and data.get("session_exit_code") == 0
+                    and collected == len(nodes) == data.get("tests_collected") and bool(collected)
+                    and observed <= set(selected or []) and exact and not missing
+                    and must_pass <= passed and not errors
+                    and not any(counts[s] for s in ("failed", "in_flight", "unsettled", "not_run")))
+              state = ("PASS_WITH_SKIPS" if skips or counts["skipped"] or counts["xfail_or_xpass"] else "PASS") if ok else (
+                  "TIMEOUT" if rc == 124 else "FAIL" if rc else "EVIDENCE_INCOMPLETE")
+              row.update(state=state, source="results.json" if complete else "events.jsonl" if journal is not None else None,
+                         collected=collected, pytest_exit=data.get("session_exit_code") if complete else None,
+                         collection_skips=skips, collection_errors=errors, outcomes=dict(counts),
+                         files_without_pass=missing, required_without_pass=sorted(must_pass - passed), cases=cases)
+              save()
+              print(f"{name}: {state}, producer exit {rc}, {row['seconds']} s, {dict(counts)}", flush=True)
+              exits.append(rc or (0 if ok else 2))
+
+          proof["final_checkout_clean"] = clean()
+          save()
+          with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              print(f"### {group} · integration `{env['COMPOSITION']}`", file=out)
+              for name, row in proof["batches"].items():
+                  print(f"- {name}: {row['state']} (producer exit: {row['producer_exit']})", file=out)
+          raise SystemExit(next((code for code in exits if code), 0 if proof["final_checkout_clean"] else 2))
+          PY
+
+      - name: Upload only the allowlisted proof
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: selected-python-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selected-python.json
+          if-no-files-found: error
+          retention-days: 7
