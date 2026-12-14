@@ -365,6 +365,7 @@ def test_killed_child_retains_exact_operation_checkpoint(child_fixture):
     assert manifest["operation_id"] == error.operation_id
     assert len([row for row in _events(events) if row["kind"] == "generation"]) == 1
     rows = ledger_rows(root)
+    assert rows[-1]["attempt_id"] == custody["invocation_id"]
     assert rows[-1]["state"] == "dispatched" and not any(row["state"] == "released" for row in rows)
 
 

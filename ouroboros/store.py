@@ -609,29 +609,44 @@ def connect(path: pathlib.Path, tier: str, *, create: bool = False, wait_sec: fl
         query += "&vfs=" + ("win32-none" if os.name == "nt" else "unix-none")
     deadline = acquisition_deadline(wait_sec) if _deadline is None else _deadline
     sql_deadline = deadline if tier == TIER_ENFORCED else 0.0
-    conn = counted_connect(f"{path.absolute().as_uri()}?{query}", path, uri=True, isolation_level=None,
-                           timeout=store_connections.remaining_wait(sql_deadline), check_same_thread=not shared,
-                           _deadline=deadline)
-    conn.row_factory = sqlite3.Row
-    conn._store_kind = store_timing.kind_of(path)
-    try:
-        conn.execute("PRAGMA synchronous = FULL")
-        if journal_mode is None:
+    # Windows recovery after a killed writer can fail its first truncate (#5216). Only reopen
+    # an ordinary connection once, before journal setup or caller SQL, on the original deadline.
+    reopen = sys.platform == "win32" and not create and journal_mode is None
+    while True:
+        conn = counted_connect(f"{path.absolute().as_uri()}?{query}", path, uri=True, isolation_level=None,
+                               timeout=store_connections.remaining_wait(sql_deadline), check_same_thread=not shared,
+                               _deadline=deadline)
+        conn.row_factory = sqlite3.Row
+        conn._store_kind = store_timing.kind_of(path)
+        try:
+            conn.execute("PRAGMA synchronous = FULL")
+            reopen = False
+            if journal_mode is None:
+                store_connections.set_busy_timeout(conn, sql_deadline)
+                journal_mode = _journal_mode(path, tier) if create else _kept_journal(conn, path, tier)
+            if journal_mode:
+                actual = _set_journal_mode(conn, journal_mode, sql_deadline)
+                if actual != journal_mode.lower():
+                    raise sqlite3.OperationalError(f"store journal mode {actual}, expected {journal_mode}")
             store_connections.set_busy_timeout(conn, sql_deadline)
-            journal_mode = _journal_mode(path, tier) if create else _kept_journal(conn, path, tier)
-        if journal_mode:
-            actual = _set_journal_mode(conn, journal_mode, sql_deadline)
-            if actual != journal_mode.lower():
-                raise sqlite3.OperationalError(f"store journal mode {actual}, expected {journal_mode}")
-        store_connections.set_busy_timeout(conn, sql_deadline)
-        store_checkpoint.limit(conn, path)  # the kept journal size; on a store its job passes, the inline ceiling
-        store_connections.set_busy_timeout(conn, sql_deadline)
-    except BaseException as exc:
-        exc.rollback_confirmed = not conn.in_transaction
-        conn.close()
-        raise
-    conn._store_build = create
-    return conn
+            store_checkpoint.limit(conn, path)  # the kept journal size; on a store its job passes, the inline ceiling
+            store_connections.set_busy_timeout(conn, sql_deadline)
+        except BaseException as exc:
+            exc.rollback_confirmed = not conn.in_transaction
+            conn.close()
+            if not (reopen and exc.rollback_confirmed and isinstance(exc, sqlite3.OperationalError)
+                    and getattr(exc, "sqlite_errorname", None) == "SQLITE_IOERR_TRUNCATE"
+                    and (left := store_connections.remaining_wait(sql_deadline)) > 0):
+                raise
+            # Immediate reopen can hit the same failure. Allow a short release interval,
+            # and check again in case the thread woke after the caller's deadline.
+            time.sleep(min(0.02, left))
+            if not store_connections.remaining_wait(sql_deadline):
+                raise
+            reopen = False
+            continue
+        conn._store_build = create
+        return conn
 
 
 @contextlib.contextmanager
