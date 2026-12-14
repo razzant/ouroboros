@@ -417,7 +417,7 @@ class Player:
 
     def _older(self, event):
         """One older page read at the reading edge: the passage read when it lands is held to stay."""
-        hold = self.stand.hold('older')
+        hold = self.stand.hold('older', self.reader.room)
         feed = self.page.locator(self.feed(self.reader.room))
         start = feed.evaluate('el => el.scrollTop')
         step = 800
@@ -430,7 +430,10 @@ class Player:
                 break
             self.page.mouse.wheel(0, -step)
             self.page.wait_for_timeout(80)
-        assert hold['caught'], f"the reading edge read no older page (scrollTop {start} to {feed.evaluate('el => el.scrollTop')})"
+        # The last wheel's animation frame can still be deciding the read. As for a held opening,
+        # require the server to have received the request for this room before examining the passage.
+        assert hold['started'].wait(5), (
+            f"the reading edge read no older page (scrollTop {start} to {feed.evaluate('el => el.scrollTop')})")
         self.rest(self.reader.room, held=True)
         self.reader.settle(self.reader.room, self.facts(self.reader.room))
         self.stand.release()
