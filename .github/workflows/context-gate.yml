@@ -165,7 +165,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The capacity lane has its own budget: the battery's twelve minutes never spend it (55-74 s on a Mac, 28.11).
+  # The capacity check runs independently of the longer context suite.
   capacity:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -221,7 +221,8 @@ jobs:
           retention-days: 30
   context:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    # The old 12-minute job stopped during the first pass, before the retry and verdict.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:

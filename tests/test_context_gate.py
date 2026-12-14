@@ -77,8 +77,8 @@ def test_workflow_filters_cover_the_lane_and_request_builders():
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     assert set(jobs) == {"capacity", "context"} and {job["runs-on"] for job in jobs.values()} == {"ubuntu-latest"}
-    # Each its own budget, in parallel: the battery's twelve minutes never spend the capacity lane's ten.
-    assert {name: int(job["timeout-minutes"]) for name, job in jobs.items()} == {"capacity": 10, "context": 12}
+    # Keep both limits explicit and independent, including time for the retry and verdict.
+    assert {name: int(job["timeout-minutes"]) for name, job in jobs.items()} == {"capacity": 10, "context": 20}
     assert not any("needs" in job for job in jobs.values())
     assert "secrets." not in text and text.count("persist-credentials: false") == 2
 
