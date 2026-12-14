@@ -1,5 +1,5 @@
 # Isolated diagnostics. Runs only on this branch and does not publish.
-name: Verify timed SQLite opens and ordered card updates
+name: Observe the first ledger read after a controlled vision child exits
 on:
   push:
     branches: ['qa/release-wheel-and-process-20261214']
@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 65
+    timeout-minutes: 18
     defaults:
       run:
         shell: bash
@@ -21,37 +21,76 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: 73e6a5d87fb3ff13b17adf4bd9673b4b46ceb5c9
+          ref: d06e21231e3b9df1f7107382320f99820d5d8d2c
       - uses: ./.github/actions/setup-python-env
         with:
           interpreter: shipped
           install-project: 'false'
-      - name: Check SQLite deadlines and cold costs on shipped Python
-        id: stores
+      - name: Read the same synthetic ledger after a refusal and preserve the original failure
         run: |
-          py=.venv/bin/python
-          if [[ "$RUNNER_OS" == Windows ]]; then py=.venv/Scripts/python.exe; fi
+          py=.venv/Scripts/python.exe
           exe="$("$py" -c 'import sys; print(sys.executable)' | tr -d '\r')"
-          "$py" -I -S scripts/safe_test.py --timeout 1700 -- "$exe" -m pytest -vv --tb=short -p no:cacheprovider \
-            tests/test_store.py::test_cold_open_cost_is_independent_of_the_time_spent_opening \
-            tests/test_store_connections.py tests/test_store_capture_readers.py tests/test_child_duty_rest.py \
-            tests/test_maintenance_child.py::test_the_dispatchers_look_costs_the_same_whatever_the_server_and_the_ledger_hold \
-            tests/test_projection_boundaries.py tests/test_hot_facts.py tests/test_recurring_pass_cost.py \
-            tests/test_cost_contract.py::test_a_restored_stand_measures_what_its_build_measured
-      - name: Install both engines using the locked environment
-        id: engines
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-        run: .venv/bin/python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
-      - name: Check that Back reaches the closed portal without any detail read
-        if: ${{ !cancelled() && steps.engines.outcome == 'success' }}
-        env:
-          OUROBOROS_RUN_UI_SMOKE: "1"
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
-          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
-        run: |
-          xvfb-run -a .venv/bin/python -I -S scripts/safe_test.py --timeout 1250 -- "$PWD/.venv/bin/python" -m pytest -vv --tb=short -o addopts="" -m ui_browser \
-            tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut \
-            tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_root_moved_to_a_project_lands_on_its_portal_shut \
-            tests/test_task_card_b_browser.py::test_a_main_portal_keeps_its_own_composition
+          witness="$(cat <<'PYTHON'
+          REPETITIONS=10
+          import os, sqlite3, time, pytest
+          from ouroboros import usage_store
+          from tests import test_vision_model_wait as suite
+
+          def error_info(exc):
+              rows = []
+              while exc is not None and len(rows) < 5:
+                  rows.append((type(exc).__name__, getattr(exc, "sqlite_errorname", None), getattr(exc, "sqlite_errorcode", None), getattr(exc, "winerror", None)))
+                  exc = exc.__cause__ or exc.__context__
+              return rows
+
+          def sizes(root):
+              store = root / usage_store.STORE_REL
+              result = {}
+              for part in ("", "-wal", "-shm", "-journal"):
+                  try:
+                      result[part or "main"] = os.stat(str(store) + part).st_size
+                  except OSError as exc:
+                      result[part or "main"] = exc.errno
+              return result
+
+          class Observe:
+              @pytest.fixture(autouse=True)
+              def capture(self, monkeypatch):
+                  expected = {}
+                  unknown = suite.vision_process._unknown
+                  read = suite.ledger_rows
+                  def remember(*args, **kwargs):
+                      failure = unknown(*args, **kwargs)
+                      expected["id"] = failure.physical_attempt_capture.attempt_id
+                      return failure
+                  def lookup(root):
+                      try:
+                          rows = read(root)
+                      except Exception as first:
+                          start = time.monotonic()
+                          print("COLD_ERROR", error_info(first), sizes(root), flush=True)
+                          for delay in (0, 0.02, 0.1, 0.5, 1.0):
+                              if delay:
+                                  time.sleep(delay)
+                              try:
+                                  rows = read(root)
+                              except Exception as again:
+                                  print("SAME_STORE_ERROR", round(time.monotonic()-start, 4), error_info(again), sizes(root), flush=True)
+                              else:
+                                  same = bool(rows and expected.get("id") and rows[-1].get("attempt_id")==expected["id"])
+                                  print("SAME_STORE_READ", round(time.monotonic()-start, 4), same, [r["state"] for r in rows], sizes(root), flush=True)
+                                  break
+                          raise
+                      assert rows and expected["id"] and rows[-1]["attempt_id"] == expected["id"]
+                      print("COLD_OK", [r["state"] for r in rows], sizes(root), flush=True)
+                      return rows
+                  monkeypatch.setattr(suite.vision_process, "_unknown", remember)
+                  monkeypatch.setattr(suite, "ledger_rows", lookup)
+          name="test_killed_child_retains_exact_operation_checkpoint"
+          original=getattr(suite,name)
+          setattr(suite,name,pytest.mark.parametrize("child_fixture",range(REPETITIONS),indirect=True)(original))
+          print("SQLITE",sqlite3.sqlite_version,flush=True)
+          raise SystemExit(pytest.main(["-vv","-s","--tb=short","-p","no:cacheprovider","tests/test_vision_model_wait.py::"+name],plugins=[Observe()]))
+          PYTHON
+          )"
+          "$py" -I -S scripts/safe_test.py --timeout 720 -- "$exe" -c "$witness"
