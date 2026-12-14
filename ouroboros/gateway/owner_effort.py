@@ -1,4 +1,4 @@
-"""Save the composer's effort, live Subagents choice, chat model and processing tier for its room."""
+"""The room composer's owner choices and the optional next message in its empty field."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ RANGE_FIELDS = ("min", "recommended", "max")
 
 
 def owner_composer_routes() -> list[Route]:
-    """The four composer capsules' owner writes (Model's tier its own), for Main or the named room.
+    """The four capsules' owner writes and the field's suggestion, for Main or the named room.
 
     Their paths and handlers stay together here; the gateway mounts the family.
     Context's writer retains its settings/capability authority in ``settings``.
@@ -48,8 +48,39 @@ def owner_composer_routes() -> list[Route]:
         Route("/api/owner/effort-range", endpoint=api_owner_effort_range, methods=["POST"]),
         Route("/api/owner/subagents-mode", endpoint=api_owner_subagents_mode, methods=["POST"]),
         Route("/api/owner/chat-model", endpoint=api_owner_chat_model, methods=["POST"]),
+        Route("/api/chat/suggestion", endpoint=api_prompt_suggestion, methods=["POST"]),
         Route("/api/owner/chat-processing", endpoint=api_owner_chat_processing, methods=["POST"]),
     ]
+
+
+async def api_prompt_suggestion(request: Request) -> JSONResponse:
+    """Wait only for the preview window. The worker keeps custody of a late attempt."""
+    import asyncio
+    import time
+
+    from ouroboros.config import PROMPT_SUGGESTION_TIMEOUT_SEC
+    from ouroboros.gateway._helpers import json_error
+    from ouroboros.gateway.history_contracts import PromptSuggestionRequest
+    from ouroboros.gateway.schema import validate_ingress
+    from ouroboros.prompt_suggestion import suggest
+    from ouroboros.task_results import validate_task_id
+
+    body = await request_json_or(request, {})
+    if (validate_ingress(body, PromptSuggestionRequest) or set(body) != {"task_id", "chat_id", "client_message_id"}
+            or not body["client_message_id"].strip() or type(body["chat_id"]) is not int):
+        return json_error("Expected a task, room and message id.", 400)
+    try:
+        task_id = validate_task_id(body["task_id"])
+    except ValueError as exc:
+        return json_error(str(exc), 400)
+    deadline = time.time() + PROMPT_SUGGESTION_TIMEOUT_SEC
+    try:
+        line = await asyncio.wait_for(asyncio.to_thread(
+            suggest, request_drive_root(request), task_id, body["chat_id"], body["client_message_id"], deadline,
+        ), PROMPT_SUGGESTION_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        line = ""
+    return JSONResponse({"suggestion": line}, headers={"Cache-Control": "no-store"})
 
 
 def effort_range_refusal(body: Any) -> str:

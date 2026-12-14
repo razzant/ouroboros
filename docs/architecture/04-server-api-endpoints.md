@@ -244,6 +244,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/chat/history` | |
 | GET | `/api/chat/archive` | |
 | GET | `/api/chat/search` | |
+| POST | `/api/chat/suggestion` | Optional Codex request after a direct web reply (CLIENT_CONTRACT §5) |
 | GET | `/api/recall` | neighbour door (CLIENT_CONTRACT §5) |
 | GET | `/api/logs/{name}` | |
 | GET | `/api/logs/{name}/raw` | |

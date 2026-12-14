@@ -3030,15 +3030,8 @@ export function createChatInstance({
         }
     }
 
-    onWs('typing', (msg) => {
-        if (!isMyThread(msg)) return;  // each column shows typing only for its own thread
-        // Typing frame is submission receipt, never liveness: re-reads state at once, retires linked
-        // `Sending...` only when that read answers: room steps from Sending... to server's word.
-        const cmid = String(msg.client_message_id || '');
-        if (!cmid) return;
-        void refreshHeaderControlState().then(() => {
-            if (pendingSubmissions.delete(cmid)) syncChatStatus();
-        });
+    onWs('typing', msg => {
+        if (isMyThread(msg)) void ownerSends.typing(msg, refreshHeaderControlState, syncChatStatus);
     });
 
     const isMyThread = msg => chatThreadAccepts(msg, isMain, chatId, state.projectChatIds);
@@ -3049,6 +3042,7 @@ export function createChatInstance({
     onWs('chat', (msg) => {
         if (foreignProfile()) return;  // live frames of another profile never render (#3294)
         if (!isMyThread(msg)) return;
+        composer.suggestion.chat(msg);
         if (msg.system_type === 'initialization_notice' && (ownerSends.outcome(msg), leaving)) return;
         if (msg.system_type === 'project_question_pointer') { chatDecision.appendQuestionPointer(msg); return; }
         if (msg.role === 'user') {
@@ -3191,6 +3185,7 @@ export function createChatInstance({
         if (!isMyLogThread(msg)) return;
         withRemoteActivity(() => updateLiveCardFromLogEvent({ ...msg.data, _live_tool_frame: !msg.data._historical }));
         drawTextBubble.heard(msg.data);
+        if (msg.data.type === 'task_done') void composer.suggestion.finished(msg.data);
         if (!msg.data._historical && ['task_done', 'task_model_wait'].includes(msg.data.type)) reread();
     });
 
@@ -3223,7 +3218,7 @@ export function createChatInstance({
         buildQuizCard: chatDecision.buildQuizCard,
         applyQuizStateFrame: chatDecision.applyQuizStateFrame,
         messagesRoot: () => messagesDiv,
-        deliverContentMutation: withRemoteActivity,
+        deliverContentMutation: withRemoteActivity, onLiveDelivery: composer.suggestion.delivery,
         onQuestionFrame: reread,
     });
 
@@ -3267,6 +3262,7 @@ export function createChatInstance({
     // A disconnect: written sends not yet saved say so and the room shows the outage; away, which sends it doubts is
     // decided now (custody) and both are drawn on its return (`stay`).
     onWs('close', () => {
+        composer.suggestion.clear();
         chatDecision.look(true);
         if (!unopened()) {
             closedSinceOpen = true; catchUp.cancel(undefined, true);
@@ -3355,6 +3351,7 @@ export function createChatInstance({
         leave: () => {
             if (leaving) return;
             sharedRead.flush();
+            composer.suggestion.clear();
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
             catchUp.cancel();  // its return reads, and says so, anew
             // Left in an outage (down after the page's socket opened), it will not hear the reconnect that forgets a

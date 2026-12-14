@@ -6173,6 +6173,53 @@ textarea.chat-input[data-sizing="fit"] { overflow-y: hidden; }
 #chat-input::placeholder,
 textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 
+/* The suggestion has no editable bytes or layout height. The field keeps its caret and focus. */
+.chat-suggestion {
+    position: absolute;
+    inset: 0 4px;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    pointer-events: none;
+    color: var(--text-secondary);
+    font-size: var(--type-section);
+    line-height: 1.45;
+}
+.chat-suggestion[hidden],
+.drag-active .chat-suggestion,
+.chat-text-box textarea:not(:placeholder-shown) ~ .chat-suggestion { display: none; }
+:is(#chat-input, textarea.chat-input):has(~ .chat-suggestion:not([hidden]))::placeholder { color: transparent; }
+.chat-suggestion [data-prompt-text] {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+/* Only the key is drawn. The hit area leaves the line height unchanged. */
+.chat-suggestion button {
+    flex: none;
+    pointer-events: auto;
+    cursor: pointer;
+    padding: var(--space-1) 0;
+    background: transparent;
+    border: 0;
+    color: var(--text-secondary);
+}
+.chat-suggestion kbd {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    font-family: inherit;
+    font-size: var(--type-meta);
+    font-weight: 500;
+    line-height: var(--line-meta);
+    padding: 1px 5px;
+    border: 1px solid rgba(var(--neutral-rgb), 0.2);
+    border-radius: var(--space-1);
+}
+.chat-suggestion kbd span { font-size: var(--type-body); line-height: 1; }
+.chat-suggestion button:hover kbd { color: var(--text-primary); background: var(--tone-quiet-hover); }
+.chat-suggestion button:focus-visible { outline: 2px solid var(--focus-accent-border); }
+
 .chat-send-group {
     flex: 0 0 auto;
     align-self: flex-end;

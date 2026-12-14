@@ -1107,6 +1107,7 @@ export function createChatMedia({
         applyQuizStateFrame,
         messagesRoot,
         deliverContentMutation = (mutate) => mutate(),
+        onLiveDelivery = () => {},
         // A live question or its lifecycle changed what waits for the owner: the caller re-reads the state.
         onQuestionFrame = () => {},
     }) {
@@ -1188,6 +1189,7 @@ export function createChatMedia({
         // the authoritative active set intact; sync derives the header from it.
         const deliver = (append) => (msg) => {
             if (!isMyThread(msg)) return;
+            onLiveDelivery();
             hideTypingIndicatorOnly();
             syncChatStatus();
             deliverContentMutation(() => append(msg));

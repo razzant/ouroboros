@@ -26,8 +26,10 @@ import logging
 import pathlib
 import threading
 import time
-from dataclasses import replace
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+
+from ouroboros.light_text import refresh_root_cost as _refresh_root_cost_after_naming
+from ouroboros.light_text import short_light_text, visible_light_text
 
 log = logging.getLogger("ouroboros.project_naming")
 
@@ -97,30 +99,8 @@ def clean_model_title(text: object, max_len: int = MAX_PROJECT_NAME) -> str:
 
 
 def visible_model_title(msg: Any, usage: Any) -> str:
-    """The title a model reply visibly carries, or "" when the reply is no usable answer.
-
-    Reads the provider's own terminal facts (``reply_usability``: a refusal, filter or failed reply; a cut at the
-    output limit) and only the reply's visible words: the round's one visible-text rule (``loop_messages``: no
-    thinking, reasoning or Gemini ``thought`` part, whose marker may sit on an untyped part), and on a Responses reply
-    that marks its phases only the ``final_answer`` text, never commentary. Lexical cleanup stays
-    ``clean_model_title``'s."""
-    from ouroboros._usage_response import (
-        CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS, response_finish_reason, usage_reply_unfinished,
-        usage_reply_usability,
-    )
-    from ouroboros.loop_messages import _visible_round_text
-    from ouroboros.openai_responses_custody import final_answer_text
-
-    if (not isinstance(msg, dict) or msg.get("refusal")
-            or usage_reply_usability(usage, msg) != "usable" or usage_reply_unfinished(usage)):
-        return ""
-    if str(response_finish_reason(usage, msg)[1] or "").strip().lower() in OUTPUT_LIMIT_FINISH_REASONS | CONTENT_REFUSAL_FINISH_REASONS:
-        return ""
-    final = final_answer_text(msg)
-    content = msg.get("content") if final is None else final
-    if isinstance(content, list):
-        content = [block for block in content if isinstance(block, dict) and not block.get("thought")]
-    return clean_model_title(_visible_round_text(content))
+    """Apply title formatting only to a usable, complete, visible reply."""
+    return clean_model_title(visible_light_text(msg, usage))
 
 
 def _naming_timeout_sec() -> float:
@@ -149,45 +129,6 @@ def _naming_async_timeout_sec() -> float:
         return float(runtime_setting("OUROBOROS_PROJECT_NAMING_ASYNC_TIMEOUT_SEC", default))
     except (TypeError, ValueError):
         return float(default)
-
-
-def _project_naming_usage_scope(drive_root: Optional[Any], task_id: str):
-    """Bind a naming send to its task tree even from a daemon/gateway thread."""
-    from ouroboros.config import runtime_setting
-
-    from ouroboros.usage_accounting import UsageScope, current_usage_scope
-
-    active = current_usage_scope()
-    if active is not None:
-        return replace(active, category="project_naming", source="project_naming")
-
-    persisted: dict[str, Any] = {}
-    try:
-        if drive_root is not None and task_id:
-            from ouroboros.task_results import load_task_result
-
-            persisted = load_task_result(drive_root, task_id) or {}
-    except Exception:
-        log.debug("project naming task scope lookup failed", exc_info=True)
-    metadata = persisted.get("metadata") if isinstance(persisted.get("metadata"), dict) else {}
-    scoped_task_id = str(persisted.get("task_id") or metadata.get("task_id") or task_id or "project_naming")
-    root_task_id = str(persisted.get("root_task_id") or metadata.get("root_task_id") or scoped_task_id)
-    parent_task_id = str(persisted.get("parent_task_id") or metadata.get("parent_task_id") or "")
-    budget_root = persisted.get("budget_drive_root") or metadata.get("budget_drive_root") or drive_root
-    try:
-        root_limit = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
-    except (TypeError, ValueError):
-        root_limit = 0.0
-    # No copy of the total budget: the reservation resolves the live limit (``usage_accounting._global_limit``).
-    return UsageScope(
-        drive_root=budget_root,
-        task_id=scoped_task_id,
-        root_task_id=root_task_id,
-        parent_task_id=parent_task_id,
-        category="project_naming",
-        source="project_naming",
-        root_limit_usd=root_limit if root_limit > 0 else None,
-    )
 
 
 def llm_project_name(
@@ -233,7 +174,7 @@ def llm_project_name(
     if not text.strip():
         return ""
     try:
-        from ouroboros.llm_routing import expect_connection, resolve_target, target_connection_identity
+        from ouroboros.llm_routing import resolve_target, target_connection_identity
         from ouroboros.route_choice import live_route_scope
 
         if selected is not None:
@@ -259,48 +200,14 @@ def llm_project_name(
         deadline_ts = time.time() + _naming_timeout_sec()
         if caller_deadline_ts is not None:
             deadline_ts = min(deadline_ts, caller_deadline_ts)
-        from ouroboros import model_concurrency
-        from ouroboros.llm import LLMClient
-        from ouroboros.llm_openai_compatible import SERVICE_EFFORT
-
-        client = llm_client or LLMClient()
-        # Conversion uses the full input or refuses; the optional card namer still discloses its head view.
+        # Conversion uses the full input or refuses. A card title can use a disclosed head view.
         naming_input = text if single_attempt or len(text) <= 4000 else text[:4000] + " …[request truncated for naming]"
-        chat_kwargs = dict(
-            messages=[{"role": "user", "content": _NAMING_PROMPT.format(request=naming_input)}],
-            model=model,
-            model_role="light",
-            tools=None,
-            reasoning_effort=SERVICE_EFFORT,
-            max_tokens=256,
-            use_local=use_local,
-            model_account_override=account,
-            timeout=max(0.0, deadline_ts - time.time()),
-            caller_deadline_ts=deadline_ts,
+        answer = short_light_text(
+            _NAMING_PROMPT.format(request=naming_input), selected=(model, use_local, account, expected),
+            deadline_ts=deadline_ts, remaining=deadline_ts - time.time(), single_attempt=single_attempt,
+            drive_root=drive_root, task_id=task_id, category="project_naming", llm_client=llm_client,
         )
-        from contextlib import nullcontext
-
-        from ouroboros.usage_accounting import physical_attempt_limit, usage_scope
-
-        if single_attempt:
-            chat_kwargs["wait_for_resources"] = False
-        limit = physical_attempt_limit(1) if single_attempt else nullcontext()
-        with model_concurrency.model_call_scope(model, use_local, deadline_ts=deadline_ts):
-            with usage_scope(_project_naming_usage_scope(drive_root, task_id)), limit:
-                with expect_connection(model, expected) if expected is not None else nullcontext():
-                    if drive_root is not None:
-                        from ouroboros.llm_observability import chat_observed
-
-                        msg, _usage = chat_observed(
-                            client,
-                            drive_root=drive_root,
-                            task_id=str(task_id or "project_naming"),
-                            call_type="project_naming",
-                            **chat_kwargs,
-                        )
-                    else:
-                        msg, _usage = client.chat(**chat_kwargs)
-        return visible_model_title(msg, _usage)
+        return clean_model_title(answer)
     except Exception as exc:
         from ouroboros.llm_attempt import ConnectionUnavailable
         from ouroboros.transport_custody import ProviderNotDispatched
@@ -381,23 +288,6 @@ async def llm_project_name_async(
             if recorded.get(flag):
                 outcome[flag] = True
     return title
-
-
-def _refresh_root_cost_after_naming(drive_root: Any, task_id: str) -> None:
-    """Refresh a terminal root projection after the naming attempt settles."""
-    try:
-        from types import SimpleNamespace
-
-        from ouroboros.agent_task_pipeline import _set_root_post_task_checkpoint
-        from ouroboros.task_results import load_task_result
-
-        current = load_task_result(drive_root, task_id) or {}
-        refreshed = {**current, "id": task_id, "budget_drive_root": str(drive_root)}
-        _set_root_post_task_checkpoint(
-            SimpleNamespace(drive_root=pathlib.Path(drive_root)), refreshed, "refresh",
-        )
-    except Exception:
-        log.debug("project naming cost refresh failed for %s", task_id, exc_info=True)
 
 
 def _light_shares_turn_slot(light: Tuple[str, bool], turn_lead: Optional[Dict[str, Any]]) -> bool:

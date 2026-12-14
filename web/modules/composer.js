@@ -26,6 +26,7 @@ import { bindComposerChips } from './composer_chips.js';
 import { bindVoiceControls } from './voice_controls.js';
 import { bindConversationControls } from './conversation_controls.js';
 import { draftPlace, flySent } from './send_flight.js';
+import { bindPromptSuggestion } from './composer_suggestion.js';
 import { createSavedDraft } from './composer_draft.js';
 
 const CHAT_DRAFT_VERSION_KEY = 'ouro_chat_draft_version';
@@ -62,6 +63,12 @@ export function composerMarkup() {
                         <div class="chat-text-box">
                             <textarea id="chat-input" placeholder="${MESSAGE_PLACEHOLDER}" rows="1" autocorrect="on" autocapitalize="sentences" spellcheck="true"></textarea>
                             <span class="chat-drop-hint" aria-hidden="true" data-i18n-skip></span>
+                            <span class="chat-suggestion" data-prompt-suggestion hidden>
+                                <span data-prompt-text data-i18n-skip dir="auto"></span>
+                                <button type="button" class="ui-hit-area" data-prompt-tab aria-label="Insert suggestion" tabindex="-1">
+                                    <kbd data-i18n-skip aria-hidden="true"><span>⇥</span>Tab</kbd>
+                                </button>
+                            </span>
                         </div>
                         <span class="chat-voice-slot" data-composer-voice hidden></span>
                         <div class="chat-send-group">
@@ -195,13 +202,14 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     const plusBtn = byId('plus');
     const fileInput = byId('file-input');
     let destroyed = false, cognitionRead = false;
+    let suggestion;
     let ownerControls = null;  // the room's capsules, made below: the Send word asks its Model before then too
     // A Panic attempt (chat_activity.js raises ouro:panic once its frame is sent) ends this page's own
     // work: an ordinary send or retry begun before it stops at its next await and never resumes,
     // whatever the socket does later. A Send the owner makes afterwards is a new submission. The
     // branch below still sends Panic first — never delayed, never altered.
     let panicGeneration = 0;
-    const onPanicStop = () => { panicGeneration += 1; };
+    const onPanicStop = () => { panicGeneration += 1; suggestion?.clear(); };
     globalThis.addEventListener?.('ouro:panic', onPanicStop);
     const versionKey = storeKey(CHAT_DRAFT_VERSION_KEY);
     const newVersion = () => globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -227,6 +235,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         } catch {}
     }
     function invalidateDraft() {
+        suggestion?.clear();
         draftVersion = newVersion();
         keepDraftVersion();
     }
@@ -436,6 +445,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             keepDraftVersion(true);
         }
         syncSendWord();  // the emptied field (a command just sent, too) says what the next press does
+        if (current) suggestion.sent(result.clientMessageId);
         flySent({ from: draft, row: onSent({ text, frame, reply, result, views: uploadedAttachments.map((item) => item.view) }) });
     }
 
@@ -491,6 +501,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         const placeholder = sure ? 'New task...' : picked ? 'Reply or new task...' : MESSAGE_PLACEHOLDER;
         const field = input.placeholder;
         if (!shows(input, field, placeholder) && (!field || FIELD_WORDS.some((own) => shows(input, field, own)))) input.placeholder = placeholder;
+        suggestion?.check();
     }
     const handedBack = typeof MutationObserver === 'function' ? new MutationObserver(() => syncSendWord()) : null;
     handedBack?.observe(sendBtn, { childList: true });
@@ -547,8 +558,12 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
     }
     input.addEventListener('input', onInput);
 
+    suggestion = bindPromptSuggestion({ input, page, chatId,
+        ready: () => !destroyed && !ws.foreignProfile?.() && !page.hidden && !attachments.count && !attachments.busy
+            && !sendBtn.disabled && !replies.echoRow() && !newWorkFor('', null) && shows(input, input.placeholder, MESSAGE_PLACEHOLDER),
+        insert: text => composer.insertAtCursor(text) });
     const composer = {
-        input,
+        input, suggestion,
         // `setSections(sections)` adds items after Attach file; see createPlusMenu.
         plusMenu,
         // Empty and hidden until a control mounts into them: the dictation mic between the field and Send, and
@@ -628,6 +643,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         hasPendingWork: () => attachments.count > 0 || attachments.busy,
         destroy() {
             destroyed = true;
+            suggestion.destroy();
             handedBack?.disconnect();
             globalThis.removeEventListener?.('ouro:panic', onPanicStop);
             for (const dispose of contributed) dispose();

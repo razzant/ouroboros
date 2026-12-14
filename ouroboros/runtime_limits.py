@@ -19,6 +19,9 @@ from ouroboros.settings_defaults import (
 from ouroboros.settings_integrity import runtime_setting
 from ouroboros.settings_scales import optional_bound_value
 
+# The composer can wait this long for an optional next message after an answer.
+PROMPT_SUGGESTION_TIMEOUT_SEC = 8.0
+
 # Local model-operation status polling; not a provider deadline or quota timer.
 CLAUDEXOR_MODEL_POLL_INTERVAL_SEC = 0.25
 # Existing CLI RPC (10s), termination confirmation (20s), and process startup slack.

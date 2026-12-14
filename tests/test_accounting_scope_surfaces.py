@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ouroboros import project_naming
+from ouroboros import light_text, project_naming
 from ouroboros.task_results import STATUS_RUNNING, write_task_result
 from ouroboros.usage_accounting import UsageScope, current_usage_scope, usage_scope
 
@@ -139,7 +139,7 @@ def test_a_surface_scope_reserves_against_the_live_total_budget(tmp_path, monkey
     monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", tmp_path / "settings.json")  # none saved: the env answers
     monkeypatch.setenv("TOTAL_BUDGET", "1")
     _reach_one_dollar(tmp_path)
-    scope = {"naming": lambda: project_naming._project_naming_usage_scope(tmp_path, "naming-task"),
+    scope = {"naming": lambda: light_text.light_usage_scope(tmp_path, "naming-task", "project_naming"),
              "translation": lambda: ui_translation._usage_scope(tmp_path),
              "review": lambda: review_substrate.build_review_usage_scope(None, drive_root=tmp_path,
                                                                        task_id="review-task", surface="plan"),

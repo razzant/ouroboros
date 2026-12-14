@@ -19,6 +19,18 @@ except ImportError:  # pragma: no cover - Python 3.10 compatibility.
     from typing_extensions import Literal, NotRequired, Required, TypedDict  # type: ignore[assignment]
 
 
+class PromptSuggestionRequest(TypedDict):
+    """The completed turn and the submitting composer's own message identity."""
+
+    task_id: str
+    chat_id: int
+    client_message_id: str
+
+
+class PromptSuggestionResponse(TypedDict):
+    suggestion: str  # empty when unavailable, declined or already attempted
+
+
 class RequestedExecutorRoute(TypedDict):
     """The executor a subagent selected as a card shows it: no local connection name, not the launch address."""
 

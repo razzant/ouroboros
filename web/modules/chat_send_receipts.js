@@ -46,5 +46,15 @@ export function createOwnerSendReceipts({ feed, chatId, unconfirmed, replies, co
         return own;
     }
 
-    return { local, settle, mark, confirm: confirmRow, outcome };
+    // A typing frame links the owner's submission to the turn. Only a state read settles Sending,
+    // and only the live completion can ask for a preview.
+    async function typing(msg, refresh, syncStatus) {
+        const id = String(msg.client_message_id || '');
+        if (!id) return;
+        composer()?.suggestion.typing(msg);
+        await refresh();
+        if (pending.delete(id)) syncStatus();
+    }
+
+    return { local, settle, mark, confirm: confirmRow, outcome, typing };
 }

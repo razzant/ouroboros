@@ -17,22 +17,17 @@ def test_review_query_model_max_tokens():
 
 
 def test_project_naming_max_tokens_pinned():
-    """v6.40 drift-guard (DEVELOPMENT #13): the LIGHT project-naming one-shot stays a TINY
-    budget (256) — pinned so it can't silently drift up and matches the ARCHITECTURE
-    'LLM output token budgets' table row."""
-    import ast
-    from pathlib import Path
+    """Check the 256-token budget at the Light client boundary, including the shared text helper."""
+    from unittest.mock import Mock
 
-    src = Path("ouroboros/project_naming.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    found = [
-        node.value.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.keyword)
-        and node.arg == "max_tokens"
-        and isinstance(node.value, ast.Constant)
-    ]
-    assert 256 in found, f"Expected max_tokens=256 in project_naming.py, got {found}"
+    from ouroboros.project_naming import llm_project_name
+
+    client = Mock()
+    client.chat.return_value = ({"content": "Garden map"}, {})
+    assert llm_project_name("Map the garden", llm_client=client, single_attempt=True,
+                            selected=("fixture", False, "", None)) == "Garden map"
+    client.chat.assert_called_once()
+    assert client.chat.call_args.kwargs["max_tokens"] == 256
 
 
 def test_provider_test_max_tokens_pinned():

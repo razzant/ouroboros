@@ -34,7 +34,7 @@ OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `ma
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |
 | Post-task evolution promotion decision (`post_task_evolution`; no `max_tokens`, the client default) | 65,536 |
 | Skill publish PR body generation | 8,192 |
-| Project naming LIGHT one-shot (`project_naming.llm_project_name`) | 256 |
+| Light project names and next-message suggestions (`light_text.short_light_text`) | 256 (a reserve on Codex) |
 | Provider Test (`llm_probe`; OpenAI tool call 4,096, Kimi Code 512) | 16 |
 
 Naming/translation share one deadline; earliest wins, detached naming costs unpublished. Naming's one view serves slot, target and dispatch and binds the selected connection (its account, else the generation of the document read, so a save before the send refuses); unreadable pins; a typed refusal dispatches no model (an approved server engine may hold the request). Translation and memory consolidation keep their routing: translation binds no connection, a cloud Light without a credential takes the first credentialed slot instead (`ui_translation._light_route`).

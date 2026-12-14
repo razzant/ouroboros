@@ -355,6 +355,10 @@ Some `chat` frames are transient, not history: `system_type: "initialization_not
 
 **Annotation receipts.** With `source_row_address`, only that physical row or its exact retained copy wears the receipt; `""` names none. A picker dispatches once its row is readable. An older one naming only a client id stays open while two readable rows of its room carry it. Id-less sources have none. `project_chat_id` names the destination.
 
+### Suggesting the next message
+
+A client that wants a preview can correlate its own `client_message_id` with the live `typing.activity_id`. After receiving both the answer and that direct task's successful `task_done` log frame, while the field is empty, send `POST /api/chat/suggestion` with `{chat_id, client_message_id, task_id}`. The server uses up to 4,000 characters from the start of the saved web message and the end of the reply, marking any omissions. Codex on the responding engine must also serve Light. This extra request may use quota or credits. Never request it from history or retry it. A 200 response carries `{suggestion}`, an empty string when unavailable or already attempted. A malformed request gets 400. Show the text as an optional preview, discard it on edits or a newer turn and require separate actions to insert and send.
+
 ### Sending a message
 
 Send `{"type": "chat", "content": "...", "client_message_id": "<unique id>", "chat_id": <thread>}`:

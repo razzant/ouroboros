@@ -154,6 +154,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/fs/dirs",
     "GET /api/chat/history",
     "GET /api/chat/search",
+    "POST /api/chat/suggestion",
     "GET /api/recall",
     "GET /api/chat/archive",
     "GET /api/logs/{name}",
@@ -564,6 +565,8 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="an error page echoes the cursor sent, so the same request can be repeated; "
              "reason, mode, decision and detail only say why the read was made (counted, never a selector); "
              "repair=settled: after reads answer a shown task that settled with `repairs`"),
+    "POST /api/chat/suggestion": Shape("200:PromptSuggestionResponse 400:ErrorResponse", "PromptSuggestionRequest",
+        note="One optional Codex prediction for a completed direct web turn. May use quota or credits."),
     "GET /api/chat/search": Shape(
         "200,400,409,503:ChatSearchResponse", query="chat_id q cursor",
         note="read-only; one bounded read of the room's saved messages as candidates, newest first; the cursor continues older"),

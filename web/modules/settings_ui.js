@@ -7,6 +7,7 @@
  * rows saved. */
 import { apiClient, apiFetch } from './api_client.js';
 import { openConfirmDialog } from './confirm_dialog.js';
+import { bindPromptPreference } from './composer_suggestion.js';
 import { getContributions } from './contributions.js';
 import { mountDesktopShell } from './desktop_shell.js';
 import { mountInterfaceSize } from './interface_size.js';
@@ -212,13 +213,15 @@ function mountAppearance(container) {
     const fact = (row) => (row.id === 'appearance:size'
         ? '<span class="settings-row-fact" id="interface-size-note" data-interface-size-note role="status" aria-live="polite"></span>' : '');
     container.innerHTML = card({ title: 'On this device', attrs: 'data-interface-size',
-        rows: ['appearance:theme', 'appearance:size'].map((id) => settingsRow(rowById(id), { custom, fact })).join(''),
+        rows: ['appearance:theme', 'appearance:size'].map((id) => settingsRow(rowById(id), { custom, fact })).join('')
+            + settingsRow(rowById('appearance:suggestions'), { custom: row => switchHtml(row, 'data-prompt-toggle') }),
         after: note('class="settings-card-note theme-status" data-theme-status role="status" aria-live="polite"')
             + note('data-shell-storage-status role="status" aria-live="polite"') })
         + languageBlockHtml();
     globalThis.ouroTheme?.mount();
     // The desktop app says where it keeps this device's choices (a fact of the app, which is not updated with the core).
-    const disposers = [mountInterfaceSize(container), bindLanguageSettings(container), mountDesktopShell(container)];
+    const disposers = [mountInterfaceSize(container), bindLanguageSettings(container), mountDesktopShell(container),
+        bindPromptPreference(container.querySelector('[data-prompt-toggle]'))];
     return { unmount() { disposers.forEach((dispose) => dispose()); } };
 }
 
