@@ -404,30 +404,12 @@ window.FHX.onResize = function (fn) {
   window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(() => { if (Math.abs(window.innerWidth - w) > 40) { w = window.innerWidth; fn(); } }, 180); });
 };
 
-/* The five per-model cards: a click opens that model's leaderboard. */
-(function () {
-  const X = window.FHX;
-  X.modelCards = function (el, onPick) {
-    el.innerHTML = `<div class="grid5">${X.models.map((mm) => {
-      const m = mm.id, rows = X.rows(m), s = X.standing(m), o = X.ouroRow(m);
-      const pick = [o, rows.find((r) => r.h.id !== 'ouroboros'), rows.find((r) => r.h.id === 'claude-code'), rows.find((r) => r.h.id === 'codex')];
-      const seen = new Set(); const list = pick.filter((r) => r && !seen.has(r.h.id) && seen.add(r.h.id)).sort((a, b) => b.s.p - a.s.p);
-      const lead = s.rank === 1 ? `of 23 · ${X.pts(s.lead)} over ${X.esc(s.best.h.label)}` : `of 23${o.tied ? ' (tied)' : ''} · best: ${X.esc(s.best.h.label)} ${X.pct(s.best.s.p)}`;
-      return `<button type="button" class="mcard" data-m="${m}"><h3>${X.esc(mm.label)}</h3>
-        <div class="big ${s.rank === 1 ? 'win' : ''}">#${s.rank}</div><div class="lead">${lead}</div>
-        <ul class="mrows">${list.map((r) => `<li class="${r.h.id === 'ouroboros' ? 'ou' : ''}"><span class="r">${r.rank}</span>${X.mark(r.h.mark, 16)}<span class="n">${X.esc(X.name(r.h))}</span><span class="v">${r.s.p.toFixed(1)}%</span><span class="b"><i style="width:${X.barWidth(r.s.p, X.DOMAIN)}%"></i></span></li>`).join('')}</ul>
-        <span class="go">All 23 on this model →</span></button>`;
-    }).join('')}</div>`;
-    el.querySelectorAll('.mcard').forEach((c) => c.addEventListener('click', () => onPick(c.dataset.m)));
-  };
-})();
-
 /* The page's start. It draws with what has arrived and draws again when the fonts land. A part that cannot be drawn
    keeps its waiting line and says why, so the page is never an empty field without a word. */
 (function () {
   const X = window.FHX, $ = (id) => document.getElementById(id);
   if (!$('board1')) return;
-  const waiting = {}; ['board1', 'plot2', 'mcards'].forEach((id) => { waiting[id] = $(id).innerHTML; });
+  const waiting = {}; ['board1', 'plot2'].forEach((id) => { waiting[id] = $(id).innerHTML; });
   const fail = (id, why) => {
     const el = $(id); el.innerHTML = waiting[id];
     const line = el.querySelector('.late'); if (!line) return;
@@ -470,13 +452,9 @@ window.FHX.onResize = function (fn) {
         : `${X.usd(o.s.cost)} per task · Claude Code ${X.usd(cc.s.cost)}`;
     });
   }
-  const cards = () => part('mcards', () => X.modelCards($('mcards'), (m) => {
-    st.model = m; st.all = true; draw();
-    $('board').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
-  }));
-  X.useMarks(); cards();
+  X.useMarks();
   const marks = $('marks'); // the marks load on their own: when they land, the logos replace the plain marks where they stand
-  if (marks && !window.MARKS) marks.addEventListener('load', () => { X.useMarks(); cards(); draw(); });
+  if (marks && !window.MARKS) marks.addEventListener('load', () => { X.useMarks(); draw(); });
   more.addEventListener('click', () => { st.all = !st.all; draw(); });
   draw();
   X.fontsReady().then(draw); // labels are measured: the plot is laid out again in the real face
