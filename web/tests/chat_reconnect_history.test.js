@@ -1341,19 +1341,27 @@ const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 // A card a history read drew is trusted from when that read began: one begun before a look-away and answered after it
 // proves nothing about the return, so the first press reads its question (Astra, RC2: it was trusted from its drawing).
 for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: a card drawn by a read begun before a look-away reads its question at the press`, async (t) => {
-    const { r, host, frame, card, press, settles } = quizRoom(t, chatId, { asked: false });
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => ++now);
+    const { r, host, frame, card, press, hold, settles } = quizRoom(t, chatId, { asked: false });
     await until(() => r.reads.length === 1);
     await quiet();
     r.rows.push({ ...frame, quiz: { ...frame.quiz, state_verified: true }, history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
     const release = r.hold('after');
     const reading = r.instance.refreshHistory({ revision: 2 });
+    await until(() => r.reads.some(read => read.mode === 'after'));
+    // Focus also requests a fresh page. Only the pre-blur reply has arrived at this press.
+    t.after(r.hold('newest'));
     r.setFocused(false); r.setFocused(true);
     release();
     await reading;
     await quiet();
     assert.ok(card(), 'drawn');
+    assert.equal(host.detailReads, 0);
+    const open = hold();
     await press(0);
-    assert.equal(host.detailReads, 1, 'the press reads its question first');
+    assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'the press reads its question first');
+    open(); host.gate = null;
     await settles(false);
 });
 
