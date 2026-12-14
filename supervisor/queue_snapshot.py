@@ -166,6 +166,16 @@ def _retained_daemon_pids() -> "set[int]":
         return set()
 
 
+APP_STOP_RESUME_NOTICE = "_app_stop_resume_notice"  # addressed mail debt, never a stop or grant
+
+
+def without_app_stop_resume_notice(row: dict | None) -> dict | None:
+    """For control comparisons only: omit mail debt without changing the live row."""
+    if isinstance(row, dict) and APP_STOP_RESUME_NOTICE in row:
+        return {key: value for key, value in row.items() if key != APP_STOP_RESUME_NOTICE}
+    return row
+
+
 # Preserve routing, model intent, holds and exact continuation sources on restart.
 _PENDING_FIELDS = (
     'id', 'type', 'chat_id', 'text',
@@ -188,6 +198,7 @@ _PENDING_FIELDS = (
     '_attempt', 'review_reason', 'review_source_task_id', 'reviewer', '_budget_pause', '_park_confirmation',
     'budget_resumed_at', '_terminalization_retry', '_cancel_intent_authority_hold', '_owner_wait_resume',
     '_budget_pause_resume', '_budget_pause_hold', '_resume_selection', '_continuation_prepared', '_admission_owner_token',
+    APP_STOP_RESUME_NOTICE,
     '_is_direct_chat', '_presence_turn', 'source', 'detached_at', 'detached_by', '_placement_folder',
     '_conversation_prepare',  # a turn saved across Restart still owes its first step in the worker that runs it
 )
@@ -1003,8 +1014,10 @@ def retry_pausing_envelopes(q):
     try:
         rows = _saved_envelope_rows(pending, running)
         if rows:
+            from ouroboros.project_lease import spell_folders
             retained, unseen, _, prior = _retain_snapshot_pending([], rows, stale=True, door=retry["door"], strict=True,
                                                                   read_archive=False)
+            spell_folders(retained)  # off Q, before queueing: each row's folders as its volume spells them (#5153)
             fenced = _fence_snapshot_running_rows(rows, restored_ids={task["id"] for task in retained})
             roots, malformed, budget = retry["fences"]
             with q._queue_lock:
@@ -1140,6 +1153,8 @@ def _restore_pending(key: str, max_age_sec: int, terminalized: Optional[list]) -
         snapshot_pending, unseen_pauses, consumed_rows, prior_roots = _retain_snapshot_pending(  # #1183 handoffs
             snapshot_pending, running_rows, stale=stale, certified=ts_unix is not None, direct_caught=direct_caught,
             handoffs=(handoffs := {}), door=door)
+        from ouroboros.project_lease import spell_folders
+        spell_folders(snapshot_pending)  # off Q, before queueing: each row's folders as its volume spells them (#5153)
         # This boot decided the returns; a later stop can never reuse the transaction.
         consume_return_transaction(_queue().DRIVE_ROOT, fresh_return_transaction(_queue().DRIVE_ROOT))
         fenced_running = _fence_snapshot_running_rows(

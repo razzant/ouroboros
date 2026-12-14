@@ -708,6 +708,79 @@ def _receipts(root):
     return sorted(tid for tid, facts in o.members(root, "delegated_runs").items() if facts.get("closed_runs"))
 
 
+@pytest.mark.parametrize("already_current", [False, True], ids=["rewrite", "no_op"])
+def test_direct_refresh_acknowledges_receipt_from_its_own_snapshot(tmp_path, monkeypatch, already_current):
+    from unittest.mock import Mock
+
+    tid, run_id = "t-once", "run-once"
+    _emit_started(tmp_path, run_id, tid)
+    _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id])
+    _emit_settled(tmp_path, run_id, tid)
+    if already_current:
+        # The disclosure landed before ACK: the next refresh owes only ACK.
+        audit = delegate_terminal.terminal_custody_disclosure(
+            tmp_path, tid, snapshot=delegate_terminal.custody_audit_snapshot(tmp_path))
+        assert delegate_terminal.record_terminal_reconciliation(tmp_path, tid, audit, addressed=True)
+    assert _receipts(tmp_path) == [tid]
+
+    snapshot = Mock(wraps=delegate_terminal.custody_audit_snapshot)
+    monkeypatch.setattr(delegate_terminal, "custody_audit_snapshot", snapshot)
+    unchanged = []
+    assert delegate_terminal.refresh_terminal_reconciliation(tmp_path, tid, unchanged=unchanged) is (not already_current)
+    assert unchanged == ([tid] if already_current else [])
+    result = load_task_result(tmp_path, tid)
+    assert result["delegated_runs_unreconciled"] == []
+    assert [row["run_id"] for row in result["delegate_terminal_reconciliation"]["terminal_runs"]] == [run_id]
+    assert _receipts(tmp_path) == []
+    assert snapshot.call_count == 1
+
+
+@pytest.mark.parametrize("error", ["store", "other"])
+@pytest.mark.parametrize("stage", ["initial_read", "evidence", "ack"])
+def test_cursor_reports_row_store_failure_after_healing_other_receipts(tmp_path, monkeypatch, caplog, error, stage):
+    """A row's store failure is raised once the other rows healed; any other row failure stays that row's
+    (fail-soft, as before). Either way the failed row's receipt waits for the next pass."""
+    from ouroboros import store, task_results
+
+    for tid in ("t-first", "t-later"):
+        run_id = f"run-{tid}"
+        _emit_started(tmp_path, run_id, tid)
+        _stale_terminal_result(tmp_path, tid, delegated_runs_unreconciled=[run_id],
+                               delegated_runs_started=1, actual_substrate="harness_attempted")
+        _emit_settled(tmp_path, run_id, tid)
+    assert _receipts(tmp_path) == ["t-first", "t-later"]
+    owner, name = {"initial_read": (task_results, "read_document"),
+                   "evidence": (delegate_terminal, "_rewrite_execution_evidence"),
+                   "ack": (delegate_terminal, "_ack_current_receipts")}[stage]
+    real = getattr(owner, name)
+
+    def first_fails(root, tid, *args, **kwargs):
+        if tid == "t-first":
+            raise (store.StoreBusy("fixture: first row unavailable", reason="contention") if error == "store"
+                   else ValueError("fixture: first row malformed"))
+        return real(root, tid, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, first_fails)
+        if error == "store":
+            with pytest.raises(store.StoreBusy, match="first row unavailable"):
+                delegate_terminal.refresh_recently_settled_terminals(tmp_path, propagate_handoff=True)
+        else:
+            delegate_terminal.refresh_recently_settled_terminals(tmp_path, propagate_handoff=True)
+            if stage != "initial_read":
+                assert any(row.levelname == "WARNING" and row.exc_info and
+                           isinstance(row.exc_info[1], ValueError) and "first row malformed" in str(row.exc_info[1])
+                           for row in caplog.records)
+        assert load_task_result(tmp_path, "t-later")["delegated_runs_unreconciled"] == []
+        assert _receipts(tmp_path) == ["t-first"]
+        if stage == "evidence":
+            assert load_task_result(tmp_path, "t-first")["actual_substrate"] == "harness_attempted"
+
+    delegate_terminal.refresh_recently_settled_terminals(tmp_path)
+    assert _receipts(tmp_path) == []
+    assert load_task_result(tmp_path, "t-first")["actual_substrate"] == "harness_used"
+
+
 def test_cursor_defers_running_task_without_starving_later_settlements(tmp_path):
     """The grok finding, store era: a SETTLED receipt for a still-RUNNING parent waits in
     its own ``delegated_runs`` row — later settlements of other tasks heal at once, and
