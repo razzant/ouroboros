@@ -519,7 +519,8 @@ def task_model_binding(task: dict, *, context_fit_plan: object = None,
     route = actor.get("route") or {}
     actor_id = str(actor.get("selected_subagent_id") or "")
     actor_role = supervisor_role or (f"subagent:{actor_id}" if actor_id and route.get("kind") == "api_model" else "main")
-    lead_snap = lead_snapshot(metadata.get(LEAD_KEY)) if actor_role == "main" else None
+    delegated = str(task.get("delegation_role") or metadata.get("delegation_role") or "").lower() == "subagent"
+    lead_snap = lead_snapshot(metadata.get(LEAD_KEY)) if actor_role == "main" and not delegated else None
     lead_role = ("main" if lead_snap["source"] == "main" else LEAD_ROLE) if lead_snap else ""
     actor_role = lead_role or actor_role
     metadata_role = metadata.get("model_role") if metadata.get("model_role") != LEAD_ROLE else ""

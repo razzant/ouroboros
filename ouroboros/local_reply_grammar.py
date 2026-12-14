@@ -125,7 +125,8 @@ def _code_line(text: str, at: int, start: int) -> bool:
 _OPEN = r"<tool_call>\s*(?=\{|<function=)"
 _LINE = r"(?<![^\r\n]) {0,3}"  # a line's start (``LINE_END``) and what may stand before a fence's marker
 _FENCE_MARK = re.compile(_LINE + r"(?P<mark>`{3,}|~{3,})")
-_TOKEN = re.compile(_FENCE_MARK.pattern + r"(?P<rest>[^\r\n]*)|" + _OPEN + r"|(?i:</?(?:think|reasoning)>)")
+_TAG = re.compile(_OPEN + r"|</?(?i:think|reasoning)>")
+_TOKEN = re.compile(_FENCE_MARK.pattern + r"(?P<rest>[^\r\n]*)|" + _TAG.pattern)
 _CALL = re.compile(_OPEN)
 # The XML block's grammar (``_xml_block``): its name and parameter keys as ``llm._parse_tool_call_block`` reads them.
 _XML_NAME = re.compile(r"<function=[^>\s]+>")
@@ -135,7 +136,7 @@ _XML_EDGE = re.compile(r"</tool_call>|" + _OPEN)  # a broken block cannot borrow
 _THOUGHT_END = re.compile("</think>", re.IGNORECASE)
 _JSON_PUNCT = re.compile(r'["\\<{}\[\]\x00-\x1f]')
 _WS = re.compile(r"\s*")
-_TICKS = re.compile("`+")
+_TICKS = re.compile("``*")  # One or more, with a literal prefix so search can skip straight to the first backtick.
 
 
 class _Frame(NamedTuple):
@@ -307,8 +308,10 @@ def _scan_items(s: str) -> List[_Item]:
     stop = last[0].start if last else len(s)
     out, i, left_open = [], 0, {}
     at, eol, runs = 0, -1, {}  # the line being read: how far its inline code is read, its end, its backticks
-    while m := _TOKEN.search(s, i, stop):
-        if mark := m["mark"]:
+    # Without a possible fence, every token starts with '<'. Skip the line-start assertion at every other character.
+    token = _TOKEN if "```" in s or "~~~" in s else _TAG
+    while m := token.search(s, i, stop):
+        if token is _TOKEN and (mark := m["mark"]):
             opens = len(mark) < left_open.get(mark[0], len(s)) and not (mark[0] == "`" and "`" in m["rest"])
             closing = re.compile(_LINE + mark[0] + "{%d,}" % len(mark) + r"\s*?(?=[\r\n]|\Z)") if opens else None
             close = closing.search(s, m.end(), stop) if closing else None
