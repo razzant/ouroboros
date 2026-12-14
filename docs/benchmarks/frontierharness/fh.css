@@ -1,8 +1,8 @@
 /* FrontierHarness results page: the site's fonts and tokens (site/src/home.css), the parts that draw data, the page frames. */
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-Medium.woff2) format("woff2"); font-weight: 500; font-display: block; }
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-SemiBold.woff2) format("woff2"); font-weight: 600; font-display: block; }
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-ExtraBold.woff2) format("woff2"); font-weight: 700 800; font-display: block; }
-@font-face { font-family: "Inter"; src: url(/fonts/Inter-Black.woff2) format("woff2"); font-weight: 900; font-display: block; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-Medium.woff2) format("woff2"); font-weight: 500; font-display: swap; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-SemiBold.woff2) format("woff2"); font-weight: 600; font-display: swap; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-ExtraBold.woff2) format("woff2"); font-weight: 700 800; font-display: swap; }
+@font-face { font-family: "Inter"; src: url(/fonts/Inter-Black.woff2) format("woff2"); font-weight: 900; font-display: swap; }
 
 :root {
   --black: #0b0b0c;
@@ -98,38 +98,21 @@ button { font: inherit; color: inherit; }
 
 /* tooltip over a scatter */
 .plot { position: relative; }
+/* The line a script-drawn part starts with. It is hidden, links and all, until the drawing has failed to come within a
+   few seconds; it shows at once when the part failed (.now) and at once without scripts. The drawing replaces it. */
+.late { list-style: none; visibility: hidden; animation: late-in 0s linear 4s forwards; }
+.late.now { visibility: visible; animation: none; }
+.late a { color: inherit; }
+.late small { display: block; margin-top: 8px; font-size: 13px; }
+@keyframes late-in { to { visibility: visible; } }
 .plot svg.scatter { display: block; width: 100%; height: auto; overflow: visible; }
 .plot .pt { cursor: pointer; }
 .tip { position: absolute; z-index: 5; pointer-events: none; display: grid; gap: 3px; min-width: 200px; padding: 12px 14px; border-radius: 14px; opacity: 0; transform: translateY(4px); transition: opacity .12s ease, transform .12s ease; font: 500 13px/1.35 var(--font); }
 .tip b { font-weight: 800; font-size: 14px; }
+.tip b:not(:first-child) { margin-top: 8px; }
 .tip.on { opacity: 1; transform: none; }
 .tip.light { background: #fff; color: var(--ink); box-shadow: var(--float-light); }
 .tip.dark { background: rgb(32 32 34 / .96); color: #fff; box-shadow: 0 2px 8px rgb(0 0 0 / .45), 0 18px 44px rgb(0 0 0 / .5); }
-
-/* per-model cards: Ouroboros' place on each model with the leaders, Claude Code and Codex CLI, rank numbers kept */
-.grid5 { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
-.mcard { display: flex; flex-direction: column; gap: 10px; padding: 16px 14px 14px; border: 0; border-radius: var(--radius); text-align: left; cursor: pointer; transition: background .12s ease; font: inherit; }
-.mcard h3 { margin: 0; font: 800 15px/1.2 var(--font); letter-spacing: -0.01em; }
-.mcard .big { font: 900 44px/0.9 var(--font); letter-spacing: -0.05em; }
-.mcard .lead { font: 600 13px/1.35 var(--font); min-height: 36px; }
-.mrows { display: grid; gap: 7px; margin: 4px 0 0; padding: 0; list-style: none; }
-.mrows li { display: grid; grid-template-columns: 18px 16px minmax(0, 1fr) 52px; align-items: center; gap: 4px 8px; font: 600 13px/1.2 var(--font); }
-.mrows li .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mrows li .v { text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; }
-.mrows li .r { font-weight: 800; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
-.mrows li .b { grid-column: 3 / 5; height: 6px; border-radius: 999px; position: relative; overflow: hidden; }
-.mrows li .b i { position: absolute; inset: 0 auto 0 0; border-radius: 999px; }
-.mrows li.ou .b i { background: var(--red); }
-.mcard .go { margin-top: auto; padding-top: 6px; font: 800 13px/1 var(--font); }
-.light .mcard { background: rgba(11,11,12,.03); color: var(--ink); } .light .mcard:hover { background: rgba(11,11,12,.055); }
-.light .mcard .big.win, .light .mcard .go, .light .mrows li.ou, .light .mrows li.ou .v, .light .mrows li.ou .r { color: #b52b3b; }
-.light .mcard .lead { color: rgba(11,11,12,.62); } .light .mrows li { color: rgba(11,11,12,.75); } .light .mrows li .v { color: var(--ink); }
-.light .mrows li .r { color: rgba(11,11,12,.42); } .light .mrows li .b { background: rgba(11,11,12,.06); } .light .mrows li .b i { background: rgba(11,11,12,.22); }
-.light .mrows .mk { color: rgba(11,11,12,.8); } .light .mrows .mk-generic { color: rgba(11,11,12,.25); }
-.light .mrows li.ou .b i { background: var(--red); }
-@media (max-width: 1399px) { .grid5 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (max-width: 1000px) { .grid5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 560px) { .grid5 { grid-template-columns: 1fr; } }
 
 @media (max-width: 760px) {
   .caps { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; margin-right: -20px; padding-right: 20px; }
@@ -164,7 +147,7 @@ body { background: var(--black); color: #fff; }
 /* bar */
 .bar-nav { position: fixed; z-index: 50; top: 14px; left: 50%; transform: translateX(-50%); width: min(1240px, calc(100vw - 24px)); display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 18px; padding: 8px 8px 8px 14px; border-radius: 999px; background: rgba(11,11,12,.82); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); box-shadow: 0 2px 8px rgba(0,0,0,.35), 0 18px 44px rgba(0,0,0,.35); color: #fff; }
 .brand { display: inline-flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 800; font-size: 16px; letter-spacing: -0.02em; }
-.brand .mk { border-radius: 8px; }
+.brand img { width: 28px; height: 28px; border-radius: 8px; }
 .bar-links { display: flex; justify-content: center; gap: 22px; font-size: 14px; font-weight: 600; color: var(--night-muted); }
 .bar-links a { text-decoration: none; } .bar-links a:hover, .bar-links a[aria-current] { color: #fff; }
 .pill { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 0 18px; border-radius: 999px; text-decoration: none; font-size: 14px; font-weight: 800; letter-spacing: -0.01em; white-space: nowrap; border: 0; cursor: pointer; }
@@ -222,12 +205,12 @@ details.method li + li { margin-top: 6px; }
 .site-footer a { text-decoration: none; } .site-footer nav { display: flex; gap: 20px; }
 
 @media (max-width: 1100px) { .kinds { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 900px) { .bar-links { display: none; } .pill.ghost.gh { display: none; } .head2 { grid-template-columns: 1fr; } }
+/* without its links the bar is a mark and one button: there it stays at the top of the page and scrolls away with it */
+@media (max-width: 900px) { .bar-nav { position: absolute; } .bar-links { display: none; } .pill.ghost.gh { display: none; } .head2 { grid-template-columns: 1fr; } }
 @media (max-width: 640px) {
   .numbers { grid-template-columns: 1fr; gap: 26px; }
   .kinds { grid-template-columns: 1fr; }
   .hero .display .red { font-size: 1em; }
 }
 .display.second { font-size: clamp(40px, 6vw, 84px); }
-.mcards { margin-top: clamp(28px, 3vw, 44px); }
 .bar-actions { grid-column: 3; justify-self: end; display: flex; gap: 6px; }
