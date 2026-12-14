@@ -180,8 +180,8 @@ class Service(Notices, Authority):
         record = self.outbox.get(correlation_id) if correlation_id else None
         if correlation_id and not record:
             return {"status": c.FAILED, "error": f"unknown correlation_id {correlation_id}"}
-        if record:
-            program, session_id = record["program"], record["session_id"]
+        if record:  # legacy Codex answers and their delivery claims are historical only (``codex.unproved``)
+            program, session_id, record = record["program"], record["session_id"], {**record, **codex.unproved(record)}
         session_id = str(session_id or "").strip()
         if program not in c.PROGRAMS or not session_id:
             return {"status": c.FAILED, "error": "give (program, session_id) or correlation_id"}
@@ -228,7 +228,12 @@ class Service(Notices, Authority):
         if record:
             if (check_reply is None or check_reply) and record.get("state") == WAITING:
                 try:  # a look only: nothing written, nothing posted
-                    seen, reply, _ = self._progress(record)
+                    seen, reply, mark = self._progress(record)
+                    if program == "codex" and record.get("status") == c.SENT_UNCONFIRMED and not mark.get("took"):
+                        if seen == "queued_held" or mark.get("closed") == "turn_aborted":
+                            out["correlation"]["thread_interrupted"] = True
+                        if seen in ("queued", "queued_held", "interrupted"):
+                            seen = c.SENT_UNCONFIRMED  # a thread interruption cannot prove this letter was queued
                 except MaskingFailed:  # an adapter that masks as it reads: never the unmasked words
                     seen, reply = "unmasked", None
                     out["correlation"]["observed_reply_withheld"] = "its secrets could not be masked"
@@ -244,7 +249,8 @@ class Service(Notices, Authority):
 
     # -- send ----------------------------------------------------------------------------------------
     def send(self, ctx: Any, program: str, session_id: str, message: str, wait_sec: int = DEFAULT_WAIT_SEC,
-             reply_to_correlation_id: str = "", verification_ref: str = "") -> dict:
+             reply_to_correlation_id: str = "", verification_ref: str = "",
+             current_turn_only: Optional[bool] = False) -> dict:
         started, notices, ref = time.monotonic(), [], _call_ref(ctx)
         late = {"late_answer": None} if ref else {}  # every result: the host tells no inline answer from an absent one
         wait = _whole_number(wait_sec, DEFAULT_WAIT_SEC, 0, MAX_WAIT_SEC)
@@ -255,9 +261,19 @@ class Service(Notices, Authority):
         if given != "" and not (isinstance(given, str) and _VERIFIED.fullmatch(given)):
             return {**_result(c.FAILED, "verification_ref is not one that verify returned; nothing was changed or "
                                         "sent"), **late}
+        if current_turn_only is not None and not isinstance(current_turn_only, bool):
+            return {**_result(c.FAILED, "current_turn_only must be a boolean; nothing was sent"), **late}
         if not self._may_act():  # before any lookup, connection or setting change
             return {**_result(c.FAILED, f"{self._halt()}; nothing was changed or sent"), **late}
         session_id = str(session_id or "").strip()
+        if current_turn_only is True:
+            result = {**_result(c.CURRENT_TURN_UNAVAILABLE, c.CURRENT_TURN), **late}
+            if reply_to_correlation_id:
+                result["reply_to"] = {"correlation_id": reply_to_correlation_id, "basis": "declared"}
+            return result
+        message = str(message or "")
+        if program == "codex" and "\x00" in message:
+            return {**_result(c.FAILED, codex.NUL_LETTER), **late}
         previous = self.outbox.get(reply_to_correlation_id) if reply_to_correlation_id else None
         same = (previous or {}).get("program") == program and (previous or {}).get("session_id") == session_id
         profile = str((previous or {}).get("profile") or "") if same and program == "claude_code" else ""
@@ -267,7 +283,7 @@ class Service(Notices, Authority):
         result = (_result(c.FAILED, "the earlier Claude letter does not prove delivery in a named profile; nothing sent")
                   if unbound else _result(c.FAILED, "verification_ref goes only with an Antigravity chat; nothing sent")
                   if given and program != "antigravity" else self._send(
-                      ctx, program, session_id, str(message or ""), wait, previous, notices, started, ref, profile,
+                      ctx, program, session_id, message, wait, previous, notices, started, ref, profile,
                       given))
         result = {**late, **result}  # an answer the send itself carries stays
         if reply_to_correlation_id:
@@ -300,8 +316,13 @@ class Service(Notices, Authority):
         workspace = _workspace(program, target)
         text = c.signed_text(message, room=origin["room"], corr_id=corr_id, hop=hop, program=program,
                              session_id=session_id, workspace=workspace, installation=self.installation)
+        if program == "codex":
+            if "\x00" in text:
+                return _result(c.FAILED, codex.NUL_LETTER)
+            codex.reconcile_queue(self.outbox, session_id)
         ttl = WATCH_TTL_SEC.get(program, DEFAULT_TTL_SEC)
-        self.outbox.begin(
+        held = self.outbox.begin(
+            check_queue=program == "codex",
             corr_id=corr_id, program=program, session_id=session_id, session_title=_masked_title(program, target),
             workspace_path=workspace, return_to=origin["return_to"], origin_task_id=origin["task_id"],
             room=origin["room"], hop=hop,  # the letter's digest before any effect: a send cut short keeps it too
@@ -309,6 +330,8 @@ class Service(Notices, Authority):
             expires_at=(datetime.now(timezone.utc) + timedelta(seconds=ttl)).isoformat(timespec="seconds"),
             idempotency_key=f"peer-reply:{corr_id}", call_ref=ref,
             **({"profile": target["canonical"]} if target.get("canonical") else {}))  # a follow-up goes only there
+        if held["corr_id"] != corr_id:  # an earlier letter may still wait in this Codex thread's queue: nothing written
+            return _result(c.FAILED, codex.held_detail(held, self._same_room(ctx, held)))
         if not self._may_act():
             self.outbox.transition(corr_id, states={PENDING_SEND}, state=FAILED, status=c.FAILED,
                                    last_error="stopped before sending")
@@ -502,8 +525,10 @@ class Service(Notices, Authority):
             return "held"
 
     def _watermark(self, program: str, target: dict) -> dict:
+        if program == "codex":
+            return target["watermark"]  # same bounded rollout snapshot that chose the target's state
         try:
-            return {"codex": codex.watermark, "antigravity": antigravity.watermark, "claude_code": claude_code.watermark,
+            return {"antigravity": antigravity.watermark, "claude_code": claude_code.watermark,
                     "cursor": cursor.watermark}[program](target)
         except Exception:
             return {}
@@ -514,9 +539,7 @@ class Service(Notices, Authority):
             status, detail = claude_code.send(target, text, cwd=str(self.state_dir), may_act=self._may_act)
             return {"status": status, "detail": detail}
         if program == "codex":
-            status, detail = codex.send(target, text)
-            queued = codex.receipt_id(detail) if status == c.QUEUED_NEXT_TURN else ""
-            return {"status": status, "detail": detail, **({"native_message_id": queued} if queued else {})}
+            return codex.deliver(target, text)
         if program == "antigravity":
             epoch = str(target["authority_epoch"])
             if refused := self._admit("antigravity_sidecar", corr_id, authority_epoch=epoch):
@@ -552,10 +575,10 @@ class Service(Notices, Authority):
 
     # -- replies -------------------------------------------------------------------------------------
     def _progress(self, record: dict) -> tuple[str, Optional[str], dict]:
-        """``(state, reply, mark)``; state is queued, running, held, replied, interrupted, ambiguous or lost."""
+        """``(state, reply, mark)``: queued, queued_held, running, held, replied, interrupted, ambiguous or lost."""
         program, mark, corr_id = record["program"], record.get("pre_send_watermark") or {}, record["corr_id"]
         if program == "codex":
-            return codex.progress(mark, corr_id)
+            return codex.progress(mark, corr_id, record["session_id"])
         if program == "claude_code":
             return claude_code.progress(mark, corr_id)
         if program == "antigravity":
@@ -611,6 +634,8 @@ class Service(Notices, Authority):
             return ended(**changes) or self._get(corr_id)
 
         if record.get("state") == POSTING:
+            if unproved := codex.unproved(record):  # an earlier version's unproved answer: kept inert, never handed on
+                return self.outbox.transition(corr_id, states={POSTING}, **unproved) or self._get(corr_id)
             if not record.get("late_report"):  # kept by an earlier version for a room post: kept for reading instead
                 return self.outbox.transition(corr_id, states={POSTING}, state=REPLIED, delivered_by="kept_for_read",
                                               post_body=None) or self._get(corr_id)
@@ -630,7 +655,7 @@ class Service(Notices, Authority):
                 state, mark, why = "unread", before, str(exc)
             if _over(live):
                 return record
-            if mark == before or state not in ("queued", "running"):
+            if mark == before or state not in ("queued", "queued_held", "running"):
                 break
         if state == "unread" and not late:
             return {**record, "last_error": f"check failed: {why}"}
@@ -641,9 +666,11 @@ class Service(Notices, Authority):
             if mark.get("closed") == "authentication_failed":  # the chat's own sign-in; no other account is tried
                 return settle(state=FAILED, status=c.AUTH_REQUIRED, last_error="the chat could not answer: its own "
                               "sign-in failed; nothing was resent and no other account is used", **moved)
-            return settle(state=FAILED, status=c.FAILED, last_error=_NO_TEXT if mark.get("closed") == "no_text" else
-                          "the chat's turn on this letter was interrupted or failed; no later turn is taken as its "
-                          "answer, and nothing was resent", **moved)
+            detail = ("the chat was interrupted; its log does not confirm it took this letter; no answer attributed"
+                      if record["program"] == "codex" and not mark.get("took") else
+                      "the chat's turn on this letter was interrupted or failed; no later turn is taken as its answer")
+            return settle(state=FAILED, status=c.FAILED, **moved,
+                          last_error=_NO_TEXT if mark.get("closed") == "no_text" else detail + "; nothing was resent")
         if state == "ambiguous":
             return settle(state=FAILED, status=c.REPLY_AMBIGUOUS, last_error="the chat's answer could not be tied to "
                           "this letter (a later turn, or an interrupted one); nothing was forwarded", **moved)
@@ -657,10 +684,13 @@ class Service(Notices, Authority):
             return settle(state=EXPIRED, status=c.FAILED, at_expiry=at, last_error=_ENDED[at] + unread, **moved)
         if state == "unmasked":
             return record if record.get("last_error") == _UNMASKED else step(last_error=_UNMASKED)
-        if record.get("last_error") == _UNMASKED or (state != "queued" and record.get("status") == c.SENT_UNCONFIRMED):
+        if record.get("last_error") == _UNMASKED or (state not in ("queued", "queued_held") and
+                                                      record.get("status") == c.SENT_UNCONFIRMED):
             moved = {**moved, "last_error": ""}  # masked on this look, or the chat showed that it has the letter
-        if state == "held":
+        if state == "held" or state == "queued_held" and record.get("status") == c.QUEUED_NEXT_TURN:
             return step(status=c.QUEUED_HELD, **moved) if record.get("status") != c.QUEUED_HELD or moved else record
+        if state == "queued" and record["program"] == "codex" and record.get("status") == c.QUEUED_HELD:
+            return step(status=c.QUEUED_NEXT_TURN, **moved)
         if state == "running" and record.get("status") in (c.QUEUED_NEXT_TURN, c.QUEUED_HELD, c.SENT_UNCONFIRMED):
             return step(status=c.DELIVERED_WAITING, **moved)
         if state != "replied":
@@ -670,19 +700,19 @@ class Service(Notices, Authority):
             # No reference, so nothing can confirm that this call's result was saved: the answer ends in that result
             # and stays kept under the letter's id, with no pointer and no second delivery.
             return settle(state=REPLIED, status=c.DELIVERED_REPLIED, reply_text=text, replied_at=now_iso(),
-                          reply_delivered_at=now_iso(), delivered_by="inline", **moved)
+                          reply_delivered_at=now_iso(), delivered_by="inline", proof="turn", **moved)
         if returns:  # pinned before the first attempt; every retry repeats it
             # An answer inside the wait goes into its send's result, but only the host knows whether that result was
             # saved (a worker can die right after this commit). So its report is owed like a later one: with the
             # sender until ``lease``, then with the watcher, which asks the host with it (``_return``).
             owed = ended(state=POSTING, status=c.DELIVERED_REPLIED, reply_text=text, replied_at=now_iso(),
-                         late_report=self._report(record, text), **moved,
+                         late_report=self._report(record, text), proof="turn", **moved,
                          **({"lease": time.time() + _ACK_GRACE_SEC} if carrier == "inline" else {}))
             if owed is None or carrier != "watcher":  # another look's report to hand over, or its sender's result
                 return owed or self._get(corr_id)
             return self._return(owed, live)
         kept = ended(state=REPLIED, status=c.DELIVERED_REPLIED, reply_text=text, replied_at=now_iso(),
-                     delivered_by="kept_for_read", **moved)
+                     delivered_by="kept_for_read", proof="turn", **moved)
         return self._keep(kept, live=live) if kept else self._get(corr_id)
 
     def _report(self, record: dict, text: str) -> dict:

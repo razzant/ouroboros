@@ -304,9 +304,8 @@ def _no_lookups(skill, monkeypatch) -> None:
 def _codex_chat(skill, monkeypatch, *, progress=None, send=None) -> list:
     """One open Codex chat that takes a letter at once; the wait's second passes without sleeping."""
     c, sent = skill.common, []
-    monkeypatch.setattr(skill.codex, "target", lambda session_id: ({"cwd": "/example/project",
-                                                                    "name": "Example chat"}, "", ""))
-    monkeypatch.setattr(skill.codex, "watermark", lambda row: {"turn": 7})
+    row = {"cwd": "/example/project", "name": "Example chat", "watermark": {"offset": 7, "thread": SID}}
+    monkeypatch.setattr(skill.codex, "target", lambda session_id: (row, "", ""))
     monkeypatch.setattr(skill.codex, "send",
                         send or (lambda row, text: sent.append(text) or (c.DELIVERED_WAITING, "accepted by the chat")))
     if progress:
@@ -395,7 +394,7 @@ def test_a_stop_or_an_off_that_arrives_during_the_lookup_ends_the_letter_unsent(
 
     def target(session_id):
         setattr(controls, control, value)  # it arrives while the chat is being looked up
-        return {"cwd": "/example/project", "name": "Example chat"}, "", ""
+        return {"cwd": "/example/project", "name": "Example chat", "watermark": {"thread": session_id}}, "", ""
 
     sent = _codex_chat(skill, monkeypatch)
     monkeypatch.setattr(skill.codex, "target", target)
@@ -454,7 +453,7 @@ def test_a_waiting_send_asks_stop_each_second_and_the_skills_admission_only_at_i
     service = _service(skill, controls)
     looks = []
 
-    def progress(mark, corr_id):
+    def progress(mark, corr_id, *_):
         looks.append(corr_id)
         return ("replied", ANSWER, mark) if len(looks) == 3 else ("running", None, mark)
 
@@ -471,7 +470,7 @@ def test_a_stop_while_the_send_waits_ends_the_wait_and_leaves_the_letter_to_the_
     service = _service(skill, controls)
     c, looks = skill.common, []
 
-    def progress(mark, corr_id):
+    def progress(mark, corr_id, *_):
         looks.append(corr_id)
         controls.stop = "stop"  # it arrives while the chat still works
         return "running", None, mark
@@ -1294,7 +1293,7 @@ def test_an_answer_that_arrives_while_the_send_waits_returns_in_that_calls_resul
     service = _service(skill)  # no host door here: nothing could confirm the result, so the answer ends with its send
     c, store = skill.common, skill.store
     sent = _codex_chat(skill, monkeypatch,
-                       progress=lambda mark, corr_id: ("replied", f"{ANSWER} hunter2-example", mark))
+                       progress=lambda mark, corr_id, *_: ("replied", f"{ANSWER} hunter2-example", mark))
     out = service.send(_ctx(call_ref="ref-example-1"), "codex", SID, ASK, 5)
     corr_id = out["correlation_id"]
     assert out == {"status": c.DELIVERED_REPLIED, "detail": "accepted by the chat", "correlation_id": corr_id,
@@ -1324,7 +1323,7 @@ def test_an_answer_inside_the_wait_stays_owed_until_the_host_confirms_the_result
                        notify=lambda project_id, key, text, incarnation: notes.append((project_id, key, text))
                        or (200, {"ok": True}))
     c, store = skill.common, skill.store
-    _codex_chat(skill, monkeypatch, progress=lambda mark, corr_id: ("replied", ANSWER, mark))
+    _codex_chat(skill, monkeypatch, progress=lambda mark, corr_id, *_: ("replied", ANSWER, mark))
     monkeypatch.setattr(skill.codex, "read", lambda session_id, last_n: {"turns": []})
 
     def answered(ref):
@@ -1371,7 +1370,7 @@ def test_the_hosts_receipt_is_the_answers_one_report_and_null_only_when_no_answe
     service = _service(skill)
     c, limit = skill.common, skill.service.LATE_TEXT_MAX
     long = "".join(str(n % 10) for n in range(limit + 500))
-    _codex_chat(skill, monkeypatch, progress=lambda mark, corr_id: ("replied", long, mark))
+    _codex_chat(skill, monkeypatch, progress=lambda mark, corr_id, *_: ("replied", long, mark))
     out = service.send(_ctx(call_ref="ref-example-1"), "codex", SID, ASK, 5)
     corr_id, late = out["correlation_id"], out["late_answer"]
     head, mark, _ = late["text"].partition("\n[cut: ")
@@ -1414,7 +1413,7 @@ def test_a_later_answer_goes_back_as_one_pinned_report_and_only_that_report_is_r
     c, store = skill.common, skill.store
     letter = _letter(service, skill, "codex", SID, call_ref="ref-example-1")
     _waiting(service, skill, letter)
-    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id: ("replied", ANSWER, mark))
+    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id, *_: ("replied", ANSWER, mark))
     waits = []
     for _ in range(3):
         owed = service._check(service.outbox.get(letter), carrier="watcher")
@@ -1439,7 +1438,7 @@ def test_an_answer_the_host_refuses_is_kept_for_the_room_that_asked_with_one_poi
     c, store = skill.common, skill.store
     letter = _letter(service, skill, "codex", SID, call_ref="ref-example-1")
     _waiting(service, skill, letter)
-    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id: ("replied", ANSWER, mark))
+    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id, *_: ("replied", ANSWER, mark))
     monkeypatch.setattr(skill.codex, "read", lambda session_id, last_n: {"turns": []})
     done = service._check(service.outbox.get(letter), carrier="watcher")
     assert (done["state"], done["delivered_by"], done["late_delivery"], done["pointer"]) == (
@@ -1457,7 +1456,8 @@ def test_during_panic_nothing_is_handed_to_the_host_and_the_report_stays_owed(sk
     letter = _letter(service, skill, "codex", SID, call_ref="ref-example-1")
     _waiting(service, skill, letter)
     report = service._report(service.outbox.get(letter), ANSWER)
-    service.outbox.transition(letter, state=store.POSTING, reply_text=ANSWER, late_report=report)
+    service.outbox.transition(letter, state=store.POSTING, reply_text=ANSWER, late_report=report,
+                              proof="turn")  # as this version records a proved answer
     controls.panic = True
     assert service._check(service.outbox.get(letter), carrier="watcher")["state"] == store.POSTING and posted == []
     controls.panic = False
@@ -1482,7 +1482,7 @@ def test_a_look_whose_run_ended_hands_nothing_over_and_only_the_look_that_moved_
         meanwhile("post")
         return answers.pop(0)
 
-    def progress(mark, corr_id):
+    def progress(mark, corr_id, *_):
         meanwhile("read")
         return "replied", ANSWER, mark
 
@@ -1528,7 +1528,7 @@ def test_a_look_whose_run_ended_hands_nothing_over_and_only_the_look_that_moved_
     twice = _waiting(service, skill, _letter(service, skill, "codex", SID, call_ref="ref-example-2"))
     during["read"] = lambda: service.outbox.transition(
         twice["corr_id"], states={store.WAITING}, state=store.POSTING, status=c.DELIVERED_REPLIED,
-        reply_text=ANSWER, late_report=service._report(twice, ANSWER))
+        reply_text=ANSWER, late_report=service._report(twice, ANSWER), proof="turn")
     seen = service._check(twice, carrier="watcher", live=live)
     assert seen["state"] == store.POSTING and len(posted) == 4  # the other look's report to hand over
     during["read"] = lambda: service.outbox.transition(
@@ -1567,7 +1567,7 @@ def test_a_long_answer_is_kept_whole_and_read_in_parts_that_name_the_next_call(s
     whole = body + "token [masked]"
     letter = _letter(service, skill, "codex", SID)
     _waiting(service, skill, letter)
-    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id: ("replied", body + "token hunter2-example",
+    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id, *_: ("replied", body + "token hunter2-example",
                                                                         mark))
     after = service._check(service.outbox.get(letter), carrier="watcher")
     assert after["reply_text"] == whole and masker.limits == [None] and len(whole) > 2 * page
@@ -1610,7 +1610,7 @@ def test_an_answer_whose_secrets_cannot_be_masked_stays_owed_and_is_never_kept_o
     _waiting(service, skill, letter)
     looks = []
 
-    def progress(mark, corr_id):
+    def progress(mark, corr_id, *_):
         """A transcript reader as Codex's and Claude Code's are: the mark it returns is already past the answer it
         found, so a look that starts from that mark finds nothing more."""
         looks.append(mark["offset"])
@@ -1673,7 +1673,7 @@ def test_the_watch_window_ends_on_the_last_observation(skill, seam, monkeypatch,
     corr = _letter(service, skill, expires_at=PAST)
     _waiting(service, skill, corr)
     checked = []
-    monkeypatch.setattr(skill.codex, "progress", lambda mark, cid: checked.append(cid) or (observed, None, mark))
+    monkeypatch.setattr(skill.codex, "progress", lambda mark, cid, *_: checked.append(cid) or (observed, None, mark))
     service._next_check[corr] = (time.monotonic() + 300, 4)
     assert service.watch_once() == 0 and checked == [corr]
     done = service.outbox.get(corr)
@@ -1745,7 +1745,7 @@ def test_a_letter_is_read_only_in_the_room_that_sent_it(skill, seam, masker, mon
     c, store = skill.common, skill.store
     letter = _letter(service, skill, "codex", SID, return_to=project, room="Example project")
     kept = service.outbox.transition(letter, state=store.REPLIED, status=c.DELIVERED_REPLIED, reply_text=ANSWER,
-                                     delivered_by="kept_for_read")
+                                     delivered_by="kept_for_read", proof="turn")  # as this version records one
     reads = []
     monkeypatch.setattr(skill.codex, "read", lambda session_id, last_n: reads.append(last_n) or {"turns": ["recent"]})
     same = service.read(correlation_id=letter, ctx=_ctx("ef567890", chat_id=77, project_id="p1"))  # a later work
@@ -1756,6 +1756,21 @@ def test_a_letter_is_read_only_in_the_room_that_sent_it(skill, seam, masker, mon
     for task_id in ("main0000", "moved000", "hidden00", "unknown0"):
         assert service.read(correlation_id=letter, ctx=_ctx(task_id, project_id="p1")) == elsewhere
     assert service.read(correlation_id=letter) == elsewhere and reads == [6]  # no chat turns by way of the letter
+    # An answer an earlier version took without proving its turn, kept or still owed to the host, reads as what it
+    # is before any watcher pass: no words of it in the room that sent it, the state only elsewhere, nothing written.
+    delivered = {"delivered_by": "late_result", "late_delivery": "wake", "pointer": "noted",
+                 "reply_delivered_at": "2026-01-01T00:00:00Z"}
+    for state in (store.REPLIED, store.POSTING):
+        old = _letter(service, skill, "codex", SID, return_to=project, room="Example project")
+        stored = service.outbox.transition(old, state=state, status=c.DELIVERED_REPLIED, reply_text=ANSWER,
+                                           late_report={"report_id": old, "label": "x", "text": ANSWER}, **delivered)
+        here = service.read(correlation_id=old, ctx=_ctx("ef567890", chat_id=77, project_id="p1"))
+        assert (here["correlation"]["state"], here["correlation"]["status"]) == (store.FAILED, c.REPLY_AMBIGUOUS)
+        assert ANSWER not in json.dumps(here) and here["correlation"].keys().isdisjoint(delivered)
+        assert service.read(correlation_id=old, ctx=_ctx("main0000"))["correlation"] == {
+            "corr_id": old, "state": store.FAILED, "status": c.REPLY_AMBIGUOUS, "created_at": stored["created_at"],
+            "answer_kept_for": "the room that sent it (Example project)"}
+        assert service.outbox.get(old) == stored
 
     own = _letter(service, skill, "codex", SID, return_to={"local": "task:hidden00"}, room="task hidden00",
                   reply_text=ANSWER)  # work without a room keeps its letters to itself
@@ -1801,6 +1816,40 @@ def test_a_pointer_goes_only_to_the_unchanged_project_or_main_room_that_asked_an
     assert _service(skill)._pointer(record) == "none" and notes == []  # and a service with no notice door
 
 
+def test_a_deferred_codex_pointer_requires_a_kept_proved_answer_after_restart(skill, seam):
+    store, notes = skill.store, []
+    answer = {"now": (503, {"retry_after_s": 1})}
+
+    def notify(project_id, key, text, incarnation):
+        notes.append(key)
+        return answer["now"]
+
+    service = _service(skill, notify=notify)
+    main = {"chat_id": 1}
+    old = _letter(service, skill, return_to=main, origin_task_id="main0000")
+    good = _letter(service, skill, return_to=main, origin_task_id="main0000")
+    other = _letter(service, skill, "antigravity", "example", return_to=main, origin_task_id="main0000")
+    for corr_id, proof in ((old, None), (good, "turn"), (other, None)):
+        record = service.outbox.transition(corr_id, state=store.REPLIED, status=skill.common.DELIVERED_REPLIED,
+                                           reply_text=ANSWER, proof=proof, delivered_by="kept_for_read")
+        assert service._keep(record, "not returned: 409")["pointer"].startswith("not noted yet:")
+    service.outbox.owe_notice("settings-example", -1, return_to={}, text="Settings changed.")
+    notes.clear()
+    answer["now"] = (200, {"ok": True})
+    restarted = _service(skill, notify=notify)
+    due = restarted.outbox.due_notices
+    restarted.outbox.due_notices = lambda: due(now=time.time() + 60)
+    restarted.watch_once()
+    assert set(notes) == {f"peer-reply:{good}", f"peer-reply:{other}", "settings-example"}
+    assert restarted.outbox.due_notices() == []
+    kept = restarted.outbox.get(old)
+    assert kept["reply_text"] == ANSWER and kept["pointer"].startswith("not noted yet:")
+    projection = restarted.read(correlation_id=old, ctx=_ctx())["correlation"]
+    assert projection["status"] == skill.common.REPLY_AMBIGUOUS
+    assert projection.keys().isdisjoint({"reply_text", "pointer", "delivered_by", "late_delivery"})
+    assert restarted.outbox.get(old) == kept  # removing a false notice does not rewrite its historical record
+
+
 # -- the watcher: what it reads while idle and what it repairs ----------------------------------------------
 
 def test_the_watchers_reads_use_the_state_index(skill, seam):
@@ -1810,15 +1859,37 @@ def test_the_watchers_reads_use_the_state_index(skill, seam):
         for sql, args in ((store.ACTIVE_SQL, tuple(store.ACTIVE)), (store.PENDING_SQL, (store.PENDING_SEND,))):
             plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, args))
             assert "corr_state" in plan, plan
+        for sql in (store.HOLDERS_SQL, store.FIRST_HOLDER_SQL):
+            plan = " ".join(str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + sql, ("codex", SID)))
+            assert "SEARCH corr USING INDEX corr_holders" in plan and "TEMP B-TREE" not in plan, plan
     finally:
         conn.close()
+
+
+def test_queue_observation_never_replaces_the_active_readers_reply_cursor(skill, seam):
+    service, c = _service(skill), skill.common
+    box = service.outbox
+    corr = _letter(service, skill, pre_send_watermark={"offset": 10, "path": "example"})
+    _waiting(service, skill, corr, transport_status=c.QUEUED_NEXT_TURN)
+    seed = box.queue_holders(SID)[0]
+    # The watcher makes progress after the send's snapshot but before the queue evidence is saved.
+    watcher = box.transition(corr, pre_send_watermark={"offset": 40, "path": "example", "turn": {"id": "exact"}})
+    box.advance_queue(corr, seed["queue_observation"], {"offset": 25})
+    box.advance_queue(corr, seed["queue_observation"], {"offset": 15})  # another send's stale update loses
+    kept = box.get(corr)
+    assert kept == {**watcher, "queue_observation": {"offset": 25}}
+    refused = box.begin(check_queue=True, program="codex", session_id=SID)
+    assert refused["corr_id"] == corr and "pre_send_watermark" not in refused
+    box.advance_queue(corr, {"offset": 25}, {"took": True})
+    assert box.queue_holders(SID) == []
+    assert box.begin(check_queue=True, program="codex", session_id=SID)["corr_id"] != corr
 
 
 def test_one_pass_of_the_watcher_reads_what_waits_once(skill, seam, monkeypatch):
     service = _service(skill)
     for n in range(3):
         _waiting(service, skill, _letter(service, skill, "codex", f"{SID[:-1]}{n}"))
-    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id: ("running", None, mark))
+    monkeypatch.setattr(skill.codex, "progress", lambda mark, corr_id, *_: ("running", None, mark))
     real, reads = service.outbox.active, []
     monkeypatch.setattr(service.outbox, "active", lambda: reads.append(1) or real())
     assert service.watch_once() == 3 and len(reads) == 1
@@ -2041,7 +2112,7 @@ def test_an_end_that_finds_the_connection_lock_busy_grants_nothing_and_the_next_
         _waiting(service, skill, _letter(service, skill, "codex", session_id))
     looked = []
 
-    def progress(mark, corr_id):
+    def progress(mark, corr_id, *_):
         looked.append(corr_id)
         runs.clear()
         return "running", None, mark

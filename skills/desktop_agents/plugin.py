@@ -39,7 +39,10 @@ SEND_SCHEMA = {"type": "object", "required": ["program", "session_id", "message"
     "wait_sec": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SEC, "default": DEFAULT_WAIT_SEC},
     "reply_to_correlation_id": {"type": "string", "description": "The ref you answer (counts hops)."},
     "verification_ref": {"type": "string", "description": "Antigravity: send only through the sidecar launch that "
-                                                          "verify(session_id) confirmed."}}}
+                                                          "verify(session_id) confirmed."},
+    "current_turn_only": {"type": "boolean", "default": False, "description": (
+        "A correction only the chat's turn running now can use. No road here ensures that: refused at once "
+        "(current_turn_unavailable), nothing sent.")}}}
 
 CONNECT_SCHEMA = {"type": "object", "required": ["program", "action"], "properties": {
     "program": {"type": "string", "enum": ["cursor_hooks", "antigravity_sidecar", "auto_connect"]},
@@ -51,10 +54,10 @@ LIST_DESCRIPTION = ("List the person's local Claude Code, Codex, Cursor and Anti
 READ_DESCRIPTION = ("Read a chat's last turns (program, session_id) or an earlier send's state and, in the room "
                     "that sent it, its answer (correlation_id; a long one in parts). Only looks; secrets masked.")
 SEND_DESCRIPTION = (
-    "Write a signed message into one chat by its exact session_id and wait up to wait_sec for the answer; a later "
-    "one comes back to this work when the host can return it. Statuses beyond "
-    "delivered_replied/delivered_waiting/queued_* (ok: false) say why nothing was sent or what was not confirmed; "
-    "never resend after one.")
+    "Send a signed letter to an exact session_id. Use current_turn_only for a correction needed now (refused; tell "
+    "the person immediately). Codex queues a later turn; a retained, possibly queued letter blocks the next. Local "
+    "expiry does not cancel it. Wait up to wait_sec; later replies return here if possible. Queued is not received. "
+    "On ok: false check status; never resend an uncertain letter.")
 CONNECT_DESCRIPTION = ("Status, enable, disable or verify Cursor's next-turn hook or Antigravity's sidecar (sends "
                        "enable the one they need while auto_connect is on).")
 
@@ -213,9 +216,9 @@ def register(api: Any) -> None:
                                     reply_offset=reply_offset, before=before))
 
     def send_tool(ctx: Any, program: str, session_id: str, message: str, wait_sec: int = DEFAULT_WAIT_SEC,
-                  reply_to_correlation_id: str = "", verification_ref: str = "") -> str:
+                  reply_to_correlation_id: str = "", verification_ref: str = "", current_turn_only: bool = False) -> str:
         return _answer(service.send(ctx, program, session_id, message, wait_sec, reply_to_correlation_id,
-                                    verification_ref))
+                                    verification_ref, current_turn_only))
 
     def connect_tool(ctx: Any, program: str, action: str, session_id: str = "") -> str:
         return _answer(service.connect(program, action, session_id))

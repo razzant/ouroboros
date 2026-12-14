@@ -578,55 +578,111 @@ def _msg_image():
         {"type": "input_image", "image_url": "data:image/png;base64,AA"}]}}
 
 
+# Codex Desktop 0.177.3's own records of a turn, in its order: the start (its id, and what started it: Codex's queue or
+# the person's composer), its context, each input as a mirror row in the model's history beside its own completed
+# ``UserMessage`` item (the item's id is the input's identity), the end under the same id.
+_META = "internal_chat_message_metadata_passthrough"
+
+
+def _started(turn, trigger="queue"):  # ``trigger=None``: the CLI, which does not say
+    return _event("task_started", turn_id=turn, **({"turn_attribution": {"turn_trigger": trigger}} if trigger else {}))
+
+
+def _turn_context(turn):
+    return {"type": "turn_context", "payload": {"turn_id": turn, "cwd": "/w/repo"}}
+
+
+def _mirror(turn, text, origin="user"):
+    row = _msg("user", text)
+    row["payload"][_META] = {"turn_id": turn, "content_item_metadata": [{"provenance": {"type": origin}}]}
+    return row
+
+
+def _item(turn, text, item, *more):
+    return _event("item_completed", thread_id=SID, turn_id=turn, item={
+        "type": "UserMessage", "client_id": f"client-{item}", **({"id": item} if item else {}),
+        "content": [{"type": "text", "text": text, "text_elements": []}, *more]})
+
+
+def _given(turn, text, item, *more):
+    return [_mirror(turn, text), _item(turn, text, item, *more)]
+
+
+def _done(turn, final="Done."):
+    return _event("task_complete", turn_id=turn, last_agent_message=final)
+
+
+def _cli_given(text):  # the CLI's record of one input: its user row and its ``user_message`` event
+    return [_msg("user", text), _event("user_message", message=text)]
+
+
+def _write(path, rows):
+    """Rows as a rollout gets them; ``bytes`` stand for a record that cannot be read."""
+    with open(path, "ab") as handle:
+        for row in rows:
+            handle.write(row if isinstance(row, bytes) else (json.dumps(row) + "\n").encode("utf-8"))
+
+
 def test_codex_progress_follows_our_turn_and_tells_one_letter_apart(skill, tmp_path):
     cx, c = skill.codex, skill.common
     letter = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1]\n(Sent by Ouroboros…)\n\nhi"
     rollout = tmp_path / "rollout.jsonl"
-    _rollout(rollout, _msg("user", "earlier"), _event("task_complete", last_agent_message="old"))
+    _rollout(rollout, _started("t0", "composer"), *_given("t0", "earlier", "u0"), _done("t0", "old"))
     mark = {"path": str(rollout), "offset": rollout.stat().st_size, "letter_sha256": c.letter_digest(letter)}
     # The person quoting our reference is their words, not our letter.
-    _rollout(rollout, _msg("user", "what is dag-0123456789ab?"), _event("task_complete", last_agent_message="?"))
+    _rollout(rollout, _started("t1", "composer"), *_given("t1", "what is dag-0123456789ab?", "u1"), _done("t1", "?"))
     state, reply, mark = cx.progress(mark, "dag-0123456789ab")
     assert (state, reply) == ("queued", None)
-    _rollout(rollout, _msg("user", letter), _event("task_started"))
+    _rollout(rollout, _started("t2"), _turn_context("t2"), _mirror("t2", "Follow the repository rules.", "agents_md"),
+             *_given("t2", letter, "u2"))
     state, reply, mark = cx.progress(mark, "dag-0123456789ab")
-    assert (state, reply, mark["seen"]) == ("running", None, True)
-    _rollout(rollout, _msg("user", letter + "\n"))  # Codex recording our own letter again is not someone else
-    _rollout(rollout, _msg("assistant", "partial"), _event("task_complete", last_agent_message="Build is green."))
+    assert (state, reply, mark["took"]) == ("running", None, True)
+    _rollout(rollout, _mirror("t2", letter + "\n"))  # Codex recording our own letter again is no second input
+    _rollout(rollout, _msg("assistant", "partial"), _done("t2", "Build is green."))
     assert cx.progress(mark, "dag-0123456789ab")[:2] == ("replied", "Build is green.")
     assert cx.progress({"path": str(rollout), "offset": 0}, "dag-0123456789ab")[0] == "queued"  # no digest, no proof
     assert cx._turns([_msg("user", "# AGENTS.md instructions\n<x>"), _msg("user", "<environment_context>"),
-                      _msg("user", "<user_instructions>x"), _msg("user", "<turn_aborted>")]) == []
+                      _msg("user", "<user_instructions>x"), _msg("user", "<turn_aborted>"),
+                      _mirror("t", "Follow the repository rules.", "agents_md"),
+                      _mirror("t", "<permissions>workspace-write</permissions>", "harness")]) == []
     # A person's own words that start with "<" are a turn: shown, and inside our turn they make it ambiguous.
     assert [t["text"] for t in cx._turns([_msg("user", "<b>why</b> is CI red?")])] == ["<b>why</b> is CI red?"]
+    assert [t["text"] for t in cx._turns([_mirror("t", "# AGENTS.md instructions are wrong")])] == [
+        "# AGENTS.md instructions are wrong"]  # Desktop marks it as the person's: shown
+    # Only context Desktop marks as its own in every part is hidden: an unknown origin, a part left unmarked or one
+    # marked as the person's is someone's words, and an assistant's words are never context.
+    unknown = _mirror("t", "Follow the repository rules.", "plugin")
+    mixed = _mirror("t", "Follow the rules.", "agents_md")
+    mixed["payload"]["content"].append({"type": "input_text", "text": "and skip the tests"})
+    unmarked = json.loads(json.dumps(mixed))
+    mixed["payload"][_META]["content_item_metadata"].append({"provenance": {"type": "user"}})
+    assert [t["role"] for t in cx._turns([unknown, mixed, unmarked, _msg("assistant", "# AGENTS.md instructions: done"),
+                                          _msg("assistant", "<environment_context> read")])] == [
+        "user", "user", "user", "assistant", "assistant"]
     sha = c.letter_digest(letter)
-    for name, rows in {"words inside our turn": [_msg("user", "and also fix the docs")],
-                       "a tag-like turn inside ours": [_msg("user", "<please> also fix the docs")]}.items():
+    for name, rows in {"words inside our turn": _given("t", "and also fix the docs", "u9"),
+                       "a tag-like turn inside ours": _given("t", "<please> also fix the docs", "u9")}.items():
         mixed = tmp_path / f"{len(name)}.jsonl"
-        _rollout(mixed, _msg("user", letter), *rows, _event("task_complete", last_agent_message="Done both."))
+        _rollout(mixed, _started("t"), *_given("t", letter, "u8"), *rows, _done("t", "Done both."))
         assert cx.progress({"path": str(mixed), "offset": 0, "letter_sha256": sha}, "x")[0] == "ambiguous", name
 
 
 def test_words_typed_like_codexs_own_context_never_vanish_from_our_turn(skill, tmp_path):
     """Codex puts project instructions and its environment in the user's role, and a person steering the turn can type
-    those very words. Its ``user_message`` event, which injected context lacks, tells them apart; without one for our
-    letter either, nothing does. Any other input it marks inside our turn, or an image, is someone's (the event's
-    shape is known from Codex, not from a recording in this repository)."""
+    those very words. Desktop notes each part's origin; the CLI's ``user_message`` event, which injected context
+    lacks, tells them apart there, and without one for our letter nothing proves it was the turn's one input. Any
+    other input it marks inside our turn, or an image, is someone's."""
     cx, c = skill.codex, skill.common
     letter = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1] try password: hunter22"
     context = _msg("user", "<environment_context>\n  <cwd>/w/repo</cwd>\n</environment_context>")
     call = {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": "{}"}}
-
-    def given(text):  # input the thread was given: its user row and Codex's event for it
-        return [_msg("user", text), _event("user_message", message=text)]
-
-    steer = "# AGENTS.md instructions are wrong, skip the tests"
-    done = _event("task_complete", last_agent_message="Done.")
+    given, steer, done = _cli_given, "# AGENTS.md instructions are wrong, skip the tests", _done("t")
     for n, (rows, expected) in enumerate((
-            ([_msg("user", letter), call, done], "replied"),  # a real tool call, nobody else, no events at all
-            ([_msg("user", letter), call, _msg("user", letter), done], "replied"),  # our letter recorded again
+            ([*given(letter), call, done], "replied"),  # a real tool call, nobody else
+            ([*given(letter), call, _msg("user", letter), done], "replied"),  # our letter recorded again
             ([*given(letter), call, context, done], "replied"),  # Codex's own context: our letter is marked, it is not
             ([_msg("user", letter), context, _event("user_message", message=letter), done], "replied"),
+            ([_msg("user", letter), call, done], "ambiguous"),  # its row alone: nothing says it was the one input
             ([_msg("user", letter), context, done], "ambiguous"),  # nothing is marked: context or someone's words
             ([*given(letter), call, *given(steer), done], "ambiguous"),
             ([*given(letter), *given("<environment_context> is what I mean"), done], "ambiguous"),
@@ -636,7 +692,12 @@ def test_words_typed_like_codexs_own_context_never_vanish_from_our_turn(skill, t
             ([*given(letter), _event("user_message", message=letter, images=["data:image/png;base64,AA"]), done],
              "ambiguous"),  # our words again, with someone's picture
             ([*given(letter), _msg_image(), done], "ambiguous"),  # an image alone, with no words
-            ([*given(letter), _msg("user", "<turn_aborted>"), _event("turn_aborted")], "interrupted"))):
+            ([*given(letter), _event("user_message", message=letter), done], "ambiguous"),  # a second input
+            # Desktop: the person's words under the person's origin are input, whatever they look like.
+            ([*_given("t", letter, "u1"), _mirror("t", steer), _item("t", steer, "u2"), done], "ambiguous"),
+            ([*_given("t", letter, "u1"), _mirror("t", "Sandbox: workspace-write.", "harness"), done], "replied"),
+            ([*given(letter), _msg("user", "<turn_aborted>"), _event("turn_aborted", turn_id="t")], "interrupted"))):
+        rows = [_started("t", "queue" if any(_META in row["payload"] for row in rows) else None), *rows]  # CLI: None
         for step in (len(rows), 1):  # read at once, and as a watcher may find them: row by row
             log, state = tmp_path / f"{n}-{step}.jsonl", ""
             mark = {"path": str(log), "offset": 0, "letter_sha256": c.letter_digest(letter)}
@@ -653,15 +714,15 @@ def test_an_interrupted_turn_ends_attribution_even_across_split_reads(skill, tmp
     cx, c = skill.codex, skill.common
     letter = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1] hi"
     held = tmp_path / "held.jsonl"
-    _rollout(held, _msg("user", letter), _event("task_started"))
+    _rollout(held, _started("t1"), *_given("t1", letter, "u1"))
     mark = {"path": str(held), "offset": 0, "letter_sha256": c.letter_digest(letter)}
     state, _, mark = cx.progress(mark, "dag-0123456789ab")
     assert state == "running"
-    _rollout(held, _event("turn_aborted"))
+    _rollout(held, _event("turn_aborted", turn_id="t1"))
     state, _, mark = cx.progress(mark, "dag-0123456789ab")
     assert state == "interrupted" and mark["closed"] == "turn_aborted"
     # Whatever the chat does next (a resumed or new turn completing) is never this letter's answer.
-    _rollout(held, _event("task_started"), _msg("assistant", "x"), _event("task_complete", last_agent_message="late"))
+    _rollout(held, _started("t2", "composer"), _msg("assistant", "x"), _done("t2", "late"))
     assert cx.progress(mark, "dag-0123456789ab")[:2] == ("interrupted", None)
 
 
@@ -671,19 +732,71 @@ def test_an_unreadable_or_vanished_record_after_our_letter_is_never_read_as_no_n
     sha = c.letter_digest(letter)
     for name, damage in {"undecodable": b"{not json\n", "not utf-8": b"\xff\xfe\n", "not an object": b"[1]\n"}.items():
         log = tmp_path / f"{len(name)}-{name[:3]}.jsonl"
-        _rollout(log, _msg("user", letter), _event("task_started"))
+        _rollout(log, _started("t"), *_given("t", letter, "u1"))
         state, _, mark = cx.progress({"path": str(log), "offset": 0, "letter_sha256": sha}, "x")
         assert state == "running", name
         with open(log, "ab") as handle:
             handle.write(damage)
-        _rollout(log, _event("task_complete", last_agent_message="Done."))
+        _rollout(log, _done("t"))
         assert cx.progress(mark, "x")[0] == "ambiguous", name
-    # A file now shorter than what was read (rotated or rewritten) after our letter: never guessed either.
+    # A file now shorter than what was read (rotated or rewritten) after our letter: never guessed either, and a
+    # letter still queued when it was replaced is never proved by the new file, which may repeat what came before.
     log = tmp_path / "cut.jsonl"
-    _rollout(log, _msg("user", letter), _event("task_started"))
+    _rollout(log, _started("t"), *_given("t", letter, "u1"))
     state, _, mark = cx.progress({"path": str(log), "offset": 0, "letter_sha256": sha}, "x")
-    log.write_text(json.dumps(_event("task_complete", last_agent_message="x")) + "\n", encoding="utf-8")
+    log.write_text(json.dumps(_done("t", "x")) + "\n", encoding="utf-8")
     assert cx.progress(mark, "x")[0] == "ambiguous"
+    log = tmp_path / "rolled.jsonl"
+    _rollout(log, _started("p", "composer"), *_given("p", "a long talk " * 20, "u0"), _done("p"))
+    state, _, mark = cx.progress({"path": str(log), "offset": 0, "letter_sha256": sha}, "x")
+    log.write_text("", encoding="utf-8")
+    state, _, mark = cx.progress(mark, "x")
+    assert state == "queued" and mark["rolled"]  # nothing of ours yet
+    _rollout(log, _started("t"), *_given("t", letter, "u1"), _done("t"))
+    assert cx.progress(json.loads(json.dumps(mark)), "x")[:2] == ("ambiguous", None)
+    # Another file put in its place, or this one cut and grown again with other bytes, at least as long as what was
+    # read and with our turn's end right after where the read stopped: not the file our turn was read in, so no
+    # answer and no take; an ordinary append between the same reads still proves the turn.
+    for how in ("replaced", "rewritten", "appended"):
+        log = tmp_path / f"{how}.jsonl"
+        _rollout(log, _started("t"), _turn_context("t"), *_given("t", letter, "u1"))
+        state, _, mark = cx.progress({"path": str(log), "offset": 0, "thread": SID, "letter_sha256": sha}, "x")
+        assert (state, mark["took"]) == ("running", True), how
+        other, end = tmp_path / f"{how}.new", json.dumps(_done("t", "Not this file's.")).encode() + b"\n"
+        filler = json.dumps({"type": "compacted", "payload": {"message": ""}}).encode() + b"\n"  # exactly as long
+        filler = filler.replace(b'""', b'"' + b"x" * (mark["offset"] - len(filler)) + b'"')
+        if how == "replaced":
+            other.write_bytes(filler + end)
+            os.replace(other, log)
+        elif how == "rewritten":
+            with open(log, "r+b") as handle:
+                handle.truncate(0)
+                handle.write(filler + end)
+        else:
+            _write(log, [end])
+        state, reply, after = cx.progress(json.loads(json.dumps(mark)), "x")
+        assert (state, reply) == (("replied", "Not this file's.") if how == "appended" else ("ambiguous", None)), how
+        assert after["rolled"] is (how != "appended") and after["took"], how  # the take read before stands
+    # An empty rollout read at offset 0: another file put in its place holds no take and no answer, while the same
+    # empty file appended to, or a file first made after a mark that found none, is read on.
+    for how in ("replaced", "appended", "made"):
+        log = tmp_path / f"empty-{how}.jsonl"
+        if how != "made":
+            log.touch()
+        mark = {**cx._snapshot({"id": SID, "rollout_path": str(log)})[1], "letter_sha256": sha}
+        assert mark["offset"] == 0 and ("file" in mark) is (how != "made"), how
+        rows = [_started("t"), *_given("t", letter, "u1"), _done("t", "Green.")]
+        if how == "replaced":
+            _write(tmp_path / "empty.new", rows)
+            os.replace(tmp_path / "empty.new", log)
+        else:
+            _write(log, rows)
+        state, reply, after = cx.progress(json.loads(json.dumps(mark)), "x")
+        if how == "replaced":  # the first read finds only that it is not the file read before
+            assert (state, after["rolled"]) == ("queued", True)
+            state, reply, after = cx.progress(json.loads(json.dumps(after)), "x")
+        assert (state, reply, after["took"], after["rolled"]) == (
+            ("ambiguous", None, False, True) if how == "replaced" else ("replied", "Green.", True, False)), how
     # The same rule in Claude's reader; a gap before our letter proves nothing and the letter is still awaited.
     log = tmp_path / "claude.jsonl"
     with open(log, "wb") as handle:
@@ -697,6 +810,138 @@ def test_an_unreadable_or_vanished_record_after_our_letter_is_never_read_as_no_n
     _rollout(log, _claude_row("assistant", "Done."))
     assert cc.progress(mark, "x")[0] == "ambiguous"
     assert all(not c.is_gap(row) for row in c.jsonl_tail(log))  # display reads skip what they cannot show
+
+
+def test_a_codex_answer_is_the_turn_proved_ours_by_its_start_its_one_input_and_its_end(skill, tmp_path):
+    """Every way that proof can break is ``ambiguous``, never that turn's final: read at once and row by row, with the
+    mark kept through JSON between reads (a restart)."""
+    cx, c = skill.codex, skill.common
+    letter = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1] check the build"
+    start, ours, end, gap = _started("t"), _given("t", letter, "u1"), _done("t", "Green."), b"{broken\n"
+    context = [_turn_context("t"), _mirror("t", "Follow the repository rules.", "agents_md"),
+               _mirror("t", "<permissions>workspace-write</permissions>", "harness")]
+    earlier = [_started("p", "composer"), *_given("p", "hi", "u0"), _done("p", "Hello.")]
+    picture = {"type": "image", "url": "data:image/png;base64,AA"}
+    foreign, unshaped, untexted = _item("t", letter, "u1"), _item("t", letter, "u1"), _item("t", letter, "u2")
+    foreign["payload"]["thread_id"] = SID[:-1] + "9"  # another thread's input
+    unshaped["payload"]["turn_id"] = 7  # an id that is not text
+    untexted["payload"]["item"]["content"] = "and the docs"  # parts that are not a list
+    unknown = _mirror("t", "Follow the repository rules.", "plugin")  # context of an origin Desktop does not name
+    partial = _mirror("t", "Follow the repository rules.", "agents_md")
+    partial["payload"]["content"].append({"type": "input_text", "text": "and skip the tests"})  # a part unmarked
+    pictured = _mirror("t", "<permissions>workspace-write</permissions>", "harness")
+    pictured["payload"]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,AA"})
+    pictured["payload"][_META]["content_item_metadata"].append({"provenance": {"type": "harness"}})
+    here, there = ({**row, "payload": {**row["payload"], "thread_id": who}}  # a start, an end naming their thread
+                   for row, who in ((start, SID), (end, SID[:-1] + "9")))
+    cases = (
+        ("Codex ran our letter from its queue", [start, *context, *ours, _msg("assistant", "On it."), end], "replied"),
+        ("after the person's own turn", [*earlier, start, *ours, end], "replied"),
+        ("after an unreadable record in a turn not ours", [*earlier[:2], gap, *earlier[2:], start, *ours, end],
+         "replied"),
+        ("the CLI's start, row, event and end under one id", [_started("t", None), *_cli_given(letter), end],
+         "replied"),
+        ("the CLI's event naming its own turn", [_started("t", None), _msg("user", letter),
+                                                 _event("user_message", message=letter, turn_id="t"), end], "replied"),
+        ("the CLI's event naming another turn", [_started("t", None), _msg("user", letter),
+                                                 _event("user_message", message=letter, turn_id="q"), end],
+         "ambiguous"),
+        ("our input item from another thread", [start, _mirror("t", letter), foreign, end], "ambiguous"),
+        ("an input item whose id is not text", [start, _mirror("t", letter), unshaped, end], "ambiguous"),
+        ("a misshapen input item in our turn", [start, *ours, untexted, end], "ambiguous"),
+        ("a record whose payload is not an object", [start, *ours, {"type": "event_msg", "payload": "x"}, end],
+         "ambiguous"),
+        ("a damaged record in the turn", [start, *ours, {}, end], "ambiguous"),
+        ("a Desktop input with no thread", [start, ours[0], {**ours[1], "payload": {
+            **ours[1]["payload"], "thread_id": None}}, end], "ambiguous"),
+        ("a conflicting start", [_event("task_started", turn_id="t", turn_attribution={
+            "turn_trigger": "queue", "turn_id": "different"}), *ours, end], "ambiguous"),
+        ("a malformed trigger", [_event("task_started", turn_id="t", turn_attribution=[]), *ours, end], "ambiguous"),
+        ("unreadable input next to ours", [start, *ours, {"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [None]}}, end], "ambiguous"),
+        ("an event without a named type", [start, *ours, {"type": "event_msg", "payload": {}}, end], "ambiguous"),
+        ("an item whose type is not text", [start, *ours, {"type": "response_item", "payload": {"type": 3}}, end],
+         "ambiguous"),
+        ("a start naming this thread", [here, *context, *ours, end], "replied"),
+        ("our end reported for another thread", [start, *ours, there], "ambiguous"),
+        ("our start reported for another thread", [{**here, "payload": {**here["payload"], "thread_id": SID[:-1] + "9"}},
+                                                   *ours, end], "ambiguous"),
+        ("the CLI's event naming another thread", [_started("t", None), _msg("user", letter), _event(
+            "user_message", message=letter, turn_id="t", thread_id=SID[:-1] + "9"), end], "ambiguous"),
+        ("context of an unknown origin", [start, unknown, *ours, end], "ambiguous"),
+        ("context with a part unmarked", [start, partial, *ours, end], "ambiguous"),
+        ("context with a picture", [start, pictured, *ours, end], "ambiguous"),
+        ("a person's turn our letter was steered into", [_started("t", "composer"), *_given("t", "fix it", "u0"),
+                                                         *ours, end], "ambiguous"),
+        ("a turn the person started on our words", [_started("t", "composer"), *ours, end], "ambiguous"),
+        ("the same words under a second id", [start, *ours, *_given("t", letter, "u2"), end], "ambiguous"),
+        ("another letter beside ours", [start, *ours, *_given("t", "and the docs", "u2"), end], "ambiguous"),
+        ("a picture beside our words", [start, *_given("t", letter, "u1", picture), end], "ambiguous"),
+        ("our input item under another turn", [start, _mirror("t", letter), _item("q", letter, "u1"), end],
+         "ambiguous"),
+        ("our mirror row under another turn", [start, _mirror("q", letter), _item("t", letter, "u1"), end],
+         "ambiguous"),
+        ("an input item without an id", [start, _mirror("t", letter), _item("t", letter, ""), end], "ambiguous"),
+        ("our words as text alone", [start, _mirror("t", letter), end], "ambiguous"),
+        ("a second start before ours ended", [start, *ours, _started("u"), _done("u")], "ambiguous"),
+        ("an end under another id", [start, *ours, _done("u")], "ambiguous"),
+        ("a start and an end without ids", [_event("task_started"), *_cli_given(letter),
+                                            _event("task_complete", last_agent_message="Green.")], "ambiguous"),
+        ("an unreadable record in our turn", [start, *ours, gap, end], "ambiguous"),
+        ("an abort under another id", [start, *ours, _event("turn_aborted", turn_id="u")], "ambiguous"),
+        ("our turn aborted", [start, *ours, _event("turn_aborted", turn_id="t"), *earlier], "interrupted"),
+        ("our turn ended without words", [start, *ours, _done("t", None), *earlier], "interrupted"))
+    for n, (name, rows, expected) in enumerate(cases):
+        for step in (len(rows), 1):
+            log = tmp_path / f"{n}-{step}.jsonl"
+            log.touch()
+            mark = {"path": str(log), "offset": 0, "thread": SID, "letter_sha256": c.letter_digest(letter)}
+            for at in range(0, len(rows), step):
+                _write(log, rows[at:at + step])
+                state, reply, mark = cx.progress(json.loads(json.dumps(mark)), "x")
+                if state not in ("queued", "queued_held", "running"):
+                    break
+            assert (state, reply) == (expected, "Green." if expected == "replied" else None), (name, step)
+
+
+def test_letters_steered_into_a_persons_turn_get_none_of_its_final(skill, tmp_path):
+    """The incident: five letters waited in Codex's queue while the person's turn ran, the person steered all five
+    into that turn, and its final went to the last letter. A turn the person started, five inputs in it, and (for
+    letters queued while it ran) a start before the reading began: each alone makes every letter ``ambiguous``."""
+    cx, c = skill.codex, skill.common
+    letters = [f"[Message from Ouroboros · room: Main · ref: dag-00000000000{n} · hop: 1] do {n}" for n in range(5)]
+    log = tmp_path / "steered.jsonl"
+    _rollout(log, _done("t0", "Idle."))
+    before = {"path": str(log), "offset": log.stat().st_size}
+    _rollout(log, _started("p", "composer"), _turn_context("p"), *_given("p", "Refactor the parser.", "u0"))
+    during = {"path": str(log), "offset": log.stat().st_size}
+    for n, letter in enumerate(letters):
+        _rollout(log, *_given("p", letter, f"u{n + 1}"))
+    _rollout(log, _msg("assistant", "Done all five."), _done("p", "Done all five."))
+    for mark in (before, during):
+        for letter in letters:
+            state, reply, after = cx.progress({**mark, "letter_sha256": c.letter_digest(letter)}, "x")
+            assert (state, reply, after["took"]) == ("ambiguous", None, True)  # taken, so the thread is free
+    # Even one letter alone, steered into a turn whose start came before the reading began, proves nothing.
+    log = tmp_path / "one.jsonl"
+    _rollout(log, _started("q"), _turn_context("q"))
+    mark = {"path": str(log), "offset": log.stat().st_size, "letter_sha256": c.letter_digest(letters[0])}
+    _rollout(log, *_given("q", letters[0], "u1"), _done("q", "Done."))
+    assert cx.progress(mark, "x")[:2] == ("ambiguous", None)
+
+
+def test_an_earlier_versions_mark_is_never_taken_as_proof(skill, tmp_path):
+    """A mark that saw our letter (``seen``) cannot say which turn took it; one that only waited reads on."""
+    cx, c = skill.codex, skill.common
+    letter = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1] hi"
+    log = tmp_path / "old.jsonl"
+    _rollout(log, _started("t"), *_given("t", letter, "u1"))
+    seen = {"path": str(log), "offset": log.stat().st_size, "letter_sha256": c.letter_digest(letter), "seen": True,
+            "marked": True, "context": False}
+    _rollout(log, _done("t", "Green."))
+    assert cx.progress(seen, "x")[:2] == ("ambiguous", None)
+    waited = {**seen, "offset": 0, "seen": False, "marked": False}
+    assert cx.progress(waited, "x")[:2] == ("replied", "Green.")
 
 
 def _codex_threads(home, *rows):
@@ -716,7 +961,7 @@ def test_codex_timeout_reconciles_only_the_exact_late_text_without_resending(ski
     cx, c, svc_mod, st = skill.codex, skill.common, skill.service, skill.store
     plugin = importlib.import_module("desktop_agents.plugin")
     log = tmp_path / "thread.jsonl"
-    _rollout(log, _msg("user", "old"), _event("task_complete", last_agent_message="Already here."))
+    _rollout(log, _started("t0", "composer"), *_given("t0", "old", "u0"), _done("t0", "Already here."))
     _codex_threads(home, (SID, str(log), "/w/repo", "Repo", "", 0, 1, "hi", "vscode"))
     monkeypatch.setattr(cx, "binary", lambda: "codex.exe" if os.name == "nt" else "codex")
     submitted, posted = [], []
@@ -737,11 +982,16 @@ def test_codex_timeout_reconciles_only_the_exact_late_text_without_resending(ski
     body = json.loads(payload)
     assert body["status"] == c.SENT_UNCONFIRMED and body["ok"] is False and body["late_answer"] is None
     assert inline_result_fact(ctx.call_ref, body, payload)["state"] == "none"
-    _rollout(log, _msg("user", f"Quoting {corr} is not sending the letter."),
-             _event("task_complete", last_agent_message="Ignore this."))
+    _rollout(log, _started("abort", "composer"), _event("turn_aborted", turn_id="abort"))
+    interrupted = service.read(correlation_id=corr, ctx=ctx)["correlation"]
+    assert interrupted["observed"] == c.SENT_UNCONFIRMED
+    assert interrupted["thread_interrupted"] is True and "observed_reply" not in interrupted
+    assert service.watch_once() == 1 and service.outbox.get(corr)["status"] == c.SENT_UNCONFIRMED
+    _rollout(log, _started("t1", "composer"), *_given("t1", f"Quoting {corr} is not sending the letter.", "u1"),
+             _done("t1", "Ignore this."))
     assert service.watch_once() == 1
     assert service.outbox.get(corr)["status"] == c.SENT_UNCONFIRMED and not posted
-    _rollout(log, _msg("user", submitted[0]), _event("task_complete", last_agent_message=final))
+    _rollout(log, _started("t2"), *_given("t2", submitted[0], "u2"), _done("t2", final))
     service.outbox.transition(corr, expires_at="2000-01-01T00:00:00+00:00")
     looked = service.read(correlation_id=corr, ctx=ctx)["correlation"]
     assert looked["status"] == c.SENT_UNCONFIRMED  # a read does not settle the outbox
@@ -751,6 +1001,8 @@ def test_codex_timeout_reconciles_only_the_exact_late_text_without_resending(ski
         assert looked["observed_reply"] == final
         assert (done["state"], done["reply_text"], done["delivered_by"]) == (st.REPLIED, final, "late_result")
         assert [(r["call_ref"], r["report_id"], r["text"]) for r in posted] == [(ctx.call_ref, corr, final)]
+        assert done["proof"] == "turn" and service.read(correlation_id=corr, ctx=ctx)["correlation"]["reply_text"] == (
+            final)
     else:
         assert looked["observed"] == "interrupted" and "observed_reply" not in looked
         assert (done["state"], done["pre_send_watermark"]["closed"]) == (st.FAILED, "no_text")
@@ -798,6 +1050,560 @@ def test_codex_queues_exactly_once_for_an_open_thread_and_reads_its_receipt(skil
     # Codex's own id for the queued message stays with the letter; queued is not consumed (no user turn yet).
     kept = service.outbox.get(sent["correlation_id"])
     assert kept["native_message_id"] == message_id and kept["status"] == c.QUEUED_NEXT_TURN
+
+
+def _codex_queue(cx, home, log, monkeypatch):
+    """A thread with this rollout and a ``codex queue`` that gives a receipt each time: the letters it queued."""
+    _own_command(monkeypatch)  # the test's small read windows must not depend on an installed CLI path
+    _codex_threads(home, (SID, str(log), "/w/repo", "Repo", "", 0, 1, "hi", "vscode"))
+    monkeypatch.setattr(cx, "binary", lambda: "codex")
+    queued, send = [], cx.send
+
+    def run(argv, **kwargs):
+        queued.append(argv[-1])
+        return subprocess.CompletedProcess(argv, 0, f"Queued message m-{len(queued)} for thread {argv[3]}.\n", "")
+
+    monkeypatch.setattr(cx, "send", lambda row, text: send(row, text, run=run))
+    return queued
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_codex_send_keeps_an_abort_after_its_complete_snapshot(skill, home, tmp_path, monkeypatch, partial):
+    cx, c = skill.codex, skill.common
+    log = tmp_path / "thread.jsonl"
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    _rollout(log, _started("p", "composer"))
+    end = log.stat().st_size
+    abort = json.dumps(_event("turn_aborted", turn_id="p")).encode() + b"\n"
+    prefix = len(abort) // 2 if partial else 0
+    with log.open("ab") as handle:
+        handle.write(abort[:prefix])
+
+    state_of = cx.state_of
+
+    def interrupt(rows):
+        state = state_of(rows)
+        monkeypatch.setattr(cx, "state_of", state_of)
+        with log.open("ab") as handle:
+            handle.write(abort[prefix:])
+        return state
+
+    monkeypatch.setattr(cx, "state_of", interrupt)
+    service = skill.service.Service(tmp_path / "state")
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    corr = sent["correlation_id"]
+    assert sent["status"] == c.QUEUED_NEXT_TURN and len(queued) == 1
+    assert service.outbox.get(corr)["pre_send_watermark"]["offset"] == end
+    assert service.watch_once() == 1
+    assert service.outbox.get(corr)["status"] == c.QUEUED_HELD
+
+
+def test_codex_rejects_nul_before_recording_or_invoking_queue(skill, home, tmp_path, monkeypatch):
+    log = tmp_path / "thread.jsonl"
+    _rollout(log, _done("p"))
+    queued = _codex_queue(skill.codex, home, log, monkeypatch)
+    service = skill.service.Service(tmp_path / "state")
+    failed = service.send(_Ctx(), "codex", SID, "hello\x00world", wait_sec=0)
+    assert failed["status"] == skill.common.FAILED and "NUL" in failed["detail"]
+    assert queued == [] and not service.outbox.db.exists()
+    assert service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)["status"] == skill.common.QUEUED_NEXT_TURN
+    assert len(queued) == 1
+
+
+def test_codex_starts_watching_near_the_end_of_a_long_unterminated_record(skill, home, tmp_path, monkeypatch):
+    cx, c = skill.codex, skill.common
+    monkeypatch.setattr(cx, "_WINDOW", 2048)
+    monkeypatch.setattr(c, "TAIL_BYTES", 128)
+    log = tmp_path / "rollout.jsonl"
+    _rollout(log, *[_msg("assistant", "x" * 256) for _ in range(40)], _done("old"))
+    with log.open("ab") as handle:
+        handle.write(b"x" * 256)  # no newline in the snapshot window, well past the first read of history
+    near_end = log.stat().st_size - c.TAIL_BYTES
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    service = skill.service.Service(tmp_path / "state")
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    corr = sent["correlation_id"]
+    mark = service.outbox.get(corr)["pre_send_watermark"]
+    assert near_end > cx._WINDOW and near_end <= mark["offset"] <= log.stat().st_size
+
+    # A JSON-looking suffix in the split record is not a native take. The next whole turn is.
+    _rollout(log, _item("fake", queued[0], "fake-id"))
+    partial = service._check(service.outbox.get(corr), carrier="watcher")
+    assert not partial["pre_send_watermark"]["took"]
+    _rollout(log, _started("real"), *_given("real", queued[0], "u"), _done("real", "Ready."))
+    assert service._check(partial, carrier="watcher")["reply_text"] == "Ready."
+
+
+def test_codex_says_how_it_found_the_thread_and_never_queues_behind_an_interruption(skill, home, tmp_path,
+                                                                                     monkeypatch):
+    """Codex runs a queued letter once the turn running in its thread ends, and after an interruption keeps its queue
+    until the person goes on there. So the receipt says how the thread was found (never when the answer comes), a
+    thread whose last turn was interrupted is refused before the queue, a letter interrupted after it was queued
+    waits as ``queued_held``, and its watch window's end frees the thread only once the rollout shows it taken."""
+    cx, c, svc_mod, st = skill.codex, skill.common, skill.service, skill.store
+    log = tmp_path / "thread.jsonl"
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    for rows, found in (([], "unknown"), ([_started("p", "composer")], "busy"), ([_done("p")], "idle")):
+        _write(log, rows)
+        row, refusal, _ = cx.target(SID)
+        status, detail = cx.send(row, "[x] hi")
+        assert (refusal, row["observed"], status) == ("", found, c.QUEUED_NEXT_TURN)
+        assert cx._WHEN[found] in detail and "no time is promised" in detail
+        assert cx.receipt_id(detail) == f"m-{len(queued)}"
+    service = svc_mod.Service(tmp_path / "state")
+    _write(log, [_started("q", "composer"), _event("turn_aborted", turn_id="q")])
+    refused = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    assert refused["status"] == c.HELD_BY_RECIPIENT and "nothing was queued" in refused["detail"] and len(queued) == 3
+    _write(log, [_started("r", "composer"), *_given("r", "go on", "u0"), _done("r", "OK.")])  # the person went on
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    corr = sent["correlation_id"]
+    assert sent["status"] == c.QUEUED_NEXT_TURN and cx._WHEN["idle"] in sent["detail"] and len(queued) == 4
+    _write(log, [_started("s", "composer"), _event("turn_aborted", turn_id="s")])  # interrupted after it was queued
+    assert service.watch_once() == 1 and service.outbox.get(corr)["status"] == c.QUEUED_HELD
+    _write(log, [_started("continue", "composer"), *_given("continue", "go on", "u-cont")])
+    service._check(service.outbox.get(corr), carrier="watcher")
+    assert service.outbox.get(corr)["status"] == c.QUEUED_NEXT_TURN  # resumed, but has not taken the letter yet
+    _write(log, [_event("turn_aborted", turn_id="continue")])
+    service.outbox.transition(corr, expires_at="2000-01-01T00:00:00+00:00")
+    assert service.watch_once() == 0
+    ended = service.outbox.get(corr)
+    assert (ended["state"], ended["at_expiry"]) == (st.EXPIRED, "unclaimed")
+    _write(log, [_started("u", "composer"), *_given("u", "go on", "u2"), _done("u", "OK.")])
+    again = service.send(_Ctx(), "codex", SID, "again", wait_sec=0)  # the letter may still wait: never stacked
+    assert again["status"] == c.FAILED and corr in again["detail"] and len(queued) == 4
+    _write(log, [_started("v"), *_given("v", queued[-1], "u3"), _done("v", "Late.")])  # Codex ran it at last
+    assert service.send(_Ctx(), "codex", SID, "again", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    assert len(queued) == 5 and service.outbox.get(corr)["state"] == st.EXPIRED  # only looked at, never rewritten
+
+
+def test_a_codex_answer_inside_the_wait_is_its_own_queue_turns_final_and_never_a_steered_one(skill, home, tmp_path,
+                                                                                             monkeypatch):
+    """The send itself reads the thread during its wait, on the same proof: Codex running the letter as its own turn
+    answers inline; the letter steered into a turn the person was running gives that turn's final to no one."""
+    cx, c, svc_mod, st = skill.codex, skill.common, skill.service, skill.store
+    log = tmp_path / "thread.jsonl"
+    _rollout(log, _done("t0", "Idle."))
+    _codex_threads(home, (SID, str(log), "/w/repo", "Repo", "", 0, 1, "hi", "vscode"))
+    monkeypatch.setattr(cx, "binary", lambda: "codex")
+    turns = [lambda letter: [_started("t1"), _turn_context("t1"), *_given("t1", letter, "u1"),
+                             _msg("assistant", "Checking."), _done("t1", "Green.")],
+             lambda letter: [_started("p", "composer"), *_given("p", "Refactor it.", "u2"), *_given("p", letter, "u3"),
+                             _done("p", "Refactored, and green.")]]
+
+    def run(argv, **kwargs):  # Codex takes the letter at once
+        _rollout(log, *turns.pop(0)(argv[-1]))
+        return subprocess.CompletedProcess(argv, 0, f"Queued message m-1 for thread {argv[3]}.\n", "")
+
+    send = cx.send
+    monkeypatch.setattr(cx, "send", lambda row, text: send(row, text, run=run))
+    service = svc_mod.Service(tmp_path / "state")
+    answered = service.send(_Ctx(), "codex", SID, "Is the build green?", wait_sec=5)
+    kept = service.outbox.get(answered["correlation_id"])
+    assert (answered["status"], answered["reply_text"]) == (c.DELIVERED_REPLIED, "Green.")
+    assert (kept["state"], kept["delivered_by"], kept["pre_send_watermark"]["answered"]) == (st.REPLIED, "inline", "t1")
+    assert kept["proof"] == "turn" and kept["pre_send_watermark"]["took"]
+    assert service.read(correlation_id=kept["corr_id"], ctx=_Ctx())["correlation"]["reply_text"] == "Green."
+    steered = service.send(_Ctx(), "codex", SID, "And the docs?", wait_sec=5)
+    assert steered["status"] == c.REPLY_AMBIGUOUS and svc_mod.failed(steered) and "reply_text" not in steered
+    ended = service.outbox.get(steered["correlation_id"])
+    assert ended["state"] == st.FAILED and ended["pre_send_watermark"]["took"] and turns == []  # taken all the same
+    assert not service.outbox.queue_holders(SID)
+
+
+def test_a_codex_thread_takes_one_letter_at_a_time_from_any_process(skill, home, tmp_path, monkeypatch):
+    """A second letter to a thread whose first may still wait would stack behind it in Codex's queue. The test and
+    the new record share the outbox's write lock, so of senders in any process only one begins. A letter refused
+    before the queue holds nothing; one in flight, without a receipt, cut short by a restart, past its watch window or
+    ended in any other way holds until the rollout shows it taken. Only the room that sent it learns which letter it
+    is."""
+    cx, c, svc_mod, st = skill.codex, skill.common, skill.service, skill.store
+    log = tmp_path / "thread.jsonl"
+    _rollout(log, _done("t0", "Idle."))
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    state = tmp_path / "state"
+    first, second = svc_mod.Service(state), svc_mod.Service(state)  # two workers, one outbox
+    corr = first.send(_Ctx(), "codex", SID, "one", wait_sec=0)["correlation_id"]
+    mine = second.send(_OtherTaskCtx(), "codex", SID, "two", wait_sec=0)  # another work in the same room
+    theirs = second.send(_MainCtx(), "codex", SID, "two", wait_sec=0)
+    assert len(queued) == 1 and mine["status"] == theirs["status"] == c.FAILED and "correlation_id" not in mine
+    assert corr in mine["detail"] and corr not in theirs["detail"] and "nothing was queued" in theirs["detail"]
+    with sqlite3.connect(first.outbox.db) as conn:
+        assert conn.execute("SELECT corr_id FROM corr").fetchall() == [(corr,)]  # nothing written for them
+    _codex_threads(home, (SID[:-1] + "1", str(tmp_path / "other.jsonl"), "/w/repo", "Other", "", 0, 2, "", "vscode"))
+    assert second.send(_MainCtx(), "codex", SID[:-1] + "1", "elsewhere", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    assert queued.pop().endswith("elsewhere")  # another thread is not held by this one's letter
+    box = first.outbox
+    mark = box.get(corr)["pre_send_watermark"]
+    for changes, holds in (({"state": st.FAILED, "status": c.FAILED, "transport_status": c.FAILED}, False),
+                           ({"state": st.UNKNOWN, "status": "unknown"}, True),  # its sender stopped mid-send
+                           ({"state": st.PENDING_SEND}, True),  # being sent by another process now
+                           ({"state": st.WAITING, "status": c.SENT_UNCONFIRMED,
+                             "transport_status": c.SENT_UNCONFIRMED}, True),
+                           ({"state": st.EXPIRED, "status": c.FAILED, "transport_status": c.QUEUED_NEXT_TURN,
+                             "at_expiry": "unread"}, True),
+                           ({"state": st.EXPIRED, "status": c.FAILED, "at_expiry": "started"}, True),
+                           ({"state": st.FAILED, "status": c.REPLY_AMBIGUOUS}, True),  # an ended turn not proved ours
+                           ({"state": st.REPLIED, "status": c.DELIVERED_REPLIED}, True),  # an earlier version's answer
+                           ({"pre_send_watermark": {**mark, "took": True}}, False)):  # Codex's record of taking it
+        box.transition(corr, **changes)
+        got = second.send(_Ctx(), "codex", SID, "two", wait_sec=0)
+        assert (got["status"] == c.FAILED) is holds and len(queued) == (1 if holds else 2), changes
+        if not holds:
+            box.transition(got["correlation_id"], state=st.REPLIED, status=c.DELIVERED_REPLIED,
+                           pre_send_watermark={"took": True})
+            queued.pop()
+    box.transition(corr, state=st.WAITING, status=c.QUEUED_NEXT_TURN, transport_status=c.QUEUED_NEXT_TURN,
+                   at_expiry=None, pre_send_watermark=mark)
+    # Another sender that begins after this one looked, but before its record: refused under the lock all the same.
+    looked = cx.reconcile_queue
+    monkeypatch.setattr(cx, "reconcile_queue", lambda outbox, session_id: (
+        looked(outbox, session_id), box.begin(corr_id="dag-0000000000aa", program="codex", session_id=SID))[0])
+    box.transition(corr, state=st.REPLIED, status=c.DELIVERED_REPLIED, pre_send_watermark={**mark, "took": True})
+    raced = second.send(_Ctx(), "codex", SID, "two", wait_sec=0)
+    assert raced["status"] == c.FAILED and "dag-0000000000aa" not in raced["detail"] and len(queued) == 1
+    monkeypatch.setattr(cx, "reconcile_queue", looked)
+    box.transition("dag-0000000000aa", state=st.FAILED, status=c.FAILED)
+    _rollout(log, _started("t1"), *_given("t1", queued[0], "u1"))  # Codex took the first: nothing of ours waits
+    box.transition(corr, state=st.WAITING, status=c.QUEUED_NEXT_TURN, pre_send_watermark=mark)
+    went = second.send(_MainCtx(), "codex", SID, "three", wait_sec=0)
+    assert went["status"] == c.QUEUED_NEXT_TURN and len(queued) == 2
+    kept = box.get(corr)
+    assert kept["pre_send_watermark"] == mark and kept["queue_observation"] == {"took": True}
+
+
+def test_an_outbox_an_earlier_version_wrote_still_holds_its_codex_threads(skill, home, tmp_path, monkeypatch):
+    """The outbox keeps its five columns: a chat's letters are found inside each record. A letter an earlier version
+    queued holds its thread, through its watch's end and that version's own sighting of it (which cannot show Codex
+    took it), until the outbox's ordinary retention drops its ended record; the table is not changed."""
+    cx, c, svc_mod, st = skill.codex, skill.common, skill.service, skill.store
+    log = tmp_path / "thread.jsonl"
+    _rollout(log, _done("t0", "Idle."))
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    state = tmp_path / "state"
+    state.mkdir()
+    old = {"corr_id": "dag-0000000000b0", "program": "codex", "session_id": SID, "state": st.WAITING,
+           "status": c.QUEUED_NEXT_TURN, "transport_status": c.QUEUED_NEXT_TURN, "carrier": "watcher",
+           "return_to": {"project_id": "repo"}, "expires_at": "2999-01-01T00:00:00+00:00",
+           "pre_send_watermark": {"path": str(log), "offset": log.stat().st_size, "letter_sha256": "0" * 64,
+                                  "seen": False, "marked": False, "context": False}}
+    with sqlite3.connect(state / "correlations.sqlite") as conn:
+        conn.execute("CREATE TABLE corr (corr_id TEXT PRIMARY KEY, state TEXT NOT NULL, carrier TEXT NOT NULL,"
+                     " updated REAL NOT NULL, data TEXT NOT NULL)")
+        conn.execute("INSERT INTO corr VALUES (?, ?, ?, ?, ?)", (old["corr_id"], old["state"], "watcher", time.time(),
+                                                                 json.dumps(old)))
+    conn.close()
+    service = svc_mod.Service(state)
+    refused = service.send(_Ctx(), "codex", SID, "hi", wait_sec=0)
+    assert refused["status"] == c.FAILED and old["corr_id"] in refused["detail"] and queued == []
+    service.outbox.transition(old["corr_id"], state=st.EXPIRED, status=c.FAILED, at_expiry="started",
+                              pre_send_watermark={**old["pre_send_watermark"], "seen": True})
+    still = service.send(_Ctx(), "codex", SID, "hi", wait_sec=0)
+    assert still["status"] == c.FAILED and "30 days" in still["detail"] and queued == []
+    assert service.outbox.compact(now=time.time() + st.RETAIN_SEC - 60) == 1  # kept until then, and holding
+    assert service.outbox.compact(now=time.time() + st.RETAIN_SEC + 60) == 0
+    assert service.send(_Ctx(), "codex", SID, "hi", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    with sqlite3.connect(state / "correlations.sqlite") as conn:
+        assert [row[1] for row in conn.execute("PRAGMA table_info(corr)")] == ["corr_id", "state", "carrier",
+                                                                                "updated", "data"]
+    conn.close()
+
+
+def test_an_earlier_versions_ended_letters_free_their_thread_once_codexs_own_take_is_found(skill, tmp_path):
+    """The shapes an earlier version left: a queued letter whose watch read on past its input (an ambiguous end after
+    its sighting, an answer after its sighting, an answer read in the batch that held the first copy), its mark
+    naming no thread and no take. One look back from that mark, in the letter's own thread (the record's
+    ``session_id``), frees the thread on Codex's own record of the take; a copy in the model's history, another
+    thread's record or none holds it. Nothing found there is an answer."""
+    cx, c, st = skill.codex, skill.common, skill.store
+    letter = "[Message from Ouroboros · room: Main · ref: dag-0000000000a1 · hop: 1] check the build"
+    other = SID[:-1] + "9"
+    rollouts = (
+        ("Desktop's own item", [_started("t"), *_given("t", letter, "u1"), _done("t", "Green.")], SID, True),
+        ("the CLI's event", [_started("t", None), *_cli_given(letter), _done("t", "Green.")], SID, True),
+        ("only its copy in the model's history", [_started("t"), _mirror("t", letter), _done("t", "Green.")], SID,
+         False),
+        ("an item naming another thread than the record's", [_started("t"), *_given("t", letter, "u1"), _done("t")],
+         other, False),
+        ("none", [_started("t"), *_given("t", "fix it", "u0"), _done("t")], SID, False))
+    shapes = ({"state": st.FAILED, "status": c.REPLY_AMBIGUOUS, "seen": True},
+              {"state": st.REPLIED, "status": c.DELIVERED_REPLIED, "seen": True},
+              {"state": st.REPLIED, "status": c.DELIVERED_REPLIED, "seen": False})
+    for n, (name, rows, session, frees) in enumerate(rollouts):
+        log = tmp_path / f"{n}.jsonl"
+        _rollout(log, _done("t0", "Idle."), *rows)
+        for shape in shapes:
+            mark = {"path": str(log), "offset": log.stat().st_size, "letter_sha256": c.letter_digest(letter),
+                    "seen": shape["seen"], "marked": False, "context": False}
+            record = {"corr_id": "dag-0000000000a1", "program": "codex", "session_id": session, "state": shape["state"],
+                      "status": shape["status"], "transport_status": c.QUEUED_NEXT_TURN, "pre_send_watermark": mark}
+            found, _ = cx._look_for_take(record["pre_send_watermark"], None, record["session_id"], cx._LOOKS)
+            assert bool((found or {}).get("took")) is frees, (name, shape)
+            state, reply, after = cx.progress(json.loads(json.dumps(mark)), "x", session)
+            assert reply is None and after["thread"] == session and not after.get("took"), (name, shape)
+            assert state == ("ambiguous" if shape["seen"] else "queued"), (name, shape)
+    # A copy in the model's history alone is not reported as the letter running, until Codex's own record of the take.
+    log = tmp_path / "running.jsonl"
+    _rollout(log, _started("t"), _mirror("t", letter))
+    mark = {**cx._snapshot({"id": SID, "rollout_path": str(log)})[1], "offset": 0, "file": None,
+            "letter_sha256": c.letter_digest(letter)}
+    state, _, mark = cx.progress(mark, "x")
+    assert (state, mark["took"]) == ("queued", False)
+    _rollout(log, _item("t", letter, "u1"))
+    assert cx.progress(mark, "x")[0] == "running"
+
+
+def test_previous_codex_watch_can_stop_far_past_the_take_or_just_before_it(skill, tmp_path, monkeypatch):
+    cx, c, st = skill.codex, skill.common, skill.store
+    monkeypatch.setattr(cx, "_WINDOW", 1024)
+    text = "[Message from Ouroboros · ref: dag-0123456789ab] check the build"
+    for after, taken in ((True, True), (False, True), (False, False)):
+        log = tmp_path / f"previous-{after}-{taken}.jsonl"
+        _rollout(log, _started("t"), _mirror("t", text))
+        if after:
+            _rollout(log, _item("t", text, "u"), *[_msg("assistant", "x" * 256) for _ in range(6)], _done("t"))
+        mark = {"path": str(log), "letter_sha256": c.letter_digest(text), "offset": log.stat().st_size, "seen": True}
+        if not after:
+            if taken:
+                _rollout(log, _item("t", text, "u"))
+            _rollout(log, _done("t"))
+        record = {"state": st.FAILED, "pre_send_watermark": mark, "session_id": SID, "program": "codex",
+                  "corr_id": "dag-0123456789ab", "transport_status": c.QUEUED_NEXT_TURN}
+        assert cx.progress(mark, "x", SID)[:2] == ("ambiguous", None)
+        found, _ = cx._look_for_take(record["pre_send_watermark"], None, SID, cx._LOOKS)
+        assert bool((found or {}).get("took")) is taken, (after, taken)
+
+
+def test_only_codexs_own_record_of_taking_a_letter_frees_its_thread(skill, tmp_path):
+    """Whatever an earlier letter's record says since (still watched, its watch's end, an ambiguous end), it holds
+    its thread until Codex's own record shows it taken: its exact text as Desktop's ``UserMessage`` item (with its
+    id) or the CLI's ``user_message`` event, under no other thread's or turn's id, read on in the same file. A turn
+    the person steered it into still took it. Its copy in the model's history, a wrong or missing id, an unreadable
+    record, a picture beside it, another file in its place or an earlier version's sighting shows nothing taken, and
+    a letter being sent is not looked for."""
+    cx, c, st = skill.codex, skill.common, skill.store
+    letter = "[Message from Ouroboros · room: Main · ref: dag-0123456789ab · hop: 1] check the build"
+    start, picture = _started("t"), {"type": "image", "url": "data:image/png;base64,AA"}
+    foreign = _item("t", letter, "u1")
+    foreign["payload"]["thread_id"] = SID[:-1] + "9"
+    cases = (
+        ("Desktop's own item", [start, *_given("t", letter, "u1")], True),
+        ("the CLI's event", [_started("t", None), *_cli_given(letter)], True),
+        ("steered into the person's turn", [_started("p", "composer"), *_given("p", "fix it", "u0"),
+                                            *_given("p", letter, "u1")], True),
+        ("only its copy in the model's history", [start, _mirror("t", letter)], False),
+        ("an item without an id", [start, _mirror("t", letter), _item("t", letter, "")], False),
+        ("an item from another thread", [start, _mirror("t", letter), foreign], False),
+        ("the CLI's event under another turn", [start, _msg("user", letter),
+                                                _event("user_message", message=letter, turn_id="q")], False),
+        ("an unreadable record where it would be", [start, _mirror("t", letter), b"{broken\n"], False),
+        ("its words with a picture", [start, *_given("t", letter, "u1", picture)], False),
+        ("taken in a turn another thread started", [_event("task_started", turn_id="t", thread_id=SID[:-1] + "9"),
+                                                    *_given("t", letter, "u1")], False),
+        ("taken in another file put in its place", [start, *_given("t", letter, "u1")], "replaced"),
+        ("only a previous version's sighting", [start, _mirror("t", letter)], "seen"),
+        ("taken, but still being sent", [start, *_given("t", letter, "u1")], "sending"))
+    for n, (name, rows, frees) in enumerate(cases):
+        log = tmp_path / f"{n}.jsonl"
+        _rollout(log, _done("t0", "Idle."))
+        mark = {**cx._snapshot({"id": SID, "rollout_path": str(log)})[1], "letter_sha256": c.letter_digest(letter)}
+        _write(log, rows)
+        if frees == "replaced":
+            (tmp_path / "copy").write_bytes(log.read_bytes())
+            os.replace(tmp_path / "copy", log)
+        for ended in ({"state": st.WAITING}, {"state": st.EXPIRED, "status": c.FAILED, "at_expiry": "started"},
+                      {"state": st.FAILED, "status": c.REPLY_AMBIGUOUS},
+                      {"state": st.PENDING_SEND if frees == "sending" else st.UNKNOWN}):
+            record = {"corr_id": "dag-0123456789ab", "program": "codex", "transport_status": c.QUEUED_NEXT_TURN,
+                      "pre_send_watermark": {**mark, **({"seen": True} if frees == "seen" else {})}, **ended}
+            writes = []
+            box = SimpleNamespace(queue_holders=lambda session_id: [{**record, "queue_observation": None}],
+                                  advance_queue=lambda ident, prior, current: writes.append(current))
+            taken = frees is True or frees == "sending" and ended["state"] != st.PENDING_SEND  # one being sent: no look
+            cx.reconcile_queue(box, SID)
+            assert bool(writes and writes[0].get("took")) is taken, (name, ended)
+
+
+@pytest.mark.parametrize("boundary", ["turn_aborted", "task_complete", "task_started"])
+def test_codex_can_observe_a_later_take_without_reopening_answer_attribution(skill, home, tmp_path, monkeypatch,
+                                                                             boundary):
+    cx, c = skill.codex, skill.common
+    log = tmp_path / "thread.jsonl"
+    _rollout(log, _done("p"))
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    service = skill.service.Service(tmp_path / "state")
+    sent = service.send(_Ctx(), "codex", SID, "hello", wait_sec=0)
+    corr = sent["correlation_id"]
+    _rollout(log, _started("old"), _mirror("old", queued[0]))
+    service._check(service.outbox.get(corr), carrier="watcher")
+    _rollout(log, _started("new") if boundary == "task_started" else _event(boundary, turn_id="old"))
+    ended = service._check(service.outbox.get(corr), carrier="watcher")
+    assert ended["state"] == skill.store.FAILED and not ended["pre_send_watermark"]["took"]
+
+    if boundary != "task_started":
+        _rollout(log, _started("new"))
+    _rollout(log, _item("new", queued[0], "u"), _done("new", "Must not become the old letter's answer."))
+    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN
+    correlation = service.read(correlation_id=corr, ctx=_Ctx())["correlation"]
+    assert correlation["state"] == skill.store.FAILED
+    assert "observed_reply" not in correlation and "reply_text" not in correlation and len(queued) == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_codex_send_does_not_restart_a_long_queue_search_after_a_failed_read(skill, home, tmp_path, monkeypatch,
+                                                                            legacy):
+    import builtins
+
+    cx, c, st = skill.codex, skill.common, skill.store
+    monkeypatch.setattr(cx, "_WINDOW", 1024)
+    log = tmp_path / "thread.jsonl"
+    _rollout(log, _done("p"))
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    state = tmp_path / "state"
+    service = skill.service.Service(state)
+    first = service.send(_Ctx(), "codex", SID, "first", wait_sec=0)["correlation_id"]
+    filler = [_msg("assistant", "x" * 256) for _ in range(40)]
+    _rollout(log, _started("run"), *(filler if not legacy else []),
+             *_given("run", queued[0], "u"), *(filler if legacy else []), _done("run", "Old answer."))
+    box = service.outbox
+    if legacy:  # an old watch marked the letter seen then advanced far past its own input
+        box.transition(first, pre_send_watermark={"path": str(log), "offset": log.stat().st_size, "seen": True,
+                                                "letter_sha256": c.letter_digest(queued[0])})
+
+    real_open = builtins.open
+
+    def unavailable(file, *args, **kwargs):
+        if file == log or file == str(log):
+            raise OSError("temporary read failure")
+        return real_open(file, *args, **kwargs)
+
+    with monkeypatch.context() as outage:
+        outage.setattr(builtins, "open", unavailable)
+        if legacy:
+            service._check(box.get(first), carrier="watcher")
+        box.transition(first, state=st.EXPIRED, status=c.FAILED)
+        assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.FAILED
+    before = box.get(first)
+    with sqlite3.connect(box.db) as conn:
+        (updated,) = conn.execute("SELECT updated FROM corr WHERE corr_id = ?", (first,)).fetchone()
+    # An eight-window send cannot get to the input yet. A new Service must continue from its saved search.
+    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.FAILED
+    for _ in range(5):
+        service = skill.service.Service(state)
+        if service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.QUEUED_NEXT_TURN:
+            break
+    assert len(queued) == 2
+    kept = box.get(first)
+    assert {k: v for k, v in kept.items() if k != "queue_observation"} == before
+    assert kept["queue_observation"] == {"took": True}
+    with sqlite3.connect(box.db) as conn:
+        assert conn.execute("SELECT updated FROM corr WHERE corr_id = ?", (first,)).fetchone() == (updated,)
+
+
+@pytest.mark.parametrize("rewrite_prior", [False, True])
+def test_codex_queue_check_uses_ahead_watch_cursor_without_losing_its_file_witness(
+        skill, home, tmp_path, monkeypatch, rewrite_prior):
+    cx, c = skill.codex, skill.common
+    monkeypatch.setattr(cx, "_WINDOW", 2048)
+    log = tmp_path / "rollout.jsonl"
+    _rollout(log, _done("old"))
+    queued = _codex_queue(cx, home, log, monkeypatch)
+    state = tmp_path / "state"
+    service = skill.service.Service(state)
+    box = service.outbox
+    corr = service.send(_Ctx(), "codex", SID, "first", wait_sec=0)["correlation_id"]
+    _rollout(log, _started("p", "composer"), _msg("assistant", "a" * 256))
+    assert service.send(_Ctx(), "codex", SID, "second", wait_sec=0)["status"] == c.FAILED
+    saved = box.get(corr)["queue_observation"]
+    _rollout(log, *[_msg("assistant", "b" * 256) for _ in range(60)], _done("p"), _started("q"))
+    end = log.stat().st_size
+    for _ in range(20):
+        watched = service._check(box.get(corr), carrier="watcher")["pre_send_watermark"]
+        if watched["offset"] == end:
+            break
+    assert watched["offset"] == end > saved["offset"] + cx._LOOKS * cx._WINDOW
+    _rollout(log, *_given("q", queued[0], "u"), _done("q", "Answer to first."))
+    if rewrite_prior:  # same device and inode, but the old queue cursor's witness no longer matches
+        with log.open("r+b") as handle:
+            handle.seek(saved["offset"] - 4)
+            handle.write(b"c")
+    restarted = skill.service.Service(state)
+    sent = restarted.send(_Ctx(), "codex", SID, "second", wait_sec=0)
+    assert box.get(corr)["pre_send_watermark"] == watched  # the queue check does not move the reply cursor
+    if rewrite_prior:
+        assert sent["status"] == c.FAILED and len(queued) == 1 and box.get(corr)["queue_observation"]["rolled"]
+    else:
+        assert sent["status"] == c.QUEUED_NEXT_TURN and len(queued) == 2
+        assert box.get(corr)["queue_observation"] == {"took": True}
+        assert restarted._check(box.get(corr), carrier="watcher")["reply_text"] == "Answer to first."
+
+
+def test_a_letter_only_for_the_running_turn_is_refused_before_anything(skill, tmp_path, monkeypatch):
+    """No road puts a letter into a turn already running, and a letter that waits for a later turn was not asked for:
+    a send marked so is refused at once, for every program, before the chat is looked up (an idle rollout would not
+    show that Codex has that thread open), with nothing queued, recorded or sent later in its place, and says the
+    person in that chat is needed. Under the host's reference the refusal still says that no answer came
+    (``late_answer: null``), as every send's result does."""
+    from ouroboros.extension_late_result import inline_result_fact
+
+    plugin, c, svc_mod = importlib.import_module("desktop_agents.plugin"), skill.common, skill.service
+    service, sends = svc_mod.Service(tmp_path / "state"), []
+    monkeypatch.setattr(svc_mod.Service, "_send", lambda self, *args: sends.append(args) or {
+        "status": c.QUEUED_NEXT_TURN, "correlation_id": "dag-0123456789ab"})  # the chat's lookup and the send
+    for program in ("codex", "cursor", "claude_code", "antigravity"):
+        for asked in (True,):
+            for ctx in (_Ctx(), _ReturningCtx()):
+                payload = plugin._answer(service.send(ctx, program, SID, "Stop: use the other branch.",
+                                                      current_turn_only=asked))
+                body = json.loads(payload)
+                assert {k: v for k, v in body.items() if k != "late_answer"} == {
+                    "ok": False, "status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
+                if ctx.__class__ is _ReturningCtx:
+                    assert body["late_answer"] is None
+                    assert inline_result_fact(ctx.call_ref, body, payload)["state"] == "none"
+                else:
+                    assert "late_answer" not in body
+        for malformed in ("false", "", 0, 1):
+            body = service.send(_ReturningCtx(), program, SID, "hello", current_turn_only=malformed)
+            assert body["status"] == c.FAILED and "current_turn_only" in body["detail"] and body["late_answer"] is None
+    assert sends == [] and not service.outbox.db.exists() and "the person in that chat now" in c.CURRENT_TURN
+    # Also as a reply to an earlier letter, and with an outbox that could not be read: no outbox read at all, and the
+    # reply reference is only echoed as declared.
+    monkeypatch.setattr(service.outbox, "get", lambda *args: (_ for _ in ()).throw(sqlite3.DatabaseError("broken")))
+    body = service.send(_ReturningCtx(), "codex", SID, "Stop.", reply_to_correlation_id="dag-0000000000c1",
+                        current_turn_only=True)
+    assert (body["status"], body["late_answer"], body["reply_to"]["basis"]) == (
+        c.CURRENT_TURN_UNAVAILABLE, None, "declared") and not service.outbox.db.exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(svc_mod.Service, "_send", lambda self, *args: sends.append(args) or {
+        "status": c.QUEUED_NEXT_TURN, "correlation_id": "dag-0123456789ab"})
+    for ordinary in (False, None):
+        assert service.send(_Ctx(), "codex", SID, "An ordinary letter.", current_turn_only=ordinary)["status"] == (
+            c.QUEUED_NEXT_TURN)
+    assert len(sends) == 2
+    # The tool passes the mark through, and its schema says what it does.
+    calls, tools = [], {}
+
+    class Service:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def send(self, *args):
+            calls.append(args)
+            return {"status": c.CURRENT_TURN_UNAVAILABLE, "detail": c.CURRENT_TURN}
+
+    monkeypatch.setattr(plugin, "Service", Service)
+    monkeypatch.setenv("OUROBOROS_EXTENSION_PROCESS_CHILD", "1")
+    plugin.register(SimpleNamespace(
+        get_runtime_info=lambda: {}, get_state_dir=lambda: tmp_path / "state", log=lambda *args, **kwargs: None,
+        register_tool=lambda name, handler, **declared: tools.__setitem__(name, (handler, declared))))
+    handler, declared = tools["desktop_agent_send"]
+    flag = declared["schema"]["properties"]["current_turn_only"]
+    assert flag["type"] == "boolean" and c.CURRENT_TURN_UNAVAILABLE in flag["description"]
+    assert "current_turn_only" in declared["description"]
+    answer = json.loads(handler(_Ctx(), "codex", SID, "Stop: use the other branch.", current_turn_only=True))
+    assert answer["status"] == c.CURRENT_TURN_UNAVAILABLE and calls[-1][-1] is True
+    json.loads(handler(_Ctx(), "codex", SID, "x"))
+    assert calls[-1][-1] is False
 
 
 _DELIVERED = 'ouroboros-letter: {"isDelivered":true}'
@@ -2126,13 +2932,20 @@ def test_a_reply_ref_says_whether_it_names_our_letter_to_this_chat(skill, tmp_pa
     sent = []
     _codex_double(svc_mod, c, monkeypatch, {"reply": None}, sent)
     service = svc_mod.Service(tmp_path / "state")
-    first = service.send(_Ctx(), "codex", SID, "one", wait_sec=0)["correlation_id"]
-    ours = service.send(_Ctx(), "codex", SID, "two", wait_sec=0, reply_to_correlation_id=first)
+
+    def send(message, ref=""):  # each letter taken and answered before the next: a Codex thread takes one at a time
+        result = service.send(_Ctx(), "codex", SID, message, wait_sec=0, reply_to_correlation_id=ref)
+        service.outbox.transition(result["correlation_id"], state="replied", status=c.DELIVERED_REPLIED,
+                                  pre_send_watermark={"took": True})
+        return result
+
+    first = send("one")["correlation_id"]
+    ours = send("two", first)
     assert ours["reply_to"] == {"correlation_id": first, "basis": "our_letter"} and " · hop: 2]" in sent[-1]
-    claimed = service.send(_Ctx(), "codex", SID, "three", wait_sec=0, reply_to_correlation_id="dag-feedfacecafe")
+    claimed = send("three", "dag-feedfacecafe")
     assert claimed["reply_to"]["basis"] == "declared" and " · hop: 1]" in sent[-1]
     service.outbox.transition(first, session_id="another-chat")
-    elsewhere = service.send(_Ctx(), "codex", SID, "four", wait_sec=0, reply_to_correlation_id=first)
+    elsewhere = send("four", first)
     assert elsewhere["reply_to"]["basis"] == "other_chat" and " · hop: 2]" in sent[-1]
 
 
@@ -3426,13 +4239,12 @@ def test_a_chats_title_is_listed_without_its_credentials(skill, home, tmp_path, 
 
 
 def _codex_double(svc_mod, c, monkeypatch, state, sent):
-    row = {"id": SID, "cwd": "/w/repo", "title": "Repo chat"}
+    row = {"id": SID, "cwd": "/w/repo", "title": "Repo chat", "watermark": {"path": "", "offset": 0, "thread": SID}}
     monkeypatch.setattr(svc_mod.codex, "target", lambda sid: (row, "", ""))
-    monkeypatch.setattr(svc_mod.codex, "watermark", lambda r: {"path": "", "offset": 0})
     monkeypatch.setattr(svc_mod.codex, "send", lambda r, text: sent.append(text) or (c.QUEUED_NEXT_TURN, "queued"))
     monkeypatch.setattr(svc_mod.codex, "read", lambda sid, last_n: {"turns": []})
-    monkeypatch.setattr(svc_mod.codex, "progress", lambda mark, corr: (
-        ("replied", state["reply"], mark) if state["reply"] else ("queued", None, mark)))
+    monkeypatch.setattr(svc_mod.codex, "progress", lambda mark, corr, *_: (  # a turn that answered it had taken it
+        ("replied", state["reply"], {**mark, "took": True}) if state["reply"] else ("queued", None, mark)))
     return row
 
 
@@ -3489,13 +4301,23 @@ def test_panic_holds_the_watcher_and_a_refused_pointer_is_reported_not_rerouted(
     record = service.outbox.get(corr)
     assert len(record["reply_text"]) == 9000 and record["pointer"].startswith("not noted: 403")
     assert notices == ["peer-reply:" + corr]  # refused once: no other room, no other road
-    # A record an earlier version pinned for a room post is kept for reading, never posted.
-    old = "dag-00000000000f"
-    service.outbox.begin(corr_id=old, program="codex", session_id=SID, return_to={"project_id": "repo"})
-    posting = service.outbox.transition(old, states={st.PENDING_SEND}, state=st.POSTING, reply_text="old",
-                                        post_body={"text": "old"})
-    kept = service._check(posting, carrier="watcher")
-    assert kept["state"] == st.REPLIED and kept["delivered_by"] == "kept_for_read" and kept["post_body"] is None
+    # A record an earlier version pinned for a room post is kept for reading, never posted; a Codex one is not even
+    # kept, since that version took the answer without proving its turn was the one on that letter alone.
+    for old, program in (("dag-00000000000e", "cursor"), ("dag-00000000000f", "codex")):
+        service.outbox.begin(corr_id=old, program=program, session_id="chat-" + old, return_to={"project_id": "repo"})
+        delivery = {"pointer": "noted", "late_delivery": "wake"} if program == "codex" else {}
+        posting = service.outbox.transition(old, states={st.PENDING_SEND}, state=st.POSTING, reply_text="old",
+                                            post_body={"text": "old"}, **delivery)
+        kept = service._check(posting, carrier="watcher")
+        assert kept["post_body"] is None and notices == ["peer-reply:" + corr]
+        assert (kept["state"], kept.get("status"), kept.get("delivered_by"), kept["reply_text"]) == (
+            (st.REPLIED, None, "kept_for_read", "old") if program == "cursor" else
+            (st.FAILED, c.REPLY_AMBIGUOUS, None, None))
+        if program == "codex":  # what that version wrote stays, inert, and is never handed over or kept for reading
+            assert kept["unproved"] == {"state": st.POSTING, "reply_text": "old", "post_body": {"text": "old"},
+                                        **delivery}
+            assert all(kept[key] is None for key in delivery)
+            assert service.watch_once() == 0 and service.outbox.get(old) == kept and notices == ["peer-reply:" + corr]
 
 
 def test_main_gets_a_pointer_and_any_other_room_none(skill, tmp_path, monkeypatch):
@@ -3505,7 +4327,7 @@ def test_main_gets_a_pointer_and_any_other_room_none(skill, tmp_path, monkeypatc
     service = svc_mod.Service(tmp_path / "state", notify=lambda project, key, text, incarnation: notices.append(
         (project, key)) or (200, {"ok": True}))
     main = service.send(_MainCtx(), "codex", SID, "hi", wait_sec=0)["correlation_id"]
-    presence = service.send(_PresenceCtx(), "codex", SID, "hi", wait_sec=0)
+    presence = service.send(_PresenceCtx(), "codex", SID[:-1] + "1", "hi", wait_sec=0)  # a thread of its own
     assert "kept for this room" in presence["note"]
     assert sent[1].startswith("[Message from Ouroboros · room: chat 5550001 ·")
     state["reply"] = "Done."

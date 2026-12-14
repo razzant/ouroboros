@@ -30,7 +30,11 @@ DELIVERED_REPLIED = "delivered_replied"
 DELIVERED_WAITING = "delivered_waiting"
 QUEUED_NEXT_TURN = "queued_next_turn"
 QUEUED_HELD = "queued_held"
-HELD_BY_RECIPIENT = "held_by_recipient"
+HELD_BY_RECIPIENT = "held_by_recipient"  # the chat keeps what it was given until its person goes on; nothing sent
+CURRENT_TURN_UNAVAILABLE = "current_turn_unavailable"  # a letter only for the turn running now: no road ensures it
+CURRENT_TURN = ("no road here can ensure that a letter reaches the turn running now, and a letter that waits for a "
+                "later turn was not asked for; nothing was queued or sent. A correction for the current turn needs "
+                "the person in that chat now: tell them")
 SESSION_CLOSED = "session_closed"
 SESSION_NOT_RUNNING = "session_not_running"
 SESSION_NOT_STARTED = "session_not_started"
@@ -336,7 +340,12 @@ def jsonl_after(path: pathlib.Path, offset: int, max_bytes: int = 4_000_000) -> 
         return [{GAP: "the file is shorter than what was read: truncated or replaced"}], 0
     with open(path, "rb") as handle:
         handle.seek(offset)
-        data = handle.read(min(size - offset, max_bytes))
+        return jsonl_lines(handle.read(min(size - offset, max_bytes)), offset, max_bytes)
+
+
+def jsonl_lines(data: bytes, offset: int, max_bytes: int) -> tuple[list[dict], int]:
+    """``jsonl_after``'s rows and new offset for ``data``, the bytes it read at ``offset`` in a window of
+    ``max_bytes``; for a reader that opens and checks the file itself."""
     end = data.rfind(b"\n")
     if end < 0:  # one line longer than the window (a huge tool output) is passed over, never waited on forever
         if len(data) >= max_bytes:
@@ -355,15 +364,20 @@ def jsonl_window(path: pathlib.Path, before: Optional[int] = None,
     to that later call, and a window with no line beginning inside it (one record longer than the window) is one
     ``GAP`` row at the window's start, so reading goes on before it one window at a time. Raises OSError when the
     file cannot be read, and ValueError for a ``before`` past its end (not a position of this file as it is)."""
-    size = path.stat().st_size
+    with open(path, "rb") as handle:
+        return jsonl_window_on(handle, before, max_bytes)
+
+
+def jsonl_window_on(handle: Any, before: Optional[int], max_bytes: int) -> tuple[list[dict], int]:
+    """The same bounded backward read on an opened file whose caller already checked its identity."""
+    size = os.fstat(handle.fileno()).st_size
     if before is not None and int(before) > size:
         raise ValueError("this position lies past the transcript's end, so it is not one a read of this transcript "
                          "returned; read again without before")
     end = size if before is None else max(int(before), 0)
     start = max(0, end - max_bytes)
-    with open(path, "rb") as handle:
-        handle.seek(max(0, start - 1))
-        data = handle.read(end - max(0, start - 1))
+    handle.seek(max(0, start - 1))
+    data = handle.read(end - max(0, start - 1))
     head: Optional[int] = 0 if start == 0 or data[:1] == b"\n" else None  # where the first whole line begins
     data = data[1:] if start else data
     if head is None:
@@ -380,7 +394,7 @@ def jsonl_window(path: pathlib.Path, before: Optional[int] = None,
         at += len(line) + 1
     if tail < len(data):
         if before is None and not rows:  # only a last line still being written: read on before it (once)
-            return jsonl_window(path, start + tail, max_bytes)
+            return jsonl_window_on(handle, start + tail, max_bytes)
         if before is not None:  # the start of a record that goes on past ``before``, passed over there
             rows.append({GAP: _LONG, OFFSET: start + tail})
     return rows, start + head
