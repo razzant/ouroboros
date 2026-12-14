@@ -310,7 +310,7 @@ def test_boot_dispatches_the_reset_offer_when_setup_will_be_skipped(tmp_path, mo
         monkeypatch.setattr(skill_starter, "_offer", lambda *_a, **_k: [{"id": "builtin/example", "recommended": True}])
         monkeypatch.setattr(skill_starter, "_presented_defaults", lambda *_: [])
         calls = []
-        monkeypatch.setattr(skill_starter, "_install_one", lambda _d, item, _r, _p, rid:
+        monkeypatch.setattr(skill_starter, "_install_one", lambda _d, item, _r, _p, rid, _check:
                             calls.append((rid, item)) or {"status": "installed"})
         marker = skill_starter.run_starter(tmp_path, None, origin="first_start")
         assert marker["state"] == "done" and calls == [(reset_id, "builtin/example")]
