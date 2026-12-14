@@ -1388,6 +1388,16 @@ def test_distinct_inventory_ids_can_share_a_redacted_id_in_the_public_reports(tm
     assert not pmc.classify(tmp_path)["selection_executed"]
 
 
+def test_the_classification_keeps_which_web_tests_the_node_lane_ran(tmp_path):
+    """#5253: routing reads from here whether the Node lane was a floor (`node_tests`); without it, every web test."""
+    _selection(tmp_path)
+    assert pmc.classify(tmp_path)["selection"]["node_tests"] is None
+    selection = json.loads((tmp_path / "selection.json").read_text(encoding="utf-8"))
+    selection["node_tests"] = ["tests/chat_preview.test.js"]
+    (tmp_path / "selection.json").write_text(json.dumps(selection), encoding="utf-8")
+    assert pmc.classify(tmp_path)["selection"]["node_tests"] == ["tests/chat_preview.test.js"]
+
+
 @pytest.fixture
 def offline_cost(monkeypatch):
     for name in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):

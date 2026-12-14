@@ -129,16 +129,20 @@ def test_record_round_trip_schema_version_and_read_by_id(tmp_path):
     assert rl.recent_records(tmp_path, "other-task", 5) == []
 
 
-def test_corrupt_record_file_is_unreadable_never_absent(tmp_path):
+@pytest.mark.parametrize("raw", [b"{not a record", b'["not a mapping"]', b"\xff"])
+def test_corrupt_record_file_is_unreadable_never_absent(tmp_path, raw):
     record = rl.build_commit_gate_record(_facts(_panel()), drive_root=tmp_path)
+    assert rl.revise_record(tmp_path, record.record_id, pytest.fail) is None
     rl.write_record(tmp_path, record)
     path = rl.record_path(tmp_path, record.record_id)
-    path.write_text("{not a record", encoding="utf-8")
-    with pytest.raises(ValueError, match="exists but is not readable"):
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="could not be read"):
         rl.load_record(tmp_path, record.record_id)
-    path.write_text(json.dumps(["a list", "not a mapping"]), encoding="utf-8")
-    with pytest.raises(ValueError):
-        rl.load_record(tmp_path, record.record_id)
+    with pytest.raises(ValueError, match="could not be read"):
+        rl.write_record(tmp_path, record)
+    with pytest.raises(ValueError, match="could not be read"):  # never a revision over history it could not read
+        rl.revise_record(tmp_path, record.record_id, pytest.fail)
+    assert path.read_bytes() == raw
     path.unlink()
     assert rl.load_record(tmp_path, record.record_id) is None
 
@@ -153,6 +157,95 @@ def test_hot_only_reads_never_open_an_archived_segment(tmp_path):
     assert rl.archived_segments_exist(tmp_path) is True
     assert [r["record_id"] for r in rl.recent_records(tmp_path, "task-1", 5)] == [record.record_id, "rl-older-0001"]
     assert [r["record_id"] for r in rl.recent_records(tmp_path, "task-1", 5, hot_only=True)] == [record.record_id]
+
+
+def test_the_hot_index_keeps_a_reviews_custody_key_beside_its_purchase_id(tmp_path):
+    """A reader that owes a settled review's mark by its retry key finds it in the row, though the wave id names the purchase."""
+    record = rl.build_wave_record(_facts(_three(), review_wave_id="rl-purchase", retry_key="review:repo:change:abc:index"),
+                                  surface="change", drive_root=tmp_path)
+    rl.write_record(tmp_path, record)
+    row = rl.recent_records(tmp_path, "task-1", 5)[0]
+    assert (row["review_wave_id"], row["retry_key"]) == ("rl-purchase", "review:repo:change:abc:index")
+
+
+@pytest.mark.parametrize("method, prior, unknown", [
+    ("schema", "", False), ("strict", "strict", False), ("light_model_extraction", "", True),
+    ("unparsed", "", True), ("", "", True), ("schema", "light_model_extraction", True)])
+def test_a_reading_seats_light_verdict_call_leaves_the_bill_a_subtotal(method, prior, unknown):
+    """A reading seat keeps only its answer's price; a Light model call that may have read its verdict, now or in the
+    operation a continuation superseded, is billed beside it (``review_seat_costs`` sums both). Its purchase's bill is
+    then an open subtotal, never complete, and a replay still costs $0; a packet seat, one never sent and a skill's
+    ledger bill stay as recorded."""
+    from ouroboros.tools.review_change import review_result
+
+    record = rl.build_commit_gate_record(_facts(_panel())).to_dict()
+    assert record["cost"] == {"usd": 0.03, "unknown": False}
+    [reader] = [row for row in record["rows"] if row["requested"]["delivery"] == "retrieving"]
+    reader["effective"]["verdict_method"] = method
+    if prior:
+        reader["prior_operations"] = [{"operation_id": "op-before", "usd": 0.0, "operation_state": "settled",
+                                       "effective": {"verdict_method": prior}}]
+    bill = {"usd": 0.03, "unknown": unknown}
+    fresh, free = review_result(record, reused=False), review_result(record, reused=True)
+    assert fresh["cost"] == fresh["wave_cost"] == free["wave_cost"] == bill and record["cost"]["unknown"] is False
+    assert free["cost"] == {"usd": 0.0, "unknown": False}
+    assert review_result({**record, "surface": "skill"}, reused=True)["wave_cost"] == record["cost"]
+    for operation in (reader, *reader.get("prior_operations", ())):
+        operation["operation_state"] = "not_dispatched"
+    assert review_result(record, reused=True)["wave_cost"] == record["cost"]
+
+
+def test_a_join_or_a_continuation_prices_only_the_starts_it_handed_off_first():
+    """#3418: a call's own price is what it handed to the engine first (its own ledger, ``note_send``), beside its
+    purchase's cumulative bill, whether or not the call reused a record. A join, a choice or repair that sent nothing
+    and a run another call sent cost it $0; a first handoff pays its successor, never the operation one superseded, a
+    sibling seat's, nor a later head of the same seat, and stays first whatever its worker did around it. A re-post of
+    a recorded start, a send or reading its worker may still make after the call returned, a successor with no amount
+    yet or no longer held, and a Light request this call actually dispatched leave that share unknown, its known part
+    kept as a subtotal. A verdict method alone only informs the whole wave's bill."""
+    from ouroboros.review_continuation import PREFIX
+    from ouroboros.review_price import note_send, retained_bill
+    from ouroboros.tools.review_change import review_result
+    from ouroboros.tools.review_collection import continued_bill
+
+    record = rl.build_commit_gate_record(_facts(_panel())).to_dict()
+    reader, packet, _ = record["rows"]
+    successor, sibling = f"{PREFIX}p2", f"{PREFIX}r"
+    reader["effective"]["verdict_method"], reader["operation_id"], packet["operation_id"] = "schema", sibling, successor
+    packet["prior_operations"] = [{"operation_id": "op-p1", "usd": 0.5, "operation_state": "settled"}]
+    record["cost"] = rl.record_cost(record["rows"])
+    assert record["cost"] == {"usd": 0.53, "unknown": False} and retained_bill(record, ()) == {"usd": 0.0, "unknown": False}
+    own, free = {"usd": packet["usd"], "unknown": False}, {"usd": 0.0, "unknown": False}
+    unpriced = {"usd": 0.0, "unknown": True}
+    for marks, share in [
+            ([(successor, True)], own), ([], free),  # its first handoff; nothing it handed off (a join, a held send)
+            ([(successor, True), (successor, False)], own),  # still running or read after its first handoff
+            ([(successor, False), (successor, True)], own),  # left at its handoff, then handed off first after all
+            ([(successor, False)], unpriced),  # a re-post, or a worker still able to send or read as the call returned
+            ([(successor, True), (sibling, False)], {**own, "unknown": True})]:  # mixed seats: the known part, unknown
+        sends = {}
+        for operation, first in marks:
+            note_send(sends, operation, first)
+        cost = continued_bill(record, sends)
+        results = [review_result(record, reused=reused, cost=cost) for reused in (False, True)]
+        assert [(cost, r["cost"], r["wave_cost"]) for r in results] == [(share, share, record["cost"])] * 2, marks
+    open_successor = {**record, "rows": [reader, {**packet, "usd": None, "operation_state": "in_flight"}, record["rows"][2]]}
+    assert continued_bill(open_successor, {successor: True}) == {"usd": 0.0, "unknown": True}
+    later = {**record, "rows": [reader, {**packet, "operation_id": f"{PREFIX}p3", "usd": 0.2, "prior_operations": [
+        {"operation_id": successor, "usd": packet["usd"], "operation_state": "settled"}, *packet["prior_operations"]]},
+        record["rows"][2]]}  # the seat has since advanced to a later head, at another price
+    assert continued_bill(later, {successor: True}) == own
+    assert continued_bill(later, {f"{PREFIX}gone": True}) == {"usd": 0.0, "unknown": True}  # no longer held
+    reader["effective"]["verdict_method"] = "light_model_extraction"
+    assert retained_bill(record)["unknown"] and retained_bill(record, ()) == {"usd": 0.0, "unknown": False}
+    first = {"usd": reader["usd"], "unknown": False}
+    assert continued_bill(record, {sibling: True}) == retained_bill(record, {sibling}) == first
+    sends = {("light", "light-attempt"): False}
+    assert continued_bill(record, sends) == unpriced  # it joined the run, but bought its own Light reading
+    note_send(sends, sibling, True)
+    assert continued_bill(record, sends) == {**first, "unknown": True}  # both sends, one known subtotal
+    skill = {**record, "surface": "skill"}  # its whole bill is the ledger's; a share of it holds seat amounts only
+    assert retained_bill(skill) == record["cost"] and continued_bill(skill, sends) == {**first, "unknown": True}
 
 
 def test_record_vocabulary_is_enforced(tmp_path):

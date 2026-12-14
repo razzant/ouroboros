@@ -273,12 +273,16 @@ def record_sources_resolvable(drive_root: Any, payload: Dict[str, Any]) -> bool:
     return all(source_ref_resolvable(drive_root, task_id, ref) for ref in refs if isinstance(ref, dict) and "role" in ref)
 
 
-def _read_json(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+def _read_json(path: pathlib.Path, *, soft: bool = False) -> Optional[Dict[str, Any]]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if isinstance(payload, dict):
+            return payload
+        raise ValueError("expected a JSON object")
+    except (OSError, ValueError) as exc:
+        if not soft and not isinstance(exc, FileNotFoundError):
+            raise ValueError(f"review ledger record {path.stem} could not be read") from exc
         return None
-    return payload if isinstance(payload, dict) else None
 
 
 def record_revision(record: Dict[str, Any]) -> int:  # zero-aware: a reservation is 0, an unnumbered record 1
@@ -327,8 +331,8 @@ def _write_and_index(drive_root: Any, path: pathlib.Path, payload: Dict[str, Any
 
 
 def write_record(drive_root: Any, record: Any) -> Dict[str, Any]:
-    """Write the record atomically, then index it. An existing equal or newer revision wins and
-    is returned unchanged (``review_projection._keep_newer_producer_facts`` precedent)."""
+    """Write the record atomically, then index it. An existing equal or newer revision wins and is returned unchanged
+    (``review_projection._keep_newer_producer_facts`` precedent); unreadable bytes stay and raise ``ValueError``."""
     payload = _payload(record)
     path = record_path(drive_root, payload["record_id"])
     with _ledger_lock(drive_root):
@@ -348,8 +352,8 @@ class RecordUnchanged(Exception):
 
 
 def revise_record(drive_root: Any, record_id: str, mutate: Callable[[Dict[str, Any]], Any]) -> Optional[Dict[str, Any]]:
-    """Locked read-modify-write that raises ``revision`` by one; ``None`` when absent. A mutation that
-    raises ``RecordUnchanged`` (a rejoin, an already settled record) returns the record as it is."""
+    """Locked read-modify-write that raises ``revision`` by one; ``None`` when absent, unreadable bytes stay and raise
+    ``ValueError``. A mutation raising ``RecordUnchanged`` (a rejoin, a settled record) returns the record as it is."""
     path = record_path(drive_root, record_id)
     with _ledger_lock(drive_root):
         current = _read_json(path)
@@ -368,19 +372,13 @@ def revise_record(drive_root: Any, record_id: str, mutate: Callable[[Dict[str, A
 
 
 def load_record(drive_root: Any, record_id: str) -> Optional[Dict[str, Any]]:
-    """The full record by id (junction for the PR/merge reader): ``None`` when no such
-    record exists; ``ValueError`` when the file is there but cannot be read as a record,
-    so a corrupt record is never reported as absent."""
+    """Read the full record by id for the PR/merge reader. An inadmissible id or
+    a missing file returns ``None``; unreadable bytes raise ``ValueError``."""
     try:
         path = record_path(drive_root, record_id)
     except ValueError:
         return None
-    if not path.exists():
-        return None
-    payload = _read_json(path)
-    if payload is None:
-        raise ValueError(f"review ledger record {record_id} exists but is not readable as a record")
-    return payload
+    return _read_json(path)
 
 
 def note_author_decision(drive_root: Any, record_id: str, decision: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -446,10 +444,10 @@ def attach_tests_evidence(drive_root: Any, record_id: str, *, tests: Dict[str, A
 
 
 def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Bounded projection of one record. Heavy fields are stripped only when the record
-    and every retained source it names resolve on disk
-    (``review_state_custody._strip_attempt_heavy_payload`` precedent); a row whose
-    source is not resolvable keeps them, so nothing is lost silently."""
+    """Bounded projection of one record, its custody ``retry_key`` beside its purchase id (an older row's
+    ``review_wave_id`` was that key). Heavy fields are stripped only when the record and every retained source it
+    names resolve on disk (``review_state_custody._strip_attempt_heavy_payload`` precedent); a row whose source is
+    not resolvable keeps them, so nothing is lost silently."""
     verdict, panel, subject = (dict(payload.get(k) or {}) for k in ("verdict", "panel", "subject"))
     resolvable = record_sources_resolvable(drive_root, payload)
     row: Dict[str, Any] = {
@@ -464,7 +462,7 @@ def index_row(drive_root: Any, payload: Dict[str, Any]) -> Dict[str, Any]:
         "verdict": {k: verdict.get(k) for k in ("aggregate", "per_question", "quorum", "degraded_reasons")},
         "panel": {k: panel.get(k) for k in ("seats", "additional_seats", "distinct_models", "distinct_engines", "single_model_panel")},
         "cost": payload.get("cost"), "dispatch_refusal": payload.get("dispatch_refusal"),
-        "reuse_key": str((payload.get("fingerprints") or {}).get("reuse_key") or ""),
+        **{key: str((payload.get("fingerprints") or {}).get(key) or "") for key in ("reuse_key", "retry_key")},
         "source_ref": {"kind": "review_ledger_record", "path": f"state/{LEDGER_SUBDIR}/{payload['record_id']}.json"},
         "heavy_stripped": resolvable,
     }
@@ -594,7 +592,7 @@ def _preflight_heads(drive_root: Any) -> Dict[str, Any]:
     """Read saved heads or the bounded legacy window. Incomplete history cannot establish absence."""
     path, saved = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME, None
     if path.exists():
-        data = _read_json(path)
+        data = _read_json(path, soft=True)
         if (data is None or not isinstance(data.get("heads"), dict)
                 or not isinstance(data.get("complete"), bool) or not isinstance(data.get("unordered", {}), dict)
                 or any(type(at) not in (int, float) for at in data.get("unordered", {}).values())
@@ -619,7 +617,7 @@ def _keep_preflight_head(drive_root: Any, look: Optional[Dict[str, Any]], proof:
     while the index still holds the looks that order them."""
     path = ledger_dir(drive_root) / PREFLIGHT_HEADS_NAME
     root = str(((look or {}).get("subject") or {}).get("root") or "")
-    if not root and path.exists() and ((saved := _read_json(path)) is None or "order" in saved):
+    if not root and path.exists() and ((saved := _read_json(path, soft=True)) is None or "order" in saved):
         return
     from ouroboros.review_state import place_preflight_look, preflight_head_keys
 
@@ -635,7 +633,7 @@ def _keep_preflight_head(drive_root: Any, look: Optional[Dict[str, Any]], proof:
     kept, bounds = ({k: v for k, v in held.items() if not k or pathlib.Path(k).exists()} for held in (heads, unordered))
     data.update(heads=kept, unordered=bounds,
                 complete=data["complete"] and len(kept) == len(heads) and len(bounds) == len(unordered))
-    if _read_json(path) != data:  # a replayed placement that changes nothing writes nothing
+    if _read_json(path, soft=True) != data:  # a replayed placement that changes nothing writes nothing
         write_text_atomic(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 

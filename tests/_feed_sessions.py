@@ -13,6 +13,9 @@ On a Project opening, ``hold_open_history`` delays the history response to test 
 ``reply_in_view`` says whether an entire line of the newest reply should be readable after the step; ``reads_words``
 that the read band's top then crosses a line of text (the words read are the place); ``buried_unread``
 requires its row to be outside the read band and that Project revision to remain uncredited, including late receipts.
+An ``image`` event's ``grows_up`` requires the case of a picture growing up out of view before the photo's bytes are let
+go: the reader reads (not follows) the picture's own row, the picture loads across the band's top and the row after it
+starts inside the band; the bytes then grow it.
 
 The stand serves the production page (``web/index.html``, no runtime) and answers each ``/api/chat/history`` read with
 the real endpoint over a dialogue store built from the session, so cursors, coverage and the newest arrival are the
@@ -689,6 +692,27 @@ class Reader:
         self.note('image: a picture above the passage grows up out of view' if above else 'image: a picture read grows down',
                   abs(moved) <= TOLERANCE, after, f'its {"bottom" if above else "top"} moved {moved:+.1f}px')
 
+    def grows_up(self, room: str, before: dict | None, after: dict):
+        """The case an ``image`` event's ``grows_up`` names holds before its bytes are let go, or a layout change would
+        leave the event testing another case (``picture`` holds a followed room only to its end, a picture below the
+        band's top to growing down, and passes when no row follows the picture). On the stand's own read band: the
+        reader reads, not follows, the picture's own row; the picture, still loading (held for every ``image``), starts
+        above the band's top and ends below it, each by more than rounding; the row after it starts inside the band.
+        The bytes then grow the picture, and ``picture`` holds its bottom and that row where they were."""
+        was, now = (before or {}).get('picture') or {}, after.get('picture') or {}
+        place, band = self.place.get(room) or {}, (before or {}).get('band') or {}
+        follows = was.get('next')
+        for what, ok in (('the reader reads, not follows', self.mode.get(room) == 'reading'),
+                         ("the picture starts across the band's top",
+                          bool(was) and was['top'] < -TOLERANCE and was['bottom'] > TOLERANCE),
+                         ('the row read is its own', bool(was) and place.get('id') == was['row']),
+                         ('the row after it starts inside the band',
+                          bool(follows) and 0 < follows['top'] < band.get('height', 0))):
+            self.note(f'image: before its bytes, {what} (else the event tests another case)', ok, before or after,
+                      f'{self.mode.get(room)}, row read {place.get("id")}, band {band.get("height")}px, picture {was}')
+        self.note('image: its bytes grow the picture', bool(was and now) and now['height'] > was['height'] + TOLERANCE,
+                  after, f'picture {was} -> {now}')
+
     def key_growth(self, event: dict, after: dict, pair: dict):
         """A row above the line read grows while the key still animates its page: the line travels by the key's own way.
         The same key runs twice alone from the same place, the matched controls, then with the growth, which must land
@@ -780,6 +804,8 @@ class Reader:
             was = (before or {}).get('picture')
             self.note(f'{kind}: the picture still loads until its event (else a stand error)',
                       bool(was and was['loading']), before or after, f'picture {was}')
+        if event.get('grows_up'):
+            self.grows_up(room, before, after)
         away = (extra or {}).get('away')
         if away:  # a reply in a Project room not shown
             self.note('a room not shown with a new reply is marked unread in the list', away['marked'], after, away['room'])

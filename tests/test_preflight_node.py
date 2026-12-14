@@ -338,6 +338,42 @@ def test_node_containment_unknown_remains_a_hard_block(tmp_path, monkeypatch):
     assert result["reap_error"] == "the live process table could not be enumerated"
 
 
+@requires_node
+def test_both_runners_run_a_selected_node_floor_alone_and_every_web_test_without_one(tmp_path, monkeypatch):
+    """#5253 on real Node: the floor `test_selection.node_scope` names runs green beside a red sentinel, which
+    only the whole lane (no list) reaches, in the gate's lane and in the CLI's."""
+    import importlib.util
+
+    from ouroboros.test_selection import NODE_FLOOR_TESTS
+
+    floor = tuple(sorted(NODE_FLOOR_TESTS))
+    worktree = _worktree(tmp_path, {**{f"web/{path}": _PASSING_TEST for path in floor},
+                                    "web/tests/sentinel.test.js": _FAILING_TEST})
+    narrow = pn.run_node_tests(worktree, tmp_path / "floor", 120, 8000, floor)
+    assert (narrow["files"], narrow["returncode"], narrow["error"], narrow["ran"]) == (len(floor), 0, None, list(floor))
+    whole = pn.run_node_tests(worktree, tmp_path / "whole", 120, 8000)
+    assert whole["files"] == len(floor) + 1 and "boom_marker_test" in whole["error"] and "ran" not in whole
+    spec = importlib.util.spec_from_file_location("node_floor_cli", REPO_ROOT / "scripts" / "run_tests.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    monkeypatch.setattr(cli, "REPO", worktree)
+    assert cli._node_lane(floor)[0] == 0
+    assert cli._node_lane()[0] != 0
+
+
+def test_only_exactly_the_files_a_green_lane_proved_stand_for_those_a_workload_names():
+    """#5253: an exit 0 is no claim about which web tests ran; the gate matches the files the lane proved (its argv's)
+    to the workload's, so a floor in place of every web test, as many files but another, or none block."""
+    floor = ["tests/a.test.js", "tests/b.test.js"]
+    green = {"returncode": 0, "error": None, "reap_error": ""}
+    assert pn.node_scope_error({**green, "ran": floor[::-1]}, tuple(floor)) == ""  # the order is no claim
+    assert pn.node_scope_error(None, ()) == pn.node_scope_error({**green, "ran": floor}, None) == ""  # nothing owed
+    for result, owed in (({**green, "ran": floor}, [*floor, "tests/c.test.js"]),  # a floor for every web test
+                         ({**green, "ran": ["tests/a.test.js", "tests/x.test.js"]}, floor),  # as many, another file
+                         (green, floor), (None, floor)):  # an exit 0 that names no file; no lane at all
+        assert pn.node_scope_error(result, owed).startswith("⚠️ PRE_PUSH_TEST_ERROR: PREFLIGHT_NODE_SCOPE"), result
+
+
 def _git(repo: pathlib.Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=str(repo), check=True, capture_output=True, text=True)
 
@@ -448,7 +484,6 @@ def test_gate_import_and_call_site_are_wired():
 
     assert pr.run_node_tests is pn.run_node_tests
     source = inspect.getsource(pr._run_hermetic_pytest)
-    assert "run_node_tests(worktree, temp_root, timeout, max_output)" in source
     assert source.index("_assemble_live_source(") < source.index("run_node_tests(") < source.index("for spec in passes:")
     assembly = inspect.getsource(pr._assemble_live_source)
     assert assembly.index("_copy_untracked(repo, worktree)") < assembly.index("source_evidence(")

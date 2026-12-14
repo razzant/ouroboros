@@ -91,7 +91,11 @@ def test_a_decision_without_a_reference_asks_for_the_review_or_names_the_exact_r
     attempts.extend(_attempt(n, phase, fp) for n, phase, fp in ((1, "review_only", "a"), (2, "committed", "b"),
                                                                   (3, "late_wait", "c")))
     call = {"author_disposition": DECISION}
+    legacy = rc.default_commit_continuation(ctx, call)
+    assert "review_reference=" in legacy and "with author_disposition" in legacy and "no author_disposition" not in legacy
+    attempts[-1].review_record_id = "rl-current"
     refusal = rc.default_commit_continuation(ctx, call)
+    assert "Light" in refusal and "may also cost" in refusal
     assert "Nothing was staged or committed" in refusal and call == {"author_disposition": DECISION}
     named = json.loads(refusal.split("review_reference=", 1)[1].split(" and no author_disposition", 1)[0])
     assert (named["attempt"], named["pre_review_fingerprint"], named["task_id"]) == (3, "c", "t1")

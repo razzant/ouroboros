@@ -664,6 +664,7 @@ class SessionInvocation:
     answer_binding: Optional[Dict[str, Any]] = None
     first_send_only: bool = False
     review_record_id: str = ""
+    continuation_sends: Optional[Dict[str | tuple[str, str], bool]] = None  # the call's own ledger (review_price)
 
 
 def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, Any],
@@ -1247,7 +1248,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         self._pending_invocation_checkpoint: Optional[Callable[[str], None]] = None
         # A settled run failure is replayed rather than billed twice.
         self._settled_failure: Optional[BaseException] = None
-        self._first_send_only = False
+        self._first_send_only, self._continuation_sends = False, None
         self._handoff_entered = False
 
     # -- prompt (route-owned; never the api pack) ------------------------------
@@ -1379,6 +1380,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
                                  or (self._first_send_only and not self._handoff_entered)),
                 review_record_id=self.assignment.review_record_id,
+                continuation_sends=self._continuation_sends,
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:
@@ -1474,20 +1476,23 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         if text.strip() and self.answer_observer:
             self.answer_observer()
         request, slot = self.assignment.request, self.assignment.slot
-        canonical, method, extraction_usage = canonicalize_session_verdict(
-            text,
-            conformance_passed=self._conformance_passed and not force_extraction,
-            contract=self._output_contract(),
-            llm=self.llm,
-            deadline_at=getattr(request, "deadline_at", "") or "",
-            transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
-            shape=request_output_shape(request),
-            earlier_assistant_output=self._earlier_assistant_output,
-            parts=tuple(contract_parts(request, slot)),
-            severity_policy=(request.policy or {}).get("severity_policy"),
-            ask_answer_framed=self._ask_answer_framed,
-            output_schema=self._sent_output_schema,
-        )
+        from ouroboros.review_price import observe_light_dispatch
+
+        with observe_light_dispatch(self._continuation_sends):
+            canonical, method, extraction_usage = canonicalize_session_verdict(
+                text,
+                conformance_passed=self._conformance_passed and not force_extraction,
+                contract=self._output_contract(),
+                llm=self.llm,
+                deadline_at=getattr(request, "deadline_at", "") or "",
+                transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
+                shape=request_output_shape(request),
+                earlier_assistant_output=self._earlier_assistant_output,
+                parts=tuple(contract_parts(request, slot)),
+                severity_policy=(request.policy or {}).get("severity_policy"),
+                ask_answer_framed=self._ask_answer_framed,
+                output_schema=self._sent_output_schema,
+            )
         provenance, landed = verdict_disclosure(text, self._earlier_assistant_output, canonical, method,
                                                 extraction_usage, ask_answer_framed=self._ask_answer_framed)
         usage = {**self._session_usage, **({"extraction": extraction_usage} if extraction_usage else {})}

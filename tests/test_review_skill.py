@@ -1448,8 +1448,8 @@ def test_the_authors_read_takes_a_neighbours_saved_answer_while_another_seat_sti
         assert review_ledger.seat_open(rows(review_ledger.load_record(h.drive, reference["record_id"]))["s1"])
         stop, real = {"seat_id": "s1", "operation_id": operation, "run_id": "run-stopped"}, review_change.review_result
         with h.monkeypatch.context() as offered:  # an offer of this record, as the author's own roster check returns it
-            offered.setattr(review_change, "review_result",
-                            lambda record, *, reused: {**real(record, reused=reused), "continuable_seats": [dict(stop)]})
+            offered.setattr(review_change, "review_result", lambda record, *, reused, cost=None: {
+                **real(record, reused=reused, cost=cost), "continuable_seats": [dict(stop)]})
             offered.setattr(review_collection, "offered_now", lambda *_a: {"continuable_seats": [dict(stop)]})
             payload, record = read()
         assert payload["state"] == record["state"] == "pending" and payload["continuable_seats"] == [stop]
