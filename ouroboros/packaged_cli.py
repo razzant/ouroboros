@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from functools import partial
 from typing import Iterable, Sequence
 
 # WA6: stop the current process from writing __pycache__/*.pyc into a signed macOS
@@ -39,7 +40,7 @@ if __name__ == "__main__":  # the shipped CLI decides in its own process, before
     refuse_while_setup_changes(sys.executable, console=True)
 
 from ouroboros.git_selection import GitUnverified, select_git
-from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, configured_roots
+from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, LaunchRoots, configured_roots
 from ouroboros.launcher_bootstrap import (
     BootstrapContext, appimage_extracts_and_runs, bootstrap_repo, embedded_python_env,
 )
@@ -79,6 +80,7 @@ class PackagedRuntime:
     settings_path: pathlib.Path | None = None  # absent: derived from the roots as config derives it
     pid_file: pathlib.Path | None = None
     port_file: pathlib.Path | None = None
+    work_roots: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for name, derived in (("settings_path", self.data_dir / "settings.json"),
@@ -139,7 +141,10 @@ def resolve_packaged_runtime() -> PackagedRuntime:
     bundle_root = _find_bundle_root(_candidate_start_paths())
     embedded_python = _find_embedded_python(bundle_root)
     app_version = _read_version(bundle_root)
-    roots = configured_roots()  # the desktop launcher's own tuple: explicit values, else APP_ROOT's
+    # Bootstrap, the managed CLI and the app can all use a different cwd. Bind paths before any handoff.
+    roots = LaunchRoots(*(path.absolute() for path in configured_roots()))
+    work_roots = tuple((key, os.path.expanduser(value) if value.startswith("~") else str(pathlib.Path(value).absolute()))
+                       for key in WORK_ROOT_KEYS if (value := os.environ.get(key, "").strip()))
     return PackagedRuntime(
         bundle_root=bundle_root,
         embedded_python=embedded_python,
@@ -150,6 +155,7 @@ def resolve_packaged_runtime() -> PackagedRuntime:
         settings_path=roots.settings_path,
         pid_file=roots.pid_file,
         port_file=roots.port_file,
+        work_roots=work_roots,
     )
 
 
@@ -236,15 +242,16 @@ def _bootstrap_runtime(runtime: PackagedRuntime) -> None:
         settings_path=runtime.settings_path,
         embedded_python=str(runtime.embedded_python),
         app_version=runtime.app_version,
-        hidden_run=_hidden_run,
+        hidden_run=partial(_hidden_run, runtime),
         save_settings=lambda settings: _save_settings(runtime.settings_path, settings, drive_root=runtime.data_dir),
         log=_StdLogger(),
     )
     bootstrap_repo(context)
 
 
-def _hidden_run(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess:
-    return subprocess.run(list(command), **kwargs)  # type: ignore[arg-type]
+def _hidden_run(runtime: PackagedRuntime, command: Sequence[str], *, env=None, **kwargs: object) -> subprocess.CompletedProcess:
+    return subprocess.run(list(command), env={**(os.environ if env is None else env), **_roots_env(runtime)},
+                          **kwargs)  # type: ignore[arg-type]
 
 
 def _save_settings(path: pathlib.Path, settings: dict, drive_root: pathlib.Path | None = None) -> None:
@@ -297,7 +304,7 @@ def _run_inner_cli(runtime: PackagedRuntime, args: Sequence[str]) -> int:
 
 
 def _inner_cli_env(runtime: PackagedRuntime) -> dict[str, str]:
-    dropped = {"PYTHONPATH", *TUPLE_KEYS, BUNDLE_DIR_ENV, CALLER_DIR_ENV}
+    dropped = {"PYTHONPATH", *TUPLE_KEYS, *WORK_ROOT_KEYS, BUNDLE_DIR_ENV, CALLER_DIR_ENV}
     keep = {key: value for key, value in os.environ.items() if key not in dropped}
     # The inner CLI runs inside the managed repository (a package in the caller's folder must never be the code that
     # runs), so it is told the caller's folder; one that cannot be read is left out, never an inherited value.
@@ -318,21 +325,13 @@ def _inner_cli_env(runtime: PackagedRuntime) -> dict[str, str]:
 
 
 def _roots_env(runtime: PackagedRuntime) -> dict[str, str]:
-    """The launch tuple the inner CLI and an app opened for this CLI receive: every resolved path,
-    the port file only when one was given (otherwise it follows the data root)."""
+    """The resolved launch tuple and explicit work roots, usable after a change of cwd."""
     env = {"OUROBOROS_APP_ROOT": str(runtime.app_root), "OUROBOROS_REPO_DIR": str(runtime.repo_dir),
            "OUROBOROS_DATA_DIR": str(runtime.data_dir), "OUROBOROS_SETTINGS_PATH": str(runtime.settings_path),
            "OUROBOROS_PID_FILE": str(runtime.pid_file)}
     if "OUROBOROS_PORT_FILE" in os.environ:  # a relocated endpoint stays this deployment's
         env["OUROBOROS_PORT_FILE"] = str(runtime.port_file)
-    return env
-
-
-def _app_env(runtime: PackagedRuntime) -> dict[str, str]:
-    """What an app opened through macOS must be handed, since LaunchServices starts it with its own
-    environment: this CLI's resolved tuple, including defaults, and each explicit work root."""
-    work_roots = {key: os.environ[key] for key in WORK_ROOT_KEYS if os.environ.get(key)}
-    return {**_roots_env(runtime), **work_roots}
+    return {**env, **dict(runtime.work_roots)}
 
 
 def _prepare_start_if_requested(args: list[str], runtime: PackagedRuntime) -> list[str]:
@@ -492,18 +491,20 @@ def _launch_desktop_app(runtime: PackagedRuntime) -> None:
     app = _desktop_app_path(runtime.bundle_root)
     if not app:
         raise PackagedCLIError("could not locate packaged desktop launcher for --start")
+    roots = _roots_env(runtime)
     if IS_MACOS:
         # LaunchServices keeps the app's identity and lifetime and starts it with its own environment:
         # the resolved roots ride `open --env` into a new instance (`-n`), even for defaults: one
         # running with other roots must not be activated instead. No global launchd variable is set.
-        carried = [arg for key, value in _app_env(runtime).items() for arg in ("--env", f"{key}={value}")]
+        carried = [arg for key, value in roots.items() for arg in ("--env", f"{key}={value}")]
         subprocess.Popen(["open", "-n", *carried, str(app)])
     else:  # never with the CLI shim's bytecode prefix: outside the data dir it leaves every worker boot recompiling
         launch_env = (None if IS_WINDOWS else _linux_appimage_relaunch_env(app)) or os.environ
         # The Linux app, including the outer AppImage runtime, must outlive the terminal that opened it.
         group = {} if IS_WINDOWS else subprocess_new_group_kwargs()
         subprocess.Popen([str(app)], cwd=str(app.parent),
-                         env={key: value for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"},
+                         env={key: roots[key] if key in roots and not os.path.isabs(value) else value
+                              for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"},
                          **group)
 
 

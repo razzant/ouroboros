@@ -441,6 +441,11 @@ class Terminal:
         role, msg_type = row.get("role"), row.get("msg_type")
         tone, label = {"user": ("owner", "You"), "system": ("system", "System")}.get(role, ("mind", "Ouroboros"))
         text = wire.words(row) if not row.get("text_placeholder") else ""
+        if (row.get("is_progress") and role == "system"
+                and (row.get("system_type") == "host_progress" or row.get("task_incident") or row.get("notice"))):
+            if text.strip():
+                self.say(f"\nSystem: {text}", "system")  # wrap; the last clause can explain what the owner pays
+            return
         label = one(row.get("sender_label") or label)
         if card_voice := _card_voice(row):
             tone, label = ("system", f"{label} · {card_voice}") if role == "system" else ("strong", card_voice)

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from typing import Any
+from time import monotonic_ns
+from typing import Any, Iterator
 
 from ouroboros import cli_interactive_wire as wire
 from ouroboros.cli_interactive_view import (
@@ -114,6 +115,27 @@ def _identity(key: QuizKey) -> str:
     return f"{one(key[0])}/{one(key[1])}"
 
 
+def delivery_actions(view: Any, state: dict, origin: str, read_at: int) -> Iterator[str]:
+    rooms = wire.mapping(state.get("rooms"))
+    waiting = {(wire.chat_id(chat), question_key(item)) for chat, room in rooms.items()
+               if view.chat in (MAIN_CHAT_ID, wire.chat_id(chat))
+               for item in wire.rows(wire.mapping(room).get("turn")) if item.get("code") == "delivery_unknown"}
+    for row in wire.rows(state.get("current_questions")):
+        key, project_chat = question_key(row), wire.chat_id(row.get("project_chat_id"))
+        if not key or not row.get("project_id") or project_chat is None or (project_chat, key) not in waiting:
+            continue
+        seen = view.questions.get(key, {})
+        prior = seen.get("question_delivery")
+        delivery = (wire.mapping(prior) if seen.get("_delivery_at", 0) > read_at
+                    else _merge_delivery(prior, row.get("question_delivery")))
+        if (row.get("quiz_state") == "answered" and seen.get("state") not in {"closed", "superseded"}
+                and delivery.get("reason_code") == "late_answer_delivery_unknown" and delivery.get("state") == "owed"
+                and delivery.get("dismissed") is not True):
+            yield (f"Answer delivery unknown: {_label(key, row)} [{_identity(key)}]. Do not resend. "
+                   f"Open Main at {origin}/, find this question under work waiting for you, "
+                   "and use Remove from pending on its card.")
+
+
 def _decision_choices(view: Any, state: dict) -> list[tuple[str, tuple]]:
     rows = [(key, quiz, None) for key, quiz in questions(view, state).items() if key not in view.answers]
     rows += [(key, pending.quiz, pending) for key, pending in view.answers.items()]
@@ -148,32 +170,51 @@ def _merge_delivery(previous: Any, incoming: Any) -> dict:
 
 
 def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False, announce: bool = True,
-            reread: bool = False) -> None:
+            reread: bool = False, read_at: int | None = None) -> None:
     key = question_key(quiz)
     if key is None:
         return
     old = view.questions.get(key, {})
-    state = quiz.get("state") or old.get("state") or "open"
     prior = old.get("state")
-    if earlier or _regresses(prior, state):
-        quiz = {**quiz, **old, "state": prior or state}
+    state = quiz.get("state")
+    if state not in _LIFECYCLE:
+        state = prior or state or "open"
+    promotes = state in _SETTLED and prior not in _SETTLED
+    regresses = _regresses(prior, state) or (prior in _SETTLED and prior != state)
+    old_delivery = wire.mapping(old.get("question_delivery"))
+    delivery = wire.mapping(quiz.get("question_delivery"))
+    observed_at = read_at if read_at is not None else monotonic_ns()
+    updates_delivery = (not regresses and observed_at >= old.get("_delivery_at", 0)
+                        and (bool(delivery) or read_at is not None))
+    if regresses or earlier:
+        quiz = {**quiz, **old, **({field: quiz[field] for field in _LIFECYCLE_FIELDS if field in quiz} if promotes else {}),
+                "state": state if promotes else prior or state}
     else:
         quiz = {**old, **quiz, "state": state}
     state = quiz["state"]
-    delivery = _merge_delivery(old.get("question_delivery"), quiz.get("question_delivery"))
-    if state == "closed" and delivery.get("kind") != "closure":
-        quiz.pop("question_delivery", None)  # Publishing the question is not delivering its closure.
-    elif delivery:
+    # Evidence can settle an old card; delivery is a separate observation with its own read barrier.
+    if updates_delivery:
+        quiz["_delivery_at"] = observed_at
+        if delivery or old_delivery.get("state") != "owed" or old_delivery.get("dismissed") is True:
+            delivery = _merge_delivery(old_delivery, delivery)
+    else:
+        if "_delivery_at" in old:
+            quiz["_delivery_at"] = old["_delivery_at"]
+        delivery = old_delivery
+    if delivery and (state != "closed" or delivery.get("kind") == "closure"):
         quiz["question_delivery"] = delivery
+    else:
+        quiz.pop("question_delivery", None)
     # A form actually shown by /history counts towards ambiguity at the moment of typing.
     # It changes neither a newer observation nor the need to prove the current form before writing.
-    if not earlier or (show and state in wire.ANSWERABLE) or quiz.get("secret_request") or presence_source(quiz):
+    if not earlier or old or promotes or (show and state in wire.ANSWERABLE) or quiz.get("secret_request") or presence_source(quiz):
         view.questions[key] = quiz
-    if not earlier:
-        if state in {"closed", "superseded"} or (state == "answered" and _no_retry(quiz.get("question_delivery"))):
-            view.answers.pop(key, None)
-        if announce and not show and (old or state == "closed"):
-            _announce_change(session, key, old, quiz)
+    if state in {"closed", "superseded"} or (state == "answered" and (
+        _no_retry(delivery) or (updates_delivery and read_at is not None and delivery.get("kind") != "answer")
+    )):
+        view.answers.pop(key, None)
+    if announce and not show and (not earlier or old) and (old or state == "closed"):
+        _announce_change(session, key, old, quiz)
     if show and (reread or earlier or not old.get("question")):
         session.term.say("\nOuroboros asks:", "mind")
         session.term.show_question(quiz, session.gateway.base_url)
@@ -227,6 +268,7 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
                          announce: bool = False) -> dict:
     task, quiz = key
     prior = view.questions.get(key)
+    read_at = monotonic_ns()
     detail = await session.gateway.call("GET", wire.task_path(task))
     if not session.same(view, ws):
         raise wire.WireError("The room connection changed. No answer sent.")
@@ -247,23 +289,26 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     options = wire.option_rows(block) if isinstance(block.get("options"), list) else None
     from_project = mirror is not None and mirror == room
     quiz_row = {**ref, **block, "task_id": task, "options": options,
-                **({"question_delivery": delivery} if (delivery := _detail_delivery(block)) else {}),
                 "system_type": _POINTER if from_project else "", "project_id": room[1] if from_project else "",
                 "project_chat_id": room[0] if from_project else None,
                 "project_name": (ref.get("project_name") or room[1]) if from_project else ""}
+    quiz_row["question_delivery"] = _detail_delivery(block)  # Never reuse the ref's delivery as detail evidence.
     for field in ("question", "stake", "assumption", "host_facts", "materials"):
         if not quiz_row.get(field) and ref.get(field):
             quiz_row[field] = ref[field]
     latest = view.questions.get(key)
     if (latest is not None and latest is not prior and latest.get("state") in _LIFECYCLE
+            and (block["state"] not in _SETTLED or block["state"] == latest["state"])
             and not _regresses(block["state"], latest["state"])):
         # A frame received while this detail was outstanding wins, unless it would undo a recorded settlement.
         quiz_row.update({k: latest[k] for k in _LIFECYCLE_FIELDS if k != "question_delivery" and k in latest})
-        if delivery := _merge_delivery(quiz_row.get("question_delivery"), latest.get("question_delivery")):
-            quiz_row["question_delivery"] = delivery
+        if quiz_row["state"] != block["state"]:
+            # Its newer lifecycle supplied the state; a detail about another state cannot vouch for its delivery.
+            quiz_row.pop("question_delivery", None)
+            read_at = None
     if protected_only and not quiz_row.get("secret_request"):
         return quiz_row  # A /secret classification read has not shown this ordinary form to the owner.
-    observe(session, view, quiz_row, show=False,
+    observe(session, view, quiz_row, show=False, read_at=read_at,
             announce=_ordinary_closure(quiz_row) or (announce and quiz_row["state"] == "answered"))
     return view.questions[key]
 

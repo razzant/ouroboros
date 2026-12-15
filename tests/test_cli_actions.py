@@ -1,6 +1,7 @@
 """Existing terminal Actions and wire against addressed, synthetic work receipts (no core launch)."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from prompt_toolkit.utils import get_cwidth
@@ -8,6 +9,7 @@ from prompt_toolkit.utils import get_cwidth
 from ouroboros.cli_interactive import RoomView, Session
 from ouroboros.cli_interactive_wire import Gateway as Client
 from ouroboros.cli_rooms import Room
+from ouroboros.project_dialogue import project_question_pointer
 from tests._terminal_gateway import Gateway
 
 
@@ -343,3 +345,27 @@ def test_room_action_finds_the_nested_subagents_app_door_without_the_roots_contr
             assert "open Main" not in text
         assert "Outer" not in text and "Unrelated placement" not in text
         assert posts(server) == []
+
+
+@pytest.mark.parametrize("chat", [1, 53, 54], ids=["main", "project", "unrelated-project"])
+def test_actions_names_off_page_unknown_answer_and_the_existing_app_door(chat):
+    question = "Which backup?"
+    pointer = project_question_pointer({"task_id": "storage", "quiz_id": "backup"}, {
+        "quiz_id": "backup", "question": question, "state": "answered", "options": ["Local", "Shared"],
+        "delivery": {"kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown"},
+    }, {"id": "planning", "chat_id": 53, "name": "Planning"})
+    s = session_for(Client("https://terminal.invalid"))
+    s.view = RoomView(Room() if chat == 1 else Room(chat, "planning" if chat == 53 else "other", "Project"))
+    turn = {"kind": "open_question", "code": "delivery_unknown", "task_id": "storage", "quiz_id": "backup"}
+    s.gateway.call = AsyncMock(return_value={"works": [], "current_questions": [pointer], "current_questions_complete": True,
+                                           "rooms": {"53": {"turn": [turn]}}})
+    owner = Owner(s, "")
+    owner.ask = AsyncMock(return_value=None)
+    asyncio.run(s.actions(""))
+    if chat == 54:
+        assert question not in owner.text and "Remove from pending" not in owner.text
+    else:
+        assert f"{question} [storage/backup]" in owner.text and "Project Planning" in owner.text
+        assert "Do not resend. Open Main" in owner.text and "Remove from pending" in owner.text
+    assert "Answer a question" not in owner.text and not s.view.questions
+    s.gateway.call.assert_awaited_once_with("GET", "/api/state")

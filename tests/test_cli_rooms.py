@@ -142,16 +142,18 @@ def test_missing_or_partial_registry_cannot_offer_new_project(tmp_path, monkeypa
 def test_no_match_can_choose_main_another_room_or_create_once(tmp_path, monkeypatch):
     folder = tmp_path / "caller"
     folder.mkdir()
-    gateway = ProjectGateway([row("closed", folder, closed={"note": "closed"}),
+    gateway = ProjectGateway([row("closed", folder, "Previous work", closed={"at": "2026-12-14", "by": "owner", "note": "Closed by owner."}),
                               dict(row("deleting", folder), lifecycle="deleting"), row("elsewhere", tmp_path / "else")])
     monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
     monkeypatch.setattr(rooms, "local_owner_client", lambda _: gateway)
     placement = rooms.place(gateway, str(folder))
-    assert choose(gateway, placement, "2")[0] == rooms.Room()
-    other, _ = choose(gateway, placement, "3", "elsewhere", "1")
+    selected, lines = choose(gateway, placement, "1")
+    assert selected == rooms.Room()
+    assert '"Previous work" is closed' in lines[0] and "reopen" in lines[0] and "/room" in lines[0]
+    other, _ = choose(gateway, placement, "2", "elsewhere", "1")
     assert other.project_id == "elsewhere"
-    assert all(method == "GET" for method, _, _ in gateway.requests)
-    created, _ = choose(gateway, placement, "1")
+    assert gateway.requests == [("GET", "/api/projects?all=1", None)] * 2
+    created, _ = choose(gateway, placement, "3")
     assert created.chat_id == 108 and created.root == str(folder)
     assert [post for post in gateway.requests if post[0] == "POST"] == [
         ("POST", "/api/projects", {"name": "caller", "path": str(folder)})]
@@ -188,35 +190,35 @@ def test_can_name_project_before_first_create_even_when_default_id_is_retired(tm
     placement = rooms.place(client, str(folder))
     assert choose(client, placement, "4", None, "2")[0] == rooms.Room()
     assert gateway.requests == [("GET", "/api/projects?all=1", None)]
-    created, _ = choose(client, placement, "4", "Old", "New home")
+    created, _ = choose(client, placement, "4", "New home")
     assert created.chat_id == 108 and created.name == "New home"
     assert gateway.requests[1:] == [("POST", "/api/projects", {"name": "New home", "path": str(folder)})]
 
 
-def test_same_basename_offers_an_explicit_new_name_after_a_definite_conflict(tmp_path, monkeypatch):
+@pytest.mark.parametrize("taken", [False, True], ids=["free", "confirmed-conflict"])
+def test_project_name_with_basename_id_is_only_rejected_after_conflict(tmp_path, monkeypatch, taken):
     from ouroboros.cli import CLIError
 
-    folder = tmp_path / "b" / "ui"
+    folder = tmp_path / "b" / "my-app"
     folder.mkdir(parents=True)
-    gateway = ProjectGateway([row("ui", tmp_path / "a" / "ui", "ui")])
+    gateway = ProjectGateway([row("my-app", tmp_path / "a" / "my-app", "Old app")] if taken else [])
     client = resolve(monkeypatch, gateway)
     monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
     place = rooms.place(client, str(folder))
     existing = gateway.request
-    conflict = CLIError("project 'ui' already exists")
+    conflict = CLIError("project 'my-app' already exists")
     conflict.status_code, conflict.payload = 409, {"error_code": "project_exists"}
 
     def request(method, path, body):
-        if body["name"] == "ui":
+        if taken and body["name"] == "My App":
             raise conflict
         return existing(method, path, body)
 
     gateway.request = Mock(side_effect=request)
-    room, _ = choose(client, place, "1", "UI for B")
-    assert room == rooms.Room(108, "new-room", "UI for B", str(folder))
+    room, _ = choose(client, place, "4", "My App", "MY APP", "Other app")
+    assert room == rooms.Room(108, "new-room", "Other app" if taken else "My App", str(folder))
     assert [c.args[2] for c in gateway.request.call_args_list] == [
-        {"name": "ui", "path": str(folder)}, {"name": "UI for B", "path": str(folder)},
-    ]
+        {"name": name, "path": str(folder)} for name in (["My App", "Other app"] if taken else ["My App"])]
 
 
 @pytest.mark.parametrize("url", [

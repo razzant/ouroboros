@@ -119,6 +119,51 @@ def test_task_card_metadata_is_not_transcript_but_terminal_incidents_are(client)
     asyncio.run(walk())
 
 
+def test_host_progress_keeps_the_full_warning_and_system_voice(client):
+    async def walk():
+        session, view = client()
+        warning = ("💬 🌐 Provider connection was lost after dispatch. The outcome and any unreported cost remain unknown. "
+                   "Waiting for connectivity, then continuing from saved work with a new attempt; another charge is possible.")
+        substitute = ("💬 ⚠️ backup-model answered instead of the requested primary-model (Claudexor account test); "
+                      "this send was already admitted, so the round was not asked again.")
+        host = {"role": "system", "system_type": "host_progress", "is_progress": True, "narration": False}
+        session.receive(outbound(warning, pos=10, **{**host, "stored_history_id": "progress:10"}))
+        session.apply_history(view, page(
+            saved(warning, pos=10, **host),
+            saved(substitute, pos=11, **host, card_row="timeline", card_row_id="private-timeline-key"),
+            saved("Metadata only", pos=12, **host, suppress_bubble=True),
+            saved("Hidden thought", pos=13, is_progress=True, narration=True, reasoning=True),
+        ), True)
+        session.receive(outbound(substitute, pos=11, **{**host, "stored_history_id": "progress:11"}))
+        await session.state_task
+        assert [(text.strip(), tone) for text, tone in session.term.voices] == [
+            (f"System: {warning}", "system"), (f"System: {substitute}", "system")]
+
+    asyncio.run(walk())
+
+
+@pytest.mark.parametrize("first", ["live", "saved"])
+def test_project_transcript_does_not_hide_distinct_main_and_project_rows(client, first):
+    async def walk():
+        session, view = client(PROJECT)
+        rows = [saved(text, pos=i, role="user", client_message_id="reused-id",
+                      row_address=f"row:{chat}@{STAMP}#{i:012x}")
+                for i, (chat, text) in enumerate(((1, "Main Reply"), (view.chat, "Project message")), 1)]
+        live = outbound(rows[0]["text"], pos=1, role="user", client_message_id="reused-id", also_rooms=[view.chat])
+        live.pop("stored_history_id")  # legacy WS shape, has neither persisted identity
+        if first == "live":
+            session.receive(live)
+        session.apply_history(view, page(*rows), True)
+        session.receive(live)
+        await session.state_task
+        assert [text.strip() for text, _ in session.term.voices] == ["You: Main Reply", "You: Project message"]
+        session.apply_history(view, page(*rows, *rows), True, latest=True)
+        assert [text.strip() for text, _ in session.term.voices][-3:] == [
+            "Latest saved messages", "You: Main Reply", "You: Project message"]
+
+    asyncio.run(walk())
+
+
 def test_explicit_latest_redraws_the_recorded_question_without_reannouncing_its_answer(client):
     async def walk():
         session, view = client()
@@ -339,7 +384,8 @@ def test_history_refusal_never_exposes_a_colliding_reply_but_proven_project_deli
 
 @pytest.mark.parametrize("collision", [False, True], ids=["physical-owner-main", "selected-project"])
 def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, monkeypatch, collision):
-    from supervisor import message_bus
+    from ouroboros import chat_references, projects_registry
+    from supervisor import card_delivery, message_bus, state
 
     # Keep the real producer's frame and registry stamp seam, without persistence or connectors.
     monkeypatch.setattr(message_bus, "DATA_DIR", None)
@@ -353,23 +399,28 @@ def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, m
             frame["project_thread"] = True
 
     monkeypatch.setattr(message_bus, "stamp_project_thread", reservation)
+    monkeypatch.setattr(projects_registry, "stamp_project_thread", reservation)
+    monkeypatch.setattr(chat_references, "program_turn", lambda *_: True)  # skip external delivery, after WS broadcast
+    monkeypatch.setattr(state, "load_state", lambda: {"owner_id": 7})
     frames = []
     bridge = message_bus.LocalChatBridge()
     bridge._broadcast_fn = frames.append
+    card_delivery.send_card(bridge, {"card_id": "shot", "title": "Card caption", "fallback_text": "Card text"},
+                            number, task_id="sender", interactive=True)
     bridge.send_photo(number, b"synthetic", caption="Photo caption", task_id="sender")
     bridge.send_video(number, b"synthetic", caption="Video caption", task_id="sender")
     bridge.send_document(number, b"synthetic", filename="picture.txt", caption="Document caption", task_id="sender")
     bridge.send_links(number, [{"label": "Link label", "url": "https://example.invalid/report"}],
                       title="Links caption", task_id="sender")
-    assert [f["type"] for f in frames] == ["photo", "video", "document", "links"]
+    assert [f["type"] for f in frames] == ["card", "photo", "video", "document", "links"]
     assert all("logical_room_chat_id" not in f and "source" not in f for f in frames)
 
     async def walk():
         session, view = client(PROJECT) if collision else client()
         view.after = "before"
         started, release = asyncio.Event(), asyncio.Event()
-        media_rows = [saved(f.get("caption", f.get("title")), pos=i, msg_type=f["type"],
-                            actions=f.get("actions", [])) for i, f in enumerate(frames, 1)]
+        media_rows = [saved(f.get("caption", f.get("title", f.get("fallback_text"))), pos=i, msg_type=f["type"],
+                            actions=f.get("actions", []), card=f.get("card")) for i, f in enumerate(frames, 1)]
 
         async def history(query):
             if query["cursor"] == "before":
@@ -393,7 +444,8 @@ def test_ambiguous_outbound_media_read_selected_history_once_per_batch(client, m
         assert session.sync_task is not first
         await asyncio.wait_for(session.sync_task, 1)
         text = "".join(session.term.lines)
-        for title in ("Photo caption", "Video caption", "Document caption", "Link label: https://example.invalid/report"):
+        for title in ("Card caption", "Card text", "Photo caption", "Video caption", "Document caption",
+                      "Link label: https://example.invalid/report"):
             assert text.count(title) == (0 if collision else 1)
         assert [(q["chat_id"], q["cursor"], q["mode"]) for q in session.gateway.reads] == [
             (str(view.chat), "before", "after"), (str(view.chat), "middle", "after")]

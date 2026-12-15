@@ -197,7 +197,7 @@ class Session:
         word = text.strip().casefold()
         if word in ("/exit", "/quit"):
             self.term.finish()
-        elif word == "/panic":
+        elif word in ("/panic", "/panic now"):
             if self.panic_task is None:
                 # The captured connection can carry Panic even when no room is ready. Keep its reader alive.
                 self.panic_task = asyncio.create_task(self.panic(self.ws))
@@ -209,7 +209,7 @@ class Session:
             else:
                 self.term.say("Panic was already attempted in this session.", "system")
         elif word.startswith("/panic"):
-            self.term.say("Use /panic by itself. Nothing was sent.", "system")
+            self.term.say("Use /panic or /panic now. Nothing was sent.", "system")
         else:
             return False
         self.term.refresh()
@@ -508,6 +508,7 @@ class Session:
             owed = reconnected and any(item.state == "pending" for item in view.recoveries.values())
             reason = "navigate" if latest else "read_receipt" if recheck_sends else "refresh" if quiet else "reconnect"
             # A new serving process can know that a saved row no longer owes dispatch without appending anything.
+            read_at = time.monotonic_ns()
             page, newest, reset = await self.catch_up(view, "" if latest or recheck_sends or owed else view.after, reason=reason)
             if self.view is not view or self.ws is not ws:
                 return
@@ -523,7 +524,7 @@ class Session:
                     if cli_receipts.local_echo(row, view.chat, item):
                         self.receipt(view, cmid, row, earlier=False)
             else:
-                self.apply_history(view, page, newest, reset=reset, reconnected=reconnected, latest=latest)
+                self.apply_history(view, page, newest, reset=reset, reconnected=reconnected, latest=latest, read_at=read_at)
             if not quiet:
                 view.room = room
                 self.online, self.baseline, self.outage = True, True, ""
@@ -584,7 +585,7 @@ class Session:
         return await self.gateway.call("GET", wire.history_path(view.chat, reason=reason)), True, reset
 
     def apply_history(self, view: RoomView, page: dict, newest: bool, *, earlier: bool = False,
-                      reset: bool = False, reconnected: bool = False, latest: bool = False) -> None:
+                      reset: bool = False, reconnected: bool = False, latest: bool = False, read_at: int | None = None) -> None:
         if not isinstance(page.get("messages"), list):
             raise wire.WireError("The server did not return a history page.")
         rows = wire.rows(page["messages"])
@@ -612,10 +613,11 @@ class Session:
         # An explicit page can be shown again on the tape. Its display identity is
         # page-local; record all its keys for subsequent live frames as usual.
         page_seen: set[tuple] | None = set() if earlier or latest else None
+        read_at = read_at if read_at is not None else time.monotonic_ns()
         for row in rows:
-            self.show(view, row, earlier=earlier, page_seen=page_seen)
+            self.show(view, row, earlier=earlier, page_seen=page_seen, read_at=read_at)
         for row in wire.rows(page.get("repairs")):
-            self.show(view, row, earlier=earlier)
+            self.show(view, row, earlier=earlier, read_at=read_at)
 
     def receive(self, frame: dict) -> None:
         kind = frame.get("type")
@@ -675,7 +677,7 @@ class Session:
         return any(key in view.seen for key in wire.row_keys(row, view.chat))
 
     def show(self, view: RoomView, row: dict, *, earlier: bool = False, live: bool = False,
-             page_seen: set[tuple] | None = None) -> None:
+             page_seen: set[tuple] | None = None, read_at: int | None = None) -> None:
         cmid = row.get("client_message_id")
         item = view.sends.get(cmid) if isinstance(cmid, str) else None
         if (live and item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
@@ -691,25 +693,29 @@ class Session:
         reread = page_seen is not None and page_seen.isdisjoint(keys)
         if page_seen is not None:
             page_seen.update(keys)
-        self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread)
-        for line in view.routing_receipts.observe(row, under_row=reread or (not seen and not mine)):
+        self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread, read_at=read_at)
+        for line in view.routing_receipts.observe(row, under_row=reread or (not seen and not mine), reread=reread):
             self.term.say(line, "system")
 
-    def _show_row(self, view: RoomView, row: dict, *, mine: bool, seen: bool, earlier: bool, reread: bool) -> None:
+    def _show_row(self, view: RoomView, row: dict, *, mine: bool, seen: bool, earlier: bool, reread: bool,
+                  read_at: int | None) -> None:
         kind = row.get("system_type")
         if (kind == "task_summary" or (row.get("summary_kind") and row.get("historical_terminal"))
                 or row.get("lifecycle_virtual") or row.get("schedule_report_only")):
             return  # card metadata; terminal incidents and Project completion messages have their own types
         quiz = wire.question(row)
-        if kind in {"quiz_answer", "quiz_closed", "task_evidence", "task_model_wait"}:
+        if kind in {"task_evidence", "task_model_wait"}:
             if quiz and not earlier:
                 self.observe_question(view, quiz, show=False)
             return
         if quiz:
-            if reread and not earlier:
-                cli_questions.observe(self, view, quiz, show=True, reread=True)
-            else:
-                self.observe_question(view, quiz, show=reread or not seen, earlier=earlier)
+            evidence = kind in {"quiz_answer", "quiz_closed"}
+            # A stored open publication may lack a readable current block. Only a full projection
+            # (including saved evidence of a settlement) can clear an omitted delivery field.
+            full = (evidence or quiz.get("state_verified") is True or quiz.get("state") in cli_questions._SETTLED
+                    or (kind == "project_question_pointer" and row.get("source_status") != "unavailable"))
+            cli_questions.observe(self, view, quiz, show=not evidence and (reread or not seen), earlier=earlier,
+                                  reread=reread, read_at=read_at if full else None)
             return
         if (not reread and (seen or mine)) or row.get("reasoning") or row.get("suppress_bubble"):
             return
@@ -855,12 +861,13 @@ class Session:
             return
         try:
             cursor = view.older
+            read_at = time.monotonic_ns()
             page = await self.gateway.call("GET", wire.history_path(view.chat, cursor=cursor, older=True, reason="navigate"))
             if self.view is not view or self.ws is not ws or view.older != cursor:
                 return
             if self.profile != str(page.get("profile_scope") or ""):
                 raise wire.WrongProfile("The data profile has changed. Reopen the terminal.")
-            self.apply_history(view, page, newest=False, earlier=True)
+            self.apply_history(view, page, newest=False, earlier=True, read_at=read_at)
         except wire.WireError as exc:
             self.term.say(f"Earlier history could not be read: {one(exc)}", "system")
             if exc.status == 409 and self.ws is ws and self.view is view and view.older == cursor:
@@ -907,11 +914,14 @@ class Session:
 
     async def actions(self, _arg: str) -> None:
         view, ws = self.view, self.ws
+        read_at = time.monotonic_ns()
         state = await self.read_state(report=False)
         items = []
         if view and self.same(view, ws):
             works = self.works(state)
             for line in self.work_actions.attention(state, view.chat, one(view.room.title), self.gateway.base_url):
+                self.term.say(line, "system")
+            for line in cli_questions.delivery_actions(view, state, self.gateway.base_url, read_at):
                 self.term.say(line, "system")
             items.extend(self.work_actions.items(works))
             if self.questions(view, state) or view.answers or view.answer_drafts:

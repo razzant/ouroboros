@@ -593,27 +593,36 @@ def test_project_pointer_only_labels_the_main_copy_in_the_question_chooser(main)
     assert "Answer recorded: Shared" in session.term.text()
 
 
-@pytest.mark.parametrize(("address", "has_delivery"), [({"chat_id": 53}, True), ({}, True), ({}, False)],
-                         ids=["publication-room", "addressless", "no-closure-delivery-proof"])
+@pytest.mark.parametrize(("address", "has_delivery"), [({"chat_id": 53}, True), ({}, True), ({}, False),
+                                                        ("pointer", False), ("quiz_closed", False), ("quiz_answer", False)])
 def test_quiz_state_updates_only_the_known_main_mirror(address, has_delivery):
     gateway = Gateway()
     pointer, _ = _mirror(gateway, "from-alpha", "alpha", 53)
     # Same quiz id, but another task's native card is only known to a different room.
     foreign = {"chat_id": 54, "task_id": "from-beta", "quiz_id": "q-table", "state": "open", "native": True}
     gateway.state.update(current_questions_complete=True, current_questions=[pointer, foreign])
-    session = cli.Session(cli.wire.Gateway("http://127.0.0.1:1"), "")
-    session.view = view = cli.RoomView(Room())
-    session.state, session.ready = gateway.state, True
-    session.term, session.refresh_state = Mock(), Mock()
+    session = _ready_session()
+    view, session.state = session.view, gateway.state
     [card] = gateway.history[1]
     session.apply_history(view, {"messages": [{**card, "question_delivery": {
         "kind": "publication", "state": "delivered",
     }}]}, newest=True)
-    session.term.reset_mock()
+    session.term.say.reset_mock()
     key = ("from-alpha", "q-table")
     view.answers[key] = cli_questions.PendingAnswer(view.questions[key], {"request_id": "unknown-press"})
 
     closure = {"type": "quiz_state", "state": "closed", "quiz_id": "q-table", "closed_reason": "Closed without an answer."}
+    if isinstance(address, str):
+        fact = {"state": "answered", "comment": "Desktop winner"} if address == "quiz_answer" else closure
+        row = ({**card, "quiz_state": "closed", "closed_reason": closure["closed_reason"]} if address == "pointer"
+               else {"system_type": address, "task_id": key[0], "quiz": {"quiz_id": key[1], **fact}})
+        view.older = "older"
+        session.gateway.call = AsyncMock(return_value={"messages": [row], "profile_scope": gateway.profile})
+        asyncio.run(session.history(""))
+        session.apply_history(view, {"messages": [card]}, newest=False, earlier=True)
+        assert view.questions[key]["state"] == fact["state"] and not view.answers and not session.questions(view, gateway.state)
+        assert (fact.get("comment") or fact.get("closed_reason")) in session.term.text()
+        return
     if has_delivery:
         closure["question_delivery"] = {"kind": "closure", "state": "delivered"}
     session.receive({**closure, **address, "task_id": "from-alpha"})
@@ -931,7 +940,7 @@ def test_secret_lookup_does_not_bind_an_unshown_ordinary_form():
     assert body["decision_id"] == "quiz:unknown-kind:q" and body["option_index"] == 0 and not gateway.frames
 
 
-@pytest.mark.parametrize("transition", ["unknown", "delivered"])
+@pytest.mark.parametrize("transition", ["unknown", "delivered", "forgotten"])
 def test_answer_replay_and_addressless_update_render_delivery_without_a_second_press(transition):
     gateway = Gateway()
     contact, _ = _mirror(gateway, "asker", "alpha", 53)
@@ -940,50 +949,50 @@ def test_answer_replay_and_addressless_update_render_delivery_without_a_second_p
     missing = [{"name": "notes.pdf", "unavailable": "missing"}, {"name": "map.png", "unavailable": "download_failed"}]
     card = {**contact, "quiz_state": "answered", "comment": "Keep my words", "question_delivery": pending,
             "attachments": missing}
-    session = cli.Session(cli.wire.Gateway("http://127.0.0.1:1"), "")
-    session.view = view = cli.RoomView(Room())
-    session.state, session.ready = gateway.state, True
-    session.term, session.refresh_state = _Transcript(), Mock()
+    session = _ready_session()
+    view, session.state = session.view, gateway.state
     session.apply_history(view, {"messages": [card]}, newest=True)
     replay = session.term.text()
     assert ("Answer recorded: Keep my words\nAnswer file: notes.pdf — not received: missing\n"
             "Answer file: map.png — not received: the download failed\n"
             "Answer delivery remains pending: the task's mailbox could not be written.") in replay
     view.answers[key] = cli_questions.PendingAnswer(view.questions[key], {"request_id": "request-held"})
-    latest = {"kind": "answer", "state": "delivered"} if transition == "delivered" else {
-        "kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown"}
-    session.term.say.reset_mock()
+    latest = {"kind": "answer", "state": "delivered"} if transition == "delivered" else {"kind": "answer", "state": "owed",
+        "reason_code": "awaiting_recipient_read" if transition == "forgotten" else "late_answer_delivery_unknown"}
     frame = {"type": "quiz_state", "task_id": key[0], "quiz_id": key[1], "state": "answered"}
+    read_at = cli.time.monotonic_ns()
+    omitted = {k: v for k, v in card.items() if k != "question_delivery"}
     session.receive({**frame, "question_delivery": latest})
-    update = session.term.text()
-    assert "Recorded answer: Keep my words" in update
-    assert ("Delivery confirmed." if transition == "delivered" else "Delivery to the original room is unknown.") in update
+    assert "Recorded answer: Keep my words" in session.term.text()
+    assert {"delivered": "Delivery confirmed.", "unknown": "Delivery to the original room is unknown.",
+            "forgotten": "Waiting for the task to read the answer."}[transition] in session.term.text()
     assert not view.answers
     before = session.term.say.call_count
     # A stale projection and a duplicate lifecycle frame must not reenable the old retry or reannounce an outcome.
     session.receive({**frame, "question_delivery": latest})
-    session.apply_history(view, {"messages": [card]}, newest=False)
+    session.receive(frame)  # An omission on a partial frame says nothing.
+    session.apply_history(view, {"messages": [card, omitted]}, newest=False, read_at=read_at)
     assert session.term.say.call_count == before and view.questions[key]["question_delivery"] == latest
+    if transition == "forgotten":
+        session.apply_history(view, {"messages": [omitted]}, newest=False)
+        assert "question_delivery" not in view.questions[key]
 
 
 def test_an_explicit_retry_reads_an_unknown_late_answer_without_resending():
     gateway = Gateway()
-    card, home = _mirror(gateway, "asker", "alpha", 53, state="expired_terminal")
+    _mirror(gateway, "asker", "alpha", 53, state="expired_terminal")
     key = "asker", "q-table"
     body = {"decision_id": "quiz:asker:q-table", "request_id": "first", "option_index": 0}
-    session = cli.Session(cli.wire.Gateway("http://127.0.0.1:1"), "")
-    session.view = view = cli.RoomView(Room())
-    session.ready, session.term = True, _Transcript()
+    session = _ready_session()
+    view = session.view
     session.read_state = AsyncMock(return_value={"current_questions_complete": True, "current_questions": []})
-    session.apply_history(view, {"messages": [card]}, newest=True)
+    session.apply_history(view, {"messages": gateway.history[1]}, newest=True)
     view.answers[key] = cli_questions.PendingAnswer(view.questions[key], body)
     # A real task-detail read gets raw delivery (not the projection the WS/POST/pointer supplies).
-    block = {"quiz_id": key[1], "question": card["question"], "options": card["options"],
-             "state": "answered", "request_id": body["request_id"], "answered_index": 0,
-             "delivery": {"kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown",
-                          "route": "fresh_head", "attempts": 2}}
-    session.gateway.call = AsyncMock(return_value={"task_id": key[0], "question_rooms": {key[1]: home},
-                                                   "owner_quiz": {key[1]: block}})
+    detail = gateway.tasks[key[0]]
+    detail["owner_quiz"][key[1]].update(state="answered", request_id=body["request_id"], answered_index=0,
+        delivery={"kind": "answer", "state": "owed", "reason_code": "late_answer_delivery_unknown", "route": "fresh_head", "attempts": 2})
+    session.gateway.call = AsyncMock(return_value=detail)
     asyncio.run(cli_questions.answer(session, "", None, None, "do-not-send"))
     session.gateway.call.assert_awaited_once_with("GET", "/api/tasks/asker")
     session.term.ask.assert_not_awaited()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import signal
 import sys
 from types import ModuleType, SimpleNamespace
@@ -106,3 +107,59 @@ def test_packaged_inner_keeps_caller_distinct_from_managed_repo(tmp_path, monkey
     monkeypatch.setattr(packaged_cli.subprocess, "run", inner)
     assert packaged_cli._run_inner_cli(runtime, []) == 0
     assert signal.getsignal(signal.SIGINT) is old_sigint
+
+
+@pytest.mark.parametrize("interactive", [True, False], ids=["interactive-mac", "run-windows"])
+def test_relative_packaged_paths_reach_bootstrap_inner_cli_and_app(tmp_path, monkeypatch, interactive):
+    caller, app = tmp_path.resolve() / "caller", tmp_path.resolve() / "Ouroboros.app"
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    rel = dict(zip(packaged_cli.TUPLE_KEYS, ["profile", "managed", "data", "settings.json", "lock", "port"], strict=True))
+    rel.update(zip(packaged_cli.WORK_ROOT_KEYS, ["worktrees", "projects", "deliverables"], strict=True))
+    for key, value in rel.items():
+        monkeypatch.setenv(key, value)
+    absolute = {key: str(caller / value) for key, value in rel.items()}
+    managed = caller / "managed"
+    managed.mkdir()
+    monkeypatch.setattr(packaged_cli, "_find_bundle_root", lambda _: app)
+    monkeypatch.setattr(packaged_cli, "_find_embedded_python", lambda _: app / "python")
+    monkeypatch.setattr(packaged_cli, "_set_global_bytecode_suppression", lambda _: None)
+    monkeypatch.setattr(packaged_cli, "select_git", lambda *_a, **_kw: "fixture")
+    monkeypatch.setattr(packaged_cli, "IS_MACOS", interactive)
+    monkeypatch.setattr(packaged_cli, "IS_WINDOWS", not interactive)
+    monkeypatch.setattr(packaged_cli, "_desktop_app_path", lambda _: app)
+    monkeypatch.setenv("OUROBOROS_URL", "http://127.0.0.1:8765")
+    monkeypatch.setattr(packaged_cli, "_selected_ready", lambda *_a, **_kw: False)
+    monkeypatch.setattr(packaged_cli, "_wait_for_ready", lambda url, *_a, **_kw: url)
+    spawn = Mock()
+    monkeypatch.setattr(packaged_cli.subprocess, "Popen", spawn)
+
+    def bootstrap(context):
+        assert (context.repo_dir, context.data_dir, context.settings_path) == (managed, caller / "data", caller / "settings.json")
+        context.hidden_run(["inert bootstrap subprocess"], cwd=managed, env=os.environ.copy())
+
+    def run(cmd, *, cwd, env):
+        assert cwd == managed or cwd == str(managed)
+        assert {key: env[key] for key in rel} == absolute
+        if cmd[0] != "inert bootstrap subprocess":
+            assert env["PYTHONPATH"] == str(managed) and env[packaged_cli.CALLER_DIR_ENV] == str(caller)
+            assert cmd[-2:] == (["interactive", "--start"] if interactive else ["run", "Work"])
+            if interactive:
+                with monkeypatch.context() as child:
+                    child.chdir(managed)
+                    for key in rel:
+                        child.setenv(key, env[key])
+                    packaged_cli.start_for_interactive()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(packaged_cli, "bootstrap_repo", bootstrap)
+    monkeypatch.setattr(packaged_cli.subprocess, "run", run)
+    assert packaged_cli.main(["interactive", "--start"] if interactive else ["run", "--start", "Work"]) == 0
+    spawn.assert_called_once()
+    if interactive:
+        carried = [part for key, value in absolute.items() for part in ("--env", f"{key}={value}")]
+        assert spawn.call_args.args == (["open", "-n", *carried, str(app)],)
+    else:
+        assert spawn.call_args.args == ([str(app)],)
+        assert spawn.call_args.kwargs["cwd"] == str(app.parent)
+        assert {key: spawn.call_args.kwargs["env"][key] for key in rel} == absolute

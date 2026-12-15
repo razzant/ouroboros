@@ -492,6 +492,29 @@ async def test_owed_dispatch_can_be_deliberately_sent_with_the_original_frame(at
 
 
 @run_async
+async def test_again_distinguishes_original_recipients_files_and_true_collisions(attached):
+    session, view, _, ws = attached()
+    for words, reply, files in (
+        ("Same instruction", REPLY, []), ("Same instruction", ("task:other", "Another work"), []),
+        ("", None, [FILE]), ("", None, [FILE]), ("", None, [{**FILE, "display_name": "report.txt"}]),
+    ):
+        view.reply, view.staged = reply, files
+        session.new_send(words)
+        await asyncio.gather(*session.writes)
+    cli.cli_receipts.disconnected(view)
+    first, second, same_file_a, same_file_b, other_file = ws.frames
+    session.term.choice = "4"
+    await session.again("")
+    await asyncio.gather(*session.writes)
+    labels = session.term.lines[-5:]
+    assert "Main" in labels[0] and REPLY[1] in labels[0] and "Another work" in labels[1]
+    assert "notes.txt" in labels[2] and same_file_a["client_message_id"] in labels[2]
+    assert "notes.txt" in labels[3] and same_file_b["client_message_id"] in labels[3]
+    assert "report.txt" in labels[4] and other_file["client_message_id"] not in labels[4]
+    assert ws.frames == [first, second, same_file_a, same_file_b, other_file, same_file_b]
+
+
+@run_async
 @pytest.mark.parametrize("before", ["no-receipt", "owed"])
 async def test_a_saved_row_from_an_ended_process_only_offers_a_text_draft(attached, before):
     session, view, gateway, ws = attached()
@@ -687,6 +710,24 @@ async def test_partial_attachment_receipt_survives_text_delivery_and_later_statu
     assert "Read by Notes › Work" in transcript and "Delivered to Notes › Work" in transcript
     assert "private" not in transcript and "ok.txt" not in transcript
     assert ws.frames == [attempt]
+    # A user-requested page paints the whole row again, together with its addressed
+    # receipt; an automatic read or repeated WS annotation must still stay quiet.
+    restored = gateway.history["messages"][0]
+    view.older = "previous-page"
+    for argument in ("", "latest"):
+        before = len(session.term.lines)
+        gateway.history = page(restored, restored)
+        await session.history(argument)
+        if argument == "latest":
+            await session.sync_task
+        assert session.term.lines[before:][-3:] == [
+            "Share these attachments", "  Read by Notes › Work", "  Not attached to the task: copy-me.txt, key.txt"]
+        assert session.term.lines[before:].count("Share these attachments") == 1
+    before = len(session.term.lines)
+    session.receive(ack)
+    session.sync(quiet=True)
+    await session.sync_task
+    assert len(session.term.lines) == before and ws.frames == [attempt]
 
 
 @run_async

@@ -439,6 +439,19 @@ def chat_id(value: Any) -> int | None:
     return None
 
 
+def row_address(row: dict) -> str:
+    address = row.get("row_address") or (row.get("source_row_address") if row.get("origin_projected") else None)
+    return address if isinstance(address, str) else ""
+
+
+def physical_room(row: dict) -> int | None:
+    """A saved row's address names its written room, even when it is shown elsewhere."""
+    address = row_address(row)
+    if address.startswith("row:"):
+        return chat_id(address[4:].partition("@")[0])
+    return chat_id(row.get("chat_id"))
+
+
 def visible(frame: dict, room: int) -> bool:
     written = chat_id(frame.get("chat_id"))
     if written is None and frame.get("chat_id") is not None:
@@ -457,10 +470,10 @@ def history_wakeup(frame: dict, room: int) -> bool:
         return frame.get("source") == "skill:telegram" and frame.get("type") in ("chat", "photo")
     if frame.get("role") != "assistant" or frame.get("is_progress") or frame.get("system_type"):
         return False
-    # answer_reference stamps physical Telegram text; the bus's photo/video/document/link frames do not carry
+    # answer_reference stamps physical Telegram text; cards and the bus's media frames do not carry
     # that fact. project_thread is only a reservation at the written number, even when it collides with Telegram.
     kind = frame.get("type")
-    return kind in OUTBOUND_MEDIA or (kind == "chat" and chat_id(frame.get("logical_room_chat_id")) == 1)
+    return kind in OUTBOUND_MEDIA or kind == "card" or (kind == "chat" and chat_id(frame.get("logical_room_chat_id")) == 1)
 
 
 def words(row: dict) -> str:
@@ -510,10 +523,10 @@ def option_rows(block: dict) -> list[dict]:
 
 def row_keys(row: dict, room: int) -> list[tuple]:
     """History identities first; compare the contract's live twins only within their address room."""
-    home = chat_id(row.get("chat_id")) or room
+    home = physical_room(row) or room
     keys = [("h", home, row.get("history_id"), row.get("ts"))] if row.get("history_id") else []
-    if row.get("row_address"):
-        keys.append(("row", row["row_address"]))
+    if address := row_address(row):
+        keys.append(("row", address))
     if row.get("system_type") == "project_completion_summary" and row.get("delivery_id"):
         keys.append(("completion", row["delivery_id"]))  # one outbox delivery, including different observed appends
     cmid = row.get("client_message_id")

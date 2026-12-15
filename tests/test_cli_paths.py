@@ -120,12 +120,14 @@ def test_attach_keeps_posix_escaped_quote(tmp_path, monkeypatch):
     ("plain-running", [(False, True)]),
     ("foreign-running", [(False, False)]),
     ("explicit-foreign", [(True, False), (False, False)]),
-    ("cold-unverified", [(True, False), (False, False)]),
+    ("cold-unverified", [(True, None), (False, False)]),
+    ("cold-unverified-absolute", [(True, False)]),
+    ("cold-ipv6", [(True, None)]),
     ("explicit-remote", [(False, False)]),
     ("packaged", [(True, False)]),
     ("rejected-peer", [(False, True)]),
 ], ids=lambda case: case[0])
-def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monkeypatch, case):
+def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monkeypatch, capsys, case):
     from ouroboros import config
 
     route, invocations = case
@@ -133,6 +135,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
     caller.mkdir()
     managed.mkdir()
     (caller / "README.md").write_text("synthetic caller input", encoding="utf-8")
+    (managed / "README.md").write_text("not the requested input", encoding="utf-8")
     monkeypatch.chdir(caller)
     monkeypatch.delenv("OUROBOROS_URL", raising=False)
     monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
@@ -159,7 +162,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
     proof = Mock(side_effect=lambda url, root: route != "foreign-running" and url == serving and root == data)
     monkeypatch.setattr(server_process, "serves_data_root", proof)
     posts, health = [], []
-    unbound = route in {"foreign-running", "explicit-foreign", "cold-unverified"}
+    unbound = route in {"foreign-running", "explicit-foreign", "cold-unverified", "cold-unverified-absolute"}
 
     def binding(root, service):
         assert (root, service) == (data, "main")
@@ -229,30 +232,40 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
 
         monkeypatch.setattr(packaged_cli, "_run_inner_cli", inner)
         main = packaged_cli.main
-    url = loopback if route in {"explicit-foreign", "cold-explicit", "cold-unverified", "rejected-peer"} else None
-    expected_origin = "https://example.invalid" if route == "explicit-remote" else serving
+    alias = "http://localhost:45678"
+    url = {"explicit-foreign": alias, "cold-explicit": alias, "cold-unverified": loopback,
+           "cold-unverified-absolute": alias, "cold-ipv6": "http://[::1]:45678", "rejected-peer": loopback}.get(route)
+    request_origin = "https://example.invalid" if route == "explicit-remote" else url or serving
+    if route == "cold-env":
+        request_origin = alias
     if route in {"explicit-remote", "cold-env"}:
-        monkeypatch.setenv("OUROBOROS_URL", expected_origin)
+        monkeypatch.setenv("OUROBOROS_URL", request_origin)
     flags = ["--url", url] if url else []
     attached = ["README.md", "~/remote home.txt"] if route == "explicit-remote" else ["README.md"]
-    argv = [*flags, "run", "--detach", "--workspace", ".", *(part for path in attached for part in ("--attach", path))]
+    workspace = "."
+    if route == "cold-unverified-absolute":
+        workspace, attached = str(caller), [str(caller / "README.md")]
+    workspace_args = [] if route == "cold-ipv6" else ["--workspace", workspace]
+    argv = [*flags, "run", "--detach", *workspace_args, *(part for path in attached for part in ("--attach", path))]
     for wants_start, expected_caller in invocations:
         start = ["--start"] if wants_start else []
         result = main([*argv, *start, "Do work"])
-        if route == "rejected-peer":
+        if expected_caller is None or route == "rejected-peer":
             assert result == 2 and posts == []
+            if expected_caller is None:
+                assert "absolute paths" in capsys.readouterr().err
             continue
         assert result == 0
         [(transport, posted_to, task)] = posts
         posts.clear()
         assert transport == ("checked" if expected_caller else "ordinary")
-        assert posted_to == expected_origin + "/api/tasks"
+        assert posted_to == (serving if expected_caller else request_origin) + "/api/tasks"
         assert task["workspace_mode"] == "external" and task["memory_mode"] == "forked"
-        assert task["workspace_root"] == (str(caller) if expected_caller else ".")
+        assert task["workspace_root"] == (str(caller) if expected_caller else workspace)
         assert task["attachments"] == [{"path": str(caller / path) if expected_caller else path} for path in attached]
 
-    assert checked.call_count == sum(expected_caller for _, expected_caller in invocations)
-    if route in {"explicit-remote", "packaged"}:
+    assert checked.call_count == sum(expected_caller is True for _, expected_caller in invocations)
+    if route in {"explicit-remote", "packaged", "cold-ipv6"}:
         read_binding.assert_not_called()
     else:
         assert read_binding.call_count == len(invocations)
@@ -260,7 +273,7 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
         proof.assert_not_called()
     # The packaged wrapper checks before deciding to launch and again in _wait_for_ready.
     wrapper_checks = 2 if route == "packaged" else 0
-    assert health == ([loopback + "/api/health"] if cold else []) + [expected_origin + "/api/health"] * (
+    assert health == ([(url or (alias if route == "cold-env" else loopback)) + "/api/health"] if cold else []) + [request_origin + "/api/health"] * (
         len(invocations) + wrapper_checks)
     if cold:
         spawn.assert_called_once()

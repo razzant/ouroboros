@@ -72,19 +72,21 @@ def room_of(row: Any) -> Room:
     return Room(chat, pid, str(row.get("name") or pid), root, generation if type(generation) is int else None)
 
 
-def local_owner_client(base_url: str) -> Any:
+def local_owner_client(base_url: str, *, allow_localhost: bool = False) -> Any:
     """Return the addressed installation's direct owner client, or None without evidence.
 
     Do not use ``serves_data_root`` here: its legacy record and inferred port are not evidence that the HTTP
     origin used this binding. The verified client uses neither redirects nor proxies, and checks the accepted
-    connection's recorded process on Windows.
+    connection's recorded process on Windows. Source scripting can select the verified numeric client for
+    `localhost` at the same port, without resolving that name. Interactive folder grants still require literal IPv4.
     """
     from ouroboros import cli_local_http
     from ouroboros.cli import ConnectionCLIError
 
     try:
         url = endpoint(base_url)
-        if url.scheme != "http" or url.hostname != cli_local_http.LOOPBACK or url.port is None:
+        literal = url.hostname == cli_local_http.LOOPBACK
+        if url.scheme != "http" or url.port is None or not (literal or (allow_localhost and url.hostname == "localhost")):
             return None
         client = installed_owner_client()
     except (ConnectionCLIError, ValueError):
@@ -129,23 +131,24 @@ def session_endpoint(args: Any) -> tuple[str, bool, str | None]:
     return named or hint, True, named  # the hint is only for launching; a connection needs the binding
 
 
-def open_projects(client: Any) -> tuple[list[dict[str, Any]], bool]:
-    """Usable open Projects; any unreadable active identity leaves absence unproved."""
+def open_projects(client: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Open and closed Projects from one list; an unreadable active identity leaves absence unproved."""
     answer = client.request("GET", "/api/projects?all=1")
     if not isinstance(answer, dict) or not isinstance(answer.get("projects"), list):
         raise ValueError("the server did not return its Projects list")
-    rows, complete = [], answer.get("complete") is True
+    rows, closed, complete = [], [], answer.get("complete") is True
     for row in answer["projects"]:
         if not isinstance(row, dict):
             complete = False
-        elif row.get("lifecycle", "active") == "active" and not row.get("closed"):
+        elif row.get("lifecycle", "active") == "active":
             try:
                 room_of(row)
             except ValueError:
-                complete = False
+                if not row.get("closed"):
+                    complete = False
             else:
-                rows.append(row)
-    return rows, complete
+                (closed if row.get("closed") else rows).append(row)
+    return rows, closed, complete
 
 
 def _same_folder(left: str, right: str) -> bool:
@@ -231,9 +234,11 @@ def place(client: Any, folder: str) -> Placement:
     from ouroboros.project_facts import folder_owner
 
     try:
-        rows, complete = open_projects(local)
+        rows, closed, complete = open_projects(local)
         if complete:
             found = folder_owner(rows, folder)
+            if found["status"] == "no_match":
+                closed_match = folder_owner(closed, folder)
     except Exception as exc:
         return Placement(note=f"This folder's Project is unknown: {reason(exc)}", options=others)
     if not complete:
@@ -243,6 +248,11 @@ def place(client: Any, folder: str) -> Placement:
         return Placement(note=f"Several Projects match {folder}.",
                          options=tuple(Option(f"Open {_room_label(room)}", room=room) for room in candidates) + others)
     if found["status"] == "no_match":
+        if closed_match["status"] != "no_match":
+            project = closed_match["project"]
+            label = f'Project "{room_of(project).name}" is closed' if project else "Several closed Projects match"
+            note = f"{label}. Find the history in the app. A message there reopens the Project for /room."
+            return _offer_attach(folder, note, others, prefer_existing=True)
         return _offer_attach(folder, f"No open Project matches {folder}.", others)
     room = room_of(found["project"])
     if found["status"] == "ancestor" and nested_checkout(folder, room.root):
@@ -251,13 +261,14 @@ def place(client: Any, folder: str) -> Placement:
     return Placement(room=room)
 
 
-def _offer_attach(folder: str, note: str, others: tuple[Option, ...]) -> Placement:
+def _offer_attach(folder: str, note: str, others: tuple[Option, ...], *, prefer_existing: bool = False) -> Placement:
     attach = _attach_options(folder)
     if not attach:
         return Placement(note=note + " Its path cannot be attached exactly.", options=others)
     custom = Option("Create with a different name (allows Ouroboros to read and change files there)",
                     attach=attach[0].attach, name_first=True)
-    return Placement(note=note, options=attach + others + (custom,))
+    options = others + attach if prefer_existing else attach + others
+    return Placement(note=note, options=options + (custom,))
 
 
 def reason(exc: BaseException) -> str:
@@ -288,14 +299,17 @@ async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say:
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import PROJECT_NAME_MAX
 
+    conflict_id = None
     while True:
         if name_first:
             replacement = ((await ask(f"New Project name for {safe_text(folder)} (Esc goes back): ")) or "").strip()
             if not replacement:
                 return None
-            if len(replacement) > PROJECT_NAME_MAX or (
-                    project_id_from_display_name(replacement) == project_id_from_display_name(name)):
-                say(f"Use a different name of at most {PROJECT_NAME_MAX} characters.")
+            if len(replacement) > PROJECT_NAME_MAX:
+                say(f"Use a name of at most {PROJECT_NAME_MAX} characters.")
+                continue
+            if conflict_id is not None and project_id_from_display_name(replacement) == conflict_id:
+                say("That name gives the same Project ID. Choose another name.")
                 continue
             name = replacement
         try:
@@ -307,6 +321,7 @@ async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say:
                     or payload.get("error_code") != "project_exists"):
                 raise
             say(reason(exc))
+            conflict_id = project_id_from_display_name(name)
             name_first = True
 
 
@@ -321,7 +336,7 @@ def _selection(answer: str, count: int) -> int | None:
 
 async def pick_project(client: Any, ask: Ask, say: Callable[[str], None]) -> Room | None:
     """Choose among the server's rooms, treating paths as display strings, not local paths."""
-    rows, complete = await detachable_io(open_projects, client)
+    rows, _closed, complete = await detachable_io(open_projects, client)
     if not complete:
         say("The Projects list is incomplete; only the rooms we could read are shown.")
     if not rows:

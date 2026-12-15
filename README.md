@@ -350,7 +350,7 @@ ouroboros schedule add --name nightly-review --cron "0 2 * * *" "Run a maintenan
 ouroboros schedule list
 ```
 
-External workspaces may be ordinary folders or separate Git worktree roots, and may not overlap Ouroboros's own repository or data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it can verify this installation's recorded IPv4 loopback server, including with `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
+External workspaces may be ordinary folders or separate Git worktrees, outside Ouroboros's repository and data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it verifies this installation's recorded IPv4 loopback server. This includes `localhost` at the recorded port, selected via `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. A source `run --start` that just launched a server it cannot verify refuses relative paths before sending the task. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
 
 ##### Talk in a terminal
 
@@ -359,7 +359,7 @@ ouroboros                     # or: ouroboros interactive
 ouroboros interactive --start # start this installation if needed
 ```
 
-The terminal opens the same Main and Project rooms as the app. With no URL set, it uses this installation's recorded local server. `--start` starts the server from source or opens the packaged app if needed. On a verified local connection, it opens the Project for your current folder or offers a choice. Creating a Project lets Ouroboros read and change files there; you can choose its name before creating it. Use `/room` to switch rooms, with `>` and `<` to page through matching Projects.
+The terminal opens the same Main and Project rooms as the app. With no URL set, it uses this installation's recorded local server. `--start` starts the server from source or opens the packaged app if needed. On a verified local connection, it opens the Project for your current folder or offers a choice. If the only match is closed, reopen it in the app to keep its history. Creating a Project lets Ouroboros read and change files there; you can name it first. Use `/room` to switch rooms, with `>` and `<` to page through matches.
 
 For another installation, use `ouroboros --url https://ouroboros.example.com interactive` (or set `OUROBOROS_URL`). Opening a room on another server does not attach your current folder. Use the app or browser if that server requires sign-in. For headless setup, see [First Run Without the Wizard](docs/DEPLOYMENT.md#first-run-without-the-wizard).
 

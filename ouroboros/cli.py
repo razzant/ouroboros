@@ -57,6 +57,8 @@ def _read_http_error(exc: urllib.error.HTTPError, base_url: str) -> str:
 
 
 class OuroborosHTTPClient:
+    started_here = False
+
     def __init__(self, base_url: str = "", timeout: float = 30.0):
         self.base_url = (base_url or _default_base_url()).rstrip("/")
         self.timeout = timeout
@@ -312,10 +314,16 @@ def _run_command(args: argparse.Namespace) -> int:
 
         # Bind and send on the same checked transport. A health answer, launch handle or port hint
         # alone cannot authorize adding the caller's absolute paths to the request.
-        if local := local_owner_client(client.base_url):
+        if local := local_owner_client(client.base_url, allow_localhost=True):
             task_client = local
+            if client.base_url != local.base_url:
+                client = OuroborosHTTPClient(local.base_url)
             workspace = _source_run_path(workspace)
             attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
+        elif getattr(client, "started_here", False) and any(
+                value.strip() and not os.path.isabs(value.strip()) for value in (workspace, *args.attach)):
+            raise CLIError("Could not verify the newly started server for caller-relative paths. Use absolute "
+                           "paths for --workspace and --attach; no task was sent.")
     disabled_tools = []
     for raw in args.disable_tools or []:
         disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
@@ -1108,7 +1116,9 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     if answered:
         print(f"the Ouroboros answering at {client.base_url} is not the one for {own}; starting its own "
               "server (pass --url to use the one answering)", file=sys.stderr, flush=True)
-    return _wait_for_dialogue(client, proc, data_dir=own)
+    client = _wait_for_dialogue(client, proc, data_dir=own)
+    client.started_here = True
+    return client
 
 
 def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:

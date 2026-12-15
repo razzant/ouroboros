@@ -5,7 +5,8 @@ import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from prompt_toolkit.application import create_app_session
@@ -13,7 +14,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from ouroboros import cli, cli_local_http, packaged_cli
-from ouroboros.cli_interactive import _session
+from ouroboros.cli_interactive import Session, _session
 from ouroboros.cli_interactive_wire import Gateway, WireError
 
 HINT = "http://127.0.0.1:8765"
@@ -81,7 +82,7 @@ def fake_launch(monkeypatch, tmp_path, packaged):
     return launch, other
 
 
-@pytest.mark.parametrize("packaged, panic", [(False, True), (True, True), (False, False)],
+@pytest.mark.parametrize("packaged, panic", [(False, "/PaNiC NoW  "), (True, "/panic"), (False, "")],
                          ids=["source-panic", "app-panic", "source-exit"])
 def test_cold_editor_can_panic_or_exit_during_a_blocked_health_exchange(tmp_path, monkeypatch, packaged, panic):
     launch, other = fake_launch(monkeypatch, tmp_path, packaged)
@@ -108,9 +109,9 @@ def test_cold_editor_can_panic_or_exit_during_a_blocked_health_exchange(tmp_path
             await shown("Connecting")
             assert await asyncio.to_thread(probing.wait, 2)
             if panic:
-                send("/panic\r")
+                send(f"{panic}\r")
                 await shown("Panic accepted.")
-                send("/panic\r")
+                send("/panic now\r" if packaged else "/panic\r")
                 await shown("Panic was already attempted")
             send("/exit\r")
             assert await asyncio.wait_for(running, 3) == 0
@@ -123,9 +124,24 @@ def test_cold_editor_can_panic_or_exit_during_a_blocked_health_exchange(tmp_path
         release.set()
         if probing.is_set():
             assert done.wait(2)
-    assert len(attempts) == int(panic)
+    assert len(attempts) == int(bool(panic))
     launch.assert_called_once()
     other.assert_not_called()
+
+
+def test_terminal_near_misses_are_not_panic_commands():
+    async def check():
+        gateway = SimpleNamespace(panic=AsyncMock())
+        with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+            session = Session(gateway, "")
+            # Block lookalikes locally: forwarding them as chat could hit the server's prefix match.
+            for text in ("/panicnow", "/panic later", "/panic now please", "/panic\nnow"):
+                assert session.special(text)
+                assert session.panic_task is None
+            assert not session.special("Explain /panic now")
+            gateway.panic.assert_not_called()
+
+    asyncio.run(check())
 
 
 def test_early_panic_without_an_address_is_not_queued_for_the_future_binding(tmp_path, monkeypatch):

@@ -80,7 +80,7 @@ class Send:
             state = "pending"
         elif earlier and self.state == "pending":  # an older page cannot withdraw the current offer
             return False
-        if address := _address(row):
+        if address := wire.row_address(row):
             self.address = address
         self.state, self.awaiting = state, False
         return True
@@ -180,6 +180,16 @@ def _restore(session: Any, view: Any, item: Send, *, text_only: bool = False) ->
     return True
 
 
+def _send_preview(item: Send) -> str:
+    recipient = one(item.room.title)
+    if item.reply:
+        recipient += f" · Reply to {one(item.reply[1])}"
+    files = [one(file.get("display_name") or file.get("filename") or "file")
+             for file in wire.rows(item.frame.get("attachments"))]
+    preview = " · ".join(filter(None, (clip(item.frame["content"], 60), ", ".join(files))))
+    return f"{recipient} · {preview or 'Message with files'}"
+
+
 async def again(session: Any) -> None:
     view, ws = session.view, session.ws
     if session.panic_task or not view or session.term.ending:
@@ -190,7 +200,7 @@ async def again(session: Any) -> None:
         if item.awaiting:
             continue
         state = item.state
-        preview = clip(item.frame["content"], 60) or "Message with files"
+        preview = _send_preview(item)
         if state in _RETRY:
             choices.append((f"{item.note}: {preview}", (item, state, False)))
         if state in {"draft", "refused"} or (state == "saved" and item.frame["content"].strip()):
@@ -207,7 +217,11 @@ async def again(session: Any) -> None:
         title = "Recover a send or restore a draft?"
     elif any(state == "pending" for _, (_, state, _) in choices):
         title = "Retry with the original address and ID? A saved message dispatches only if still owed."
-    selected = await session.pick(title, choices)
+    label_counts = Counter(label for label, _ in choices)
+    selected = await session.pick(title, [
+        (f"{label} [{item.frame['client_message_id']}]" if label_counts[label] > 1 else label, (item, state, restore))
+        for label, (item, state, restore) in choices
+    ])
     if selected is None or session.view is not view or session.panic_task or session.term.ending:
         return
     item, state, restore = selected
@@ -299,24 +313,11 @@ def transmit(session: Any, view: Any, item: Send) -> None:
     session.term.refresh()
 
 
-def physical_room(row: dict) -> int | None:
-    """History can omit the chat id: its row address still names the physical room."""
-    address = _address(row)
-    named = wire.chat_id(row.get("chat_id"))
-    if isinstance(address, str) and address.startswith("row:"):
-        return wire.chat_id(address[4:].partition("@")[0])
-    return named
-
-
-def _address(row: dict) -> Any:
-    return row.get("row_address") or (row.get("source_row_address") if row.get("origin_projected") else None)
-
-
 def local_echo(row: dict, chat: int, item: Send | None) -> bool:
-    address = _address(row)
+    address = wire.row_address(row)
     return (item is not None and item.state not in {"queued", "draft"} and row.get("role") == "user"
             and not row.get("origin_projected") and not row.get("declared_author")
-            and physical_room(row) in (None, chat) and (not address or not item.address or address == item.address))
+            and wire.physical_room(row) in (None, chat) and (not address or not item.address or address == item.address))
 
 
 _Key = tuple[int, str, str]
@@ -386,15 +387,15 @@ class _OwnerRow:
         if rejected := _rejected_files(receipt):
             self.rejected = rejected
 
-    def lines(self, *, under_row: bool) -> list[str]:
+    def lines(self, *, under_row: bool, reread: bool = False) -> list[str]:
         if self.preview is None:
             return []
         out = []
         prefix = "  " if under_row else f"  For “{self.preview}”: "
-        if self.disposition and self.disposition.line and self.disposition.line != self.shown_line:
+        if self.disposition and self.disposition.line and (reread or self.disposition.line != self.shown_line):
             self.shown_line = self.disposition.line
             out.append(prefix + self.shown_line)
-        if self.rejected and self.rejected != self.shown_rejected:
+        if self.rejected and (reread or self.rejected != self.shown_rejected):
             self.shown_rejected = self.rejected
             out.append(prefix + "Not attached to the task: " + ", ".join(self.rejected))
         return out
@@ -410,12 +411,12 @@ class RoutingReceipts:
         entry = self._rows.get((item.room.chat_id, item.frame["client_message_id"], item.address))
         return (entry.disposition.line if entry and entry.disposition else "") or item.note
 
-    def observe(self, row: dict, *, under_row: bool) -> list[str]:
-        address = _address(row)
-        room = physical_room(row)
+    def observe(self, row: dict, *, under_row: bool, reread: bool = False) -> list[str]:
+        address = wire.row_address(row)
+        room = wire.physical_room(row)
         message = row.get("client_message_id")
         if not (row.get("role") == "user" and room and isinstance(message, str) and message
-                and isinstance(address, str) and address and not row.get("declared_author")):
+                and address and not row.get("declared_author")):
             return []
         entry = self._rows.setdefault((room, message, address), _OwnerRow())
         if entry.preview is None:
@@ -423,7 +424,7 @@ class RoutingReceipts:
         receipt = wire.mapping(row.get("chat_annotation"))
         if receipt and receipt.get("source_row_address", address) == address:
             entry.update(receipt)
-        return entry.lines(under_row=under_row)
+        return entry.lines(under_row=under_row, reread=reread)
 
     def live(self, chat: int, frame: dict) -> list[str]:
         room = wire.chat_id(frame.get("chat_id"))
