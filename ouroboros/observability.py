@@ -974,7 +974,7 @@ def promote_child_task_refs(
         artifacts = rewritten.get("artifacts")
         if isinstance(artifacts, list):
             from ouroboros.headless import _copy_child_artifacts_to_parent
-            from ouroboros.outcomes import artifact_bundle_from_result
+            from ouroboros.workspace_capture_result import rebuild_artifact_bundle
 
             def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
                 path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
@@ -990,8 +990,7 @@ def promote_child_task_refs(
                 iterator = iter(copied)
                 rewritten["artifacts"] = ([next(iterator) if row in selected else row for row in artifacts]
                                           if retry_only else copied)
-                rewritten.pop("artifact_bundle", None)
-                rewritten["artifact_bundle"] = artifact_bundle_from_result(rewritten)
+                rewritten["artifact_bundle"] = rebuild_artifact_bundle(rewritten)
         from ouroboros.source_retention import retention_walk
 
         with retention_walk(parent_root, child_root, state) as walk:

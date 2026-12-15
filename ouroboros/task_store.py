@@ -85,6 +85,24 @@ def result_text_at(root: Any, task_id: str, write_seq: int) -> Optional[str]:
     return row[0] if row else None
 
 
+def manifest_rows_at(root: Any, pins: Dict[str, int]) -> Dict[str, List[Dict[str, Any]]]:
+    """Only the kind, path and digest used in capture selection, at each display view's pinned revision."""
+    from ouroboros.workspace_capture_result import _CAPTURE_FILES
+
+    if not pins:
+        return {}
+    kinds = json.dumps(sorted(_CAPTURE_FILES | {"workspace_capture_history"}))
+    with open_store(root, write=False) as txn:
+        captured = capture(txn.conn, "SELECT t.task_id, '' || (SELECT json_group_array(json_object("
+                           "'kind', json_extract(a.value, '$.kind'), 'path', json_extract(a.value, '$.path'), "
+                           "'sha256', json_extract(a.value, '$.sha256'))) FROM json_each(b.body, '$.artifacts') AS a "
+                           "WHERE CASE WHEN a.type = 'object' THEN json_extract(a.value, '$.kind') END "
+                           "IN (SELECT value FROM json_each(?))) AS manifest FROM json_each(?) AS pin "
+                           "JOIN tasks AS t ON t.task_id = pin.key AND t.write_seq = pin.value "
+                           "JOIN task_bodies AS b ON b.task_id = t.task_id", (kinds, json.dumps(pins)), ("task_id", "manifest"))
+    return {task_id: json.loads(rows) for task_id, rows in captured.tuples()}
+
+
 def signature(root: Any, task_id: str, *, txn: Optional[Txn] = None) -> Optional[Tuple[int, str]]:
     """``(write_seq, updated_at)``: changes on every write; ``None`` for an absent task. The key
     the memos compare that used to compare a result file's stat."""
