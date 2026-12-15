@@ -1080,7 +1080,7 @@ def _review_seat(tmp_path, *, operation_id="", generation_end_at="", restore=Non
 
     write_task_result(tmp_path, "t-root", "running", root_task_id="t-root")
     request = {"prompt": "review this", "instructions": "review", "authPreference": "subscription", "mode": "ask",
-               "access": "readonly", "scope": {"kind": "project", "root": "/tmp/fake-repo"},
+               "access": "readonly", "scope": {"kind": "project", "root": restore["root"] if restore else "/tmp/fake-repo"},
                "harnesses": ["fake-review"], "primaryHarness": "fake-review", "maxSeconds": 30, "model": "fake-small"}
     assert c.record_start_requested(
         tmp_path, run_id="", task_id="t-b", idempotency_key="k-seat", invocation_id="inv-seat", max_seconds=30,
@@ -1151,8 +1151,7 @@ def test_a_review_seat_whose_read_is_refused_sends_nothing_where_its_store_permi
 def test_an_accepted_continuation_is_collected_after_its_window_closed_and_its_checkout_went(
         tmp_path, monkeypatch, fake_route, supported):
     """An explicit continuation's recorded start, its generation window over and its released checkout
-    gone: both bound only a new POST. Read first, its accepted run is collected; without the read the
-    start is refused before any POST, exactly as before."""
+    gone. Lookup collects an accepted run. Without it the closed window bars a new POST before restore."""
     from ouroboros.review_continuation import PREFIX
     from ouroboros.review_execution import ReviewRouteUnavailable
     from tests._review_session_route_shared import _run_session_directly, _terminal_detail
@@ -1167,14 +1166,17 @@ def test_an_accepted_continuation_is_collected_after_its_window_closed_and_its_c
     fake_route.detail = _terminal_detail('{"findings": []}', conformance="passed")
     state = {"pending_invocation_id": "inv-seat"}
     if supported:
-        facts = _run_session_directly(tmp_path, retry_state=state, operation_id=operation)
+        facts = _run_session_directly(tmp_path, root=str(gone), retry_state=state, operation_id=operation)
         assert facts["run_id"] == "run-1" and facts["late_success_accepted"] is True
-        assert not gone.exists(), "a known run needs no checkout put back"
+        assert [key for key, _ in reads] == ["inv-seat"]
     else:
         with pytest.raises(ReviewRouteUnavailable) as refused:
-            _run_session_directly(tmp_path, retry_state=state, operation_id=operation)
-        assert refused.value.code == "review_subject_unavailable"
+            _run_session_directly(tmp_path, root=str(gone), retry_state=state, operation_id=operation)
+        assert refused.value.code == "continuation_window_ended"
+        assert state["pending_invocation_id"] == "inv-seat"
+        assert not any(row.get("definite") for row in _rows(tmp_path, c.START_FAILED, "inv-seat"))
         assert reads == [] and c.invocation_record(tmp_path, "inv-seat")["state"] == "pending"
+    assert not gone.exists(), "neither a known run nor an expired send needs the checkout restored"
     assert [request for gateway in fake_route.instances for request in gateway.start_requests] == []
 
 
