@@ -1382,6 +1382,7 @@ def test_a_plan_turn_restates_its_access_only_beside_what_it_owes():
 def test_the_projected_schedule_schema_types_each_entry_as_the_handler_does(tmp_path, profile):
     from jsonschema import Draft202012Validator
 
+    from ouroboros.delegate_git_range import STAGED_INDEX
     from ouroboros.delegate_readonly_inputs import InputSelectionError, selection_entries
     from ouroboros.openai_chat_custom import project_function_tools_to_openai_custom
     from ouroboros.tools.registry import ToolRegistry
@@ -1404,6 +1405,8 @@ def test_the_projected_schedule_schema_types_each_entry_as_the_handler_does(tmp_
     # An unlisted root fails the wire schema; the handler refuses it per entry (unsupported_root, above).
     assert list(validator.iter_errors({**base, "input_files": [{"path": "a.md", "root": "skill_payload"}]}))
     for good in ([{"path": "a.md"}], [{"root": "task_drive", "path": "a.md"}], [ranged],
+                 [{"git_range": {**ranged["git_range"], "base": STAGED_INDEX}}],
+                 [{"git_range": {**ranged["git_range"], "head": STAGED_INDEX}}],
                  [{"git_range": {**ranged["git_range"], "repository": "", "path": ""}}], []):
         assert not list(validator.iter_errors({**base, "input_files": good})), good
         assert selection_entries(good) is not None
@@ -1496,6 +1499,12 @@ def _expected_range(repo, commits, path=""):
         "git", "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
         "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short",
         commits["base"], commits["head"], "--", *([f":(literal){path}"] if path else [])], cwd=repo)
+
+
+def _git_fixture(repo, *args, data=None):
+    import subprocess
+
+    return subprocess.check_output(["git", *args], cwd=repo, input=data)
 
 
 def _unescape_range(text):
@@ -1644,7 +1653,7 @@ def test_a_range_names_its_commits_by_an_ordinary_message_search_and_refuses_a_n
     from ouroboros.tools import vcs_read
 
     ctx, _engine = _ctx(tmp_path, monkeypatch)
-    commits, _trees = _range_fixture(ctx.repo_dir / "nested")
+    commits, trees = _range_fixture(ctx.repo_dir / "nested")
     looked = []
     capture = vcs_read._capture_read_git
     monkeypatch.setattr(vcs_read, "_capture_read_git", lambda path, args: looked.append(args[-1]) or capture(path, args))
@@ -1660,9 +1669,149 @@ def test_a_range_names_its_commits_by_an_ordinary_message_search_and_refuses_a_n
     looked.clear()
     same = _start(ctx, input_files=[{"git_range": {**spec, "base": spec["head"]}}])  # one spelling: one observation
     assert same["status"] == "started" and looked.count(spec["head"]) == 1, same
-    refused = _start(ctx, input_files=[{"git_range": {**spec, "base": "before", "head": "after^{tree}"}}])
-    assert refused["reason"] == "input_files_unavailable" and refused["definitely_unrun"] is True, refused
-    assert "head='after^{tree}' did not resolve to a commit" in json.dumps(refused)  # the user's selector, not an id
+    for noncommit in ("after^{tree}", trees["head"], "before:archive"):
+        refused = _start(ctx, input_files=[{"git_range": {**spec, "base": "before", "head": noncommit}}])
+        assert refused["reason"] == "input_files_unavailable" and refused["definitely_unrun"] is True, refused
+        assert f"head={noncommit!r} did not resolve to a commit" in json.dumps(refused)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["commit-to-index", "index-to-commit"])
+def test_staged_range_freezes_exact_binary_and_text_from_the_index_without_touching_it(tmp_path, monkeypatch, reverse):
+    import subprocess
+
+    ctx, engine = _ctx(tmp_path, monkeypatch)
+    # A colon exercises Git's quoting of the alternate object directory on POSIX.
+    repo = ctx.repo_dir / ("nested : staged" if os.pathsep == ":" else "nested staged")
+    commits, _ = _range_fixture(repo)
+    _git_fixture(repo, "update-ref", "refs/heads/staged", commits["base"])
+    _git_fixture(repo, "symbolic-ref", "HEAD", "refs/heads/staged")
+    _git_fixture(repo, "read-tree", commits["head"])
+    (repo / "added.txt").write_bytes(b"staged text\n")
+    _git_fixture(repo, "add", "--", "added.txt")
+    (repo / "added.txt").write_bytes(b"unstaged rewrite\n")
+    (repo / "intent.txt").write_bytes(b"intent only\n")
+    _git_fixture(repo, "add", "-N", "--", "intent.txt")
+    (repo / "loose.txt").write_bytes(b"untracked\n")
+    admin = repo / ".git"
+    index, head = ((admin / file).read_bytes() for file in ("index", "HEAD"))
+    lock = admin / "index.lock"
+    lock.write_bytes(b"fixture lock\n")
+    commit_side, staged_side = ("head", "base") if reverse else ("base", "head")
+    spec = {"repository": repo.name, commit_side: "staged", staged_side: "[staged]"}
+    result = _start(ctx, input_files=[{"git_range": spec}])
+    assert result["status"] == "started", result
+    assert (admin / "index").read_bytes() == index and (admin / "HEAD").read_bytes() == head
+    assert lock.read_bytes() == b"fixture lock\n"
+
+    rows = result["input_files"]
+    files = {row["path"]: pathlib.Path(row["local"]) for row in rows}
+    manifest = json.loads(files["range.json"].read_bytes())
+    actual = manifest["trees"][staged_side]
+    assert manifest["commits"] == {commit_side: commits["base"], staged_side: None}
+    assert manifest["kinds"] == {commit_side: "commit", staged_side: "staged_index"}
+    assert all(row["git_range"] == {commit_side: commits["base"], staged_side: actual,
+                                   "path": "", "kinds": manifest["kinds"]} for row in rows)
+    # A unique uncommitted tree was built in scratch, not installed into the source object database.
+    assert subprocess.run(["git", "cat-file", "-e", actual], cwd=repo).returncode != 0
+    lock.unlink()
+    assert _git_fixture(repo, "write-tree").strip().decode() == actual
+    raw = files["range.patch"].read_bytes()
+    assert raw == _expected_range(repo, {commit_side: commits["base"], staged_side: actual})
+    assert b"GIT binary patch" in raw and b"staged text\n" in raw
+    assert b"unstaged rewrite" not in raw and b"untracked" not in raw and b"intent.txt" not in raw
+    assert {"path": "removed", "status": "A" if reverse else "D"} in manifest["changes"]
+    view = manifest["patch"]["text_view"]
+    assert _unescape_range(files[view["name"]].read_text(encoding="utf-8")) == raw
+    assert manifest["patch"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    request, = engine.requests
+    assert f"staged index {actual}" in request["instructions"]
+    assert request["scope"]["root"] == str(ctx.repo_dir)
+
+
+@pytest.mark.parametrize("layout", ["split", "sparse"])
+def test_staged_range_uses_the_linked_worktrees_own_split_or_sparse_index(tmp_path, monkeypatch, layout):
+    ctx, _ = _ctx(tmp_path, monkeypatch)
+    origin, repo = ctx.repo_dir / "origin", ctx.repo_dir / "linked"
+    commits, _ = _range_fixture(origin)
+    _git_fixture(origin, "read-tree", commits["head"])
+    _git_fixture(origin, "worktree", "add", "--detach", str(repo), commits["base"])
+    if layout == "sparse":
+        _git_fixture(repo, "sparse-checkout", "init", "--cone", "--sparse-index")
+        assert not (repo / "archive").exists()
+        assert b"040000 " in _git_fixture(repo, "ls-files", "--stage", "--sparse")
+    (repo / "edit.txt").write_bytes(b"the linked copy only\n")
+    _git_fixture(repo, "add", "--", "edit.txt")
+    if layout == "split":
+        _git_fixture(repo, "config", "core.splitIndex", "true")
+        _git_fixture(repo, "update-index", "--split-index")
+        assert _git_fixture(repo, "rev-parse", "--shared-index-path").strip()
+    index = repo / os.fsdecode(_git_fixture(repo, "rev-parse", "--git-path", "index").rstrip(b"\r\n"))
+    shared = {p: p.read_bytes() for folder in {index.parent, origin / ".git"} for p in folder.glob("sharedindex.*")}
+    before = index.read_bytes(), (origin / ".git" / "index").read_bytes()
+    result = _start(ctx, input_files=[{"git_range": {"repository": "linked", "base": "HEAD", "head": "[staged]"}}])
+    assert result["status"] == "started", result
+    assert (index.read_bytes(), (origin / ".git" / "index").read_bytes()) == before
+    assert {p: p.read_bytes() for folder in {index.parent, origin / ".git"}
+            for p in folder.glob("sharedindex.*")} == shared
+    files = {row["path"]: pathlib.Path(row["local"]) for row in result["input_files"]}
+    manifest = json.loads(files["range.json"].read_bytes())
+    assert manifest["changes"] == [{"status": "A", "path": "edit.txt"}]
+    assert manifest["trees"]["head"] == _git_fixture(repo, "write-tree").strip().decode()
+    assert b"the linked copy only" in files["range.patch"].read_bytes()
+
+
+@pytest.mark.parametrize("fault", ["missing", "corrupt", "unmerged"])
+def test_unavailable_staged_index_refuses_without_retention_or_send(tmp_path, monkeypatch, fault):
+    ctx, engine = _ctx(tmp_path, monkeypatch)
+    repo = ctx.repo_dir / "nested"
+    commits, _trees = _range_fixture(repo)
+    index = repo / ".git" / "index"
+    spec = {"repository": "nested", "base": "before", "head": "[staged]"}
+    if fault == "corrupt":
+        index.write_bytes(b"not an index\n")
+    elif fault == "unmerged":
+        _git_fixture(repo, "read-tree", commits["head"])
+        conflict = "archive/conflicted-fixture.txt"
+        blob = _git_fixture(repo, "hash-object", "-w", "--stdin", data=b"synthetic sibling\n").strip().decode("ascii")
+        _git_fixture(repo, "update-index", "-z", "--index-info", data=f"100644 {blob} 1\t{conflict}\0".encode("ascii"))
+        assert f"{blob} 1\t{conflict}" in _git_fixture(repo, "ls-files", "--unmerged").decode("ascii")
+        ctx.task_contract = {"resource_policy": {"protected_artifacts": [
+            {"id": "sibling", "role": "black_box_reference", "paths": [str(repo / conflict)]}]}}
+        spec["path"] = "readme[1]"  # the whole index is invalid, but this scope cannot name its sibling
+    original = index.read_bytes() if index.exists() else None
+    result = _start(ctx, input_files=[{"git_range": spec}])
+    assert result["reason"] == "input_files_unavailable" and result["definitely_unrun"], result
+    [failure] = result["input_files"]
+    assert failure["status"] == "denied" and not engine.requests
+    if fault == "unmerged":
+        assert "staged write-tree failed" in failure["detail"] and "fully merged" in failure["detail"], failure
+        rendered = json.dumps(result)
+        assert conflict not in rendered and blob not in rendered, result
+    assert not _retained_home(ctx).exists()
+    assert (index.read_bytes() if index.exists() else None) == original
+
+
+def test_two_staged_ends_use_the_same_tree_even_if_the_index_moves_during_selection(tmp_path, monkeypatch):
+    from ouroboros import delegate_git_range
+
+    ctx, _ = _ctx(tmp_path, monkeypatch)
+    repo = ctx.repo_dir / "nested"
+    commits, trees = _range_fixture(repo)
+    _git_fixture(repo, "read-tree", commits["head"])
+    capture = delegate_git_range._staged_tree
+
+    def restage(repo, scratch):
+        result = capture(repo, scratch)
+        _git_fixture(repo, "read-tree", commits["base"])
+        return result
+
+    monkeypatch.setattr(delegate_git_range, "_staged_tree", restage)
+    result = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "[staged]", "head": "[staged]"}}])
+    assert result["status"] == "started", result
+    [patch] = [row for row in result["input_files"] if row["path"] == "range.patch"]
+    assert patch["git_range"] == {"base": trees["head"], "head": trees["head"], "path": "",
+                                  "kinds": {"base": "staged_index", "head": "staged_index"}}
+    assert pathlib.Path(patch["local"]).read_bytes() == b""
 
 
 def test_unattempted_range_products_keep_their_immutable_range_identity(tmp_path, monkeypatch):
@@ -1728,24 +1877,37 @@ def test_a_receiver_cannot_read_a_protected_historic_directory(tmp_path, monkeyp
     assert "RESOURCE_POLICY_BLOCKED" in error.value.results[0]["detail"]
 
 
-def test_retry_of_a_range_reuses_the_frozen_bytes_and_request(tmp_path, monkeypatch):
+@pytest.mark.parametrize("staged", [False, True], ids=["commit-ref", "index"])
+def test_retry_of_a_range_reuses_the_frozen_bytes_and_request(tmp_path, monkeypatch, staged):
     import subprocess
     from ouroboros import claudexor_daemon
 
     ctx, _ = _ctx(tmp_path, monkeypatch)
     repo = ctx.repo_dir / "nested"
     commits, _ = _range_fixture(repo)
+    if staged:
+        _git_fixture(repo, "read-tree", commits["head"])
     engine = Recording(fail_first=True)
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", lambda: engine)
-    lost = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "before", "head": "after"}}])
+    selection = [{"git_range": {"repository": "nested", "base": "before", "head": "[staged]" if staged else "after"}}]
+    lost = _start(ctx, input_files=selection)
     invocation = lost["pending_invocation_id"]
     recorded = custody.invocation_record(ctx.drive_root, invocation)["input_files"]
-    subprocess.run(["git", "update-ref", "refs/heads/after", commits["base"]], cwd=repo, check=True)
+    if staged:
+        _git_fixture(repo, "read-tree", commits["base"])
+    else:
+        subprocess.run(["git", "update-ref", "refs/heads/after", commits["base"]], cwd=repo, check=True)
     retry = _start(ctx, retry_of=invocation, prompt="", subagent_id=None, access=None)
     assert retry["status"] == "started" and retry["idempotent_recovery"]
     assert retry["input_files"] == recorded and engine.requests[0] == engine.requests[1]
     raw = next(pathlib.Path(row["local"]) for row in recorded if row["path"] == "range.patch")
     assert raw.read_bytes() == _expected_range(repo, commits)
+    if staged:
+        fresh = _start(ctx, input_files=selection)
+        assert fresh["status"] == "started", fresh
+        [patch] = [row for row in fresh["input_files"] if row["path"] == "range.patch"]
+        assert patch["git_range"]["head"] != recorded[0]["git_range"]["head"]
+        assert pathlib.Path(patch["local"]).read_bytes() == b""
 
 
 def test_text_view_recovers_carriage_returns_across_chunk_boundaries(tmp_path, monkeypatch):
@@ -1767,28 +1929,31 @@ def test_text_view_recovers_carriage_returns_across_chunk_boundaries(tmp_path, m
 
 
 @pytest.mark.parametrize("root", ["active_workspace", "system_repo"])
+@pytest.mark.parametrize("staged", [False, True], ids=["commit", "index"])
 @pytest.mark.parametrize(("protected", "path"), [("removed", "removed"), ("archive", "")],
                          ids=["exact-file", "whole-range-with-removed-directory"])
-def test_receiver_relative_policy_uses_the_selected_child_folder_too(tmp_path, monkeypatch, root, protected, path):
+def test_receiver_relative_policy_uses_the_selected_child_folder_too(tmp_path, monkeypatch, root, protected, path, staged):
     from ouroboros import delegate_git_range
     from ouroboros.delegate_readonly_inputs import InputSelectionError, schedule_selected_inputs
 
     ctx, _, _ = _scheduler(tmp_path, monkeypatch)
     repo = ctx.repo_dir / "source"
     _range_fixture(repo)
+    if staged:
+        _git_fixture(repo, "read-tree", "after")
     assert not (repo / protected).exists()
 
     write_names = delegate_git_range._write_diff
 
-    def only_names(repo, args, dest):
+    def only_names(repo, args, dest, **options):
         assert args[0] == "--name-status", "policy must settle before producing any patch bytes"
-        write_names(repo, args, dest)
+        write_names(repo, args, dest, **options)
 
     monkeypatch.setattr(delegate_git_range, "_write_diff", only_names)
     policy = {"protected_artifacts": [{"paths": [protected], "deny": ["read_bytes"]}]}
+    spec = {"root": root, "repository": "source", "base": "before", "head": "[staged]" if staged else "after", "path": path}
     with pytest.raises(InputSelectionError) as error:
-        schedule_selected_inputs(ctx, [{"git_range": {"root": root, "repository": "source", "base": "before", "head": "after",
-                                                      "path": path}}], "child", policy, workspace_root=str(repo))
+        schedule_selected_inputs(ctx, [{"git_range": spec}], "child", policy, workspace_root=str(repo))
     assert "operation 'read_bytes'" in error.value.results[0]["detail"]
     assert not _retained_home(ctx).exists()
 
@@ -1972,6 +2137,18 @@ def test_a_fixed_vcs_repository_names_one_physical_scope_in_both_reader_folders(
     with pytest.raises(InputSelectionError):
         schedule_selected_inputs(ctx, [split], "no-comparison", workspace_root=str(ctx.repo_dir))
     assert not (_retained_home(ctx) / "scheduled-no-comparison").exists()
+    # The staged comparison may use a fixed grant for precisely these sources. A grant limited to
+    # unstaged bytes or to another commit cannot stand in for it.
+    _git_fixture(repo, "read-tree", "after")
+    staged = {"git_range": {**entry["git_range"], "head": "[staged]"}}
+    fix(argument("staged", True), argument("base", "before"))
+    allowed = schedule_selected_inputs(ctx, [staged], "staged-comparison", workspace_root=str(ctx.repo_dir))
+    assert all(row["git_range"]["kinds"]["head"] == "staged_index" for row in allowed)
+    for i, fixed in enumerate((argument("staged", False), argument("base", "after"))):
+        fix(fixed)
+        with pytest.raises(InputSelectionError) as restricted:
+            schedule_selected_inputs(ctx, [staged], f"staged-restricted-{i}", workspace_root=str(ctx.repo_dir))
+        assert "PRESENCE_RESOURCE_BLOCKED" in restricted.value.results[0]["detail"]
     fix()
     monkeypatch.setattr(delegate_git_range, "materialize_range", lambda *_a: pytest.fail("range not admitted"))
     with pytest.raises(InputSelectionError) as refused:
@@ -2422,9 +2599,23 @@ def test_every_kind_of_helper_answers_with_the_one_receipt(tmp_path, monkeypatch
                                               input_files=[{"root": "task_drive", "path": "brief.md"}]))
     (tmp_path / "direct").mkdir()
     ctx, _engine = _ctx(tmp_path / "direct", monkeypatch)
-    started = _start(ctx, input_files=_sources(ctx))
+    selection = _sources(ctx)
+    if os.name == "posix":  # a physical repository and literal scope with line separators
+        repo, scope = ctx.repo_dir / "range\nrepository", "scope\nnext\u2028file.txt"
+        commits, _ = _range_fixture(repo)
+        _git_fixture(repo, "read-tree", commits["base"])
+        (repo / scope).write_bytes(b"selected staged text\n")
+        _git_fixture(repo, "add", "--", scope)
+        selection.append({"git_range": {"repository": repo.name, "base": "before", "head": "[staged]", "path": scope}})
+    started = _start(ctx, input_files=selection)
+    assert started["status"] == "started", started
     answers.append(started["note"])
     assert started["note"].startswith("receipt:"), "a durable start has no custody warning ahead of its receipt"
+    if os.name == "posix":
+        [patch] = [row for row in started["input_files"] if row["path"] == "range.patch"]
+        assert patch["source"] == str(repo.resolve()) and patch["git_range"]["path"] == scope
+        assert r"range\nrepository" in started["note"] and r"scope\nnext\u2028file.txt" in started["note"]
+        assert str(repo.resolve()) not in started["note"] and scope not in started["note"]
     assert len(built) == 3, built
     for answer in answers:
         receipt = answer[answer.index("receipt:"):].split("\n")

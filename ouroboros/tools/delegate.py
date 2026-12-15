@@ -100,6 +100,7 @@ from ouroboros.delegate_registration_policy import confirm_registration, minted_
 from ouroboros.delegate_start_claims import PENDING_START_RETRY as _RETRY_HINT, claim_refusal_fields, use_delegate_computer
 from ouroboros.delegate_workspace_hold import start_workspace
 from ouroboros.delegate_documents import NO_DOCUMENTS, attach_selected_documents, attachment_parameters
+from ouroboros.delegate_git_range import STAGED_INDEX
 from ouroboros.delegate_readonly_inputs import NO_INPUTS, input_files_parameter, replayed_lineage, start_inputs
 from ouroboros.helper_receipt import (
     build as build_receipt, recorded_beside, render as render_receipt, service_gap_fact, start_facts)
@@ -1298,13 +1299,13 @@ def get_tools() -> List[ToolEntry]:
             "name": "delegate_start",
             "description": (
                 (
-                    'Start and supervise a configured agent-session; schedule_subagent runs API actors and, on this row, '
-                    'a nanny watching from its own view. Your rounds send your whole view while it runs. Round facts '
-                    'give measured size. Subscription is requested; expired auth, paid routes or fallback may bill. Read '
-                    'terminal cost in delegate_wait (zero, billed, estimated, undisclosed). Time, quota and a worker '
-                    'slot count too. Root/route cannot widen authority; access can only lower native rights. In '
-                    'engine-scoped state a run may not see owner sessions and is no courier to them. Read-only runs only '
-                    'read and answer; input_files can pin a git_range; omit folder options. Git writers never commit; '
+                    'Start and supervise a configured agent-session. schedule_subagent runs API actors or adds a nanny '
+                    'with its own view. Each round sends your whole view (size in round facts). Subscription is requested; '
+                    'expired auth, paid routes or fallback may bill. Read terminal cost in delegate_wait (zero, billed, '
+                    'estimated, undisclosed). Time, quota and a worker slot count. Root/route cannot widen authority; '
+                    'access only lowers native rights. In engine-scoped state a run may not see owner sessions '
+                    'and is no courier to them. Read-only runs only read and answer; omit folder options. '
+                    f'input_files pins a git_range; each end accepts {STAGED_INDEX}. Git writers never commit; '
                     "use a PRIVATE SNAPSHOT unless workspace='in_place' (your write root). Folders: "
                     'directory_strategy=direct (default; edits land there, no full rollback) or copy with scope_paths. '
                     'Inspect delegate_wait.workspace_capture (full manifest and bytes). Only integrate_delegated_patch '
