@@ -1212,12 +1212,14 @@ def test_a_step_whose_end_is_unknown_keeps_its_preparation_and_the_identical_cal
     # ``write-tree`` also reads an existing copy's index; the preparation's own is the one after the add.
     calls = _fault(monkeypatch, step, act)
 
-    def attempt():
+    def attempt(*, repeated=False):
         if caller == "wave":
             with pytest.raises(CheckoutPreparationUnconfirmed) as refusal:
                 _wave(subject)
         else:
-            with pytest.raises(ValueError, match=r"could not be materialized again \(CheckoutPreparationUnconfirmed") as refusal:
+            expected = (r"^the reviewed checkout could not be materialized again: its checkout\.json records a preparation begun at "
+                        if repeated else r"^the reviewed checkout could not be materialized again \(CheckoutPreparationUnconfirmed: ")
+            with pytest.raises(ValueError, match=expected) as refusal:
                 restore_released_subject(subject.data, mapping)
         return str(refusal.value)
     first = attempt()
@@ -1227,7 +1229,7 @@ def test_a_step_whose_end_is_unknown_keeps_its_preparation_and_the_identical_cal
     assert json.loads(marker)["preparing"] is True and checkout in _registered(subject.repo)
     assert "worktree remove" not in calls
     calls.clear()
-    assert "whose end no wave confirmed" in attempt()
+    assert "whose end no wave confirmed" in attempt(repeated=True)
     assert not {"worktree add", "read-tree", "write-tree", "worktree remove"} & set(calls)
     assert _index_sha(checkout) == index and (entry / CHECKOUT_MARKER).read_bytes() == marker
 
