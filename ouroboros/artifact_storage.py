@@ -383,8 +383,54 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -
     return result
 
 
+class _ReservedCopy:
+    """Measure at the write directory and account for this copy's flushed bytes."""
+
+    def __init__(self, directory: pathlib.Path, minimum: int, size: int | None):
+        if not isinstance(size, int) or size < 0:
+            raise ValueError("A reserved helper input copy requires a verified byte count")
+        self.directory = directory.resolve()
+        self.minimum = minimum
+        self.size = size
+        self.remaining = size
+
+    def check(self, phase: str, next_bytes: int = 0) -> None:
+        directory = self.directory
+        try:
+            # New scratch directories will live on their nearest existing ancestor's volume.
+            while phase == "before" and not directory.exists() and directory != directory.parent:
+                directory = directory.parent
+            free = shutil.disk_usage(directory).free
+        except OSError as exc:
+            raise OSError(f"Could not measure free space on the destination volume at {self.directory}: {exc}") from exc
+        missing = self.minimum + max(self.remaining, next_bytes) - free
+        if missing > 0:
+            raise OSError(f"Destination volume at {self.directory} is short by {missing} bytes {phase} "
+                          f"the helper input copy (including its {self.minimum}-byte reserve)")
+
+    def write(self, chunk: bytes) -> None:
+        self.check("during", len(chunk))
+        self.sink.write(chunk)
+        self.sink.flush()
+        self.remaining -= len(chunk)
+
+    def report_enospc(self, temporary: pathlib.Path, cause: OSError) -> None:
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                self.remaining = self.size - temporary.stat().st_size
+        except OSError as exc:
+            raise OSError(f"Destination volume at {self.directory} ran out of space during the helper input copy. "
+                          f"Could not measure the byte shortfall: {exc}") from cause
+        try:
+            self.check("during")
+        except OSError as exc:
+            raise exc from cause
+        raise OSError(f"Destination volume at {self.directory} ran out of space during the helper input copy. "
+                      f"The byte shortfall could not be measured: {cause}") from cause
+
+
 def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
-                       mode: Optional[int] = None, exclusive: bool = False) -> Dict[str, Any]:
+                       mode: Optional[int] = None, exclusive: bool = False, min_free_bytes: int = 0) -> Dict[str, Any]:
     """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
     ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
     (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
@@ -393,19 +439,24 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     source's; a clone keeps only harmless flags and extended attributes (compression included), as
     ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
     ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
-    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one."""
+    neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one.
+    A positive ``min_free_bytes`` streams against the given expected size and checks the destination's
+    free capacity before and during the writes. The samples do not reserve blocks against other writers."""
     source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
     if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
         return stream_artifact_file(source, expected=expected)
     from ouroboros.task_custody import fence_publication  # task_custody imports this module (record_compression)
 
     fence_publication()
+    reserve = _ReservedCopy(destination.parent, min_free_bytes, (expected or {}).get("size")) if min_free_bytes else None
+    if reserve is not None:
+        reserve.check("before")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
     from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
 
     try:
-        if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
+        if (reserve is None and clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
                 and clone_file(source_path, temporary)):
             try:
                 measured = stream_artifact_file(temporary, expected=expected)
@@ -415,7 +466,11 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
                 raise
         else:
             with temporary.open("xb") as sink:
-                measured = stream_artifact_file(source, sink, expected=expected)
+                if reserve is not None:
+                    reserve.sink = sink
+                measured = stream_artifact_file(source, reserve or sink, expected=expected)
+            if reserve is not None:
+                reserve.check("during")  # before copystat can make the temporary read-only on Windows
         if mode is not None:
             os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
         elif source_path is not None:
@@ -423,5 +478,11 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
         if not exclusive or publish_exclusive(temporary, destination):
             temporary.replace(destination)
         return measured
+    except OSError as exc:
+        import errno
+
+        if reserve is not None and exc.errno == errno.ENOSPC:
+            reserve.report_enospc(temporary, exc)
+        raise
     finally:
         temporary.unlink(missing_ok=True)

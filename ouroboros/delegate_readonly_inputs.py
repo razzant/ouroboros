@@ -500,6 +500,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     from ouroboros import task_source_store as tss
     from ouroboros.artifact_storage import temporary_sibling
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
+    from ouroboros.runtime_limits import helper_input_reserve_bytes
 
     def identity(row: Dict[str, Any]) -> Dict[str, Any]:
         """What a row selected: a range product's immutable range included, whether copied or not."""
@@ -535,6 +536,8 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                     if any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
                            for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
+                elif row.get("local") and (reserve := helper_input_reserve_bytes()):
+                    measured = copy_artifact_file(origin, staging, expected=expected, min_free_bytes=reserve)
                 else:
                     measured = copy_artifact_file(origin, staging, expected=expected)
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional

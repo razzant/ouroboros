@@ -479,6 +479,14 @@ A range has one row per product. Prepared is not read. Native `read_file` reads
 and hashes the entire file per page; smaller pages bound delivery, not file I/O.
 
 A folderless session restages and verifies the files inside its scope (`carrier: scope`).
+An installation can set `OUROBOROS_HELPER_INPUT_RESERVE_BYTES` in the host environment
+to keep a minimum number of bytes free on the scratch destination during this second write.
+Unset or `0` keeps the usual copy behavior. With a positive reserve the host streams each
+file and samples free space before copying and during the stream, comparing it with the bytes
+still to write plus the reserve. Low space refuses the start with the destination path and
+byte shortfall in the selected input's error. The failed copy's temporary bytes are removed;
+the verified retained file and earlier completed copies stay. These checks sample capacity,
+which other writers can consume between samples.
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing

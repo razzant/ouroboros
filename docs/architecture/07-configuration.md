@@ -209,6 +209,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_SKILL_LIFECYCLE_TIMEOUT_SEC | 1800 | Skill lifecycle timeout |
 | OUROBOROS_CLAUDEXOR_HARNESS_INSTALL_TIMEOUT_SEC | 300 | Connect wait (expiry leaves install running) |
 | OUROBOROS_CLAUDEXOR_QUOTA_REFRESH_TIMEOUT_SEC | 90 | Quota-refresh POST ceiling (1-90) |
+| OUROBOROS_HELPER_INPUT_RESERVE_BYTES | 0 | Env-only: nonnegative free-space reserve in bytes for the second write of selected helper inputs (DELEGATED_ADMISSION §3b) |
 | OUROBOROS_BUNDLE_DIR | unset | Env-only: bundle root for child Node/ripgrep discovery and autostart |
 | OUROBOROS_GIT | unset | Env-only: absolute path of selected Git (`git_selection.py`) |
 | OUROBOROS_BG_WAKEUP_MIN | 900 | Min `set_next_wakeup` step (s), re-read per alarm |

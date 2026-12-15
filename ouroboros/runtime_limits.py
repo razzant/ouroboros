@@ -9,6 +9,7 @@ falls back to the shipped value instead of disabling a rail.
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 from ouroboros.settings_defaults import (
@@ -18,6 +19,18 @@ from ouroboros.settings_defaults import (
 )
 from ouroboros.settings_integrity import runtime_setting
 from ouroboros.settings_scales import optional_bound_value
+
+
+def helper_input_reserve_bytes() -> int:
+    """Installation reserve for restaging verified helper inputs, in bytes (zero disables it)."""
+    key = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"
+    try:
+        reserve = int(os.environ.get(key, "").strip() or "0")
+        if reserve >= 0:
+            return reserve
+    except ValueError:
+        pass
+    raise ValueError(f"{key} must be a nonnegative integer in bytes")
 
 # Local model-operation status polling; not a provider deadline or quota timer.
 CLAUDEXOR_MODEL_POLL_INTERVAL_SEC = 0.25
