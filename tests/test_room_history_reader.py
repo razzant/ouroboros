@@ -909,14 +909,20 @@ def test_cancelled_inline_history_is_counted_with_the_decoded_kind(tmp_path, rea
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            [row] = drain()["groups"]
+            window = drain()
+            [row] = window["groups"]
             assert (row["mode"], row["status"], row["n"], row["bytes"]) == ("after", "none", 1, 0)
+            assert "read_paths" not in window, "the inline build is still in progress"
         finally:
             release.set()
             if not task.done():
                 await task
 
     asyncio.run(exercise())
+    # asyncio.run joins the default executor, including the abandoned inline build.
+    window = drain()
+    assert window["read_paths"]["server"]["n"] == 1
+    assert "groups" not in window
 
 
 @pytest.mark.parametrize("where, lost", [("pending", False), ("lane", True), (None, False)])

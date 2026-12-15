@@ -783,3 +783,20 @@ deployment connects a destination of its own.
   refuses or cannot be reached is shown there while work and the local logs go on.
   Failures that happen before the extension loads stay in the local logs only,
   as do the launcher's and the Claudexor daemon's.
+- To compare room history activity with sustained server proportional set size
+  (PSS) growth, align the server's PSS samples with UTC `ts` and `window_sec` on
+  `supervisor_load` rows from `logs/supervisor.jsonl`. Inspect
+  `history_reads.read_paths` for `n`, `total_ms` and `max_ms` under `server`
+  and `child`. Server time covers the inline build, including builds that raise.
+  Child time covers admitted dispatch from live-input capture through a complete
+  reply, including HTTP refusals sent by the child. Queue waits before admission,
+  store-handoff refusals before a build, and child attempts without a complete
+  status reply are outside these buckets. Work counts at completion even if its
+  caller left, and includes HEADs that actually build a page. The GET request
+  totals use their own timing and can land in a different window.
+  The existing `room_history_reader_fallback` warning in `logs/server.log`
+  identifies cause changes. Compare rates using the published window length.
+  In a published window from a build with these counters, a missing path means
+  no completions were counted for it. An idle supervisor can defer publication
+  and an open window can be lost on exit. Elapsed time can overlap across reads.
+  A matching rise in server reads and PSS is a correlation to investigate.
