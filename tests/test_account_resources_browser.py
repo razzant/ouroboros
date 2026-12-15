@@ -1624,7 +1624,8 @@ def test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end(m
     # The case is an answer drawn while a part above the list still stands at the box's top edge. A slow frame draws it
     # later, past them: that is the runner's pace, not the page's fault, so the scroll is made again from the top.
     for attempt in range(4):
-        budgets(ui, 3 + attempt, number=1)
+        # The spending list is inside a closed panel. Change a visible bar and watch that paint alone.
+        ui["fixture"]["status"]["quota"][3]["constraints"][0]["used_ratio"] = (61 + attempt) / 100
         store_call(page, "(window.__holdNext = true, s.observe({afterCurrent: true}))", wait=False)
         page.wait_for_function("() => typeof window.__release === 'function'")
         frames = level.evaluate("""box => new Promise(done => {
@@ -1632,7 +1633,7 @@ def test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end(m
             const list = box.querySelector('#harness-accounts-groups').getBoundingClientRect().top - box.getBoundingClientRect().top;
             let drawn = null;
             const seen = new MutationObserver(() => { drawn ??= [frames.length, box.scrollTop]; });
-            seen.observe(box, {childList: true, subtree: true});
+            seen.observe(box.querySelector('[data-provider-bars]'), {childList: true, subtree: true});
             const look = () => {
                 frames.push(box.scrollTop);
                 if (window.__release && box.scrollTop > 0) { window.__release(); window.__release = null; }

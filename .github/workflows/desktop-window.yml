@@ -37,5 +37,6 @@ jobs:
             'tests/test_account_resources_browser.py::test_observe_unchanged_writes[webkit]' \
             'tests/test_account_resources_browser.py::test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place' \
             'tests/test_account_resources_browser.py::test_poll_growing_above_the_view_keeps_the_row_read_while_small_wheels_move_it[webkit]' \
+            'tests/test_account_resources_browser.py::test_poll_drawn_as_the_owners_scroll_leaves_the_top_lets_it_run_to_its_end' \
             'tests/test_quiz_reading_position_browser.py::test_a_box_whose_answer_grows_while_it_closes_opens_unseen_once_read_past' \
             'tests/test_model_family_browser.py::test_mixed_account_answers_keep_an_offer_and_never_claim_absence_everywhere'
