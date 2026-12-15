@@ -2856,3 +2856,41 @@ def test_double_click_on_sign_in_again_starts_one_sign_in(more_ui):
     cancels[0].fulfill(**REFUSED_CANCEL)
     expect(card).to_contain_text("Could not cancel this sign-in")
     assert len(creates) == 1
+
+
+def test_observe_unchanged_writes(more_ui):
+    page, ui = more_ui
+    page.add_init_script("""{
+      const w = window;
+      for (const [obj, prop] of [[Node.prototype,'textContent'], [HTMLElement.prototype,'hidden'],
+                [HTMLButtonElement.prototype,'disabled'], [Element.prototype,'innerHTML']]) {
+        const d = Object.getOwnPropertyDescriptor(obj,prop); if (!d?.set) continue;
+        Object.defineProperty(obj, prop, { ...d, set(value) {
+          if(w.watch34 && this.closest?.('[data-settings-page="accounts/claude"]')) {
+            const name = this.id || this.className;
+            const same = d.get.call(this) === value;
+            w.writes34.add(prop + '/' + name + '/' + same);
+            if(same && (w.watch34.includes(prop) || w.watch34.includes(name))) return;
+          }
+          d.set.call(this,value);
+        }});
+      }
+    }""")
+    level = show_more_page(page, ui)
+    all_parts = ['agents-service-banner','btn-harness-refresh','btn-claudexor-restart',
+                 'harness-accounts-error','harness-model-marks-note']
+    checks = [[], ['textContent'], ['innerHTML'], ['hidden'], ['disabled'], all_parts,
+              ['hidden','disabled','textContent','innerHTML'], *[[n] for n in all_parts],
+              *[[v for v in all_parts if v != n] for n in all_parts], []]
+    for what in checks:
+        level.evaluate("""(b, what) => {
+            window.watch34 = what; window.writes34 = new Set();
+            b.scrollTop = b.scrollHeight - b.clientHeight;
+            window.__settingsWrites.length = 0;
+        }""", what)
+        page.evaluate(SETTLED)
+        store_call(page, "s.observe({afterCurrent: true})")
+        page.evaluate(SETTLED)
+        top, writes, names = level.evaluate("""b => [b.scrollTop,window.__settingsWrites.map(w => w.slice(0,3)),
+            [...window.writes34]]""")
+        print("TRACE34", what, top, writes, names if not what else '', flush=True)
