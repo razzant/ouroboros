@@ -819,11 +819,11 @@ def test_project_census_keeps_the_exact_observed_private_main_question(transport
     gateway.state.update(current_questions_complete=True, current_questions=[native, {
         "task_id": key[0], "quiz_id": key[1], "chat_id": 1, "native": True, "quiz_state": "expired_terminal",
     }], rooms={"53": {"turn": [{"kind": "open_question", "task_id": "project-native", "quiz_id": "q-table"}]}})
-    session = cli.Session(cli.wire.Gateway("http://127.0.0.1:1"), "")
+    with patch.object(cli, "Terminal", _Transcript):
+        session = cli.Session(cli.wire.Gateway("http://127.0.0.1:1"), "")
     session.view = view = cli.RoomView(Room(53, "alpha", "Alpha"))
     session.state, session.ready = gateway.state, True
     session.refresh_state = Mock()
-    session.term = _Transcript()
     if transport == "history":
         row = gateway.row(1, question, task_id=key[0], msg_type="quiz", system_type="quiz", quiz=private)
         session.apply_history(view, {"messages": [row]}, newest=True)
