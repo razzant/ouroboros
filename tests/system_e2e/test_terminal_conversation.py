@@ -24,7 +24,7 @@ import pytest
 
 from devtools.benchmarks.common.server_runner import _api
 from ouroboros.server_process import read_verified_service_binding
-from ouroboros.test_environment import isolated_environment
+from ouroboros.test_environment import isolated_environment, owned_process_temp
 from tests._shared import suite_python
 from tests.system_e2e.harness import (
     LANE_MOCK,
@@ -273,13 +273,41 @@ def _quoted_answer(label, text, answer):
                       + re.escape(text.encode("utf-8")) + rb"\r?\n" + re.escape(answer.encode("utf-8")))
 
 
-def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
+def _start_server(server, process_temp):
+    try:
+        server.start(ready_timeout=300)
+    except (OSError, RuntimeError):
+        # The harness has already stopped the failed process. Keep this keyless
+        # stdio file private; CI prints only known failure markers, never log text.
+        try:
+            with server.stdio_path.open("rb") as log:
+                log.seek(max(0, log.seek(0, os.SEEK_END) - 65536))
+                tail = log.read(65536)
+            markers = [name for text, name in (
+                (b"AF_UNIX path too long", "socket_path"),
+                (b"No supported provider or local routing configured", "no_provider"),
+                (b"The event bus head start failed", "event_bus"),
+                (b"Supervisor initialization failed", "supervisor_init"),
+                (b"ModuleNotFoundError:", "missing_module"),
+            ) if text in tail]
+        except OSError:
+            markers = ["stdio_unavailable"]
+        print(f"S47 server startup failed (TMPDIR bytes={len(os.fsencode(process_temp))}; "
+              f"markers={','.join(markers) or 'unclassified'})", file=sys.stderr)
+        raise
+
+
+def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path, tmp_path_factory):
     require_lane(LANE_MOCK)
     room = tmp_path / "terminal project"
     nested = room / "notes"
     nested.mkdir(parents=True)
     root = tmp_path / "server"
-    env = isolated_environment(root, e2e_clone, source={"PATH": os.environ.get("PATH", os.defpath)})
+    # Only process temp must be short: the supervisor's multiprocessing manager
+    # appends an AF_UNIX socket name that can overflow the case's descriptive path.
+    process_temp = owned_process_temp() or tmp_path_factory.mktemp("s47-tmp")
+    env = isolated_environment(root, e2e_clone, process_temp=process_temp,
+                               source={"PATH": os.environ.get("PATH", os.defpath)})
     env.update(PYTHONPATH=str(e2e_clone), TERM="xterm-256color", LC_ALL="C.UTF-8")
     # Pass neither a URL nor a usable legacy port hint to the client. The server
     # itself still publishes its real endpoint and the verified main binding.
@@ -300,8 +328,9 @@ def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
                                   OUROBOROS_SUBAGENT_WORKTREE_ROOT=str(root / "worktrees"))
         assert_settings_keyless(config)
         write_settings_file(settings, config)
-        server = KeylessIsolatedServer(e2e_clone, data, settings, settings_authoritative_env=True)
-        server.start(ready_timeout=300)
+        server = KeylessIsolatedServer(e2e_clone, data, settings, settings_authoritative_env=True,
+                                       stdio_path=root / "boot.log")
+        _start_server(server, process_temp)
         try:
             oracle = ArtifactOracle(data)
             binding = read_verified_service_binding(data, "main")

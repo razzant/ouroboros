@@ -195,9 +195,10 @@ def test_discard_distinguishes_unsubmitted_and_attempted_sends(state, tmp_path, 
                 assert session.ws.frames[0]["attachments"] == [{"filename": "stored-1.pdf", "mime": "application/pdf",
                                                                 "display_name": file.name}]
                 if state in {"refused", "unknown"}:
-                    session.show(session.view, {"system_type": "initialization_notice", "role": "system", "chat_id": 1,
-                                                "client_message_id": cmid, "text": "This send could not be confirmed.",
-                                                **({"reason_code": "ordinary_room_unconfirmed"} if state == "refused" else {})})
+                    # A submission notice is a live socket frame, not a history row.
+                    session.receive({"type": "chat", "system_type": "initialization_notice", "role": "system", "chat_id": 1,
+                                     "client_message_id": cmid, "content": "This send could not be confirmed.",
+                                     **({"reason_code": "ordinary_room_unconfirmed"} if state == "refused" else {})})
                 else:
                     session.receipt(session.view, cmid, {"ingress_accepted": True, "ingress_pending": state == "pending"},
                                     earlier=False)
