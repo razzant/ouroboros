@@ -96,7 +96,8 @@ def staged_touched_paths(repo_dir: Any, subject: Any = None) -> List[Tuple[str, 
             return pairs
         # The managed subject's name-status rows name rename targets only.
         # Recover their old sides from the same pinned trees, never the live index.
-        diff_refs = [str(getattr(subject, "m0_tree", "") or "HEAD"), str(subject.staged_tree)]
+        diff_refs = [str(getattr(subject, "m0_tree", "") or getattr(subject, "fallback_base", "") or "HEAD"),
+                     str(subject.staged_tree)]
 
     # NUL-terminated names: a display-quoted one (``"prompts/\377.md"``) would match no rule and drop out unnamed.
     # Each name stays as Git spells it: ``prompts/a.md `` is another file than ``prompts/a.md``.
@@ -187,7 +188,7 @@ def scope_required_sources(
     repo_dir: Any,
     touched_paths: Optional[Sequence[Tuple[str, str]]] = None,
     *,
-    staged_tree_sha: str = "",
+    staged_tree_sha: Optional[str] = None,
     subject: Any = None,
     layer: str = "body",
 ) -> List[Dict[str, Any]]:
@@ -203,7 +204,8 @@ def scope_required_sources(
     otherwise it is ``source_unavailable`` with what the folder gave. That is
     one local measurement while the brief is made: a later edit of a live folder
     is not prevented, its read then matches no row. What the tree cannot give as
-    one text is a gap; without a tree the folder is the candidate. A deleted
+    one text is a gap. ``None`` describes an explicitly folder-based inventory;
+    an empty pinned identity names a gap, not permission to read live bytes. A deleted
     required source names its exact baseline preimage, which the brief
     materializes for its reader; a name that may stand for another
     file's (``review_file_pack.unaddressable``) names none. An unavailable source
@@ -281,11 +283,14 @@ def scope_required_sources(
                 "under it")})
             continue
         if disposition == "deleted":
-            base = str(getattr(subject, "m0_tree", "") or "HEAD")
+            base = str(getattr(subject, "m0_tree", "") or getattr(subject, "fallback_base", "") or "HEAD")
             rows.append({**row, "coverage_basis": "preimage_unavailable",
                          "preimage": f"{base}:{path}",
                          "reason": "the candidate tree no longer carries this path; "
                                    "its preimage is not delivered as a readable source"})
+            continue
+        if staged_tree_sha == "":
+            rows.append({**row, "coverage_basis": "source_unavailable", "reason": "the reviewed tree identity is unavailable"})
             continue
         reviewed = held.get(path) if held is not None else None
         try:
@@ -371,11 +376,14 @@ def render_touched_manifest(rows: Sequence[Dict[str, Any]]) -> str:
     )
 
 
-def touched_manifest(repo_dir: Any, touched_paths: Sequence[Tuple[str, str]]) -> List[Dict[str, Any]]:
-    """Every touched path with its disposition and candidate size."""
-    from ouroboros.tools.review_file_pack import UNADDRESSABLE_NAME, unaddressable
+def touched_manifest(repo_dir: Any, touched_paths: Sequence[Tuple[str, str]], *, tree_sha: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Dispositions and blob extents, never sizes of the reader's working files.
+    None selects the staged index; an empty pinned identity is unavailable."""
+    from ouroboros.tools.review_file_pack import UNADDRESSABLE_NAME, read_reviewed_files, unaddressable
 
-    root = pathlib.Path(repo_dir)
+    paths = list(dict.fromkeys(str(path or "") for _status, path in touched_paths or ()
+                               if normalize_repo_path(str(path or "")) not in ("", ".")))
+    held = read_reviewed_files(pathlib.Path(repo_dir), tree_sha or "", paths, size_only=True) if paths and tree_sha != "" else {}
     rows: List[Dict[str, Any]] = []
     seen: set = set()
     for status, raw_path in touched_paths or ():
@@ -384,10 +392,9 @@ def touched_manifest(repo_dir: Any, touched_paths: Sequence[Tuple[str, str]]) ->
             continue
         seen.add(path)
         disposition = _STATUS_DISPOSITIONS.get(str(status or "M")[:1].upper(), "modified")
-        try:
-            extent = UNADDRESSABLE_NAME if unaddressable(path) else f"{(root / path).stat().st_size:,} bytes"
-        except OSError:
-            extent = "not in the candidate tree"
+        entry = held.get(path)
+        extent = (UNADDRESSABLE_NAME if unaddressable(path) else "candidate tree unavailable" if tree_sha == ""
+                  else "not in the candidate tree" if entry is None else entry.gap or f"{entry.size:,} bytes")
         rows.append({"path": path, "disposition": disposition, "extent": extent})
     return sorted(rows, key=lambda row: row["path"])
 

@@ -66,7 +66,7 @@ def test_commit_resume_cannot_repeat_an_effect_or_change_intent(tmp_path, monkey
     if fault == "none":
         assert prepare_commit_collection(ctx, ref, **kwargs).attempt == row.attempt
         assert ctx._review_resume_pending and getattr(ctx, "_current_review_attempt_number", None) is None
-        refusal, _ = review_collection.bind_commit_collection(ctx, staged, "")
+        refusal, _ = review_collection.bind_commit_collection(ctx, {"ok": True, "fingerprint": staged}, "")
         assert refusal is None
         assert ctx._review_resume_pending and ctx._current_review_attempt_number == row.attempt
     elif fault == "changed":

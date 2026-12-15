@@ -633,10 +633,10 @@ def test_review_successor_preparation_protects_the_recorded_project(fake_route, 
     monkeypatch.setattr(delegate_custody, "record_start_requested", inspect)
     if refused:
         with pytest.raises(OSError, match="request was not written"):
-            review_continuation._start_requested(tmp_path, TASK, "seat", decision)
+            review_continuation._start_requested(tmp_path, TASK, "seat", decision, record={}, closes=None)
         assert not delegate_custody.invocation_record(tmp_path, "inv-new")
     else:
-        assert review_continuation._start_requested(tmp_path, TASK, "seat", decision)
+        assert review_continuation._start_requested(tmp_path, TASK, "seat", decision, record={}, closes=None)
         assert delegate_custody.invocation_record(tmp_path, "inv-new")["project_id"] == "proj-1"
     assert seen == [True] and not fake_route.instances[-1].registrations and not fake_route.instances[-1].start_requests
     with usage.project_retirement_lock(tmp_path, "proj-1"):

@@ -660,20 +660,24 @@ def goal_forms(goal: str, scope: str, commit_message: str, owner_words: str, exh
 
 def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, frozen: Any = None) -> str:
     """The diff pulse a review brief carries: ``review.diff_pulse`` over the reading root's
-    index, which holds the subject. Only the body has a contribution base to grow from, and
+    index. Only the body has a contribution base to grow from, and
     a managed resolution is reviewed as its declared delta rather than as that growth, so
     neither another root's subject nor a managed one carries a pulse. A ``frozen`` subject
     read in its isolated checkout that is not the gate's own (a ``base..head`` range, an index
     or worktree against its parent) is measured from its own parent, so owners, touched flags
     and removed prose speak of the diff its reviewers read; the gate's subject keeps the
     contribution base for its totals, as the commit gate's pulse does, and reads those three
-    against HEAD (``review.diff_pulse``)."""
+    against HEAD. On a live root those reads are not bound to the frozen subject."""
     if layer != "body" or managed is not None:
         return ""
     from ouroboros.review import diff_pulse
 
     own = frozen is not None and getattr(frozen, "checkout", "") and not frozen.is_system_index
-    return diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
+    pulse = diff_pulse(Path(review_root), staged=True, subject_parent=frozen.parent_sha if own else "")
+    if pulse and getattr(frozen, "is_system_index", False) and not frozen.checkout:
+        return ("Live checkout size measurement (context only): this section reads the index and HEAD, "
+                "which may differ from the pinned review subject or change during measurement.\n\n" + pulse)
+    return pulse
 
 
 def intent_material() -> list:

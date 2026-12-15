@@ -85,10 +85,12 @@ def _commit_attempt_from_dict(d: Dict[str, Any]) -> CommitAttemptRecord:
                             if isinstance(d.get("author_disposition"), dict) else {}),
         review_input=dict(d.get("review_input") or {}),
         adviser_selectors=[str(x) for x in (d.get("adviser_selectors") or [])],
+        review_selection=dict(selection) if isinstance(selection := d.get("review_selection"), dict) else {},
         paid=bool(d.get("paid", False)),
         staging_handback_consumed=bool(d.get("staging_handback_consumed", False)),
         review_owner_pid=_coerce_int(d.get("review_owner_pid", 0)),
         raw_stripped=bool(d.get("raw_stripped", False)),
+        compacted_non_send_sha256=proof if isinstance(proof := d.get("compacted_non_send_sha256"), str) else "",
     )
 
 
@@ -251,6 +253,8 @@ def _project_saved_evidence(attempts: Any) -> None:
     for attempt in attempts if isinstance(attempts, list) else ():
         if not isinstance(attempt, dict):
             continue
+        if attempt.get("compacted_non_send_sha256") == "":
+            attempt.pop("compacted_non_send_sha256")
         for key, project in (("triad_raw_results", _project_roster), ("scope_raw_result", _project_scope)):
             projected = project(attempt.get(key))
             if projected is not attempt.get(key):

@@ -27,9 +27,10 @@ write, the attempts that custody still holds whose seats are proven closed (#271
 of an old writer is released by its own proof, never by age. Its owner is the task its ``checkout.json`` names;
 a checkout made before the marker is owned only through a recorded round of that state, and goes
 only once older than the retention period. Targeted ``git worktree remove`` retires only this
-checkout's registration. One whose marker still says ``preparing`` and that has no ``.git`` stays whatever
-its task (``preparation_unconfirmed``): Git shows nothing that could prove its writer ended. A rejoin rebuilds
-a retired checkout at its frozen tree. Before every POST of a read-only
+checkout's registration. Unknown writers stay held even if their paths vanish. For a stamped local macOS writer,
+retirement can prove its end on another boot of the same host (PERSISTENCE); partial copies stay unreadable and
+retire only their original registration. A rejoin rebuilds a retired checkout at its frozen tree.
+Before every POST of a read-only
 seat's explicit continuation (``review_subject.restore_released_subject``) its checkout is put back under the
 custody locks of its marker's task and the deciding task, the locks this removal takes (``owner_keep.gate``), with a
 marker naming the deciding task (a live Continue successor holds it as ``task_live``); a removal re-reads the
@@ -49,6 +50,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from ouroboros.owner_keep import OWNER_KEEP, gate, is_kept
+from ouroboros.tools.review_checkout import _checkout_marker
 from ouroboros.review_checking import (
     VIEWS_LOCK_NAME,
     _RECEIPTED,
@@ -215,27 +217,31 @@ def _review_rounds(data_root: Any, *, repair: bool = False) -> tuple:
 def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, sources: set,
                    live: Callable[[str], Optional[bool]], cutoff: float) -> str:
     """Why the isolated checkout ENTRY stays, or ``""`` when no review can still read it."""
+    from ouroboros import work_domain
     from ouroboros.review_operation import task_has_live_review_operation
     from ouroboros.store import StoreBusy
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
-    from ouroboros.tools.review_subject import CHECKOUT_MARKER
+    from ouroboros.tools.review_checkout import (
+        _linked_checkout,
+        _retirement_marker,
+        _settled_preparation_repo,
+        _writer_unconfirmed,
+        checkout_path,
+    )
 
     active, owners = rounds
     try:
-        marker = json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        marker = None  # made before the marker: owned only through a recorded round, and only past the wait
+        marker = _retirement_marker(entry, _checkout_marker(entry))
     except (OSError, ValueError):
         return "marker_unreadable"
-    if marker is not None and (not isinstance(marker, dict) or marker.get("schema_version") != 1):
-        return "marker_unreadable"
     task_id = str(marker.get("task_id") or "") if marker is not None else owners.get(entry.name, "")
-    repo = unindexed(entry, "repo").resolve(strict=False)
-    if marker is not None and marker.get("preparing") and not (repo / ".git").is_file():
-        return "preparation_unconfirmed"  # its writer may still run, and no .git lets Git show or end it (#2602)
-    if marker is not None and marker.get("materializing"):
-        return "preparation_unconfirmed"  # add/reset may still write even though .git and an unlocked registration exist
+    name = marker and marker.get("removal_checkout" if marker.get("removal_ended") else "writer_checkout")
+    repo = work_domain.settle(entry / name if name in ("repo", "repo.noindex") else checkout_path(entry))
+    if _writer_unconfirmed(marker) or (
+            marker and marker.get("preparing") and not marker.get("removal_ended") and not _linked_checkout(repo)
+            and not _settled_preparation_repo(marker, repo, task_id)):
+        return "preparation_unconfirmed"
     if not task_id:
         return "owner_unknown"
     if is_kept(data_root, task_id):
@@ -273,78 +279,58 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
     return ""
 
 
-def _checkout_registration_gone(repo: pathlib.Path) -> bool:
-    """A deleted subject leaves a Git pointer to an absent registration; unreadable is not absent."""
-    from ouroboros.worktree_removal import worktree_gitdir
-
-    try:
-        pointer = worktree_gitdir(repo)
-    except (OSError, ValueError):
-        return False
-    try:
-        pointer.stat()
-    except FileNotFoundError:
-        return True
-    return False
-
-
-def _marker_text(entry: pathlib.Path) -> Optional[str]:
-    from ouroboros.tools.review_subject import CHECKOUT_MARKER
-
-    try:
-        return (entry / CHECKOUT_MARKER).read_text(encoding="utf-8")
-    except OSError:
-        return None
-
-
-def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judged: Optional[str]) -> str:
+def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judged: Optional[dict]) -> str:
     """The removal under the keep gate of the checkout's task, read as ``_checkout_hold`` reads it. ``judged``: the
     marker as the hold judged it; one rewritten since (a released read-only checkout put back for its continuation
     under the same gate, ``review_subject.restore_released_subject``) is a new checkout, kept for the next pass."""
-    current = _marker_text(entry)
-    try:
-        task_id = str(json.loads(current or "").get("task_id") or "")
-    except (ValueError, AttributeError):
-        task_id = rounds[1].get(entry.name, "")
+    task_id = str(judged.get("task_id") or "") if judged is not None else rounds[1].get(entry.name, "")
     with gate(data_root, task_id, timeout_sec=0) as why:
-        if not why and _marker_text(entry) != judged:
+        if not why and _checkout_marker(entry) != judged:
             why = "rebuilt_since_judged"
-        return f"{entry.name}: {why}" if why else _remove_checkout(entry)
+        return f"{entry.name}: {why}" if why else _remove_checkout(entry, task_id=task_id)
 
 
-def _remove_checkout(entry: pathlib.Path) -> str:
-    """Remove this checkout after Git unregisters it or its registration is already gone. One with no ``.git`` whose
-    marker does not say its preparation ended stays: Git shows nothing that could prove its writer ended."""
-    from ouroboros.subagent_worktrees import _force_rmtree
-    from ouroboros.tools.review_subject import _git_bytes, _git_run, _materialization_left, _preparation_left
-    from ouroboros.worktree_removal import remove_worktree_registration
+def _remove_checkout(entry: pathlib.Path, *, task_id: str = "") -> str:
+    """Retry known removals through their recorded Git directory; an unreadable registration never falls back."""
+    from ouroboros import work_domain
+    from ouroboros.tools.review_checkout import (
+        _detached_finished, _discard_checkout, _git_bytes, _linked_checkout, _preparation_left, _presence,
+        _recorded_common, _release_empty_token, _writer_unconfirmed, checkout_path,
+    )
 
-    if left := _materialization_left(entry):
-        return f"{entry.name}: {left}"
-    repo, common = unindexed(entry, "repo"), None
-    gitfile = repo / ".git"
-    if os.path.lexists(gitfile):
-        if gitfile.is_symlink() or not gitfile.is_file():
-            return f"{entry.name}: Git link is not a regular file"
+    repo = checkout_path(entry)
+    marker = _checkout_marker(entry) or {}
+    if _writer_unconfirmed(marker):
+        why = _discard_checkout("", entry, repo, task_id=task_id, retired=True)
+        return f"{entry.name}: {why}" if why else ""
+    if marker.get("removal_ended") or "writer_common" in marker and (marker.get("preparing") or not _linked_checkout(repo)):
+        common = _recorded_common(marker, repo)
+        if not common:
+            return f"{entry.name}: the recorded Git directory is unrecorded or no longer matches"
+    elif _linked_checkout(repo):
         rc, out, err = _git_bytes(repo, ["rev-parse", "--git-common-dir"])
         text = os.fsdecode(out).removesuffix("\r\n" if os.name == "nt" and out.endswith(b"\r\n") else "\n")
-        common = (repo / text).resolve(strict=False) if rc == 0 and text else None
-        if common is None or not common.is_dir():
-            if not _checkout_registration_gone(repo):
-                return f"{entry.name}: Git common directory unavailable: {err.strip()}"
-        else:
-            def git(args, _timeout):
-                result = _git_run(common, ["--git-dir", str(common), *args])
-                return result.returncode, os.fsdecode(result.stdout or b""), os.fsdecode(result.stderr or b"")
-
-            if why := remove_worktree_registration(common, repo, git=git, override_initializing=not _preparation_left(entry)):
-                return f"{entry.name}: Git worktree removal failed: {why}"
-    elif left := _preparation_left(entry):
-        return f"{entry.name}: no .git, and {left}"
-    _force_rmtree(entry)
-    if entry.exists() or entry.is_symlink():
-        return f"{entry.name}: the checkout survived its removal"
-    return ""
+        if rc or not text:
+            why = (_discard_checkout("", entry, repo, task_id=task_id, retired=True)
+                   if _detached_finished(repo, marker, None) else f"Git common directory unavailable: {err.strip()}")
+            return f"{entry.name}: {why}" if why else ""
+        if work_domain.is_work(repo) != work_domain.is_work(repo / text):
+            return f"{entry.name}: Git common directory unavailable: {err.strip()}"
+        common = str(work_domain.settle(repo / text))
+        if marker.get("writer_common") and _recorded_common(marker, repo) != common:
+            return f"{entry.name}: the checkout's Git directory changed"
+    else:
+        if left := _preparation_left(entry):
+            return f"{entry.name}: no .git, and {left}"
+        if any(_presence(entry / leaf) != "absent" for leaf in ("repo", "repo.noindex")):
+            return f"{entry.name}: cannot prove Git ownership of the checkout files"
+        try:
+            _release_empty_token(entry)
+        except (OSError, ValueError) as exc:
+            return f"{entry.name}: the checkout token could not be removed: {exc}"
+        return ""
+    why = _discard_checkout(common, entry, repo, task_id=task_id, git_dir=common, retired=True)
+    return f"{entry.name}: {why}" if why else ""
 
 
 def _retire_checkouts(data_root: Any, entries: list, live: Callable[[], Any], cutoff: float, sources: set,
@@ -361,7 +347,12 @@ def _retire_checkouts(data_root: Any, entries: list, live: Callable[[], Any], cu
             report["partial"] = True  # the checkouts not judged keep the row's holds
             return
         try:
-            judged = _marker_text(entry)  # what the hold reads; a marker rewritten before removal keeps it
+            try:
+                judged = _checkout_marker(entry)  # rechecked under Keep
+            except (OSError, ValueError):
+                holds.note("marker_unreadable", entry.name)
+                report["checkouts_kept"] += 1
+                continue
             hold = _checkout_hold(data_root, entry, rounds=rounds, sources=sources,
                                   live=lambda task: task in live(), cutoff=cutoff)
             error = "" if hold else _remove_unless_kept(data_root, entry, rounds, judged)
@@ -501,12 +492,20 @@ def retire_orphan_checkouts(data_root: Any, chosen: list, live: Callable[[str], 
         return {entry: "busy" for entry in chosen}
     try:
         causes: dict = {}
-        judged = {entry: _marker_text(entry) for entry in chosen}  # before the judgment the removal re-checks
+        judged = {}
+        for entry in chosen:  # before the judgment the removal re-checks
+            try:
+                judged[entry] = _checkout_marker(entry)
+            except (OSError, ValueError):
+                pass
         verdicts, outcome = dict(orphan_review_checkouts(data_root, live, causes=causes)), {}
         rounds: Optional[tuple] = None
         for entry in chosen:
             if stop():
                 break
+            if entry not in judged:
+                outcome[entry] = "marker_unreadable"
+                continue
             verdict = verdicts.get(entry, "other")
             if verdict == "offer" and rounds is None:
                 try:  # once, for a checkout with no marker; unknown custody keeps every checkout, as the listing does
