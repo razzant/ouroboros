@@ -39,13 +39,13 @@ ALLOWED: Dict[Site, str] = {
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "store.read"):
         "manual Resume rereads the addressed task, stop, lineage and durable pause under Q before granting",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "store.write"):
-        "manual Resume records the exact grant before the installed queue snapshot; the same hold projects it",
+        "manual Resume's pause CAS records the exact grant before the installed snapshot; its card projects after Q",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "open"):
-        "manual Resume reads its source, fresh budget and controls, writes the queue documents and journals the grant",
+        "manual Resume reads its source, fresh budget and controls and writes the queue documents",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.mkdir"):
-        "manual Resume's synchronous publication and journal open their state and log directories",
+        "manual Resume's synchronous publication prepares its state directory",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.remove"):
-        "manual Resume removes the prior alive stamp and releases its file-append lock",
+        "manual Resume removes the prior alive stamp before replacing the snapshot",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename"):
         "manual Resume publishes queue companion documents and the next alive stamp",
     ("supervisor/queue_transitions.py in _resume_budget_paused_task", "os.rename:queue_snapshot.json"):
@@ -64,31 +64,14 @@ ALLOWED: Dict[Site, str] = {
     ("supervisor/queue.py in enqueue_with_admission_receipt", "store.write"):
         "a host admission's scheduled receipt (task_admission._host_receipt), one short store transaction under the hold "
         "that finds its row still queued; a durable admission's queue barrier, and a restart list's wait for it, run "
-        "between its two holds, outside Q (#2799). Residual this drive does not reach: the receipt is the row's whole "
-        "first card (project_id too), so for a row bound to a Project room that reads closed the same write reopens it "
-        "(task_results.write_task_result: a lock-free registry snapshot read, then update_project(closed=None), which "
-        "waits up to 4 s for the registry writer lock), as the API admission's receipt under Q already does",
+        "between its two holds, outside Q (#2799). Project receipts carry the closure seen by the existing "
+        "admission guard; their reopen writes off Q",
     ("supervisor/queue.py in enqueue_with_admission_receipt", "store.read"):
         "that receipt's readback when its write did not land or must not (unsaved, missed by a restart's list): one "
         "short read of that one card under the hold that decides its row, never a scan of other rows (#2799)",
     ("supervisor/task_admission.py in reserve_task_admission", "store.read"):
         "the reservation reads the task's stored record under its own hold (task_admission.py: not this item's file; "
         "the hunk that moves the read before the hold is in the journal)",
-    # Known debt: placement holds Q across the whole conversion (``project_placement.move_task_to_project``: the
-    # binding and the queue row's lease are one decision); moving its durable work out of Q is invariant 24's own debt.
-    ("ouroboros/project_placement.py in move_task_to_project", "store.read"):
-        "the work's own binding read (store_bindings.task_row) that decides whether this move adopts its room",
-    ("ouroboros/project_placement.py in move_task_to_project", "store.write"):
-        "the bind itself: one short row transaction under the registry writer lock (the whole-file rewrite is gone)",
-    ("ouroboros/project_placement.py in move_task_to_project", "open"):
-        "the room's registration and activity stamp: the settings read for its cognition and the registry's lock "
-        "and atomic write (create_project, touch_project)",
-    ("ouroboros/project_placement.py in move_task_to_project", "os.mkdir"):
-        "the registry's state folder and writer gate, on a root's first Project",
-    ("ouroboros/project_placement.py in move_task_to_project", "os.remove"):
-        "the registry's atomic write cleaning its temporary file",
-    ("ouroboros/project_placement.py in move_task_to_project", "os.rename"):
-        "the registry's atomic write publishing the new registry",
     # Drive settlement keeps its final ownership decision and rename under Q. Preparing trash, reading the
     # file-backed SQLite census and draining the pool happen before Q; timings distinguish preparation from the hold.
     ("supervisor/queue_transitions.py in task_settlement_interlock", "open"):
@@ -129,6 +112,7 @@ _STORE_SEAMS = (("ouroboros.task_results", "read_document", "store.read"),
                 ("ouroboros.task_results", "list_documents", "store.read"),
                 ("ouroboros.task_store", "documents_by_ids", "store.read"),
                 ("ouroboros.task_results", "patch_document", "store.write"),
+                ("ouroboros.task_store", "patch_document", "store.write"),  # direct writers, e.g. the pause CAS
                 ("ouroboros.store_bindings", "_current", "store.read:bindings_projection"),
                 ("ouroboros.store_bindings", "task_row", "store.read"),
                 ("ouroboros.store_bindings", "bind", "store.write"))
@@ -335,7 +319,7 @@ def _drive_api_task(tmp_path, monkeypatch) -> None:
 
 
 def _drive_conversion(tmp_path, monkeypatch) -> None:
-    """The owner's move of a queued work into a Project: placement binds under Q (``move_task_to_project``)."""
+    """The owner's move of a queued work into a Project: placement binds off Q (``move_task_to_project``)."""
     from ouroboros.project_placement import move_task_to_project, placement_basis
     from supervisor import workers
 
@@ -350,6 +334,182 @@ def _drive_conversion(tmp_path, monkeypatch) -> None:
 
 def _drive_tick() -> None:
     assert queue_publication.publish_queue_changes() in (True, None)
+
+
+@pytest.mark.parametrize("door", ["button", "mind_event"])
+def test_placement_and_neighbour_reopen_do_not_convoy_the_queue(lane, tmp_path, monkeypatch, door):
+    """Pause a real placement inside the registry writer, then drive a closed neighbour's real API receipt."""
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from ouroboros import projects_registry as registry
+    from ouroboros.gateway.projects import api_project_from_task
+    from ouroboros.gateway.tasks import _enqueue_api_task_durably
+    from ouroboros.task_results import load_task_result, write_task_result
+    from supervisor import events, workers, workspace_preparation
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    alpha = registry.create_project(data, "alpha")
+    beta = registry.create_project(data, "beta")
+    registry.update_project(data, "alpha", closed={"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "A"})
+    registry.update_project(data, "beta", closed={"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "B"})
+    write_task_result(data, "mover", "scheduled", chat_id=1, title="Mover")
+    queue.PENDING.append({"id": "mover", "type": "task", "chat_id": 1, "text": "audit", "metadata": {}})
+    assert queue.reserve_task_admission("neighbour", "request", drive_root=data)["status"] == "reserved"
+    task = {"id": "neighbour", "type": "task", "chat_id": beta["chat_id"], "project_id": "beta", "text": "audit",
+            "_admission_token": "request", "_project_admission": registry.project_admission_view(data, "beta"),
+            "metadata": {}}
+    fields = {"chat_id": beta["chat_id"], "project_id": "beta", "metadata": {}, "result": "accepted",
+              "api_admission": {"token": "request", "status": "accepted"}}
+    entered, unblock, reopen, activity = (threading.Event() for _ in range(4))
+    real_save, real_update = registry._save, registry.update_project
+
+    def save(root, document, *, cell=None):
+        if cell is not None and cell[1] == "last_active_at" and document["projects"][cell[0]]["id"] == "alpha":
+            activity.set()
+            assert not queue._queue_lock._is_owned()
+            entered.set()
+            assert unblock.wait(8), "the test did not release the simulated writer"
+        return real_save(root, document, cell=cell)
+
+    def update(root, pid, **kwargs):
+        if pid == "beta" and "closed" in kwargs:
+            reopen.set()
+            assert not queue._queue_lock._is_owned()
+        return real_update(root, pid, **kwargs)
+
+    monkeypatch.setattr(registry, "_save", save)
+    monkeypatch.setattr(registry, "update_project", update)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _: None))
+    generation = workspace_preparation.PreparationGeneration()
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: generation)
+    ctx = SimpleNamespace(DRIVE_ROOT=data, RUNNING=workers.RUNNING, PENDING=workers.PENDING, append_jsonl=lambda *_: None)
+
+    async def body():
+        return {"task_id": "mover", "project_id": "alpha", "name": "Mover"}
+
+    def move():
+        if door == "button":
+            request = SimpleNamespace(json=body, app=SimpleNamespace(state=SimpleNamespace(drive_root=data)))
+            return asyncio.run(api_project_from_task(request))
+        events.dispatch_event({"type": "ensure_project_scope", "task_id": "mover", "project_id": "alpha"}, ctx)
+        return None
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        a = threads.submit(move)
+        try:
+            assert entered.wait(3), "placement must reach the real registry writer"
+            if door == "mind_event":
+                assert a.result(1) is None, "worker event drain returned while Project I/O is outstanding"
+            b = threads.submit(_enqueue_api_task_durably, task, drive_root=data, task_id="neighbour",
+                               admission_token="request", result_fields=fields)
+            assert reopen.wait(2), "neighbour committed its receipt and reached its reopen"
+            assert not b.done(), "the registry writer, not the queue, still holds the neighbour's reopen"
+            assert queue._queue_lock.acquire(blocking=False), "independent queue work must be able to take Q"
+            try:
+                assert any(row["id"] == "neighbour" for row in queue.PENDING)
+            finally:
+                queue._queue_lock.release()
+            assert load_task_result(data, "neighbour")["api_admission"] == fields["api_admission"]
+        finally:
+            unblock.set()
+        assert not b.result(5).get("_admission_uncertain")
+        output = a.result(5)
+        if door == "button":
+            assert output.status_code == 200, output.body
+        assert generation.wait_idle(5)
+    assert activity.is_set(), "the real binding's activity stamp was attempted under the writer lock"
+    assert registry.project_binding_for_task(data, "mover")["project_id"] == alpha["id"]
+    assert "closed" not in registry.get_project(data, "beta")
+
+
+@pytest.mark.parametrize("new_closure", [False, True])
+def test_api_admission_reopens_only_the_closure_seen_before_its_receipt(lane, tmp_path, monkeypatch, new_closure):
+    from ouroboros import projects_registry as registry, task_store
+    from ouroboros.gateway import tasks
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    room = registry.create_project(data, "room")
+    closed = {"at": "2026-01-01T00:00:00Z", "by": "owner", "note": "Finished"}
+    registry.update_project(data, "room", closed=closed)
+    assert queue.reserve_task_admission("admission", "token", drive_root=data)["status"] == "reserved"
+    task = {"id": "admission", "type": "task", "chat_id": room["chat_id"], "project_id": "room", "text": "new work",
+            "_admission_token": "token", "_project_admission": registry.project_admission_view(data, "room")}
+    fields = {"project_id": "room", "chat_id": room["chat_id"], "api_admission": {"token": "token", "status": "accepted"}}
+    real_write = task_store.prepared_write
+
+    def write(*args, **kwargs):
+        stored = real_write(*args, **kwargs)
+        if new_closure and stored.get("api_admission") == fields["api_admission"]:
+            # After the actual commit, before write_task_result can inspect a display snapshot.
+            registry.update_project(data, "room", closed=None)
+            registry.update_project(data, "room", closed=closed)  # identical fields, a new closure epoch
+        return stored
+
+    monkeypatch.setattr(task_store, "prepared_write", write)
+    assert not tasks._enqueue_api_task_durably(task, drive_root=data, task_id="admission",
+                                                admission_token="token", result_fields=fields).get("_admission_uncertain")
+    current = registry.get_project(data, "room", strict=True)
+    assert current.get("closed") == (closed if new_closure else None)
+    assert current.get("closures") == (2 if new_closure else 1)
+
+
+@pytest.mark.parametrize(("mirror_first", "new_closure"), [(True, True), (False, False), (False, True)],
+                         ids=["running-new-close", "marked-same-close", "marked-new-close"])
+def test_api_receipt_in_the_dispatch_mark_window_reopens_only_its_captured_closure(
+        tmp_path, monkeypatch, mirror_first, new_closure):
+    from ouroboros import projects_registry as registry, task_results
+    from ouroboros.gateway.tasks import _enqueue_api_task_durably
+    from supervisor import task_admission, worker_assignment
+    from tests.test_project_closure import CLOSED
+
+    data = tmp_path / "data"
+    _own_queue(data, monkeypatch)
+    room = registry.create_project(data, "room")
+    registry.update_project(data, "room", closed=CLOSED)
+    assert queue.reserve_task_admission("early", "token", drive_root=data)["status"] == "reserved"
+    task = {"id": "early", "type": "task", "chat_id": room["chat_id"], "project_id": room["id"], "text": "work",
+            "drive_root": str(data), "_admission_token": "token", "_project_admission": registry.project_admission_view(data, "room")}
+    fields = {"project_id": "room", "chat_id": room["chat_id"], "api_admission": {"token": "token", "status": "accepted"}}
+    publish = queue.publish_queue_snapshot
+
+    def barrier(reason=""):
+        saved = publish(reason=reason)
+        if reason == "api_task_create" and saved is True:
+            [queued] = queue.PENDING
+            if new_closure:
+                registry.update_project(data, "room", closed=None)
+                registry.update_project(data, "room", closed=CLOSED)
+            assert task_admission.record_project_dispatch_possible(queued)
+            marked = task_results.load_task_result(data, "early")
+            assert marked["status"] == "requested" and marked["admitted_dispatch"] == "possible"
+            assert "api_admission" not in marked
+            if mirror_first:
+                worker_assignment._mirror_assigned_running_status(queued)
+                assert task_results.load_task_result(data, "early")["status"] == "running"
+            assert registry.get_project(data, "room")["closed"] == CLOSED
+        return saved
+
+    monkeypatch.setattr(queue, "publish_queue_snapshot", barrier)
+    admitted = _enqueue_api_task_durably(task, drive_root=data, task_id="early", admission_token="token", result_fields=fields)
+    assert not admitted.get("_admission_uncertain"), admitted
+    stored = task_results.load_task_result(data, "early")
+    assert stored["api_admission"] == fields["api_admission"]
+    assert stored["status"] == ("running" if mirror_first else "requested")
+    current = registry.get_project(data, "room")
+    assert current.get("closed") == (CLOSED if new_closure else None)
+    assert current["closures"] == (2 if new_closure else 1)
+    if not mirror_first:
+        if not new_closure:  # a Close after successful admission still beats the delayed RUNNING mirror
+            registry.update_project(data, "room", closed=CLOSED)
+        worker_assignment._mirror_assigned_running_status(admitted)
+        assert task_results.load_task_result(data, "early")["status"] == "running"
+        current = registry.get_project(data, "room")
+        assert current["closed"] == CLOSED and current["closures"] == 2
 
 
 def _drive_schedule_tick(tmp_path, monkeypatch) -> None:
@@ -652,7 +812,10 @@ def _drive_park_and_manual_publication(root, monkeypatch):
         queue_publication.publish_queue_changes()
         assert queue_publication.drain_writer() and budget_pause.budget_pause_row(root, tid)["state"] == "paused"
         with owner_door("api_task_resume"):
-            assert q.resume_budget_paused_task(tid)["ok"]
+            answer = q.resume_budget_paused_task(tid)
+        assert answer["ok"], answer
+        grant = budget_pause.budget_pause_row(root, tid)
+        assert grant["state"] == budget_pause.STATE_RESUME_GRANTED and grant["grant"]["grant_id"] == answer["grant_id"]
         assert not workers.WORKERS
     finally:
         queue_publication.stop_queue_writer()

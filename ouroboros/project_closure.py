@@ -59,3 +59,10 @@ def return_identity(room: dict, project_id: str, active: str) -> str | None:
         return ""
     base, epoch = str(room.get("routing_incarnation") or room.get("created_at") or ""), return_epoch(room)
     return None if not base or epoch is None else base + (f"#{epoch}" if epoch else "")
+
+
+def closed_identity(project: dict) -> tuple | None:
+    """The exact closure an admission may remove. A later close (even identical words) has a new epoch."""
+    stamp = project.get("routing_incarnation") or project.get("created_at")
+    epoch, closed = return_epoch(project), project.get("closed")
+    return (stamp, epoch, dict(closed)) if stamp and epoch is not None and isinstance(closed, dict) else None

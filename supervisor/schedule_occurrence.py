@@ -1021,7 +1021,8 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                             continue
                     current.pop("admission", None)  # retire the legacy refusal witness
                     # An accepted receipt is immutable: its republication keeps the scope it froze, absence too.
-                    with q.prepared_root_billing(prepared_task, resolved=billing[item["schedule_id"]]), (
+                    with q.capture_admitted_closure(prepared_task) as admitted_closure, q.prepared_root_billing(
+                            prepared_task, resolved=billing[item["schedule_id"]]), (
                             q.host_readmission(occ["task_id"], "accepted_republish") if frozen
                             else contextlib.nullcontext()):
                         outcome = q.enqueue_task(prepared_task, consciousness_window=windows.get(item["schedule_id"]),
@@ -1037,7 +1038,7 @@ def admit(prepared: List[Dict[str, Any]], *, stop: Optional[Callable[[], bool]] 
                         continue
                     enqueued = True
                     item["task"] = outcome  # preserve host-stamped continuation and admission facts
-                    if not _write_receipt(item, record):
+                    if not _write_receipt(item, record, admitted_closure=admitted_closure):
                         _unqueue([str(occ["task_id"])])
                         set_hold(record, "receipt_failed", "the admission receipt could not be written and verified")
                         continue
@@ -1087,7 +1088,7 @@ def _refused(record: Dict[str, Any], block: str, outcome: Dict[str, Any]) -> Non
     set_hold(record, block, detail)
 
 
-def _write_receipt(item: Dict[str, Any], record: Dict[str, Any]) -> bool:
+def _write_receipt(item: Dict[str, Any], record: Dict[str, Any], *, admitted_closure: tuple | list = ()) -> bool:
     """The accepted occurrence's durable receipt, carrying its frozen task and the
     task's own room address (including an explicitly selected hidden chat 0).
 
@@ -1120,7 +1121,7 @@ def _write_receipt(item: Dict[str, Any], record: Dict[str, Any]) -> bool:
     try:
         stored = write_task_result(
             _queue().DRIVE_ROOT, str(task["id"]), STATUS_SCHEDULED, _field_projector=_accept,
-            strict_existing_dict=True,
+            strict_existing_dict=True, _admitted_closure=admitted_closure,
             root_task_id=str(task["id"]), actor_id="scheduler", delegation_role="root",
             chat_id=task.get("chat_id"), project_id=str(task.get("project_id") or ""),
             description=str(task.get("description") or task.get("text") or ""),

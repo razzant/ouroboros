@@ -835,6 +835,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/project_sources.py" = "D17"
 "ouroboros/projects_registry.py" = "D17"
 "ouroboros/project_registry_recovery.py" = "D17"  # the registry's latest qualified local copy and its writer protocol
+"ouroboros/project_registry_layout.py" = "D17"  # ordinary JSON slots for cloning single-field commits
 "ouroboros/project_closure.py" = "D17"  # reversible closure, separate from routing lifecycle
 "ouroboros/project_folder.py" = "D17"  # one room's working folder: the view and the change its menu and the mind share
 "ouroboros/promotion_source.py" = "D08"

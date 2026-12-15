@@ -209,11 +209,11 @@ def _wake_allowance_at_grant(q, root, task, row, external, *, explicit):
 def grant_exact_budget_resume(task: Dict[str, Any], pause: Dict[str, Any],
                               *, selected_by: str = "",
                               external: Optional[Dict[str, Any]] = None, panic_only: bool = False,
-                              panic_money=None) -> Dict[str, Any]:
+                              panic_money=None, after_grant: Optional[contextlib.ExitStack] = None) -> Dict[str, Any]:
     if selected_by in {"sleep_wake", "authority_readable"}:
         return {"ok": False, "error": "sleep_policy_required"}
     return _grant_exact_resume(task, pause, selected_by=selected_by, external=external,
-                               panic_only=panic_only, panic_money=panic_money)
+                               panic_only=panic_only, panic_money=panic_money, after_grant=after_grant)
 
 
 def grant_exact_sleep_resume(task: Dict[str, Any], pause: Dict[str, Any],
@@ -962,7 +962,7 @@ def _app_stop_exact_refusal(q, task, row, checkpoint, selected_by, root_state, r
 def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected_by: str = "",
                         external: Optional[Dict[str, Any]] = None,
                         sleep_wake: bool = False, batch=None, panic_only: bool = False,
-                        panic_money=None) -> Dict[str, Any]:
+                        panic_money=None, after_grant: Optional[contextlib.ExitStack] = None) -> Dict[str, Any]:
     """Grant from the durable pause, fresh custody, money, Stop and clock checks."""
     from ouroboros.budget_pause import (
         LIVE_PAUSE_STATES, STATE_PAUSED, STATE_RESUME_GRANTED,
@@ -1171,32 +1171,28 @@ def _grant_exact_resume(task: Dict[str, Any], pause: Dict[str, Any], *, selected
                          expected_grant_id=str((row.get("grant") or {}).get("grant_id") or ""),
                          row_update=(lambda current: lifted_record(current, lift)) if lift else None)
 
-    from supervisor.exact_resume_publication import project_resume
+    from supervisor.exact_resume_publication import report_resume
 
     held_siblings, rebound_holds, released_hold = [], {}, None
     prior_owner = task.get("_execution_owner")
 
     def granted():
-        project_resume(result_root, task, prior_owner, handoff, grant, sleep_wake)
         with q._queue_lock:
             eligible = [str(r.get("id") or "") for r in q.PENDING
                         if isinstance(r.get("_budget_pause"), dict) and r["_budget_pause"].get("exact_continuation")
                         and str(r.get("root_task_id") or "") == root_task_id and str(r.get("id") or "") != task_id] if actor else []
-        try:
-            q.append_jsonl(
-                q.DRIVE_ROOT / "logs" / "events.jsonl",
-                {"ts": utc_now_iso(), "type": "budget_task_woken" if sleep_wake else "budget_task_explicitly_resumed", "task_id": task_id,
-                 "root_task_id": root_task_id, "same_generation": True, "exact_continuation": True,
-                 "grant_id": grant["grant_id"], "grant_generation": generation,
-                 "selected_by": grant["selected_by"], "by": grant["by"],
-                 "paused_duration_sec": grant["paused_duration_sec"],
-                 "eligible_descendants": eligible,
-                 "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
-                 "released_hold": str((released_hold or {}).get("reason") or ""),
-                 "cleared_refusal": str(hold.get("reason") or "")},
-            )
-        except Exception:
-            log.warning("Could not journal installed Resume for %s", task_id, exc_info=True)
+        report_resume(
+            q, result_root, task, prior_owner, handoff, grant, sleep_wake, after_grant,
+            {"ts": utc_now_iso(), "type": "budget_task_woken" if sleep_wake else "budget_task_explicitly_resumed", "task_id": task_id,
+             "root_task_id": root_task_id, "same_generation": True, "exact_continuation": True,
+             "grant_id": grant["grant_id"], "grant_generation": generation,
+             "selected_by": grant["selected_by"], "by": grant["by"],
+             "paused_duration_sec": grant["paused_duration_sec"],
+             "eligible_descendants": eligible,
+             "held_siblings": held_siblings, "rebound_held_siblings": sorted(rebound_holds),
+             "released_hold": str((released_hold or {}).get("reason") or ""),
+             "cleared_refusal": str(hold.get("reason") or "")},
+        )
         return {"ok": True, "task_id": task_id, "root_task_id": root_task_id, "exact_continuation": True,
                 "grant_id": grant["grant_id"], "grant_generation": generation,
                 "paused_duration_sec": round(grant["paused_duration_sec"], 1),
