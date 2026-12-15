@@ -1686,6 +1686,14 @@ def _seat(root: Path, task_id: str, operation: str, *, area: bool = False, marke
     return home
 
 
+def _legacy_review_checkouts(subject: Path, entries):
+    """Before checkout.json each review copy was still a registered, detached Git worktree."""
+    _init_repo(subject)
+    for entry in entries:
+        entry.mkdir(parents=True)
+        world_git(subject, "worktree", "add", "--detach", str(entry / "repo"), "HEAD")
+
+
 def _leftovers(root: Path, wtroot: Path):
     """One of each leftover the new groups offer, beside the twin each must keep."""
     from tests._store_shared import seed_result
@@ -1696,9 +1704,7 @@ def _leftovers(root: Path, wtroot: Path):
              "live": _seat(root, "seat-live", "op-1"), "unreadable": _seat(root, "seat-done", "op-3", marker=False)}
     base = root / "state" / "review_checkouts"
     checkouts = {"orphan": base / "orphan", "owned": base / "owned"}
-    for entry in checkouts.values():
-        (entry / "repo").mkdir(parents=True)
-        (entry / "repo" / "f.txt").write_text("x", encoding="utf-8")
+    _legacy_review_checkouts(root.parent / "review-subject", checkouts.values())
     (checkouts["owned"] / "checkout.json").write_text(json.dumps({"schema_version": 1, "task_id": "checkout-live"}),
                                                       encoding="utf-8")
     folders = {"lost": wtroot / "dlg_lost-task_0123456789abcdef", "lost_live": wtroot / "dlg_seat-live_0123456789abcdef",
@@ -1864,9 +1870,8 @@ def test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_
     root = tmp_path / "data"
     base = root / "state" / "review_checkouts"
     entries = [base / name for name in ("first", "second", "third")]
-    for entry in entries:
-        (entry / "repo").mkdir(parents=True)
-        (entry / "repo" / "f.txt").write_text("x", encoding="utf-8")
+    subject = tmp_path / "review-subject"
+    _legacy_review_checkouts(subject, entries)
     _fake_sizer(monkeypatch)
     owner = _owner({}, offered=("review_checkouts",))
     assert _group(_preview(owner, root, tmp_path), "review_checkouts")["count"] == 3
@@ -1887,6 +1892,24 @@ def test_the_checkout_run_reads_the_review_state_once_and_unknown_custody_keeps_
         assert view["run"]["kept"] == [{"reason": "unreadable_record", "count": 3,
                                        "causes": [{"cause": "review_state_unreadable", "count": 3}]}]
         assert all(entry.is_dir() for entry in entries) and view["run"]["failed"] == 0
+    listed = world_git(subject, "worktree", "list", "--porcelain").splitlines()
+    assert listed.count(b"detached") == (0 if state == "readable" else len(entries))
+
+
+def test_free_leaves_unlinked_files_at_a_previewed_review_checkout(tmp_path):
+    root = tmp_path / "data"
+    entry = root / "state" / "review_checkouts" / "orphan"
+    _legacy_review_checkouts(tmp_path / "review-subject", [entry])
+    owner = _owner({}, offered=("review_checkouts",))
+    assert _group(_preview(owner, root, tmp_path, measure=False), "review_checkouts")["count"] == 1
+    checkout = entry / "repo"
+    checkout.rename(tmp_path / "displaced")
+    checkout.mkdir()
+    other = checkout / "f.txt"
+    other.write_bytes(b"unrelated")
+    run = _run(owner, root, tmp_path, groups=("review_checkouts",))["run"]
+    assert (run["removed"], run["failed"]) == (0, 1)
+    assert other.read_bytes() == b"unrelated"
 
 
 def test_result_pins_of_a_finished_writer_without_a_disposition_are_offered_and_dropped(tmp_path, monkeypatch):
