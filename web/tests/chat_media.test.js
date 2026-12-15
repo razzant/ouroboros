@@ -1026,6 +1026,35 @@ test('a staged file is removed by the shared × in the shared round button, name
     }
 });
 
+test('a press on a staged file\'s × keeps a focused field\'s focus, and the file goes only on its click (#4650)', async () => {
+    const fx = fixture();
+    try {
+        const parts = Object.fromEntries(['preview', 'attachBtn', 'fileInput', 'input'].map((key) => [key, new NodeStub('div', fx.tracker)]));
+        parts.input.ownerDocument = globalThis.document;
+        const composer = createComposerAttachments({ ...parts, onLayout() {}, showToast() {} });
+        composer.stage([new File(['x'], 'a.md'), new File(['x'], 'b.md')]);
+        const press = (type, button = 0) => {
+            const event = { type, button, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+            const remove = parts.preview.querySelectorAll('[data-attachment-remove]')[0];
+            for (const listener of remove.listeners.get(type) || []) listener(event);
+            return event.defaultPrevented;
+        };
+        parts.input.focus();
+        assert.deepEqual([press('pointerdown'), press('mousedown'), press('mousedown', 2)], [false, true, false],
+            'a primary press leaves the focused field its focus at its mousedown; its pointerdown stays free, or WebKit '
+            + 'drops a touch\'s click; a secondary one keeps its menu');
+        assert.equal(composer.count, 2, 'a press alone removes nothing: a swipe that cancels it keeps the file');
+        globalThis.document.activeElement = null;
+        assert.deepEqual([press('pointerdown'), press('mousedown')], [false, false], 'an unfocused field: the press as before');
+        await parts.preview.querySelectorAll('[data-attachment-remove]')[0].click();
+        assert.equal(composer.count, 1, 'the click removes the file');
+        composer.destroy();
+    } finally {
+        fx.controller.destroy();
+        fx.restore();
+    }
+});
+
 test('the composer owns thumbnail URLs: once per image, revoked on remove/send/destroy, kept on failure', async () => {
     const fx = fixture();
     const prior = { create: URL.createObjectURL, revoke: URL.revokeObjectURL, fetch: globalThis.fetch };

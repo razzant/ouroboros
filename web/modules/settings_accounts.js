@@ -15,6 +15,7 @@
  * checked" for what nobody read, and offers one Check, which only reads. Shown, the list asks the engine's program
  * inventory once as it stands (never fresh; that read never starts the engine), so a program it lacks can be found. */
 
+import { writeText } from './kept_rows.js';
 import { RESTART_LABEL } from './claudexor_restart.js';
 import { FACET_ACCOUNTS, FACET_CATALOG, FACET_QUOTA, READ_OK, accountRows, claudexorStatus, familyLabel } from './claudexor_status_store.js';
 import { accountGroups, daemonAnswered, destroyHarnessAccounts, familyAction, initHarnessAccounts, needsSignIn, quotaSummary,
@@ -571,21 +572,21 @@ function mountProvider(container, { path }) {
         <div id="harness-accounts-groups" class="agent-family-list"></div>
         <div id="harness-login-card"></div>`;
     const find = (selector) => container.querySelector(selector);
-    let bars = '', turns = '', paintedLead = '';
+    let bars = '';
     const paintOverview = (payload, { accountsUnsupported, ...reads }) => {
         const rows = accountsUnsupported ? [] : accountRows(payload).filter((row) => row.harness === harness);
         // A program installed alone (no account family) has no account to speak of here.
         const known = reads.accountsRead === READ_OK && accountGroups(payload, { accountsUnsupported }).some((group) => group.harness === harness);
         const lead = !known ? '' : rows.length > 1 ? `${rows.length} accounts take turns, so a spent quota does not stop the work.`
             : rows.length ? 'One account. Add a second one and they take turns.' : 'No account yet.';
-        if (paintedLead !== lead) find('[data-provider-lead]').textContent = paintedLead = lead;
+        writeText(find('[data-provider-lead]'), lead);
         // The glance is for many accounts, over windows that were really read.
         const glance = known && reads.quotaRead === READ_OK && rows.length > 3 ? quotaBars(rows, payload, reads) : null;
         find('[data-provider-quota]').hidden = !glance;
         if (!glance) return;
         const html = glance.bars.map((bar) => `<i class="accounts-bar" data-state="${bar.state}"><b style="--accounts-bar-left:${bar.state === 'ok' && bar.left !== null ? Math.max(6, Math.round(bar.left * 100)) : 0}%"></b></i>`).join('');
         if (bars !== html) find('[data-provider-bars]').innerHTML = bars = html;
-        if (turns !== glance.words) find('[data-provider-turns]').textContent = turns = glance.words;
+        writeText(find('[data-provider-turns]'), glance.words);
     };
     const mine = providerMounts += 1;
     void initHarnessAccounts({ family: harness, path, paintOverview, mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });
