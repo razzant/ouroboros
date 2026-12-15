@@ -666,6 +666,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         // After a send, once the feed shows it: the emptied field's height and the room's dock.
         resize: resizeChatInput,
         remeasureInput: inputSizing.remeasureViewport,
+        fit: () => ownerControls?.fit(),
         seedInputHistory,
         // The room's Model, Subagents, Context and Effort readback, from Main's state or the named Project.
         syncState(data) {

@@ -1160,8 +1160,12 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .chat-question-nav-arrow.down { transform: rotate(180deg); }
 .chat-toolbar-row[data-owner-solo] .chat-question-nav { display: none; }
 @container composer (max-width: 460px) {
-    .chat-question-nav { padding: 0 10px; gap: 4px; }
+    .chat-question-nav { padding-inline: var(--space-2); gap: var(--space-1); }
     .chat-question-nav-word, .chat-question-nav-arrow { display: none; }
+}
+@media (pointer: coarse) {
+    .chat-question-nav { min-width: var(--touch-target-min); }
+    .chat-question-nav.ui-hit-area::after { inset-inline: 0; }
 }
 /* A quiz card's head ends, while it takes an answer, with one quiet × that closes it, as tall as the head's row; a
    finger's target is the shared `.ui-hit-area`. */
@@ -2562,11 +2566,8 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     flex: 0 0 calc(var(--chat-input-reserve, 108px) - 8px);
 }
 
-/* Quiet transcript navigation: ↓ latest is the last control of the composer's capsule line, at the chrome height, in
-   room the line always keeps at its end (an end pad of the button and the line's gap), so it can never wrap to a line of
-   its own or push a capsule, and the capsules never reach under it while it is hidden. It arrives and leaves by
-   opacity alone on the system's fade. Where the line folds (a phone) or is narrow (a Project panel under 460 px) it
-   stands above the composer's end. */
+/* Quiet transcript navigation: ↓ latest sits in an end pad on the capsule line, or floats above the narrow line.
+   Its place does not depend on visibility; it arrives and leaves by opacity alone. */
 .chat-scroll-bottom-btn {
     position: absolute;
     inset-inline-end: var(--space-2);
@@ -2595,7 +2596,7 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 }
 .chat-toolbar-row:has(> .chat-scroll-bottom-btn) {
     position: relative;
-    padding-inline-end: calc(var(--space-2) + var(--control-h-float) + var(--composer-row-gap));
+    padding-inline-end: calc(var(--composer-row-inset) + var(--control-h-float) + var(--composer-row-gap));
 }
 /* In the pad, centred on the line's last row of capsules. */
 .chat-toolbar-row > .chat-scroll-bottom-btn {
@@ -2604,6 +2605,11 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 }
 @container composer (max-width: 460px) {
     .chat-toolbar-row > .chat-scroll-bottom-btn { bottom: calc(100% + var(--space-2)); }
+}
+/* In a narrow dock Latest already floats above the line. Read the width outside the pad so reclaiming the pad
+   cannot move the button back onto the line. Wider rows keep their existing stable end reserve. */
+@container composer-dock (max-width: 460px) {
+    .chat-toolbar-row:has(> .chat-scroll-bottom-btn) { padding-inline-end: var(--composer-row-inset); }
 }
 /* A phone folds the capsule line into the field's row (it has no height of its own): there ↓ keeps its place above the
    composer's end. */
@@ -5711,6 +5717,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 
 .chat-input-wrap {
     --composer-control-font-size: 12px;
+    container: composer-dock / inline-size;
     flex: 1;
     position: relative;
     display: flex;
@@ -5785,9 +5792,10 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     justify-content: flex-start;
     flex-wrap: wrap;
     --composer-row-gap: var(--space-2);
+    --composer-row-inset: var(--composer-fit-inset, var(--space-2));
     gap: var(--composer-row-gap);
     min-width: 0;
-    padding: 0 var(--space-2);
+    padding: 0 var(--composer-row-inset);
     /* Size containment: the row's width never depends on what it holds, so the open effort
        strip's measured fit (composer_owner_controls.js) cannot feed back into it. */
     container: composer / inline-size;
@@ -5932,10 +5940,12 @@ textarea:not(:placeholder-shown) + .chat-drop-hint,
 .computer-mark-name { overflow: hidden; text-overflow: ellipsis; }
 /* After the model capsule's value, as its tier stands (`gpt-6.2-astra · build-box`), in the value's ink: folded to
    glyphs the row still says where, and a value cap ellipsizes its name like a value. Open, the strip takes its room. */
-.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; margin-inline: calc(-1 * var(--space-2)) var(--space-3); color: var(--text-meta); }
+.chat-capsule-computer { display: inline-flex; align-items: center; gap: 3px; min-width: 0; padding-inline-start: var(--space-1); color: var(--text-meta); }
 .chat-capsule-computer[hidden], .chat-capsule[data-open="true"] .chat-capsule-computer { display: none; }
 .chat-capsule-computer .computer-mark-glyph { color: inherit; }
-.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name { max-width: var(--capsule-value-cap); }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-computer .computer-mark-name {
+    max-width: var(--capsule-computer-cap, none);
+}
 .chat-capsule-sep { margin-inline-end: var(--space-1); color: var(--text-disabled); }
 
 /* A helper session on another computer (remote_sessions.js): the card's line while something is not confirmed — the
@@ -6477,8 +6487,10 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .chat-toolbar-row[data-owner-compact="values"] .chat-capsule:not([data-open="true"]) .chat-capsule-value {
     max-width: var(--capsule-value-cap);
     /* An emptied value leaves no word spacing: 2px cancels its -2px start margin, keeping the glyph round. */
-    margin-inline-end: clamp(2px, var(--capsule-value-cap), var(--space-3));
     text-overflow: ellipsis;
+}
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule:not(.chat-model-mode):not([data-open="true"]) .chat-capsule-value {
+    margin-inline-end: clamp(2px, var(--capsule-value-cap), var(--space-3));
 }
 /* A folded ring draws no lock: it leaves the flow, never the layout, so the strip's fit still reads the room the lock
    takes once the capsule opens. */
@@ -6819,13 +6831,46 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 .chat-model-mode .chat-capsule-glyph { color: var(--text-meta); }
 .chat-model-mode[data-own="true"] .chat-capsule-glyph { color: var(--tone-crimson-word); }
 .chat-model-mode .chat-capsule-glyph .model-source-mark { width: 15px; height: 15px; }
+.chat-model-head { padding-inline-end: var(--space-3); }
+.chat-toolbar-row[data-owner-compact] .chat-model-head { padding-inline-end: var(--space-2); }
+.chat-model-head > .chat-capsule-value { margin-inline-end: 0; }
+.chat-model-mode .chat-capsule-tier-sep { padding-inline-start: var(--space-1); }
 .chat-model-mode .chat-capsule-tier {
-    margin: 0;
-    margin-inline: calc(-1 * var(--space-2)) var(--space-3);
     color: var(--tone-crimson-word);
     font-weight: 600;
 }
-.chat-model-mode .chat-capsule-tier::before { content: "·"; margin-inline-end: var(--space-1); color: var(--text-disabled); }
+.chat-toolbar-row[data-owner-compact="values"] .chat-capsule-tier {
+    max-width: var(--capsule-tier-cap, var(--capsule-value-cap));
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+/* Last closed fit: spend spare frame spacing before cutting into a prefix. The dots are already
+   separators; keep air before the words after a mark without adding a gap to every flex child. */
+.chat-toolbar-row[data-owner-tight-words] {
+    --composer-fit-inset: 0px;
+}
+.chat-toolbar-row[data-owner-tight-words] .chat-model-head { padding-inline-end: 1px; }
+[data-owner-tight-words] .chat-capsule-computer { column-gap: 0; }
+[data-owner-tight-words] .chat-model-head > .chat-capsule-glyph { width: auto; padding-inline-start: var(--space-1); }
+[data-owner-tight-words] .chat-model-head > :is(.chat-capsule-value, .chat-capsule-tier) { margin-inline-start: 1px; }
+[data-owner-tight-words] .chat-model-head :is(.chat-capsule-sep, .chat-capsule-computer) {
+    margin-inline-end: 0;
+    padding-inline-start: 0;
+}
+/* Stack Main's last closed fit with a waiting question, for either pointer. Keep the gap between two small
+   targets; at the other joins only one touch reach extends sideways (at most 6px past a 32px body). */
+html[data-layout="stack"] .chat-toolbar-row[data-owner-tight-words]:has(> .chat-question-nav:not([hidden])) {
+    --composer-fit-join: calc(-1 * var(--composer-row-gap));
+    --composer-fit-computer-gap: 1px;
+}
+[data-owner-tight-words] > :is(.chat-model-mode, .chat-subagents-mode) { margin-inline-start: var(--composer-fit-join, 0px); }
+[data-owner-tight-words] > .chat-question-nav {
+    margin-inline-start: var(--composer-fit-join, auto);
+    min-inline-size: var(--touch-target-min);
+    padding-inline: var(--space-1);
+    justify-content: center;
+}
+[data-owner-tight-words] .chat-model-head .computer-mark { column-gap: var(--composer-fit-computer-gap, 3px); }
 .chat-model-mode[data-sheet-open="true"] { border-color: var(--focus-accent-border); }
 .model-source-mark { display: block; flex: 0 0 auto; }
 /* The Model sheet: the popups' floating material above its anchor (a composer row, a work's fact), so nothing under it
@@ -10164,12 +10209,13 @@ html[data-layout="stack"] textarea.chat-input {
 
 html[data-layout="stack"] .chat-toolbar-row {
     --composer-row-gap: 6px;
+    --composer-row-inset: var(--composer-fit-inset, 6px);
     position: static;
     right: auto;
     bottom: auto;
     z-index: auto;
     justify-content: flex-start;
-    padding: 0 6px;
+    padding: 0 var(--composer-row-inset);
 }
 
 /* While the owner reads back through the history the row of capsules folds away (composer_fold.js; owner 19.10, 2A):

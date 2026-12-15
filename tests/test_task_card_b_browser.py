@@ -310,8 +310,10 @@ def _pick(page, task_id):
     _settle(page)
 
 
-def _evidence(name):
+def _evidence(name, *, selected=False):
     root = os.environ.get("OUROBOROS_BROWSER_EVIDENCE_OUT", "").strip()
+    if not root and selected:
+        root = os.environ.get("OUROBOROS_UI_EVIDENCE_DIR", "").strip()
     if not root:
         return None
     path = Path(root) / name
@@ -1041,13 +1043,68 @@ SWARM_LONG = {**SWARM, "swarm_efficiency": {"subagent_count": 12}, "swarm_receip
 SWARM_LONG_TEXT = "Swarm · 12 subagents requested · 3 models · $12.34 known + 3 not final · 2 subscription sessions"
 
 
-def _read_receipt(room, task_id):
-    """Details' first opening reads the root's detail and the line lands; closed again, the card is measured collapsed."""
-    door = room["page"].locator(f'.chat-live-card[data-task-id="{task_id}"] > .chat-live-summary-button [data-live-disclosure]')
-    door.click()
-    room["page"].locator(f'.chat-live-card[data-task-id="{task_id}"] > .chat-live-foot > .chat-live-swarm-receipt').wait_for()
-    door.click()
-    _settle(room["page"])
+# Measure geometry after the door's transform has stopped, then judge its endpoint separately (#4733).
+CHEVRON = ':scope > .chat-live-chevron'
+DOOR = f"""([door, originalChevron, selector]) => {{ const chevron = door.querySelector('{CHEVRON}');
+    const transform = chevron ? getComputedStyle(chevron).transform : null;
+    const matrix = transform && new DOMMatrix(transform === 'none' ? undefined : transform);
+    const card = door.closest('.chat-live-card'), details = card?.querySelector(':scope > .chat-live-details');
+    const rotated = matrix?.is2D && Math.abs(matrix.a + 1) < 0.002 && Math.abs(matrix.d + 1) < 0.002
+        && [matrix.b, matrix.c, matrix.e, matrix.f].every(n => Math.abs(n) < 0.002);
+    return {{open: door.getAttribute('aria-expanded'), connected: door.isConnected, hasCard: Boolean(card),
+        sameDoor: document.querySelector(selector) === door, sameChevron: chevron === originalChevron,
+        rotated, straight: matrix?.isIdentity,
+        expanded: card?.dataset.expanded === '1', detailsShown: Boolean(details?.getClientRects().length),
+        transform, turns: chevron?.getAnimations().filter(a => a.transitionProperty === 'transform'
+            && (a.pending || a.playState === 'running')).length}}; }}"""
+DOOR_RESTS = f"""([door, chevron, selector, open]) => {{ const d = ({DOOR})([door, chevron, selector]);
+    if (!d.connected || !d.sameDoor || !d.sameChevron) return 'replaced';
+    return d.open === open && d.turns === 0 && 'rest'; }}"""
+
+
+@contextmanager
+def _receipt_evidence(label):
+    report = {}
+    try:
+        yield report, _evidence(f"{label}.png", selected=True)
+    finally:
+        if path := _evidence(f"{label}.json", selected=True):
+            Path(path).write_text(json.dumps(report, indent=1), encoding="utf-8")
+
+
+def _read_receipt(room, task_id, report):
+    """Read the foot of the same Details door after it genuinely opened and then turned back."""
+    from playwright.sync_api import Error as PlaywrightError
+    from playwright.sync_api import expect
+
+    page = room["page"]
+    card = f'.chat-live-card[data-task-id="{task_id}"]'
+    sel = f'{card} > .chat-live-summary-button [data-live-disclosure]'
+    door = page.locator(sel).element_handle()
+    chevron = door.query_selector(CHEVRON)
+    seen = report[task_id] = {"hasChevron": chevron is not None}
+    assert chevron is not None, f"{task_id}: Details has no chevron of its own"
+    watched = [door, chevron, sel]
+    for open_, state in ((True, "open"), (False, "closed")):
+        try:
+            door.click(timeout=10_000)
+            rest = page.wait_for_function(DOOR_RESTS, arg=[*watched, str(open_).lower()], timeout=10_000).json_value()
+        except PlaywrightError as error:
+            seen[state] = {"error": str(error)}
+            try:
+                seen[state]["last"] = page.evaluate(DOOR, watched)
+            except PlaywrightError:
+                seen[state]["last"] = None  # the page itself went away; keep the input/wait error
+            raise AssertionError(f"{task_id}: Details never stood {state} with its chevron at rest: {seen[state]}") from error
+        facts = seen[state] = {"wait": rest, **page.evaluate(DOOR, watched)}
+        assert rest == "rest" and facts["connected"] and facts["sameDoor"] and facts["sameChevron"], \
+            f"{task_id}: the Details door or chevron was replaced while going {state}: {facts}"
+        assert facts["rotated" if open_ else "straight"], f"{task_id}: Details {state} at rest, wrong chevron position: {facts}"
+        assert facts["turns"] == 0 and facts["open"] == str(open_).lower(), facts
+        assert facts["expanded"] is open_ and facts["detailsShown"] is open_, \
+            f"{task_id}: Details {state} but the card did not follow: {facts}"
+        if open_:
+            expect(page.locator(f'{card} > .chat-live-foot > .chat-live-swarm-receipt')).to_be_visible()
     return room["facts"](task_id)
 
 
@@ -1082,13 +1139,16 @@ def test_a_swarm_receipt_stands_on_its_own_line_above_the_foot_band(engine, them
         room["raw"]["w-root"] = {**named, **ASKED["w-root"]}
         room["page"].evaluate("giveState", with_work_fields(room["state"], room["raw"]))
         _settle(room["page"])
-        facts = _read_receipt(room, "w-root")
+        label = f"swarm-{engine}-{theme}-{width}-{'long' if detail is SWARM_LONG else 'short'}"
+        with _receipt_evidence(label) as (report, shot):
+            facts = _read_receipt(room, "w-root", report)
+            report["geometry"] = {key: facts[key] for key in (
+                "chevronBox", "detailsBox", "contentRight", "footWidth", "footBox", "buttons", "metaBox", "beside")}
         _assert_b_root(facts, clock="updated 22:47", reviews="Reviews 2", buttons=(TEAM_2, "Turn into project", "Stop…"))
         _assert_receipt_line(facts, text)
         if width > 600:  # beside its open map the root's column: the facts, then the commands from its start
             button, meta = facts["buttons"][0], facts["metaBox"]
             assert facts["beside"] and button["t"] >= meta["b"] - 1 and abs(button["l"] - meta["l"]) <= 1, facts
-        shot = _evidence(f"swarm-{engine}-{theme}-{width}-{'long' if detail is SWARM_LONG else 'short'}.png")
         if shot:
             room["page"].locator('#chat-messages > .chat-live-card[data-task-id="w-root"]').screenshot(path=shot)
         expected_unasked = [button["name"] for button in facts["buttons"]]
@@ -1103,22 +1163,23 @@ def test_a_receipt_alone_keeps_its_foot_and_takes_one_line(engine):
     playwright = _skip_without_smoke()
     rows = [_ended("sw-bare", _at("22:41")), _ended("sw-meta", _at("22:42"), **UNKNOWN)]
     details = {task_id: {"task_id": task_id, **SWARM} for task_id in ("sw-bare", "sw-meta")}
-    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, rows=rows, details=details, chat_id=7) as room:
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, rows=rows, details=details, chat_id=7) as room, \
+            _receipt_evidence(f"swarm-receipt-alone-{engine}-light-1100") as (report, shot):
         page = room["page"]
         page.wait_for_function("() => document.querySelectorAll('.chat-live-card[data-finished=\"1\"]').length >= 2")
         _settle(page)
-        bare = page.evaluate(FOOT, "sw-bare")
+        bare = report["footBefore"] = page.evaluate(FOOT, "sw-bare")
         assert not bare["shown"] and abs(bare["inset"] - 16) <= 1.5, bare  # nothing to say yet: no foot
-        facts, bare = _read_receipt(room, "sw-bare"), page.evaluate(FOOT, "sw-bare")
+        facts, bare = _read_receipt(room, "sw-bare", report), page.evaluate(FOOT, "sw-bare")
+        report["footAfter"] = bare
         assert bare["shown"] and abs(bare["inset"] - 16) <= 1.5, bare
         _assert_receipt_line(facts, SWARM_SHORT)
         assert facts["metaBox"] is None and not facts["buttons"], facts  # the empty facts take no line of their own
         above = max(box["b"] for box in (facts["chipBox"], facts["titleBox"], facts["lineBox"]) if box)
         assert 10 <= facts["footBox"]["t"] - above <= 14 and facts["footBox"]["h"] <= 28 + 16 + 1, facts
-        with_meta = _read_receipt(room, "sw-meta")
+        with_meta = _read_receipt(room, "sw-meta", report)
         _assert_receipt_line(with_meta, SWARM_SHORT)
         assert with_meta["meta"] == "Cost unknown" and with_meta["metaBox"]["t"] >= with_meta["receipt"]["b"], with_meta
-        shot = _evidence(f"swarm-receipt-alone-{engine}-light-1100.png")
         if shot:
             page.screenshot(path=shot)
 
