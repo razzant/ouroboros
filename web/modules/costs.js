@@ -14,7 +14,7 @@ import { purposeWord } from './cost_breakdown_presentation.js';
 import { mountCostProjectDays } from './cost_project_days.js';
 import { mountCostsWidgets } from './costs_widgets.js';
 import { READ_OK, STATUS_READ_LIFETIME_MS, accountRows, facetReadState } from './claudexor_status_store.js';
-import { humanizeResetAt, quotaSummary } from './harness_accounts.js';
+import { humanizeResetAt, needsSignIn, quotaSummary } from './harness_accounts.js';
 import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { controlIcon, doorSignHtml } from './page_icons.js';
 import { spendGapsWords } from './route_editor_primitives.js';
@@ -263,9 +263,10 @@ const ALLOWANCE_NOTE = 'Known spend of its wake-ups, its replies in places and t
 /** The Subscriptions block's doors, from the passive quota read (`GET /api/claudexor/status?view=quota`: the roster and
  *  the windows the engine last observed; it starts and refreshes nothing). One per kind of account, in counted facts
  *  and never an average of several accounts: how many are in rotation, how many of them have room, how many are at
- *  their limit and when the first of those returns, how many were not checked. An account has room only when its
- *  window says a share used and nothing else (harness_accounts.js quotaSummary); any other answer, "availability not
- *  proven" included, is not checked. Then Accounts and keys, which also says when the roster could not be read.
+ *  their limit and when the first of those returns, how many were not checked, how many wait for a sign-in, are
+ *  refused where they run or failed verification. An account has room only when its window says a share used and nothing else
+ *  (harness_accounts.js quotaSummary); any other answer, "availability not proven" included, is not checked. Then
+ *  Accounts and keys, which also says when the roster could not be read.
  *  `{ path, name, meta, value, tone, harness }`, `path` a Settings path. */
 export function subscriptionDoors(payload, { transportError = '', nowMs = Date.now() } = {}) {
     const accountsRead = facetReadState(payload, 'accounts', { transportError });
@@ -274,7 +275,13 @@ export function subscriptionDoors(payload, { transportError = '', nowMs = Date.n
     const count = (n, words) => (n ? `${n} ${words}` : '');
     const doors = [...new Set(accounts.map((row) => row.harness))].map((harness) => {
         const own = accounts.filter((row) => row.harness === harness);
-        const rotation = own.filter((row) => row.enabled);
+        // Match Accounts' rotation count (`takesTurns`): an old quota window cannot put a failed or refused
+        // account back in rotation. For the advice here, only config_dir_login supports native sign-in.
+        // Keep the legacy wording if the engine omits the kind; a rejected key or token failed verification.
+        const failed = own.filter((row) => needsSignIn(row));
+        const need = failed.filter((row) => !row.credential_kind || row.credential_kind === 'config_dir_login').length;
+        const away = own.filter((row) => row.enabled && row.location_refusal).length;
+        const rotation = own.filter((row) => row.enabled && !row.location_refusal && !needsSignIn(row));
         const windows = rotation.map((row) => quotaSummary(payload?.quota || [], harness, row.profile_id,
             { quotaRead, nowMs, absences: payload?.quota_absences || [] }));
         const spent = windows.filter((window) => window.exhausted);
@@ -286,7 +293,9 @@ export function subscriptionDoors(payload, { transportError = '', nowMs = Date.n
         return { path: `accounts/${harness}`, name: harnessPresentation(harness).label, harness, value, tone: checked && !open ? 'warn' : '',
             meta: [count(rotation.length, 'in rotation'), rotation.length > 1 ? count(spent.length, 'at the limit') : '',
                 returns ? `next reset ${humanizeResetAt(returns, nowMs)}` : '', checked ? count(rotation.length - checked, 'not checked') : '',
-                count(own.length - rotation.length, 'out of rotation')].filter(Boolean).join(' · ') };
+                count(away, 'unavailable in this location'), count(need, need === 1 ? 'needs sign-in' : 'need sign-in'),
+                count(failed.length - need, 'failed verification'),
+                count(own.length - rotation.length - away - failed.length, 'out of rotation')].filter(Boolean).join(' · ') };
     });
     const meta = accountsRead !== READ_OK ? 'The accounts could not be read now.'
         : doors.length ? 'Sign in, add an account or take one out of rotation.' : 'No subscription account yet.';

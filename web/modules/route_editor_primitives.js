@@ -397,8 +397,9 @@ export function remoteProfileOptions(remoteEngines, engine, harness, savedPin, {
     const roster = entry?.accounts_state === 'ok' ? (entry.accounts || []) : null;
     for (const account of roster || []) {
         if (harness && account.harness_id !== harness) continue;
-        const facts = [account.enabled === false ? 'disabled' : '',
-            account.verification && account.verification !== 'passed' ? 'not verified' : ''].filter(Boolean);
+        // Google's refusal of the account where that engine runs (#793) is its one fact; the pin choice stays the owner's.
+        const facts = [account.enabled === false ? 'disabled' : '', account.location_refused === true ? 'unavailable in that location'
+            : account.verification && account.verification !== 'passed' ? 'not verified' : ''].filter(Boolean);
         const name = account.label && account.label !== account.profile_id ? `${account.label} · ${account.profile_id}` : account.profile_id;
         options.push({ value: account.profile_id, label: `${prefix}${name}${facts.length ? ` (${facts.join(', ')})` : ''}` });
     }

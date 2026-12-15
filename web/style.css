@@ -11587,7 +11587,10 @@ html[data-layout="stack"] .project-panel {
    principle 3: the words that carry the state take the hue; the row's body stays neutral, so rows never alternate);
    the plan, who it is and "checked …" keep the meta ink. Its top stands on the line's top, as its baseline did. */
 .harness-account-meta .meta-fact { display: inline-block; max-width: 100%; overflow: hidden; overflow-wrap: normal; text-overflow: ellipsis; vertical-align: top; }
-.harness-account-meta .meta-fact:not(:last-of-type)::after { content: "\00a0·"; margin-right: 0.35em; color: var(--text-meta); }
+.harness-account-meta .meta-fact:not(:last-of-type, [data-statement])::after { content: "\00a0·"; margin-right: 0.35em; color: var(--text-meta); }
+/* Google's refusal in its own words (#793) is a statement, not one of the facts: it takes lines of its own above them,
+   so where they wrap no separator trails it. */
+.harness-account-meta .meta-fact[data-statement] { display: block; }
 .harness-account-meta .meta-fact[data-tone="warn"] { color: var(--status-warn-word, var(--text-meta)); }
 /* The light seed's half of the warning row (DESIGN seed table: light — the row's tint, its words in their own ink;
    dark — a neutral row, its words in the hue): the one warning row with a body, so the theme scopes its rule here. */

@@ -1,7 +1,14 @@
 // Keyed repaint of the account families: `harness_accounts.js` paints them and `account_resources.js`
 // keeps the list's reading place. Each family keeps its mounted login and maintenance views; each
 // account keeps the controls the reader is using.
+import { restoreFocusWithoutReveal } from './scroll_fade.js';
+
 const actions = new WeakMap();
+
+// Space or Enter still held from a control a repaint removed repeats on the control that took its focus: no press of it.
+const ignoreHeldKey = event => {
+    if (event.repeat && (event.key === ' ' || event.key === 'Enter')) event.preventDefault();
+};
 
 // Keep native activation and focus on the retained control, but do not let a
 // poll turn a press into a different command. The revision also fences A→B→A.
@@ -87,10 +94,20 @@ function updateRow(row, next) {
     const login = row.querySelector('[data-harness-login]');
     const nextLogin = next.querySelector('[data-harness-login]');
     // The sign-in button is an optional action (a program the engine cannot install withholds it,
-    // docs/DESIGN.md §7): a repaint adds it back or drops it without assuming either side exists —
-    // updatePart-style attribute writes would throw on a side that just disappeared.
-    if (!nextLogin) login?.remove();
-    else if (!login) row.querySelector('.harness-account-extra')?.prepend(nextLogin);
+    // docs/DESIGN.md §7, as does Google's refusal of the account where it runs, #793): a repaint adds
+    // it back or drops it without assuming either side exists — updatePart-style attribute writes
+    // would throw on a side that just disappeared. A dropped button the keyboard was on hands focus to
+    // the row's More without revealing it (account_resources.js keeps that More where it stood), and a
+    // press begun on the removed button reaches nothing.
+    if (!nextLogin) {
+        const focused = login && login.ownerDocument.activeElement === login;
+        const more = row.querySelector('[data-resources]');
+        login?.remove();
+        if (focused && more) {
+            more.addEventListener('keydown', ignoreHeldKey);
+            restoreFocusWithoutReveal(more);
+        }
+    } else if (!login) row.querySelector('.harness-account-extra')?.prepend(nextLogin);
     else {
         updateAttributes(login, nextLogin, ['data-login-command', 'data-rare']);
         if (login.textContent !== nextLogin.textContent) login.textContent = nextLogin.textContent;

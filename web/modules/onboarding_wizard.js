@@ -887,7 +887,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const lines = accountRows(snapshot).filter((row) => row.enabled !== false).map((row) => {
             const facts = accountRowFacts(row, snapshot, { accountsRead: accountRead, quotaRead });
             return `<div class="subscription-quota-row"><strong>${escapeHtml(facts.name)}</strong>
-                <span>${escapeHtml(facts.quota.label)}</span></div>`;
+                <span>${escapeHtml([row.location_refusal ? facts.badge.label : '', facts.quota.label].filter(Boolean).join(' · '))}</span></div>`;
         }).join('');
         return `<div class="panel-card"><h3>Subscription quota</h3>${lines}
             <p class="field-note">Compatible accounts rotate automatically. If the pool is exhausted, ${trim(state.fallbackModel) ? 'the Fallback models go first, then ' : ''}Ouroboros waits for the reset.</p>

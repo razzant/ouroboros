@@ -249,6 +249,31 @@ test('a switched-off account is listed disabled, never reused, and Add another s
         'the row asks for the answer it does not have');
 });
 
+// Claudexor #793, synthetic: Google refuses a signed-in Antigravity account where the engine runs, typed on its status.
+const refusedRow = (profileId) => ({
+    profile: { harness_id: 'agy', profile_id: profileId, enabled: true, credential_kind: 'config_dir_login' },
+    status: { harness_id: 'agy', profile_id: profileId, availability: 'available', verification: 'failed',
+        verification_source: 'vendor', verification_reason: 'unsupported_location' },
+});
+const agyFamilyRow = (html) => html.slice(html.indexOf('data-agent-family="agy"')).split('data-agent-family=')[1];
+
+test('an account Google refuses where it runs is listed unavailable, never the press\'s default; Add another stays the way in (#793)', () => {
+    // Alone, with the program installed: never signed in again from the press, and the ordinary Add another is the way on.
+    const sole = agyFamilyRow(familyListHtml(roster([refusedRow('abroad')])));
+    assert.doesNotMatch(sole, /data-agent-profile=/);
+    assert.match(sole, /<option value="abroad" disabled>abroad · unavailable in this location<\/option>/);
+    assert.match(sole, /data-agent-connect="agy" data-agent-new>\s*Add another\s*</);
+    // Beside a usable account: a remembered pick of it is dropped, never substituted, and the usable one stays pickable.
+    const mixed = roster([refusedRow('abroad'), savedRow('agy', 'home')]);
+    const dropped = agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'abroad' } }));
+    assert.match(dropped, /<option value="" disabled selected>Account…<\/option>/);
+    assert.match(dropped, /<option value="home">home<\/option>/);
+    assert.match(dropped, /disabled data-agent-connect="agy">/, 'a refused pick leaves the press waiting');
+    assert.match(agyFamilyRow(familyListHtml(mixed, { chosen: { agy: 'home' } })), /<option value="home" selected>/);
+    // A refusal is no connected family: nothing is auto-connected from it.
+    assert.deepEqual(connectedHarnesses(roster([refusedRow('abroad')])), []);
+});
+
 // ---------------------------------------------------------------------------
 // The rotation artwork.
 // ---------------------------------------------------------------------------

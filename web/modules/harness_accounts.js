@@ -37,6 +37,7 @@ import {
     nextUpAccount,
     quotaConstraintFact,
     readsFor,
+    refusalOutdates,
 } from './claudexor_status_store.js';
 import { createRestartController } from './claudexor_restart.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -46,6 +47,11 @@ import { refreshMaintenanceCatalogs } from './settings_catalog.js';
 import { createHarnessMaintenanceController, currentMissing, maintenanceOperationPending } from './harness_maintenance.js';
 import { formatRelativeAge } from './ui_helpers.js';
 import { absoluteTime, escapeHtmlAttr as escapeHtml } from './utils.js';
+
+// The entry point in use for these names: its tests import them from here. Each is
+// defined once, where its rule lives (the store owns the payload projections and the
+// family name, harness_profile_names.js the profile-name alphabet), and re-exported.
+export { accountName, accountRows, familyLabel, normalizeProfileName };
 
 // ---------------------------------------------------------------------------
 // Pure helpers.
@@ -86,6 +92,8 @@ export function verificationBadge(profile, { known = true } = {}) {
                 label: availability === 'unknown' ? 'Login status unknown' : 'Not verified',
             };
         }
+        // Google accepted the sign-in and refuses the account where it runs (#793): no sign-in changes that.
+        if (profile?.location_refusal) return { tone: 'warn', label: 'Signed in · Unavailable in this location' };
         if (verification) {
             return { tone: 'error', label: `Verification ${verification}` };
         }
@@ -115,7 +123,7 @@ export function humanizeResetAt(resetsAt, nowMs = Date.now()) {
 }
 
 export function quotaSummary(snapshots, harnessId, subjectId = '',
-                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [] } = {}) {
+                             { quotaRead = READ_OK, nowMs = Date.now(), absences = [], account = null } = {}) {
     // The exhausted window is SHOWN with its reset time, never hidden (Q2-б):
     // hiding it would make the D28 fallback to API money unexplainable. What
     // CHANGED is only the wording — the owner asked for the limit text to be
@@ -222,7 +230,13 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
     // it as text only; it never chooses reason, tone, login action, or routing.
     const absenceDetail = reason && typeof absence?.detail === 'string'
         ? absence.detail.trim() : '';
-    const gap = [absenceLabel, absenceDetail].filter(Boolean).join(' · ');
+    // Beside Google's refusal of the `account` the line is for (#793), a failed refresh quoting the sentence its row
+    // already states keeps its label alone, and a sign-in rejection asked before that refusal (`refusalOutdates`)
+    // is no sign-in claim now: the gap alone, its words dated under the account's resources.
+    const said = String(account?.location_refusal || '');
+    const repeated = reason === 'refresh_failed' && Boolean(said) && absenceDetail === said;
+    const gap = refusalOutdates(account, absence) ? 'Usage unavailable'
+        : [absenceLabel, repeated ? '' : absenceDetail].filter(Boolean).join(' · ');
     if (!base && !note) {
         return {
             label: gap || 'Usage unavailable',
@@ -238,11 +252,6 @@ export function quotaSummary(snapshots, harnessId, subjectId = '',
         label: [base, note, gap].filter(Boolean).join(' · '),
     };
 }
-
-// The profile-id alphabet lives with the login card now (its own "name the
-// account" face applies the same validation the Add-account dialog does);
-// re-exported so this module keeps its established import path.
-export { normalizeProfileName };
 
 export async function promptProfileName({ dialogImpl = openConfirmDialog, family = '' } = {}) {
     // pywebview's WKWebView implements no window.prompt — it answers null
@@ -544,16 +553,6 @@ function daemonBaseStatusLine(payload, { checking = false, reads = null } = {}) 
 // so Connect asks for a name. Presentation only; the flow stays harness-agnostic.
 export const BOOTSTRAP_HARNESSES = ['codex', 'claude', 'cursor', 'agy'];
 
-// The display name comes from the store, which owns the payload it reads and is
-// imported by BOTH this tab and the onboarding wizard. Re-exported so this
-// module keeps its established import path.
-export { familyLabel };
-
-// Re-exported so the accounts surface keeps ONE import path for the payload
-// projection it renders (the definition lives with the store that owns the
-// payload).
-export { accountRows };
-
 export function bareRowStatusText(accountsRead, { accountsUnsupported = false } = {}) {
     // The verdict for a family with NO row. "no account connected" is a claim
     // about the ACCOUNT STORE, and it may only be made once that store was
@@ -607,7 +606,11 @@ export function familyStatus(rows, { accountsRead = READ_OK, accountsUnsupported
     // unknown verification must not hide the stronger fact that every account
     // has been excluded from rotation.
     const allDisabled = rows.every((row) => row.enabled === false);
-    const live = rows.filter((row) => String(row?.status?.verification || '') === 'passed').length;
+    // Google refuses an account where it runs (#793) only after accepting its
+    // sign-in: it counts as signed in, and in rotation it warns.
+    const live = rows.filter((row) => row.location_refusal
+        || String(row?.status?.verification || '') === 'passed').length;
+    const away = rows.filter((row) => row.location_refusal && row.enabled !== false).length;
     if (allDisabled && !live) {
         return verdict('muted', `${rows.length} account${rows.length === 1 ? '' : 's'} · all disabled`);
     }
@@ -618,7 +621,9 @@ export function familyStatus(rows, { accountsRead = READ_OK, accountsUnsupported
     }
     const label = live < rows.length ? `${live} of ${rows.length} signed in`
         : live === 1 ? 'Signed in' : `${live} accounts signed in`;
-    return verdict(allDisabled ? 'muted' : 'ok', `${label}${allDisabled ? ' · all disabled' : ''}`);
+    const where = away ? ` · ${away} unavailable in this location` : '';
+    const tone = allDisabled ? 'muted' : away ? 'warn' : 'ok';
+    return verdict(tone, `${label}${where}${allDisabled ? ' · all disabled' : ''}`);
 }
 
 export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
@@ -641,20 +646,16 @@ export function nextUpBadge(payload, harness, { accountsRead = READ_OK } = {}) {
     return 'Next up: unknown';
 }
 
-// Re-exported on the same rule as `accountRows`: one import path for the row
-// projection this surface renders, one definition in the store that owns the
-// payload — the account pin selects name their options through it too.
-export { accountName };
-
 /** Line 2 as facts, each whole on its line: the window (in the warning's hue when it is spent), the plan in the
- *  owner's words, who it is, when it was last checked. Order is the owner's. */
+ *  owner's words, who it is, when it was last checked. Order is the owner's. Google's refusal of the account where
+ *  it runs (#793) leads, in its own words, as a statement that may take lines of its own. */
 export function accountMetaParts(row, payload, { quotaRead = READ_OK, nowMs = Date.now(), action = {} } = {}) {
-    const parts = [];
+    const parts = [{ text: row.location_refusal, statement: true }];
     // The one user-settable routing fact, stated where the rotation claim lives.
     if (row.enabled === false) parts.push({ text: 'Out of rotation' });
     const resources = resourceSummary(row, payload, { known: quotaRead === READ_OK, action });
     const quota = quotaSummary(payload?.quota || [], row.harness, row.profile_id,
-        { quotaRead, nowMs, absences: payload?.quota_absences || [] });
+        { quotaRead, nowMs, absences: payload?.quota_absences || [], account: row });
     if (resourceReadGap(action)) parts.push({ text: resources });
     else parts.push({ text: quota.label, tone: quota.exhausted ? 'warn' : '' }, { text: resources });
     const identity = row.identity || {};
@@ -733,7 +734,8 @@ export function rowActionLabel(row, payload) {
     // that work happens first whatever the row wants. Otherwise the row says
     // what it is really offering: an account that HAS a session signs in again,
     // one that does not simply signs in. ("Connect" belongs to a family with no
-    // account yet, where it is the first step rather than a repeat.)
+    // account yet, where it is the first step rather than a repeat.) Naming the
+    // offer is not making it: `rowHtml` withholds sign-in where it changes nothing.
     return rowLoginAction(row, payload).label;
 }
 
@@ -1068,7 +1070,7 @@ export function accountRowFacts(row, payload,
         badge: verificationBadge(row, { known: accountsRead === READ_OK }),
         quota: quotaSummary(payload?.quota || [], row.harness, row.profile_id,
             { quotaRead: resourceReadGap(action) ? READ_FAILED : quotaRead,
-              nowMs, absences: payload?.quota_absences || [] }),
+              nowMs, absences: payload?.quota_absences || [], account: row }),
         name: accountName(row), meta: metaParts.map((part) => part.text).join(' · '), metaParts,
     };
 }
@@ -1091,7 +1093,9 @@ function rowHtml(row, payload, facets = {}) {
     const rare = String(row?.status?.verification || '') === 'passed';
     // The engine cannot install a program a current read finds absent: the family promises no new
     // sign-in (§7); Check status, the toggle, Remove and a job already running keep their controls.
-    const withheld = Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh;
+    // Nor does a sign-in change Google's refusal of an account where it runs (#793), even last known.
+    const withheld = (Boolean(facets.missing) && !facets.missing.installable && !loginAction.refresh)
+        || Boolean(row.location_refusal);
     const login = withheld ? '' : `<button type="button" class="btn btn-default btn-sm" data-login-command="${loginAction.refresh ? 'refresh' : 'login'}" data-harness-login${rare ? ' data-rare' : ''}>${escapeHtml(loginAction.label)}</button>`;
     return `
         <div class="ui-row harness-account-row${quota.exhausted ? ' harness-exhausted' : ''}" data-harness="${escapeHtml(row.harness)}" data-profile="${escapeHtml(row.profile_id)}" data-kind="${escapeHtml(row.kind)}"${on && badge.tone === 'error' ? ' data-tone="warn"' : ''}>
@@ -1100,7 +1104,7 @@ function rowHtml(row, payload, facets = {}) {
                 <strong>${escapeHtml(name)}</strong>
                 ${badge.tone === 'ok' ? '' : `<span class="ui-status" data-tone="${badge.tone}">${escapeHtml(badge.label)}</span>`}
             </div>
-            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
+            <div class="harness-account-meta muted">${metaParts.map((part) => `<span class="meta-fact"${part.tone ? ` data-tone="${part.tone}"` : ''}${part.statement ? ' data-statement' : ''}>${escapeHtml(part.text)}</span>`).join('')}${capabilityMarkup(row, payload)}</div>
             <div class="harness-account-actions">
                 <label class="ui-switch"><input type="checkbox" role="switch" data-harness-toggle data-enabled="${on ? '1' : '0'}" aria-checked="${on}" aria-label="${escapeHtml(`Use ${name} in rotation`)}"${on ? ' checked' : ''}${pending?.busy ? ' disabled aria-busy="true"' : ''}><span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label>
                 <button type="button" class="settings-disclosure ui-hit-area" data-resources aria-expanded="false" aria-controls="${escapeHtml(resourcePanelId(row))}">More${DISCLOSURE_CARET}</button>

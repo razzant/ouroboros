@@ -13,7 +13,8 @@ independent copy per caller; `_quota_payload(join=False)` starts a fresh read),
 discovers that home's loopback descriptor and issues exactly two concurrent
 reads, with bearer/protocol headers kept server-side:
 
-- `GET /v2/credential-profiles` for the account roster.
+- `GET /v2/credential-profiles` for the account roster, asking for typed status
+  reasons (`X-Claudexor-Profile-Reasons: 1`; an older engine ignores it).
 - `GET /v2/quota?view=resources_freshness&requestKind=text` for one quota/resource
   envelope with per-constraint freshness and an explicit availability scope.
 
@@ -77,7 +78,14 @@ under one mutation lock. Reads never take that lock or run network work under th
 status-memory lock. A read crossing confirmation omits its old account answer
 (`reads.accounts=not_read`, `unified_accounts=false`), without discarding quota.
 Full status may serve its corrected held roster as stale; passive status keeps
-its existing empty/unread shape. The fence runs after shared-Future consumption
+its existing empty/unread shape. A sign-in job seen settled (its snapshot, input,
+cancel, reconcile or create answer) moves the same revision without editing the
+held roster: nothing was written, yet the engine's word on that account may have
+changed (Google refusing it where it runs, Claudexor #793). A read asked after it,
+from any window, never joins an earlier flight. Unlike a confirmed write it asks no
+census pass: a census read it crosses is discarded, claiming no sign-in or access,
+and the census waits for its cadence or another request, as after a failed read.
+The fence runs after shared-Future consumption
 and again after the HTTP handler's thread await. Its ordering counters are private
 to the serving process: no browser revision persists across a server restart.
 
@@ -172,7 +180,9 @@ queue), and a restart never answers an answered request again; an engine never p
 family it counts the enabled named profiles of a subscription credential kind
 (`gateway/onboarding._SUBSCRIPTION_CREDENTIAL_KINDS`), each judged by the shared `quota_availability` on its
 subscription-route rows and absences alone (`vendor_native`; a paid key's rows of the same id stay out):
-verification failed first (the Accounts rule), then the engine's at-limit and with-room verdicts, then its unknowns
+verification failed first (the engine's verification read literally: neither `passed` nor `not_run`, so it never
+counts with room; it is not the Accounts page's sign-in rule, which shows an account Google refuses where it runs,
+Claudexor #793, as signed in and warns), then the engine's at-limit and with-room verdicts, then its unknowns
 by cause (no measured general window, no quota source, not freshly read). Profiles with room add each window
 length's highest fresh measured share (least and greatest over profiles, cut to two decimals, with their coverage,
 or that no fresh window measured them); model-scoped blocks still ahead count once per profile and model list (the
