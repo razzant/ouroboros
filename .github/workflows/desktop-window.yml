@@ -28,5 +28,6 @@ jobs:
       - name: Measure the original assertions in isolated temporary roots
         shell: bash
         run: |
-          python -c "import sqlite3,sys,time;print(sys.version,sqlite3.sqlite_version,time.get_clock_info('monotonic'))"
-          python -I -S scripts/safe_test.py --timeout 790 --temp-parent "$RUNNER_TEMP" -- python -m pytest -o addopts="" -p no:cacheprovider -q -s --tb=short --timeout=60 "${{ matrix.test }}"
+          TEST_PYTHON=$(python -c 'import sys; print(sys.executable)')
+          "$TEST_PYTHON" -c "import pytest,sqlite3,sys,time;print(sys.version,sqlite3.sqlite_version,time.get_clock_info('monotonic'))"
+          "$TEST_PYTHON" -I -S scripts/safe_test.py --timeout 790 --temp-parent "$RUNNER_TEMP" -- "$TEST_PYTHON" -m pytest -o addopts="" -p no:cacheprovider -q -s --tb=short --timeout=60 "${{ matrix.test }}"
