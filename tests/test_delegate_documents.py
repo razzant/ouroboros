@@ -685,7 +685,9 @@ def test_schedule_refuses_a_selection_the_parent_does_not_hold(docs, monkeypatch
     assert "attachment_import='new' needs a nonempty attachment_paths" in result
 
 
-def test_shared_subset_keeps_the_staged_dotfile_name_through_session_document_start(docs, monkeypatch):
+@pytest.mark.parametrize("collision", [False, True], ids=["dotfile", "collision"])
+@pytest.mark.parametrize("select", [False, True], ids=["omitted", "selected-and-imported"])
+def test_shared_copies_keep_long_staged_names(docs, monkeypatch, collision, select):
     from ouroboros import subagent_bootstrap
     from ouroboros.artifacts import attachment_manifest_projection, resolve_attachment_manifest, stage_task_attachments
     from ouroboros.tools import control
@@ -693,24 +695,33 @@ def test_shared_subset_keeps_the_staged_dotfile_name_through_session_document_st
     from tests._shared import configure_test_subagent
 
     parent = _scheduler_ctx(docs)
-    name = "." + "x" * 195 + ".txt"
+    name = ("x" if collision else ".") + "x" * 195 + ".txt"
     source = docs.sources / name
+    if collision:
+        source.write_bytes(b"Earlier same-name document.\n")
+        [earlier] = stage_task_attachments(docs.root, parent.task_id, [str(source)])
     source.write_bytes(b"The selected long-name document.\n")
     [row] = stage_task_attachments(docs.root, parent.task_id, [str(source)])
-    path = f"attachments/_{name}"
-    assert row["relpath"] == path and len(pathlib.PurePosixPath(path).name) == 201
+    path = row["relpath"]
+    staged_name = pathlib.PurePosixPath(path).name
+    expected_name = f"{source.stem}.{row['sha256'][:12]}.txt" if collision else f"_{name}"
+    assert staged_name == expected_name and len(staged_name) > 200
+    parent_rows = [*docs.rows.values(), *([earlier] if collision else []), row]
     parent.task_metadata["task_contract"].update(attachment_manifest_projection(
-        docs.root, parent.task_id, [*docs.rows.values(), row]))
+        docs.root, parent.task_id, parent_rows))
     selected = configure_test_subagent(monkeypatch, kind="agent_session", target="some-route=weak-model")
+    options = {"inherited_attachment_paths": [path], "attachment_paths": [path]} if select else {}
     result = control._schedule_task(parent, subagent_id=selected, objective="Read the long-name document",
-                                    expected_output="A summary", inherited_attachment_paths=[path],
-                                    attachment_paths=[path], input_sources="shared")
+                                    expected_output="A summary", input_sources="shared", **options)
     [event] = [event for event in parent.pending_events if event["type"] == "schedule_subagent"]
     task = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": parent.task_id,
                                          "desc": event["objective"]})
     child_drive = pathlib.Path(task["drive_root"])
-    assert [item["relpath"] for item in resolve_attachment_manifest(
-        child_drive, task["id"], task["task_contract"])] == [path], result
+    copies = resolve_attachment_manifest(child_drive, task["id"], task["task_contract"])
+    assert [item["relpath"] for item in copies] == ([path] if select else [item["relpath"] for item in parent_rows]), result
+    assert pathlib.Path(copies[-1]["abs_path"]).read_bytes() == source.read_bytes()
+    if not select:
+        return
     child = _delegating_ctx(child_drive, acting=False, task_id=task["id"])
     child.budget_drive_root = docs.root
     child.task_metadata = task["metadata"]
@@ -719,7 +730,7 @@ def test_shared_subset_keeps_the_staged_dotfile_name_through_session_document_st
         child, task, SimpleNamespace(executor="harness", blocked=False, availability={})))
     assert receipt["status"] == "configured_session_started", receipt
     (_, _, declared), (_, _, replay) = docs.engine.of("import")
-    assert declared["name"] == replay["name"] == f"_{name}"
+    assert declared["name"] == replay["name"] == staged_name
     assert [call[2] for call in docs.engine.of("put")] == [source.read_bytes()]
     assert docs.engine.of("run")[0][2]["attachments"] == [{"resourceId": "res_1"}]
 

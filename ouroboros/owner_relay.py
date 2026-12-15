@@ -835,9 +835,8 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     proved in the ordinary helper's first usable input renders no words, only the host fact when a context row
     is now addressed to this work. Until that input is pinned its view is not known: a draft may be rebuilt before
     it is sent, so the quote is delivered as a row of the transcript, which no rebuilding of the view replaces (a
-    repeat beside the view's own copy is the cheaper error than a loss). Files are staged by saved hash, except
-    when the scheduled selector already decided the copies for a birth row. Returns the addresses shown under
-    ``reached this work``."""
+    repeat beside the view's own copy is the cheaper error than a loss). Only the opening view identifies which rows
+    already had their copies decided by the selector. Other files are staged by saved hash. Returns addressed rows."""
     from ouroboros import context_input_selection, loop, reply_source
     from ouroboros.answer_facts import card_input, mark_press_arrival, row_source
     from ouroboros.delegate_documents import task_contract
@@ -866,8 +865,8 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             first.get("status") == "captured" and first.get("physical_source_status") == "observed_projection") else None
         seen_rows = seen_rows if isinstance(seen_rows, dict) else {}
         if limited_attachments:
-            # The draft can identify a birth row for copy policy without proving its words were sent.
-            birth_rows = seen_rows.keys() | context_input_selection.helper_owner_rows_in_system(ctx, messages).keys()
+            birth_rows = (seen_rows if first or recovering
+                          else context_input_selection.helper_owner_rows_in_system(ctx, messages))
     else:
         stamps = {} if recovering else first_request_stamps(messages)
         if limited_attachments and session:

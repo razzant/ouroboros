@@ -314,16 +314,21 @@ copies and a byte-identical run body; `[]` adds none. API children refuse the se
 `declared` child receives only its selected documents from the parent's manifest.
 
 With shared input sources, `schedule_subagent(inherited_attachment_paths=...)` controls
-automatic attachment copies for either route. Omit it for the usual copies, pass `[]`
-for none, or list up to 32 distinct staged `attachments/<name>` paths from the parent's
-initial input or ordinary owner text mailbox, excluding quiz answers. Images can be copied.
-To import documents as well, name them in `attachment_paths` within the selected subset.
-A missing, ambiguous or changed selected file or path refuses before queueing. The empty
-selection requires no parent manifest or document custody read.
+automatic copies on either route. Omit it for the usual set, pass `[]` for none, or list up
+to 32 distinct staged `attachments/<name>` paths, including images. Eligible sources are the
+parent's initial inputs (including a late answer that starts a turn) and `owner_text` mail
+(including late answers routed to that thread). A live task's `quiz_answer` mail is excluded.
+Use `attachment_paths` to import documents within the selected set. Missing, ambiguous or
+changed selections refuse before queueing. `[]` reads neither the parent manifest nor document custody.
 
-The child keeps its owner's words, file references and marks. Birth rendering and
-relay of the same birth row use the scheduled copies, including when a paused nanny
-resumes and delivers the row's words. A folderless session's automatic inputs
+All inherited copies keep safe staged basenames, including with the selector omitted.
+A dotfile's added prefix or a collision suffix can extend a name past the raw-name limit.
+Copies now retain those full names where earlier versions truncated them again.
+
+The child keeps its owner's words, file references and marks. A relay of a birth row uses
+the scheduled copies. On recovery, the accepted API opening or saved session opening
+identifies those rows. Later files still travel with their separately delivered words.
+A folderless session's automatic inputs
 include the child's eligible copies and skip ancestor attachment directories. Explicit
 `input_files` follow §3b. A named workspace or separately delivered owner message
 keeps its own file behavior. This governs host copies. Existing read authority,

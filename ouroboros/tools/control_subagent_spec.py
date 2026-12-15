@@ -152,8 +152,9 @@ def schedule_subagent_properties() -> Dict[str, Any]:
         "inherited_attachment_paths": {
             "type": "array", "items": {"type": "string"},
             "description": "Shared inputs only. Omit for default copies, [] for none, or list up to 32 distinct staged "
-            "attachments/<name> paths from the parent's initial inputs or ordinary text mailbox (images allowed). "
-            "Quiz answers are excluded. Read access stays. Use attachment_paths for engine imports within this selection.",
+            "attachments/<name> paths (including images) from the parent's initial inputs or owner_text mail "
+            "(including routed late answers). Live quiz_answer mail is excluded. Read access stays. "
+            "Use attachment_paths for engine imports within this selection.",
         },
         **input_files_parameter(
             "Omit write_surface or use read_only. Checks caller and child before queueing. [] gives an empty receipt. "

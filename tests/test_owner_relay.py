@@ -619,6 +619,57 @@ def test_carried_files_respect_the_birth_copy_selection(tmp_path, already_at_bir
         assert copied.read_bytes() == b"owner evidence"
 
 
+def test_resumed_api_helper_copies_later_files_even_in_the_rebuilt_view(tmp_path):
+    from ouroboros import context_input_selection, owner_wait
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.owner_relay import owner_quote, owner_row_identity
+
+    child = tmp_path / "child"
+    original = _helper(child)
+    original.task_contract = {"inherited_attachment_paths": []}
+    messages = [{"role": "system", "content": "Birth view"}, {"role": "user", "content": "Assignment."}]
+    copies = task_artifact_dir_path(child, "helper") / "attachments"
+    rows = {}
+    for label in ("initial", "later"):
+        _, upload = store_upload(label.encode(), f"{label}.txt", data_dir=tmp_path)
+        claim_refs([upload], tmp_path)
+        row = dialogue_store.append(tmp_path, "chat", {
+            "chat_id": 1, "direction": "in", "client_message_id": label, "text": label, "attachments": [upload],
+        }).row
+        address = format_address(row_address(row))
+        entry, created = _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))
+        assert created
+        rows[label] = (address, owner_row_identity(entry["owner_rows"][0])["row_sha256"], upload["upload"])
+
+    initial_addr, initial, initial_file = rows["initial"]
+    later_addr, later, later_file = rows["later"]
+    original._historical_author_inputs = {"task_id": "helper", "anchors": [{
+        "position": "first", "source_ref": "context_checkpoints/first", "status": "captured",
+        "physical_source_status": "observed_projection", "helper_owner_rows": {initial: "context"},
+    }]}
+    state = owner_wait.continuation_state(original, messages, {}, {}, 1, [], set())
+    resumed = _helper(child)
+    resumed.task_contract = original.task_contract
+    seen = set()
+    owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
+    assert resumed._restore_accepted_owner_mail
+    rebuilt = "initial\nlater"
+    messages[0] = {"role": "system", "content": [{"type": "text", "text": rebuilt}]}
+    view = SimpleNamespace(spec=SimpleNamespace(role="child"), owner_words=rebuilt, owner_words_sources={"rows": [
+        {"source": "room_message", "carrier": "room", "row_sha256": digest} for digest in (initial, later)]})
+    core = SimpleNamespace(memory_view=view, section_task_id="helper", dynamic_head_sections=(), dynamic_head_text="")
+    projection = SimpleNamespace(system_message=lambda: messages[0], memory_facts={})
+    resumed.context_fit_plan = SimpleNamespace(core=core, initial_mode="full", projection=lambda _: projection)
+    assert context_input_selection.helper_owner_rows_in_system(resumed, messages) == {initial: "context", later: "context"}
+
+    controls = _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=resumed)
+    assert set(controls["owner_carried_addressed"]) == {initial_addr, later_addr}
+    assert "in your starting words was addressed" in str(messages)
+    assert not (copies / initial_file).exists()
+    assert (copies / later_file).read_bytes() == b"later"
+
+
 @pytest.mark.parametrize("frozen_in_order, previously_carried", [(False, False), (True, False), (True, True)],
                          ids=["saved-nanny-view", "session-work-order", "prior-passive-carriage"])
 def test_paused_session_nanny_delivers_birth_words_without_copying_their_files(
