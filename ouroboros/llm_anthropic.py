@@ -46,7 +46,7 @@ from ouroboros.llm_attempt import (
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.llm_messages import _MessageShapingMixin
-from ouroboros.llm_stream import consume_stream
+from ouroboros.llm_stream import AssembledResponse, consume_stream
 from ouroboros.llm_capability_policy import normalize_reasoning_effort
 from ouroboros.provider_models import anthropic_thinking_off_type
 from ouroboros.reasoning_artifacts import note_replay_omission, pop_replay_omission
@@ -64,7 +64,7 @@ from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
     malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
-    stamp_physical_timing, text_token_counts,
+    response_reported_price, stamp_physical_timing, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
@@ -554,6 +554,7 @@ class _AnthropicLaneMixin:
         resp_dict: Dict[str, Any],
         target: Dict[str, Any],
         prompt_cache_ttl: Optional[str] = None,
+        *, wire_response: Any = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         content_blocks = resp_dict.get("content") or []
         text_parts: List[str] = []
@@ -622,7 +623,10 @@ class _AnthropicLaneMixin:
             usage["cache_write_tokens_by_ttl"] = write_split
         if isinstance(target.get("wire_layout"), dict):  # the shape this call's payload took (``_build_remote_candidate``)
             usage["wire_layout"] = dict(target["wire_layout"])
-        amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
+        if isinstance(wire_response, AssembledResponse):
+            amount, invalid, basis, _ = response_reported_price(resp_dict, raw_usage, wire_response)
+        else:
+            amount, invalid, basis = reported_price(raw_usage, resp_dict.get("total_cost_usd"))
         if basis:
             usage["cost_basis"] = basis
         if amount is not None:
@@ -883,6 +887,7 @@ class _AnthropicLaneMixin:
             body,
             target,
             prompt_cache_ttl=prompt_cache_ttl,
+            wire_response=response,
         )
         if reasoning_omitted and self._provider_body_error(body) is None:
             note_replay_omission(True)

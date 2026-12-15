@@ -1306,8 +1306,10 @@ def cached_tariff_text(
         from ouroboros.provider_models import normalize_model_identity
 
         provider = str(provider or "")
-        model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
-        catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
+        model = str(model or "")
+        catalog = get_pricing(provider=provider, model=model if provider in ("openrouter", "cloudru") else "", allow_live_fetch=False)
+        if provider != "openrouter":
+            model = normalize_model_identity(model)
         if provider == "openrouter":
             pool = admitted_endpoints(catalog, routing, model=model) if routing else catalog
             if not pool:

@@ -11,7 +11,10 @@ import json
 import queue
 import threading
 import time
-from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
+from collections import Counter
+from dataclasses import replace
+from math import isfinite
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
 import logging
 
@@ -19,6 +22,9 @@ from ouroboros.model_slots import local_lane_label
 from ouroboros.provider_models import connection_id, normalize_model_identity, parse_model_route, provider_for_model
 from ouroboros.utils import utc_now_iso
 from ouroboros.config import runtime_setting
+
+if TYPE_CHECKING:
+    from ouroboros.llm_pricing import CloudruCatalog
 
 log = logging.getLogger(__name__)
 
@@ -50,14 +56,37 @@ class PartialEndpointCatalog(NamedTuple):
 
 # Prices are intentionally never seeded from hand-maintained model rows. Each
 # provider cache contains only data returned by that exact route's catalog.
-_cached_pricing: Dict[str | tuple[str, str], PriceRows | PartialEndpointCatalog] = {}
-_pricing_fetched_at: Dict[str | tuple[str, str], float] = {}
-_pricing_observed_at: Dict[str | tuple[str, str], str] = {}
-_pricing_retry_after: Dict[str | tuple[str, str], float] = {}
-_pricing_fetch_in_progress: set[str | tuple[str, str]] = set()
+CatalogKey = str | tuple
+_cached_pricing: Dict[CatalogKey, PriceRows | PartialEndpointCatalog] = {}
+_pricing_fetched_at: Dict[CatalogKey, float] = {}
+_pricing_observed_at: Dict[CatalogKey, str] = {}
+_pricing_retry_after: Dict[CatalogKey, float] = {}
+_pricing_fetch_in_progress: set[CatalogKey] = set()
 # A condition, so a caller that may read and meets a read of the same key in flight waits for its rows (#5062).
 _pricing_lock = threading.Condition()
 _FETCH_TIMEOUT_SEC = 5.0  # one catalog request's own timeout, which also bounds a wait for it
+# Keep recent bindings per Cloud.ru connection, including stale rows for passive estimates.
+_CLOUDRU_IDLE_CATALOGS = 4
+_cloudru_cached_keys: Dict[str, Dict[CatalogKey, None]] = {}
+_cloudru_readers: Counter[CatalogKey] = Counter()
+
+
+def _retain_cloudru_catalog(key: tuple) -> None:
+    """Under the pricing lock: retire idle bindings only, including failed reads' cooldowns."""
+    if key not in _cached_pricing:
+        return
+    keys = _cloudru_cached_keys.setdefault(key[1][1], {})
+    keys.pop(key, None)
+    keys[key] = None
+    idle = [old for old in keys if old not in _cloudru_readers and old not in _pricing_fetch_in_progress]
+    # A run of cold misses must not push out the latest usable (even stale) quote.
+    if priced := next((old for old in reversed(idle) if _cached_pricing.get(old)), None):
+        idle.remove(priced)
+        idle.append(priced)
+    for old in idle[:-_CLOUDRU_IDLE_CATALOGS]:
+        del keys[old]
+        for table in (_cached_pricing, _pricing_fetched_at, _pricing_observed_at, _pricing_retry_after):
+            table.pop(old, None)
 
 
 def _pricing_ttl_sec() -> float:
@@ -68,7 +97,7 @@ def _pricing_ttl_sec() -> float:
         return 21600.0
 
 
-def _fetch_live_rows(provider: str, route_model: str = "") -> PriceRows | PartialEndpointCatalog:
+def _fetch_live_rows(provider: str, route_model: str | CloudruCatalog = "") -> PriceRows | PartialEndpointCatalog:
     if provider == "openrouter":
         if route_model:
             from ouroboros.llm_pricing import fetch_openrouter_endpoint_pricing
@@ -77,12 +106,10 @@ def _fetch_live_rows(provider: str, route_model: str = "") -> PriceRows | Partia
         return fetch_openrouter_pricing(timeout_sec=_FETCH_TIMEOUT_SEC)
     if provider == "cloudru":
         from ouroboros.llm import fetch_cloudru_pricing
-        return fetch_cloudru_pricing(timeout_sec=_FETCH_TIMEOUT_SEC)
+        return fetch_cloudru_pricing(timeout_sec=_FETCH_TIMEOUT_SEC, catalog=route_model)
     return {}
 
 
-# The routes ``get_pricing`` reads a live catalog for. Cloud.ru prices in roubles: its catalog is known only with a
-# positive ``OUROBOROS_RUB_USD_RATE`` (llm_pricing.fetch_cloudru_pricing).
 CATALOG_PROVIDERS = frozenset({"openrouter", "cloudru"})
 
 
@@ -102,8 +129,12 @@ def get_pricing(
     ``require_fresh`` holds a provider's whole catalog to the endpoint lists' rule: past its TTL it answers nothing.
     """
     provider = str(provider or "").strip().lower()
-    if provider not in CATALOG_PROVIDERS or (model and provider != "openrouter"):
+    if provider not in CATALOG_PROVIDERS:
         return {}
+    if provider == "cloudru":
+        from ouroboros.llm_pricing import cloudru_catalog
+
+        return dict(cloudru_rows(cloudru_catalog(model), allow_live_fetch=allow_live_fetch, require_fresh=require_fresh))
     rows = (_read_endpoint_catalog(model, allow_live_fetch) if model
             else _read_catalog(provider, "", allow_live_fetch, require_fresh=require_fresh))
     return {} if isinstance(rows, PartialEndpointCatalog) else dict(rows)
@@ -147,7 +178,7 @@ def read_openrouter_endpoint_catalog(
     return rows, observed_at
 
 
-def _freshness(key: str | tuple[str, str]) -> Tuple[bool, bool]:
+def _freshness(key: CatalogKey) -> Tuple[bool, bool]:
     """Under ``_pricing_lock``: whether ``key``'s cached catalog is fresh, and whether a failed read holds it in its
     retry cooldown (an incomplete endpoint list is fresh only for that cooldown)."""
     retry_later = time.time() < _pricing_retry_after.get(key, 0.0)
@@ -157,7 +188,7 @@ def _freshness(key: str | tuple[str, str]) -> Tuple[bool, bool]:
     return bool(fetched) and time.time() - fetched < _pricing_ttl_sec(), retry_later
 
 
-def _read_catalog(key: str | tuple[str, str], route_model: str, allow_live_fetch: bool, *,
+def _read_catalog(key: CatalogKey, route_model: str | CloudruCatalog, allow_live_fetch: bool, *,
                   force_refresh: bool = False, require_fresh: bool = False) -> PriceRows | PartialEndpointCatalog:
     """One catalog through the shared cache: ``key`` is a provider (its all-model catalog, answered stale unless
     ``require_fresh``) or ``(provider, slug)`` (one model's endpoints, never answered stale). A caller that may read
@@ -174,7 +205,8 @@ def _read_catalog(key: str | tuple[str, str], route_model: str, allow_live_fetch
                 timed_out = not woken or time.monotonic() >= deadline  # a wake-up regained past it is expiry too
                 continue  # woken or timed out: look again at the entry under the reacquired lock
             if not force_refresh and (not allow_live_fetch or fresh or retry_later or flying or timed_out):
-                return {} if (route_model or require_fresh) and not fresh else cached
+                endpoint_read = isinstance(route_model, str) and bool(route_model)
+                return {} if (endpoint_read or require_fresh) and not fresh else cached
             if flying:
                 return cached if fresh else {}
             _pricing_fetch_in_progress.add(key)
@@ -182,7 +214,7 @@ def _read_catalog(key: str | tuple[str, str], route_model: str, allow_live_fetch
     return _fetch_claimed(key, route_model)
 
 
-def _fetch_claimed(key: str | tuple[str, str], route_model: str) -> PriceRows | PartialEndpointCatalog:
+def _fetch_claimed(key: CatalogKey, route_model: str | CloudruCatalog) -> PriceRows | PartialEndpointCatalog:
     """Read ``key``'s catalog as the owner of its claim in ``_pricing_fetch_in_progress`` (taken under the lock by the
     caller), store what came back, then release the claim and wake every waiter, whatever happened."""
     provider = key[0] if isinstance(key, tuple) else key
@@ -190,7 +222,7 @@ def _fetch_claimed(key: str | tuple[str, str], route_model: str) -> PriceRows | 
     try:
         rows = _fetch_live_rows(provider, route_model) if route_model else _fetch_live_rows(provider)
     except Exception as exc:
-        log.warning("Failed to fetch %s pricing catalog: %s", provider, exc)
+        log.warning("Failed to fetch %s pricing catalog (%s)", provider, type(exc).__name__)
     finally:
         observed_iso = utc_now_iso()
         with _pricing_lock:
@@ -206,17 +238,58 @@ def _fetch_claimed(key: str | tuple[str, str], route_model: str) -> PriceRows | 
                 # A missing or incomplete catalogue prices nothing. Avoid its outage delay
                 # on every dispatch, but retry on the short cooldown, not the tariff TTL.
                 _pricing_retry_after[key] = time.time() + 30.0
+            if provider == "cloudru":
+                _retain_cloudru_catalog(key)
             _pricing_lock.notify_all()
     return rows
 
 
+def cloudru_rows(catalog: Optional[CloudruCatalog], *, allow_live_fetch: bool = False,
+                 require_fresh: bool = False, probe_free: bool = False) -> PriceRows:
+    if catalog is None:
+        return {}
+    key = catalog.cache_key
+    with _pricing_lock:
+        _cloudru_readers[key] += 1
+    try:
+        return _read_catalog(key, catalog, allow_live_fetch and (probe_free or catalog.rate is not None),
+                             require_fresh=require_fresh)
+    finally:
+        with _pricing_lock:
+            _cloudru_readers[key] -= 1
+            if not _cloudru_readers[key]:
+                del _cloudru_readers[key]
+            _retain_cloudru_catalog(key)
+
+
+def cloudru_request_tariff(request: Any, *, allow_ordinary_lookup: bool = False,
+                          allow_stale: bool = False) -> Optional[tuple]:
+    """The pinned or fresh quote; a passive review estimate can read an expired row offline."""
+    facts = request.cost_evidence or {}
+    if "cloudru_tariff" in facts:
+        return facts["cloudru_tariff"]
+    return cloudru_rows(request.cloudru_catalog, allow_live_fetch=request.allow_live_fetch and not allow_stale,
+                        require_fresh=not allow_stale, probe_free=allow_ordinary_lookup).get(
+                            normalize_model_identity(request.model))
+
+
+def pin_cloudru_request(request: Any) -> Any:
+    """Pin the physical reservation's quote once, allowing a bound read for free rows even without FX."""
+    if request.cloudru_catalog is None:
+        return request
+    return replace(request, cost_evidence={**(request.cost_evidence or {}), "cloudru_tariff":
+                   cloudru_request_tariff(request, allow_ordinary_lookup=True)})
+
+
 def tariff_read_pending(model: str, *, provider: Optional[str] = None, processing_mode: str = "",
-                        warm: bool = False) -> bool:
+                        warm: bool = False, cloudru: Optional[CloudruCatalog] = None) -> bool:
     """Whether this process is reading the catalog ``zero_tariff`` prices this route by. With ``warm``, a cold one (not
     fresh, no read in flight, no failed read in its retry cooldown) is claimed here and read on one short-lived daemon
     thread: the caller learns at once that it is pending and never reads the network itself (a supervisor-loop door
     skips that work this tick). Nothing is stored beyond the cache the read fills."""
-    read = _catalog_key(_route(model, provider), str(model or "").strip() if processing_mode else "")
+    route = _route(model, provider)
+    read = ((cloudru.cache_key, cloudru) if cloudru else None) if route == "cloudru" else _catalog_key(
+        route, str(model or "").strip() if processing_mode else "")
     if read is None:
         return False
     with _pricing_lock:
@@ -540,6 +613,8 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
         return None
     _rows, pool, endpoint = billed
     if not endpoint:
+        if route == "cloudru":
+            return cloudru_cost(pool(0)[0], prompt_tokens, completion_tokens, cache_usage or {}, nontext=has_nontext_input)
         return _cost_from_pricing(pool(0)[0], prompt_tokens, completion_tokens, cache_usage)
     costs = [_endpoint_cost(row, prompt_tokens, completion_tokens, cache_usage, has_nontext_input=has_nontext_input)
              for row in pool(prompt_tokens) or ()]
@@ -547,7 +622,8 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
 
 
 def _route(model: Any, provider: Optional[str]) -> str:
-    return str(provider or provider_for_model(str(model or "").strip()) or "openrouter").strip().lower()
+    route = provider_for_model(str(model or "").strip()) if provider is None else provider
+    return str(route or "").strip().lower() or "unknown"
 
 
 def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch: bool, routing_pinned: Optional[bool],
@@ -566,7 +642,8 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
             return None  # even the model-level reference tariff belongs only to the public API
     if not processing_mode:
         fresh = {"require_fresh": True} if require_fresh else {}  # the estimate's read keeps its call shape
-        pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch, **fresh).get(
+        pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch,
+                              **({"model": raw_model} if route == "cloudru" else {}), **fresh).get(
             normalize_model_identity(raw_model))
         if not pricing:
             return None
@@ -596,7 +673,7 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
 
 def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: str = "",
                 routing_pinned: Optional[bool] = None, cache_ttl: str = "", has_nontext_input: bool = False,
-                allow_live_fetch: bool = False) -> Optional[bool]:
+                allow_live_fetch: bool = False, cloudru: Optional[CloudruCatalog] = None) -> Optional[bool]:
     """Whether every call the estimate could bound for a request of this shape costs exactly $0, whatever its size.
 
     True only when, at every prompt length and every change of pool membership (each tier threshold and the length
@@ -613,6 +690,15 @@ def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: 
     route = _route(model, provider)
     if route == "local":
         return True
+    if route == "cloudru":
+        from ouroboros.llm_pricing import cloudru_catalog
+
+        rows = cloudru_rows(cloudru or cloudru_catalog(model), allow_live_fetch=allow_live_fetch,
+                           require_fresh=True, probe_free=True)
+        row = rows.get(normalize_model_identity(model))
+        if row is None or processing_mode:
+            return None
+        return True if not any(row) else None if has_nontext_input else False
     billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=True,
                           has_nontext_input=has_nontext_input)
     if billed is None:
@@ -700,6 +786,17 @@ def _cost_from_pricing(pricing: tuple, prompt_tokens: Optional[int], completion_
     return addends[0] + addends[1] + addends[2] + addends[3] + addends[4]
 
 
+def cloudru_cost(tariff: Optional[tuple], prompt: Optional[int], completion: Optional[int],
+                 cache_usage: Dict[str, Any], *, nontext: bool = False) -> Optional[float]:
+    if tariff is None:
+        return None
+    if not any(tariff):
+        return 0.0
+    amount = None if nontext else _cost_from_pricing(tariff, prompt, completion, cache_usage)
+    # A nonzero tariff never proves a free send, even if only a $0 token class was counted or a product underflowed.
+    return amount if amount is not None and amount > 0 and isfinite(amount) else None
+
+
 COST_CLASSES = ("cache_write", "cache_read", "output", "uncached_input")
 
 
@@ -707,7 +804,7 @@ def display_tariffs(provider: Optional[str]) -> Tuple[Dict[str, tuple], str]:
     """The route's tariffs a price DISPLAY may use, never fetched: what this process holds, else what the install's
     dated catalogue record holds (OpenRouter; the server prices no call itself). Keys are
     ``normalize_model_identity`` names; the second value is the record's date when the record answered."""
-    route = str(provider or "openrouter").strip().lower()
+    route = str(provider or "").strip().lower()
     rows = get_pricing(provider=route, allow_live_fetch=False)
     if rows or route != "openrouter":
         return rows, ""
@@ -765,14 +862,17 @@ def write_lifetimes(usage: Dict[str, Any], writes: Optional[int] = None, *,
 
 
 def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
-    """Infer which API key is used: an explicit provider first, else the model name.
+    """An explicit provider's key type, unknown for an unrecognized provider.
 
     ``claudexor`` is explicit route evidence (#1578): a session's seat or observed
-    model text never relabels it as an OpenRouter or Anthropic key, empty model included."""
+    model text never relabels it as an OpenRouter or Anthropic key, empty model included.
+    Callers classifying a requested model may omit the provider to parse the route."""
     provider_name = str(provider or "").strip().lower()
     if provider_name in {"local", "openrouter", "openai", "anthropic", "openai-compatible", "cloudru", "gigachat",
-                         "minimax", "deepseek", "zai", "claudexor"}:
+                         "minimax", "deepseek", "zai", "claudexor", "unknown"}:
         return provider_name
+    if provider_name:
+        return "unknown"
     raw_model = str(model or "").strip()
     route = parse_model_route(raw_model)
     if route.kind != "openrouter":
@@ -815,8 +915,7 @@ def infer_provider_from_model(model: str) -> str:
       gigachat::*           → "gigachat"
       anything else         → "openrouter"  (un-prefixed OpenRouter routing)
 
-    Used by review-pipeline emitters to ensure /api/cost-breakdown attribution
-    is correct regardless of which provider the model actually routes through.
+    This classifies requested routes, not missing evidence after a send.
     """
     provider = provider_for_model(model)
     # Historical billing attribution: local-suffixed ids billed as openrouter.
@@ -847,7 +946,7 @@ def infer_model_category(model: str) -> str:
 
 
 def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
-                         provider: str = "openrouter") -> tuple[Optional[float], str, str, bool]:
+                         provider: str = "unknown") -> tuple[Optional[float], str, str, bool]:
     """Project reported cash, estimating only absent prices; mutate the usage facts together.
 
     Callers pass normalized usage, including the host's ``cost_invalid`` marker.
@@ -861,7 +960,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
     raw_cost = usage.get("cost")
     cost = provider_cost_value(raw_cost)
     display_model = str(usage.get("resolved_model") or model)
-    provider = "local" if use_local else str(usage.get("provider") or provider)
+    provider = "local" if use_local else (str(usage.get("provider") or provider).strip().lower() or "unknown")
     estimated = bool(usage.get("cost_estimated"))
     if use_local:
         cost, estimated = 0.0, False
@@ -871,7 +970,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
         log.warning("Provider reported an invalid cost (type=%s) for %s; keeping unknown, skipping estimation",
                     type(raw_cost).__name__, display_model)
         usage["cost_invalid"] = True
-    elif (cost is None and provider != "claudexor" and not usage.get("provider_reported_cost_only")
+    elif (cost is None and provider not in {"claudexor", "cloudru", "unknown"} and not usage.get("provider_reported_cost_only")
           and any(counts := text_token_counts(usage))
           and not has_nontext_usage(usage) and not malformed_token_counts(usage)
           and usage.get("cost_coverage") != "partial"):
@@ -886,7 +985,7 @@ def normalize_usage_cost(usage: Dict[str, Any], *, model: str, use_local: bool,
             provider=provider, **({"processing_mode": processing_mode} if processing_mode else {}),
         )
         estimated = cost is not None
-    usage.update(cost=cost, cost_estimated=estimated)
+    usage.update(provider=provider, cost=cost, cost_estimated=estimated)
     if cost is None or estimated:
         usage["cost_final"] = False
     return cost, display_model, provider, estimated
@@ -934,8 +1033,7 @@ def emit_llm_usage_event(
         from ouroboros.provider_connections import PROVIDER_KINDS
         from ouroboros.provider_models import parse_model_route
 
-        resolved_provider = provider or str(usage.get("provider") or "") or (
-            "local" if str(model or "").endswith(" (local)") else "openrouter")
+        resolved_provider = str(provider or usage.get("provider") or "").strip().lower() or "unknown"
         resolved_connection = str(usage.get("connection") or "").strip()
         if not resolved_connection and resolved_provider in PROVIDER_KINDS:
             resolved_connection = parse_model_route(str(model or ""), use_local=False).connection or "default"
@@ -974,13 +1072,14 @@ def emit_llm_usage_event(
 
 
 def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, model: str = "", *,
-                 search: bool = False, full_route: str = "") -> str:
+                 search: bool = False, full_route: str = "", live: bool = False, has_nontext_input: bool = False) -> str:
     """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money), ``catalog``
     (its provider's live catalog, ``get_pricing``), ``manual`` (the owner's own tariff for a route no catalog prices,
     ``manual_pricing``; ``full_route`` names its connection), ``unknown`` (a call adds nothing to known spend), or
     only under a condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
     ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed in USD) or
-    ``usd`` (a search on a key billed in USD)."""
+    ``usd`` (a search on a key billed in USD). Cloud.ru uses ``live`` only for Settings' current read;
+    a draft does not acquire a live dispatch revision. ``has_nontext_input`` needs a Cloud.ru free row."""
     kind = str(provider or "").strip().lower()
     if kind in ("local", "claudexor"):
         return "local" if kind == "local" else "subscription"
@@ -989,17 +1088,15 @@ def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, mo
 
         return price_condition(model, search=search) or "unknown"
     if kind == "cloudru":
-        read = settings.get if settings is not None else (lambda key: runtime_setting(key, ""))
-        try:
-            rate = float(read("OUROBOROS_RUB_USD_RATE") or 0)
-        except (TypeError, ValueError):
-            rate = 0.0
-        # One catalog for every Cloud.ru connection, read with the built-in one's key as the resolver finds it
-        # (llm_pricing.fetch_cloudru_pricing).
-        from ouroboros.provider_models import model_has_credentials, provider_has_credentials_in_settings
-        keyed = (provider_has_credentials_in_settings("cloudru", dict(settings)) if settings is not None
-                 else model_has_credentials("cloudru::"))
-        return "catalog" if rate > 0 and keyed else "unknown"
+        from ouroboros.llm_pricing import cloudru_catalog, saved_cloudru_catalog
+
+        route = full_route or model
+        catalog = saved_cloudru_catalog(route, settings) if live and settings is not None else cloudru_catalog(
+            route, settings=settings)
+        if catalog and ((catalog.rate is not None and not has_nontext_input) or zero_tariff(
+                route, provider=kind, cloudru=catalog, has_nontext_input=has_nontext_input) is True):
+            return "catalog"
+        return "unknown"
     from ouroboros.manual_pricing import route_price_source  # OpenRouter's catalog, else the owner's tariff
 
     return route_price_source(kind, full_route or model, settings, search=search, read_setting=runtime_setting)
@@ -1046,9 +1143,9 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     ``subagents`` is the resolved catalog, else the document's). Partly counted, ``{name, condition}``: a group whose
     every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``).
     ``off_peak_usd`` and the owner's flat tariff (``manual``) price text alone, so Vision, whose every call carries an
-    image, is not counted there; neither is a group whose calls on a route are sent in a special mode, the tier their
-    dispatch resolves (``special_mode``). The Main chat's own model joins Main's routes only while the owner's tariff
-    prices it, so an empty table leaves the display as it was.
+    image, is not counted there. Cloud.ru Vision needs a fresh free tariff; paid text rates cannot bound it.
+    A flat tariff does not cover a special mode (``special_mode``). The Main chat's own model joins Main's routes
+    only while the owner's tariff prices it, so an empty table leaves the display as it was.
     ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
     beneath every role resolves here too."""
     from ouroboros.composer_cognition import main_chat_choice
@@ -1137,8 +1234,9 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
         if not model:
             return "catalog"
         route = parse_model_route(model, use_local=local)
-        said = price_source(route.kind, settings, route.model, full_route=model)
-        if said == "catalog" and (private_base(model) or (
+        said = price_source(route.kind, settings, route.model, full_route=model, live=live,
+                            has_nontext_input=role == "vision")
+        if said == "catalog" and route.kind != "cloudru" and (private_base(model) or (
                 role == "vision" and route.kind == "openrouter" and openrouter_has_conditional_media(route.model))):
             return "unknown"
         return "unknown" if said == "manual" and special_mode(model, local, role, override=override) else said

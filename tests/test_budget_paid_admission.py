@@ -178,20 +178,25 @@ def test_unreadable_model_cash_matters_only_if_it_can_decide_the_wave(data_root,
 ])
 def test_a_review_prices_the_fieldless_request_only_the_selected_cloudru_route_sends(
         data_root, monkeypatch, name, tier, custom_endpoint, bound):
+    import time
     from dataclasses import replace
     from ouroboros import pricing
     from ouroboros.llm import LLMClient
     from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.llm_pricing import cloudru_catalog
     from ouroboros.llm_routing import resolve_target
     from ouroboros.model_slots import CALL_TIERS
 
     _reach_global_limit(data_root)
+    settings = {"CLOUDRU_FOUNDATION_MODELS_API_KEY": "offline-test"}
+    public = cloudru_catalog(settings=settings).cache_key
     # The first tuple is the cached tariff for an is_billable=false catalog row.
-    monkeypatch.setattr(pricing, "_cached_pricing", {"cloudru": {
+    monkeypatch.setattr(pricing, "_cached_pricing", {public: {
         "cloudru/free": (0.0, 0.0, 0.0, 0.0), "cloudru/metered": (0.0, None, None, 5.0)}})
-    monkeypatch.setattr(pricing, "_pricing_fetched_at", {})
+    monkeypatch.setattr(pricing, "_pricing_fetched_at", {public: time.time()})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail("unexpected catalog fetch"))
-    settings = {"CLOUDRU_FOUNDATION_MODELS_BASE_URL": "https://private.invalid/v1"} if custom_endpoint else {}
+    if custom_endpoint:
+        settings["CLOUDRU_FOUNDATION_MODELS_BASE_URL"] = "https://private.invalid/v1"
     model = f"cloudru::{name}"
     target = resolve_target(model, settings)
     before = ledger_rows(data_root)
@@ -227,11 +232,14 @@ def test_a_review_tier_on_a_transport_with_unknown_carriers_stays_unpriced(data_
     seat stays unpriced while the update door's projection prices the request as sent."""
     import time
     from ouroboros import llm_routing, pricing
+    from ouroboros.llm_pricing import cloudru_catalog
     from ouroboros.llm_routing import resolve_target
     from ouroboros.usage_admission import projected_pricing_request
 
-    monkeypatch.setattr(pricing, "_cached_pricing", {"cloudru": {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}})
-    monkeypatch.setattr(pricing, "_pricing_fetched_at", {"cloudru": time.time()})
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+    key = cloudru_catalog().cache_key
+    monkeypatch.setattr(pricing, "_cached_pricing", {key: {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}})
+    monkeypatch.setattr(pricing, "_pricing_fetched_at", {key: time.time()})
     monkeypatch.setattr(pricing, "_fetch_live_rows", lambda *args: pytest.fail("unexpected catalog fetch"))
 
     def bound(review):
@@ -996,7 +1004,7 @@ def test_at_the_limit_an_assisted_update_starts_only_when_every_actor_is_free(da
 
 
 def _cloudru_reviewer(monkeypatch, billable):
-    """One API reviewer seat on the public built-in Cloud.ru connection, whose provider-wide catalog the production
+    """One API reviewer seat on the public built-in Cloud.ru connection, whose catalog the production
     parser reads from an offline ``/models`` answer billing it as ``billable[0]`` says; returns each read's billing."""
     import json
     import requests
@@ -1017,6 +1025,7 @@ def _cloudru_reviewer(monkeypatch, billable):
         assert url == "https://foundation-models.api.cloud.ru/v1/models", url
         reads.append(billable[0])
         response = MagicMock()
+        response.status_code = 200
         response.json.return_value = {"data": [{"id": "reviewer", "metadata": {
             "is_billable": billable[0], "prompt_tokens_cost": 100, "generated_tokens_cost": 200}}]}
         return response
@@ -1054,7 +1063,9 @@ def test_the_update_door_decides_each_seat_by_its_fresh_size_free_tariff(data_ro
     catalog_reads = _cloudru_reviewer(monkeypatch, billable)
     assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
     if expired:
-        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+        from ouroboros.llm_pricing import cloudru_catalog
+
+        pricing._pricing_fetched_at[cloudru_catalog().cache_key] -= pricing._pricing_ttl_sec() + 1
     billable[0] = current
     assert control._assisted_update_pays() is pays
     assert catalog_reads == [previous] + [current] * reads
@@ -1188,7 +1199,9 @@ def test_the_commit_gates_binding_wave_never_prices_by_an_expired_catalog(data_r
     catalog_reads = _cloudru_reviewer(monkeypatch, billable)
     assert pricing.get_pricing(provider="cloudru")["cloudru/reviewer"][0] == float(previous) and catalog_reads
     if expired:
-        pricing._pricing_fetched_at["cloudru"] -= pricing._pricing_ttl_sec() + 1
+        from ouroboros.llm_pricing import cloudru_catalog
+
+        pricing._pricing_fetched_at[cloudru_catalog().cache_key] -= pricing._pricing_ttl_sec() + 1
     billable[0] = current
     passive = ua.review_wave_admission(data_root, models=["cloudru::reviewer"], root_task_id="display",
                                        prompt_chars=400, max_completion_tokens=100, use_local=False)

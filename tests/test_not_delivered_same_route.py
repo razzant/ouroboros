@@ -3,7 +3,8 @@
 The receipt proves the complete request never reached the provider and generation never started ($0, released
 custody). It takes the ordinary same-request bound that already repeats an overloaded route (``max_retries``
 attempts, pauses 4 s then 8 s) before the configured-route walk and the free wait; never a cooldown, never a
-second burst inside an open wait episode. Typed Claudexor daemon-hop prepare failures share this bound, then wait
+second burst on ordinary episode redials. A freshly granted primary continuation after a lost answer is tested
+with the native operation and ledger below. Typed Claudexor daemon-hop prepare failures share this bound, then wait
 on their model instead of walking (``test_claudexor_engine_wait_first``).
 Direct-API connects, undated pool refusals, local slot refusals and held paid repeats keep one attempt.
 """
@@ -26,6 +27,8 @@ from ouroboros.loop_llm_call import (RETRY_WALL_EXHAUSTED_KEY, RESTORED_UNKNOWN_
                                      call_llm_with_retry, classify_llm_exception)
 from ouroboros.tools.registry import ToolRegistry
 from tests.test_loop_transport_wait import _counting_chain, _loop_kwargs, _read_network_wait_events, _typed_transport_exc
+from tests._native_model_testing import MODEL, ROUTE, _bounded_creates, _reply, result, setup as setup
+from tests._usage_store_testing import ledger_rows
 
 
 def _receipt(code: str = "transport_not_delivered", basis: str = "incomplete_upload", *,
@@ -226,6 +229,219 @@ def test_a_spent_burst_walks_the_configured_route(tmp_path, monkeypatch, loop_en
         **_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], llm=llm))
     assert result == "fallback-ok"
     assert llm.calls == 3 and chain_calls["n"] == 1
+
+
+@pytest.mark.parametrize("ending, selected", [
+    ("answered", MODEL),
+    pytest.param("answered", MODEL.replace("::", "@default::", 1), id="owned-default-spelling"),
+    *((ending, MODEL) for ending in ("exhausted", "missing_proof", "unknown_upload", "mixed_operations",
+                                    "generation_conflict", "delivery_state_conflict", "response_conflict",
+                                    "different_model", "conflicting_accounts")),
+])
+def test_lost_answer_continuation_repeats_only_proven_non_delivery_on_the_primary(setup, monkeypatch, loop_env, ending, selected):
+    """The real round gate, engine adapter and ledger run; only provider I/O and the spare's answer are synthetic."""
+    root, gateway, llm = setup
+    logs = root / "logs"
+
+    def refusal(code, outcome="failed", **context):
+        value = result(outcome=outcome, problem={"code": code, "message": "EPIPE after upload started",
+                                                "context": context, "retryable": code == "transport_not_delivered"})
+        return {**value, "message": None, "usage": None, "cost": None}
+
+    old = refusal("transport_unknown", "unknown")
+    legacy = refusal("transport_not_delivered", proof="connection_not_written")
+    delivery = {"state": "not_delivered", "responseReceived": False, "basis": "incomplete_upload",
+                "bodyBytes": 4_910_776, "handedOffBytes": 397_312}
+    unsent = refusal("transport_not_delivered", generationStarted=False, requestDelivery=delivery)
+    reply = _reply(ROUTE, {"role": "assistant", "content": "primary answered"})
+    cases = {
+        "answered": ([legacy, unsent, reply], ["not_started", "not_started", "response_received"], ["released", "released", "settled"]),
+        "exhausted": ([unsent] * 3, ["not_started"] * 3, ["released"] * 3),
+        "missing_proof": ([unsent], ["not_started"], ["released"]),
+        "unknown_upload": ([old], ["unknown"], ["unresolved"]),
+        "mixed_operations": ([refusal("auth_changed"), unsent], ["not_started"] * 2, ["released"] * 2),
+    }
+    replies, dispatch, states = cases.get(ending, ([unsent], ["not_started"], ["released"]))
+    gateway.results, gateway.dispatch = [old, *replies], ["unknown", *dispatch]
+    _bounded_creates(monkeypatch, gateway, len(gateway.results))
+    original_detail = gateway.detail
+
+    def detail(index):
+        row = original_detail(index)
+        if ending == "missing_proof" and index == 1:
+            row["response"] = {"state": "absent"}  # the label alone never proves this missing terminal result
+        if index == 1 and ending == "delivery_state_conflict":
+            row["problem"] = {**unsent["problem"], "context": {"requestDelivery": {**delivery, "state": "unknown"}}}
+        if index == 1 and ending == "conflicting_accounts":
+            row["dispatch"]["route"] = {**ROUTE, "credentialProfileId": "account-b"}
+        if row["dispatch"]["state"] == "not_started" and gateway.results[index]["problem"]["code"] != "auth_changed":
+            row["dispatch"]["startedAt"] = "2026-09-30T00:00:00Z"  # upload's clock is not proof generation ran
+        return row
+
+    if ending == "generation_conflict":
+        unsent["problem"]["context"]["generationStarted"] = True
+    elif ending == "response_conflict":
+        delivery["responseReceived"] = True
+    elif ending == "different_model":
+        unsent["route"]["model"] = "different-model"
+    monkeypatch.setattr(gateway, "detail", detail)
+    observed = []
+
+    def recovered(*args, **kwargs):
+        observed.append(len(gateway.creates))
+        return {"kind": "upstream_http", "status_code": 200}
+
+    monkeypatch.setattr(loop_transport, "upstream_transport_reachable", recovered)
+    chain, chain_calls = _counting_chain(answer_on=1)
+    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", chain)
+    monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "other/model")
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    tools = ToolRegistry(repo_dir=root, drive_root=root)
+    tools._ctx.task_model_override = selected
+    kwargs = _loop_kwargs(logs, tools, [], llm=llm) | {"drive_root": root, "task_id": "task-one"}
+    text, usage, _trace = run_llm_loop(**kwargs)
+
+    answered = ending == "answered"
+    assert (text, chain_calls["n"]) == (("primary answered", 0) if answered else ("fallback-ok", 1))
+    assert observed == [1] and len(gateway.creates) == len(set(gateway.creates)) == len(states) + 1
+    rows = [r for r in ledger_rows(root) if r["provider"] == "claudexor"]
+    assert [r["state"] for r in rows] == ["unresolved", *states]
+    assert {r["model"] for r in rows} == {MODEL}  # accounting uses the canonical owned-engine spelling
+    assert len({r["attempt_id"] for r in rows}) == len(rows)
+    assert "Transport recovery" not in json.dumps(gateway.uploads[0][0]["messages"])
+    for payload, _key in gateway.uploads[1:]:
+        notices = [str(m.get("content")) for m in payload["messages"] if "Transport recovery" in str(m.get("content"))]
+        assert len(notices) == 1 and rows[0]["attempt_id"] in notices[0]
+    assert usage["transport_recovery"]["old_outcome"] == "unknown"
+    assert len([r for r in _read_network_wait_events(logs) if r["phase"] == "entered"]) == 1
+    assert loop_env[0] == 4.0  # original episode backoff, followed by the ordinary inline waits only for proved releases
+    assert _jittered_ok(loop_env[1:], (4.0, 8.0) if ending in {"answered", "exhausted"} else ())
+
+
+@pytest.mark.parametrize("timing, before, after", [
+    pytest.param("unchanged", "account-a", "account-a", id="pin-unchanged"),
+    pytest.param("unchanged", "", "", id="auto-unchanged"),
+    pytest.param("backoff", "account-a", "account-b", id="pin-moves-during-backoff"),
+    pytest.param("backoff", "account-a", "", id="pin-clears-during-backoff"),
+    pytest.param("backoff", "", "account-b", id="auto-pinned-during-backoff"),
+    pytest.param("after_check", "account-a", "account-b", id="pin-moves-after-check"),
+    pytest.param("after_check", "", "account-b", id="auto-pinned-after-check"),
+])
+def test_granted_repeat_binds_the_same_account_choice_through_settings_edits(setup, monkeypatch, loop_env, timing, before, after):
+    """Drive saved Settings, the real recovery probe and the upload wire; a new pin may be used only after handover."""
+    from datetime import datetime, timezone
+    from ouroboros import config, llm_claudexor, loop_llm_call
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
+    from ouroboros.utils import atomic_write_json
+    from tests._native_model_testing import ROUTE_B
+
+    root, gateway, llm = setup
+    settings = root / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+
+    def save(pin):
+        atomic_write_json(settings, {"OUROBOROS_MODEL": MODEL, "USE_LOCAL_MAIN": False,
+                                    MODEL_ACCOUNTS_KEY: {"main": pin}, "OUROBOROS_MODEL_FALLBACKS": "other/model"})
+
+    save(before)
+    actual = after if timing == "backoff" else before
+    route = ROUTE_B if actual == "account-b" else ROUTE
+    old = result(outcome="unknown", problem={"code": "transport_unknown", "message": "Lost provider outcome."})
+    released = result(outcome="failed", problem={"code": "transport_not_delivered", "message": "Upload was not delivered.",
+                                                 "context": {"generationStarted": False}})
+    gateway.results = [{**row, "message": None, "usage": None, "cost": None} for row in (old, released)]
+    gateway.results.append(_reply(route, {"role": "assistant", "content": "primary answered"}))
+    gateway.dispatch = ["unknown", "not_started", "response_received"]
+    _bounded_creates(monkeypatch, gateway, 3)
+
+    # Keep the real probe's comparison against the lost operation's profile. If it still owns the loop after the
+    # move it must not falsely report the new profile as recovered. Bound the test if that leaves it waiting.
+    def catalog(source, account, **_kwargs):
+        assert account == "account-a" and len(gateway.creates) == 1
+        return {**ROUTE, "observedAt": datetime.now(timezone.utc).isoformat(), "provenance": "provider_http",
+                "models": [{"id": ROUTE["model"]}]}
+
+    monkeypatch.setattr(llm_claudexor, "model_catalog", catalog)
+
+    def wait(sec, wake):
+        loop_env.append(sec)
+        assert len(loop_env) <= 2, "the old outage kept waiting after Settings moved"
+        if timing == "backoff" and len(gateway.creates) == 2:
+            save(after)
+        return wake()
+
+    monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", wait)
+    prepare = loop_llm_call._prepare_main_messages
+
+    def prepare_then_save(*args, **kwargs):
+        if timing == "after_check" and kwargs.get("fresh_attempt") and len(gateway.creates) == 2:
+            save(after)  # later than the binding check, earlier than target/account resolution and upload
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(loop_llm_call, "_prepare_main_messages", prepare_then_save)
+    chain, chain_calls = _counting_chain(answer_on=1)
+    monkeypatch.setattr(loop_mod, "_run_cross_model_fallback_chain", chain)
+    tools = ToolRegistry(repo_dir=root, drive_root=root)  # follow Main; no task pin that can hide the Settings change
+    logs = root / "logs"
+    kwargs = _loop_kwargs(logs, tools, [], llm=llm) | {"drive_root": root, "task_id": "task-one"}
+    text, usage, _trace = run_llm_loop(**kwargs)
+
+    assert (text, chain_calls["n"]) == ("primary answered", 0)
+    assert len(gateway.creates) == len(set(gateway.creates)) == 3
+    accounts = [payload["account"] for payload, _ in gateway.uploads]
+    assert [(a["mode"], a.get("profileId", "")) for a in accounts] == [
+        ("pin" if pin else "auto", pin) for pin in (before, before, actual)]
+    assert json.loads(settings.read_text())[MODEL_ACCOUNTS_KEY]["main"] == after
+    rows = [r for r in ledger_rows(root) if r["provider"] == "claudexor"]
+    assert [r["state"] for r in rows] == ["unresolved", "released", "settled"]
+    assert usage["transport_recovery"]["old_outcome"] == "unknown"
+    assert [r["detail"] for r in _read_network_wait_events(logs) if r["phase"] == "ended"] == (
+        ["continuation_route_moved"] if timing == "backoff" else [])
+
+
+@pytest.mark.parametrize("different", [
+    {"model": "claudexor@other::codex=exact-model"},
+    {"model": "claudexor::other-source=exact-model"},
+    {"model": "claudexor::codex=exact-model (local)"},  # a literal model suffix on a known network route
+    {"use_local": True}, {"role": "fallback:0"}, {"credential_profile_id": "account-b"},
+])
+def test_continuation_cannot_borrow_a_non_delivery_from_another_binding(setup, different):
+    from ouroboros.failure_classification import PrimaryContinuationRetry
+
+    _, gateway, client = setup
+    failure = result(outcome="failed", problem={"code": "transport_not_delivered", "context": {"generationStarted": False}})
+    gateway.results = [dict(failure, message=None, usage=None, cost=None)]
+    gateway.dispatch = ["not_started"]
+    with pytest.raises(ClaudexorModelNotDispatched) as caught:
+        client.chat([{"role": "user", "content": "hi"}], MODEL, model_role="main", model_account_override="account-a")
+    error = caught.value
+    retry = PrimaryContinuationRetry(None, None, "main", (MODEL, False, "account-a"))
+    error.model_role_route = {"role": "main", "model": MODEL.replace("::", "@default::", 1),
+                              "use_local": False, "credential_profile_id": "account-a"}
+    assert retry.matches(error)
+    error.model_role_route.update(different)
+    assert not retry.matches(error)
+
+
+def test_continuation_retry_respects_the_live_wait_bound_and_control(monkeypatch):
+    from types import SimpleNamespace
+    from ouroboros.failure_classification import PrimaryContinuationRetry
+    from ouroboros.model_wait import ModelWaitInterrupted
+
+    episode = loop_transport.TransportWaitEpisode(started_monotonic=time.monotonic(), wait_bound_sec=2.0)
+    control = []
+    monkeypatch.setattr("ouroboros.model_wait.current_model_wait", lambda: SimpleNamespace(
+        control_reason=lambda: "", pre_dispatch_pause=lambda: control[-1] if control else ""))
+    retry = PrimaryContinuationRetry(episode, None, "main", (MODEL, False, ""))
+    assert not retry.sleep(4.0, None, None, lambda *_a, **_kw: pytest.fail("wait beyond the episode"))
+
+    def wait(_delay, _deadline, *, wake_check):
+        control.append("owner_pause")
+        return not wake_check()
+
+    with pytest.raises(ModelWaitInterrupted) as caught:
+        retry.sleep(0.0, None, None, wait)
+    assert caught.value.control_reason == "owner_pause"
 
 
 def test_an_episode_redial_is_one_attempt_after_the_burst(tmp_path, loop_env, slept):

@@ -162,7 +162,8 @@ def test_selection_is_the_old_full_scan_minus_ended_custody(env):
         _clone(env, source, variants, tag=str(index))
     with usage_store.read(env.root) as txn:
         full = txn.open_attempts()
-        selected = txn.attempts(f"{usage_store._OPEN_PREDICATE} AND {duty._RECOVERABLE}")
+        captured = txn.recoverable_attempt_rows()
+    selected = usage_store.decode_attempts(captured)
     old = {row["attempt_id"] for row in full if _old_filter(row)}
     ended = {row["attempt_id"] for row in full if _old_filter(row) and is_abandoned_settlement(row)
              and (row.get("recovery") or {}).get("outcome") in {"terminal", "operation_gone"}}
@@ -215,6 +216,27 @@ def test_ended_custody_selection_is_recomputed_from_rows_after_a_restart(env, mo
     reconcile_abandoned_usage(env.root)
     assert calls == ["ended", "running", "running"] and _final(env, ended) == row
     assert reads == [ended.attempt_id, running.attempt_id, running.attempt_id]
+
+
+def test_downgrade_recovery_update_invalidates_the_old_hint(env, monkeypatch):
+    _terminal(env)
+    reservation = _attempt(env, provider="claudexor")
+    usage.terminalize_abandoned_attempt(reservation, reason="fixture")
+    _record(env, reservation, {"outcome": "terminal"})
+    with usage_store.hold(env.root) as txn:
+        txn.conn.execute("PRAGMA trusted_schema=OFF")
+        # Previous body's metadata-only update does not know the hint column.
+        assert txn.conn.execute("UPDATE attempts SET extra=json_set(extra, '$.recovery', json(?)), revision=revision+1 "
+                                "WHERE attempt_id=? AND revision=?",
+                                ('{"outcome":"unresolved"}', reservation.attempt_id,
+                                 txn.attempt(reservation.attempt_id)["revision"])).rowcount == 1
+    usage_store.forget(env.root)
+    _remote_receipt(env, reservation, "late")
+    reads = _reads(monkeypatch)
+    reconcile_abandoned_usage(env.root)
+    row = _final(env, reservation)
+    assert reads == [reservation.attempt_id]
+    assert row["settle_reason"] == "late_receipt" and row["cost_usd"] == 0.4
 
 
 def test_a_receipt_racing_the_terminal_mark_stays_authoritative(env, monkeypatch):

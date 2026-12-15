@@ -64,6 +64,64 @@ def legacy_lookup_recipient(row: dict, target: dict) -> str | None:
     return None if str(target["api_key"]) in unquote(recipient) else recipient
 
 
+def is_bound_chat_post(binding: dict | None, response) -> bool:
+    """A reply to the original SDK POST, not to a redirect or another recipient."""
+    import httpx
+
+    endpoint = (binding or {}).get("endpoint")
+    if not endpoint or not isinstance(response, httpx.Response) or response.history:
+        return False
+    try:
+        wire = response.request
+    except RuntimeError:
+        return False
+    return wire.method == "POST" and wire.url == httpx.URL(endpoint + "chat/completions")
+
+
+def http_error_generations(request, error, payload) -> tuple | None:
+    """HTTP errors thrown before assembly see headers first, then the retained body. None leaves stream recovery alone."""
+    import httpx
+
+    response = getattr(error, "response", None)
+    if request is None or request.provider != "openrouter" or not isinstance(response, httpx.Response) or not response.is_error:
+        return None
+    if not is_bound_chat_post(request.provider_receipt_binding, response):
+        return ()
+    headers = tuple(value for field in response.headers.get_list("x-generation-id")
+                    if (value := field.strip(" \t")) and all("!" <= char <= "~" and char != "," for char in value))
+    body_id = payload.get("id") if isinstance(payload, dict) else None
+    alternate = getattr(error, "refusal_alternate_payload", None)
+    # An alternate SDK view may contradict a bound ID, but cannot establish one by itself.
+    return (*headers, body_id, alternate.get("id") if (headers or body_id) and isinstance(alternate, dict) else None)
+
+
+def unbound_response_generations(error, payload) -> tuple:
+    """Recover a stream's own uncommitted binding or the usual non-stream body ID."""
+    receipt = (getattr(error, "stream_receipt", None) if error is not None else
+               payload.get("_stream_receipt") if isinstance(payload, dict) else None)
+    receipt = receipt if isinstance(receipt, dict) else {}
+    if receipt.get("generation_bound"):
+        return ()
+    first = receipt.get("generation_id") or (payload.get("id") if isinstance(payload, dict) else None)
+    return tuple(value for value in (first, receipt.get("conflicting_generation_id")) if value)
+
+
+def generation_evidence(row: dict | None, *observed) -> dict:
+    """One update for the first ID and first conflict; neither can be overwritten."""
+    binding = (row or {}).get("provider_receipt_binding")
+    if not row or row.get("provider") != "openrouter" or not binding or binding.get("conflict"):
+        return {}
+    updated = dict(binding)
+    for generation_id in observed:
+        if not isinstance(generation_id, str) or not generation_id or generation_id == updated.get("generation_id"):
+            continue
+        if updated.get("generation_id"):
+            updated["conflict"] = {"observed_generation_id": generation_id}
+            break
+        updated["generation_id"] = generation_id
+    return {"provider_receipt_binding": updated} if updated != binding else {}
+
+
 def bind_generation(generation_id: str, *, reservation=None) -> None:
     """Bind the provider's observed identity to one explicit or ambient send."""
     from ouroboros import usage_accounting as usage
@@ -74,14 +132,8 @@ def bind_generation(generation_id: str, *, reservation=None) -> None:
         return
     with usage._locked(root) as view:
         row = view.attempt(capture.attempt_id)
-        binding = dict((row or {}).get("provider_receipt_binding") or {})
-        if not binding or binding.get("generation_id") == generation_id or binding.get("conflict"):
-            return
-        if binding.get("generation_id"):
-            binding["conflict"] = {"observed_generation_id": generation_id}
-        else:
-            binding["generation_id"] = generation_id
-        view.record_evidence(capture.attempt_id, {"provider_receipt_binding": binding}, expected_revision=row["revision"])
+        if evidence := generation_evidence(row, generation_id):
+            view.record_evidence(capture.attempt_id, evidence, expected_revision=row["revision"])
 
 
 def apply_retained_receipt(root, attempt_id: str, receipt: dict, *, expected_revision=None) -> dict:

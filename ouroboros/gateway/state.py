@@ -1053,6 +1053,8 @@ def _fold_running_direct_row(act: Optional[dict], row: Dict[str, Any], work_fact
     if work_facts is not None:
         entry = work_facts.setdefault(task_id, {})
         entry["queue_custodied"] = True
+        if type(attempt := row.get("_queue_attempt")) is int and attempt >= 0:
+            entry["queue_attempt"] = attempt  # observed RUNNING ordinal, not the physical attempt or a display default
         if row.get("_presence_turn"):
             entry["_presence_turn"] = True
         if row.get("silence_attention"):  # its silence: RUNNING's

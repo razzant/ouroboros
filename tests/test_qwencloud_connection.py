@@ -444,6 +444,25 @@ def test_the_task_loop_reads_a_send_to_qwencloud_by_its_reference(qwen, monkeypa
         assert classify_llm_exception(other.value).kind == "quota_exhausted"
 
 
+def test_a_returned_quota_body_reads_by_the_key_it_was_sent_with(qwen, monkeypatch, tmp_path):
+    """A body's ``insufficient_quota`` is QwenCloud's token rate, so its row's answer never parks a work as unpaid; the
+    same body from any other compatible server stays a billing refusal. The compatible lane marks the row's own error."""
+    from ouroboros.failure_classification import confirmed_api_key_refusal
+    from ouroboros.llm_observability import SendRefusals
+    from ouroboros.route_health import API_KEY_BILLING
+    from ouroboros.transport_custody import track_physical_attempts
+
+    qwen.refusal = (200, "insufficient_quota")
+    for route, row, reading in ((ROUTE, ROW, None), ("openai-compatible@lab::m", LAB, API_KEY_BILLING)):
+        monkeypatch.setenv("OUROBOROS_CONNECTIONS", json.dumps([row]))
+        tracker = SendRefusals(None, tmp_path, None, {})
+        with track_physical_attempts(tracker):
+            _message, usage = _chat(model=route, max_tokens=16)
+        assert usage["provider_error"].get("qwencloud", False) is (row is ROW)
+        refusal = tracker.api_key_refusal(usage=usage)
+        assert (refusal and confirmed_api_key_refusal(refusal, model=route, use_local=False)) == reading
+
+
 def test_a_qwencloud_key_without_its_api_key_is_not_ready_anywhere(qwen, monkeypatch):
     """Readiness, the pickers' meta and the route all read one fact: a QwenCloud key has no keyless setting. Without its
     API key it is unconfigured and refused as a missing credential; every keyless key without the profile is as before."""

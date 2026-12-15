@@ -213,6 +213,58 @@ def _stop_clear(root, task_id, operation_wait):
         return False  # Immediate stop, Panic or unreadable control open no new save.
 
 
+def review_wait_view(root, task_id, wait_id):
+    """An addressed, passive read for a mounted Main editor whose author may no longer run."""
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
+    from ouroboros.installation_stop import installation_panic
+    from ouroboros.projects_registry import RoomResolver, project_of_room
+    from ouroboros.review_operation import review_operation_controller
+    from ouroboros.server_control import panic_termination_requested
+    from ouroboros.task_results import load_task_result
+
+    try:
+        if panic_termination_requested() or installation_panic(root, strict_receipt=True):
+            return None
+        owner = review_operation_controller(root, task_id, wait_id)
+        if owner is None:
+            return None
+
+        # The proof is for controls on a live review, not for inclusion in Main's attention list.
+        def waiting(row):
+            return (row.get("wait_id") == wait_id and row.get("state") == "waiting"
+                    and type(row.get("task_attempt")) is int and row["task_attempt"] == owner.attempt
+                    and type(row.get("revision")) is int and row["revision"] > 0
+                    and type(row.get("requires_owner_action")) is bool)
+
+        with owner.lock:
+            result = load_task_result(root, task_id, strict=True) or {}
+            row = (result.get("model_waits") or {}).get(wait_id) or {}
+            operation = row.get("review_operation") or {}
+            if (not waiting(row)
+                    or row.get("model_wait_owner_id") != owner.owner_id or operation.get("owner_id") != owner.owner_id
+                    or not operation.get("slot_id") or not operation.get("retry_key")):
+                return None
+            # A local controller can be proven without a pointer; its own waiting row must agree with storage.
+            if (local := getattr(owner, "waits", None)) is not None:
+                held = local.get(wait_id) or {}
+                if (pathlib.Path(owner.canonical_root).resolve() != pathlib.Path(root).resolve()
+                        or not waiting(held) or any(held.get(key) != row.get(key) for key in (
+                            "model_wait_owner_id", "review_operation", "revision", "requires_owner_action"))):
+                    return None
+            room = RoomResolver(root, strict=True)(task_id)
+            project = project_of_room(root, room) if room else None
+            if (room and not project) or (not room and (
+                    type(owner.task.get("chat_id")) is not int or owner.task["chat_id"] != WEB_UI_CHAT_ID)):
+                return None
+            if owner.closed or not _stop_clear(root, task_id, True):
+                return None
+            return {"task_id": task_id, "chat_id": room or WEB_UI_CHAT_ID,
+                    "project_id": project["id"] if project else "", "wait": served_wait(row)}
+    except Exception:
+        log.debug("Review wait view unavailable for %s", task_id, exc_info=True)
+        return None  # a read error proves no control, not that the operation ended
+
+
 def _mailbox_drive(owner, task, task_id):
     from supervisor.queue import _task_drive_for_task
 

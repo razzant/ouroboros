@@ -173,11 +173,16 @@ test('the controller tells its card whether an admitted wait needs the owner, fr
     controller.observe('task', { model_waits: { 'wait-light': row() } });
     assert.deepEqual(tone(), [true, false, 'neutral']);
     assert.deepEqual(frame(), ['0', 'neutral']);
+    // The exact row Main's pill lands on (main_waiting.js): this card's keyed view, focusable without a tab stop.
+    assert.equal(controller.shownAt('task', 'wait-light'), root.querySelector('.model-wait-row'));
+    assert.equal(controller.shownAt('task', 'wait-light').tabIndex, -1);
+    assert.equal(controller.shownAt('task', 'other-wait'), null);
     controller.observe('task', { model_waits: { 'wait-light': row({ revision: 2, auto_continue: false, requires_owner_action: true }) } });
     assert.deepEqual(tone(), [true, true, 'owner']);
     assert.deepEqual(frame(), ['1', 'warn']);
     controller.observe('task', { model_waits: { 'wait-light': row({ revision: 3, state: 'resolved' }) } });
     assert.deepEqual(tone(), [false, false, 'live']);
+    assert.equal(controller.shownAt('task', 'wait-light'), null, 'a resolved wait has no row left to host');
 });
 
 test('a spent Kimi Code window reads as a membership limit with a manual retry; other refusals keep their words', (t) => {
@@ -520,6 +525,8 @@ test('a card that did not send an accepted request repeats it exactly; one that 
         } });
     t.after(() => controller.destroy());
     controller.observe('task', { model_waits: { [owed.wait_id]: owed } });  // a reload: this card sent nothing
+    const engaged = () => controller.engagedAt('task', owed.wait_id);
+    assert.equal(engaged(), false, 'a claim from elsewhere alone does not keep an editor on a portal');
     const repeat = root.querySelector('[data-wait-repeat]');
     assert.deepEqual([repeat.hidden, repeat.disabled, root.querySelector('[data-wait-retry]').disabled], [false, false, true]);
     assert.equal(root.querySelector('[data-wait-auto]').disabled, true);
@@ -527,6 +534,7 @@ test('a card that did not send an accepted request repeats it exactly; one that 
     assert.equal(root.querySelector('[data-wait-settings]').disabled, false);
     root.querySelector('[data-wait-retry]').click();  // no second decision while one is owed
     repeat.click();
+    assert.equal(engaged(), true, 'a replay in flight keeps the same editor even without a draft or focus');
     for (let i = 0; i < 4; i += 1) await new Promise((done) => setTimeout(done, 0));
     const exact = { ...accepted, decision_id: `model_wait:task:${owed.wait_id}` };
     delete exact.recipient;
@@ -537,6 +545,7 @@ test('a card that did not send an accepted request repeats it exactly; one that 
     for (let i = 0; i < 4; i += 1) await new Promise((done) => setTimeout(done, 0));
     assert.deepEqual(sent, [exact, exact]);
     assert.equal(repeat.hidden, true, 'this card has now seen the request accepted');
+    assert.equal(engaged(), true, 'the replay receipt keeps this editor until the accepted request is applied');
     assert.match(root.querySelector('[data-wait-notice]').textContent, /^Settings saved\. Request accepted;/);
 });
 
@@ -547,6 +556,7 @@ test('a failed auto-continue POST is retired by its canonical row in either HTTP
         const root = document.createElement('div');
         const timelineEl = document.createElement('div');
         root.append(timelineEl);
+        env.mount.append(root);
         let reject, body;
         const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }),
             send: (sent) => { body = sent; return new Promise((_, refuse) => { reject = refuse; }); } });

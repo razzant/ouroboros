@@ -30,20 +30,10 @@ _LAST_UNRESOLVED: dict[tuple[str, str], dict] = {}
 ATTEMPTS, COST_PROJECTIONS = "attempt", "cost_projection"
 _ID_FIELDS = {ATTEMPTS: "attempt_ids", COST_PROJECTIONS: "task_ids"}
 _CODE = re.compile(r"[a-z][a-z0-9_.:-]{0,63}")
-# The rows this duty can still act on, ANDed after the verbatim open predicate so SQLite
-# proves the partial index ``attempts_open``: NULL-safe selection before ``_candidate``. Out:
-# other kinds (imported aggregates), rows under a review's custody, abandoned settlements
-# outside the engine (only the explicit OpenRouter command fetches their receipts) and
-# abandoned settlements whose ended engine custody is recorded: once the engine said the
-# call is over, its price is not searched automatically. Their late-receipt right is unchanged.
-_RECOVERABLE = ("COALESCE(kind, 'attempt') = 'attempt' AND COALESCE(review_skill, '') = '' "
-                "AND COALESCE(review_slot_id, '') = '' AND (state IN ('reserved', 'dispatched', 'unresolved') "
-                "OR (COALESCE(provider, '') = 'claudexor' "
-                "AND COALESCE(json_extract(extra, '$.recovery.outcome'), '') NOT IN ('terminal', 'operation_gone')))")
 
 
 def _candidate(row):
-    """The duty's own decision over the selected superset (``REVIEW_CUSTODY_KEYS`` mirrored above)."""
+    """The duty's own decision over the indexed candidate rows."""
     from ouroboros._usage_rows import REVIEW_CUSTODY_KEYS
     from ouroboros.usage_ledger import is_abandoned_settlement
 
@@ -396,7 +386,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
 
     root = pathlib.Path(drive_root).resolve()
     with usage_store.read(root) as txn:  # captured in one step, decoded after the read closed
-        captured = txn.attempt_rows(f"{usage_store._OPEN_PREDICATE} AND {_RECOVERABLE}")
+        captured = txn.recoverable_attempt_rows()
     rows = usage_store.decode_attempts(captured)
     reads, eligible, observations, faults = TaskOwnershipRead(root), {}, {}, {}
     # A task proven absent or not settled yet cannot be eligible: one statement, not 3-4 reads per task per pass.
@@ -479,7 +469,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                 recovered = None
                 if remote and row.get("state") != "reserved":
                     # Offline receipts still win during Retry-After; only the HTTP probe is
-                    # suppressed. A recorded terminal outcome ends selection (``_RECOVERABLE``).
+                    # suppressed. A recorded terminal outcome ends selection (``RECOVERABLE``).
                     # One probe policy (Retry-After, terminal facts) for the owned engine and a recorded remote one.
                     recovered = recover_model_attempt(root, row,
                                                       gateway_factory=lambda request=None: probe_gateway(row, request))

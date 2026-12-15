@@ -181,18 +181,17 @@ def emit_review_usage(
     try:
         from ouroboros.event_usage import event_token_counts
         from ouroboros._usage_response import _normalized_input_token_usage
-        from ouroboros.pricing import infer_api_key_type, infer_model_category, infer_provider_from_model
+        from ouroboros.pricing import infer_api_key_type, infer_model_category
 
         usage_data = dict(usage or {})
         split = _normalized_input_token_usage(usage_data.get("input_token_usage"))
         session = isinstance(usage_data.get("claudexor"), dict) and usage_data["claudexor"].get("run_id")
         prompt_cache_ttl = str(usage_data.get("prompt_cache_ttl") or "")
         ledger_attempt_ids = [str(value) for value in (usage_data.get("ledger_attempt_ids") or []) if value]
-        # One attempt's own fact states an unknown model as an explicit ``None``: nothing is then inferred from a
-        # name it does not have, and only a stated provider that is itself a key type names the key.
+        # A requested seat/model label is not evidence of the provider that answered it.
+        # Keep the blank attribution of receipts that explicitly have no observed model.
         unknown_model = "resolved_model" in usage_data and usage_data["resolved_model"] is None
-        routed_provider = provider or str(usage_data.get("provider") or "") or (
-            "" if unknown_model else infer_provider_from_model(model))
+        routed_provider = str(provider or usage_data.get("provider") or "").strip() or ("" if unknown_model else "unknown")
         api_key_type = infer_api_key_type(model, routed_provider)
         if unknown_model and api_key_type != routed_provider.strip().lower():
             api_key_type = ""

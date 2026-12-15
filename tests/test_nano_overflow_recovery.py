@@ -156,11 +156,11 @@ def test_a_reprepare_inside_one_call_rebinds_the_context_of_its_later_attempts(t
     entry, rebound, bound, logs = physical("route-a"), physical("route-b"), [], tmp_path / "logs"
     logs.mkdir()
 
-    def chat(**_kwargs):
-        bound.append(current_physical_attempt_context().route_fp)
+    def chat(**kwargs):
+        bound.append((current_physical_attempt_context().route_fp, kwargs["max_tokens"]))
         if len(bound) == 1:
             if rebind:  # what _reprepare_waiting_main leaves for the invocation
-                usage[loop_llm_call.REBOUND_PHYSICAL_CONTEXT_KEY] = rebound
+                loop_llm_call.note_main_reprepare(usage, rebound, {**kwargs, "max_tokens": 8_192})
             error = RuntimeError("server error 502")
             error.status_code = 502
             raise error
@@ -173,7 +173,7 @@ def test_a_reprepare_inside_one_call_rebinds_the_context_of_its_later_attempts(t
         usage = {}
         msg, _cost = loop_llm_call.call_llm_with_retry(
             SimpleNamespace(chat=chat), [{"role": "user", "content": "go"}], "m", None, "high", 2, logs, "t", 1,
-            queue.Queue(), usage, physical_context=entry)
+            queue.Queue(), usage, physical_context=entry, max_tokens=4_096)
         assert msg["content"] == "ok"
-        assert bound == ["route-a", "route-b" if rebind else "route-a"]
-        assert loop_llm_call.REBOUND_PHYSICAL_CONTEXT_KEY not in usage
+        assert bound == [("route-a", 4_096), ("route-b", 8_192) if rebind else ("route-a", 4_096)]
+        assert loop_llm_call.REBOUND_SEND_KEY not in usage

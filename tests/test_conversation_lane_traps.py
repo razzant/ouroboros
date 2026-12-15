@@ -251,7 +251,7 @@ def test_a_detach_transfers_its_bound_run_like_any_cold_sleep(monkeypatch, tmp_p
     monkeypatch.setattr("ouroboros.tools.services._SERVICES", {})
     monkeypatch.setattr("ouroboros.tools.services._LOCK", threading.Lock())
     monkeypatch.setattr("ouroboros.owner_pause._member_coordinates", lambda ctx: (tmp_path, "t", "t"))
-    monkeypatch.setattr("ouroboros.owner_pause.tree_model_requests", lambda root, tree: [])
+    monkeypatch.setattr("ouroboros.owner_pause.tree_model_custody", lambda *_a, **_k: (set(), []))
     monkeypatch.setattr("ouroboros.owner_pause.tree_member_results",
                         lambda root, tree, linked=(): SimpleNamespace(unresolved={}, members={}))
     monkeypatch.setattr("ouroboros.delegate_custody_current.tree_task_ids", lambda root, tree: set())
