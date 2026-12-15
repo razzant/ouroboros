@@ -397,6 +397,28 @@ def _displaced(group: list, newer: list, mark: dict) -> str:
     return completion
 
 
+def _hook_retake(turns: list, matches: list, pos: int, mark: dict) -> bool:
+    """A repeated digest is one input only when an interrupted execution carried the same native message id.
+
+    An interrupted block can have a successor in its execution. Check the end of each earlier matching
+    execution, not the status stored on the block with our input. This proves the input, not the newer run's end.
+    """
+    message_id = turns[pos]["user_message_id"]
+    if not message_id or matches[0][0] != pos:
+        return False
+    repeats = {i for i, _ in matches[1:]}
+    interrupted = False
+    for i in range(pos + 1, matches[-1][0] + 1):
+        turn = turns[i]
+        joined = _joins(turn, turns[i - 1])
+        if joined is not True:
+            interrupted = joined is False and turn["run"] == INTERRUPTED
+        if i in repeats and (not interrupted or any(e["message_id"] != message_id and c.is_our_letter(e["text"], mark)
+                                                    for e in turn["inputs"])):
+            return False
+    return True
+
+
 def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, current_root: bool
                    ) -> tuple[Optional[dict], str, Optional[str], str]:
     """Return matched input, verdict (if any), words and why (a gap, or why it is ambiguous). Inspect adjacent turn
@@ -437,7 +459,8 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
 
         turns = [read(tid) for tid in ids]
         matches = [(i, t) for i, t in enumerate(turns) if t is not None and _match(t, mark)]
-        # A later take can carry a previously interrupted input. A historical interruption cannot decide it.
+        # Prefer a possible later take over an interrupted block. This chooses what to examine, not which
+        # execution the hook's stop belongs to.
         candidates = [(i, t) for i, t in matches if t["run"] != INTERRUPTED] or matches[:1]
         unread_index = None in turns[int(bool(latest_id)):]
         if not candidates:
@@ -502,13 +525,20 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
             return mine, "ambiguous", None, _TWICE
         # The hook supplies a digest, not a native message id. A complete adjacent group does not rule out
         # another matching execution elsewhere between here and the watermark.
-        if hook and not mark.get("sent_message_id"):
+        if hook and (len(matches) > 1 or not mark.get("sent_message_id")):
             if latest_id and latest is None:
                 return mine, "", None, _INDEX_GAP
             if any(tid in broken for tid in ids if tid != watermark):
                 return mine, "", None, _INDEX_HOLE
             if cut:
                 return mine, "", None, _INDEX_CUT
+        if hook and len(matches) > 1:
+            if not _hook_retake(turns, matches, pos, mark):
+                return mine, "ambiguous", None, _TWICE
+            if implicit_hook:
+                # The hook keeps one stop without the store's request id. Even a proven carried input
+                # cannot use that stop to certify a different execution; wait for its own completion.
+                return mine, "", None, "no record shows how the later execution on this letter ended"
         try:
             mine = _words(conn, mine)
         except Unreadable as exc:

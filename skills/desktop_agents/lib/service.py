@@ -16,11 +16,8 @@ nothing can confirm: it is kept the same way and points at nothing. An answer th
 ``reply_ambiguous`` and never forwarded. ``desktop_agent_read`` only observes. The whole masked answer is kept and
 read in parts of ``REPLY_PAGE_CHARS`` (``reply_offset``); a part says what it leaves out and the call that reads on.
 
-Every step that cannot be taken back (a transport's send, a queue slot, a change to another program's settings) asks
-the call's Stop, Panic and whether the skill is still admitted here (turned off or removed while a call runs, it acts
-no more) immediately before it. Who may be handed a waiting letter (the watcher's epoch and grants, withdrawal, a
-connection's enable and disable, and the target of each road that needs one: the Cursor hook, the Antigravity sidecar)
-and the watcher's own run are ``authority.Authority``, which this service composes; it chooses the road (``_target``).
+Before sending, queueing or changing settings, check Stop, Panic and skill admission. ``_target`` chooses the route.
+``authority.Authority`` owns the watcher's lifecycle, grants, withdrawals and first-use connections.
 """
 from __future__ import annotations
 
@@ -569,7 +566,7 @@ class Service(Notices, Authority):
         if refusal:
             return None, refusal, reason
         if reason:  # Windows' pipe, a socket proven absent or an interface it lacks (cursor.other_road): the hook
-            return self._cursor_hook_target(session_id, reason, origin, notices)
+            return self._cursor_hook_target(session_id, reason, notices)
         return row, "", ""
 
     def _source_state(self, record: dict) -> str:
@@ -623,10 +620,12 @@ class Service(Notices, Authority):
             status, detail, incompatible, ids = cursor.send(target, text, now_for=now_for, may_act=self._may_act)
             if not incompatible:  # sent, unknown, refused or too large: never a second road
                 return {"status": status, "detail": detail, "ids": ids}
-            target, refusal, why = self._cursor_hook_target(str(target["sessionId"]), detail, origin, notices)
+            target, refusal, why = self._cursor_hook_target(str(target["sessionId"]), detail, notices)
             if refusal:  # the hook road's own reason (it names the socket's too): what the caller can act on
                 return {"status": refusal, "detail": why or detail}
             extra = detail
+        if target.get("first_use") and (refused := self._cursor_first_use(extra, origin, notices)):
+            return refused  # the chat is reserved: its first-use enable ran outside every lock, before admission
         epoch = str(target["authority_epoch"])
 
         def queue() -> Optional[dict]:
@@ -647,7 +646,7 @@ class Service(Notices, Authority):
 
     # -- replies -------------------------------------------------------------------------------------
     def _progress(self, record: dict) -> tuple[str, Optional[str], dict]:
-        """``(state, reply, mark)``: queued, queued_held, running, held, replied, interrupted, ambiguous or lost."""
+        """Observe without sending. Cursor distinguishes a historical take from current placement."""
         program, mark, corr_id = record["program"], record.get("pre_send_watermark") or {}, record["corr_id"]
         if program == "codex":
             return codex.progress(mark, corr_id, record["session_id"])
@@ -662,15 +661,10 @@ class Service(Notices, Authority):
         return "running", None, mark
 
     def _hook_progress(self, record: dict) -> tuple[str, Optional[str]]:
-        """The answer is the follow-up generation our claim started: the one generation the hook pinned after the
-        claim, whose ``stop`` has ``loop_count`` one higher (Cursor's own follow-up accounting, seen in a live hook
-        log), completed. Its words come only from the chat's own store: the final words of the turn whose input is
-        exactly our letter, unless the store records it as failed or interrupted (``cursor.letter_answer``); while
-        the store still records that turn as running (the stop came first), the watcher reads it again. Anything else
-        is ambiguous, never another turn's words; the chat can still answer by the signed reply recipe the letter
-        carries. The hook claims by renaming the slot and writes the claim's facts afterwards: a letter is lost only
-        when neither place names it on a second look (``Outbox.cursor_letter``), and a claim whose facts are not
-        written yet is a turn still running, whatever an older observation beside it says."""
+        """Only the completed follow-up to this claim may answer. Check Cursor's loop count and the
+        exact stored letter. A running record can lag the stop: wait for its own final words. A claim
+        renamed but not fully written also stays running. ``Outbox.cursor_letter`` checks twice before
+        reporting loss. Never forward a different turn's answer."""
         where, claim, seen = self.outbox.cursor_letter(record["session_id"], record["corr_id"])
         if claim is None:
             return where, None  # queued, or lost
@@ -725,6 +719,8 @@ class Service(Notices, Authority):
                 # the answer stays owed from the mark it was found after (one past it would hide it from later looks)
                 state = "unmasked"
                 mark = {**before, "took": True} if record["program"] in _TAKERS and mark.get("took") is True else before
+                if socket:  # this look found an answer it could not mask: the look before it keeps no reason here
+                    mark = {key: value for key, value in mark.items() if key != "why"}
             except Exception as exc:
                 state, mark, why = "unread", before, str(exc)
                 if socket:

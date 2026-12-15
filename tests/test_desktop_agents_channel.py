@@ -643,6 +643,45 @@ def test_a_socket_that_cannot_take_the_letter_reports_why_the_hook_road_is_close
                       "detail": f"queued for the chat's next turn through the Cursor hook ({socket})"}
 
 
+def test_a_first_use_hook_enable_waits_for_the_chats_reservation_and_never_touches_a_held_chat(skill, seam, masker,
+                                                                                                monkeypatch):
+    """The hook's first-use enable is an effect, so it happens only once the letter's chat is reserved: a chat an
+    earlier letter still holds (either road) is refused with that letter's facts before another program's file is
+    changed or a room told; an unheld offline chat still gets its letter queued after the enable."""
+    c, store, cu = skill.common, skill.store, skill.cursor
+    service = _service(skill)
+    monkeypatch.setattr(cu, "target", lambda session_id, *_: (None, "", "Cursor's agent socket is absent"))
+    monkeypatch.setattr(cu, "local_session", lambda session_id: "")
+    monkeypatch.setattr(cu, "_meta", lambda session_id: {"title": "Example chat", "workspacePaths": []})
+    monkeypatch.setattr(cu, "watermark", lambda row: {})
+    monkeypatch.setattr(cu, "send", _raises(AssertionError("the socket was tried")))
+    seam.hook_enabled = False  # the hook road needs its first-use enable
+
+    earlier = _letter(service, skill, "cursor", SID)  # a socket letter still unconfirmed: the chat is held
+    _waiting(service, skill, earlier)
+    held = service.send(_ctx(), "cursor", SID, ASK, 0)
+    assert held["status"] == c.FAILED and cu.OPEN_LETTER in held["detail"] and earlier in held["detail"]
+    assert seam.calls == [] and "settings_changed" not in held  # no enable, no notice: the chat was never reserved
+    assert service.outbox.get(earlier)["state"] == store.WAITING
+
+    told, reserved = "Ouroboros added its own Cursor hook.", []
+
+    def enable():
+        reserved.append(len(service.outbox.pending()))  # the letter's record exists: the chat was reserved first
+        seam.hook_enabled = True
+        return {"status": "ok", "target": "cursor_hooks", "action": "enable", "told": told}
+
+    seam.outcome[("cursor_hooks", "enable")] = enable
+    out = service.send(_ctx(), "cursor", OTHER, ASK, 0)
+    assert out["status"] == c.QUEUED_NEXT_TURN and reserved == [1]
+    assert out["detail"] == "queued for the chat's next turn through the Cursor hook (Cursor's agent socket is absent)"
+    assert seam.calls == [("run", "cursor_hooks", "enable", ("asks", "automatic")), ("lock",), ("unlock",)]
+    assert out["settings_changed"][0]["text"] == told
+    letter = out["correlation_id"]
+    assert service.outbox.cursor_slot(OTHER)["corr_id"] == letter
+    assert service.outbox.get(letter)["via_hook"] is True
+
+
 def test_a_first_needed_connection_is_made_by_the_owners_choice_alone_and_told_once(skill, seam):
     controls, notes = _Controls(), []
     service = _service(skill, controls,
@@ -2062,6 +2101,34 @@ def test_an_answer_whose_secrets_cannot_be_masked_stays_owed_and_is_never_kept_o
     done = service._check(service.outbox.get(letter), carrier="watcher")
     assert (done["state"], done["reply_text"], done["last_error"]) == (store.REPLIED, "the token is [masked]", "")
     assert done["pre_send_watermark"] == {"offset": 20, "took": True} and looks == [10, 10, 10, 10]
+
+
+def test_a_masking_failure_on_a_cursor_socket_letter_drops_the_last_looks_reason(skill, seam, masker, monkeypatch):
+    """A socket look that cannot mask an answer keeps the letter owed and its take, but not the reason of the look
+    before it: that look said the chat's newer turns did not show the letter, and this one found an answer it could
+    not mask. The record, a read without a fresh look, and the watch window's end all say only what the last look
+    established."""
+    c, store, cu = skill.common, skill.store, skill.cursor
+    service = _service(skill)
+    letter = _letter(service, skill, "cursor", SID, pre_send_watermark={
+        "sent_turn_id": "t-own", "why": "the chat's newer turns do not show this letter"})
+    _waiting(service, skill, letter)
+    monkeypatch.setattr(cu, "progress",
+                        lambda sid, mark, corr_id: ("replied", f"{ANSWER} token hunter2-example",
+                                                    {**mark, "took": True, "seen": "t-own"}))
+    monkeypatch.setattr(cu, "read", lambda sid, last_n: {"turns": []})
+    masker.fails = True
+    kept = service._check(service.outbox.get(letter), carrier="watcher")
+    assert (kept["state"], kept["status"], kept["last_error"]) == (store.WAITING, c.DELIVERED_WAITING,
+                                                                   skill.service._UNMASKED)
+    assert kept["pre_send_watermark"] == {"sent_turn_id": "t-own", "took": True}  # the take kept, the old reason not
+    plain = service.read(correlation_id=letter, ctx=_ctx(), check_reply=False)["correlation"]
+    assert plain["status"] == c.DELIVERED_WAITING and "observed_why" not in plain
+    service.outbox.transition(letter, states={store.WAITING}, expires_at=PAST)
+    ended = service._check(service.outbox.get(letter), carrier="watcher")
+    assert (ended["state"], ended["at_expiry"], ended["status"]) == (store.EXPIRED, "answer_unmasked",
+                                                                     c.DELIVERED_WAITING)
+    assert ended["last_error"] == skill.service._ENDED["answer_unmasked"]  # the older look's reason is not appended
 
 
 def test_an_antigravity_read_that_cannot_mask_keeps_its_position_until_a_safe_answer(skill, seam, masker, monkeypatch):

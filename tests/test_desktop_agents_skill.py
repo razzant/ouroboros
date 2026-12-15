@@ -3342,6 +3342,17 @@ def _hooked_record(box, corr="dag-000000000009", conv="conv-9"):  # a granted le
                           via_hook=True)
 
 
+def _completed_hook_claim(box, corr, conv, watermark, **fields):
+    """The hook kept its follow-up's first stop, without linking it to a stored request or message id."""
+    _hooked_record(box, corr, conv)
+    box.cursor_inbox.mkdir(parents=True, exist_ok=True)
+    (box.cursor_inbox / f"{conv}.taken.json").write_text(json.dumps(
+        {"corr_id": corr, "claim_generation": "g0", "claim_loop": 0}), encoding="utf-8")
+    (box.cursor_inbox / f"{conv}.obs.json").write_text(json.dumps(
+        {"generation": "g1", "loop": 1, "status": "completed"}), encoding="utf-8")
+    return box.transition(corr, pre_send_watermark=watermark, **fields)
+
+
 @pytest.mark.parametrize("observed,expected", [
     ({}, "running"),  # its stop not seen yet
     ({"generation": "g1", "loop": 1, "status": "aborted"}, "ambiguous"),  # cancelled follow-up
@@ -3363,12 +3374,8 @@ def test_a_hook_answer_is_read_from_the_chats_store_by_the_exact_letter(skill, h
     service = skill.service.Service(tmp_path / "state")
     box = service.outbox
     letter = "[Message from Ouroboros · ref: dag-000000000009] hi"
-    record = _hooked_record(box)
-    record = box.transition(record["corr_id"], pre_send_watermark={"letter_sha256": skill.common.letter_digest(letter)})
-    box.cursor_inbox.mkdir(parents=True)
-    (box.cursor_inbox / "conv-9.taken.json").write_text(json.dumps(
-        {"corr_id": record["corr_id"], "claim_generation": "g0", "claim_loop": 0}), encoding="utf-8")
-    (box.cursor_inbox / "conv-9.obs.json").write_text(json.dumps({"generation": "g1", "loop": 1, "status": "completed"}), encoding="utf-8")
+    record = _completed_hook_claim(box, "dag-000000000009", "conv-9",
+                                   {"letter_sha256": skill.common.letter_digest(letter)})
     assert service._hook_progress(record) == ("running", None)  # no readable store: no proof
     _cursor_turns(home, "conv-9", [("a person's own question", "Not ours", "", "")], indexed=1)
     assert service._hook_progress(record) == ("ambiguous", None)  # the follow-up never ran: never another answer
@@ -3419,8 +3426,8 @@ def test_cursor_hook_requires_one_completion_through_the_watermark(skill, home, 
     _drop_blob(home, SID, key, key="agentHost:turns:")
     assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("running", None)
 
-    ids = history((*first, 4))  # an earlier interrupted take may legitimately return in a later completed one
-    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("replied", newest[1])
+    ids = history((*first, 4))  # the same text in a different message is no proof of carry
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("ambiguous", None)
     monkeypatch.setattr(cu.history, "INDEX_LOOKBACK", 1)
     assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("running", None)
     assert cu.letter_answer(SID, {**mark, "turn_id": ids[2]}) == ("replied", newest[1])
@@ -3435,13 +3442,7 @@ def test_the_watcher_waits_while_the_record_still_runs_after_a_completed_stop(sk
 
     def taken(corr, conv, said, run):  # a letter the hook handed over; it kept its follow-up's completed stop
         letter = f"[Message from Ouroboros · ref: {corr}] review it"
-        _hooked_record(box, corr, conv)
-        box.transition(corr, pre_send_watermark={"letter_sha256": c.letter_digest(letter)})
-        box.cursor_inbox.mkdir(parents=True, exist_ok=True)
-        (box.cursor_inbox / f"{conv}.taken.json").write_text(json.dumps(
-            {"corr_id": corr, "claim_generation": "g0", "claim_loop": 0}), encoding="utf-8")
-        (box.cursor_inbox / f"{conv}.obs.json").write_text(json.dumps(
-            {"generation": "g1", "loop": 1, "status": "completed"}), encoding="utf-8")
+        _completed_hook_claim(box, corr, conv, {"letter_sha256": c.letter_digest(letter)})
         _cursor_turns(home, conv, [(letter, said, "", "", run)], indexed=0)
         return letter
 
@@ -3461,6 +3462,52 @@ def test_the_watcher_waits_while_the_record_still_runs_after_a_completed_stop(sk
         assert service.watch_once() == 0
         ended = box.get(corr)
         assert (ended["state"], ended["status"], ended.get("reply_text")) == (st.FAILED, c.REPLY_AMBIGUOUS, None)
+
+
+@pytest.mark.parametrize("case, outcome", [
+    ("later-commentary", "ambiguous"),
+    ("later-completed-copy", "ambiguous"),
+    ("adjacent-copy", "ambiguous"),
+    ("shared-predecessor-completed", "ambiguous"),
+    ("ambiguous-carried-id", "ambiguous"),
+    ("carried-still-unproved", "waiting"),
+    ("carried-and-completed", "replied"),
+    ("unique-legacy-follow-up", "replied"),
+    ("unique-indexed-legacy-answer", "replied"),
+])
+def test_cursor_hook_watcher_requires_a_completion_on_the_same_input(skill, home, tmp_path, case, outcome):
+    c, st, posts = skill.common, skill.store, []
+    service = skill.service.Service(tmp_path / "state", late_result=lambda r: posts.append(r) or (200, {"ok": True}))
+    box, corr = service.outbox, "dag-000000000019"
+    letter = f"[Message from Ouroboros · ref: {corr}] count the rows"
+    answer = "42 rows."
+    first = (letter, "Starting.", "r-1", "m-1", 4)
+    other = ("Other question", "Other answer.", "r-2", "m-2", 2)
+    copy = (letter, "Other execution's words.", "r-3", "m-3", 2)
+    carried = (letter, answer, "r-3", "m-1", 2)
+    turns = {
+        "later-commentary": [first, other, (*copy[:4], None)],
+        "later-completed-copy": [first, other, copy],
+        "adjacent-copy": [first, copy],
+        "shared-predecessor-completed": [first, (other[0], other[1], first[2], other[3], 2), carried],
+        "ambiguous-carried-id": [([(letter, "m-4"), (letter, "m-1")], *first[1:]), carried],
+        "carried-still-unproved": [first, other, (letter, "Trying again.", "r-3", "m-1", None)],
+        "carried-and-completed": [first, other, carried],
+        "unique-legacy-follow-up": [(letter, answer, "", "", None)],
+        "unique-indexed-legacy-answer": [(letter, answer, "", "", 2), other],
+    }[case]
+    _cursor_turns(home, SID, turns, indexed=len(turns) - 1, index_start=None if "legacy" in case else 40)
+    _completed_hook_claim(box, corr, SID, {"letter_sha256": c.letter_digest(letter)}, call_ref=_ReturningCtx.call_ref)
+
+    assert service.watch_once() == (1 if outcome == "waiting" else 0)
+    saved = box.get(corr)
+    expected = {
+        "ambiguous": (st.FAILED, c.REPLY_AMBIGUOUS, None),
+        "waiting": (st.WAITING, c.DELIVERED_WAITING, None),
+        "replied": (st.REPLIED, c.DELIVERED_REPLIED, answer),
+    }[outcome]
+    assert (saved["state"], saved["status"], saved.get("reply_text")) == expected
+    assert [(r["report_id"], r["text"]) for r in posts] == ([(corr, answer)] if outcome == "replied" else [])
 
 
 def test_a_waiting_hook_letter_goes_only_while_its_work_would_take_the_answer(skill, tmp_path):
