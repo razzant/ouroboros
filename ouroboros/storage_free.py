@@ -335,7 +335,7 @@ class FreeSpace:
             if state == "ready" and self._request is not None and self._busy():
                 state, plan = "listing", None  # the mind's request decides on this list first: no choice of it is offered
         groups = [group_view(group) for group in plan["groups"]] if plan else []
-        shown = run_view(*self._settled(root, run), _free_bytes(root)) if run else None
+        shown = run_view(*self._settled(root, run), _free_bytes(root), say_payloads=True) if run else None
         view: StorageFree = {
             "state": state,  # type: ignore[typeddict-item]
             "plan": plan["id"] if plan else None,

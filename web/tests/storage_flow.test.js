@@ -1802,6 +1802,48 @@ test('Storage flow releases a proposal\'s files with the exact body it always ha
     assert.deepEqual(body, { plan: 'p1', manual: ['payload:t1'], accept_loss: true });
 });
 
+test('Storage flow sends exactly the proposal chosen after a cancelled dialog, though another of the same task bears its title', async (t) => {
+    const same = (offer, consequence) => {  // two proposals of one finished task: one title, each its own files and words
+        const entry = proposalEntry(`t1+${offer}`);
+        return { ...entry, name: 'Compare sample catalogs', manual: { ...entry.manual, consequence } };
+    };
+    const items = [same('payload-p1', 'The sample snapshot cannot be measured again on the same bytes.'),
+        same('payload-p2', 'The VM disk of the smoke run cannot be booted again.')];
+    const facts = { revision: 1, version: 'p1.1', pool: poolFacts(2, { manual: { count: 2, bytes: 14.8e9, bytes_complete: true, payloads: 2 },
+        excluded: [{ reason: 'payload_offer', count: 2, manual_count: 2 }] }) };
+    const { mount, routes, calls, document } = await openVersioned(t, items, facts, 'data-free-payload-open');
+    let body = null;
+    routes.set(freeUrl, async (_url, init) => {
+        body = JSON.parse(init.body);
+        return response(freeBody('running', { ...facts, total: 1, run: freeRun({ selected: 1, done: 0, removed: 0, removed_bytes: 0 }) }), 202);
+    });
+    const release = async () => {
+        const click = storageTray(mount).fire('click', { target: trayButton(mount, 'data-free-payload-go') });
+        await settle();
+        return click;
+    };
+    const dialog = () => document.body.querySelector('[role="dialog"]');
+    const said = () => dialog().querySelectorAll('dd').map((value) => [value.hasAttribute('data-i18n-authored'), ...value.textContent.split('\n')]);
+    await pick(mount, 0);
+    await pick(mount, 1);
+    let click = await release();
+    assert.match(dialog().querySelector('[data-confirm-body]').textContent, /^This deletes the 2 chosen files for good/);
+    assert.doesNotMatch(dialog().textContent, /\btasks?\b/, 'two proposals of one task are not two tasks');
+    assert.deepEqual(said(), items.map((item) => [true, 'Compare sample catalogs', item.manual.consequence]), 'title and consequence as written');
+    await confirmDialog(document, 'cancel');
+    await click;
+    await settle();
+    assert.equal(posts(calls), 0, 'a cancelled dialog sends nothing');
+    await pick(mount, 0, false);
+    click = await release();
+    assert.deepEqual(said(), [[true, 'Compare sample catalogs', items[1].manual.consequence]]);
+    await confirmDialog(document, 'ok');
+    await click;
+    await settle();
+    assert.equal(posts(calls), 1);
+    assert.deepEqual(body, { plan: 'p1', manual: ['payload:t1+payload-p2'], accept_loss: true });
+});
+
 /** Another window counted: the summary moves to revision 2, the pool reads at once and the by-hand list waits on `reread`. */
 function countedElsewhere(routes, facts, reread) {
     routes.set(storageUrl, response(readyBody(2, { ...facts, revision: 2, version: 'p1.2' })));

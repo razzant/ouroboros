@@ -1218,6 +1218,7 @@ __all__ = [
     "StorageRest",
     "StorageUnavailable",
     "StorageVolume",
+    "allocated_bytes",
     "count",
     "load_attempt",
     "load_saved",

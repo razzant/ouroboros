@@ -152,6 +152,10 @@ class StorageFreeRun(TypedDict):
     free_after: Optional[int]
     stopped: bool
     error: Optional[str]
+    # A run by hand (no ``groups``), in the live projection only: true when its choice holds a proposal, whose
+    # ``bytes`` are logical where a copy's are counted, so the sums above may mix both; false for copies alone. Group
+    # runs, the saved ``storage_free`` event and older servers carry none.
+    includes_payloads: NotRequired[bool]
 
 
 class StorageFree(TypedDict):
@@ -344,8 +348,9 @@ def kept_view(run: Dict[str, Any]) -> List[StorageFreeKept]:
         for reason, count in sorted(run["kept"].items()) if count]
 
 
-def run_view(run: Dict[str, Any], settled: Any, free_after: Optional[int]) -> StorageFreeRun:
-    """The result as it stands now (``FreeSpace._settled``). A size the run never counted stays unknown, never zero."""
+def run_view(run: Dict[str, Any], settled: Any, free_after: Optional[int], *, say_payloads: bool = False) -> StorageFreeRun:
+    """The result as it stands now (``FreeSpace._settled``). A size the run never counted stays unknown, never zero.
+    SAY_PAYLOADS (the projection, never the saved event): a run by hand says whether its items hold a proposal."""
     removed, deleting, stuck = settled
     sizes, partial = run["sizes"], {item.key for item in run["items"] if item.unreadable}
     sized = any(size is not None for size in sizes.values())  # an uncounted run says no sum, an empty one's too
@@ -364,6 +369,8 @@ def run_view(run: Dict[str, Any], settled: Any, free_after: Optional[int]) -> St
         "not_started": sum(1 for item in run["items"] if item.key not in run["kept_items"] and item.key not in reached),
         "outcomes_ready": True, "free_before": run["free_before"], "free_after": free_after,
         "stopped": run["stopped"], "error": run["error"],
+        **({"includes_payloads": any(item.layout == "payload" for item in run["items"])}
+           if say_payloads and not run["groups"] else {}),
     }
 
 

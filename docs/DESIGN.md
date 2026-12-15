@@ -3164,10 +3164,10 @@ those ids; hidden rows keep their choice. Sizes not counted are said so, never a
 is stopped, and either way the list and every choice stay. A copy whose loss lies in a
 folder not counted yet waits for that count. Copies not verified saved, saved groups and the
 mind's stored-file proposals each have one compact, deliberately opened row,
-unchecked, with loss confirmation. A proposal shows every file, its role and loss, and what
-stays. At the file, proposal, selection and confirmation, label file size and observed on-disk
-size. Show an on-disk total only when every file in it has a reading. This check describes
-the files on disk. The space freed can differ. **Kept** names concrete causes, each item accessible on request.
+unchecked, with loss confirmation; a proposal shows every file, its role and loss, and what
+stays. Its files, row, choice and confirmation label file size and on-disk size apart; zero
+is a reading, a missing one leaves the total unknown, and shared space is said to stay in
+use. **Kept** names concrete causes, each item accessible on request.
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
 plan offers Check again. Results put problems first and keep every item reachable.
 **Folders** lists every measured place in two columns (one on phones), each opening

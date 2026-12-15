@@ -360,6 +360,7 @@ def test_cancel_no_accept_loss_an_ordinary_press_and_the_minds_free_never_releas
     assert owner.start(root, root.parent, plan, ["stored_payloads"]) == {"started": True, "reason": ""}
     _join(owner)
     assert (store_dir / SNAP).is_file(), "a whole-group press holds no proposal"
+    assert "includes_payloads" not in owner.projection(root)["run"], "a group run says nothing of proposals"
     mind = _owner()
     assert mind.request(root, root.parent, actor="task:mind", request_id="r1")["started"]
     _join(mind)
@@ -368,11 +369,12 @@ def test_cancel_no_accept_loss_an_ordinary_press_and_the_minds_free_never_releas
 
 
 def test_the_owners_exact_choice_moves_exactly_the_files_and_keeps_every_ref(finished, monkeypatch):
-    from ouroboros import maintenance
+    from ouroboros import maintenance, server_maintenance
 
     root, store_dir, _ = finished
-    requests = []
+    requests, events = [], []
     monkeypatch.setattr(maintenance.child, "request", lambda **_asked: requests.append(1))
+    monkeypatch.setattr(server_maintenance, "_prune_event", lambda *args, **kwargs: events.append(kwargs["report"]))
     report_sha, script_sha = _sha(store_dir / REPORT), _sha(store_dir / SCRIPT)
     _propose(root)
     owner = _ready(root)
@@ -386,7 +388,8 @@ def test_the_owners_exact_choice_moves_exactly_the_files_and_keeps_every_ref(fin
     record = _record(root)
     assert record["released"][SNAP]["bytes"] == 70_000 and list(record["offers"].values())[0]["state"] == "closed"
     run = owner.projection(root)["run"]
-    assert (run["deleting"], run["deleting_bytes"]) == (1, 70_000)
+    assert (run["deleting"], run["deleting_bytes"], run["includes_payloads"]) == (1, 70_000, True)
+    assert events and "includes_payloads" not in events[0], "the saved storage_free record keeps its shape"
     assert release_state.notice(read_document(root, TASK))["files"][0]["bytes_now"] == "unknown", "a raw document says nothing of bytes"
     assert task_custody.remove_custody_trash(root)["removed"] == 1 and not _trash(root)
     assert owner.projection(root)["run"]["removed"] == 1

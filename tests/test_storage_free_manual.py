@@ -456,6 +456,7 @@ def test_the_discard_removes_exactly_that_copy_and_keeps_every_saved_fact(copies
     assert load_task_result(copies[0], "finished")["status"] == "completed"
     run = owner.projection(copies[0])["run"]
     assert (run["removed"], run["selected"], run["groups"]) == (1, 1, [])
+    assert run["includes_payloads"] is False, "copies alone: the counted size is theirs"
 
 
 def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # noqa: F811
@@ -468,7 +469,7 @@ def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # n
     monkeypatch.setattr(server_maintenance, "_prune_event", lambda *args, **kwargs: events.append(kwargs["report"]))
     _discard(owner, copies)
     assert events[0]["manual_discards"] == {row["id"]: {"unsaved_count": 1, "unsaved_bytes": 9}}
-    assert row["id"] in events[0]["removed_ids"]
+    assert row["id"] in events[0]["removed_ids"] and "includes_payloads" not in events[0]
 
 
 def test_commits_on_its_branch_stay_with_the_branch(copies):  # noqa: F811

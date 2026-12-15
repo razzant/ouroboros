@@ -20,7 +20,7 @@ from ouroboros import headless, storage, task_custody
 from ouroboros import store as task_store
 from ouroboros import subagent_worktrees as sw
 from ouroboros.storage_free import FreeSpace
-from ouroboros.storage_free_view import kept_view, request_sentence
+from ouroboros.storage_free_view import kept_view, request_sentence, run_view
 from tests._store_journal_shared import held_open, tree_state
 from tests._workspace_git import git_repository, world_git
 from tests._worlds import clone_repository, world
@@ -38,6 +38,20 @@ def test_exact_cause_breakdown_keeps_the_generic_remainder(generic_cause):
         {"cause": "in_use", "count": 1}, {"cause": "task_live", "count": 1}]}]
     run["items"][0].cause = "in_use"
     assert kept_view(run) == [{"reason": "in_use", "count": 2}]
+
+
+@pytest.mark.parametrize("groups, layouts, say, expected", [
+    ([], ("payload", "delegated"), True, True),  # a proposal's logical bytes may sit in the sums beside a copy's counted ones
+    ([], ("delegated", "producer_retained"), True, False),  # copies alone, whatever the plan offered beside them
+    (["stored_payloads"], ("payload",), True, "absent"),  # a group run releases no proposal and says nothing
+    ([], ("payload",), False, "absent"),  # the saved storage_free event keeps its shape
+])
+def test_a_run_by_hand_says_whether_a_proposal_is_among_what_it_freed(groups, layouts, say, expected):
+    items = [SimpleNamespace(key=f"{layout}:{n}", layout=layout, unreadable=0, cause=None) for n, layout in enumerate(layouts)]
+    run = {"groups": groups, "selected": len(items), "done": len(items), "items": items, "sizes": {item.key: 10 for item in items},
+           "kept": {}, "kept_items": {}, "failed": [], "free_before": None, "stopped": False, "error": None}
+    view = run_view(run, ([item.key for item in items], [], []), None, say_payloads=say)
+    assert view.get("includes_payloads", "absent") == expected and view["removed_bytes"] == 10 * len(items)
 
 
 def _recent() -> str:

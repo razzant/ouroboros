@@ -10,7 +10,7 @@
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, formatBytes, isSize, number, plural, whenLabel } from './storage_format.js';
-import { filesWord, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf } from './storage_payloads.js';
+import { filesWord, mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf } from './storage_payloads.js';
 
 export { payloadConfirmCopy, payloadFacts, payloadOf };
 
@@ -847,9 +847,6 @@ const deletingSentence = (run) => (run?.deleting ? plural(run.deleting, '{n} is 
 const stuckSentence = (run) => (run?.stuck ? plural(run.stuck, '{n} could not be deleted yet; the app retries at its next maintenance run.', '{count} could not be deleted yet; the app retries at its next maintenance run.') : '');
 const failedSentence = (run) => (run?.failed ? plural(run.failed, '{n} could not be deleted.', '{count} could not be deleted.') : '');
 const notStartedSentence = (run) => (run?.not_started ? plural(run.not_started, '{n} was not started and stays as it was.', '{count} were not started and stay as they were.') : '');
-
-// Manual runs have no groups. Where proposals were offered, their logical sizes can contribute to the run's total.
-const mayIncludePayloads = (free, run) => Array.isArray(run?.groups) && !run.groups.length && free.pool?.manual?.payloads > 0;
 
 /** A partial count is a floor. The zero of an uncounted list and a total that might mix size bases are omitted. */
 const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(free) && !run.removed_bytes) && !mayIncludePayloads(free, run)

@@ -1,8 +1,9 @@
 // Dashboard -> Storage -> Free: the heavy files of finished work the mind proposed to release, the owner's choice
-// alone (`ouroboros.payload_release`). One row per proposal of one finished task, nothing chosen to begin with: its
-// own words on what can no longer be checked again, every file that goes with its role, loss and size, and every
-// ref that stays (report, method, result). The shared confirm dialog is the one acknowledgement; only the exact ids
-// chosen here are sent, with `accept_loss`. Pure rendering over `view=manual` rows the controller (storage.js) read.
+// alone (`ouroboros.payload_release`). One row per proposal, nothing chosen to begin with; a finished task can have
+// several, each under the task's title: its own words on what can no longer be checked again, every file that goes
+// with its role, loss and both sizes, and every ref that stays (report, method, result). The shared confirm dialog is
+// the one acknowledgement; only the exact ids chosen here are sent, with `accept_loss`. Pure rendering over
+// `view=manual` rows the controller (storage.js) read.
 
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
@@ -14,6 +15,12 @@ const attr = escapeHtmlAttr;
 /** A proposal row of `view=manual` (anything else belongs to the copies-and-scratch form). */
 export const payloadOf = (item) => item?.manual?.payload_release === true;
 
+/** Whether a run's sizes may hold a proposal's logical bytes beside counted ones, so no removal or counted total is
+ *  claimed for it: the server says so of a run by hand (`run.includes_payloads`, false for copies alone); a server
+ *  without the field keeps the old rule, any run by hand of a plan that offered proposals. */
+export const mayIncludePayloads = (free, run) => (typeof run?.includes_payloads === 'boolean' ? run.includes_payloads
+    : Array.isArray(run?.groups) && !run.groups.length && free?.pool?.manual?.payloads > 0);
+
 /** A proposal the owner may choose: offered by hand, its files and the refs that stay all named. */
 export const payloadKnown = (item) => payloadOf(item) && item.availability === 'manual_discard'
     && typeof item.manual.consequence === 'string' && item.manual.consequence.length > 0
@@ -23,12 +30,16 @@ export const payloadKnown = (item) => payloadOf(item) && item.availability === '
 
 const ROLES = { report: 'Report', method: 'Method', result: 'Result' };
 const STAYS = 'History, model requests and answers, reviews, memory, manifests, summaries and patches stay.';
-const DISK_NOTE = 'The space freed can differ.';
+// Why a size is not the space a release frees, said beside the sizes and in the dialog, never as a forecast: blocks a
+// file shares with other files stay in use, and two chosen files sharing blocks are each counted in full.
+const SHARED = 'Space shared with other files stays in use, so less may be freed.';
 export const filesWord = (n) => plural(n, '{n} file', '{count} files');
 
 const hasAllocation = (size) => isSize(size) && size >= 0;
 
+// The on-disk total needs a reading of every file (zero is one); no files, as from a list not read whole, have no size.
 function fileSizes(files) {
+    if (!files.length) return { bytes: null, allocated_bytes: null };
     return {
         bytes: files.reduce((sum, file) => sum + file.bytes, 0),
         allocated_bytes: files.every((file) => hasAllocation(file.allocated_bytes))
@@ -100,31 +111,38 @@ export function payloadHtml(free, ui, parts) {
     const rows = parts.rows.map((item, index) => [item, index]).filter(([item]) => payloadOf(item));
     const count = rows.filter(([item]) => picked.has(item.id) && payloadKnown(item)).length;
     const pickedWords = fmt('{chosen} of {total} chosen', { chosen: number(count), total: number(rows.length) });
+    const sized = list.complete && rows.some(([item]) => payloadKnown(item));  // sizes are drawn: say what they do not promise
     const body = list.complete || parts.rows.length ? `<div class="storage-free-picks">
             <p class="storage-meta" data-i18n-fmt="storage.free.picked">${text(facts.count ? `${pickedWords} · ${sizeWords(facts)}` : pickedWords)}</p>
             ${count ? parts.button('Choose none', 'data-free-manual-none', 'btn-ghost', '', parts.inert(held)) : ''}
         </div>
-        <ul class="storage-free-groups storage-free-list">${rows.map(([item, index]) => payloadRow(item, index, picked, held, list.complete)).join('')}</ul>` : '';
+        <ul class="storage-free-groups storage-free-list">${rows.map(([item, index]) => payloadRow(item, index, picked, held, list.complete)).join('')}</ul>
+        ${sized ? `<p class="storage-meta" data-i18n-fmt="storage.free.payload.disk">${text(fmt(SHARED))}</p>` : ''}` : '';
     const go = parts.go(facts.count ? parts.button(plural(facts.files, 'Release {n} file', 'Release {count} files'), 'data-free-payload-go', ui.sending || ui.waiting ? 'btn-default' : 'btn-danger', 'storage.free.payload.go', parts.inert(ui.sending || ui.waiting)) : '');
     return `${parts.head(fmt('Heavy files of finished work'))}
         ${parts.attempt}
         <p class="storage-tray-text">Files finished tasks kept as evidence, such as database snapshots, disks and run data, that the mind proposed releasing. Nothing here starts chosen.</p>
         <p class="ui-status storage-status" data-tone="warn">Releasing deletes exactly the listed files for good: what each could still prove is said beside it. Their reports, methods, results and every task’s history stay.</p>
         ${parts.status}${ui.outdated || ui.postUnknown ? '' : body}
-        <p class="storage-meta" data-i18n-fmt="storage.free.payload.disk">${text(fmt('On-disk sizes are from this check.'))} ${text(fmt(DISK_NOTE))}</p>
         <div class="storage-actions">${parts.back}${go}</div>`;
 }
 
-/** The confirm dialog for the chosen proposals: its confirmation is the owner's acceptance of exactly these losses. */
+/** The confirm dialog for the chosen proposals: its confirmation is the owner's acceptance of exactly these losses. It
+ *  speaks of the files chosen, never of a number of tasks: two proposals of one task are two rows under one title. */
 export function payloadConfirmCopy(list, picked) {
     const facts = payloadFacts(list, picked);
+    const goes = plural(facts.files, 'This deletes the chosen file for good; it cannot be checked again.',
+        'This deletes the {count} chosen files for good; they cannot be checked again.');
     return {
         title: fmt('Release these files?'),
-        body: `${fmt('This deletes {files} of {tasks} for good; they cannot be checked again.', {
-            files: filesWord(facts.files), tasks: plural(facts.count, '{n} finished task', '{count} finished tasks') })} ${fmt('Reports, methods, results and history stay.')} ${sizeWords(facts)}. ${fmt(DISK_NOTE)}`,
+        body: `${goes} ${fmt('Reports, methods, results and history stay.')}\n${sizeWords(facts)}. ${fmt(SHARED)}`,
         details: {
             summary: fmt('Show what goes'),
-            rows: facts.rows.map((item) => ({ label: item.name, value: `${filesWord(item.manual.files.length)} · ${item.manual.consequence}` })),
+            // The label is the host's count and sizes; the task's title and its author's consequence stay as written.
+            rows: facts.rows.map((item) => ({
+                label: `${filesWord(item.manual.files.length)} · ${sizeWords(fileSizes(item.manual.files))}`,
+                value: `${item.name}\n${item.manual.consequence}`, authored: true,
+            })),
         },
         confirmLabel: plural(facts.files, 'Release {n} file', 'Release {count} files'),
         danger: true,

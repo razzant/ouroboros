@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CAUSES, EMPTY_LIST, MANUAL_ROWS, manualFacts, manualKnown, trayHtml } from '../modules/storage_free.js';
-import { payloadConfirmCopy, payloadFacts, payloadKnown, payloadOf } from '../modules/storage_payloads.js';
+import { mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadKnown, payloadOf } from '../modules/storage_payloads.js';
 
 globalThis.document = globalThis.document || {
     createElement: () => ({
@@ -34,6 +34,9 @@ const free = (manual) => ({ state: 'ready', plan: 'p1', started_at: '2024-02-03T
 const ui = (items, rest = {}) => ({ pool: EMPTY_LIST(), chosen: new Set(), checked: new Set(), dismissed: false, manualOpen: true, manualKind: 'payload',
     manual: { ...EMPTY_LIST(), items, total: items.length, complete: true, next: null, want: Infinity }, manualChosen: new Set(), payloadChosen: new Set(),
     manualShown: MANUAL_ROWS, ...rest });
+// What each element marked KEY says, so a size is read where it is drawn rather than anywhere in the tray.
+const said = (html, key) => [...html.matchAll(new RegExp(`data-i18n-fmt="${key.replaceAll('.', '\\.')}"[^>]*>([^<]*)<`, 'g'))].map((match) => match[1]);
+const SHARED = 'Space shared with other files stays in use, so less may be freed.';
 
 test('a proposal is its own row in the decisions, apart from copies, and opens its own screen', () => {
     const door = trayHtml(free({ count: 2, bytes: 8.4 * GB, bytes_complete: true, retained: 0, payloads: 1 }), { ...ui([]), manualOpen: false });
@@ -91,6 +94,29 @@ test('release progress and outcomes do not present logical bytes as a counted si
     assert.match(trayHtml({ ...ready, state: 'done', run: ordinary }, ui([])), /Their counted size was 2\.0 GB/);
 });
 
+test('a run by hand says whether it released a proposal: copies alone keep their counted size beside an offer', () => {
+    const offered = free({ count: 2, bytes: 8.4 * GB, bytes_complete: true, retained: 0, payloads: 1 });
+    const run = (rest) => ({ groups: [], selected: 1, done: 1, removed: 1, removed_bytes: 1 * GB, deleting: 0, deleting_bytes: 0,
+        bytes_complete: true, outcomes_ready: true, ...rest });
+    const other = { ...ui([]), manualOpen: false };  // a second client: it chose nothing and goes by the server's word
+    const shown = (state, rest) => trayHtml({ ...offered, state, run: run(rest) }, other);
+    for (const [flag, lead, counted] of [
+        [false, 'Removed 1 item.', true],
+        [true, 'Finished with 1 item.', false],
+        [undefined, 'Finished with 1 item.', false],  // an older server: any run by hand of a plan that offered a proposal
+        ['false', 'Finished with 1 item.', false],  // a value that is not a boolean says nothing
+    ]) {
+        const rest = flag === undefined ? {} : { includes_payloads: flag };
+        assert.equal(mayIncludePayloads(offered, run(rest)), !counted);
+        assert.deepEqual(said(shown('done', rest), 'storage.free.done'), [lead]);
+        assert.equal(said(shown('done', rest), 'storage.free.done.rest')[0].includes('Their counted size was 1.0 GB.'), counted);
+        assert.equal(shown('running', rest).includes('Removing · 1 of 1 · 1.0 GB of their counted size gone so far.'), counted);
+    }
+    // Where nothing was offered the old rule never held, and a group run keeps its counted size whatever the plan offered.
+    assert.equal(mayIncludePayloads(free({ count: 1, bytes: GB, bytes_complete: true, retained: 0 }), run({})), false);
+    assert.equal(mayIncludePayloads(offered, run({ groups: ['work_folders'] })), false);
+});
+
 test('nothing starts chosen; every file, its role and loss and every ref that stays are on the row', () => {
     const html = trayHtml(free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 }), ui([proposal('t1'), copy('c1')]));
     assert.match(html, /<h3[^>]*>Heavy files of finished work<\/h3>/);
@@ -127,10 +153,48 @@ test('the confirm dialog names exactly what goes and what stays', () => {
     const items = [proposal('t1')];
     const copyText = payloadConfirmCopy({ complete: true, items }, new Set([items[0].id]));
     assert.equal(copyText.title, 'Release these files?');
-    assert.match(copyText.body, /1 file of 1 finished task for good[\s\S]*Reports, methods, results and history stay/);
-    assert.match(copyText.body, /File size 7\.4 GB · On-disk size unknown/);
+    assert.equal(copyText.body, 'This deletes the chosen file for good; it cannot be checked again. Reports, methods, results and history stay.\n'
+        + `File size 7.4 GB · On-disk size unknown. ${SHARED}`);
+    assert.doesNotMatch(copyText.body, /\btasks?\b|will free|frees? up/i, 'the files chosen are counted, never tasks, and nothing is forecast');
+    // The host's words label each proposal; the task's title and its author's consequence stay as written.
+    assert.deepEqual(copyText.details, { summary: 'Show what goes', rows: [{ label: '1 file · File size 7.4 GB · On-disk size unknown',
+        value: `${items[0].name}\n${items[0].manual.consequence}`, authored: true }] });
     assert.equal(copyText.confirmLabel, 'Release 1 file');
     assert.ok(copyText.danger);
+});
+
+test('two proposals of one finished task are two choices under its one title; the dialog counts the files chosen', () => {
+    const name = 'Compare sample catalogs';
+    const frozen = (path, bytes) => ({ path, bytes, role: `frozen copy of ${path}`, loss: 'no rerun on the same bytes' });
+    const first = proposal('t1', { name });
+    first.manual = { ...first.manual, files: [frozen('evidence/before.sqlite', 7.4 * GB), frozen('evidence/after.sqlite', 2.6 * GB)] };
+    const second = proposal('t1', { id: 'payload:t1+payload-p2', name });
+    second.manual = { ...second.manual, consequence: 'The VM disk of the smoke run cannot be booted again.',
+        files: [{ ...frozen('vm/disk.img', 9.9 * GB), allocated_bytes: 0 }] };
+    const items = [first, second];
+    const list = { complete: true, items };
+    const html = trayHtml(free({ count: 2, bytes: 19.9 * GB, bytes_complete: true, retained: 0, payloads: 2 }), ui(items));
+    assert.deepEqual([...html.matchAll(/data-free-payload-item="([^"]+)"/g)].map((match) => match[1]), [first.id, second.id]);
+    assert.deepEqual(said(html, 'storage.free.payload.item').map((words) => words.split(' · proposed ')[0]),
+        ['File size 10 GB · On-disk size unknown · 2 files', 'File size 9.9 GB · On disk 0 bytes · 1 file']);
+
+    const both = payloadConfirmCopy(list, new Set([first.id, second.id]));
+    assert.match(both.body, /^This deletes the 3 chosen files for good; they cannot be checked again\. /);
+    assert.ok(both.body.includes(`\nFile size 20 GB · On-disk size unknown. ${SHARED}`), both.body);
+    assert.doesNotMatch(both.body, /\btasks?\b/);
+    assert.deepEqual(both.details.rows, [
+        { label: '2 files · File size 10 GB · On-disk size unknown', value: `${name}\n${first.manual.consequence}`, authored: true },
+        { label: '1 file · File size 9.9 GB · On disk 0 bytes', value: `${name}\n${second.manual.consequence}`, authored: true },
+    ]);
+    assert.equal(both.confirmLabel, 'Release 3 files');
+
+    const one = new Set([second.id]);
+    assert.deepEqual(payloadFacts(list, one).rows.map((item) => item.id), ['payload:t1+payload-p2'], 'the exact proposal, not its task');
+    const alone = payloadConfirmCopy(list, one);
+    assert.match(alone.body, /^This deletes the chosen file for good; it cannot be checked again\. /);
+    assert.ok(alone.body.includes('\nFile size 9.9 GB · On disk 0 bytes. '), alone.body);
+    assert.deepEqual(alone.details.rows.map((row) => row.value), [`${name}\n${second.manual.consequence}`]);
+    assert.equal(alone.confirmLabel, 'Release 1 file');
 });
 
 test('only the whole selection has an allocation total, and a known zero counts', () => {
@@ -157,6 +221,63 @@ test('only the whole selection has an allocation total, and a known zero counts'
     assert.equal(payloadFacts(list, picked).allocated_bytes, null);
     assert.match(payloadConfirmCopy(list, picked).body, /File size 37 GB · On-disk size unknown/);
     assert.equal(payloadFacts({ ...list, complete: false }, picked).files, 0);
+});
+
+test('each file says its own on-disk reading; a total needs every reading, and a zero is one', () => {
+    const file = (n, allocated) => {  // a 1 GB file; `undefined` leaves the key out, as a platform without block counts does
+        const row = { path: `evidence/part-${n}.bin`, bytes: GB, role: 'run data', loss: 'no rerun on the same bytes' };
+        return allocated === undefined ? row : { ...row, allocated_bytes: allocated };
+    };
+    const unknown = 'On-disk size unknown';
+    const size = (n) => `File size ${n}.0 GB`;
+    const other = proposal('b');
+    other.manual = { ...other.manual, files: [file(0, 0)] };  // another proposal, its one file read as zero
+    // One proposal's readings, what each of its files says, what the proposal says, and the on-disk total with the other.
+    for (const [readings, perFile, disk, total] of [
+        [[0], ['On disk 0 bytes'], 'On disk 0 bytes', 0],
+        [[4096, 0], ['On disk 4.1 KB', 'On disk 0 bytes'], 'On disk 4.1 KB', 4096],
+        [[0, null], ['On disk 0 bytes', unknown], unknown, null],
+        [[0, undefined], ['On disk 0 bytes', unknown], unknown, null],
+        [[null], [unknown], unknown, null],
+        [[undefined], [unknown], unknown, null],
+    ]) {
+        const read = proposal('a');
+        read.manual = { ...read.manual, files: readings.map((allocated, n) => file(n, allocated)) };
+        const items = [read, other];
+        const picked = new Set(items.map((item) => item.id));
+        const files = readings.length === 1 ? '1 file' : `${readings.length} files`;
+        const html = trayHtml(free({ count: 2, bytes: (readings.length + 1) * GB, bytes_complete: true, retained: 0, payloads: 2 }),
+            ui(items, { payloadChosen: picked }));
+        const at = `readings ${JSON.stringify(readings)}`;
+        assert.equal(payloadFacts({ complete: true, items }, picked).allocated_bytes, total, at);
+        assert.deepEqual(said(html, 'storage.free.payload.size'), [...perFile, 'On disk 0 bytes'].map((words) => `${size(1)} · ${words}`), at);
+        assert.deepEqual(said(html, 'storage.free.payload.item').map((words) => words.split(' · proposed ')[0]),
+            [`${size(readings.length)} · ${disk} · ${files}`, `${size(1)} · On disk 0 bytes · 1 file`], at);
+        assert.deepEqual(said(html, 'storage.free.picked'), [`2 of 2 chosen · ${size(readings.length + 1)} · ${disk}`], at);
+        const dialog = payloadConfirmCopy({ complete: true, items }, picked);
+        assert.ok(dialog.body.includes(`\n${size(readings.length + 1)} · ${disk}. `), `${at}: ${dialog.body}`);
+        assert.deepEqual(dialog.details.rows.map((row) => row.label), [`${files} · ${size(readings.length)} · ${disk}`, `1 file · ${size(1)} · On disk 0 bytes`], at);
+    }
+});
+
+test('sizes and the note on shared space are drawn over a list read whole, never over a part of it or a held screen', () => {
+    const items = [proposal('t1'), proposal('t2')];
+    items[0].manual.files = [{ ...items[0].manual.files[0], allocated_bytes: 0 }];
+    const picked = new Set([items[0].id]);
+    const ready = free({ count: 2, bytes: 14.8 * GB, bytes_complete: true, retained: 0, payloads: 2 });
+    const whole = trayHtml(ready, ui(items, { payloadChosen: picked }));
+    assert.deepEqual(said(whole, 'storage.free.payload.disk'), [SHARED], 'said once, under the sizes it qualifies');
+    assert.doesNotMatch(whole, /from this check/);
+    const partial = { ...EMPTY_LIST(), prior: items, loading: true, want: Infinity };  // read again: the rows before, unsized
+    for (const [label, shown] of [
+        ['a list read again', ui([], { manual: partial, payloadChosen: picked })],
+        ['a refused send', ui(items, { payloadChosen: picked, outdated: 'refused' })],
+        ['a lost answer', ui(items, { payloadChosen: picked, postUnknown: 'Discard' })],
+    ]) {
+        assert.doesNotMatch(trayHtml(ready, shown), /File size|On disk|On-disk|\b0 bytes\b|[Ss]pace shared/, label);
+    }
+    assert.deepEqual(said(trayHtml(ready, ui([], { manual: partial, payloadChosen: picked })), 'storage.free.picked'), ['1 of 2 chosen'], 'the choice holds, unsized');
+    assert.deepEqual(payloadFacts(partial, picked), { rows: [], count: 0, files: 0, bytes: null, allocated_bytes: null }, 'no sizes, never zeros');
 });
 
 test('every hold of a proposal reads its own words', () => {
