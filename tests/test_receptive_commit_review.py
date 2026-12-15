@@ -776,9 +776,14 @@ def test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_refer
         _git(a.repo, "config", "core.abbrev", "13")
         _git(a.repo, "config", "diff.mnemonicPrefix", "true")
         assert a.git._fingerprint_staged_diff(a.repo)["fingerprint"] != settled.pre_review_fingerprint
-    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+        reviewed_tree = _git(a.repo, "write-tree")
+        reviewed_bytes = subprocess.check_output(
+            ["git", "cat-file", "blob", f"{reviewed_tree}:change.py"], cwd=a.repo)
+    path = a.repo / "change.py"
+    path.write_text("value = 3\n", encoding="utf-8")
 
     if legacy:
+        newer_bytes = path.read_bytes()
         lock = a.git._acquire_git_lock
 
         def drift_under_lock(*args, **kwargs):
@@ -790,10 +795,10 @@ def test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_refer
             changed.setattr(a.git, "_acquire_git_lock", drift_under_lock)
             drifted = a.git._commit_reviewed(a.ctx, review_reference=reference)
         assert "REVIEW_BINDING_BLOCKED" in drifted and _git(a.repo, "show", ":change.py") == "value = 3", drifted
-        path = a.repo / "change.py"
-        path.write_bytes(b"value = 2\n")
+        path.write_bytes(reviewed_bytes)
         _git(a.repo, "add", "change.py")
-        path.write_bytes(b"value = 3\n")
+        path.write_bytes(newer_bytes)
+        assert _git(a.repo, "write-tree") == reviewed_tree
 
     with _parent(a):
         refused = a.git._commit_reviewed(a.ctx, review_reference=reference,

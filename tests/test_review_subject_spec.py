@@ -162,6 +162,8 @@ def test_restaging_between_tree_and_diff_reads_does_not_change_the_frozen_gate_s
 
     repo = _system_repo(tmp_path)
     ctx = _ctx(repo, tmp_path)
+    staged_bytes = subprocess.check_output(
+        ["git", "-C", str(repo), "cat-file", "blob", ":x.txt"])
     expected = freeze_subject(ctx, _index_spec(repo))
     real_tree = review_subject._real_index_tree
 
@@ -177,7 +179,8 @@ def test_restaging_between_tree_and_diff_reads_does_not_change_the_frozen_gate_s
         diff, _, _ = review._capture_triad_staged_diff(ctx, repo, frozen)
         assert diff == expected.diff_text
         assert frozen.render_prompt_diff(0) == expected.render_prompt_diff(0)
-        assert (pathlib.Path(frozen.checkout) / "x.txt").read_bytes() == b"y\n"
+        assert _out(repo, "write-tree") != expected.tree_sha
+        assert (pathlib.Path(frozen.checkout) / "x.txt").read_bytes() == staged_bytes
 
 
 def _gate_wave(ctx, monkeypatch, *, subject=None, finding=""):
