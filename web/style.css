@@ -13369,8 +13369,8 @@ html[data-layout="stack"] .project-panel {
 .chat-quiz-answer,
 .chat-quiz-answer-files { animation: var(--quiz-answer-lit, none) 1.4s ease-out; }
 /* A row that takes focus only to be returned to (a quote's target, a closed row menu) shows the one keyboard ring. */
-:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files, .model-wait-row)[tabindex="-1"]:focus { outline: none; }
-:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files, .model-wait-row)[tabindex="-1"]:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files, .model-wait-row, .model-waits)[tabindex="-1"]:focus { outline: none; }
+:is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files, .model-wait-row, .model-waits)[tabindex="-1"]:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
     :is(.chat-bubble, .chat-live-card, .chat-live-line, .chat-gallery-item, .chat-file-item, .chat-quiz-option, .chat-quiz-answer, .chat-quiz-answer-files).is-quote-target { animation: none; transition: none; box-shadow: 0 0 0 3px var(--accent-25); }
     .chat-quiz-option.chosen.is-quote-target { box-shadow: var(--tone-chosen-answer-shadow), 0 0 0 3px var(--accent-25); }

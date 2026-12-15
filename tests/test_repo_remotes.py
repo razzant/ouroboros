@@ -20,8 +20,7 @@ def git(repo, *args):
 def repository(tmp_path, monkeypatch):
     from supervisor import git_ops
 
-    repo = tmp_path / "repo"
-    git_repository(repo, unborn=True)
+    repo = git_repository(tmp_path / "repo")
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")

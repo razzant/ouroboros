@@ -1,19 +1,15 @@
 """An author's chosen view of exact review history, without changing review authority.
 
-The history producer owns retrieval and current facts. Pure projection accepts
-full producer history; runtime hooks use existing readers and the task-result
-writer, without a second history store. Specs, typed decision facts, gaps,
-substantive attachments and unknown fields stay in the mandatory part. Explicit
-actor notes may shorten source-bound decision prose or choose a ``concluded`` change's settled answers, whose rows
-stay and letters are said once. Exact-bound dispute fields become selectable bodies. No attachment-to-spec transfer
-is inferred here.
+Pure projection of full producer history; runtime uses existing readers and the task-result writer, no second store.
+The producer owns retrieval and current facts; specs, typed decisions, gaps, substantive attachments and unknown fields
+stay mandatory. Explicit actor notes shorten source-bound prose or select
+settled answers of ``concluded`` changes: rows stay, letters are said once. Exact-bound dispute
+fields are selectable bodies. Attachment-to-spec transfers are never inferred.
 
-Root wiring supplies these body bindings as source_refs of the typed transcript
-units, then retains the EXACT resulting actor capsule only after the complete
-candidate was applied. One task_source pointer belongs outside current_attempt
-in the existing task result. New packets and cold author assembly use the same reader;
-already dispatched packets are never rewritten. Missing selection custody keeps
-full bodies and adds a gap, never a replacement verdict or another paid call.
+Typed transcript units carry those bindings as source refs. The fold measures its initial candidate, retains the exact capsule,
+re-measures with the receipt row, and publishes one task-source pointer in the task result outside ``current_attempt`` only on an applied receipt.
+Cold author views and new packets share the reader; dispatched packets stay unchanged.
+Missing custody keeps full bodies with a gap, leaving verdicts and review spend untouched.
 
 The resident ``[Current review decisions]`` row is the 6A view of the mandatory
 part (``review_index_view``): every decision verbatim, the operative subject,
@@ -692,10 +688,10 @@ def retain_review_history_view(drive_root: Any, task_id: str, *, capsule: dict,
                                withdrawn: Sequence[dict] = ()) -> dict:
     """Retain surviving local accounts; return ONE pointer for existing plan state.
 
-    Caller owns publication order: complete fit/apply first, then this write and
-    locked selection-pointer update. Coverage is host-bound removed-unit metadata,
-    not a model declaration or a match against prose. No state/decision is changed.
-    ``withdrawn`` are the accounts this fold's author took back: a selection that keeps
+    Caller owns publication order: the initial candidate is measured first, this write retains the exact capsule of that
+    applied candidate, the receipt-inclusive final measurement follows, and the locked selection-pointer update lands only
+    on an applied receipt. Coverage is host-bound removed-unit metadata, not a model declaration or a match against prose.
+    No state/decision is changed. ``withdrawn`` are the accounts this fold's author took back: a selection that keeps
     none is still published, so the last withdrawal reaches every later reading.
     """
     from ouroboros.artifacts import store_actor_source_bytes
@@ -727,10 +723,12 @@ def retain_review_history_view(drive_root: Any, task_id: str, *, capsule: dict,
 
 def _read_history_view_source(ref: dict, task_id: str, source_reader: Callable[[dict], bytes]) -> dict:
     """The same immutable source reader serves a selection and its authored groups."""
+    from ouroboros.review_history import read_review_input
+
     identity = _immutable_ref(ref)
     if identity is None:
         raise ValueError("Selected review history has no immutable source")
-    raw = source_reader(copy.deepcopy(ref))
+    raw = read_review_input(source_reader, copy.deepcopy(ref))
     if not isinstance(raw, bytes) or len(raw) != identity["size"] or hashlib.sha256(raw).hexdigest() != identity["sha256"]:
         raise ValueError("Selected review history source checksum mismatch")
     record = json.loads(raw.decode("utf-8"))
@@ -927,33 +925,38 @@ def available_attachment_transfers(history: dict, operative: Any, transfers: Seq
                                   requested_from: int | None = None, origins: dict | None = None) -> tuple[list, list]:
     """Independent optional declarations: one stale attachment vetoes no other work. ``origins`` receives, per accepted
     transfer's digest, the index of the input it was accepted from (the last one naming it)."""
-    accepted, gaps = [], []
+    accepted, gaps = {}, []
     for index, row in enumerate(transfers):
         try:
-            accepted.extend(rows := validate_attachment_transfers(history, operative, [row]))
-            (origins if origins is not None else {}).update({_sha(one): index for one in rows})
+            (transfer,) = validate_attachment_transfers(history, operative, [row])
+            accepted[digest := _sha(transfer)] = transfer
+            if origins is not None:
+                origins[digest] = index
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             gap = {"source": row.get("source") if isinstance(row, dict) else None, "reason": str(exc)}
             if requested_from is not None and index >= requested_from:
                 gap["request_index"] = index - requested_from
             gaps.append(gap)
-    return list({_sha(row): row for row in accepted}.values()), gaps
+    return list(accepted.values()), gaps
 
 
 def selected_review_history(history: dict, *, drive_root: Any, task_id: str, operative_subject: Any = None,
-                            actor: Any = None, packet_accounts: Callable | None = None) -> dict:
+                            actor: Any = None, packet_accounts: Callable | None = None,
+                            selection: Any = _DEFAULT_SELECTION) -> dict:
     """One selected task-result pointer for both plan and commit/change history. ``actor`` is the tool context whose
     reader an ended choice needs (``own_reach``); without one the chosen answers show whole."""
     import sqlite3
 
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_history import note_read_gap
     from ouroboros.task_results import load_task_result
 
-    try:
-        saved = load_task_result(drive_root, task_id, strict=True) or {}
-        selection = saved.get(SELECTED_VIEW_FIELD)
-    except (OSError, ValueError, TypeError, StoreError, sqlite3.Error) as exc:  # an unopenable store: no selection read
-        selection = {"unavailable": type(exc).__name__}
+    if selection is _DEFAULT_SELECTION:
+        try:
+            selection = (load_task_result(drive_root, task_id, strict=True) or {}).get(SELECTED_VIEW_FIELD)
+        except (OSError, ValueError, TypeError, StoreError, sqlite3.Error) as exc:  # no selection read
+            note_read_gap(exc)
+            selection = {"unavailable": type(exc).__name__}
     return project_review_history(history, operative_subject=operative_subject, selection=selection,
         source_reader=lambda ref: read_actor_source_bytes(drive_root, task_id, ref),
         reach=own_reach(actor, task_id) if actor is not None else None, packet_accounts=packet_accounts)
@@ -997,12 +1000,14 @@ def current_plan_history(ctx: Any, *, state: dict | None = None) -> tuple[dict, 
     per ask, one row per objection, the latest revision as the subject) after the
     earlier-schema (v1/v2) waves the same task may still hold. Read-only."""
     from ouroboros import plan_record
+    from ouroboros.review_history import note_read_gap
 
     root = getattr(ctx, "budget_drive_root", None) or ctx.drive_root
     history, operative = _legacy_plan_history(ctx, root, state)
     try:
         record = plan_record.load_plan_record(root, str(ctx.task_id))
-    except (plan_record.PlanRecordInvalid, OSError, ValueError, StoreError) as exc:
+    except (OSError, ValueError, StoreError) as exc:
+        note_read_gap(exc)
         history["status"] = "source_unavailable"
         history.setdefault("gaps", []).append({"code": "PLAN_RECORD_UNREADABLE", "reason": f"{type(exc).__name__}: {exc}"})
         return history, operative
@@ -1017,9 +1022,9 @@ def current_plan_history(ctx: Any, *, state: dict | None = None) -> tuple[dict, 
 
 
 def _legacy_plan_history(ctx: Any, root: Any, state: dict | None) -> tuple[dict, Any]:
+    from ouroboros.review_history import note_read_gap
     from ouroboros.task_results import load_plan_review_state, current_plan_review_wave
-    from ouroboros.tools.plan_review_artifacts import (plan_review_dispute_history, current_author_plan,
-                                                      authority_wave, PlanReviewSourceUnavailable)
+    from ouroboros.tools.plan_review_artifacts import plan_review_dispute_history, current_author_plan, authority_wave
 
     state = load_plan_review_state(root, str(ctx.task_id)) if state is None else state
     history = plan_review_dispute_history(root, str(ctx.task_id), state)
@@ -1040,22 +1045,14 @@ def _legacy_plan_history(ctx: Any, root: Any, state: dict | None) -> tuple[dict,
             operative = ({key: copy.deepcopy(wave[key]) for key in (
                 "spec", "plan_prose", "spec_hash", "request_fingerprint", "cycle_index", "spec_source_ref", "wave_artifact") if key in wave}
                 if wave is not None else None)
-    except (PlanReviewSourceUnavailable, OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
+        note_read_gap(exc)
         operative = None
         if (state.get("current_attempt") or {}).get("submitted_subject"):
             history["status"] = "source_unavailable"
             history.setdefault("gaps", []).append({"code": "PLAN_SUBMITTED_SOURCE_UNAVAILABLE",
                 "source_ref": state["current_attempt"]["submitted_subject"], "reason": str(exc)})
     return history, operative
-
-
-def _project_for_context(ctx, history, operative, selection):
-    root = getattr(ctx, "budget_drive_root", None) or ctx.drive_root
-    if selection is _DEFAULT_SELECTION:
-        return selected_review_history(history, drive_root=root, task_id=str(ctx.task_id), operative_subject=operative, actor=ctx)
-    from ouroboros.artifacts import read_actor_source_bytes
-    return project_review_history(history, operative_subject=operative, selection=selection,
-        source_reader=lambda ref: read_actor_source_bytes(root, str(ctx.task_id), ref), reach=own_reach(ctx, str(ctx.task_id)))
 
 
 def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = None, messages: Sequence[dict] = (),
@@ -1097,13 +1094,14 @@ def review_context_updates(ctx: Any, *, families: Mapping[str, str] | None = Non
     views = []
     if "plan" in pending:
         history, operative = current_plan_history(ctx)
-        view = _project_for_context(ctx, history, operative, selection)
+        view = selected_review_history(history, operative_subject=operative, drive_root=root, task_id=task,
+                                       actor=ctx, selection=selection)
         views.append((view, [_index_message(view["mandatory"], "plan", task_id=task)]))
     if any(key != "plan" for key in pending):
         named = [value for key, value in pending.items() if key.startswith("record:")]
         history = review_dispute_history(drive_root=root, repo_root=None, task_id=task, attempts_root=ctx.drive_root,
                                          include_records=[*named, *_resident_records(messages)], discover=True)
-        view = _project_for_context(ctx, history, None, selection)
+        view = selected_review_history(history, drive_root=root, task_id=task, actor=ctx, selection=selection)
         views.append((view, _change_rows(view["mandatory"], task)))
     older = [facts for i in standing_checkout_rows(messages) if (facts := _row_facts(messages[i])) is not None]
     exposed = _union([facts for row in messages if (identity := _review_index_identity(row)) and _whole_checkout(
@@ -1423,7 +1421,7 @@ def prepare_review_view(ctx: Any, candidate: list, receipt: dict, transfers: Seq
                 "source_ref": saved["source_ref"], "note_index": index})
                 for index, note in enumerate(old_notes) if "bound_decisions" in note}
         except (OSError, ValueError, KeyError, TypeError):
-            pass  # full bodies + visible selection gap remain the reader's fallback
+            pass  # ordinary gaps keep full bodies; a refused required read already left this walk
     accepted, transfer_gaps, origins, asked = [], [], {}, []  # which input each accepted transfer and note is
     if transfers or inherited:
         history, operative = current_plan_history(ctx)

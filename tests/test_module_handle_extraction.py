@@ -219,9 +219,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/tools/git_vcs_ops.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_acquire_git_lock", "_authorized_managed_update_resolver",
         "_current_runtime_mode", "_release_git_lock", "_run_git_network_cmd",
-        "binding_targets_system_repo",
-        "is_protected_runtime_path", "normalize_repo_path", "protected_paths_in",
-        "run_cmd",
+        "binding_targets_system_repo", "protected_paths_in", "run_cmd",
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",

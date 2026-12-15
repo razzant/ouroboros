@@ -129,7 +129,7 @@ def _head_identity(repo) -> str:
 
 def _top(repo) -> Tuple[pathlib.Path, str]:
     """Where status rows, index entries and ``--index-info`` all name a path alike: the working tree's top, joined
-    as ``git_vcs_ops`` acts on status rows (``--show-cdup`` under REPO, resolved in REPO's domain, never here), and
+    lexically under REPO using ``--show-cdup`` from REPO's execution domain (no host resolution), and
     REPO's prefix there, which turns a name relative to REPO into the top's."""
     from ouroboros.git_observation import host_git_env
 

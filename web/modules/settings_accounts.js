@@ -571,7 +571,7 @@ function mountProvider(container, { path }) {
         <div id="harness-accounts-groups" class="agent-family-list"></div>
         <div id="harness-login-card"></div>`;
     const find = (selector) => container.querySelector(selector);
-    let bars = '';
+    let bars = '', turns = '';
     const paintOverview = (payload, { accountsUnsupported, ...reads }) => {
         const rows = accountsUnsupported ? [] : accountRows(payload).filter((row) => row.harness === harness);
         // A program installed alone (no account family) has no account to speak of here.
@@ -585,7 +585,7 @@ function mountProvider(container, { path }) {
         if (!glance) return;
         const html = glance.bars.map((bar) => `<i class="accounts-bar" data-state="${bar.state}"><b style="--accounts-bar-left:${bar.state === 'ok' && bar.left !== null ? Math.max(6, Math.round(bar.left * 100)) : 0}%"></b></i>`).join('');
         if (bars !== html) find('[data-provider-bars]').innerHTML = bars = html;
-        find('[data-provider-turns]').textContent = glance.words;
+        if (turns !== glance.words) find('[data-provider-turns]').textContent = turns = glance.words;
     };
     const mine = providerMounts += 1;
     void initHarnessAccounts({ family: harness, path, paintOverview, mark: (facts) => accountMarkHtml(facts, store.snapshot || {}) });

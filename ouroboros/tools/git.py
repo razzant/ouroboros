@@ -1492,14 +1492,14 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("vcs_restore", {
             "name": "vcs_restore",
             "description": (
-                'Restore all uncommitted changes, or paths, to HEAD in index and files. Deletes new files in scope, '
-                "staged or not; ignored files stay. confirm=false previews; true executes. Dirty protected paths in "
-                "Ouroboros's own repository are refused."
+                "Reset index/files to HEAD in the bound checkout; no new copy or backup. "
+                "Drops edits and nonignored untracked files. confirm=false previews. Body write rights apply. "
+                "Record BIBLE/P3 target review status first (P9)."
             ),
             "parameters": {"type": "object", "properties": {
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo"], "default": "active_workspace", "description": "Omit for the active project workspace; use system_repo for Ouroboros source."},
-                "confirm": {"type": "boolean", "description": "false previews; true executes."},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Specific files to restore"},
+                "confirm": {"type": "boolean", "description": "false previews; true applies."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative paths/globs; omit or [] for all."},
             }, "required": ["confirm"]},
         }, _restore_to_head, is_code_tool=True, mutates_worktree=True),
         ToolEntry("vcs_revert", {

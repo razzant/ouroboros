@@ -57,13 +57,12 @@ def _result(root, task_id, status="completed", **fields):
 def _task(root, task_id, *, status="completed", blobs=3, payloads=None, handle=b"# focus\n" + b"y" * 3000, **fields):
     """A settled-shaped task: manifests referencing gzip blobs plus one context-checkpoint handle
     (``status=None``: the evidence folder alone, of a task the store has no row for)."""
-    calls = root / "observability" / "calls" / task_id
-    calls.mkdir(parents=True, exist_ok=True)
     refs = []
     for i in range(blobs):
         raw = payloads[i] if payloads else json.dumps({"message": {"content": f"answer {task_id} {i} " + "x" * 4000 * (i + 1)}}).encode()
         ref = _blob(root, raw)
-        (calls / f"llm_{i}_response.json").write_text(json.dumps({"call_id": f"llm_{i}", "full_payload_ref": ref}), encoding="utf-8")
+        obs.write_call_manifest(root, task_id=task_id, call_id=f"llm_{i}_response",
+                                manifest={"call_type": "llm_response", "full_payload_ref": ref})
         refs.append(ref)
     handle_ref = store_actor_source_bytes(root, task_id, category="context_checkpoints",
                                           source_id=f"focus_source_{task_id}", data=handle, extension="md")
@@ -161,11 +160,21 @@ def test_a_read_a_pack_answers_counts_in_its_window_and_a_loose_read_does_not(ro
 
 
 def test_salvage_and_task_finalization_selectors_read_packed_evidence(root):
-    refs, handle = _task(root, "task-a", blobs=2)
-    _run(root)
-    assert not _loose(refs[1])
-    from ouroboros.observability import latest_llm_response_text
-    assert latest_llm_response_text(root, "task-a").startswith("answer task-a")
+    expected = "archived answer from task-a"
+    refs, handle = _task(root, "task-a", blobs=2,
+                         payloads=[json.dumps({"message": {"content": text}}).encode() for text in ("", expected)])
+    assert _run(root)["packed"] == 1
+    assert not any(_loose(ref) for ref in refs)
+    assert obs.latest_llm_response_text(root, "task-a") == expected
+
+    own = obs.call_manifest_path(root, "task-a", "llm_1_response")
+    assert obs.call_manifest_path(root, "task-a_", "llm_1_response") == own
+    assert obs.latest_llm_response_text(root, "task-a_") == ""
+
+    own.rename(own.with_name("llm_wrong_response.json"))
+    assert obs.read_blob_ref(root, refs[1], task_id="task-a")["message"]["content"] == expected
+    assert obs.latest_llm_response_text(root, "task-a") == ""
+
     from ouroboros.task_finalization import focus_source_projection
     projection = focus_source_projection(root, "task-a", {"focus": None}, sha256=handle["sha256"])
     assert projection.get("status") != "unavailable", projection
@@ -338,6 +347,22 @@ def test_call_blob_keeps_first_io_with_contention_in_a_nested_part_in_a_retained
         assert caught.value is first_error and packs.evidence_read_contended(caught.value)
         obs.write_blob(child, payload)  # the child's healthy whole is still tried after the first root's error
         assert obs.read_blob_ref(root, ref) == payload
+
+
+@pytest.mark.parametrize(("reason", "diagnostic"), [("contention", "busy"), ("uninspectable", "unreadable")])
+def test_index_refusal_preserves_the_cause_and_only_retries_contention(root, monkeypatch, reason, diagnostic):
+    from ouroboros.store import StoreBusy
+
+    failure = StoreBusy("cannot read the index", reason=reason)
+
+    def refused(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(packs, "open_index", refused)
+    with pytest.raises(packs.EvidenceUnavailable) as caught:
+        packs._indexed_placements(root, "SELECT 1", ())
+    assert caught.value.__cause__ is failure and caught.value.reason == diagnostic
+    assert packs.evidence_read_contended(caught.value) is (reason == "contention")
 
 
 def test_blob_index_does_not_classify_io_containing_locked_as_contention(root, monkeypatch):

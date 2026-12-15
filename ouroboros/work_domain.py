@@ -168,6 +168,19 @@ def container_path(path: Any) -> str:
     return posixpath.join(backend, rest) if rest else backend
 
 
+def mapped_host_path(address: str) -> pathlib.Path:
+    """Reverse an exact work-domain POSIX address without resolving a service-side path."""
+    from ouroboros.workspace_executor_paths import map_backend_path_lexical
+
+    domain = _domain()
+    if domain is None:
+        raise WorkDomainRefused("No managed work-domain mapping; nothing was started")
+    path = map_backend_path_lexical(domain.executor, address, posix_names=True)
+    if container_path(path) != address:
+        raise WorkDomainRefused(f"{address!r} does not round-trip through the work-domain mappings")
+    return path
+
+
 def identity(path: Any) -> bool:
     """Whether the container spells this work path as the service does (an identical mapping): what Git prints
     there, and what a native run's engine reads, is then the service's spelling too."""
@@ -542,19 +555,27 @@ def rename(source: Any, target: Any) -> None:
     _effect("rename", str(source), ["mv", "-f", "--", container_path(source), container_path(target)])
 
 
-def read_in_work(path: Any, *, limit: Optional[int] = None) -> bytes:
+def read_in_work(path: Any, *, limit: Optional[int] = None, timeout_sec: float = _READ_TIMEOUT_SEC) -> bytes:
     """A work file's bytes as the work domain reads it (its links followed in the container)."""
     target = container_path(path)
     argv = ["head", "-c", str(int(limit)), "--", target] if limit is not None else ["cat", "--", target]
-    result = run_in_work(argv, timeout_sec=_READ_TIMEOUT_SEC)
+    result = _confirmed(run_in_work(argv, env={"LC_ALL": "C", "QUOTING_STYLE": "literal"},
+                                    timeout_sec=timeout_sec), f"read of {path}")
     if result.returncode != 0:
-        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
-        if "No such file" in detail or "not found" in detail.lower():
+        # Do not turn launcher errors or diagnostics for another operand into ENOENT.
+        name = os.fsencode(target)
+        names = [name, b"'" + name + b"'"] if b"'" not in name and b"\\" not in name else [name]
+        subjects = [argv[0].encode("ascii") + b": " + field for field in names]
+        if argv[0] == "head":
+            subjects.extend(b"head: cannot open " + field + b" for reading" for field in names)
+        if result.returncode == 1 and not result.stdout and any(
+                result.stderr == subject + b": No such file or directory\n" for subject in subjects):
             raise FileNotFoundError(errno.ENOENT, "no such work file", str(path))
-        if "Is a directory" in detail:
+        detail = (result.stderr or b"").decode("utf-8", "replace").rstrip("\n")
+        if detail.endswith(": Is a directory"):
             raise IsADirectoryError(errno.EISDIR, "a work folder, not a file", str(path))
         raise OSError(f"the work domain did not read {path} ({detail[:300] or result.returncode})")
-    return _confirmed(result, f"read of {path}").stdout
+    return result.stdout
 
 
 def _confined_link(rel: str, link: str) -> bool:

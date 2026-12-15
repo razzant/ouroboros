@@ -787,12 +787,13 @@ def _access_or_block(ctx: ToolContext, root: str, operation: str) -> tuple[str, 
 
 def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", skill_name: str = "",
                    resolved_binding: Any = None, prospective_copy: Optional[pathlib.Path] = None,
-                   allow_virtual: bool = False) -> tuple[str, Optional[ResolvedResourceBinding], Any]:
+                   allow_virtual: bool = False, on_read_error: Optional[Callable[[BaseException], None]] = None
+                   ) -> tuple[str, Optional[ResolvedResourceBinding], Any]:
     """Unpublished admission. For a measured copy about to be handed off, require its exact address
     instead of hashing a copy not yet published; the actual read still verifies the copy's identity.
     Shared profile, binding, Presence, runtime-data, protected-path and custody checks for file reads.
     Return (root, binding, refusal): None admits; otherwise a ToolResult or the protected path's final text.
-    The profile, runtime-data and protected-path checks always apply."""
+    The checks always apply. Internal callers can observe a translated read failure without changing the refusal."""
     from ouroboros.tools.registry_core import PRESENCE_RESOURCE_BLOCKED, _presence_binding_allowed
 
     normalized, refusal = _access_refusal(ctx, root, "read")
@@ -803,6 +804,8 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
     except UserFilesPathBlockedError as exc:
         refusal = ToolResult(status="blocked", code="USER_FILES_PATH_BLOCKED", text=f"⚠️ USER_FILES_PATH_BLOCKED: {exc}")
     except Exception as exc:
+        if on_read_error is not None:
+            on_read_error(exc)
         refusal = ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ READ_FILE_ERROR: {type(exc).__name__}: {exc}")
     if refusal is not None:
         return normalized, None, refusal
@@ -816,6 +819,8 @@ def read_admission(ctx: ToolContext, root: str, path: str, *, bucket: str = "", 
         try:
             require_file_available(binding.target_path, anchor=binding.state_drive_root or ctx.drive_root)
         except OSError as exc:
+            if on_read_error is not None:
+                on_read_error(exc)
             reason = exc.reason if isinstance(exc, ReleaseUnavailable) else "artifact_unavailable"
             refusal = ToolResult(status="unavailable", code="TOOL_ADMISSION_UNAVAILABLE",
                                  text=f"⚠️ TOOL_ADMISSION_UNAVAILABLE: {reason}", meta={"reason_code": reason})

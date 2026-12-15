@@ -613,10 +613,10 @@ def _persist_reclaim_checkpoint(
     task_id: str,
 ) -> Optional[Dict[str, Any]]:
     from ouroboros.observability import new_call_id, persist_call
+    selected = {"selection_fingerprint": selection.fingerprint,
+                "selected_unit_ids": [unit.unit_id for unit in selection.units]}
     payload = {"messages": list(messages), "request": asdict(request),
-        "observed_view_revision": context_reclaim_transcript_sha256(messages),
-        "selection_fingerprint": selection.fingerprint, "selected_unit_ids": [unit.unit_id for unit in selection.units],
-    }
+               "observed_view_revision": context_reclaim_transcript_sha256(messages), **selected}
     try:
         persisted = persist_call(
             pathlib.Path(drive_root).resolve(strict=False),
@@ -624,10 +624,7 @@ def _persist_reclaim_checkpoint(
             call_id=new_call_id("context_reclaim_checkpoint"),
             call_type="context_reclaim_checkpoint",
             payload=payload,
-            manifest={
-                "route_fp": request.route_fp, "round_id": request.round_id,
-                "selection_fingerprint": selection.fingerprint, "selected_unit_ids": [unit.unit_id for unit in selection.units],
-            },
+            manifest={"route_fp": request.route_fp, "round_id": request.round_id, **selected},
             keep_raw=True,
         )
     except Exception:
@@ -642,7 +639,9 @@ def _persist_reclaim_checkpoint(
             data=json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             extension="json",
         )
-    except Exception:
+    except Exception as exc:
+        from ouroboros.review_history import note_read_gap
+        note_read_gap(exc)  # An authored fold requires this exact source; other callers keep their ordinary failure path.
         log.debug("Failed to persist actor-readable context-reclaim checkpoint", exc_info=True)
         return None
 
@@ -781,11 +780,12 @@ def _restored_source_views(refs: Sequence[Mapping[str, Any]], *, drive_root: pat
                            task_id: str, request: ContextReclaimRequest) -> tuple[list, list]:
     """Retrieve exact checkpoint-local units as source text, never live protocol turns."""
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_history import read_review_input
 
     messages, capsule_refs = [], []
     for ref in _unique_refs(refs):
         checkpoint = ref.get("checkpoint_ref")
-        payload = json.loads(read_actor_source_bytes(drive_root, task_id, checkpoint))
+        payload = json.loads(read_review_input(read_actor_source_bytes, drive_root, task_id, checkpoint))
         original = payload.get("messages") if isinstance(payload, Mapping) else None
         if not isinstance(original, list) or not all(isinstance(m, Mapping) for m in original):
             raise ValueError("checkpoint has no complete message source")
@@ -809,7 +809,7 @@ def _first_line(capsule: Mapping[str, Any]) -> str:
 
 
 def _authored_view(
-    messages: list, request: ContextReclaimRequest, *, observed_messages: Optional[Sequence[Mapping[str, Any]]],
+    messages: list, request: ContextReclaimRequest, before_sha: str, *, observed_messages: Optional[Sequence[Mapping[str, Any]]],
     observed_tool_schemas: Optional[Sequence[Mapping[str, Any]]],
     tool_schemas: Sequence[Mapping[str, Any]], fit_candidate: Optional[Callable[[list, list], Mapping[str, Any]]],
     drive_root: pathlib.Path, task_id: str, trace_refs: Mapping[str, Any],
@@ -830,7 +830,6 @@ def _authored_view(
             ref = {**ref, "checkpoint_ref": checkpoint}
         restore_refs.append(ref)
     request = replace(request, restore_unit_refs=tuple(restore_refs))
-    before_sha = context_reclaim_transcript_sha256(messages)
     observed = copy.deepcopy(list(observed_messages)) if observed_messages is not None else []
     observed_sha = context_reclaim_transcript_sha256(observed)
     facts = {"observed_view_revision": observed_sha, "view_revision": before_sha,
@@ -993,7 +992,7 @@ def compact_tool_history_llm(
     if request.working_note is None:
         return messages, _receipt("authored_note_required", before_sha=before_sha)
     root = pathlib.Path(drive_root) if drive_root is not None else pathlib.Path("../data").resolve(strict=False)
-    return _authored_view(messages, request, observed_messages=observed_messages,
+    return _authored_view(messages, request, before_sha, observed_messages=observed_messages,
                           observed_tool_schemas=observed_tool_schemas,
                           tool_schemas=tool_schemas, fit_candidate=fit_candidate, drive_root=root,
                           task_id=str(task_id or "context_compaction"), trace_refs=trace_refs_by_tool_call_id or {},

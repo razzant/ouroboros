@@ -234,6 +234,8 @@ def test_supported_host_table_reaches_real_bubbles(direct_server_with_data, requ
             return [...HOST_NOTICE_PREFIXES].flatMap(([kind, rows]) => rows.map(prefix => [kind, prefix]));
         }""")
         facts = []
+        # Stored promotion refusals from before the shared failure notice still render in chat.
+        prefixes.append(["promotion_notice", "❌ Evolution promotion refused: "])
         for index, (kind, prefix) in enumerate(prefixes):
             text = prefix + f"sample-{index}"
             expected = text.split(" ", 1)[1]
