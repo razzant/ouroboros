@@ -799,7 +799,7 @@ def test_the_planned_restart_names_its_queue_after_closing_automatic_admission(q
     from types import SimpleNamespace
     from tests._workspace_git import restart_checkout
 
-    repo = restart_checkout(q.root.parent, monkeypatch)
+    repo = restart_checkout(q.root, monkeypatch)
     _row(q, "s1", intent={"kind": "system_repo"})
     named = []
     monkeypatch.setattr(restart_retention, "prepare_restart_returns",
@@ -827,7 +827,7 @@ def test_a_planned_restart_that_raises_before_its_exit_reopens_admission(q, monk
     from types import SimpleNamespace
     from tests._workspace_git import restart_checkout
 
-    repo = restart_checkout(q.root.parent, monkeypatch)
+    repo = restart_checkout(q.root, monkeypatch)
     _row(q, "s1", intent={"kind": "system_repo"})
     monkeypatch.setattr(restart_retention, "prepare_restart_returns", lambda *_a, **_k: set())
     monkeypatch.setattr("ouroboros.owner_wait.prepare_owner_wait_handoffs", lambda *_a, **_k: set())
@@ -844,7 +844,7 @@ def test_a_planned_restart_that_raises_before_its_exit_reopens_admission(q, monk
                           kill_workers=kill_workers, persist_queue_snapshot=lambda **_kw: True,
                           update_state=lambda _fn: None, DRIVE_ROOT=q.root, REPO_DIR=repo,
                           RUNNING={}, PENDING=q.queue.PENDING)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="worker shutdown raised"):
         server._perform_supervisor_restart(ctx)
     assert exits == [] and q.queue.RETURNS_NAMED == {}
     automatic_pass()

@@ -309,7 +309,7 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
 
     restart_checkout(tmp_path, monkeypatch)
     messages = []
-    exits = []
+    exits, shutdowns = [], []
 
     class Bridge:
         def get_updates(self, offset=0, timeout=1):
@@ -344,8 +344,7 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
             return True, "OK"
 
         def kill_workers(self, force=True, **kwargs):
-            assert kwargs["terminal_status"] == "cancelled"
-            assert kwargs["result_reason"] == "Owner restart stopped this task before process restart."
+            shutdowns.append(kwargs)
             raise RuntimeError("shutdown failed")
 
     monkeypatch.setattr(server, "DATA_DIR", tmp_path)
@@ -362,6 +361,9 @@ def test_owner_restart_proceeds_when_worker_shutdown_fails(tmp_path, monkeypatch
     assert "New settings apply to the next message." in messages
     assert not any("Stopping active task" in text for text in messages)
     assert not any("cancelled" in text or "deferred" in text for text in messages)
+    [shutdown] = shutdowns
+    assert shutdown["terminal_status"] == "cancelled"
+    assert shutdown["result_reason"] == "Owner restart stopped this task before process restart."
     assert exits == [True]
 
 
@@ -383,6 +385,7 @@ def test_only_an_owner_restart_asks_for_the_runtime_mode_to_be_re_read(tmp_path,
     from tests._workspace_git import restart_checkout
 
     restart_checkout(tmp_path, monkeypatch)
+
     class Bridge:
         def get_updates(self, offset=0, timeout=1):
             return [{

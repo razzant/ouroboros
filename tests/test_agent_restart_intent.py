@@ -26,6 +26,7 @@ def runtime(tmp_path, monkeypatch):
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(workspace_preparation, "_CURRENT", [None])
     monkeypatch.setattr(server, "_pending_restart", {})
+    monkeypatch.setattr(server, "_planned_delegate_restart_transaction_id", "")
     if hasattr(server_restart, "_AGENT_RESTART"):
         monkeypatch.setattr(server_restart, "_AGENT_RESTART", {})
         monkeypatch.setattr(server_restart, "_AGENT_RESTART_REPLY", {})
@@ -1357,7 +1358,7 @@ def test_update_lock_open_failure_releases_only_restart_before_effects(runtime, 
 
     from ouroboros.server_liveness import drain_worker_events
     from ouroboros.task_results import write_task_result
-    from supervisor import git_ops, worker_chat_lane
+    from supervisor import worker_chat_lane
     from tests._workspace_git import restart_checkout
 
     runtime.host.REPO_DIR = runtime.ctx.repo_dir = restart_checkout(runtime.root, monkeypatch)
@@ -1377,7 +1378,6 @@ def test_update_lock_open_failure_releases_only_restart_before_effects(runtime, 
     runtime.host.kill_workers = unexpected_effect
     monkeypatch.setattr(runtime.server, "_begin_task_teardown", unexpected_effect)
     monkeypatch.setattr(runtime.server, "_request_restart_exit", unexpected_effect)
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", runtime.root)
     lock_path = runtime.root / "locks" / "managed_update.lock"
     opens, escaped = [], []
     original_open = Path.open
@@ -1432,7 +1432,6 @@ def test_update_lock_open_failure_releases_only_restart_before_effects(runtime, 
 @pytest.mark.parametrize("phase", ["checkout", "teardown", "export"])
 def test_unknown_restart_effects_keep_independent_work_held(runtime, monkeypatch, phase):
     from ouroboros.task_results import write_task_result
-    from supervisor import git_ops
     from tests._workspace_git import restart_checkout
 
     runtime.host.REPO_DIR = runtime.ctx.repo_dir = restart_checkout(runtime.root, monkeypatch)
@@ -1441,7 +1440,6 @@ def test_unknown_restart_effects_keep_independent_work_held(runtime, monkeypatch
     _, delivered = worker(runtime, monkeypatch)
     write_task_result(runtime.root, "requester", "completed", task_attempt=1)
     runtime.workers.RUNNING.pop("requester")
-    monkeypatch.setattr(git_ops, "DRIVE_ROOT", runtime.root)
     effects = []
 
     def checkout(**kwargs):
@@ -1462,7 +1460,6 @@ def test_unknown_restart_effects_keep_independent_work_held(runtime, monkeypatch
     runtime.host.safe_restart, runtime.host.kill_workers = checkout, kill
     monkeypatch.setattr(runtime.server, "_begin_task_teardown", lambda **k: ("cancelled", "restart"))
     monkeypatch.setattr(runtime.server, "_managed_update_pending_kwargs", lambda: {})
-    monkeypatch.setattr(runtime.server, "_planned_delegate_restart_transaction_id", "")
     monkeypatch.setattr(runtime.server, "_request_restart_exit", lambda: pytest.fail("no physical exit in test"))
     with pytest.raises(OSError, match="rollback-readable" if phase == "export" else f"{phase} effects unknown"):
         runtime.server._handle_restart_in_supervisor({**intent, "phase": "ready"}, runtime.host)
