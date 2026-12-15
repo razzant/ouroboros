@@ -514,8 +514,9 @@ select their own. `resource_intent` keeps its contract: `explicit_resource` for 
    host registers it in the child's `artifact_store`. A read-only child can
    return small text in its answer for the parent to save. Treat a file left
    only in `task_drive` or the child's disposable working folder as scratch.
-   Dashboard → Storage → Free and ordinary drive settlement can reclaim that
-   folder once the child is finished, even while its parent runs.
+   Dashboard → Storage → Free and ordinary drive settlement reclaim that
+   folder once the child is finished and nothing live holds it; this handoff
+   does not say when that happens.
 2. Use `get_task_result(task_id=<child>, include_authority=True)` to find the
    saved file's path and SHA-256. Copy-back or settlement puts the child's
    saved file under `<data root>/task_results/artifacts/<child>/`. A parent whose
