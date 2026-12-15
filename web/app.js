@@ -822,10 +822,8 @@ async function openProjectPanel(project, { closeDrawer = true, openOnly = false,
         if (latest && !sourceReveal && !(taskId && quizId)) { projectReveals.delete(project.id); cancelProjectPaint(project.id, inst); }
         return landInProject(freshProjectRow(project), inst, { taskId, quizId, latest, sourceReveal, answer, navigation, claim });
     }
-    const origin = pageNavigation.capture();
-    // The room is the registry's. A row that names its room is its caller's own answer (or the row pressed in the list)
-    // and opens as it stands; a reference names only {id, name} and is read by its id first, whatever an older feed row
-    // says. Until then the room on screen stays as it is.
+    const origin = map === true ? null : pageNavigation.capture();
+    // A registry row opens directly; resolve a reference by id before changing rooms. Only jumps need a return.
     if (!(Number.isSafeInteger(project.chat_id) && project.chat_id > 1)) project = await resolveProjectRoom(project, navigation);
     if (!project) return;
     projectReveals.clear();

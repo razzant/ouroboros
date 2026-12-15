@@ -5,6 +5,7 @@ import { clearReloadParams } from './layers.js';
 import { fluentIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
 import { createRoomHeader, roomBarHtml } from './chat_header.js';
+import { createChatStatus } from './chat_status.js';
 import { placeRoomEdges, ROOM_EDGE_HTML, watchRoomEdges } from './page_header.js';
 import { pageLabel } from './pages.js';
 import { showToast } from './toast.js';
@@ -27,8 +28,7 @@ import { createChatDecision } from './chat_decision.js';
 import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
 import { disposeCardModel, followCardCatalogue, paintCardModel } from './card_model.js';
-import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, ownStopPress, promoteChildCard, reconcileWorkState, roomStatusView, syncCardControls } from './work_status.js';
-import { statusMarkHtml } from './status_mark.js';
+import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, promoteChildCard, reconcileWorkState, syncCardControls } from './work_status.js';
 import { createMainWaiting } from './main_waiting.js';
 import { createHostStart } from './host_starting_status.js';
 import { createModelWaitController, isModelWaitReference } from './model_wait.js';
@@ -40,7 +40,7 @@ import { onRefit } from './text_fit.js';
 import { createChatHistoryPager, historyCoverage, historyIslandAtEdge } from './chat_history.js';
 import { createProjectReadReceipt, isAtNewestMessage, newestMessageOffset, readBand } from './project_read_state.js';
 import { createSharedReadTracker } from './read_ahead.js';
-import { createReplayKeys, findPriorBubble, holdsHistory, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, compareHistoryPosition, classifyHistoryStamps, addressedBubble, isRoutingAck } from './chat_history_replay.js';
+import { createReplayKeys, findPriorBubble, holdsHistory, indexHistoryNodes, messageIdentity, priorHistoryBubble, mergeHistoricalTimelineItem, historyNodeIsProtected, historyRowIds, historyStamps, stampHistoryNode, stampVersion, compareHistoryPosition, classifyHistoryStamps, addressedBubble, isRoutingAck } from './chat_history_replay.js';
 import { apiClient, apiFetch, fetchTaskDetailStrict, isStoreMigrating } from './api_client.js';
 import { readStateSnapshot } from './state_snapshots.js';
 import { syncHistoryRetentionItem } from './history_retention.js';
@@ -480,6 +480,10 @@ export function createChatInstance({
         }
     }
     let activeLiveGroupId = '';
+    const { mountTyping, seedStatus, syncChatStatus, updateRoomWork, withHistoryRoomUpdate, typingVisible,
+        hideTypingIndicatorOnly } = createChatStatus({ statusBadge, ws, hostStart, workState: () => workState,
+        liveCardRecords, pendingSubmissions, catchingUp: () => catchUp.active, isAway: () => leaving,
+        withStableViewport, paintRoomWork: () => roomWork?.update() });
     // A return's or reconnect's read: status once out past its bound, ↓ Retry once it ends unconfirmed (shown only,
     // as a hidden feed reads as at its end).
     const catchUp = createCatchUp(() => { syncChatStatus(); if (isInstanceVisible()) updateScrollButton(); }, 300, pendingSubmissions,
@@ -496,16 +500,6 @@ export function createChatInstance({
             const oldest = messageKeyOrder.shift();
             if (oldest) seenMessageKeys.delete(oldest);
         }
-    }
-
-    function setStatus({ kind, text, step = '', tone, mark, owner, amber, title = '' }) {
-        // Replay frames never touch the badge; syncChatStatus writes it once.
-        if (!statusBadge) return;
-        statusBadge.className = `status-badge ${kind}`;
-        statusBadge.textContent = text;
-        statusBadge.title = title; // a failed boot step's cause, or the server-answers sentence; empty otherwise
-        Object.assign(statusBadge.dataset, { tone, mark, owner: owner ? '1' : '', amber, step });
-        roomWork?.update();
     }
 
     function syncHeaderControlState(data) {
@@ -621,7 +615,7 @@ export function createChatInstance({
     const offRefit = onRefit((els) => { if (reading.stick && els.some((el) => messagesDiv.contains(el))) reading.reflow(); });
     const reading = createChatReadingPosition({
         feed: messagesDiv, alive: () => !destroyed, band, wakeRow: node => rowSleep.wake(node),
-        afterWrite: () => { rowSleep.flush(); roomWork?.update(); }, activity: () => { _hasNewActivity = true; },
+        afterWrite: () => { rowSleep.flush(); updateRoomWork(); }, activity: () => { _hasNewActivity = true; },
         updateButton: updateScrollButton,
         visible: () => !destroyed && isInstanceVisible(),
         ready: () => historyLoaded && anchorOwnersReady(reading.target?.historyAnchor, reviewHydrator.ready),
@@ -1552,7 +1546,7 @@ export function createChatInstance({
         const nextGroupId = groupId || activeLiveGroupId || 'active';
         const record = getLiveCardRecord(nextGroupId);
         const before = captureLiveCardProjection(record);
-        const typingBefore = typingEl.style.display;
+        const typingBefore = typingVisible();
         let timelineChanged = false;
         const nextPhase = summary.phase || '';
         const closedPhase = record.finished && !isTerminalTaskPhase(nextPhase, summary.terminal) ? replayTerminalPhase(record) : '';
@@ -1690,7 +1684,7 @@ export function createChatInstance({
         if (record.finished) settleLiveCard(record, wasFinished);
         syncChatStatus();
         return Boolean(timelineChanged
-            || typingBefore !== typingEl.style.display
+            || typingBefore !== typingVisible()
             || liveCardProjectionChanged(before, record));
     }
 
@@ -1723,7 +1717,7 @@ export function createChatInstance({
         const record = groupId ? liveCardRecords.get(groupId) : null;
         if (!record) return false;
         const before = captureLiveCardProjection(record);
-        const typingBefore = typingEl.style.display;
+        const typingBefore = typingVisible();
         setHistoricalUnavailable(record, false);
         markReviewAnchor(record);
         const wasFinished = record.finished;
@@ -1736,7 +1730,7 @@ export function createChatInstance({
         ensureLiveCardVisible(record);
         if (activeLiveGroupId === record.groupId) activeLiveGroupId = '';
         syncChatStatus();
-        return Boolean(typingBefore !== typingEl.style.display
+        return Boolean(typingBefore !== typingVisible()
             || liveCardProjectionChanged(before, record));
     }
 
@@ -2339,23 +2333,25 @@ export function createChatInstance({
                 const rechainRecent = admitting && catchUp.wouldConfirm(data) && (!reader || returning) && pagerBeforeRecent.initialized
                     && (returning || pagerBeforeRecent.away && (fromReconnect || recovering || pagerBeforeRecent.retryReturn)
                         || !pagerBeforeRecent.canNewer && [...oldRecentIds].some(id => !nextIds.has(id)));
-                let admitted = false;
-                const result = historyPager.acceptRecent(data, rechainRecent && { fromReconnect }, () => {
-                    applyHistoryMessages(messages, { requestedAt: data.requestedAt, readOrder: data.readOrder });
-                    admitted = acceptRecentWindow(data, messages);
+                withHistoryRoomUpdate(() => {
+                    let admitted = false;
+                    const result = historyPager.acceptRecent(data, rechainRecent && { fromReconnect }, () => {
+                        applyHistoryMessages(messages, { requestedAt: data.requestedAt, readOrder: data.readOrder });
+                        admitted = acceptRecentWindow(data, messages);
+                    });
+                    if (result.drawFailed) throw result.error;
+                    if (result.status === 'applied') admitted = admitting;
+                    withStableViewport(() => releaseHistoryIds(!admitted || rechainRecent || reader
+                        || historyPager.getState().canNewer ? [] : oldRecentIds));
+                    // Arrivals that landed meanwhile may lie past this page: read them again.
+                    if (historyPager.arrivalsLanded() !== landedAtStart) void historyPager.read({ reason: tags.reason, decision: 'base_superseded' });
+                    if (armedAtStart) {
+                        const represented = new Set(messages.map(row => row.presentation_owner_task_id || row.task_id));
+                        for (const id of cardsAtStart) if (!represented.has(id)) pendingLiveEvictions.add(id);
+                        withStableViewport(releaseLiveOverflow);
+                    }
+                    syncChatStatus();
                 });
-                if (result.drawFailed) throw result.error;
-                if (result.status === 'applied') admitted = admitting;
-                withStableViewport(() => releaseHistoryIds(!admitted || rechainRecent || reader
-                    || historyPager.getState().canNewer ? [] : oldRecentIds));
-                // Arrivals that landed meanwhile may lie past this page: read them again.
-                if (historyPager.arrivalsLanded() !== landedAtStart) void historyPager.read({ reason: tags.reason, decision: 'base_superseded' });
-                if (armedAtStart) {
-                    const represented = new Set(messages.map(row => row.presentation_owner_task_id || row.task_id));
-                    for (const id of cardsAtStart) if (!represented.has(id)) pendingLiveEvictions.add(id);
-                    withStableViewport(releaseLiveOverflow);
-                }
-                syncChatStatus();
 
                 composer.seedInputHistory(messages);
 
@@ -2628,19 +2624,12 @@ export function createChatInstance({
         const latest = stateSnapshots.latest?.();
         hostStart.read(latest);
         workState = reconcileWorkState(workState, latest, chatId, ws.isConnected?.() !== false);
-        const seed = deriveChatStatus();
-        if (ws.isConnected?.()) setStatus(seed);
+        seedStatus();
     }
     // Both Main and late panels hydrate once; each instance filters its chat. The page's poll is app.js's.
     refreshHeaderControlState();
 
-    const typingEl = document.createElement('div');
-    // A per-instance id (Main's stays 'typing-indicator'): open chat columns never share one.
-    typingEl.id = idPrefix === 'chat' ? 'typing-indicator' : `${idPrefix}-typing-indicator`;
-    typingEl.className = 'chat-bubble assistant typing-bubble';
-    typingEl.style.display = 'none';
-    typingEl.innerHTML = statusMarkHtml('typing-mark', { shape: 'moving', hue: 'ink' });
-    messagesDiv.appendChild(typingEl);
+    mountTyping(messagesDiv, idPrefix);
 
     const pageHistoryIds = new Map();
     let recentCoverage = null;
@@ -2757,7 +2746,7 @@ export function createChatInstance({
     const historyPager = createChatHistoryPager({
         fetchPage: fetchHistory,
         isAlive: () => !destroyed && !leaving,
-        applyPage: (messages, descriptor) => {
+        applyPage: (messages, descriptor) => withHistoryRoomUpdate(() => {
             if (foreignProfile()) return;  // another profile's history rows never paint here (#3294)
             const oldRecentIds = retainedRecentIds();
             const isRecent = descriptor.direction === 'recent' || descriptor.direction === 'latest';
@@ -2774,20 +2763,20 @@ export function createChatInstance({
                 readReceipt.page(descriptor);
                 catchUp.confirmPage(descriptor, messages);
             }
-        },
+        }),
         releasePage: descriptor => {
             const ids = pageHistoryIds.get(descriptor.id) || [];
             pageHistoryIds.delete(descriptor.id);
             withStableViewport(() => releaseHistoryIds(ids));
         },
         // Rows stored since the newest read join its window (and the saved preview).
-        applyArrivals: (messages, { window, requestedAt, readOrder, repairs, quiet }) => {
+        applyArrivals: (messages, { window, requestedAt, readOrder, repairs, quiet }) => withHistoryRoomUpdate(() => {
             if (foreignProfile()) return;
             applyHistoryMessages([...repairs, ...messages], { requestedAt, readOrder, quiet });
             preview.append(messages);
             for (const id of messages.flatMap(historyRowIds)) recentHistoryIds.add(id);
             readReceipt.arrived(window);
-        },
+        }),
         readNewest: syncHistory, newestInFlight: () => historySyncPromise, newestRead: () => [catchUp.newestRequest, recentApplied], catchingUp: () => catchUp.reconnecting,
         canArrive: () => !arrivalGate(), arrivalGate,
         rebaseOlderEdge: ({ canNewer, canOlder }) => historyWindow?.horizonGap && !canNewer && !(canOlder && readingHistory()),
@@ -2855,11 +2844,9 @@ export function createChatInstance({
         const snapshot = historyPager.getState();
         if (snapshot.loading || snapshot.error || !snapshot.initialized) return;
         if (direction < 0 && reading.fromStart < 80 && snapshot.canOlder) void historyPager.edge('older');
-        else if (direction > 0 && snapshot.canNewer) {
-            // Only an unambiguous page-owned island has a physical edge. A
-            // mixed card has no chronological boundary: use the same button.
-            const ids = pageHistoryIds.get(snapshot.firstPage?.id) || new Set();
-            if (historyIslandAtEdge(messagesDiv, ids, historyNodes)) void historyPager.edge('newer');
+        else if (direction > 0 && snapshot.canNewer
+                && historyIslandAtEdge(messagesDiv, pageHistoryIds.get(snapshot.firstPage?.id))) {
+            void historyPager.edge('newer');
         }
     }
     // Only the owner's own move toward older messages puts a phone keyboard away.
@@ -2870,45 +2857,12 @@ export function createChatInstance({
     // One compact Markdown binding, released with the column.
     bindCompactMarkdown(messagesDiv);
     function retryHistoricalUpserts() {
-        if (destroyed || leaving) return;
-        const ready = [...pendingHistoryUpserts.values()].filter(row =>
-            !historyNodes(row.history_id).some(isProtected));
-        if (ready.length) applyHistoryMessages(ready, { archived: true });
+        if (destroyed || leaving || !pendingHistoryUpserts.size) return;
+        const nodes = indexHistoryNodes(messagesDiv, pendingHistoryUpserts);
+        const ready = [...pendingHistoryUpserts.values()].filter(row => !nodes.get(row.history_id)?.some(isProtected));
+        if (ready.length) withHistoryRoomUpdate(() => applyHistoryMessages(ready, { archived: true }));
     }
     document.addEventListener('selectionchange', retryHistoricalUpserts);
-
-    // Active blocks host their own running indicator.
-    const foregroundCards = () => Array.from(liveCardRecords.values()).filter((r) => isForegroundLiveCard(r) && !r.modelWaiting);
-
-    // The server's room under this client's own facts.
-    function deriveChatStatus() {
-        return roomStatusView(workState, { connected: ws.isConnected ? ws.isConnected() : true,
-            serverAnswers: ws.serverAnswersWhileDown?.() === true, catchingUp: catchUp.active,
-            ready: hostStart.ready(),
-            boot: hostStart.status().bootPhase,
-            sending: pendingSubmissions.size > 0, stopping: ownStopPress(workState, liveCardRecords) });
-    }
-
-    // A room away draws no status: its paused socket view is no outage; it derives the status again on its return.
-    function syncChatStatus() {
-        if (leaving) return false;
-        const derived = deriveChatStatus();
-        setStatus(derived);
-        return setTypingIndicatorVisible(derived.mark === 'moving' && foregroundCards().length === 0);
-    }
-
-    function setTypingIndicatorVisible(visible) {
-        const display = visible ? '' : 'none';
-        if (typingEl.style.display === display) return false;
-        return withStableViewport(() => {
-            typingEl.style.display = display;
-            return true;
-        });
-    }
-
-    function hideTypingIndicatorOnly() {
-        return setTypingIndicatorVisible(false);
-    }
 
     function revokeManagedTaskCancelAuthority(taskId) {
         cancelableTaskIds.delete(taskId);
