@@ -753,7 +753,7 @@ def test_a_container_only_capture_is_selected_through_a_linked_task_folder_as_re
 def test_helper_input_reserve_checks_only_scratch(tmp_path, monkeypatch, reserve, free, shortfall):
     from types import SimpleNamespace
 
-    from ouroboros import delegate_readonly_inputs as inputs, tool_access
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs, tool_access
 
     ctx = _payload_ctx(tmp_path, monkeypatch)
     ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
@@ -773,12 +773,15 @@ def test_helper_input_reserve_checks_only_scratch(tmp_path, monkeypatch, reserve
 
     def disk_usage(path):
         startup = (scratch / inputs.CONTAINER / "new-start").resolve()
-        assert path == (dest.resolve() if samples else startup), "only the scratch volume can govern this copy"
+        assert path in (dest.resolve(), startup), "only the scratch volume can govern this copy"
+        if not path.exists():
+            raise FileNotFoundError(path)
         samples.append(path)
         written = sum(file.stat().st_size for file in path.iterdir() if file.is_file())
         return SimpleNamespace(free=free - written)
 
     monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_args: False)
     authority = SimpleNamespace(access="readonly", investigation=False)
     prepared, refused = inputs.start_inputs(ctx, authority, "new-start", [{"root": "task_drive", "path": str(source)}], None)
     kept = list(inputs._retained_root(ctx, "new-start").rglob(source.name))
@@ -790,7 +793,7 @@ def test_helper_input_reserve_checks_only_scratch(tmp_path, monkeypatch, reserve
         [failed] = result["input_files"]
         assert failed["status"] == "copy_failed"
         assert str(dest.resolve()) in failed["detail"] and f"{shortfall} bytes before" in failed["detail"]
-        assert not dest.exists()
+        assert not list(dest.rglob("*"))
     else:
         assert refused is None
         [receipt] = prepared.selected
@@ -805,7 +808,7 @@ def test_scratch_reserve_removes_only_the_interrupted_stream(tmp_path, monkeypat
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
     from ouroboros.temp_sweep import is_atomic_temp
 
     key = "OUROBOROS_HELPER_INPUT_RESERVE_BYTES"
@@ -823,6 +826,7 @@ def test_scratch_reserve_removes_only_the_interrupted_stream(tmp_path, monkeypat
     unrelated = dest / "unrelated.txt"
     unrelated.write_bytes(b"keep me")
     monkeypatch.setenv(key, "100")
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_args: False)
     progress = []
 
     if write_enospc:
@@ -831,6 +835,8 @@ def test_scratch_reserve_removes_only_the_interrupted_stream(tmp_path, monkeypat
         class FullSink:
             def __init__(self, sink):
                 self.sink = sink
+                self.fileno = sink.fileno
+                self.name = sink.name
 
             def write(self, chunk):
                 if self.sink.tell():
@@ -878,7 +884,7 @@ def test_scratch_reserve_removes_only_the_interrupted_stream(tmp_path, monkeypat
 def test_scratch_reserve_final_chunk_drop_cleans_up_readonly_source_copy(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ouroboros import delegate_readonly_inputs as inputs
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
     from ouroboros.temp_sweep import is_atomic_temp
 
     source = tmp_path / "retained.txt"
@@ -890,6 +896,7 @@ def test_scratch_reserve_final_chunk_drop_cleans_up_readonly_source_copy(tmp_pat
     destination = scratch / inputs.SELECTED_DIR
     destination.mkdir(parents=True)
     monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", "100")
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_args: False)
 
     def disk_usage(path):
         assert path == destination.resolve()
@@ -918,14 +925,141 @@ def test_scratch_reserve_final_chunk_drop_cleans_up_readonly_source_copy(tmp_pat
         source.chmod(0o644)
 
 
+@pytest.mark.parametrize("phase", ["staging-mkdir", "address-mkdir", "address-rename"])
+@pytest.mark.parametrize("free_after_failure", [93, 100, None], ids=["measured", "no-deficit", "unavailable"])
+def test_scratch_reserve_reports_metadata_enospc(tmp_path, monkeypatch, phase, free_after_failure):
+    import errno
+    from types import SimpleNamespace
+
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
+
+    source = tmp_path / "selected.txt"
+    source.write_bytes(b"selected")
+    [retained] = inputs.copy_selection(
+        [{"root": "active_workspace", "path": source.name, "source": str(source)}], tmp_path / "retain")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    selected = scratch / inputs.SELECTED_DIR
+    local = selected / retained["sha256"][:inputs.ADDRESS_HEX] / source.name
+    earlier = scratch / "earlier.txt" if phase == "staging-mkdir" else selected / "other-address" / "earlier.txt"
+    earlier.parent.mkdir(parents=True, exist_ok=True)
+    earlier.write_bytes(b"keep previous bytes")
+    retained_path = pathlib.Path(retained["local"])
+    retained_path.chmod(0o444)
+    fault_path = selected if phase == "staging-mkdir" else local.parent
+    mkdir, replace, unlink = pathlib.Path.mkdir, pathlib.Path.replace, pathlib.Path.unlink
+    failed = False
+    sampled = []
+
+    def no_space():
+        nonlocal failed
+        failed = True
+        raise OSError(errno.ENOSPC, "simulated full scratch volume")
+
+    def mkdir_with_fault(path, *args, **kwargs):
+        if path == fault_path and phase != "address-rename":
+            no_space()
+        return mkdir(path, *args, **kwargs)
+
+    def replace_with_fault(path, target):
+        if target == local:
+            no_space()
+        return replace(path, target)
+
+    def unlink_with_fault(path, *args, **kwargs):
+        if path.parent == selected and path.exists() and not path.stat().st_mode & stat.S_IWRITE:
+            raise PermissionError("Windows-style refusal to unlink a read-only temporary file")
+        return unlink(path, *args, **kwargs)
+
+    def disk_usage(path):
+        assert path.is_relative_to(scratch)
+        if not path.exists():
+            raise FileNotFoundError(path)
+        if not failed:
+            return SimpleNamespace(free=200)
+        sampled.append(path)
+        if free_after_failure is None:
+            raise OSError(errno.EIO, "space measurement unavailable")
+        return SimpleNamespace(free=free_after_failure)
+
+    monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", "100")
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_args: False)
+    monkeypatch.setattr(pathlib.Path, "mkdir", mkdir_with_fault)
+    monkeypatch.setattr(pathlib.Path, "replace", replace_with_fault)
+    monkeypatch.setattr(pathlib.Path, "unlink", unlink_with_fault)
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    try:
+        with pytest.raises(inputs.InputSelectionError) as refused:
+            inputs.copy_selection([retained], scratch)
+        [result] = refused.value.results
+        assert result["status"] == "copy_failed" and str(fault_path) in result["detail"]
+        measured_at = {"staging-mkdir": scratch, "address-mkdir": selected, "address-rename": local.parent}[phase]
+        assert sampled == [measured_at]
+        if free_after_failure == 93:
+            assert "short by 7 bytes during" in result["detail"]
+            if measured_at != fault_path:
+                assert f"measured at {measured_at}" in result["detail"]
+        else:
+            assert "measure the byte shortfall" in result["detail"] or "shortfall could not be measured" in result["detail"]
+            assert "short by" not in result["detail"]
+        assert set(path for path in scratch.rglob("*") if path.is_file()) == {earlier}
+        assert earlier.read_bytes() == b"keep previous bytes"
+        assert retained_path.read_bytes() == b"selected" and not retained_path.stat().st_mode & stat.S_IWRITE
+    finally:
+        retained_path.chmod(0o644)
+
+
+@pytest.mark.parametrize("free_after_clone", [100, 93])
+def test_scratch_reserve_checks_clone_without_charging_logical_size(tmp_path, monkeypatch, free_after_clone):
+    from types import SimpleNamespace
+
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
+
+    source = tmp_path / "retained.txt"
+    data = b"verified input"
+    source.write_bytes(data)
+    row = {"root": "active_workspace", "path": source.name, "source": str(source), "local": str(source),
+           "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    scratch = tmp_path / "scratch"
+    selected = scratch / inputs.SELECTED_DIR
+    selected.mkdir(parents=True)
+    cloned = []
+
+    def clone_file(origin, destination):
+        assert origin == source
+        destination.write_bytes(data)
+        cloned.append(destination)
+        return True
+
+    def disk_usage(path):
+        assert path == selected
+        return SimpleNamespace(free=free_after_clone if cloned else 100)
+
+    monkeypatch.setenv("OUROBOROS_HELPER_INPUT_RESERVE_BYTES", "100")
+    monkeypatch.setattr(artifact_storage, "clone_file", clone_file)
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    if free_after_clone < 100:
+        with pytest.raises(inputs.InputSelectionError, match="could not be prepared") as refused:
+            inputs.copy_selection([row], scratch)
+        assert "short by 7 bytes during" in refused.value.results[0]["detail"]
+        assert not list(selected.iterdir())
+    else:
+        [receipt] = inputs.copy_selection([row], scratch)
+        assert pathlib.Path(receipt["local"]).read_bytes() == data
+    assert len(cloned) == 1 and not cloned[0].exists()
+    assert source.read_bytes() == data
+
+
 @pytest.mark.parametrize("contained", [False, True], ids=["work-domain", "contained"])
 def test_scratch_reserve_leaves_protected_input_readers_in_charge(tmp_path, monkeypatch, contained):
+    from types import SimpleNamespace
+
     from ouroboros import delegate_readonly_inputs as inputs, task_source_store, work_domain
 
     data = b"protected input"
     identity = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     source = str(tmp_path / "virtual.txt")
-    row = {"root": "active_workspace", "path": "virtual.txt", "source": source, "local": source, **identity}
+    row = {"root": "active_workspace", "path": "virtual.txt", "source": source}
     if contained:
         row["_contained"] = (("container", "task", "file"), identity)
 
@@ -943,5 +1077,32 @@ def test_scratch_reserve_leaves_protected_input_readers_in_charge(tmp_path, monk
     monkeypatch.setattr(work_domain, "measure", measure)
     monkeypatch.setattr(task_source_store, "iter_source_chunks", iter_source_chunks)
     monkeypatch.setattr(shutil, "disk_usage", lambda path: pytest.fail(f"Unexpected reserve check at {path}"))
-    [receipt] = inputs.copy_selection([row], tmp_path / "scratch")
-    assert pathlib.Path(receipt["local"]).read_bytes() == data
+    [retained] = inputs.copy_selection([row], tmp_path / "retain")
+    assert pathlib.Path(retained["local"]).read_bytes() == data
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def disk_usage(path):
+        assert path.is_relative_to(scratch)
+        if not path.exists():
+            raise FileNotFoundError(path)
+        return SimpleNamespace(free=99)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    with pytest.raises(inputs.InputSelectionError) as refused:
+        inputs.copy_selection([retained], scratch)
+    assert "short by" in refused.value.results[0]["detail"]
+    assert pathlib.Path(retained["local"]).read_bytes() == data
+
+
+def test_reserved_copy_does_not_discard_a_replacement(tmp_path):
+    from ouroboros.artifact_storage import discard_copy_temporary
+
+    path = tmp_path / "copy"
+    path.write_bytes(b"original")
+    owned = path.lstat()
+    path.rename(tmp_path / "moved")
+    path.write_bytes(b"other writer")
+    discard_copy_temporary(path, owned)
+    assert path.read_bytes() == b"other writer"

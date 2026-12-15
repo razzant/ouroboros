@@ -26,6 +26,7 @@ engine-document import. Preparation is not a read.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import os
 import pathlib
@@ -498,7 +499,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
     address before it is published. Any failure refuses the whole selection."""
     from ouroboros import task_source_store as tss
-    from ouroboros.artifact_storage import temporary_sibling
+    from ouroboros.artifact_storage import copy_enospc_error, discard_copy_temporary, temporary_sibling
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
     from ouroboros.runtime_limits import helper_input_reserve_bytes
 
@@ -510,7 +511,8 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     for index, row in enumerate(rows):
         base = identity(row)
         name = row["path"] if "git_range" in row else pathlib.PurePath(row["source"]).name
-        staging = None
+        staging = publish_directory = owned = None
+        reserve = 0
         try:
             recorded = {"sha256": row["sha256"], "size": row["size"]} if row.get("local") else {}
             expected = _agreed_input_identity(row.get("_expected", {}), recorded,
@@ -537,15 +539,21 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                            for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
                 elif row.get("local") and (reserve := helper_input_reserve_bytes()):
+                    # Retention consumed any protected-source reader. This is the verified local copy.
                     measured = copy_artifact_file(origin, staging, expected=expected, min_free_bytes=reserve)
+                    owned = staging.lstat()
                 else:
                     measured = copy_artifact_file(origin, staging, expected=expected)
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional
                 if receiving is not None:
                     _admit_copy_address(receiving, local)
+                publish_directory = local.parent
                 local.parent.mkdir(parents=True, exist_ok=True)
                 if local.exists() or local.is_symlink():  # a repeated selection's same bytes stay; others refuse
-                    staging.unlink()
+                    if reserve:
+                        discard_copy_temporary(staging, owned)
+                    else:
+                        staging.unlink()
                     try:
                         if local.is_symlink():
                             raise OSError("a link")
@@ -555,13 +563,19 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                 else:
                     staging.replace(local)
         except (OSError, ValueError, sqlite3.Error) as exc:  # sqlite3.Error: a selected capture's container
+            detail = str(exc)
+            if reserve and publish_directory is not None and isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                detail = str(copy_enospc_error(publish_directory.resolve(), reserve, 0, exc))
             if staging is not None:  # a failed copy leaves no staged bytes
-                staging.unlink(missing_ok=True)
+                if reserve:
+                    discard_copy_temporary(staging, owned)
+                else:
+                    staging.unlink(missing_ok=True)
             status = ("changed" if isinstance(exc, ArtifactIdentityError) else
                       "denied" if isinstance(exc, PermissionError) else "copy_failed")
             raise InputSelectionError("input_files_unavailable", (
                 "A selected input could not be prepared unchanged, so nothing was started; earlier rows were copied "
-                "but are not delivered."), [*receipt, {**base, "status": status, "detail": str(exc)}, *(
+                "but are not delivered."), [*receipt, {**base, "status": status, "detail": detail}, *(
                     {**identity(later), "status": "not_attempted"} for later in rows[index + 1:])]) from exc
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})

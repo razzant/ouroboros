@@ -14,6 +14,7 @@ names this module's exception)."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import pathlib
 import shutil
@@ -383,6 +384,59 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -
     return result
 
 
+def _check_copy_space(directory: pathlib.Path, minimum: int, remaining: int, phase: str) -> None:
+    # A directory still being created will live on its nearest existing ancestor's volume.
+    measured_at = directory
+    try:
+        while True:
+            try:
+                measured_at.stat()
+                free = shutil.disk_usage(measured_at).free
+                break
+            except FileNotFoundError:
+                if measured_at == measured_at.parent:
+                    raise
+                measured_at = measured_at.parent
+    except OSError as exc:
+        raise OSError(f"Could not measure the byte shortfall on the destination volume at {directory}: {exc}") from exc
+    missing = minimum + remaining - free
+    if missing > 0:
+        location = str(directory) if measured_at == directory else f"{directory} (measured at {measured_at})"
+        raise OSError(f"Destination volume at {location} is short by {missing} bytes {phase} "
+                      f"the helper input copy (including its {minimum}-byte reserve)")
+
+
+def copy_enospc_error(directory: pathlib.Path, minimum: int, remaining: int | None, cause: OSError) -> OSError:
+    """Explain a failed write using the space and logical bytes still owed before cleanup."""
+    if remaining is not None:
+        try:
+            _check_copy_space(directory, minimum, remaining, "during")
+        except OSError as exc:
+            return OSError(f"{exc} (write failed: {cause})")
+    return OSError(f"Destination volume at {directory} ran out of space during the helper input copy. "
+                   f"The byte shortfall could not be measured: {cause}")
+
+
+def discard_copy_temporary(path: pathlib.Path, owned: os.stat_result | None) -> None:
+    """Remove an owned copy sibling, including a read-only file on Windows."""
+    if owned is None or not owned.st_ino:
+        return
+    try:
+        if not os.path.samestat(owned, path.lstat()):
+            return
+    except FileNotFoundError:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        info = path.lstat()
+        if (not os.path.samestat(owned, info) or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_mode & stat.S_IWRITE):
+            raise
+        path.chmod(stat.S_IMODE(info.st_mode) | stat.S_IWRITE)
+        path.unlink(missing_ok=True)
+
+
 class _ReservedCopy:
     """Measure at the write directory and account for this copy's flushed bytes."""
 
@@ -391,42 +445,16 @@ class _ReservedCopy:
             raise ValueError("A reserved helper input copy requires a verified byte count")
         self.directory = directory.resolve()
         self.minimum = minimum
-        self.size = size
-        self.remaining = size
+        self.size = self.remaining = size
 
     def check(self, phase: str, next_bytes: int = 0) -> None:
-        directory = self.directory
-        try:
-            # New scratch directories will live on their nearest existing ancestor's volume.
-            while phase == "before" and not directory.exists() and directory != directory.parent:
-                directory = directory.parent
-            free = shutil.disk_usage(directory).free
-        except OSError as exc:
-            raise OSError(f"Could not measure free space on the destination volume at {self.directory}: {exc}") from exc
-        missing = self.minimum + max(self.remaining, next_bytes) - free
-        if missing > 0:
-            raise OSError(f"Destination volume at {self.directory} is short by {missing} bytes {phase} "
-                          f"the helper input copy (including its {self.minimum}-byte reserve)")
+        _check_copy_space(self.directory, self.minimum, max(self.remaining, next_bytes), phase)
 
     def write(self, chunk: bytes) -> None:
         self.check("during", len(chunk))
         self.sink.write(chunk)
         self.sink.flush()
         self.remaining -= len(chunk)
-
-    def report_enospc(self, temporary: pathlib.Path, cause: OSError) -> None:
-        try:
-            with contextlib.suppress(FileNotFoundError):
-                self.remaining = self.size - temporary.stat().st_size
-        except OSError as exc:
-            raise OSError(f"Destination volume at {self.directory} ran out of space during the helper input copy. "
-                          f"Could not measure the byte shortfall: {exc}") from cause
-        try:
-            self.check("during")
-        except OSError as exc:
-            raise exc from cause
-        raise OSError(f"Destination volume at {self.directory} ran out of space during the helper input copy. "
-                      f"The byte shortfall could not be measured: {cause}") from cause
 
 
 def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any = None, clone: bool = True,
@@ -440,8 +468,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
     ``destination`` only while no entry has it (``FileExistsError`` otherwise: ``publish_exclusive``). A volume with
     neither replaces as every copy did before, promising no writer its file; a folder result is never placed on one.
-    A positive ``min_free_bytes`` streams against the given expected size and checks the destination's
-    free capacity before and during the writes. The samples do not reserve blocks against other writers."""
+    A positive ``min_free_bytes`` checks free capacity around a clone or against remaining logical
+    bytes during a stream. The samples do not reserve blocks against other writers."""
     source_path, destination = (pathlib.Path(source) if isinstance(source, (str, os.PathLike)) else None), pathlib.Path(destination)
     if source_path is not None and not destination.is_symlink() and source_path.resolve(strict=False) == destination.resolve(strict=False):
         return stream_artifact_file(source, expected=expected)
@@ -449,15 +477,20 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
 
     fence_publication()
     reserve = _ReservedCopy(destination.parent, min_free_bytes, (expected or {}).get("size")) if min_free_bytes else None
-    if reserve is not None:
-        reserve.check("before")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
     from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
 
+    try_clone = clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
+    temporary = owned = None
+    if reserve is not None:
+        if try_clone:
+            reserve.remaining = 0
+        reserve.check("before")
     try:
-        if (reserve is None and clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
-                and clone_file(source_path, temporary)):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = temporary_sibling(destination)
+        if try_clone and clone_file(source_path, temporary):
+            if reserve is not None:
+                owned = temporary.lstat()
             try:
                 measured = stream_artifact_file(temporary, expected=expected)
             except ArtifactIdentityError:
@@ -465,12 +498,16 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
                 stream_artifact_file(source_path, expected=expected)
                 raise
         else:
+            if reserve is not None and try_clone:
+                reserve.remaining = reserve.size
+                reserve.check("before")
             with temporary.open("xb") as sink:
                 if reserve is not None:
+                    owned = os.fstat(sink.fileno())
                     reserve.sink = sink
                 measured = stream_artifact_file(source, reserve or sink, expected=expected)
-            if reserve is not None:
-                reserve.check("during")  # before copystat can make the temporary read-only on Windows
+        if reserve is not None:
+            reserve.check("during")
         if mode is not None:
             os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
         elif source_path is not None:
@@ -479,10 +516,20 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
             temporary.replace(destination)
         return measured
     except OSError as exc:
-        import errno
-
         if reserve is not None and exc.errno == errno.ENOSPC:
-            reserve.report_enospc(temporary, exc)
+            remaining = reserve.remaining
+            if temporary is not None and remaining:
+                try:
+                    remaining = max(0, reserve.size - temporary.stat().st_size)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    remaining = None
+            raise copy_enospc_error(reserve.directory, reserve.minimum, remaining, exc) from exc
         raise
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            if reserve is not None and not exclusive:
+                discard_copy_temporary(temporary, owned)
+            else:
+                temporary.unlink(missing_ok=True)

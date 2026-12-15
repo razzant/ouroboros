@@ -478,15 +478,18 @@ One receipt row names each retained file, its full hash, size, source and local 
 A range has one row per product. Prepared is not read. Native `read_file` reads
 and hashes the entire file per page; smaller pages bound delivery, not file I/O.
 
-A folderless session restages and verifies the files inside its scope (`carrier: scope`).
-An installation can set `OUROBOROS_HELPER_INPUT_RESERVE_BYTES` in the host environment
-to keep a minimum number of bytes free on the scratch destination during this second write.
-Unset or `0` keeps the usual copy behavior. With a positive reserve the host streams each
-file and samples free space before copying and during the stream, comparing it with the bytes
-still to write plus the reserve. Low space refuses the start with the destination path and
-byte shortfall in the selected input's error. The failed copy's temporary bytes are removed;
-the verified retained file and earlier completed copies stay. These checks sample capacity,
-which other writers can consume between samples.
+A folderless session restages and verifies the retained files inside its scope (`carrier: scope`).
+`OUROBOROS_HELPER_INPUT_RESERVE_BYTES` opts this second write into a free-space check on
+the scratch destination. Unset or `0` keeps the usual copy behavior. Initial retention
+uses the original source's reader, including work-domain files and container captures.
+Their verified retained files go through the same scratch check as other readbacks.
+The host checks the reserve before and after a block-sharing clone. A streamed fallback
+also budgets the remaining logical bytes. Low space refuses the start. The selected
+input's error names the destination and gives the byte shortfall when the sample shows one,
+including after a failed directory creation or publication. If the sample is unavailable
+or cannot explain the failure, the shortfall is unknown. The failed copy's temporary file
+is removed while the retained file and earlier completed copies stay. Other writers can
+consume space between samples.
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing
