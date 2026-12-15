@@ -56,15 +56,17 @@ def _observed_local_price(forms, serving, wire):
     return 0, 0
 
 
-def _reply_ceiling(output, record, serving, *, mode="", basis=""):
-    """Highest possible reply before fitting the input; the search bound allows any reachable mode or density."""
-    from ouroboros.context_budget import main_reply_ceiling, main_reply_may_grow
+def _reply_ceiling(output, record, serving, *, mode="", basis="", provider=""):
+    """Highest possible reply before fitting the input; the search bound allows any reachable mode or density.
+    The built-in and subscription engines keep their own reply contracts."""
+    from ouroboros.context_budget import NATIVE_REPLY_PROVIDERS, main_reply_ceiling, main_reply_may_grow
     from ouroboros.llm_local import local_context_limits
 
     maximum = record.output
     proof = maximum.tokens if maximum and maximum.source != "legacy_owner_ceiling" and main_reply_may_grow(
         required_book_tokens=0, hinted_start=False, measurement_basis=basis, nano=mode == "nano") else 0
-    ceiling = main_reply_ceiling(output, proof, record.total is not None)
+    ceiling = main_reply_ceiling(output, proof, record.total is not None,
+                                 owner=provider not in NATIVE_REPLY_PROVIDERS and maximum is not None and maximum.source == "owner_ack")
     return max(output, local_context_limits(ceiling, _buffer(serving))[1]) if serving else ceiling
 
 
@@ -102,8 +104,8 @@ def _first_request(trial, forms, view, tools_for, wire, counted, density_at, edg
             # Raw input bounds the reply from above. Within one density band, charged input plus the
             # clamped reply can peak where the reply first leaves its ceiling, not just at the ends.
             slack = -(-reply_window // RECLAIM_LOW_WATER_DIVISOR)
-            knees = {reply_window - slack - _reply_ceiling(trial.output_reserve, record, serving,
-                     mode=mode, basis=density_at(size)[1]) for size in sizes}
+            knees = {reply_window - slack - _reply_ceiling(trial.output_reserve, record, serving, mode=mode,
+                     basis=density_at(size)[1], provider=trial.route["provider"]) for size in sizes}
             sizes.update(knee for knee in knees if lower < knee < upper)
         for size in sorted(sizes):
             ratio, basis = density_at(size)
@@ -113,7 +115,8 @@ def _first_request(trial, forms, view, tools_for, wire, counted, density_at, edg
             # input for the reply's upper bound too: the actual stamp can only reduce room for its reply.
             charged = max(ratio, local_ratio)
             needed = max(exact, math.ceil(size * charged))
-            ceiling = _reply_ceiling(trial.output_reserve, record, serving, mode=mode, basis=basis)
+            ceiling = _reply_ceiling(trial.output_reserve, record, serving, mode=mode, basis=basis,
+                                     provider=trial.route["provider"])
             reply = reply_allowance_tokens(caller_max_tokens=ceiling, nano=mode == "nano", owner_nano=forms.preferred == "nano",
                 input_tokens=size if separate_buffer else needed, raw_input_tokens=size,
                 window_record=None if separate_buffer else record, window_tokens=reply_window,
@@ -276,8 +279,9 @@ def advise(unfit, state, forms, complete, view_kind, schemas, price, fit, *, who
         # before applying its local cap. Each trial still checks its own buffer and doubles the step after a miss.
         highest = max(1.0, density_at(None)[0], counted[0] / counted[1] if counted[1] else 0.0,
                       sample[3] if sample else 0.0, *(ratio for pairs in witnesses for _, ratio in pairs))
-        reply = (_reply_ceiling(local_reply(use_local=False), record, 0) if setting == "local_context" else
-                 _reply_ceiling(state.output_reserve, record, builtin.tokens if builtin else 0))
+        reply = (_reply_ceiling(local_reply(use_local=False), record, 0, provider=provider)
+                 if setting == "local_context" else
+                 _reply_ceiling(state.output_reserve, record, builtin.tokens if builtin else 0, provider=provider))
         fixed_rows, reply_rows, clock_tokens = tail
         tail_bound = estimate_context_prompt_tokens(fixed_rows + reply_rows, **wire) + clock_tokens
         bound = _rounded(input_tokens + max(record.reserve, reply) + math.ceil((complete + tail_bound + _ROUNDING) * highest))

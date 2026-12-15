@@ -1035,7 +1035,10 @@ def measure_main_fit(
     hinted = bool(getattr(plan, "first_contact", "") and getattr(plan, "first_contact_normal", None) is not None)
     proof = current.output.tokens if current.output is not None and current.output.source != "legacy_owner_ceiling" and (
         main_reply_may_grow(required_book_tokens=book, hinted_start=hinted, measurement_basis=basis, nano=nano)) else 0
-    raised = main_reply_ceiling(ceiling, proof, current.total is not None)
+    from ouroboros.context_budget import NATIVE_REPLY_PROVIDERS
+
+    raised = main_reply_ceiling(ceiling, proof, current.total is not None, owner=plan.provider not in NATIVE_REPLY_PROVIDERS
+                                and current.output is not None and current.output.source == "owner_ack")
     if raised > ceiling and plan.provider == "local":  # the local send keeps a quarter of its serving window
         from ouroboros.llm_local import local_context_limits
         raised = max(ceiling, local_context_limits(raised)[1])

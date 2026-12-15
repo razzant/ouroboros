@@ -1269,7 +1269,7 @@ def _switch_model(ctx: ToolContext, model: str = "", effort: str = "", primary: 
         if refusal := tactical_switch_refusal(ctx, t_model, t_local, role=t_role):
             return refuse(ctx, refusal)
         if route_options is not None:
-            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, **ro_kw)
+            ro_note, ro_err = commit_route_options(ctx, target_model=t_model, target_local=t_local, target_role=t_role, **ro_kw)
             if ro_err:
                 return refuse(ctx, ro_err)
         changes.append(primary_action(ctx, requested_primary))

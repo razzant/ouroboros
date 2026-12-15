@@ -49,6 +49,7 @@ from ouroboros.usage_accounting import (
     PhysicalAttemptCapture,
     PhysicalAttemptPreconditionFailed,
     PhysicalAttemptPreparationFailed,
+    UsageAccountingError,
     adopt_physical_attempt_capture,
     current_physical_attempt_context,
     current_physical_attempt_predicate,
@@ -288,6 +289,76 @@ def _is_http_status(exc: BaseException, code: int) -> bool:
     return bool(re.search(rf"(?:^|error code:?\s*|status(?:[ _]code)?:?\s*|http[\s:]*){int(code)}\b", text))
 
 
+def _sent_output_refusal(sent: Any, error: BaseException) -> Tuple[str, int]:
+    """Match the refusal to its actual output field and cap, independent of whether a repair can fit."""
+    from ouroboros.size_refusal import _OUTPUT_FIELDS, output_refusal_bound
+
+    capture = getattr(error, "physical_attempt_capture", None)
+    if (not isinstance(sent, dict) or getattr(capture, "provider_status_code", None) not in (400, 422)
+            or capture.candidate_raw_sha256 != hashlib.sha256(_canonical_candidate_bytes(sent)).hexdigest()):
+        return "", 0
+    cap = capture.max_completion_tokens
+    field = next((name for name in _OUTPUT_FIELDS if sent.get(name) == cap), "")
+    return field, output_refusal_bound(error, field, cap, capture.provider_status_code) if field else 0
+
+
+def plan_reply_reserve_retry(target: Dict[str, Any], sent: Any, error: BaseException) -> Optional[Dict[str, Any]]:
+    """One physical repair of a raised Main reply before changing routes. Keep its exact input and wire dialect.
+
+    Only a bound HTTP rejection of the output upper limit qualifies. Money can remain unresolved when the provider
+    has answered; an unknown outcome, helper call or one-send custody grant buys no second send.
+    """
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.request_wire_recovery import rebind_registered_source
+    from ouroboros.transport_custody import http_response_on_chain
+
+    context = current_physical_attempt_context()
+    capture = getattr(error, "physical_attempt_capture", None)
+    if (context is None or not isinstance(sent, dict) or not capture or single_physical_send_active()
+            or physical_attempt_headroom() == 0 or capture.max_completion_tokens <= MAIN_REPLY_CEILING_TOKENS
+            or capture.provider_status_code not in (400, 422) or not http_response_on_chain(error) or not attempt_end_known(capture, error)
+            or capture.state not in ("settled", "unresolved") or _is_provider_policy_refusal(error)
+            or getattr(error, "http_generation_conflict", False)
+            or capture.attempt_id != getattr(last_physical_attempt_capture(), "attempt_id", None)):
+        return None
+    physical = capture.physical_context
+    if (physical is None or not getattr(physical, "recipient", "") or physical.recipient != recipient_scope(target)
+            or physical.round_id != context.round_id):
+        return None
+    field, upper = _sent_output_refusal(sent, error)
+    if upper < MAIN_REPLY_RESERVE_TOKENS:
+        return None
+    # No durable compatibility action: a lower cap's success is no new fact about later replies on this route.
+    def lower(payload):
+        return {**payload, field: min(MAIN_REPLY_CEILING_TOKENS, upper)}
+
+    return rebind_registered_source(sent, lower, keep_projection=True) or lower(sent)
+
+
+def reply_reserve_send(target, send, last_candidate, *, enabled=True):
+    """Insert one length-only retry beneath a sync recovery ladder's other actions.
+
+    Each driver owns its mutable candidate dict. It carries the reduced copy up the ladder,
+    including on failure; the prepared physical dict from the previous attempt stays intact.
+    """
+    def dispatch(candidate):
+        nonlocal enabled
+        try:
+            return send(candidate)
+        except UsageAccountingError:
+            raise
+        except Exception as error:
+            reduced = plan_reply_reserve_retry(target, last_candidate(), error) if enabled else None
+            if reduced is None:
+                raise
+        enabled = False
+        candidate.clear()
+        candidate.update(reduced)
+        return send(candidate)
+
+    return dispatch
+
+
 def cache_ttl_seconds(applied_ttl: Any) -> Optional[int]:
     """Return seconds only for an explicit TTL carried by the candidate."""
     return _CACHE_TTL_SECONDS.get(str(applied_ttl or "").strip().lower())
@@ -505,7 +576,7 @@ def processing_refusal(target: Dict[str, Any], payload: Dict[str, Any],
     return error
 
 
-def reasoning_strip_retry_allowed(exc: BaseException) -> bool:
+def reasoning_strip_retry_allowed(exc: BaseException, sent: Any) -> bool:
     """A 400 may omit replay unless an existing refusal/overflow path owns it."""
     if getattr(exc, "stream_incomplete", False) or is_processing_refusal(exc):
         return False
@@ -515,7 +586,8 @@ def reasoning_strip_retry_allowed(exc: BaseException) -> bool:
         return False
     from ouroboros.failure_classification import raised_refusal_conflicts
 
-    return not raised_refusal_conflicts(exc, 400)
+    # An exact output refusal cannot authorize dropping replay, even when no lower-cap send is owed.
+    return not raised_refusal_conflicts(exc, 400) and not _sent_output_refusal(sent, exc)[1]
 
 
 def effort_request_facts(target: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -683,8 +755,9 @@ def _attempt_request(
     *,
     source: Optional[str] = None,
     image_context: Optional[Dict[str, Any]] = None,
+    prompt_tokens_bounded: Optional[int] = None,
 ) -> AttemptRequest:
-    """Build secret-free facts for one final inspectable candidate."""
+    """Build secret-free facts for one final inspectable candidate. A supplied bounded estimate counts its whole input."""
     prompt_payload = {
         key: value
         for key, value in payload.items()
@@ -703,7 +776,8 @@ def _attempt_request(
     from ouroboros.tools.vision_media import DEPARTED_TARGET_KEY
     from ouroboros.transcript_prefix import with_media_departure
 
-    bounded_tokens = bounded_prompt_tokens_for_payload(image_context or prompt_payload, prompt_chars)
+    bounded_tokens = (bounded_prompt_tokens_for_payload(image_context or prompt_payload, prompt_chars)
+                      if prompt_tokens_bounded is None else prompt_tokens_bounded)
     request_source = source
     if request_source is None:
         bound_scope = current_usage_scope()
@@ -750,6 +824,7 @@ def _attempt_request(
     conn_rev = ("" if skip_health_rev else connection_revision_key(
         usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
         connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
+    priced, catalog, reseal = target.pop("_openrouter_priced_candidate", (None, None, False))
     return AttemptRequest(
         model=usage_model,
         provider=provider,
@@ -782,6 +857,8 @@ def _attempt_request(
         context_window_tokens_exact=measured.get("context_window"),
         processing_preference=str(target.get("processing_preference") or ""),
         submitted_processing_mode=submitted_processing_mode(target, payload),
+        openrouter_catalog=catalog if priced is payload else None,
+        reseal_ordinary_chat=reseal and priced is payload,
         **attempt_pricing_fields(target, payload),
         processing_basis=copy.deepcopy(target.get("processing_basis")),
         effort=effort_request_facts(target, payload),
@@ -838,7 +915,9 @@ def _physical_candidate(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def _finalized_physical_candidate(
     target: Dict[str, Any], payload: Dict[str, Any], api_surface: str, *, fresh_clock: bool = False,
+    openrouter_catalog=None, reseal_ordinary_chat: bool = False,
 ) -> Dict[str, Any]:
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, NATIVE_REPLY_PROVIDERS
     from ouroboros.request_wire_recovery import refresh_wire_clock
     from ouroboros.send_clock import alternating_layout, joined_tail_layout
 
@@ -848,14 +927,149 @@ def _finalized_physical_candidate(
     if fresh_clock:
         physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target),
                                       joined=joined_tail_layout(target))
-    physical = bound_reply_allowance(target, physical)
-    return priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
+    counts, fit_catalog = None, openrouter_catalog
+    if (parameters := target.pop("_raised_openrouter_parameters", None)) is not None:
+        from functools import cache
+        from ouroboros.llm_helper_window import wire_input_counts
+        from ouroboros.llm_routing import openrouter_chat_routing
+        from ouroboros.openrouter_attribution import seal_openrouter_session_id
+        from ouroboros.openrouter_serving_fit import request_parameters
+        from ouroboros.pricing import _read_endpoint_catalog
+
+        context = current_physical_attempt_context()
+        if fit_catalog is None:
+            fit_catalog = _read_endpoint_catalog(str(target.get("usage_model") or physical["model"]), allow_live_fetch=False)
+
+        def compare(route_target, body, counted, fields):
+            return openrouter_chat_routing(route_target, body["messages"], tools=body.get("tools"),
+                reply_tokens=body["max_tokens"], parameters=fields, input_counts=counted, catalog=fit_catalog,
+                processing_mode=submitted_processing_mode(route_target, body))
+
+        def counts_for(body, previous, counted):
+            if any(body.get(key) != previous.get(key) for key in CANDIDATE_CONTEXT_KEYS):
+                return cache(lambda: wire_input_counts(body, context))
+            return counted
+
+        def pin(body, routing):
+            extra = body["extra_body"] = dict(body.get("extra_body") or {})
+            if routing:
+                extra["provider"] = routing
+            else:
+                extra.pop("provider", None)
+            seal_openrouter_session_id(target, body)
+
+        counts = cache(lambda: wire_input_counts(physical, context))
+        routing = compare(target, physical, counts, parameters)  # selects the profile under which learned edits apply
+        pin(payload, routing)
+        pin(physical, routing)
+    field = next((key for key in ("max_completion_tokens", "max_tokens", "max_output_tokens")
+                  if type(physical.get(key)) is int), "")
+    reply_budget = None
+    raised = (bool(field) and physical[field] > MAIN_REPLY_CEILING_TOKENS and current_physical_attempt_context() is not None
+              and target.get("provider") not in NATIVE_REPLY_PROVIDERS)
+    if raised:
+        def projected_budget(prepared, project):
+            projected, source, candidate = prepared
+            counted = counts
+            if counts is not None:
+                counted = counts_for(projected, physical, counts)
+                fields = request_parameters(projected)
+                if counted is not counts or fields != parameters:
+                    route_target = dict(target)
+                    pool = compare(route_target, projected, counted, fields)
+                    if pool != routing:
+                        # Cache hints are optional on the prepared input. Restore other fields, then apply
+                        # only this pool's own compatibility evidence before checking the proposed switch.
+                        rebound = {**source, **{key: projected[key] for key in ("messages", "tools") if key in projected}}
+                        pin(rebound, pool)
+                        alternate, alternate_source, alternate_candidate = project(rebound)
+                        alternate_counts = counts_for(alternate, projected, counted)
+                        if compare(route_target, alternate, alternate_counts, request_parameters(alternate)) == pool:
+                            projected, source, candidate = alternate, alternate_source, alternate_candidate
+                            counted = alternate_counts
+                            pin(payload, pool)  # retries see the actual routing, not the provisional filter
+                        else:
+                            route_target = None  # no chasing a third profile or stamping an unsent pool
+                    if route_target is not None:
+                        target.clear()
+                        target.update(route_target)
+            sized = bound_reply_allowance(target, projected, projected_input=True, input_counts=counted,
+                                          openrouter_catalog=fit_catalog)
+            return sized, source, candidate
+
+        reply_budget = (field, projected_budget)
+    else:
+        physical = bound_reply_allowance(target, physical)
+    final = priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
         {**target, "contract_headers": processing_contract_headers(target, physical)},
-        physical, api_surface=api_surface, logical_payload=payload,
+        physical, api_surface=api_surface, logical_payload=payload, reply_budget=reply_budget,
     ), None, source=physical)
+    reseal = reseal_ordinary_chat and raised and target.get("provider") == "openrouter" and openrouter_catalog is None
+    if openrouter_catalog is not None or reseal:
+        target["_openrouter_priced_candidate"] = final, openrouter_catalog, reseal
+    return final
 
 
-def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+def _wire_surface(target: Dict[str, Any]) -> str:
+    """The wire profile's API name: Messages, a connection's Responses, else Chat Completions."""
+    from ouroboros.openai_responses import responses_route
+    from ouroboros.provider_models import OPENAI_API_SURFACES
+
+    if target.get("provider") == "anthropic":
+        return "messages"
+    return OPENAI_API_SURFACES["responses"] if responses_route(target) else OPENAI_API_SURFACES["chat_completions"]
+
+
+def _finalized_chat_candidate(target, payload, api_surface, *, openrouter_catalog=None):
+    from ouroboros.openrouter_serving_fit import dispatch_tariff_reader
+
+    read = dispatch_tariff_reader(target, payload) if openrouter_catalog is None else None
+    return _finalized_physical_candidate(target, payload, api_surface, fresh_clock=True,
+                                        openrouter_catalog=read() if read else openrouter_catalog, reseal_ordinary_chat=True)
+
+
+async def _finalized_chat_candidate_async(target, payload, api_surface, *, openrouter_catalog=None):
+    from ouroboros._usage_wait import presend_off_loop
+    from ouroboros.openrouter_serving_fit import dispatch_tariff_reader
+
+    read = dispatch_tariff_reader(target, payload) if openrouter_catalog is None else None
+    catalog = await presend_off_loop(read) if read else openrouter_catalog
+    return _finalized_physical_candidate(target, payload, api_surface, fresh_clock=True,
+                                        openrouter_catalog=catalog, reseal_ordinary_chat=True)
+
+
+def reseal_ordinary_chat_before_reservation(target):
+    """Reprepare once on the same stack, solely on the ledger's typed pre-reservation catalog handoff."""
+    from ouroboros.pricing import OrdinaryCatalogReseal
+
+    def wrap(send):
+        def reprepare(payload, parameters, handoff):
+            if parameters is not None:
+                target["_raised_openrouter_parameters"] = parameters
+            return send(payload, openrouter_catalog=handoff.rows)
+
+        if inspect.iscoroutinefunction(send):
+            async def run_async(payload):
+                parameters = target.get("_raised_openrouter_parameters")
+                try:
+                    return await send(payload)
+                except OrdinaryCatalogReseal as handoff:
+                    return await reprepare(payload, parameters, handoff)
+            return run_async
+
+        def run(payload):
+            parameters = target.get("_raised_openrouter_parameters")
+            try:
+                return send(payload)
+            except OrdinaryCatalogReseal as handoff:
+                return reprepare(payload, parameters, handoff)
+        return run
+    return wrap
+
+
+def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any], *, projected_input: bool = False,
+                          prompt_tokens_bounded: Optional[int] = None, serving_window: Optional[int] = None,
+                          input_counts=None, openrouter_catalog=None) -> Dict[str, Any]:
     """Apply the exact-route output maximum, then the window-room policy of the rendered mode.
 
     ``context_budget.reply_allowance_tokens`` on THIS candidate: its own bounded count
@@ -864,7 +1078,8 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     count replaces the estimate and needs no slack. Low and Max send a request up to
     ``MAIN_REPLY_RESERVE_TOKENS`` as asked (their fit kept that room); a Main request above it
     stays there only on this send's own proof (``llm_helper_window.main_wire_ceiling``) and
-    then follows the window down to the reserve. A
+    then follows the window down to the reserve; a Max I asked back also keeps its work's room
+    (``context_budget.max_return_reply``, the start room ``loop_routes.max_unfit`` checks). A
     payload without a numeric field (the web-search Responses body) is left alone too;
     the field is never created. An exact Nano shortfall is the typed local overflow before
     any send, carrying this candidate's facts; an estimate never refuses. A paged copy
@@ -872,10 +1087,16 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     frames take nothing from the reply: an estimate's slack holds them, and on an exact count, which
     leaves none, the copy goes only while the whole ceiling fits beside it (else the same typed
     overflow, on which its sender takes the one notice).
+
+    A supplied bounded estimate describes the whole projected input, not its one-notice form.
+    The native sender's serving window can narrow reply room without widening the bound view.
     """
-    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
-    from ouroboros.llm_helper_window import window_reply_candidate, wire_reply_ceiling
+    from functools import cache
+
+    from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS, MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
+    from ouroboros.llm_helper_window import window_reply_candidate, wire_input_counts, wire_reply_ceiling
     from ouroboros.response_limits import response_limit_for_target
+    from ouroboros.send_clock import one_notice_form
     from ouroboros.transport_custody import sealed_provider_routing
 
     context = current_physical_attempt_context()
@@ -884,8 +1105,26 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
                   if isinstance(payload.get(key), int) and not isinstance(payload.get(key), bool)), None)
     if field is None:
         return payload
+    requested = payload[field]
+    if context is not None and requested > MAIN_REPLY_CEILING_TOKENS and "route_notice" in target:
+        from ouroboros.llm_ollama_policy import reply_context_for_current_server
+        serving_window = target.get("replacement_serving_window") or serving_window
+        context = reply_context_for_current_server(context, target, serving_window=serving_window)
     limit = response_limit_for_target(target)
-    payload = {**payload, field: wire_reply_ceiling(payload[field], limit, target, sealed_provider_routing(payload) or {}, context)}
+    counts = (input_counts or cache(lambda: wire_input_counts(payload, context, raw=prompt_tokens_bounded))
+              if context is not None else None)
+    offer = {"input_counts": counts} if counts is not None else {}
+    if serving_window:
+        offer["serving_window"] = serving_window
+    if context is not None and target.get("provider") == "openrouter" and limit.source == "owner_ack":
+        from ouroboros.openrouter_serving_fit import request_parameters
+
+        offer.update(processing_mode=submitted_processing_mode(target, payload), parameters=request_parameters(payload),
+                     catalog=openrouter_catalog)
+    if repeat_cap := getattr(context, "repeat_reply_cap", 0):
+        requested = min(requested, repeat_cap)  # route composition already used the full logical ask
+    ceiling = wire_reply_ceiling(requested, limit, target, sealed_provider_routing(payload) or {}, context, **offer)
+    payload = {**payload, field: ceiling}
     context = context or _helper_attempt_context(target, payload)
     measured = _exact_local_measurement(target, payload)
     window = context.capacity_total_tokens if context is not None else None
@@ -896,11 +1135,13 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
         raise LocalContextTooLargeError("a paged copy's frames would take room the reply has: its one notice goes")
     if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
         return priced_for(payload, context) if helper else payload  # only a context built here is bound
-    from ouroboros.send_clock import one_notice_form
-
     nano = context.rendered_mode == "nano"
-    sized, shortfall, input_tokens, window = window_reply_candidate(payload if measured else one_notice_form(
-        payload, target), field, context, window, measured, helper=helper, nano=nano)
+    reply_form = payload if measured else one_notice_form(payload, target)
+    reply_counts = (counts if reply_form is payload and counts is not None else
+                    lambda: wire_input_counts(reply_form, context)) if projected_input else None
+    sized, shortfall, input_tokens, window = window_reply_candidate(
+        reply_form, field, context, window, measured, helper=helper, nano=nano,
+        input_counts=reply_counts, serving_window=serving_window)
     candidate = {**payload, field: sized[field]}
     if shortfall:
         request = _attempt_request(target, priced_for(candidate, context) if helper else candidate)

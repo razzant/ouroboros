@@ -510,6 +510,8 @@ class TestWrapupAffordability:
         assert prospective.candidate_raw_sha256 == actual.candidate_raw_sha256
 
     def test_wire_recovery_matches_physical_candidate(self, monkeypatch, tmp_path):
+        from copy import deepcopy
+
         from ouroboros import llm as llm_module
         from ouroboros.llm import LLMClient
         from ouroboros.request_wire_contract import physical_candidate_bytes, physical_candidate_sha256
@@ -522,9 +524,9 @@ class TestWrapupAffordability:
         captured = {}
         real_prepare = llm_module.prepare_wire_payload_for_send
 
-        def prepare(target_, payload, *, api_surface, logical_payload=None):
+        def prepare(target_, payload, *, api_surface, logical_payload=None, reply_budget=None):
             prepared = real_prepare(
-                target_, payload, api_surface=api_surface, logical_payload=logical_payload,
+                target_, payload, api_surface=api_surface, logical_payload=logical_payload, reply_budget=reply_budget,
             )
             prepared["recovered_wire_field"] = True
             captured.setdefault("prepared", []).append(prepared)
@@ -555,11 +557,13 @@ class TestWrapupAffordability:
             )
             candidate["timeout"] = 33.0
             client._normalize_payload_cache_ttl(target, candidate)
+            original = deepcopy(candidate)
             client._create_chat_completion_with_retries(lambda **_kwargs: None, candidate, target)
 
         actual = captured["request"]
         assert len(captured["prepared"]) == len(captured["logical"]) == 2
-        assert captured["logical"][-1] is candidate
+        assert captured["logical"][-1] == original == candidate
+        assert captured["logical"][-1] is not candidate
         assert captured["logical"][-1]["timeout"] == 33.0
         assert all("timeout" not in payload for payload in captured["prepared"])
         prepared = captured["prepared"][-1]
