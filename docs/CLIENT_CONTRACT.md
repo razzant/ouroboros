@@ -22,6 +22,8 @@ A complete client needs this contract, [`WIDGET_HOST_PROTOCOL.md`](WIDGET_HOST_P
 
 A client and the core must share one browser origin, served from the root path. Cross-origin access and mounting under a sub-path are not supported. The browser session cookie and the WebSocket depend on a shared origin.
 
+`ouroboros interactive` uses these same routes and socket. It follows §5 for live/history merge and §15 for Panic, without browser sign-in (§3). See [terminal use](../README.md#talk-in-a-terminal) and the [CLI boundary](architecture/01-high-level-architecture.md#cli--headless-boundary).
+
 | Path prefix | Owner | What it serves |
 |---|---|---|
 | `/api` | core | HTTP API, including extension routes under `/api/extensions/{skill}/…` |
@@ -351,7 +353,7 @@ answer through §7.
   - `projects_changed`, `extension_lifecycle`, `extension_health_changed` (§11), `ui_preferences_changed` (its keys name the changed groups), `update_status_ready`, `update_progress_changed`, `ui_language_changed` and `ui_i18n_updated` mean "read the named state again".
   - `typing` (transient) and `heartbeat`.
 
-Some `chat` frames are transient, not history: `system_type: "initialization_notice"` for a refused submission, or a repair/admission receipt with `task_id_pending: true` (no proof a durable task is readable yet).
+Some `chat` frames are transient, not history: `system_type: "initialization_notice"` for a failed submission step (not necessarily a failed save), or a repair/admission receipt with `task_id_pending: true` (no proof a durable task is readable yet).
 
 **Extension messages** are namespaced per skill (`ext_<n>_<token>_<message>`; use `ws_prefix` from `GET /api/widgets`, trailing separator included). Send an object with `type: ws_prefix + <handler-name>` and that handler's fields; the core passes the whole object (no `data` wrapper required). A non-null handler result returns `{type: "<request-type>.reply", data: <result>}` to the requesting socket; no result, no reply. The core adds no request correlation id (the skill's format correlates concurrent requests); refusals/failures are `log` frames with `data.level` and `data.message`, without guaranteed request id or refusal code.
 
@@ -369,7 +371,7 @@ Send `{"type": "chat", "content": "...", "client_message_id": "<unique id>", "ch
 - **What is lost.** A frame sent while the socket is down is lost unless your client keeps it: the core keeps no client outbox.
 - **Commands.** Slash commands go as `{"type": "command", "cmd": "/restart"}` and so on, or through `POST /api/command` (§15).
 
-**Refusals and submission correlation.** Schema rejection sends `{type:"log", data:{level:"warning", message:…}}`, without guaranteed correlation. Acceptance failures (reusing an accepted id for different content among them) can send transient `chat` notices with `role:"system"`, `system_type:"initialization_notice"`, the submitting `chat_id` and any supplied `client_message_id`, and command, admission, update and review System replies can name the submission they answer: settle only that submission's Sending indicator, in that room, never a guessed one. A System row alone establishes neither acceptance nor task completion; without an accepted echo, keep the operation unresolved and read history.
+**Refusals and submission correlation.** Schema rejection sends `{type:"log", data:{level:"warning", message:…}}`, without guaranteed correlation. Transient `initialization_notice` frames (`role:"system"`) and command, admission, update and review System replies may name the submission: update only the matching `client_message_id` in that `chat_id`. A System reply alone proves neither input acceptance nor task completion. An initialization notice without a typed pre-write refusal can follow an error saving, dispatching or echoing the row; read history rather than treating its words as proof the row was not saved. `ordinary_room_unconfirmed` and `model_choice_changed` refuse that attempt before saving; a refused retry cannot disprove an earlier unconfirmed save. A routing annotation is not a save receipt.
 
 **Origin correlation.** `origin_message_ref` carries `chat_id`, `client_message_id`, `ts` and `text_sha256`. New references include `row_sha256` for the entire accepted row, including attachments. Follow that source and its `task_id`. Older references can match a unique row.
 

@@ -30,7 +30,8 @@ from ouroboros.deployment_policy import (
 )
 from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
 from ouroboros.safety_evidence import (REPAIR_INSTRUCTION, call_subject, check_prompt, fit_check_prompt,
-                                      held_document as _held_document, provider_size_refusal, second_check_failure, unparsed_hold)
+                                      eligible_wake_reading, fit_addressed_wake, held_document as _held_document,
+                                      provider_size_refusal, second_check_failure, unparsed_hold)
 from ouroboros.safety_records import (  # the return's words (``returned_head``) and the sources it copies
     CARD_CHECK as _CARD_CHECK, MIND_DECIDES as _MIND_DECIDES, SafetyNote, card_holding as _card, closed_exits as _closed,
     let_through_unread as _let_through, reasons as _reasons, returned_head as _returned_head, returned_sources,
@@ -57,7 +58,7 @@ from ouroboros.safety_records import (
     owner_card_matches as _owner_card_matches, owner_rows_with_ids as _owner_rows_with_ids,
     owner_seen as _owner_seen, owner_yes as _owner_yes, prior_snapshot as _prior_snapshot,  # noqa: F401 - _owner_yes: card seam
     record_dangerous_override, subject_digest as _subject_digest, superseded_cards as _superseded_cards,
-    tell_owner_over_flag, audited as _audited, WorkFlags,  # a work's flagged calls as its other workers find them
+    tell_owner_over_flag, audited as _audited, WorkFlags, destination_lines as _destination_lines,
 )
 from ouroboros.safety_records import clear_safety_work  # noqa: F401 - public re-export for task_results
 from ouroboros.consciousness_authority import work_kind, effective_runtime_mode
@@ -578,13 +579,15 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     the destinations and notes resolved here, so a refusal names them without resolving them again; an extension
     call's place facts come from the descriptor being dispatched (``ext_tool``), never a later publication."""
     from ouroboros.place_guard import place_evidence, safety_place_facts
+    from ouroboros.consciousness_observation_views import mask_wake_opening_questions
     from ouroboros.tool_effects import mcp_sends_as
     from ouroboros.safety_evidence import checked_call_evidence, focus_event_source, own_repository, with_author
 
     metadata = getattr(ctx, "task_metadata", None) or {}
     kind = work_kind(metadata)
     focus = metadata.get("focus") or {}
-    place = safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool)
+    witnesses = {"witnesses": evidence["place_witnesses"]} if evidence is not None and "place_witnesses" in evidence else {}
+    place = safety_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool, **witnesses)
     place_ids = {row["place_id"] for row in place.get("places", []) if row.get("place_id")}
     said, link, letter = letter_evidence(ctx, metadata, place_ids)  # a linked Ouroboros occasioned it: who, link facts now
     # A focus occasions the work; it does not establish where this call lands.
@@ -615,11 +618,12 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     directives = getattr(owners, "_owner_directives", None)
     rows, target = checked_call_evidence(ctx if owners is None else owners, messages, resolved_binding, tool_name=tool_name)
     sources = [with_author(focus_event_source(row, metadata, notes), metadata) for row in rows]  # diet, then author
+    secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
+    sources, raw_opening = mask_wake_opening_questions(ctx, sources, secrets_snap)
     # Whose credential an MCP call acts with (e.g. a server signed in as my human); connectors carry it per place.
     sends_as = {"sends_as": mcp} if tool_name.startswith("mcp_") and (mcp := mcp_sends_as(tool_name)) else {}
     with _PRIOR_LOCK:
         pending = (_RETURNED.get(_work_key(ctx), {}).get(tool_name) or {}).get("status", "")
-    secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
     host_session = session_host_facts(ctx, tool_name)
     browser_page = held.page if tool_name == "browser_action" and (held := _held_document(ctx)) else {}
     bundle = {
@@ -641,7 +645,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     }
     render = partial(_render_subject_json, configured_secrets=secrets_snap)
     render_args = partial(_render_subject_json, tool_name=tool_name, configured_secrets=secrets_snap)
-    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json, render_args)  # re-rendered, never re-read, if over
+    capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json, render_args, raw_opening)
     if isinstance(evidence, dict):
         evidence.update(place=place, notes=notes, capture=capture, render=render, owners=owners)
     return check_prompt(render, capture)
@@ -1050,19 +1054,26 @@ def _run_llm_check(
     ctx: Optional[Any],
     resolved_binding: Optional[Any] = None,
     ext_tool: Optional[Any] = None,
+    *, wake_projection: bool = False,
 ) -> Tuple[bool, str]:
     """Run a single light-model safety check and classify the verdict."""
     secrets_snap = configured_secret_values()
     args_json = _render_subject_json(arguments, tool_name=tool_name, configured_secrets=secrets_snap)
     if len(args_json) > _SAFETY_SUBJECT_CHAR_BUDGET:
         return _subject_too_large_blocked(ctx, tool_name, len(args_json))
-    evidence = {}
+    evidence = {"place_witnesses": {}} if wake_projection else {}
     prompt = _build_check_prompt(tool_name, arguments, messages, args_json=args_json, ctx=ctx,
                                  resolved_binding=resolved_binding, evidence=evidence, ext_tool=ext_tool,
                                  configured_secrets=secrets_snap)
     prompt, held = fit_check_prompt(evidence["render"], evidence["capture"], _SAFETY_BUNDLE_BYTE_BUDGET, start=prompt)
-    if held:  # over the bound: the same capture smaller without loss (as it was when it fits), else held
+    addressed = {}
+    if held and held.get("status") == "TOO_LARGE" and wake_projection:
+        prompt, evidence["capture"], addressed = fit_addressed_wake(evidence["render"], evidence["capture"], ctx,
+            messages, ext_tool, secrets_snap, _SAFETY_BUNDLE_BYTE_BUDGET, held, evidence["place_witnesses"])
+    if prompt is None:
         return _hold(ctx, tool_name, **held)
+    if addressed:
+        _emit_durable_safety_event(ctx, {"type": "safety_wake_first_prompt_fitted", "tool": tool_name, **addressed})
     # A deployment's walk judges each of its own routes (below): its primary's access never stops the others.
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait, model_wait_reason, propagate_model_control
@@ -1072,11 +1083,11 @@ def _run_llm_check(
         selection = safety_route()
         _use_local_light, _is_local_fallback, _skip_reason = (False, False, None) if managed else _resolve_safety_routing(selection)
         if _skip_reason is not None:
-            if _needs_checker(ctx):
+            if addressed or _needs_checker(ctx):
                 return _hold(ctx, tool_name, _skip_reason)
             return _Assessment(True, _let_through(_skip_reason), status="UNAVAILABLE", cause=_skip_reason)
         light_model = selection[0].removesuffix(" (local)") if _use_local_light and not selection[1] else selection[0]
-        fail_open = _use_local_light and _is_local_fallback and not _needs_checker(ctx)
+        fail_open = _use_local_light and _is_local_fallback and not (addressed or _needs_checker(ctx))
         waiter = current_model_wait()
         routes = _safety_routes(light_model, _use_local_light, waiter.overrides if waiter else None)
         watch = SafetySlotWatch(route_binding(*selection, "safety")) if waiter and managed is None else None
@@ -1291,25 +1302,10 @@ def _run_llm_check(
         except Exception:  # a fault never moves the verdict
             log.warning("The Safety return could not name the sources its reading read", exc_info=True)
         destination = "\n".join(_destination_lines(shown, evidence.get("place")))
-    return _Assessment(status == "SAFE", "", status=status, verdicts=verdicts, sources=sources,
-                       owners=None if status == "SAFE" else evidence.get("owners"), destination=destination)
-
-
-def _destination_lines(shown, raw_place=None):
-    """The flagged call's destinations as its reading read them in ``shown``, the masked bundle: each label with my
-    human's notes and circle words. ``raw_place`` only tells that a destination exists which could not be shown."""
-    from ouroboros.place_guard import destination_line
-
-    def rows(place):
-        place = place if isinstance(place, dict) else {}
-        rows = [*(place.get("places") or []), place]
-        return {row["place_id"]: row for row in rows if isinstance(row, dict) and row.get("place_id")}
-    try:
-        notes = shown["standing_delegation"]["place_notes"] or ()
-        return [destination_line(row.get("place_label") or pid, [n for n in notes if n.get("place_id") == pid])
-                for pid, row in rows(shown["subject"]["place"]).items()]
-    except Exception:  # never the raw label or notes: the gap is named
-        return ["[DESTINATION] not shown: the host could not mask its facts"] if rows(raw_place) else []
+    assessment = _Assessment(status == "SAFE", "", status=status, verdicts=verdicts, sources=sources,
+                             owners=None if status == "SAFE" else evidence.get("owners"), destination=destination)
+    assessment.addressed_wake = bool(addressed)
+    return assessment
 
 
 def check_safety(
@@ -1528,7 +1524,9 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         return released(found)
 
     try:
-        assessment = _run_llm_check(tool_name, arguments, messages, ctx, resolved_binding, ext_tool)
+        narrow = not (host_final or judged or reread) and eligible_wake_reading(ctx)
+        assessment = _run_llm_check(tool_name, arguments, messages, ctx, resolved_binding, ext_tool,
+                                    **({"wake_projection": True} if narrow else {}))
     except Exception as exc:
         from ouroboros.llm_claudexor import propagate_model_error
         from ouroboros.model_wait import propagate_model_control
@@ -1554,8 +1552,11 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         words = _words_key(subject()) if danger or (status == "SAFE" and speech and dropped) else ""
         stale = superseded | (_cards_to_supersede(ctx, subject, rows=read_pairs, prior_seen=prior_seen)
                               if flagged and (reread or danger) else set())
-        _emit_durable_safety_event(ctx, {"type": "safety_verdict", "tool": tool_name,
-                                       "subject_digest": digest, "verdicts": verdicts})  # audited, even where it parks
+        addressed = getattr(assessment, "addressed_wake", False)
+        _emit_durable_safety_event(ctx, {"type": "safety_verdict", "tool": tool_name, "subject_digest": digest,
+            "verdicts": verdicts, **({"evidence_form": "addressed_wake_overview"} if addressed else {})})
+        if addressed and status == "SAFE" and shared.again().judged:
+            return _hold(ctx, tool_name, "an addressed wake reading cannot clear a standing objection")
         flag_snapshot = shared.settle(status, gate=words if danger else "", replace=reread, final=host_final)
         with _PRIOR_LOCK:  # one commit against the rows this check read: an objection stored meanwhile stays, merged
             if reread or status == "SAFE":  # only an obtained reading replaces stored rows or gates

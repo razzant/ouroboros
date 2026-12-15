@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -19,6 +20,227 @@ INTERRUPTION_KINDS = ((INTERRUPTED_PROJECT_TURN, "Project work from conversation
 
 def _record(value):
     return value if isinstance(value, dict) else {}
+
+
+class WakeQuestionText(str):
+    """Transient text with Safety-only masks and lossy question ranges from their producer."""
+
+    def __new__(cls, text, masks=(), lossy=()):
+        result = super().__new__(cls, text)
+        result.masks = masks
+        result.lossy = lossy
+        return result
+
+
+def join_wake_text(parts, *, sep="", prefix=""):
+    """Join a list of host fields, shifting question ranges without searching for their words."""
+    masks, lossy, offset = [], [], len(prefix)
+    for part in parts:
+        if isinstance(part, WakeQuestionText):
+            masks.extend((offset + start, offset + end, shown) for start, end, shown in part.masks)
+            lossy.extend((offset + start, offset + end) for start, end in part.lossy)
+        offset += len(part) + len(sep)
+    text = prefix + sep.join(parts)
+    return WakeQuestionText(text, tuple(masks), tuple(lossy)) if masks or lossy else text
+
+
+def _wake_text_digest(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def wake_question_patches(*forms, secrets):
+    """Bind masks and ranges to exact host forms. Lossy ranges carry offsets only, even without a snapshot.
+
+    An empty best-effort read only matches another empty read; it cannot certify a mask after Settings recover.
+    """
+    rows = {}
+    for text in forms:
+        if isinstance(text, WakeQuestionText):
+            digest = _wake_text_digest(text)
+            for name, ranges in (("question_mask_rows", text.masks), ("question_lossy_rows", text.lossy)):
+                if ranges:
+                    rows.setdefault(name, []).append((digest, ranges))
+    if "question_lossy_rows" in rows and secrets is not None:
+        from ouroboros.safety_evidence import wake_mask_stamp
+
+        rows["question_mask_stamp"] = wake_mask_stamp(secrets)
+    return rows
+
+
+def mask_wake_opening_questions(ctx, sources, secrets):
+    """Copy just the bound opening row. A changed mask cannot check a question's already folded or clipped text."""
+    from ouroboros.consciousness_authority import is_own_clock_wake
+
+    meta = _record(getattr(ctx, "task_metadata", None))
+    wake = _record(meta.get("wake_observation"))
+    masks = wake.get("question_mask_rows")
+    lossy = wake.get("question_lossy_rows")
+    if not (masks or lossy) or not is_own_clock_wake(meta):
+        return sources, None
+    indices = [i for i, row in enumerate(sources) if row.get("source") == "initial_text"]
+    if len(indices) != 1:
+        return sources, None
+    i = indices[0]
+    row = sources[i]
+    text = row.get("content")
+    if not isinstance(text, str) or any(row.get(k) for k in ("carried", "event", "reply_to", "attachments")):
+        return sources, None
+    digest = _wake_text_digest(text)
+    previews = dict(masks).get(digest, ()) if isinstance(masks, list) else ()
+    patches = {(start, end): shown for start, end, shown in previews}
+    ranges = dict(lossy).get(digest) if isinstance(lossy, list) else None
+    if ranges:
+        from ouroboros.safety_evidence import wake_mask_stamp
+
+        if wake.get("question_mask_stamp") != wake_mask_stamp(secrets):
+            marker = "[preview masked]"
+            patches.update({(start, end): marker if end - start >= len(marker) else "*" * min(3, end - start)
+                            for start, end in ranges})
+    if not patches:
+        return sources, None
+    chunks, cursor = [], 0
+    for (start, end), shown in sorted(patches.items()):
+        if not cursor <= start < end <= len(text):
+            return sources, None
+        chunks.extend((text[cursor:start], shown))
+        cursor = end
+    content = "".join((*chunks, text[cursor:]))
+    return [*sources[:i], {**row, "content": content}, *sources[i + 1:]], text
+
+
+class WakeEvidenceGap(ValueError):
+    """An unprovable link, named by a fixed label rather than its private source."""
+
+
+def wake_exchange_address(kind, row, result):
+    """Selection coordinates of a *visible* event, never its raw provider payload or a counted owner message."""
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.dialogue_provenance import reaction_fact
+    from ouroboros.presence_bindings import conversation_key
+
+    if kind in {"correspondent_message", "correspondent_reaction", "agent_note"}:
+        event = _record(row.get("transport"))
+    elif kind == "presence_observation":
+        event = _record(row.get("source_event"))
+    elif kind == "task_terminal" and _record(result.get("metadata")).get("presence_unknown_outcome"):
+        event = _record(_record(result["metadata"].get("presence")).get("event"))
+    else:
+        return None
+    keys = ("provider", "account_id", "conversation_id", "thread_id")
+    raw_route = [event.get(key, "") for key in keys]
+    if not any(raw_route) and kind == "agent_note":
+        return None
+    route = [value if isinstance(value, str) else "" for value in raw_route]
+    message = _record(event.get("message"))
+    ident = message.get("message_id")
+    reaction = _record(reaction_fact(message).get("target"))
+    target = _record(message.get("reply_to_message"))
+    reply = message.get("reply_to_message_id")
+    # Provider IDs are selections, not author claims. Do not turn a broken key into an absent thread or account.
+    recorded = event.get("conversation_key")
+    bad = (raw_route != route or not all(route[:3])
+           or (recorded and recorded != conversation_key(*route))
+           or (reply not in (None, "") and target.get("message_id") not in (None, "")
+               and str(reply) != str(target["message_id"])))
+    return {"route": route, "message": str(ident or ""), "reaction": str(reaction.get("message_id") or ""),
+            **({"row": format_address(row_address(row))} if type(row.get("chat_id")) is int and row.get("ts") else {}),
+            **({"unreadable": True} if bad else {})}
+
+
+def wake_exchange_view(kind, row, result, line, mask, show):
+    """The same visible event with secrets masked before indentation or previews. Retain only a changed line."""
+    from ouroboros.presence_message_facts import DESCRIPTION_CHARS
+    from ouroboros.presence_recovery import retained_turn_facts
+
+    def clean(value):
+        if isinstance(value, dict):
+            # The visible renderer never emits the provider's raw bodies or its alternate thread/history windows.
+            return {k: v if k in {"raw", "thread_history", "history"} else clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        if isinstance(value, str):
+            return mask(value)
+        return value
+
+    if kind in {"presence_observation", "task_terminal"}:
+        # The ordinary host observation also prints the connector envelope. Its raw body and thread snapshots
+        # are not material for this reader. Keep the visible source text and the observation's outcome as facts.
+        facts = _record(row.get("presence_recovery")) if kind == "presence_observation" else retained_turn_facts(
+            result, str(result.get("task_id") or ""))
+        presence = _record(_record(result.get("metadata")).get("presence"))
+        actor = _record(_record((row.get("source_event") or presence.get("event"))).get("actor"))
+        view = {"observation": {key: facts[key] for key in ("code", "turn_ref", "recorded_status", "reason_code",
+                 "source_event_id", "work_ref", "uncertainty", "status_reconciled_from") if key in facts},
+                "source_actor": {key: actor[key] for key in ("display_name", "platform_actor_id", "kind") if key in actor},
+                "source_text": row.get("source_text") if kind == "presence_observation" else presence.get("observed_text")}
+        return {"observation": clean(view)}
+    old_message = _record(_record(row.get("transport")).get("message"))
+    safe = clean(row)
+    msg = _record(_record(safe.get("transport")).get("message"))
+    # A copied excerpt is not independent proof of which part of the original was selected. In particular an
+    # excerpt shorter than a credential could evade the mask even when the complete reply is masked correctly.
+    words = _record(old_message.get("reply_to_message"))
+    quote = _record(msg.get("quote"))
+    field = next((field for field in ("text", "caption") if isinstance(words.get(field), str)), "")
+    original = words.get(field, "")
+    if original and isinstance(quote.get("text"), str):
+        position, text = quote.get("position"), _record(old_message.get("quote"))["text"]
+        wire, quoted = original.encode("utf-16-le"), text.encode("utf-16-le")
+        wrong_position = position is not None and (type(position) is not int or position < 0
+                                                    or wire[2 * position:2 * position + len(quoted)] != quoted)
+        if _record(msg.get("reply_to_message")).get(field) != original or wrong_position:
+            quote["text"] = "[quote not verified in this view]"
+    if safe == row:
+        return {"line": shown} if (shown := mask(line)) != line else {}
+    if safe.get("text") != row.get("text") and any(old_message.get(key) for key in ("entities", "caption_entities")):
+        return {"unreadable": True}  # offsets into changed text do not prove which link words were shown
+    for before, after in zip(old_message.get("non_text") or (), msg.get("non_text") or ()):
+        if (isinstance(before, dict) and isinstance(after, dict)
+                and len(str(before.get("description") or "").strip()) > DESCRIPTION_CHARS
+                and before.get("description") != after.get("description")):
+            after["description"] = "[preview masked]"  # no hidden words from past the original cut
+    return {"line": mask(show(safe))}
+
+
+def wake_exchange(rows, indexes, destinations, *, complete):
+    """Keep visible exchange in the typed provider conversation, independent of the host's storage rooms."""
+    selected, quiet_routes = {}, []
+    for route, targets, quiet in destinations:
+        provider, account, conversation, thread = route
+        group = {}
+        for key, leaf in indexes.items():
+            p, a, c, _ = leaf["route"]
+            if (p and p != provider) or (c and c != conversation) or (a and a != account):
+                continue
+            if (p, a, c) != (provider, account, conversation) or leaf.get("unreadable"):
+                raise WakeEvidenceGap("conversation_evidence_unreadable")
+            group[int(key)] = leaf
+        if not group and quiet and complete and not (thread or any(targets)):
+            quiet_routes.append(route)
+            continue
+        speech = [row for row in group.values() if "observation" not in row and not row["reaction"]]
+        # A Telegram topic is a container, unlike a Slack thread identified by its root message.
+        topic = provider == "telegram"
+        anchors = {value for value in targets if value}
+        if thread and not topic:
+            anchors.add(thread)
+        elif thread and not any(row["route"][3] == thread for row in speech):
+            raise WakeEvidenceGap("addressed_topic_missing")
+        for target in filter(None, targets):
+            threads = {row["route"][3] for row in speech if row["message"] == target and (topic or row["route"][3])}
+            if len(threads) > 1 or (thread and threads and thread not in threads):
+                raise WakeEvidenceGap("message_thread_disagrees_with_call")
+            if not topic:
+                anchors.update(threads)
+        if not group or not anchors.issubset(row["message"] for row in speech):
+            raise WakeEvidenceGap("addressed_exchange_missing")
+        selected.update(group)
+    return [{"kind": row["kind"], "route": leaf["route"], "message": leaf["message"],
+             **({"reaction_target": leaf["reaction"]} if leaf["reaction"] else {}),
+             **({"row": leaf["row"]} if "row" in leaf else {}),
+             **({"context": leaf["observation"]} if "observation" in leaf else
+                {"visible_event": leaf.get("line", row["line"])})}
+            for i, leaf in sorted(selected.items()) for row in (json.loads(rows[i]),)], quiet_routes
 
 
 class TransitionUnreadable(Exception):

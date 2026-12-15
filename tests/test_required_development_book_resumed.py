@@ -76,8 +76,7 @@ def _resumed_after_a_crash(drive, prior):
 def test_a_resumed_attempt_refused_at_its_start_states_no_tally_and_its_frozen_work_stays(tmp_path, monkeypatch, cause):
     """A same-ID resume carries the cumulative tally, so a start its own capture refused states none: it never says
     that no rounds ran. Each refusal keeps its own cause. Money stays the ledger's, the started run stays disclosed,
-    and the saved work stays in its frozen custody: it still loads after the terminal, also where the durable result
-    retired the rolling duplicate."""
+    and the frozen work still loads after the terminal. Attempt 3 cannot retire the working copy of attempt 2."""
     from ouroboros import working_checkpoint
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import load_task_result
@@ -100,8 +99,8 @@ def test_a_resumed_attempt_refused_at_its_start_states_no_tally_and_its_frozen_w
     reader = SimpleNamespace(task_id="resumed", drive_root=drive, budget_drive_root=drive, task_metadata={})
     frozen = working_checkpoint.load_recovery(reader, locator)
     assert frozen["usage"]["rounds"] == 3 and frozen["messages"][-1]["content"] == "read"
-    # The capacity terminal leaves the rolling duplicate; for the source cause the durable result retires it.
-    assert working_checkpoint.checkpoint_path(drive, "resumed", 2).exists() is (cause == "context_capacity")
+    # Neither refusal consumed the handoff. Attempt 3 can retire only its own working file.
+    assert working_checkpoint.read_working(drive, "resumed", 2)[0] == saved
 
 
 # --- The owner's Continue of a refused start --------------------------------------------------------------------------

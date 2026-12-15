@@ -21,6 +21,7 @@ import base64
 import binascii
 import hashlib
 import json
+from functools import cache
 from typing import Any, Mapping
 
 _ATTACHMENTS = ("[ATTACHMENTS]\n", "\n[END_ATTACHMENTS]")  # the presence producer's manifest block
@@ -463,6 +464,11 @@ def check_prompt(render, capture, *, compact=False, sources=None) -> str:
     render_args = _argument_render(render, capture)
     sources = same_words_once(render, bundle["occasion"]["sources"] if sources is None else sources, compact=compact)
     bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    if wake := bundle["occasion"].get("wake_projection"):
+        standing = bundle["standing_delegation"]
+        place_map, notes = _once_in_wake_places(render, wake["place_map"], standing["place_notes"], compact)
+        bundle["occasion"]["wake_projection"] = {**wake, "place_map": place_map}
+        bundle["standing_delegation"] = {**standing, "place_notes": notes}
     rendered = (render_args(arguments, compact=True) if compact
                 else args_json if args_json is not None else render_args(arguments))
     return (f"Runtime mode: {mode}\nHost evidence (provenance is not consent):\n" + render(bundle, compact=compact)
@@ -483,6 +489,28 @@ def _compact_bytes(render, value) -> int:
 # of that row to the path in this prompt where the same bytes stand (``{"content": "occasion.sources[0].content"}``).
 # Equal bytes are a fact about two fields, never a claim that their rows are one message; each row keeps its own facts.
 GIVEN_ONCE = "host_given_once_at"
+
+
+def _once_in_wake_places(render, place_map, notes, compact):
+    """Keep each map entry and recipient's own provenance; reference one equal masked text by the same author.
+
+    Render only this view: repair reads the same projection and the flag's destination lines still hold full notes.
+    """
+    first, projections = {}, []
+    for path, rows in (("occasion.wake_projection.place_map", place_map), ("standing_delegation.place_notes", notes)):
+        out = list(rows)
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or not row.get("text") or not row.get("author"):
+                continue
+            words = render({key: row[key] for key in ("author", "text")}, compact=True)
+            here = f"{path}[{index}].text"
+            at = first.setdefault(words, here)
+            if at != here:
+                reference = {GIVEN_ONCE: {"text": at}}
+                if _compact_bytes(render, reference) < _compact_bytes(render, {"text": row["text"]}):
+                    out[index] = {**{key: value for key, value in row.items() if key != "text"}, **reference}
+        projections.append(out)
+    return projections
 
 
 def same_words_once(render, sources: list, *, compact: bool = False) -> list:
@@ -783,3 +811,183 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
                              "truncated"), "status": "TOO_LARGE",
                   "again": f"In this reading its arguments had room for {room:,} bytes as compact JSON. " + _FRESH,
                   "facts": facts}
+
+
+@cache
+def _wake_mask_key() -> bytes:
+    from secrets import token_bytes
+
+    return token_bytes(32)
+
+
+def wake_mask_stamp(secrets) -> str:
+    """Process-local proof that a retained pre-format mask used this snapshot; never retain a digest of a bare secret."""
+    import hmac
+
+    return hmac.digest(_wake_mask_key(), json.dumps(sorted(secrets), ensure_ascii=True).encode(), "sha256").hex()
+
+
+def wake_evidence_identity(task_id, opening, source, projection) -> list:
+    """The task and the exact three materials bound by its host; no timestamp or conversation alias is an identity."""
+    return [task_id, hashlib.sha256(opening.encode()).hexdigest(), source["sha256"],
+            hashlib.sha256(projection.encode()).hexdigest()]
+
+
+def _wake_addresses(ctx, capture, descriptor, witnesses):
+    """Relate the call's message selectors to the already captured Places result and its private candidates."""
+    from ouroboros import places
+    from ouroboros.consciousness_observation_views import WakeEvidenceGap as _WakeGap
+    from ouroboros.presence_bindings import conversation_key
+    from ouroboros.tool_effects import (_address_values, _one_value, connector_of, effect_of, target_values, thread_pairs,
+                                        touched_addresses, unread_targets)
+
+    _, bundle, tool, args = capture[:4]
+    bound = bundle["subject"]["place"]
+    effect = effect_of(tool, ext_tool=descriptor, ctx=ctx, args=args)
+    if effect.source == "builtin" and not bound:
+        return []  # no host-addressed conversation; prove no claim about who occasioned the call
+    if (not effect.declared or effect.problem or bound.get("problem") or bound.get("places_unreadable")
+            or unread_targets(effect, args)):
+        raise _WakeGap("call_address_unreadable")
+    targets = target_values(effect, args)
+    account, bad_account = _one_value(args, "account_id")
+    message, bad_message = _one_value(args, effect.message) if effect.message else ("", "")
+    groups, bad_group = touched_addresses(effect, args)
+    # These explicit IDs can only add a reading obligation to an already declared address. They never infer a route.
+    reply, bad_reply = _one_value(args, "reply_to_message_id") if effect.effect == "message" else ("", "")
+    forwarded, bad_forward = _address_values(args, "message_ids") if effect.touches else ([], "")
+    readers = [g for g in groups if g.effect == "read"]
+    conversations = targets.get(effect.conversation, [])
+    pairs, bad_pairs = thread_pairs(conversations, targets.get(effect.thread, []),
+                                     same_argument=effect.thread == effect.conversation)
+    extras = {(key, value) for key, values in targets.items()
+              if key not in ("account_id", effect.conversation, effect.thread, effect.message) for value in values}
+    # Eligibility to cover this selector is not proof of its route (in particular, two omitted accounts).
+    audience = {g for g in groups if pairs and (g.argument, g.conversation) in extras
+                and g.effect != "read" and g.account == account and not g.thread}
+    if (bad_account or bad_message or bad_group or bad_pairs or bad_reply or bad_forward
+            or extras - {(g.argument, g.conversation) for g in audience}
+            or (forwarded and (len(readers) != 1 or not pairs)) or (reply and not pairs)
+            or (effect.message and not message and effect.effect == "gesture") or (not pairs and not groups)):
+        raise _WakeGap("call_addresses_not_complete")
+
+    def resolve(conversation, thread, account, match, group=None):
+        account_key = () if group is None and "account_id" not in targets else (account,) if account else ()
+        candidates = witnesses.get(((conversation,), (thread,) if thread else (), account_key, match), ())
+        bindings = {(provider, participant) for provider, participant, _ in candidates}
+        if len(bindings) != 1:
+            raise _WakeGap("call_account_not_unique")
+        provider, participant = next(iter(bindings))
+        if not provider or participant in {"", "*"} or (account and account != participant):
+            raise _WakeGap("call_account_not_bound")
+        key = conversation_key(provider, participant, conversation, thread)
+        ids = {place_id for _, _, place_id in candidates}
+        found = (bound.get("attributable") is True and any(
+                     p.get("place_id") in ids and key in p.get("conversation_keys", ())
+                     for p in bound.get("places", ())) if group is None else
+                 any(t.get("place_id") in ids and t.get("effect") == group.effect and t.get("argument") == group.argument
+                     and t.get("match", places.MATCH_SCOPE) == group.match
+                     and (t.get("conversation"), t.get("thread", ""), t.get("account", "")) == (conversation, thread, account)
+                     and any(p.get("place_id") == t["place_id"] and p.get("account_id") == participant
+                             for p in bound.get("places", ())) for t in bound.get("touches", ())))
+        if not found:
+            raise _WakeGap("call_address_disagrees_with_capture")
+        return provider, participant, conversation, thread
+
+    quiet = bool(account and len(pairs) == 1 and not effect.touches and effect.effect == "message"
+                 and connector_of(tool, descriptor) == "telegram-bot")
+    primary = [(resolve(room, topic, account, places.MATCH_SCOPE), (message, reply), quiet) for room, topic in pairs]
+    touches = [(g, resolve(g.conversation, g.thread, g.account, g.match, g)) for g in groups]
+    if audience and len({route[:2] for route, _, _ in primary} | {route[:2] for g, route in touches if g in audience}) != 1:
+        raise _WakeGap("call_audience_route_disagrees")  # only covered recipients share the primary's route identity
+    return primary + [(route, forwarded if g in readers else (), False) for g, route in touches]
+
+
+def eligible_wake_reading(ctx):
+    """Only a direct, fresh, own-clock root with no other occasion; a carried or Nano input is not the full opening."""
+    from ouroboros.consciousness_authority import is_own_clock_wake, work_kind
+    from ouroboros.safety_records import _root_id
+
+    meta = getattr(ctx, "task_metadata", None) or {}
+    own = getattr(ctx, "task_id", "")
+    return (is_own_clock_wake(meta) and work_kind(meta) == "consciousness" and meta.get("consciousness_cause") == "own"
+            and own and own == _root_id(ctx) and getattr(ctx, "is_direct_chat", False) is True
+            and getattr(ctx, "active_context_mode", "") in {"max", "low"}
+            and not getattr(ctx, "_admission_author", None) and not any(meta.get(k) for k in (
+                "parent_task_id", "delegation_role", "origin_wake_task_id", "owner_ingress", "origin_message_ref",
+                "schedule_writer_kind", "schedule_id", "presence", "focus", "peer_letter", "late_answer",
+                "card_press", "continuation", "original_task_id", "owner_corpus", "own_declared")))
+
+
+def fit_addressed_wake(render, capture, ctx, messages, descriptor, secrets, budget, overflow, witnesses):
+    """One local alternative after first-prompt overflow, with exactly the same arguments, rules and other sources."""
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.consciousness_observation_views import WakeEvidenceGap as _WakeGap, wake_exchange
+    from ouroboros.tool_access import canonical_data_root
+
+    mode, bundle = capture[:2]
+    occasion = bundle["occasion"]
+    sources = occasion["sources"]
+    openings = [i for i, row in enumerate(sources) if row.get("source") == "initial_text"]
+    if len(openings) != 1 or not occasion["retained_host_sources"]:
+        return None, capture, {}
+    i = openings[0]
+    row = sources[i]
+    # The checker gets the masked question previews, but eligibility still binds the unmodified opening.
+    opening = capture[6] if len(capture) > 6 and capture[6] is not None else row.get("content")
+    used = next((item.get("content") for item in (messages or getattr(ctx, "messages", None) or ())
+                 if item.get("role") == "user"), None)
+    facts = overflow["facts"].setdefault("wake_projection", {})
+    try:
+        if (not isinstance(opening, str) or opening != used or row.get("carried") or row.get("reply_to")
+                or row.get("event") or row.get("attachments")):
+            raise _WakeGap("full_opening_not_used")
+        wake = ctx.task_metadata["wake_observation"]
+        source, projection = wake["source"], wake["projection_text"]
+        root, own = canonical_data_root(ctx).resolve(), str(ctx.task_id)
+
+        def read(ref):
+            if ref["task_id"] != own or ref["canonical_root"] != str(root):
+                raise _WakeGap("foreign_wake_source")
+            return read_actor_source_bytes(root, own, ref)
+
+        proof = json.loads(read(wake["safety_source"]))
+        if proof["identity"] != wake_evidence_identity(own, used, source, projection):
+            raise _WakeGap("wake_material_mismatch")
+        if proof["mask_stamp"] != wake_mask_stamp(secrets):
+            raise _WakeGap("mask_snapshot_not_current")
+        header, *rows = read(source).split(b"\n")
+        header = json.loads(header)
+        if header["kind"] != "wake_observation":
+            raise _WakeGap("wake_source_unreadable")
+        destinations = _wake_addresses(ctx, capture, descriptor, witnesses)
+        complete = header.get("gaps") == [] and header["window"].get("basis") in {
+            "accepted_boundary", "empty_chain", "time_bootstrap"}
+        exchange, quiet = wake_exchange(rows, proof["exchange"], destinations, complete=complete)
+        view = {"opening_form": "addressed_wake_overview", "visible_events": len(exchange),
+                "place_map": proof["place_map"], **({"no_visible_events_in_this_window_at": quiet} if quiet else {}),
+                "note": ("The host omitted other observed events; this is not the full wake, not evidence of who requested "
+                         "the call, and grants no consent. Owner replies keep their original scope; only attested owner "
+                         "sources and standing words govern this work.")}
+        narrowed = {**row, "content": proof.get("projection", projection), "addressed_exchange": exchange}
+        selected = (mode, {**bundle, "occasion": {**occasion, "wake_projection": view,
+                    "sources": [*sources[:i], narrowed, *sources[i + 1:]]}}, *capture[2:])
+        def require_mask(value, *, compact=False):
+            shown = render(value, compact=compact)
+            if json.loads(shown) == {"_redacted": "[REDACTION_FAILED]"}:
+                raise _WakeGap("wake_mask_failed")
+            return shown
+
+        if json.loads(_argument_render(render, capture)(capture[3], compact=True)) == {"_redacted": "[REDACTION_FAILED]"}:
+            raise _WakeGap("arguments_mask_failed")
+        prompt = check_prompt(require_mask, selected, compact=True)
+        facts.update(attempted_bytes=len(prompt.encode()), visible_events=len(exchange))
+        if facts["attempted_bytes"] > budget:
+            raise _WakeGap("addressed_input_too_large")
+        sizes = overflow["facts"]["sizes"]
+        return prompt, selected, {**facts, "original_bytes": sizes["bytes"], "arguments_bytes": sizes["arguments_bytes"]}
+    except (OSError, TypeError, ValueError, AttributeError, LookupError, RuntimeError) as exc:
+        facts["cause"] = str(exc) if isinstance(exc, _WakeGap) else "wake_source_unavailable"
+        detail = f"{facts['attempted_bytes']:,} bytes, over {budget:,}" if "attempted_bytes" in facts else facts["cause"]
+        overflow["again"] += f" The addressed view was unavailable ({detail})."
+        return None, capture, {}
