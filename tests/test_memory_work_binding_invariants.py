@@ -507,3 +507,35 @@ def test_readers_that_number_rows_do_not_read_a_replys_attempt(tmp_path):
     row = World(tmp_path).reply("a1", "solo", attempt=3)
     assert row["reply_attempt"] == 3 and "task_attempt" not in row
     assert recorded_attempt(row) is None and matches_history_attempt(row, 7) is True
+
+
+@pytest.mark.parametrize("history, eligible, excluded", [
+    ("retry", 0, 2), ("matching", 1, 0), ("earlier", 0, 1), ("mixed", 1, 2)])
+def test_told_reply_cost_requires_the_bound_summary_in_the_alternate(tmp_path, history, eligible, excluded):
+    """The offline report only credits a folded reply if the view still shows its work's telling."""
+    import json
+
+    from devtools.context_fit_report import measure_core
+    from ouroboros.context_fit import ContextCore
+
+    world = World(tmp_path)
+    if history in ("retry", "mixed"):
+        fold_read_then_retry(world)  # the first attempt's fold hides the newer task summary
+        if history == "mixed":
+            world.reply("other_reply", "separate", attempt=1)
+            world.finish("end3", "separate", attempt=1, gist="An independent telling.")
+    else:
+        world.reply("read", "another")
+        world.reply("a1", "reader", attempt=1)
+        world.finish("end1", "reader", attempt=1, gist=G1, fold_read=True, read="read")
+        if history == "earlier":  # the matching fold survives only by count
+            world.reply("extra", "extra")
+            world.finish("end2", "other", attempt=1, gist="Another fold.", fold_read=True, read="extra")
+    snap = world.view(world.rooms["beta"])
+    core = ContextCore(base_prompt="SYSTEM", bible_md="BIBLE", memory_view=snap, body_map="",
+                       development_md="", semi_stable_text="", dynamic_text="",
+                       user_content_json=json.dumps("Current assignment."))
+    cost = measure_core(core, [], root=tmp_path, window=250_000, reserve=10_000, told_reply_cost=True)["told_reply_cost"]
+    assert (cost["eligible_replies"], cost["excluded_replies"]) == (eligible, excluded)
+    if not eligible:
+        assert cost["control"] == cost["alternate"] and cost["input_tokens_saved"] == 0
