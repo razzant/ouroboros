@@ -646,17 +646,24 @@ def test_a_remembered_model_starts_new_work_and_two_windows_never_send_on_a_stal
             _pick(other, other_capsule, OTHER, "mock-other")
             page.wait_for_function(_VALUE, arg=[capsule, "mock-other"], timeout=30_000)  # this page hears of it
             before = len(frames)
-            page.fill(f"#{prefix}-input", "ROOM_WIRE_TWO_TABS")
-            page.click(f"#{prefix}-send")
-            page.wait_for_function("(words) => [...document.querySelectorAll('.toast')].some((toast) => toast.innerText.includes(words))",
-                                   arg=CHANGED, timeout=10_000)
+            field = page.locator(f"#{prefix}-input")
+            alert = page.locator(f"#{prefix}-send-failure[role=alert]")
+            field.fill("ROOM_WIRE_TWO_TABS")
+            field.press("Enter")
+            alert.wait_for(state="visible", timeout=10_000)
+            assert CHANGED in (alert.text_content() or "")
+            assert alert.get_attribute("id") in (field.get_attribute("aria-describedby") or "").split()
+            assert page.locator(f"#{prefix}-input:focus").count() == 1
+            assert page.locator(".toast").filter(has_text=CHANGED).count() == 0, "the notice is in the field only"
             held = page.evaluate(_SEND, prefix)
             seen["held_back"] = held
             assert held == {"word": "Send", "placeholder": "Message Ouroboros...", "value": "ROOM_WIRE_TWO_TABS"}, held
             assert len(frames) == before and provider.models_of("ROOM_WIRE_TWO_TABS") == [], "nothing went on either model"
             page.screenshot(path=str(evidence / "05-two-windows-words-held-back.png"))
-            page.click(f"#{prefix}-send")
+            page.keyboard.press("Enter")
             page.wait_for_function("(prefix) => document.querySelector('#' + prefix + '-input').value === ''", arg=prefix, timeout=20_000)
+            assert not alert.text_content()
+            assert alert.get_attribute("id") not in (field.get_attribute("aria-describedby") or "").split()
             _answered(page, prefix, "ROOM_WIRE_TWO_TABS")
             _idle(page)
             assert "new_work" not in _frame(frames, "ROOM_WIRE_TWO_TABS"), "pressed again it is an ordinary message"
