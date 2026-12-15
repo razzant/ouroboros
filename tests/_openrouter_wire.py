@@ -20,6 +20,21 @@ _COMPLETION = {"id": "c", "object": "chat.completion", "created": 0, "model": "v
                "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
 
 
+CREDITS = ("This request's maximum cost exceeds your available credits. "
+           "Add credits, or lower max_tokens or prompt size.")
+
+
+def http_error(status, body):
+    """A real SDK status error: ``body`` keeps only ``error``; the read response keeps all."""
+    import httpx
+    import openai
+
+    response = httpx.Response(status, json=body, request=httpx.Request(
+        "POST", "https://openrouter.ai/api/v1/chat/completions"))
+    error_class = openai.BadRequestError if status == 400 else openai.APIStatusError
+    return error_class(f"Error code: {status} - {json.dumps(body)}", response=response, body=body.get("error", body))
+
+
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
     import ouroboros.pricing as pricing

@@ -27,12 +27,11 @@ from ouroboros.llm_routing import _resolve_or_provider
 from ouroboros.llm_stream import AssembledResponse, ProviderStreamError
 from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.openrouter_attribution import OPENROUTER_APP_HEADERS
+from tests._openrouter_wire import CREDITS, http_error
 from tests._usage_store_testing import ledger_rows
 
 MODEL = "anthropic/claude-opus-5.5"
 OVERFLOW = "prompt is too long: 1067828 tokens > 1000000 maximum"
-CREDITS = ("This request's maximum cost exceeds your available credits. "
-           "Add credits, or lower max_tokens or prompt size.")
 
 
 def receipt(*statuses, providers=("Anthropic",)):
@@ -78,14 +77,6 @@ class Wire:
 
     async def aclose(self):
         pass
-
-
-def http_error(status, body):
-    """A real SDK status error: ``body`` keeps only ``error``; the read response keeps all."""
-    response = httpx.Response(status, json=body, request=httpx.Request(
-        "POST", "https://openrouter.ai/api/v1/chat/completions"))
-    error_class = openai.BadRequestError if status == 400 else openai.APIStatusError
-    return error_class(f"Error code: {status} - {json.dumps(body)}", response=response, body=body.get("error", body))
 
 
 def target(provider="openrouter"):

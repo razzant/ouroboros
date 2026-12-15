@@ -12,9 +12,6 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
-import httpx
-from requests import Response as RequestsResponse
-
 from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
 
 _UNREAD_PAYLOAD = object()
@@ -90,6 +87,7 @@ def _plain(value: Any) -> Any:
 
 def _unread_native_reply(response: Any) -> bool:
     """Unlike httpx, reading requests.Response.content can consume the socket."""
+    from requests import Response as RequestsResponse
     return isinstance(response, RequestsResponse) and not response._content_consumed
 
 
@@ -1154,6 +1152,8 @@ def refusal_failure_payload(error: BaseException) -> Any:
     if not isinstance(envelope, dict):
         if envelope is response and not callable(getattr(response, "json", None)):
             return body
+        import httpx
+        from requests import Response as RequestsResponse
         # On these adapters decoded empty text comes from read bytes; an unread response never returns it.
         if (envelope == "" and isinstance(response, (httpx.Response, RequestsResponse))
                 and response.status_code == 401 and response.content == b""
@@ -1407,6 +1407,7 @@ def refusal_conflicts(source: Any, *, reported_cost: Optional[float] = None, che
     for_zero = for_zero or not check_stream_framing
     if not isinstance(source, BaseException):
         return refusal_body_conflicts(source, for_zero=for_zero)
+    import httpx
     from ouroboros.llm_stream import AssembledResponse
     from ouroboros.transport_custody import is_pre_dispatch_transport_failure
 

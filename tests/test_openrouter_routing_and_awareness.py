@@ -225,6 +225,16 @@ def test_serving_preferences_store_lifecycle_cap_and_pin(tmp_path, monkeypatch):
     assert MAX_SERVING_PREFERENCES == 256
 
 
+def _router_refusal(provider_name=None):
+    from tests._openrouter_wire import CREDITS, http_error
+
+    # The SDK keeps only the inner error on .body. The full response carries the routing and billing facts.
+    attempt = {"status": 400}
+    if provider_name is not None:
+        attempt["provider"] = provider_name
+    return http_error(402, {"error": {"code": 402, "message": CREDITS}, "openrouter_metadata": {"attempts": [attempt]}})
+
+
 def test_llm_fallback_bug1_and_bug2_preserve_narrow_only_and_allow_fallbacks(monkeypatch):
     from ouroboros.llm import LLMClient
 
@@ -234,7 +244,7 @@ def test_llm_fallback_bug1_and_bug2_preserve_narrow_only_and_allow_fallbacks(mon
     # Bug #1: _router_reask_kwargs intersects incumbent only (keeps wafer/us, refuses disjoint Baidu).
     target = {
         "provider": "openrouter",
-        "model": "z-ai/glm-5.3",
+        "resolved_model": "z-ai/glm-5.3",
         "supports_openrouter_extensions": True,
         "provider_routing": {"only": ["wafer/us"], "allow_fallbacks": False},
     }
@@ -243,17 +253,11 @@ def test_llm_fallback_bug1_and_bug2_preserve_narrow_only_and_allow_fallbacks(mon
         "extra_body": {"provider": {"only": ["wafer/us"]}},
     }
 
-    def _err_with_receipt(provider_name: str):
-        return SimpleNamespace(
-            status_code=402,
-            openrouter_metadata={"attempts": [{"provider": provider_name, "status": 400}]},
-        )
-
-    reask_ok = LLMClient._router_reask_kwargs(target, base_payload, failure=_err_with_receipt("Wafer"))
+    reask_ok = LLMClient._router_reask_kwargs(target, base_payload, failure=_router_refusal("Wafer"))
     assert reask_ok is not None
     assert reask_ok["extra_body"]["provider"]["only"] == ["wafer/us"]
     assert reask_ok["extra_body"]["provider"]["allow_fallbacks"] is False
-    assert LLMClient._router_reask_kwargs(target, base_payload, failure=_err_with_receipt("Baidu")) is None
+    assert LLMClient._router_reask_kwargs(target, base_payload, failure=_router_refusal("Baidu")) is None
 
     # Bug #2: _reroute_same_model_kwargs preserves owner/work allow_fallbacks: False via single composer.
     sealed_msg = {
@@ -704,12 +708,8 @@ def test_r1_review_regressions_host_pins_degradation_limits_and_timing(tmp_path,
     # 8. Bug #1 unnamed receipt keeps base re-ask contract (allow_fallbacks=False, no only);
     # Bug #2 concurrent standing edit preserves attempt's authorized pool.
     dummy = LLMClient()
-    empty_receipt_err = SimpleNamespace(
-        status_code=402,
-        openrouter_metadata={"attempts": [{"status": 400}]},
-        stream_incomplete=False,
-    )
-    reask = dummy._router_reask_kwargs(target, {"extra_body": {"provider": {"require_parameters": True}}}, failure=empty_receipt_err)
+    reask = dummy._router_reask_kwargs(target, {"extra_body": {"provider": {"require_parameters": True}}},
+                                       failure=_router_refusal())
     assert reask is not None and reask["extra_body"]["provider"] == {"require_parameters": True, "allow_fallbacks": False}
 
     save_serving_preference("openrouter::z-ai/glm-5.3", {"only": ["baidu/fp8"]}, by="mind", drive_root=tmp_path)

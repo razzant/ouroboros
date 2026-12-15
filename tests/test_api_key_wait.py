@@ -753,6 +753,7 @@ def test_key_reading_follows_the_failed_sends_own_binding(status, codes, qwenclo
 @pytest.mark.parametrize("body, qwencloud, expected", [
     (_error(429, type="insufficient_quota"), False, API_KEY_BILLING), (_error(429, type="insufficient_quota"), True, None),
     (_error(400, type="Arrearage"), True, API_KEY_BILLING), (_error(400, type="Arrearage"), False, None),
+    (_error(402, type="Arrearage"), True, API_KEY_BILLING), (_error(402, type="Arrearage"), False, API_KEY_BILLING),
 ])
 def test_a_returned_body_reads_by_its_own_sends_binding(tmp_path, body, qwencloud, expected):
     from ouroboros.failure_classification import confirmed_api_key_refusal
@@ -764,6 +765,14 @@ def test_a_returned_body_reads_by_its_own_sends_binding(tmp_path, body, qwenclou
     lane = {"code": body["error"]["code"], **({"qwencloud": True} if qwencloud else {})}  # the compatible lane's own stamp
     refusal = tracker.api_key_refusal(usage={"ledger_attempt_ids": [capture.attempt_id], "provider_error": lane})
     assert (refusal and confirmed_api_key_refusal(refusal, model=PRIMARY, use_local=False)) == expected
+    if refusal:
+        from ouroboros.loop_llm_call import classify_llm_exception
+
+        # A deferred wait reaches the same diagnostic path as a raised status.
+        refusal.task_resource_wait_reason = expected
+        verdict = classify_llm_exception(refusal)
+        assert (verdict.kind, verdict.retry_same_request, verdict.status_code) == ("quota_exhausted", False, lane["code"])
+        assert verdict.provider_code == ("Arrearage" if qwencloud else "")
 
 
 _USAGE_FRAME = {"id": "chat-test", "object": "chat.completion.chunk", "choices": [],

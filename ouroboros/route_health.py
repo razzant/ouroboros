@@ -127,15 +127,20 @@ class ApiKeyBodyRefusal(RuntimeError):
     profile row's); ``bind`` keeps the one its own send's target names, which that lane marks on its body error."""
 
     def __init__(self, capture, answer, readings):
+        from ouroboros.qwencloud import qwencloud_refusal
         from ouroboros.utils import sanitize_tool_result_for_log
 
         super().__init__(sanitize_tool_result_for_log(answer.innermost()[1] or "Provider refused API key access"))
         self.readings, self.reason = readings, readings[0]
+        # Keep only the recognized diagnostic. The compatible lane will bind its origin.
+        self._profile_refusal = qwencloud_refusal(answer.status, answer.own_codes()) if readings[1] == API_KEY_BILLING else ("", "")
+        self.profile_refusal = ("", "")
         self.physical_attempt_capture, self.status_code = capture, answer.status
         self.body = {"error": {"code": answer.status, "message": str(self)}}
 
     def bind(self, qwencloud: bool):
         self.reason = self.readings[1 if qwencloud else 0]
+        self.profile_refusal = self._profile_refusal if qwencloud else ("", "")
         return self if self.reason else None
 
     @classmethod

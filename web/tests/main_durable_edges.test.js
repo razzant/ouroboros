@@ -91,10 +91,11 @@ test('Main child wait uses child revision for auto-off and the existing sign-in 
     const calls = [], settings = [];
     const projected = process.env.MAIN_REVIEW_HISTORY_PAYLOAD
         ? JSON.parse(readFileSync(process.env.MAIN_REVIEW_HISTORY_PAYLOAD, 'utf8')).main_attention?.[0] : null;
-    const wait = projected?.model_waits.login || { wait_id: 'login', revision: 3, task_attempt: 3, role: 'main', reason: 'auth', state: 'waiting',
+    const wait = projected ? projected.model_waits.login : { wait_id: 'login', revision: 3, task_attempt: 3, role: 'main', reason: 'auth', state: 'waiting',
         model: 'claudexor::codex=test-model', auto_continue: true, credential_harness: 'codex', credential_profile_id: 'fixture' };
+    const quota = projected ? projected.model_waits.quota : { ...wait, wait_id: 'quota', revision: 4, role: 'light', reason: 'quota' };
     const env = installDom(async (url, init) => { calls.push({ url, body: JSON.parse(init.body) });
-        return { ok: true, json: async () => ({ ok: true, wait }) }; });
+        return { ok: true, json: async () => ({ ok: true, wait: quota }) }; });
     // The child's wait is one owner-action System message in Main's feed.
     const feed = document.createElement('div');
     env.mount.append(feed);
@@ -103,16 +104,23 @@ test('Main child wait uses child revision for auto-off and the existing sign-in 
         openSettings: page => { settings.push(page); return false; } });
     try {
         waiting.snapshot({ main_attention_complete: true, main_attention: [projected || { task_id: 'child', root_task_id: 'root',
-            project_id: 'build', phase: 'working', task_attempt: 3, model_waits: { login: wait } }] });
+            project_id: 'build', phase: 'working', task_attempt: 3, model_waits: { login: wait, quota } }] });
         const message = find(feed, node => node.dataset.ownerAction === 'child');
         assert.ok(message?.classList.contains('owner-action'), 'the child task, not its root, owns the message');
-        const login = find(message, node => Object.hasOwn(node.dataset, 'waitLogin'));
-        assert.ok(login); login.click(); await turn(); assert.deepEqual(settings, ['accounts/codex'], 'the provider page holds the sign-in card');
-        const auto = find(message, node => Object.hasOwn(node.dataset, 'waitAuto'));
+        const authRow = find(message, node => node.dataset.waitId === 'login');
+        const timedRow = find(message, node => node.dataset.waitId === 'quota');
+        assert.ok(authRow.isConnected && !authRow.hidden && timedRow.isConnected && !timedRow.hidden);
+        const login = authRow.querySelector('[data-wait-login]');
+        assert.ok(!login.hidden && authRow.querySelector('[data-wait-auto]').parentElement.hidden);
+        login.click(); await turn(); assert.deepEqual(settings, ['accounts/codex'], 'the provider page holds the sign-in card');
+        const auto = timedRow.querySelector('[data-wait-auto]');
+        assert.ok(auto.isConnected && !auto.disabled && !auto.parentElement.hidden && timedRow.querySelector('[data-wait-login]').hidden);
         auto.checked = false;
         for (const handler of auto.listeners.get('change')) await handler({ target: auto });
-        assert.equal(calls[0].body.decision_id, 'model_wait:child:login');
-        assert.equal(calls[0].body.revision, 3); assert.equal(calls[0].body.auto_continue, false);
+        await turn();
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].body.decision_id, 'model_wait:child:quota');
+        assert.equal(calls[0].body.revision, 4); assert.equal(calls[0].body.auto_continue, false);
     } finally { waiting.destroy(); restoreDom(env.prior); }
 });
 

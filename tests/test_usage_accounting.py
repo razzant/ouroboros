@@ -1414,7 +1414,29 @@ def test_a_zero_text_rejection_is_free_only_without_a_contradicting_report(data_
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, **reported}}
     ua.execute_physical_attempt(_request(data_root, provider="openrouter", model="vendor/model"), lambda: body)
     row, = _ledger(data_root)
-    assert (row["state"], row["cost_usd"], row["cost_final"]) == ("settled", cost, final)
+    if reported.get("is_byok") and not final:
+        from ouroboros.observability import read_blob_ref
+
+        # A single wallet leaves the hold open. Its actual share and the zero counts stay in the original reply.
+        assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == ("unresolved", cost, final)
+        assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 1.0
+        evidence = read_blob_ref(data_root, row["physical_failure"]["evidence_ref"])
+        assert (evidence["attempt_id"], evidence["body"]) == (row["attempt_id"], body)
+
+        # A complete receipt can still settle this very attempt once, without replacing the earlier evidence.
+        full = {**body["usage"], "cost": 0, "cost_details": {"upstream_inference_cost": 0.031}}
+        usage, amount, confirmed = ua.usage_from_response({**body, "usage": full}, provider="openrouter")
+        assert (amount, confirmed) == (0.031, True)
+        held = ua.AttemptReservation(row["attempt_id"], data_root, row["model"], row["provider"], 1.0)
+        ua.settle_attempt(held, usage, cost_usd=amount, cost_final=confirmed, expected_revision=row["revision"])
+        refined, = _ledger(data_root)
+        assert refined["attempt_id"] == row["attempt_id"] and refined["physical_failure"] == row["physical_failure"]
+        assert (refined["state"], refined["settle_reason"], refined["cost_usd"], refined["cost_final"]) == (
+            "settled", "late_receipt", 0.031, True)
+        assert ua.usage_projection(data_root)["unresolved_upper_bound_usd"] == 0
+        row = refined
+    else:
+        assert (row["state"], row["cost_usd"], row["cost_final"]) == ("settled", cost, final)
     assert (row["prompt_tokens"], row["completion_tokens"]) == (0, 0)
 
 

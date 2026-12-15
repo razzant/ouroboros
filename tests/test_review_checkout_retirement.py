@@ -1240,10 +1240,12 @@ def test_a_tree_write_that_returned_an_error_can_retire_after_a_refused_removal(
 
     entry = subject.data / "state" / "review_checkouts" / subject.name
     calls = _fault(monkeypatch, "read-tree", lambda _real: subprocess.CompletedProcess([], 128, b"", b"fatal: disk full"))
-    _fault(monkeypatch, "worktree remove", lambda _real: subprocess.CompletedProcess([], 128, b"", b"fatal: busy"))
-    with pytest.raises(CheckoutPreparationUnconfirmed, match="files could not be written: fatal: disk full"):
+    # The refusal persists if Git retries with the path spelling from its own listing.
+    _fault(monkeypatch, "worktree remove", lambda _real: subprocess.CompletedProcess([], 128, b"", b"fatal: busy"), times=2)
+    with pytest.raises(CheckoutPreparationUnconfirmed, match="files could not be written: fatal: disk full") as refusal:
         _wave(subject)
     assert calls.count("read-tree") == 1
+    assert "fatal: busy" in str(refusal.value)
     marker = json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
     assert marker["preparing"] is True and marker["materializing"] is False, marker
     assert entry / "repo.noindex" in _registered(subject.repo)
@@ -1608,12 +1610,15 @@ def test_a_measured_removal_preserves_the_legacy_spelling_until_both_names_are_c
     legacy = entry / "repo"
     _git(subject.repo, "worktree", "move", str(entry / "repo.noindex"), str(legacy))
     (entry / CHECKOUT_MARKER).unlink()  # before the marker and .noindex rule
+    assert (legacy / "a.txt").read_bytes() == b"two\n"
     with monkeypatch.context() as fault:
         def partial(_real):
-            (legacy / "a.txt").unlink()
+            (legacy / "a.txt").unlink(missing_ok=True)
             return subprocess.CompletedProcess([], 128, b"", b"partial removal")
-        _fault(fault, "worktree remove", partial)
+        _fault(fault, "worktree remove", partial, times=2)
         assert "partial removal" in _discard_checkout(str(subject.repo), entry, legacy, task_id=TASK)
+    marker = json.loads((entry / CHECKOUT_MARKER).read_bytes())
+    assert marker["removal_checkout"] == legacy.name and marker["removal_ended"] and not (legacy / "a.txt").exists()
     other = entry / "repo.noindex"
     other.mkdir()
     (other / "unrelated").write_bytes(b"another copy")
@@ -1623,6 +1628,7 @@ def test_a_measured_removal_preserves_the_legacy_spelling_until_both_names_are_c
     (other / "unrelated").unlink()
     other.rmdir()
     assert _prune(subject)["checkouts_removed"] == 1 and not entry.exists()
+    assert legacy not in _registered(subject.repo)
 
 
 def test_removal_never_switches_to_a_new_markers_owner_during_keep_acquisition(subject, monkeypatch):

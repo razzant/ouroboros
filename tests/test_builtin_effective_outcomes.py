@@ -1,6 +1,6 @@
 """#1657: real producers through the registry, plus the downstream trace contract.
 
-External effects are replaced at their boundary. No provider, git mutation, real
+External effects are replaced at their boundary. No provider, product commit, real
 service process, skill process or owner message is submitted by this module.
 """
 from __future__ import annotations
@@ -659,6 +659,14 @@ def test_skill_author_finish_branch_outcomes_preserve_review_state(invoke, monke
 @pytest.mark.parametrize("case", ["advisory", "stopped", "stopped_refused"])
 def test_review_gate_return_boundaries_reach_consumers(invoke, monkeypatch, case):
     from ouroboros.tools import git, git_review_cycle
+    from tests._workspace_git import git as run_git, git_repository
+
+    # A stopped wave still freezes a real candidate before returning the stop to the author.
+    repo = invoke.ctx.repo_dir = git_repository(invoke.ctx.repo_dir / "candidate")
+    (repo / "x.py").write_bytes(b"value = 1\n")
+    run_git(repo, "add", "x.py")
+    fingerprint = git._fingerprint_staged_diff(repo)
+    assert fingerprint["ok"], fingerprint
     monkeypatch.setattr(git, "cyber_review_authority", lambda: False)
     monkeypatch.setattr(git_review_cycle, "cyber_review_authority", lambda: False)
     monkeypatch.setattr(git, "commit_review_contract_fingerprint", lambda: "contract")
@@ -673,7 +681,6 @@ def test_review_gate_return_boundaries_reach_consumers(invoke, monkeypatch, case
     monkeypatch.setattr(git, "_stage_candidate_for_review", lambda *a, **k: (["x.py"], ["x.py"], None))
     monkeypatch.setattr(git, "protected_paths_in", lambda *a: [])
     monkeypatch.setattr(git, "_current_runtime_mode", lambda: "advanced")
-    fingerprint = {"ok": True, "fingerprint": "same", "binding": {}}
     monkeypatch.setattr(git, "_fingerprint_staged_diff", lambda *a: fingerprint)
     monkeypatch.setattr(git, "_record_commit_attempt", lambda *a, **k: None)
     custody = SimpleNamespace(review_retry_key="original-key", review_contract_fingerprint="contract")
@@ -682,11 +689,9 @@ def test_review_gate_return_boundaries_reach_consumers(invoke, monkeypatch, case
     invoke.ctx._review_advisory = []
     finalized = {}
     if case in {"stopped", "stopped_refused", "advisory"}:
-        monkeypatch.setattr(git, "_review_binding_precondition_error", lambda *a, **k: "")
         monkeypatch.setattr(git, "_preflight_and_tests_gate", lambda *a, **k: None)
         monkeypatch.setattr("ouroboros.review_state.compute_snapshot_hash", lambda *a, **k: "same")
         monkeypatch.setattr("ouroboros.review_evidence.capture_commit_review_evidence", lambda *a: {})
-        monkeypatch.setattr(git_review_cycle, "_revalidation_outcome", lambda *a, **k: None)
         monkeypatch.setattr(git_review_cycle, "_release_review_evidence_if_settled", lambda *a: None)
         monkeypatch.setattr(git_review_cycle, "settle_commit_review_ledger", lambda *a, **k: None)
         monkeypatch.setattr("ouroboros.tools.commit_gate.disclose_commit_review_replay", lambda *a: None)

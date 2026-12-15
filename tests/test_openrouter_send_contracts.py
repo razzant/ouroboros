@@ -207,7 +207,7 @@ def wait_card_posts(isolated, monkeypatch):
         )
         document = json.loads(path.read_text(encoding="utf-8"))
         revisions = provider_connections.plan_connection_revisions(None, {}, document)
-        path.write_text(config.serialize_settings(document), encoding="utf-8")
+        path.write_bytes(config.serialize_settings(document).encode("utf-8"))
         provider_connections.record_connection_revisions(document, revisions["after"])
         revision = provider_connections.live_connection_account(a)
         assert revision.startswith(f"api:{prefix}#")

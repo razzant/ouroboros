@@ -57,7 +57,7 @@ from ouroboros.transport_custody import (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOW
                                         http_response_on_chain, is_pre_dispatch_transport_failure, legacy_transport_round,
                                         outcome_unknown_on_chain, round_provider_outcome_unknown, timeout_repeat_blocked)
 from ouroboros._usage_response import (CONTENT_REFUSAL_FINISH_REASONS, INTERMEDIATE_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS,
-                                       TOOL_CALL_FINISH_REASONS, output_exhaustion_facts, provider_answer,
+                                       TOOL_CALL_FINISH_REASONS, output_exhaustion_facts, provider_answer, refusal_failure_payload,
                                        reply_usability, response_finish_reason, typed_values, usage_reply_usability)
 from ouroboros.usage_accounting import PhysicalAttemptContext, PhysicalAttemptPreconditionFailed, UsageAccountingError, bind_physical_attempt_context, current_usage_scope, last_physical_attempt_capture, physical_attempt_capture_from_exception
 from ouroboros.physical_attempt_context import observe_dispatch
@@ -578,7 +578,7 @@ from ouroboros.failure_classification import (
     exception_status_code as _exception_status_code,
     is_rate_limit_text as _is_rate_limit_text,
     provider_code_kind as _fc_provider_code_kind,
-    raised_refusal_conflicts,
+    classify_claudexor_failure_fact, extract_retry_after_sec, raised_refusal_conflicts,
 )
 
 is_rate_limit_text = _is_rate_limit_text  # public SSOT aliases for the safety lane
@@ -618,7 +618,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         return LlmErrorClassification("provider_outcome_unknown", False, _exception_status_code(exc))
     if isinstance(exc, ProcessingNotStarted):
         return LlmErrorClassification("provider_error", False, _exception_status_code(exc))
-    from ouroboros.route_health import API_KEY_AUTH, API_KEY_WAIT_REASONS, api_key_refusal_reason, provider_content_refusal
+    from ouroboros.route_health import API_KEY_AUTH, API_KEY_WAIT_REASONS, ApiKeyBodyRefusal, api_key_refusal_reason, provider_content_refusal
     status_code = _exception_status_code(exc)
     refusal_status = None if getattr(exc, "stream_rejected", False) else status_code
     stream = isinstance(exc, ProviderStreamError)
@@ -629,19 +629,20 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if not reason and ((stream and not exc.explicit_timeout and refusal_status in {None, 400})
                        or (not stream and refusal_status == 400 and http_response_on_chain(exc))):
         # A typed access refusal controls routing even when prior work disqualifies it from key recovery.
-        from ouroboros._usage_response import refusal_failure_payload
-
         answer = provider_answer(refusal_failure_payload(exc))
         if answer.walk_complete:
             reason = api_key_refusal_reason(refusal_status, answer.own_codes(), answer=answer,
                 provider=getattr(_capture_on_chain(exc), "provider", ""), qwencloud=getattr(exc, "qwencloud_attempt", False))
     if reason in API_KEY_WAIT_REASONS:
-        return LlmErrorClassification("auth_error" if reason == API_KEY_AUTH else "quota_exhausted", False, refusal_status)
+        auth = reason == API_KEY_AUTH
+        vendor, code = exc.profile_refusal if isinstance(exc, ApiKeyBodyRefusal) else ("", "")
+        if not auth and getattr(exc, "qwencloud_attempt", False):
+            vendor, code = qwencloud_refusal(refusal_status, typed_values(exc, provider_answer(exc)))
+        return LlmErrorClassification("auth_error" if auth else "quota_exhausted", False, refusal_status, code if vendor == "billing" else "")
     if getattr(exc, "stream_rejected", False): return LlmErrorClassification("provider_error", False)  # complete wire judged unusable: a local verdict, never a same-model repeat
     if isinstance(exc, LinkedRowsWithheld):  # the host's own refusal after a queue wait: a next attempt, if any, prepares anew
         return LlmErrorClassification("provider_error", getattr(exc, "retryable", True), None, exc.code)
     if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"):
-        from ouroboros.failure_classification import extract_retry_after_sec
         return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code,
                                       retry_after_sec=extract_retry_after_sec(exc) if exc.retryable else None)
     if getattr(exc, "code", "") == "model_outcome_unknown":
@@ -651,7 +652,6 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if codex_content_policy_denial(exc):
         return LlmErrorClassification(CODEX_CONTENT_POLICY_DENIED, False, _exception_status_code(exc), exc.code)
     if getattr(exc, "code", "") == "model_substituted": return LlmErrorClassification("model_substituted", False, 0, exc.code)  # a well-formed request the route answered with another model: chain-eligible, never cools the requested one
-    from ouroboros.failure_classification import classify_claudexor_failure_fact, extract_retry_after_sec
     answer = provider_answer(exc)
     if _is_provider_policy_refusal(exc):
         pcode = _exception_provider_code(typed_values(exc, answer), answer.own_codes(), not status_code or status_code in SIZE_REFUSAL_STATUSES)
