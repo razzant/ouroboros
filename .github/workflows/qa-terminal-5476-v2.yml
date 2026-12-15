@@ -1,0 +1,257 @@
+name: "Terminal #5476 qualification"
+
+'on':
+  push:
+    branches: [qa/terminal-5476-v2]
+
+permissions:
+  contents: read
+
+env:
+  PRODUCT_SHA: '6e19b5321682165cee6bb57b934216f26f0af076'
+  BASE_SHA: '2fec4a268896bb22004440441b0c146e29e756a5'
+  PYTHONUNBUFFERED: '1'
+  PYTEST_ADDOPTS: ''
+
+jobs:
+  terminal:
+    name: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            minutes: 50
+          - runner: windows-latest
+            minutes: 35
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.minutes }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 64
+          persist-credentials: false
+
+      - name: Bind the QA carrier, exact product and comparison base
+        run: |
+          [[ "$GITHUB_REPOSITORY" == razzant/ouroboros ]]
+          [[ "$GITHUB_EVENT_NAME" == push ]]
+          [[ "$GITHUB_REF" == refs/heads/qa/terminal-5476-v2 ]]
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          read -r qa product extra <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ "$qa" == "$GITHUB_SHA" && "$product" == "$PRODUCT_SHA" && -z "$extra" ]]
+          [[ "$(git diff --name-status --no-renames "$product" "$qa" --)" == \
+            $'A\t.github/workflows/qa-terminal-5476-v2.yml' ]]
+          [[ "$(git rev-parse --verify "${BASE_SHA}^{commit}")" == "$BASE_SHA" ]]
+          git merge-base --is-ancestor "$BASE_SHA" "$product"
+          [[ "$(git rev-list --count "$BASE_SHA..$product")" == 13 ]]
+          git checkout --detach "$product"
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]]
+          [[ -z "$(git status --porcelain=v1)" ]]
+          printf 'QA: %s\nProduct: %s\nComparison base: %s\n' "$qa" "$product" "$BASE_SHA"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Verify test prerequisites and prepare the strict test driver
+        id: ready
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$PRODUCT_SHA" ]]
+          [[ -z "$(git status --porcelain=v1)" ]]
+          python - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import prompt_toolkit, pytest, pytest_timeout, tree_sitter_language_pack, uvicorn, websockets
+
+          shipped = Path(os.environ["OUROBOROS_CI_INTERPRETER"]).resolve()
+          root = shipped.parent if sys.platform == "win32" else shipped.parent.parent
+          assert sys.prefix != sys.base_prefix and root.samefile(sys.base_prefix), (
+              sys.executable, sys.base_prefix, shipped
+          )
+          PY
+          {
+            printf 'OUROBOROS_APP_ROOT=%s\n' "$RUNNER_TEMP/ouroboros-terminal/app"
+            printf 'OUROBOROS_REPO_DIR=%s\n' "$RUNNER_TEMP/ouroboros-terminal/repo"
+            printf 'OUROBOROS_DATA_DIR=%s\n' "$RUNNER_TEMP/ouroboros-terminal/data"
+            printf 'OUROBOROS_SETTINGS_PATH=%s\n' "$RUNNER_TEMP/ouroboros-terminal/data/settings.json"
+          } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/terminal-proof.py" <<'PY'
+          import os
+          import subprocess
+          import sys
+          from collections import Counter
+
+          import pytest
+
+          lane, *targets = sys.argv[1:]
+          product = os.environ["PRODUCT_SHA"]
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
+
+          if git("rev-parse", "HEAD") != product or git("status", "--porcelain=v1"):
+              raise SystemExit("qualification checkout is no longer the clean product")
+
+          linux = sys.platform == "linux" and os.environ["RUNNER_OS"] == "Linux"
+          windows = sys.platform == "win32" and os.environ["RUNNER_OS"] == "Windows"
+          if not (linux or (windows and lane == "witness")):
+              raise SystemExit(f"unexpected runner/interpreter for {lane}: {sys.platform}")
+
+          win_peer = [
+              "tests/test_cli_peer_local.py::test_windows_main_listener_holds_its_address_exclusively",
+              "tests/test_cli_peer_local.py::test_windows_main_port_call_is_decided_by_the_process_that_accepted_it",
+          ]
+          source_case = "tests/test_cli_paths.py::test_run_task_post_paths_follow_the_actual_connection_branch"
+          win_paths = [
+              source_case + "[windows-cold-unverified-rooted-workspace]",
+              source_case + "[windows-cold-unverified-rooted-attach]",
+              source_case + "[windows-cold-unverified-drive-and-unc]",
+              source_case + "[windows-cold-localhost-rooted-paths]",
+              source_case + "[windows-cold-localhost-drive-relative]",
+              "tests/test_cli_paths.py::test_packaged_attach_never_reads_a_path_on_an_unresolved_drive",
+              "tests/test_packaged_cli_interactive.py::test_relative_packaged_paths_reach_bootstrap_inner_cli_and_app[windows-other-drive]",
+          ]
+          opts = ["-o", "addopts=", "-q", "--tb=short"]
+          expected_skips = set()
+          exact = set()
+
+          if lane == "witness":
+              if linux:
+                  if os.environ.get("OUROBOROS_E2E_DEEP") != "mock":
+                      raise SystemExit("S47 requires the keyless mock lane")
+                  targets = ["tests/system_e2e/test_terminal_conversation.py::test_s47_terminal_rejoins_project_conversation"]
+                  opts += ["-s"]
+              else:
+                  portable = "tests/test_cli_interactive_portable.py::"
+                  targets = [
+                      portable + "test_explicit_terminal_mode_refuses_redirected_input_without_opening_connection",
+                      portable + "test_terminal_http_redirect_never_joins_another_origin",
+                      portable + "test_terminal_text_answer_runs_through_real_editor_and_decision_wire",
+                      *win_peer, *win_paths,
+                      *("tests/test_cli_updates.py::test_buffered_question_delivery_uses_arrival_and_actual_history_read_start[" + order + "]"
+                        for order in ("projects", "before-reload", "during-latest")),
+                  ]
+              exact = set(targets)
+              opts += ["-rA"]
+          elif lane == "focused":
+              exact = {target for target in targets if "::" in target}
+              expected_skips = set(win_peer + win_paths)
+              opts += ["-ra"]
+          elif lane == "size":
+              opts += ["-ra", "-m", "size_ratchet"]
+          else:
+              raise SystemExit(f"unknown test lane: {lane}")
+
+          seen = Counter()
+          collected = []
+          deselected = []
+          collection_skips = []
+
+          class Proof:
+              def pytest_collection_finish(self, session):
+                  collected.extend(item.nodeid for item in session.items)
+
+              def pytest_deselected(self, items):
+                  deselected.extend(item.nodeid for item in items)
+
+              def pytest_collectreport(self, report):
+                  if report.skipped:
+                      collection_skips.append((report.nodeid, str(report.longrepr)))
+
+              @pytest.hookimpl(tryfirst=True)
+              def pytest_runtest_call(self, item):
+                  if lane == "witness" and linux:
+                      if git("-C", str(item.funcargs["e2e_clone"]), "rev-parse", "HEAD") != product:
+                          pytest.fail("S47 clone is not at the exact product SHA")
+
+              def pytest_runtest_logreport(self, report):
+                  status = "xfail/xpass" if hasattr(report, "wasxfail") else report.outcome
+                  reason = report.longrepr
+                  if (status == "skipped" and isinstance(reason, tuple)
+                          and ((report.nodeid in win_peer and str(reason[-1]).endswith("live Winsock options and the Win32 TCP table"))
+                                   or (report.nodeid in win_paths and str(reason[-1]).endswith("native Windows pathname semantics")))):
+                      status = "windows-only"
+                  seen[report.nodeid, report.when, status] += 1
+
+          code = pytest.main([*opts, *targets], plugins=[Proof()])
+          if code != pytest.ExitCode.OK:
+              raise SystemExit(int(code))
+
+          nodes = set(collected)
+          files = {node.split("::", 1)[0] for node in nodes}
+          missing = (exact - nodes) | ({target for target in targets if "::" not in target} - files)
+          if (not nodes or len(nodes) != len(collected) or missing or collection_skips
+                  or (lane != "size" and deselected)
+                  or (lane == "witness" and nodes != exact)
+                  or (lane == "focused" and not expected_skips <= nodes)
+                  or (lane == "size" and len(nodes) != 11)):
+              raise SystemExit(
+                  f"{lane}: invalid collection; count={len(collected)}, missing={sorted(missing)}, "
+                  f"collection_skips={collection_skips}, unexpected_deselection="
+                  f"{deselected if lane != 'size' else []}"
+              )
+
+          want = Counter()
+          for node in collected:
+              if node in expected_skips:
+                  want[node, "setup", "windows-only"] += 1
+                  want[node, "teardown", "passed"] += 1
+              else:
+                  for phase in ("setup", "call", "teardown"):
+                      want[node, phase, "passed"] += 1
+          if seen != want:
+              print("Missing:", dict(want - seen))
+              print("Unexpected:", dict(seen - want))
+              raise SystemExit(f"{lane}: skipped, xfailed, duplicate or incomplete test")
+          print(f"{lane}: {len(nodes) - len(expected_skips)} passed at {product}; "
+                f"{len(expected_skips)} named Windows-only skips")
+          PY
+
+      - name: Run the exact S47 or fifteen Windows witnesses
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 18
+        env:
+          OUROBOROS_E2E_DEEP: mock
+        run: python - witness < "$RUNNER_TEMP/terminal-proof.py"
+
+      - name: Run the Linux CLI, gateway and structure checks
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.ready.outcome == 'success' }}
+        timeout-minutes: 13
+        run: |
+          python - focused \
+            tests/test_cli_interactive*.py tests/test_cli_rooms*.py \
+            tests/test_cli_{actions,attachments,questions,updates,startup,paths,lifecycle,transcript}.py \
+            tests/test_packaged_cli_interactive.py tests/test_cli_entrypoint.py \
+            tests/test_headless_cli.py tests/test_packaged_cli.py tests/test_cli_peer_local.py \
+            tests/test_project_facts.py tests/test_task_event_cursor_cli.py \
+            tests/test_docs_sync.py tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_generated_inventories.py \
+            tests/test_client_contract_doc.py tests/test_launch_roots.py \
+            tests/test_desktop_agents_skill.py::test_on_windows_the_return_recipe_is_plain_words_and_the_message_goes_in_on_stdin \
+            tests/system_e2e/test_system_scenarios.py::test_system_manifest_is_covered \
+            tests/system_e2e/test_system_scenarios.py::test_every_scenario_test_is_declared_in_the_manifest \
+            tests/system_e2e/test_system_scenarios.py::test_every_scenario_test_carries_integration_marker \
+            < "$RUNNER_TEMP/terminal-proof.py"
+
+      - name: Run the Linux size and book checks against the exact base
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.ready.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_SHA }}
+          OURO_BOOK_GROWTH_MODE: block
+        run: |
+          # Use the pairwise local-qualification policy for this subprocess only.
+          # A non-ouroboros push would otherwise skip four book/request checks.
+          env -u GITHUB_EVENT_NAME python - size \
+            tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py tests/test_smoke.py \
+            < "$RUNNER_TEMP/terminal-proof.py"
