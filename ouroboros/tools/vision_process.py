@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, Optional
 
 from jsonschema import Draft202012Validator
@@ -156,7 +157,7 @@ def child_main(payload_path: str) -> None:
     from ouroboros.llm_attempt import PhysicalDispatchInterrupted
     from ouroboros.llm_claudexor import ClaudexorModelError, ClaudexorModelNotDispatched
     from ouroboros.model_concurrency import owner_action_calls
-    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.model_wait import ModelWaitInterrupted, execution_deadline_scope
     from ouroboros.usage_accounting import UsageScope, usage_scope
 
     payload_file = Path(payload_path)
@@ -164,11 +165,11 @@ def child_main(payload_path: str) -> None:
     receipt_id = kwargs.pop("_receipt_id")
     raw_scope = kwargs.pop("_usage_scope", None)
     subscription = kwargs.pop("_subscription")
+    deadline = kwargs.pop("_operation_deadline", None)
     awaited = kwargs.pop("_owner_awaits", False) is True  # the parent's rank; none written queues as background
     # Existing timeout regression fixture; never a provider/auth bypass.
     sleep_for = float(kwargs.pop("_test_sleep_sec", 0) or 0)
     if sleep_for > 0:
-        import time
         time.sleep(sleep_for)
     custody = receipted_custody = None
 
@@ -207,7 +208,8 @@ def child_main(payload_path: str) -> None:
     restored = UsageScope(**raw_scope) if raw_scope is not None else None
     scope = usage_scope(restored) if restored is not None else contextlib.nullcontext()
     rank = owner_action_calls() if awaited else contextlib.nullcontext()
-    with scope, rank, capture_attempt_ids() as attempts:
+    dispatch = execution_deadline_scope(deadline) if deadline is not None else contextlib.nullcontext()
+    with scope, rank, dispatch, capture_attempt_ids() as attempts:
         try:
             envelope["text"], envelope["usage"] = LLMClient().vision_query(**kwargs)
         except BaseException as exc:
@@ -302,17 +304,68 @@ def _decode_terminal(value: dict, receipt_id: str) -> tuple[str, dict]:
     raise error
 
 
-def run_vision_child(*, child_timeout: Optional[float], subscription: bool, **kwargs: Any) -> tuple[str, dict]:
+def _ensure_engine(model: str, use_local: bool, *, deadline: Optional[float], check: Any) -> None:
+    """The engine a gated worker's vision child reaches: its remote engine's tunnel, else the owned engine; what is
+    missing, that worker's server starts (``worker_starts``)."""
+    from ouroboros import remote_engines
+    from ouroboros.claudexor_daemon import get_owned_daemon
+    from ouroboros.provider_models import claudexor_engine
+
+    if engine := claudexor_engine(model, use_local=use_local):
+        remote_engines.tunnel(engine, deadline=deadline, control=check)
+    else:
+        get_owned_daemon().ensure_running(deadline=deadline, startup_control=check)
+
+
+def run_vision_child(*, child_timeout: Optional[float], subscription: bool,
+                     operation_deadline: Optional[float] = None, **kwargs: Any) -> tuple[str, dict]:
     """Run exactly one killable child; every retry remains the parent's decision. ``None`` (a
     subscription call no task clock bounds) waits without a timeout: Stop reaches it through the
     control watcher below, Panic through the tracked process tree."""
     from ouroboros.model_concurrency import owner_awaits
+    from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait
+    from ouroboros.owner_pause import OwnerPauseRefused
+    from ouroboros.store import StoreBusy
     from ouroboros.tools.shell import _tracked_subprocess_run
+    from ouroboros.worker_starts import ATTACH_ONLY_ENV, engine_attach_only, server_starts
 
     poll = kwargs.pop("model_poll_control", None)
     # A callback is process-local; the child's own observer writes typed IPC.
     kwargs.pop("model_operation_observer", None)
     role = str(kwargs.get("model_role") or "vision")
+    gated = subscription and server_starts()
+
+    def check():
+        # Before dispatch, Pause applies too. The result watcher still lets sent work settle on Pause.
+        owner = current_model_wait()
+        try:
+            reason = (poll() if poll is not None else None) or (owner.pre_dispatch_pause() if owner else None)
+        except StoreBusy as exc:
+            raise ModelWaitInterrupted("owner_pause_authority_unreadable", role=role, cause=exc) from exc
+        if reason:
+            raise ModelWaitInterrupted(reason, role=role)
+
+    def remaining():
+        check()
+        left = None if operation_deadline is None else operation_deadline - time.monotonic()
+        if left is not None and left <= 0:
+            raise TimeoutError("VLM task execution window exhausted before child dispatch")
+        return left
+
+    if gated:
+        remaining()
+    env = config.runtime_environ()
+    if gated:  # Prepare in the worker; its child (including an attach-only caller's child) only attaches.
+        if not engine_attach_only():
+            remaining()
+            try:
+                _ensure_engine(str(kwargs.get("model") or ""), bool(kwargs.get("use_local")),
+                               deadline=operation_deadline, check=check)
+            except OwnerPauseRefused as exc:
+                raise ModelWaitInterrupted("owner_pause" if exc.held else str(exc), role=role, cause=exc) from exc
+        env[ATTACH_ONLY_ENV] = "1"
+        if operation_deadline is not None:
+            kwargs["_operation_deadline"] = operation_deadline
     receipt_id = new_call_id("vision_child")
     # The child holds none of this context: its model call queues on a local engine with this call's rank.
     payload = {**kwargs, "_receipt_id": receipt_id, "_subscription": subscription, "_owner_awaits": owner_awaits()}
@@ -344,9 +397,11 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool, **kw
         try:
             executable = sys.executable or os.environ.get("OUROBOROS_AGENT_PYTHON") or "python3"
             script = "from ouroboros.tools.vision_process import child_main; import sys; child_main(sys.argv[1])"
+            if gated and (left := remaining()) is not None:
+                child_timeout = left + config.NESTED_SETTLEMENT_MARGIN_SEC  # preparation spent part of the window
             result = _tracked_subprocess_run([executable, "-c", script, str(payload_path)],
                                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                             text=True, timeout=child_timeout, env=config.runtime_environ())
+                                             text=True, timeout=child_timeout, env=env)
             try:
                 lines = [line for line in str(result.stdout or "").splitlines() if line.strip()]
                 value = json.loads(lines[-1]) if lines else None
@@ -369,6 +424,10 @@ def run_vision_child(*, child_timeout: Optional[float], subscription: bool, **kw
             if subscription:
                 raise _unknown(receipt_id, receipt_path, role, "VLM child exceeded its task execution window") from None
             raise TimeoutError(f"VLM query child did not settle within {child_timeout:g}s") from exc
+        except OwnerPauseRefused as exc:
+            if not gated:
+                raise
+            raise ModelWaitInterrupted("owner_pause" if exc.held else str(exc), role=role, cause=exc) from exc
         finally:
             stopped.set()
             if watcher is not None:

@@ -330,11 +330,11 @@ def _stop_owned_work(ctx: Any) -> list:
     retained, and the next generation's startup custody sweep reconciles the
     remainder. Its caller paused admission before that door
     (``pause_admission``), so no launch is left between its marks and its worker.
-    First prepare the retained-return transaction: native saved work returns only
-    after its fresh acknowledgment, while prior holds stay. Record cancel intents for owned
-    live ids outside that return set and the saved pauses, then ``kill_workers`` with ``retain_saved_work``,
-    ``preserve_pending``, preserved owner waits and ``reconcile_delegate_custody=False``. Tasks actually
-    settled record the typed ``owner_restart`` cause (an earlier Stop keeps its own). External
+    First prepare the retained-return transaction: native saved work returns only after its fresh acknowledgment,
+    while prior holds stay. Record cancel intents for owned live ids outside that return set, the saved pauses and
+    zero-dispatch pauses (``zero_dispatch_ids``: queued or still held for the restore), then ``kill_workers`` with
+    ``retain_saved_work``, ``preserve_pending``, preserved owner waits and ``reconcile_delegate_custody=False``.
+    Tasks actually settled record the typed ``owner_restart`` cause (an earlier Stop keeps its own). External
     runs gain no adoption authority from native continuation: every kept task's (returned, or a saved
     pause such as a sleep) own delegated runs end with the abrupt-loss verdict (``end_task_runs``), the
     stopped tasks' through the public owner-gone seam, both over the attach-only
@@ -353,8 +353,9 @@ def _stop_owned_work(ctx: Any) -> list:
     from ouroboros.cancel_intents import request_cancel
     from ouroboros.claudexor_daemon import read_owned_gateway
     from ouroboros.delegate_custody import reconcile_orphaned_runs
-    from ouroboros.owned_shutdown import begin_owned_stop
+    from ouroboros.owned_shutdown import begin_owned_stop, stop_owned_work
     from supervisor.restart_retention import census_without_saved_pauses
+    from supervisor.worker_health import zero_dispatch_ids
 
     _OWNER_STOP_BEGAN.set()  # owner Rollback/Apply Update also restart as the owner, but never get here
     begin_owned_stop(DATA_DIR, cause="owner_restart")  # the grace starts here; cause and every pending stop are recorded before its waits
@@ -363,7 +364,8 @@ def _stop_owned_work(ctx: Any) -> list:
     _LAST_RETURNING.update(returning)
     # owner 2026-10-08 (quiz d2f7532b): this Restart returns saved work instead of stopping it
     census = _owned_live_task_ids(ctx, saved_pauses=True)  # the kept saved pauses too: their runs end below
-    stopped = [task_id for task_id in census_without_saved_pauses(census, DATA_DIR) if task_id not in returning]
+    kept = {*returning, *zero_dispatch_ids(ctx.RUNNING, getattr(ctx, "PENDING", []))}
+    stopped = [task_id for task_id in census_without_saved_pauses(census, DATA_DIR) if task_id not in kept]
     for task_id in stopped:
         try:
             request_cancel(DATA_DIR, task_id, reason="Owner restart", source="owner_restart",
@@ -394,8 +396,6 @@ def _stop_owned_work(ctx: Any) -> list:
     except Exception:
         log.warning("Owner restart: delegated-run cancellation did not complete; custody retained",
                     exc_info=True)
-    from ouroboros.owned_shutdown import stop_owned_work
-
     stop_owned_work(DATA_DIR)  # unconfirmed records stay stamped for the next start; never a veto
     return stopped
 

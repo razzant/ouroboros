@@ -21,6 +21,7 @@ import logging
 import pathlib
 from typing import Any, Dict, List, Optional
 
+from ouroboros.task_carrier import INLINE_EXECUTORS
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -418,7 +419,7 @@ def _register_owed_terminal_delivery(
 
 def _settle_or_reopen_intent(
     q: Any, task_id: str, *, owed_ok: bool,
-    intent: Optional[Dict[str, Any]], outcome: str, detail: str,
+    intent: Optional[Dict[str, Any]], outcome: str, detail: str, detached: Optional[dict] = None,
 ) -> None:
     """GR4-1, the ONE registration-failure rule for every settle site: an
     answer that could not be durably owed leaves the intent OPEN — the fenced
@@ -428,6 +429,10 @@ def _settle_or_reopen_intent(
     publication themselves are never gated."""
     from supervisor.task_lifecycle import _release_intent_claim, _settle_intent
 
+    if outcome == "already_settled" and detached is not None:
+        from supervisor.worker_health import offer_detached_terminal
+
+        offer_detached_terminal(q.RUNNING, task_id, detail, expected_row=detached)
     if not owed_ok and intent and intent.get("request_id"):
         _release_intent_claim(
             q, task_id,
@@ -790,29 +795,39 @@ def _finish_captured_chat_turn(
 
 def finish_in_process_turn(q: Any, task_id: str, turn: Optional[Dict[str, Any]], row: Dict[str, Any], *,
                            intent: Optional[Dict[str, Any]] = None, deliver: bool = True,
-                           runner_owned: bool = False) -> Optional[str]:
-    """Custody of a task no queue map holds but this process runs, else ``None``: a direct chat turn or its
-    billing synthesis takes ``_finish_captured_chat_turn``. An inline Presence turn the census witnesses or
-    cannot rule out (``presence_execution_witness``) reads this open intent and its runner writes the terminal
-    (#2012); custody never writes that row: it releases the claim (an unreadable census recorded as unknown)
-    and settles the intent once the row settles (``cancelled`` only for this request); an absent turn: None.
-    A pooled author whose Stop custody left to its runner (``runner_owned``, ``runner_takes_stop``) is held the
-    same way, and while its row is unsettled it never reaches the miss lane, whose cancelled write would land
-    beside a worker that may still run: the next pass reads it again (#2566)."""
+                           runner_owned: bool = False, detached: Optional[dict] = None) -> Optional[str]:
+    """Settle a co-operative Stop or defer the same intent; None leaves custody to the captured-row lanes.
+    A direct chat's actor and paid synthesis have their own stop seam. A Presence author reads its intent
+    itself (#2012, #2566), even when a pool carries it. A returned inline row can take the miss lane only with
+    the capture's detached witness, which keeps terminal publication and its retry on that exact handoff."""
     from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
     from ouroboros.presence_runner import presence_execution_witness
+    from supervisor.active_activity import get_direct_activity_registry
     from supervisor.queue_transitions import settled_status_of
     from supervisor.task_lifecycle import SETTLED_ALREADY, _release_intent_claim, _settle_intent
-    from supervisor import workers
-    if turn is not None or workers.get_direct_chat_agent(task_id) is not None or post_task_synthesis_in_flight(q.DRIVE_ROOT, task_id):
-        return _finish_captured_chat_turn(q, task_id, turn, intent=intent, deliver=deliver)
+
+    with q._queue_lock:
+        meta = q.RUNNING.get(task_id)
+        if _inline_presence_handoff(meta):
+            if meta is detached:
+                return None  # the same capture owns the returned row, not an unstamped chat terminal
+        else:
+            meta = None
+    if meta is not None:
+        _release_intent_claim(q, task_id, intent=intent, error="inline Presence handoff awaits its return or recapture")
+        return CANCEL_FAILED
+    activity = get_direct_activity_registry().get(task_id)
+    presence_activity = activity is not None and activity.kind == "presence"
     carried = isinstance(owner := (row or {}).get("execution_owner"), dict) and owner.get("kind") == "presence"
-    if not (carried or runner_owned):
+    if not (carried or runner_owned or presence_activity):
+        if (turn is not None or (activity is not None and activity.actor is not None)
+                or post_task_synthesis_in_flight(q.DRIVE_ROOT, task_id)):
+            return _finish_captured_chat_turn(q, task_id, turn, intent=intent, deliver=deliver)
         return None
-    live = presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT))
+    live = True if presence_activity else presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT))
     current = _load_result_row(q, task_id) or row  # read after the witness: an end in between is settled
     if not (settled := settled_status_of(current)):
-        if live is False and carried:
+        if live is False and carried and not runner_owned:
             return None
         # The Stop stays pending, recorded as what it is.
         if live is None:
@@ -829,6 +844,11 @@ def finish_in_process_turn(q: Any, task_id: str, turn: Optional[Dict[str, Any]],
     return CANCEL_CANCELLED if stopped else CANCEL_ALREADY_SETTLED
 
 
+def _inline_presence_handoff(meta: Any) -> bool:
+    return bool(meta and meta.get("executor") in INLINE_EXECUTORS and meta.get("phase_generation")
+                and (meta.get("task") or {}).get("_presence_turn"))
+
+
 def runner_takes_stop(q: Any, task_id: str, row: Any) -> bool:
     """A live Presence turn's Stop is its runner's wherever it runs (#2012), the conversation lane's carrier
     included, and so is a moved text turn's author a pool worker continues (#2566: a Resume or a restart's return
@@ -843,8 +863,16 @@ def runner_takes_stop(q: Any, task_id: str, row: Any) -> bool:
     owner = row.get("execution_owner") if isinstance(row, dict) else None
     carried_saved = (isinstance(owner, dict) and owner.get("kind") == "pooled" and not settled_status_of(row)
                      and moved_text_turn(q.DRIVE_ROOT, task_id, row.get("metadata")))
-    return ((live_presence_row(row) or carried_saved)
-            and presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT)) is True)
+    if not ((isinstance(owner, dict) and owner.get("kind") == "presence") or carried_saved):
+        return False
+    if presence_execution_witness(task_id, drive_root=pathlib.Path(q.DRIVE_ROOT)) is not True:
+        return False
+    if live_presence_row(row) or carried_saved:
+        return True
+    # A saved pause is not a queue handoff. While the same inline author still holds RUNNING,
+    # its Stop lets the hold unwind, without a join on a stack waiting for that Stop.
+    with q._queue_lock:
+        return _inline_presence_handoff(q.RUNNING.get(task_id))
 
 
 def live_presence_row(row: Any) -> bool:
@@ -859,7 +887,7 @@ def live_presence_row(row: Any) -> bool:
 
 
 def _finalize_cancel_intent_on_miss(
-    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None,
+    q: Any, task_id: str, *, intent: Optional[Dict[str, Any]] = None, detached: Optional[dict] = None,
 ) -> str:
     """Neither queued nor running: settle an open cancel intent (or a legacy
     ``cancel_requested`` latch file) as cancelled with reconstructed cost.
@@ -867,9 +895,9 @@ def _finalize_cancel_intent_on_miss(
     Three things this lane must NOT do. It must not invent a task: an intent for
     an id that has no durable result at all names a task that never existed, and
     fabricating a ``cancelled`` row with $0 for it would put a phantom task in the
-    ledger — it settles as ``not_found`` instead. It must not take a row whose
-    execution owner is a live Presence turn (no supervisor map knows it): that
-    settles ``not_found`` too, the row untouched. And it must not bury a child
+    ledger — it settles as ``not_found`` instead. It must not take a Presence
+    runner's row without the exact inline return: outside the queue that is
+    ``not_found``; a changed handoff keeps Stop open. And it must not bury a child
     that finished: when the row names a child drive, the child's own result is
     copied back BEFORE the cancelled write, so a crash of the split-drive
     copy-back window cannot cost a completed answer. Nor does a direct restore fence
@@ -884,6 +912,7 @@ def _finalize_cancel_intent_on_miss(
         _release_intent_claim,
         _settle_intent,
     )
+    from supervisor.worker_health import returned_inline_slot
 
     from ouroboros.task_results import (
         STATUS_CANCEL_REQUESTED, STATUS_CANCELLED, load_task_result,
@@ -905,14 +934,24 @@ def _finalize_cancel_intent_on_miss(
             _settle_intent(q, task_id, outcome="not_found",
                            detail="no durable task result for this id", intent=intent)
             return CANCEL_NOT_FOUND
+        returned_owner, returned_phase = None, None
         if live_presence_row(existing):
-            # A live Presence turn runs on its own thread outside every supervisor
-            # map: nothing here can capture it, and a cancelled write would only
-            # strand a turn that keeps spending. The row stays its runner's and
-            # the Stop answers "not active", as it did before intent-first minting.
-            _settle_intent(q, task_id, outcome="not_found",
-                           detail="execution owned by a live Presence turn", intent=intent)
-            return CANCEL_NOT_FOUND
+            # A pre-start Pause has not yet changed the durable runner's row. Its author's own return,
+            # not a detached word or the absence of a live actor, can bring it through this door.
+            with q._queue_lock:
+                meta = q.RUNNING.get(task_id)
+                inline = _inline_presence_handoff(detached) or _inline_presence_handoff(meta)
+                owner = existing["execution_owner"]
+                if (inline and meta is not None and meta is detached and returned_inline_slot(meta, task_id) is not None
+                        and owner.get("executor") == meta.get("executor") and owner == meta["task"].get("_execution_owner")):
+                    returned_owner, returned_phase = owner, meta["phase_generation"]
+            if not inline:
+                _settle_intent(q, task_id, outcome="not_found",
+                               detail="execution owned by a live Presence turn", intent=intent)
+                return CANCEL_NOT_FOUND
+            if returned_owner is None:
+                _release_intent_claim(q, task_id, error="inline Presence handoff changed or has not returned", intent=intent)
+                return CANCEL_FAILED
         # A concurrent custody attempt may have captured this task between our
         # own capture miss and here (the pending double-settle probe). If the
         # live claim is no longer ours, it owns the settle — refuse and let it,
@@ -969,13 +1008,14 @@ def _finalize_cancel_intent_on_miss(
                 unreconciled_runs=unreconciled,
             )
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=settled)
+                                     outcome=SETTLED_ALREADY, detail=settled, detached=detached)
             return CANCEL_ALREADY_SETTLED
         existing = load_task_result(q.DRIVE_ROOT, task_id) or existing
         cost_fields = _reconstructed_cost_fields(q, task_id, existing)
         from ouroboros.store import StoreBusy, acquisition_budget
         from ouroboros.working_checkpoint import adopt_registered_answer, registered_answer
         from supervisor.task_reaper import _deferred_reap_jobs
+        from supervisor.worker_health import offer_detached_terminal, retain_committed_inline_stop
         registry_root = pathlib.Path(existing.get("budget_drive_root") or q.DRIVE_ROOT)
         # A direct restore fence keeps a positively held answer, like dead-worker recovery.
         # Other cancel paths (including pooled restore) keep their existing outcome.
@@ -984,12 +1024,24 @@ def _finalize_cancel_intent_on_miss(
                  and bool(shutdown_cancel_text(active))
                  and registered_answer(registry_root, task_id).get("basis") in {"owed", "exhausted", "delivered"})
         adopted: Optional[Dict[str, Any]] = None
+        held_terminal = False
+
+        def same_returned_owner(current, fields):
+            if current.get("execution_owner") != returned_owner:
+                raise ValueError("inline Presence result no longer belongs to its returned handoff")
+            return fields
+
         # Under Q the health tick hands a retained reap back to its reaper wholly before or after
         # this write: an idle one replays over it; one out for its replay keeps the slot and the write.
         try:
             with acquisition_budget(0), q._queue_lock:
                 retained = [job for job in _deferred_reap_jobs if str(job.get("task_id") or "") == task_id]
                 replaying = any(job.get("_replaying") for job in retained)
+                if detached is not None and q.RUNNING.get(task_id) is not detached:
+                    replaying = True  # the Pause/terminal moved that row; the next custody pass captures its owner
+                if returned_owner is not None and (detached.get("phase_generation") != returned_phase
+                        or returned_inline_slot(detached, task_id) is None):
+                    replaying = True
                 if not replaying and adopt:
                     adopted = adopt_registered_answer(q.DRIVE_ROOT, existing, task_id, cause="app_stop",
                                                       attempt=int(existing.get("task_attempt") or 0),
@@ -997,6 +1049,7 @@ def _finalize_cancel_intent_on_miss(
                 if not replaying and not adopted:
                     stored = write_task_result(
                         q.DRIVE_ROOT, task_id, STATUS_CANCELLED,
+                        _field_projector=same_returned_owner if returned_owner is not None else None,
                         **_cancel_result_fields(
                             existing, existing=existing, **cost_fields,
                             **_intent_outcome_fields(active),
@@ -1006,6 +1059,11 @@ def _finalize_cancel_intent_on_miss(
                             result=_miss_lane_cancel_text(active),
                         ),
                     )
+                    if (detached is not None and (stored or {}).get("status") == STATUS_CANCELLED
+                            and ((stored or {}).get("cancel_origin") or {}).get("request_id") == active.get("request_id")):
+                        held_terminal = retain_committed_inline_stop(detached, task_id)
+                        if not held_terminal:
+                            q.RUNNING.pop(task_id)  # the committed Stop owns the ordinary task_done
         except StoreBusy:  # Q never waits on the store: the open intent returns to the watchdog
             _release_intent_claim(q, task_id, error="result store contended under the queue lock", intent=intent)
             return CANCEL_FAILED
@@ -1030,7 +1088,7 @@ def _finalize_cancel_intent_on_miss(
             owed_ok = _deliver_on_miss(q, task_id, stored or existing, stored_status,
                                        unreconciled_runs=unreconciled)
             _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
-                                     outcome=SETTLED_ALREADY, detail=stored_status)
+                                     outcome=SETTLED_ALREADY, detail=stored_status, detached=detached)
             return CANCEL_ALREADY_SETTLED
         # GR2-4 ordering: the delivery seam registers the answer as OWED before
         # the intent settles — a crash between the two replays instead of losing
@@ -1039,10 +1097,13 @@ def _finalize_cancel_intent_on_miss(
         # terminal truth is on disk.
         owed_ok = _deliver_on_miss(q, task_id, stored or existing, STATUS_CANCELLED,
                                    unreconciled_runs=unreconciled)
+        if held_terminal:
+            offer_detached_terminal(q.RUNNING, task_id, stored_status, expected_row=detached,
+                                    frame=q._cancel_task_done_frame(existing, task_id, cost_fields=cost_fields))
         _settle_or_reopen_intent(q, task_id, owed_ok=owed_ok, intent=intent,
                                  outcome="cancelled", detail="finalized on miss")
         # A reap the reaper retains (its slot, its replay) publishes this terminal once, on that replay.
-        if not retained:
+        if not retained and not held_terminal:
             q._emit_cancel_task_done(existing, task_id, cost_fields=cost_fields)
         q.persist_queue_snapshot(reason="cancel_finalize")
         return CANCEL_CANCELLED

@@ -240,15 +240,28 @@ def _adopt_published_extensions(pool_drive_root: str) -> None:
         log.debug("extension generation adoption failed", exc_info=True)
 
 
+_JOB_REFUSED: list = []  # a gated worker's Job refused while it waited at its gate: later spawns refuse at once
+
+
+def job_refused() -> str:
+    """Why this server's Windows worker Job was refused (``_JOB_REFUSED``), until a Restart; empty when it was not."""
+    return _JOB_REFUSED[0] if _JOB_REFUSED else ""
+
+
 def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload_base=""):
-    """Bind a private emergency channel to this exact worker before it starts (``preload_base``: ``worker_main``)."""
+    """Bind a private emergency channel to this exact worker before it starts (``preload_base``: ``worker_main``). A
+    Windows spawn child runs nothing until its own Job holds it (``worker_starts.worker_entry``, ``WorkerJob``)."""
     import socket
     import weakref
     from functools import partial
+    from multiprocessing.context import SpawnContext
+
+    from ouroboros.platform_layer import IS_WINDOWS
 
     parent, child = socket.socketpair()
+    proc = starts = starts_child = None
+    gated = IS_WINDOWS and isinstance(ctx, SpawnContext)
     try:
-        parent.setblocking(False)
         # The transport policy is the spawner's explicit fact, stated to EVERY child: a forked child
         # avoids OS proxy lookup (the fork-safety rule); a spawned or forkserver child keeps the
         # server's own policy, so a carried conversation reaches the model as the server would. An
@@ -259,15 +272,55 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         # Only a child of the start an assisted update owns is told its base; every other starts exactly as before.
-        proc = (ctx.Process(target=worker_main, args=args, kwargs={"preload_base": preload_base}) if preload_base
+        if gated and _JOB_REFUSED:  # one refusal, not a child per health tick
+            raise OSError(f"this server's Windows worker Job was refused: {_JOB_REFUSED[0]}")
+        options = {"preload_base": preload_base} if preload_base else {}
+        if gated:  # its private start pipe to this server (``worker_starts``), apart from the emergency socket
+            from ouroboros.worker_starts import serve, worker_entry
+
+            starts, starts_child = ctx.Pipe()
+        proc = (ctx.Process(target=worker_entry, args=(worker_main, child, starts_child, args, options)) if gated
+                else ctx.Process(target=worker_main, args=args, kwargs=options) if options
                 else ctx.Process(target=worker_main, args=args))
         proc.daemon = True
         proc.start()
+        if gated:
+            from ouroboros.platform_process_target import WorkerJob
+            from ouroboros.server_control import panic_termination_requested
+            try:
+                proc._ouroboros_worker_job = WorkerJob(proc.sentinel)
+            except OSError as exc:
+                if proc.is_alive():  # still at its gate: the Job was refused, not a child lost at birth
+                    _JOB_REFUSED[:] = [f"{type(exc).__name__}: {exc}"]
+                raise
+            if panic_termination_requested():  # latched before Panic reads its children and Jobs: these may be missed
+                raise OSError("Panic latched before this worker's gate opened: it is never released")
+            parent.sendall(proc.pid.to_bytes(4, "little"))
+            serve(proc, starts)  # what must outlive it, its server starts; that thread owns this end now
+            starts = None
+        parent.setblocking(False)
     except BaseException:
+        if gated and proc is not None and proc.pid is not None:
+            proc._ouroboros_gate_only = "_ouroboros_worker_job" not in vars(proc)  # in no Job: its own handle alone
+            try:  # its own Job when it has one (a failed request falls back to its own handle); never a PID
+                if (job := vars(proc).get("_ouroboros_worker_job")) is None or job.request():
+                    proc.kill()
+                proc.join(timeout=0.5)
+                if job is not None and not proc.is_alive():
+                    job.settle(0.25)
+            except OSError:
+                log.warning("Refused Windows worker %s exit unconfirmed", proc.pid, exc_info=True)
+            finally:  # still unconfirmed, it is carried by the stop and Update census, before the channel closes
+                from supervisor.worker_pool_lifecycle import carry_unconfirmed_start
+                carry_unconfirmed_start(proc, wid)
+        if starts is not None:
+            starts.close()
         parent.close()
         raise
     finally:
         child.close()
+        if starts_child is not None:
+            starts_child.close()
     proc._ouroboros_stop_socket = parent
     proc._ouroboros_stop_request = partial(request_worker_stop, weakref.proxy(proc))
     weakref.finalize(proc, parent.close)  # fallback for failed/abandoned pool installation
@@ -288,6 +341,8 @@ def request_worker_stop(proc):
     import threading
 
     native_kill = proc._popen.kill  # retain the owned native child even if the pool drops its Process
+    if (job := vars(proc).get("_ouroboros_worker_job")) is not None:  # a test double's attribute is no Job
+        job.panic_deferred = True  # the backstop asks this exact Job after the owners' window, never earlier
     backstop = getattr(proc, "_ouroboros_stop_backstop", None)
     native_request = getattr(proc, "_ouroboros_stop_native_request", None)
     if native_request is None:
@@ -296,6 +351,11 @@ def request_worker_stop(proc):
 
     def force_stop():
         try:
+            if job is not None:
+                if not (problem := job.panic_request()):
+                    native_request.update(requested=True, error="", scope="job")
+                    return
+                native_request["job_error"] = problem
             native_kill()  # same native operation as Process.kill; no join or application callback
             native_request.update(requested=True, error="")
         except Exception as exc:
@@ -328,8 +388,8 @@ def close_worker_stop_channel(proc):
     if channel is not None:
         channel.close()
     backstop = getattr(proc, "_ouroboros_stop_backstop", None)
-    if backstop is not None and proc.exitcode is not None:
-        backstop.cancel()
+    if backstop is not None and proc.exitcode is not None and vars(proc).get("_ouroboros_worker_job") is None:
+        backstop.cancel()  # (a Job's members may outlive its root: its stop stays owed)
         if backstop.ident is not None:
             backstop.join(timeout=1)
         proc._ouroboros_stop_backstop = None
@@ -618,7 +678,7 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     import queue as _queue
     from ouroboros.budget_pause import _HOLD_POLL_SEC
 
-    from ouroboros import custody_owed
+    from ouroboros import custody_owed, worker_starts
 
     # A fact owed later (a late tool or review callback on another thread) wakes this wait
     # through its own queue; the last spare worker gets no probe at all.
@@ -655,6 +715,7 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
             probe = None
             if extensions_owned:
                 _adopt_published_extensions(drive_root)
+            worker_starts.note_assignment(task)  # what its server's start channel names (a gated Windows worker)
             run_worker_task(agent, task, wid=wid, out_q=out_q, repo_dir=repo_dir, drive_root=drive_root)
         except Exception as _e:
             _log_worker_crash(wid, _drive, "handle_task", _e, _tb.format_exc())

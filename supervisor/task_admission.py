@@ -434,44 +434,28 @@ def _seed_unsent(task: dict, seed: dict, stored: Optional[dict]) -> dict:
 
 
 def prestart_returned_unsent(task: dict, stored: Optional[dict] = None) -> dict:
-    """The proof that a lane turn's first attempt came back before its body and never launched since (#2555).
+    """Proof of a pre-body return with no later handoff, never of "not put" (#2555, #5361).
 
-    The carrier's pre-body Pause event, checked by the supervisor's park, is the proof:
-    its scheduled result keeps that limit (``before_task_start``, attempt 1, no calls),
-    and a later quit hold or Resume record carries it by value (``PRESTART_PROOF``). A
-    body start records its attempt and every pooled launch of this scoped row commits its
-    dispatch mark before the put, so a result with neither proves none since. This is not
-    ``admitted_dispatch='none'``: the lane did put the turn on its carrier. ``{}`` when
-    unproven; an unreadable result raises and the caller keeps its hold. Restore,
-    hold revalidation and Resume read the same evidence; readability grants no Resume.
-    A turn a returning stop gave back before its first working save carries its own
-    proof on the row (``SEED_RETURN``, D5), valid until the attempt it gave back launches.
-    """
+    A checked Pause keeps that proof on its result (`PRESTART_PROOF` in later holds).
+    A marked Project needs the exact launch it returned; an unmarked direct turn still
+    needs absence of any launch or body-start evidence. A stop's seed return has its
+    own proof. Unreadable raises; proof never supplies the owner's Resume."""
     from ouroboros.project_admission import host_unscoped
+    from supervisor.budget_resume_unstarted import prestart_park_proof, project_prestart_phase
 
     if isinstance(task.get(SEED_RETURN), dict):  # D5: a turn given back before its first save; its own proof
         return _seed_unsent(task, task[SEED_RETURN], stored)
-    if (not task.get("_is_direct_chat") or not host_unscoped(task) or governing_continuation(task)
-            or type(task.get("_attempt")) is not int or task["_attempt"] != 1 or "admitted_dispatch" in task
-            or task.get("original_task_id") or task.get("timeout_retry_from")):
+    phase = project_prestart_phase(task)
+    if not phase and (not task.get("_is_direct_chat") or not host_unscoped(task) or governing_continuation(task)
+                      or type(task.get("_attempt")) is not int or task["_attempt"] != 1 or "admitted_dispatch" in task
+                      or task.get("original_task_id") or task.get("timeout_retry_from")):
         return {}
     if stored is None:
         from supervisor import queue
 
         stored = load_task_result(pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT),
                                   str(task.get("id") or ""), strict=True) or {}
-    if (stored.get("status") != STATUS_SCHEDULED or stored.get("started_at") or stored.get("task_attempt") is not None
-            or stored.get("admission_outcome") == "never_admitted"
-            or "admitted_dispatch" in stored or "admitted_dispatch_attempt" in stored):
-        return {}
-    limit = stored.get("resource_limit") if isinstance(stored.get("resource_limit"), dict) else {}
-    for proof in (limit, limit.get(PRESTART_PROOF)):
-        if (isinstance(proof, dict) and proof.get("before_task_start") is True and proof.get("cause") == "owner_pause"
-                and proof.get("task_attempt") == 1 and proof.get("replay_safe") is True
-                and proof.get("physical_calls") == 0):
-            return {key: proof[key] for key in ("before_task_start", "cause", "task_attempt", "replay_safe",
-                                                "physical_calls")}
-    return {}
+    return prestart_park_proof(task, stored, phase)
 
 
 # A host admission's own hold on its row while its receipt is undecided: published outside Q (a durable one), or read
@@ -549,6 +533,7 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
     if not task.get("project_id") and task.get("_project_scope_none") is not True and "_working_recovery" not in task:
         return None
     from supervisor import queue
+    from supervisor.budget_resume_unstarted import prestart_park_proof, project_prestart_phase
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
     from ouroboros.working_checkpoint import final_answer_registered
 
@@ -558,7 +543,8 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
     governing = governing_continuation(task)
     source = _working_source(task, queue.DRIVE_ROOT) if governing == "working" else None
     outbox, task_id = pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT), str(task.get("id") or "")
-    mark = uuid.uuid4().hex[:12]  # this commit's own: an earlier mark of the same attempt never verifies it
+    mark = uuid.uuid4().hex  # also the phase of the Project packet this commit authorizes
+    returned_phase = project_prestart_phase(task)
 
     def project(current, _incoming):
         if (current.get("status") in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
@@ -569,6 +555,7 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
         marked = current.get("admitted_dispatch_attempt")
         if (marked is not None and (type(marked) is not int or marked < 1 or marked > attempt)
                 or "admitted_dispatch_attempt" in current and marked is None
+                or returned_phase and not prestart_park_proof(task, current, returned_phase)
                 or governing == "owner_wait" and not _owner_wait_current(task, current)
                 or governing == "exact_pause" and not _exact_resume_granted(task, queue.DRIVE_ROOT, existing=current)
                 or source is not None and not _working_attempt_unstarted(task, current, source)

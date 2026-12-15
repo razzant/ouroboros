@@ -22,7 +22,7 @@ from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — plat
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade
     capture_process_stop_target, observe_child_exit, retained_child_group, job_members_running, release_job_members,
-)
+    job_process_counts)
 
 log = logging.getLogger(__name__)
 
@@ -1354,7 +1354,6 @@ def git_install_hint() -> str:
 # Windows Job Object helpers.
 
 if IS_WINDOWS:
-    import ctypes
     import ctypes.wintypes
 
     from ouroboros.platform_win32_abi import (  # noqa: F401 — preserve native symbol exports
@@ -1362,7 +1361,8 @@ if IS_WINDOWS:
         _JOB_OBJECT_LIMIT_BREAKAWAY_OK, _JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, _JOBOBJECTINFOCLASS_EXTENDED,
         _JOBOBJECTINFOCLASS_PROCESS_ID_LIST, _JOBOBJECT_BASIC_PROCESS_ID_LIST, _PROCESS_SET_QUOTA, _PROCESS_TERMINATE,
         _PROCESS_SUSPEND_RESUME, _CREATE_SUSPENDED, _JOBOBJECT_BASIC_LIMIT_INFORMATION, _IO_COUNTERS,
-        _ExtendedLimitInfo, _ntdll, restrict_to_owner, _advapi32, _iphlpapi, _ws2_32,
+        _ExtendedLimitInfo, _JobAccounting, _ProcessInformation, _StartupInfoEx, _ntdll,
+        restrict_to_owner, _advapi32, _iphlpapi, _ws2_32,
     )
 
 

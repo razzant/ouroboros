@@ -638,19 +638,21 @@ def reconcile_conversation_lane() -> None:
     outside Q. Nothing spawns in a marker window (the admission discloses the
     degraded executor there). A carrier that exhausted its readiness attempts is
     parked until Restart like a project slot, and no second carrier starts
-    beside it: an awaiting turn then takes the degraded executor too.
+    beside it, nor any once a Windows worker Job was refused (``job_refused``):
+    an awaiting turn then takes the degraded executor too.
     """
     from supervisor.worker_pool_lifecycle import (
         _spawn_worker_slot, pool_member_count, request_worker_quiescence, retire_quiescent_worker, worker_ready,
     )
+    from supervisor.worker_process import job_refused
 
     pool = _pool()
     with _queue_lock:
-        if not armed() or not pool_member_count(pool.WORKERS):
+        if not armed() or not (job_refused() or pool_member_count(pool.WORKERS)):
             return
     publish_awaiting_rows()
     with _queue_lock:
-        if not armed() or not pool_member_count(pool.WORKERS):
+        if not armed() or not (job_refused() or pool_member_count(pool.WORKERS)):
             return
         # A marker window forbids a spawn, never a waiting turn's carrier (a spare that finished booting)
         # or its degraded executor: the turns are looked at first, the window decides growth below.
@@ -658,8 +660,8 @@ def reconcile_conversation_lane() -> None:
         if pool.repo_writer_admission_closed():
             return
         carriers = lane_carriers()
-        if any(getattr(slot, "readiness_exhausted", False) for slot in carriers):
-            return
+        if job_refused() or any(getattr(slot, "readiness_exhausted", False) for slot in carriers):
+            return  # no carrier starts before a Restart: the degraded executor serves (``refused_carrier_reason``)
         idle = [w for w in carriers if w.busy_task_id is None and worker_ready(w) and not w.retiring]
         booting = [w for w in carriers if w.busy_task_id is None and w.booting and not w.retiring]
         # The reserved spare, plus one carrier per turn still waiting: admitted, or returned and dispatchable.

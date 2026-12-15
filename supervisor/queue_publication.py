@@ -91,8 +91,13 @@ _DISPATCH_NAME = "queue_dispatch.json"
 #: here later is watched by construction (RV_MAIN M6).
 _ROW_FACTS = ("attempt", "worker_id", "owner_wait", "started_at", "model_wait_quota_clock",
               "sleep_parked_at", "budget_paused_sec", "soft_sent")
+#: A held zero-dispatch park keeps only these facts (legacy ``held_park`` for owner Pause); boot never replays the word.
+_HELD_PARK_FACTS = ("before_task_start", "task_attempt", "replay_safe", "physical_calls", "execution_consumed_sec",
+                    "scope", "root_task_id", "reason", "cause", "auto_resume", "fence_id", "status", "resume_policy")
 #: Task facts a worker reports without a queue transition; every other task fact changes with a mark.
 _REPORTED_TASK_FACTS = ("model_waits", "focus")
+#: An ``ending`` row's task facts: a timeout's row its slot carries until its reaper proves the end (``_ending_rows``).
+_ENDING_FACTS = ("id", "root_task_id", "parent_task_id")
 
 # Captures take sequence numbers under Q. published_seq includes failed barriers: an older capture
 # must never resurrect their permissions. published and census describe successful writes only.
@@ -499,15 +504,21 @@ def _frozen(value: Any) -> Any:
 def _row_facts(meta: Dict[str, Any]) -> Dict[str, Any]:
     """The published facts of one RUNNING row besides its task, as the capture writes them.
 
-    A dated silence episode rides the row as a fact for its readers; ordinary progress
-    rotates nothing.
+    A dated silence episode rides the row as a fact for its readers, a held zero-dispatch pause as its facts for a
+    restore (``_HELD_PARK_FACTS``); ordinary progress rotates nothing.
     """
+    from supervisor.budget_resume_unstarted import bind_project_prestart
+    from supervisor.worker_health import HELD_WORDS, held_zero_dispatch_pause
+
     facts = {key: meta.get(key) for key in _ROW_FACTS}
     facts.update(started_at=float(meta.get("started_at") or 0.0),
                  budget_paused_sec=float(meta.get("budget_paused_sec") or 0.0), soft_sent=bool(meta.get("soft_sent")))
     silence = meta.get("silence_attention")
     if silence:
         facts["silence_attention"] = silence
+    if (limit := held_zero_dispatch_pause(meta)) is not None:
+        phase = meta[HELD_WORDS].words[0].get("phase_generation")  # only the validated head, never its raw payload
+        facts["held_park"] = bind_project_prestart(meta["task"], {key: limit.get(key) for key in _HELD_PARK_FACTS}, phase)
     return facts
 
 
@@ -526,7 +537,17 @@ def _census(pool: Optional[Dict[str, Any]] = None) -> str:
                 reported["model_waits"] = {wid: row for wid, row in waits.items()
                                            if isinstance(row, dict) and row.get("state") == "waiting"}
             rows.append((task_id, _row_facts(meta), reported))
-    return machine_json([rows, _pool_census(_pool_counts() if pool is None else pool)])
+    return machine_json([rows, _ending_rows(), _pool_census(_pool_counts() if pool is None else pool)])
+
+
+def _ending_rows() -> list:
+    """Under Q: the snapshot's ``ending`` lane (``worker_pool_lifecycle.ending_rows``), each row only its task's id
+    and tree (``_ENDING_FACTS``) for other processes' ownership twins (``task_status``). A physical fact without a
+    transition, so the census watches it; no restore, count or accepted-task reader reads it."""
+    from supervisor.worker_pool_lifecycle import ending_rows
+
+    return [{"id": str(task.get("id") or ""), "task": {key: task.get(key) for key in _ENDING_FACTS}}
+            for task in (row.get("task") for row in ending_rows()) if isinstance(task, dict)]
 
 
 def _custody_key() -> tuple:
@@ -553,8 +574,11 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
     census = _census(pool) if census is None else census
     _STATE["capture_seq"] += 1
     pending_items = list(_queue().PENDING)
-    running_items = [(task_id, meta if isinstance(meta, dict) else {}) for task_id, meta in _queue().RUNNING.items()]
-    acceptance_fences = [_frozen(row) for row in _queue().ACCEPTANCE_FENCES.values()]
+    running = _queue().RUNNING
+    running_items = [(task_id, meta if isinstance(meta, dict) else {}) for task_id, meta in running.items()]
+    from supervisor.worker_health import snapshot_acceptance_owner
+
+    acceptance_fences = [_frozen(snapshot_acceptance_owner(row, running)) for row in _queue().ACCEPTANCE_FENCES.values()]
     budget_root_fences = [_frozen(row) for row in _queue().BUDGET_ROOT_FENCES.values()]
     if _keeps_saved_queue(_queue().QUEUE_SNAPSHOT_PATH, pending_items, running_items,
                           acceptance_fences, budget_root_fences, receipts=True):
@@ -562,6 +586,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         _STATE["kept"] = _custody_key()
         return None
     from ouroboros.project_lease import without_folder_observations
+    from supervisor.budget_resume_unstarted import project_prestart_phase
     from supervisor.dispatch_choice import lane_waits
 
     waits = lane_waits() if waits is None else waits  # beside the row (who keeps its lane now), never in its task
@@ -584,6 +609,7 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
                              # In-process receipt metadata never changes the saved queue format.
                              **_saved_ticket(t, ticket),
                              **subagent_intent_fields(t), **carried_basis(t),
+                             **({"_phase_generation": phase} if (phase := project_prestart_phase(t)) else {}),
                              **{key: t[key] for key in ('admitted_dispatch', '_project_scope_none', '_working_recovery', '_seed_return',
                                                         # #939: the execution budget and its carried clock offset travel with the row.
                                                         'execution_timeout_sec', '_execution_consumed_sec', '_execution_handoff_sec',
@@ -610,7 +636,8 @@ def _capture(reason: str, *, census: Optional[str] = None, pool: Optional[Dict[s
         "reason": reason, "rollback_readable": reason in _EXPORT_REASONS or reason in _LATE_REASONS and (
             _STATE["process_export"] or reason in _ADMISSION_REASONS and bool(_queue().RETURNS_NAMED)),
         "forced": reason in _FORCED_REASONS,
-        "pending": pending_rows, "running": running_rows, "park_confirmations": park_confirmations,
+        "pending": pending_rows, "running": running_rows, "ending": _ending_rows(),
+        "park_confirmations": park_confirmations,
         "admission_holds": admission_holds, "park_activity": list(_STATE["park_activity"].values()),
         "acceptance_fences": acceptance_fences, "budget_root_fences": budget_root_fences,
         "pool": pool,
@@ -679,6 +706,7 @@ def _documents(capture: Dict[str, Any]) -> Tuple[Dict[str, Dict[str, Any]], Dict
         "acceptance_fences": capture["acceptance_fences"],
         "budget_root_fences": capture["budget_root_fences"],
         "pending": capture["pending"], "running": capture["running"],
+        **({"ending": capture["ending"]} if capture.get("ending") else {}),
         **({"park_activity": capture["park_activity"]} if capture.get("park_activity") else {}),
         "restart_intent": capture["restart_intent"], "restart_reply": capture["restart_reply"],
     }

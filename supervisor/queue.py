@@ -1123,6 +1123,7 @@ def _emit_cancel_task_done(
     *,
     cost_fields: Optional[Dict[str, Any]] = None,
     status: str = "cancelled",
+    parked: bool = False,
 ) -> None:
     """Emit a task_done event after a cancel so the UI live card resolves.
     Covers both the agent-tool path (_handle_cancel_task) and the HTTP path.
@@ -1135,30 +1136,37 @@ def _emit_cancel_task_done(
     cancel (Poltergeist A1.10, owner 10=B)."""
     try:
         from supervisor import workers
-        chat_id = int((task or {}).get("chat_id") or 0) if isinstance(task, dict) else 0
-        workers.get_event_q().put({
-                "type": "task_done",
-                "task_id": str(task_id),
-                # The tree identity survives even though the row already left
-                # PENDING/RUNNING: the fence-release seam resolves the root
-                # from the event when the queue no longer holds the task.
-                "root_task_id": str((task or {}).get("root_task_id") or "") if isinstance(task, dict) else "",
-                "task_type": str((task or {}).get("type") or ""),
-                "chat_id": chat_id,
-                "status": status,
-                "outcome_axes": terminal_outcome_axes(
-                    lifecycle=status, execution=status, reason_code=status,
-                    review_trigger="supervisor_terminal",
-                ),
-                **(cost_fields or {
-                    "cost_accounting_status": "unavailable", "cost_final": False,
-                    # ABI-3: honest name only — the retired alias is read-only.
-                    "accounted_upper_bound_usd": None,
-                }),
-                "metadata": (task or {}).get("metadata") if isinstance((task or {}).get("metadata"), dict) else {},
-        })
+        frame = _cancel_task_done_frame(task, task_id, status=status, cost_fields=cost_fields)
+        if parked and (task or {}).get("_presence_turn"):
+            from ouroboros.presence_carrier import PRESTART_PARK_ID
+
+            pause = task.get("_budget_pause") or {}
+            pause_id = (pause.get("checkpoint") or {}).get("pause_id")
+            # Publication can retire the live ticket before the carrier returns. Its queued park still names it.
+            if pause_id or pause.get("before_task_start") is True:
+                frame["_cancelled_presence_pause"] = pause_id or PRESTART_PARK_ID
+        workers.get_event_q().put(frame)
     except Exception:
         log.debug("Failed to emit task_done for cancelled task %s", task_id, exc_info=True)
+
+
+def _cancel_task_done_frame(task, task_id, *, status="cancelled", cost_fields=None):
+    """The same terminal projection when a detached carrier must keep it for exact delivery."""
+    task = task if isinstance(task, dict) else {}
+    return {
+        "type": "task_done",
+        "task_id": str(task_id),
+        # The fence-release seam still has the tree when the row already left the queue.
+        "root_task_id": str(task.get("root_task_id") or ""),
+        "task_type": str(task.get("type") or ""),
+        "chat_id": int(task.get("chat_id") or 0),
+        "status": status,
+        "outcome_axes": terminal_outcome_axes(lifecycle=status, execution=status, reason_code=status,
+                                               review_trigger="supervisor_terminal"),
+        **(cost_fields or {"cost_accounting_status": "unavailable", "cost_final": False,
+                           "accounted_upper_bound_usd": None}),
+        "metadata": task["metadata"] if isinstance(task.get("metadata"), dict) else {},
+    }
 
 
 # Cancellation custody and the terminal-cancel result-field builder live in

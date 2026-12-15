@@ -326,7 +326,7 @@ def _tracked_subprocess_run(cmd, **kwargs):
     kwargs.setdefault("stdin", subprocess.DEVNULL)
     kwargs.update(subprocess_new_group_kwargs())
     from ouroboros.process_scope import record_task_group, scoped_child_env, task_launch_target
-    from ouroboros.tool_custody import invocation_binding
+    from ouroboros.tool_custody import external_handoff, invocation_binding, start_unborn
 
     binding = invocation_binding()
     target = task_launch_target(binding)
@@ -336,11 +336,8 @@ def _tracked_subprocess_run(cmd, **kwargs):
         # (DEVELOPMENT "Process Custody Rule"); the command's own process group is
         # recorded below, which is what reaches a platform binary on macOS.
         kwargs["env"] = scoped_child_env(kwargs["env"] if kwargs.get("env") is not None else os.environ, target)
-    from ouroboros.tool_custody import external_handoff
     confirmed = external_handoff("shell_process")
-    proc = None
-    lease = None
-    original = cmd
+    proc, attempted, lease, original = None, False, None, cmd
 
     try:
         from ouroboros import command_memory
@@ -350,7 +347,8 @@ def _tracked_subprocess_run(cmd, **kwargs):
             lease = command_memory.begin(deadline)  # None: unsupported layout, the old path below; a refusal: before any argv
         if lease is not None:
             def spawn(gate_cmd, gate_env, pass_fds):
-                nonlocal proc
+                nonlocal proc, attempted
+                attempted = True
                 proc = contained_popen(subprocess.Popen, gate_cmd, **{**kwargs, "env": gate_env, "stdin": subprocess.PIPE,
                                                                      "pass_fds": pass_fds})
                 publish(proc)  # before the spawning owner can exit
@@ -366,6 +364,7 @@ def _tracked_subprocess_run(cmd, **kwargs):
             with tracked_start() as publish, operation_start():
                 if memory:  # the bound began at entry: the gate's preparation and the maintenance above used part of it
                     command_memory.check_deadline(deadline)
+                attempted = True
                 try:
                     proc = contained_popen(subprocess.Popen, cmd, **kwargs)
                 except (OSError, ValueError) as exc:
@@ -384,9 +383,9 @@ def _tracked_subprocess_run(cmd, **kwargs):
         if memory and timeout is not None:
             timeout = max(0.0, deadline - time.monotonic())  # the wait gets only what preparation and registration left
     except BaseException as exc:
-        if proc is None:
+        if proc is None and (not attempted or start_unborn(exc, subprocess.Popen)):  # a born child stays owed
             confirmed()
-        else:
+        elif proc is not None:
             retire_tracked(proc)
         if lease is not None:
             facts = lease.finish(proc.pid if proc is not None else 0)
@@ -427,16 +426,17 @@ def execute_local_gated(executor, cmd, cwd, deadline, *, env, target, drive_root
     memory support: the caller's old start runs."""
     from ouroboros import command_memory
     from ouroboros import workspace_executor as we
-    from ouroboros.tool_custody import external_handoff, invocation_binding
+    from ouroboros.tool_custody import external_handoff, invocation_binding, start_unborn
 
     if (lease := command_memory.begin(deadline)) is None:
         return None
-    proc = record_path = confirmed = None
+    proc, record_path, confirmed, attempted = None, None, None, False
     try:
         confirmed = external_handoff("workspace_process")
 
         def spawn(gate_cmd, gate_env, pass_fds):
-            nonlocal proc
+            nonlocal proc, attempted
+            attempted = True
             proc = subprocess.Popen(gate_cmd, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE,
                                     text=True, errors="replace", env=gate_env, pass_fds=pass_fds, **subprocess_new_group_kwargs())
             we._FOREGROUND[proc] = (None, executor.kind)  # named to Stop at once
@@ -451,7 +451,7 @@ def execute_local_gated(executor, cmd, cwd, deadline, *, env, target, drive_root
             deadline=deadline, stop=stop)
     except BaseException as exc:
         we._FOREGROUND.pop(proc, None)
-        if proc is None and confirmed is not None:
+        if proc is None and confirmed is not None and (not attempted or start_unborn(exc, subprocess.Popen)):
             confirmed()  # no process exists: the external-handoff duty is discharged here (an exited shim's was, in gated_start)
         facts = lease.finish(proc.pid if proc is not None else 0)
         if proc is not None:

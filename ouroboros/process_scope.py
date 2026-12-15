@@ -860,24 +860,24 @@ def end_held_processes(held: Iterable[Mapping[str, Any]], *, others: Iterable[Ma
     sends the held child's own group the native kill, once what the pass owes is durable (that kill
     breaks a chain like any signal), a graceful one signals nothing so a retry can find the whole tree. A leader gone before the stop leaves its chain broken: an orphan
     with no readable marker is beyond any retry, so the stop confirms what it still reaches and
-    ``residual`` names that gap. Windows: the native tree
-    kill, and only the leader's exit is confirmed (``unsupported``). Returns ``{key: {"facts",
-    "birth", "known"}}``: the facts a stop result carries, the leader's birth and the identities
-    the next attempt must check."""
+    ``residual`` names that gap. Windows: a kept launch's own Job (``stop_launch``), leader gone or not, else the
+    native tree kill confirming only the leader's exit (``unsupported``). Returns ``{key: {"facts", "birth",
+    "known"}}``: the facts a stop result carries, the leader's birth and the identities the next attempt must check."""
     held, others = list(held), list(others)
     answers: Dict[Any, Dict[str, Any]] = {}
     if _pl.IS_WINDOWS:
-        if others:
-            answers.update(end_owned_processes(others, spared=others_spared, graceful=graceful))
+        from ouroboros.platform_process_target import stop_held_child
+
+        answers.update(end_owned_processes(others, spared=others_spared, graceful=graceful) if others else {})
         for item in held:
-            proc = item["proc"]
-            if proc.poll() is None:
-                _pl.kill_process_tree(proc)
+            proc, ended = item["proc"], False
+            launch = "_ouroboros_launch_stop" in vars(proc)  # a kept launch: its own Job ends it, leader gone or not
             with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
+                ended = stop_held_child(proc, kill=_pl.kill_process_tree)
             answers[item["key"]] = {"birth": item.get("birth") or "", "known": [], "facts": {
-                "coverage": COVERAGE_UNSUPPORTED, "reach": ["native tree"], "exit_confirmed": proc.poll() is not None,
-                "residual": "the native tree kill ended it; a descendant that left that tree is not verified"}}
+                "coverage": COVERAGE_UNSUPPORTED, "reach": ["launch job" if launch else "native tree"],
+                "exit_confirmed": ended, "residual": "" if launch else
+                "the native tree kill ended it; a descendant that left that tree is not verified"}}
         return answers
     from ouroboros.process_custody import custody_lock_budget, spared_daemon_roots
 

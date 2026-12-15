@@ -34,6 +34,7 @@ from ouroboros.subagent_messages import subagent_message_meta  # noqa: F401
 from ouroboros.physical_attempt_context import attempt_view, fold_attempt
 from supervisor.cognitive_operations import EVENT_HANDLERS as _CEH, _handle_cognitive_operation  # noqa: F401
 from supervisor.task_model_wait import EVENT_HANDLERS as _MWH
+from supervisor.worker_health import HELD_WORD_TICKET, WordUnread, receive_held_word, retain_unread_inline_pause
 from supervisor.task_dispatch import (  # noqa: F401 -- facade name tests import
     build_scheduled_task_payload as _build_scheduled_task_payload,
 )
@@ -387,7 +388,13 @@ def handle_presence_turn_settled(evt: Dict[str, Any], ctx: Any) -> None:
     """A carrier's Presence turn ended: its Host waiter, row and slot are released (lazy, as above)."""
     from ouroboros.presence_carrier import handle_presence_turn_settled as handler
 
-    handler(evt, ctx)
+    # A cooperative return to Stop leaves no park to answer. The inline finally keeps the exact return
+    # on its RUNNING row or park ticket; a durable terminal supplies the other half.
+    if (evt.get("parked") and isinstance(error := evt.get("error"), dict)
+            and error.get("code") == "presence_turn_custody_unknown"):
+        return
+    handler(evt, ctx, queue_managed=True)
+
 
 def _handle_peer_link_wake(evt: Dict[str, Any], ctx: Any) -> None:
     """Wake the server after a worker enqueue, exchange, task control, or link/place edit."""
@@ -523,8 +530,16 @@ def dispatch_event(evt: Dict[str, Any], ctx: Any) -> None:
         return
 
     try:
-        handler(evt, ctx)
+        if HELD_WORD_TICKET in evt:
+            with receive_held_word(ctx, evt) as word:
+                if word is not None:
+                    handler(word, ctx)
+        else:
+            handler(evt, ctx)
     except Exception as e:
+        if (event_type == "budget_pause" and isinstance(e, WordUnread)
+                and retain_unread_inline_pause(ctx, evt, e.running)):
+            return  # the next health tick offers a ticket; this delivery owes no further work
         # Surface the failure with a full traceback. Previously this only wrote a
         # repr(e) to supervisor.jsonl, so a crashing handler (e.g. an ImportError
         # in a task_done/heartbeat handler) was invisible and left the UI stuck.

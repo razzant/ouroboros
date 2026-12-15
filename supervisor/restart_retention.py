@@ -1003,7 +1003,7 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
     A failed snapshot keeps the gate closed and the same successors for retry.
     """
     global _update_returns
-    from supervisor import queue
+    from supervisor import queue, worker_pool_lifecycle
     from supervisor.events_budget import HOLD_SAVED_WORK, budget_hold_fact, hold_budget_row
 
     batch = _update_returns
@@ -1033,7 +1033,7 @@ def recover_aborted_update(drive_root: Any, running: Dict[str, Any], pending: Li
         if int(meta.get("attempt") or (meta.get("task") or {}).get("_attempt") or 1) != captured["attempt"]:
             return False
         try:
-            if captured["proc"] is None or captured["proc"].is_alive():
+            if captured["proc"] is None or not worker_pool_lifecycle.worker_exited(captured["proc"]):  # its Job too
                 return False
         except Exception:
             return False

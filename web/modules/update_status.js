@@ -345,29 +345,29 @@ const REFUSALS = {
     replace_not_applied: 'Git refused the first checkout step.',
 };
 
-function attemptText(progress, recovery = false) {
+function attemptText(progress, outcome, { recovery, showFailureGuidance }) {
     const blockers = Array.isArray(progress.blockers) ? progress.blockers.map(String) : [];
     // Only the drain refusal names active writers, and it returns before any handoff or teardown.
     const busy = blockers.length > 0 && blockers.every((item) => item.startsWith('active:'));
     const parts = [];
-    if (progress.outcome === 'not_applied') {
+    if (outcome === 'not_applied') {
         parts.push(busy ? `Work was still finishing: ${blockers.map((item) => item.slice('active:'.length)).join(', ')}.`
-            : REFUSALS[progress.reason] || progress.error);
+            : REFUSALS[progress.reason] || (showFailureGuidance && progress.error));
         // Owner 4A: only when that attempt's own executor proved it reached no teardown.
         if (busy && progress.work_stop === 'none' && progress.concluded_by === 'executor') {
             parts.push('This attempt stopped no running work.');
         }
         if (busy) parts.push('Try again when it finishes.');
-    } else if (progress.outcome === 'unknown') {
+    } else if (outcome === 'unknown') {
         parts.push(UNKNOWN_REASONS[progress.reason]
             || 'No completion record arrived; the running version alone does not establish the outcome.');
-    } else if (progress.outcome === 'applied') {
+    } else if (outcome === 'applied') {
         parts.push('The restarted server confirmed this update.');
-    } else if (!recovery) {
+    } else if (!recovery && showFailureGuidance) {
         parts.push(progress.error);
     }
     if (progress.work_stop === 'invoked') parts.push('Running work may have been interrupted.');
-    if (progress.restart_required && progress.current_generation !== false) {
+    if (showFailureGuidance && progress.restart_required && progress.current_generation !== false) {
         parts.push('Ouroboros needs a restart before updates can continue.');
     }
     if (progress.keep_branch) parts.push(`Your local commits are kept on branch ${progress.keep_branch}.`);
@@ -397,9 +397,10 @@ function attemptDetails(progress, outcome) {
 /**
  * One reading of the retained attempt for the pill and the panel: the stage while it runs, then the
  * server's conclusion or its named uncertainty. `tx` is the same status read's `update_tx`. `null` when
- * there is no attempt to show.
+ * there is no attempt to show. A panel with specific recovery wording can omit generic failure guidance from
+ * its visible attempt text; Details always keep the original diagnostics.
  */
-export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true } = {}) {
+export function updateAttemptView(progress, tx = null, { showRecoveryInstruction = true, showFailureGuidance = true } = {}) {
     if (!progress || typeof progress !== 'object' || !progress.operation_id) return null;
     const key = attemptOutcome(progress);
     const base = {
@@ -422,7 +423,7 @@ export function updateAttemptView(progress, tx = null, { showRecoveryInstruction
         const retry = showRecoveryInstruction && unfinishedRecovery(progress, tx) ? RECOVERY_RETRY : '';
         return { ...base, terminal: true, tone: outcome.tone, pill: named.pill, headline: named.headline, says: 'outcome',
             restoreTarget: key === 'applied' ? String(progress.base_sha || '') : '',
-            text: [attemptText({ ...progress, outcome: key }, Boolean(recovery)), retry, retention].filter(Boolean).join(' ') };
+            text: [attemptText(progress, key, { recovery, showFailureGuidance }), retry, retention].filter(Boolean).join(' ') };
     }
     // Not concluded: this server's stage, a restart it needs, a reviewed resolution, or a later server's checks.
     const stage = String(progress.stage || '');

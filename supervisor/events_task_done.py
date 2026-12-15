@@ -55,6 +55,7 @@ def _events():
 
 
 log = logging.getLogger(__name__)
+_ANY_ROW = object()  # ``row`` unset: its caller read no RUNNING row, so the current one is released
 
 # A configured actor that finished without its physical leaf: the lifecycle is
 # `completed`, the execution axis is degraded. The axis is the SSOT
@@ -417,6 +418,66 @@ def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
         log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
 
 
+def _release_finished_row(evt: Dict[str, Any], ctx: Any, task_id: Any, *, row: Any, worker_id: Any,
+                          parent_id: str, tree_root: str) -> bool:
+    """Under Q only ``row`` (the entry check's; one another door moved, or a newer attempt, is that door's) leaves
+    RUNNING, giving its parent time and freeing its slot, and its fences clear. A carrier settling since, a held
+    word's ended again included, keeps it owed (``RELEASE_OWED``): a marker waits among its words until its end is
+    proven (``_handle_task_done``). False then."""
+    from ouroboros.presence_carrier import settle_ended_turn
+    from supervisor.queue import _queue_lock, clear_acceptance_fence_for_root
+    from supervisor.worker_health import RELEASE_OWED, held_word_carrier, hold_late_words
+
+    key = str(task_id or "")
+    if not key:
+        return True
+    with _queue_lock:
+        current = ctx.RUNNING.get(key)
+        if row is not _ANY_ROW and current is not row:
+            log.info("Task %s's row moved on before its release: the door that moved it releases it", key)
+            return True
+        owed = {"worker_id": worker_id, "parent_id": parent_id, "tree_root": tree_root}
+        ended_carrier = held_word_carrier(current, evt)
+        if hold_late_words(ctx, evt if ended_carrier is not None else {**evt, "task_id": key, RELEASE_OWED: owed},
+                           owed=owed):
+            return False
+        ctx.RUNNING.pop(key, None)
+        try:  # its own fence, in this Q hold: a turn its Host waiter resends after Q opens a fresh one
+            clear_acceptance_fence_for_root(key)
+        except Exception:
+            log.warning("Failed to clear terminal task acceptance fence for %s", key, exc_info=True)
+        parent_meta = ctx.RUNNING.get(parent_id)  # a real child's result gives its parent time to integrate
+        if isinstance(parent_meta, dict):
+            parent_meta["last_progress_at"] = _events().time.time()
+        slot = getattr(ctx, "WORKERS", {}).get(worker_id)  # `reaping`: mid-kill, its reaper or custody frees it
+        if (slot is not None and (ended_carrier is None or slot is ended_carrier)
+                and slot.busy_task_id == task_id and not getattr(slot, "reaping", False)):
+            slot.busy_task_id = None
+    if pause_id := evt.get("_cancelled_presence_pause"):
+        settle_ended_turn(key, pause_id=pause_id)
+    else:
+        settle_ended_turn(key)  # standalone waits for its original terminal or carrier frame
+    try:
+        from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree
+
+        clear_budget_root_fence_for_settled_tree({"id": key, "root_task_id": tree_root})
+    except Exception:
+        log.warning("Failed to release budget root fence for %s", key, exc_info=True)
+    if tree_root:
+        try:
+            from supervisor.continuation_admission import release_settled_continuations
+            from supervisor.owner_pause_control import mark_tree_changed, refresh_owner_pause_tree
+
+            # A member finishing while its tree paused may be the last one the owner's Pause or a held Continue
+            # waited for (the root's own terminal too); what it left running has no transition: the pass looks.
+            mark_tree_changed(tree_root)
+            refresh_owner_pause_tree(tree_root)
+            release_settled_continuations(tree_root)
+        except Exception:
+            log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
+    return True
+
+
 def _finish_task_done_dispatch(
     evt: Dict[str, Any],
     ctx: Any,
@@ -426,6 +487,7 @@ def _finish_task_done_dispatch(
     task: Dict[str, Any],
     final_task_result: Dict[str, Any],
     task_done_event: Dict[str, Any],
+    row: Any = _ANY_ROW,  # the RUNNING row (or None) its handler read under Q at entry: the only one it may release
 ) -> None:
     """Notify lineage, release queue state, and preserve terminal compatibility."""
 
@@ -613,68 +675,15 @@ def _finish_task_done_dispatch(
     drive_finished(ctx.DRIVE_ROOT, {**task, "id": task_id}, final_task_result)
     from ouroboros.model_wait import record_execution_close
     from ouroboros.task_status import SETTLED_STATUSES
-    from supervisor.queue import _queue_lock, clear_acceptance_fence_for_root
 
     if task_id and task_done_event.get("status") in SETTLED_STATUSES:  # #939: close its clock before the release
-        record_execution_close(ctx.DRIVE_ROOT, str(task_id), task, ctx.RUNNING.get(str(task_id)))
-    with _queue_lock:
-        if task_id:
-            ctx.RUNNING.pop(str(task_id), None)
-            # Real child results give the parent time to integrate. Reaper-delivered
-            # terminals may have no RUNNING row; the durable result retains the lineage.
-            parent_meta = ctx.RUNNING.get(str(
-                task.get("parent_task_id")
-                or final_task_result.get("parent_task_id") or ""
-            ))
-            if isinstance(parent_meta, dict):
-                parent_meta["last_progress_at"] = _events().time.time()
-        if worker_id in ctx.WORKERS and ctx.WORKERS[worker_id].busy_task_id == task_id:
-            # A `reaping` slot is OWNED — by the reaper or by an in-flight
-            # cancellation custody. Its owner confirms process death and then
-            # respawns or releases; freeing the slot from here would hand a
-            # mid-kill process back to assignment.
-            if not getattr(ctx.WORKERS[worker_id], "reaping", False):
-                ctx.WORKERS[worker_id].busy_task_id = None
-    if task_id:
-        from ouroboros.presence_carrier import settle_ended_turn
-
-        settle_ended_turn(str(task_id))  # the row is released: a Host waiter its carrier never settled settles now
-        try:
-            clear_acceptance_fence_for_root(str(task_id))
-        except Exception:
-            log.warning(
-                "Failed to clear terminal task acceptance fence for %s",
-                task_id,
-                exc_info=True,
-            )
-        tree_root = ""
-        try:
-            from supervisor.queue_transitions import clear_budget_root_fence_for_settled_tree
-
-            # Pending-cancel and reaper task_done arrive AFTER the row left
-            # PENDING/RUNNING, so `task` is {} here: the tree identity falls
-            # back to the event stamp, then the durable result.
-            tree_root = str(task.get("root_task_id") or task_done_event.get("root_task_id")
-                            or final_task_result.get("root_task_id") or "")
-            clear_budget_root_fence_for_settled_tree({"id": str(task_id or ""), "root_task_id": tree_root})
-        except Exception:
-            log.warning("Failed to release budget root fence for %s", task_id, exc_info=True)
-        if tree_root:
-            try:
-                from supervisor.owner_pause_control import mark_tree_changed, refresh_owner_pause_tree
-
-                # A member that finished while its tree was pausing may be the
-                # last one the owner's Pause was waiting for — or the last writer
-                # an owner's Continue of that tree was held behind. The root's own
-                # terminal counts too: its late phase ended, or the Pause ended it.
-                # What it left running has no transition of its own: the pass looks.
-                mark_tree_changed(tree_root)
-                refresh_owner_pause_tree(tree_root)
-                from supervisor.continuation_admission import release_settled_continuations
-
-                release_settled_continuations(tree_root)
-            except Exception:
-                log.warning("Owner pause/continue settlement check failed for %s", tree_root, exc_info=True)
+        record_execution_close(ctx.DRIVE_ROOT, str(task_id), task,
+                               ctx.RUNNING.get(str(task_id)) if row is _ANY_ROW else row)
+    # A pending-cancel or reaper task_done finds no row (`task` is {}): parent and tree come from event, then result.
+    _release_finished_row(evt, ctx, task_id, row=row, worker_id=worker_id,
+                          parent_id=str(task.get("parent_task_id") or final_task_result.get("parent_task_id") or ""),
+                          tree_root=str(task.get("root_task_id") or task_done_event.get("root_task_id")
+                                        or final_task_result.get("root_task_id") or ""))
     ctx.persist_queue_snapshot(reason="task_done")
     _push_terminal_log(ctx, task_done_event, final_task_result)
 
@@ -730,7 +739,7 @@ def _settle_unanswered_owner_mail(ctx: Any, task_id: Any, task: Dict[str, Any]) 
 
 
 def _resolve_lifecycle_fault(
-    evt: Dict[str, Any], ctx: Any, evt_status: str, *, detail: str = "",
+    evt: Dict[str, Any], ctx: Any, evt_status: str, *, detail: str = "", row: Any = _ANY_ROW,
 ) -> None:
     """Give a refused ``task_done`` an OWNER, or the worker slot wedges.
 
@@ -773,7 +782,7 @@ def _resolve_lifecycle_fault(
     task_row: Dict[str, Any] = {}
     try:
         running = getattr(ctx, "RUNNING", None)
-        meta = running.get(task_id) if isinstance(running, dict) else None
+        meta = (running.get(task_id) if isinstance(running, dict) else None) if row is _ANY_ROW else row
         if isinstance(meta, dict) and isinstance(meta.get("task"), dict):
             task_row = dict(meta["task"])
     except Exception:
@@ -914,11 +923,8 @@ def _resolve_lifecycle_fault(
             _events()._checkpoint_coop_roots_on_root_done(ctx, task_row, task_id)
     except Exception:
         log.debug("coop root-done checkpoint failed (lifecycle fault)", exc_info=True)
-    _events()._finish_task_done_dispatch(
-        evt, ctx,
-        task_id=task_id, worker_id=evt.get("worker_id"),
-        task=task_row, final_task_result=stored, task_done_event=task_done_event,
-    )
+    _events()._finish_task_done_dispatch(evt, ctx, task_id=task_id, worker_id=evt.get("worker_id"), task=task_row,
+                                         final_task_result=stored, task_done_event=task_done_event, row=row)
     try:
         if task_row and str(task_row.get("delegation_role") or "") == "subagent":
             _events()._maybe_checkpoint_coop_on_tree_quiescence(ctx, task_row, task_id)
@@ -926,7 +932,7 @@ def _resolve_lifecycle_fault(
         log.debug("coop quiescence checkpoint failed (lifecycle fault)", exc_info=True)
 
 
-def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> bool:
+def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any, *, row: Any = _ANY_ROW) -> bool:
     """AR2-3 / GR2-3 (§8-A1): validate ``task_done`` through the DURABLE result.
 
     UNCONDITIONAL for every task_done: the durable post-copy-back
@@ -945,6 +951,7 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
     try:
         if not task_id:
             return False
+        meta = (ctx.RUNNING.get(str(task_id), {}) if row is _ANY_ROW else row) or {}  # the row its entry check read
         evt_status = str(evt.get("status") or "").strip().lower()
         from ouroboros.task_results import STATUS_INTERRUPTED
         from ouroboros.task_status import SETTLED_STATUSES
@@ -960,11 +967,9 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
         except Exception:
             from supervisor.task_reaper import enqueue_terminal_file_recovery
 
-            meta = ctx.RUNNING.get(str(task_id), {})
             enqueue_terminal_file_recovery(ctx, evt, meta.get("task") or {})
             log.warning("task_done durable validation read failed for %s", task_id, exc_info=True)
             return True
-        meta = ctx.RUNNING.get(str(task_id), {})
         recovery = meta.get("_terminal_file_recovery") or {}
         invalid_source = bool(recovery.get("event_sent")) and recovery.get("terminal_source_present") is False
         if not invalid_source and (durable_status in SETTLED_STATUSES or durable_status == STATUS_INTERRUPTED):
@@ -994,7 +999,7 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
         except Exception:
             log.debug("task_done_invalid_status record failed", exc_info=True)
         _events()._resolve_lifecycle_fault(
-            evt, ctx, evt_status,
+            evt, ctx, evt_status, row=row,
             detail=(
                 "Worker published task_done without a settled execution source; "
                 "the supervisor terminalized it so the slot is not wedged."
@@ -1012,10 +1017,26 @@ def _task_done_durable_fault(evt: Dict[str, Any], ctx: Any, task_id: Any) -> boo
 
 
 def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
+    from supervisor.queue import _queue_lock
+    from supervisor.worker_health import RELEASE_OWED, held_word_carrier, hold_late_words
+
     task_id = evt.get("task_id")
+    with _queue_lock:  # a settling carrier's answer waits on its row for the door that proves that carrier's end
+        if evt.get("_cancelled_presence_pause") and str(task_id) in ctx.RUNNING:
+            return  # a terminal from a captured PENDING park does not own a RUNNING handoff
+        if hold_late_words(ctx, evt):
+            return
+        row = ctx.RUNNING.get(str(task_id)) if task_id else None  # the row this answer may release, and no other
+        ended_carrier = held_word_carrier(row, evt)
+    if owed := evt.get(RELEASE_OWED):  # its dispatch ran once; only the release it owed waited for its carrier's end
+        if ended_carrier is not None and _release_finished_row(evt, ctx, task_id, row=row, **owed):
+            ctx.persist_queue_snapshot(reason="task_done")
+            if isinstance(row.get("task"), dict) and str(row["task"].get("delegation_role") or "") == "subagent":
+                _events()._maybe_checkpoint_coop_on_tree_quiescence(ctx, row["task"], str(task_id))
+        return
     wid = evt.get("worker_id")
-    meta = ctx.RUNNING.get(str(task_id or ""), {}) if task_id else {}
-    task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else {}
+    meta = row if isinstance(row, dict) else {}
+    task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
     prepared_attempt = evt.get("_files_prepared_attempt")
     if prepared_attempt is not None and (
         type(prepared_attempt) is not int or prepared_attempt < 1
@@ -1058,7 +1079,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
                 )
             except Exception:
                 log.debug("task_done_invalid_status record failed", exc_info=True)
-            _events()._resolve_lifecycle_fault(evt, ctx, _evt_status)
+            _events()._resolve_lifecycle_fault(evt, ctx, _evt_status, row=row)
             return
     recovery = meta.get("_terminal_file_recovery") or {}
     from ouroboros.task_carrier import conversation_origin
@@ -1091,7 +1112,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
     if task_id:
         # Every real file operation has ended on its worker or reaper. The
         # internal stamp proves only that attempt; CURRENT disk is authority.
-        if _events()._task_done_durable_fault(evt, ctx, task_id):
+        if _events()._task_done_durable_fault(evt, ctx, task_id, row=row):
             return
         try:
             final_task_result = load_task_result(ctx.DRIVE_ROOT, str(task_id), strict=True) or {}
@@ -1204,17 +1225,17 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
             rounds=eff_rounds,
         )
 
-    _events()._finish_task_done_dispatch(
-        evt,
-        ctx,
-        task_id=task_id,
-        worker_id=wid,
-        task=task,
-        final_task_result=final_task_result,
-        task_done_event=task_done_event,
-    )
-    # v6.91 tree-quiescence coop checkpoint: MUST run after the dispatch
-    # bookkeeping above removed this terminal child from RUNNING, or the
-    # finishing child still counts live and "zero live members" is never true.
-    if task_id and str(task.get("delegation_role") or "") == "subagent":
-        _events()._maybe_checkpoint_coop_on_tree_quiescence(ctx, task, str(task_id))
+    _events()._finish_task_done_dispatch(evt, ctx, task_id=task_id, worker_id=wid, task=task,
+                                         final_task_result=final_task_result, task_done_event=task_done_event, row=row)
+    # Only after dispatch releases the child. A hard-timeout reaper released
+    # its detached slot before publishing; the event selects this path, but
+    # only its settled result can supply the missing child and tree identity.
+    checkpoint_task = task
+    if row is None and evt.get("_timeout_reap_finished") is True:
+        from ouroboros.task_status import SETTLED_STATUSES
+
+        if (known_result.get("status") in SETTLED_STATUSES
+                and known_result.get("parent_task_id") and known_result.get("root_task_id")):
+            checkpoint_task = known_result
+    if task_id and str(checkpoint_task.get("delegation_role") or "") == "subagent":
+        _events()._maybe_checkpoint_coop_on_tree_quiescence(ctx, checkpoint_task, str(task_id))

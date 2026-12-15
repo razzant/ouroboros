@@ -83,6 +83,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "reconstruct_task_cost", "send_with_budget",
         # Demand growth keeps the managed-update writer gate's residual-demand rule.
         "repo_writer_admission_closed",
+        # A failed start's gated children, carried for the stop and Update census (``carry_unconfirmed_start``).
+        "_UNCONFIRMED_EXITS",
     })),
     "supervisor/worker_promotion.py": ("supervisor/workers.py", "_pool", frozenset({
         "DRIVE_ROOT", "PENDING", "REPO_DIR", "RUNNING", "_announce_created_project",

@@ -225,7 +225,7 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     executor's record, which Panic and shutdown settle)."""
     from ouroboros.execution_domain import attached_launch
     from ouroboros.platform_layer import subprocess_new_group_kwargs
-    from ouroboros.tool_custody import external_handoff
+    from ouroboros.tool_custody import external_handoff, start_unborn
     from ouroboros.tools.shell_process import (
         _kill_process_group,
         communicate_or_stop,
@@ -246,14 +246,17 @@ def run_in_work(argv: Sequence[Any], *, cwd: Any = None, env: Optional[Dict[str,
     launch.adopt()
     confirmed = external_handoff("work_domain_process")
     source, owned = _stdin_source(stdin)
-    proc = None
+    proc, attempted = None, False
     try:
         with tracked_start() as publish:
+            attempted = True
             proc = contained_popen(subprocess.Popen, launch.argv, env=launch.env, stdin=source, stdout=stdout,
                                    stderr=stderr, **subprocess_new_group_kwargs())
             publish(proc)
-    except BaseException:
-        if proc is None:  # Popen returned nothing: positive proof that no CLI, so nothing in the container, ran
+    except BaseException as exc:
+        # Only a refusal before the Popen, or its own proof that no CLI was born, abandons: nothing in the container
+        # ran. A CLI its creation boundary says exists (``process_not_started`` False) stays owed and recorded.
+        if proc is None and (not attempted or start_unborn(exc, subprocess.Popen)):
             confirmed()
             launch.abandon()
         if owned is not None:

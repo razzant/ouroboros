@@ -91,6 +91,10 @@ def lane(tmp_path, monkeypatch):
 
         put_nowait = put
 
+        def delivery_outstanding(self, delivery_id):
+            """Carrier words, keyed (task, handoff), are in ``world.events`` once put; other sends stay unobserved."""
+            return False if isinstance(delivery_id, tuple) else None
+
     bus = Bus()
     monkeypatch.setattr(queue_observation, "_sleep", sleep)
     monkeypatch.setattr(_usage_wait, "time", SimpleNamespace(monotonic=lambda: world.clock[0]))
@@ -177,7 +181,8 @@ def lane(tmp_path, monkeypatch):
 
         meta = workers.RUNNING["S"]
         job = {"worker": spare, "worker_id": spare.wid, "task_id": "S", "task": meta["task"], "attempt": 1,
-               "meta": meta, "exitcode": exitcode, "drive_root": str(root), "skip_respawn": True}
+               "meta": meta, "phase_generation": meta["phase_generation"],  # the handoff that died
+               "exitcode": exitcode, "drive_root": str(root), "skip_respawn": True}
         alive, spare.busy_task_id = spare.proc.is_alive, "S"  # the dead carrier's slot still names its task
         spare.proc.is_alive, spare.proc.exitcode = (lambda: False), exitcode
         start = len(world.events)
@@ -932,9 +937,10 @@ def test_a_pause_after_prestart_storage_wait_parks_the_real_loop_and_its_resume_
     worker = lane.workers.WORKERS[0]
     worker.proc.is_alive = lambda: False
     monkeypatch.setattr(lane.workers, "send_with_budget", lambda *_a, **_k: None)
+    meta = lane.workers.RUNNING["S"]
     worker_health._recover_crashed_task_without_terminal({
         "worker": worker, "worker_id": 0, "task_id": "S", "task": first[0], "attempt": first[0]["_attempt"],
-        "meta": lane.workers.RUNNING["S"], "exitcode": 1, "drive_root": str(lane.root)}, queue)
+        "meta": meta, "phase_generation": meta["phase_generation"], "exitcode": 1, "drive_root": str(lane.root)}, queue)
     [again] = lane.workers.PENDING
     assert "S" not in lane.workers.RUNNING and "_budget_pause_resume" not in again
     assert again["_budget_pause"]["checkpoint"]["pause_id"] == pause["pause_id"]
