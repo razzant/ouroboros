@@ -93,7 +93,7 @@ def test_nonmount_legacy_archive_keeps_cross_filesystem_fallback(mounted_tree, m
 
 def test_existing_checkout_on_mount_is_kept(mounted_tree, monkeypatch):
     context, _ = mounted_tree
-    (context.repo_dir / ".git").mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=context.repo_dir, check=True)
     monkeypatch.setattr(launcher_bootstrap, "_repo_manifest_matches", lambda *args: True)
     monkeypatch.setattr(launcher_bootstrap, "_ensure_managed_remote", lambda *args: None)
     assert launcher_bootstrap.ensure_managed_repo(context) == "unchanged"

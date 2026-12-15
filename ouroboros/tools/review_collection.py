@@ -352,7 +352,8 @@ def _with_run_answers(ctx, attempt, record, result):
     from ouroboros.review_session_usage import with_open_gaps
     from ouroboros.tools.review_change import review_result
 
-    revised = retain_original_run_answers(ctx, attempt, record, result)
+    # A second write here could silently replace an unwritten answer with the earlier, pending record.
+    revised = None if result.get("durable") is False else retain_original_run_answers(ctx, attempt, record, result)
     if revised is not None:
         rendered = review_result(revised, reused=result.get("reused", True), cost=result.get("cost"))
         rendered["rows"] = with_open_gaps(rendered["rows"], result["rows"])  # what this read joined for an open seat
@@ -497,39 +498,64 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
                           "raw_text": raw.get("raw_text") or raw.get("text") or ""})
     coordinates = {"record_id": record["record_id"], "drive_root": str(ctx.drive_root),
                    "canonical_root": str(ledger_root(ctx)), "retry_key": attempt.review_retry_key}
-    settled = review_pause._settle_left_record(coordinates, seats, final=False)
+    durable = True
+
+    def write_change(merge):
+        from ouroboros.review_ledger import RecordUnchanged
+        from ouroboros.tools.review_change import _write_outcome
+
+        # A failed read leaves the last verified record. Project answers once without writing new sources.
+        def preview(entered):
+            if entered:
+                return dict(record)  # the merge itself failed, so do not try it on older inputs
+            try:
+                return merge(record, retain=False)
+            except RecordUnchanged:
+                return dict(record)
+
+        nonlocal durable
+        payload, durable = _write_outcome(ledger_root(ctx), record["record_id"], merge, preview, rejoin=True)
+        return payload
+
+    writer = write_change if attach and not read_only and attempt.task_id == str(ctx.task_id) else None
+    settled = review_pause._settle_left_record(coordinates, seats, final=False, writer=writer)
     if settled is None:
         raise StoreError("the original review record could not be durably collected")
-    row_deferred, foreign = None, attempt.task_id != str(ctx.task_id)
-    try:
-        settle_collected_attempt(root, attempt, [s for s in seats if not _row_is_pending(s)] if read_only else seats,
-                                 settled, **({"ledger": ledger_root(ctx)} if foreign else {}))
-    except ReviewStateLockError as exc:
-        row_deferred = _row_deferred(exc, collect=collect)
-    except (OSError, StoreError, LookupError, ValueError) as exc:
-        if not foreign:
-            raise
-        row_deferred = _row_deferred(exc, "source_attempt_unavailable")
-    release_recorded_frames(ctx, attempt, settled, seats)  # the final settlement: no seat still reads the frames
     ctx._review_detached_operations = collector._review_detached_operations
-    surface = reference_for(record, attempt)["surface"]
     handoff = {"record_id": record["record_id"], "state": settled.get("state"), "degraded_reasons": []}
-    if skill_lifecycle and surface == "skill":
-        from ouroboros.review_continuation import continued_operations
-
-        wait = review_pause.bind_wave_settlement(ctx, handoff, surface=surface, retry_key=attempt.review_retry_key,
-            durable=True, skill_lifecycle=True, continued=continued_operations(settled))
-    else:
-        wait = review_pause.watch_left_review(ctx, surface=surface, retry_key=attempt.review_retry_key,
-            attempt=int(attempt.attempt or 0) if surface == "commit" else 0, record_id=record["record_id"], reissue=reissue,
-            attempt_root=root if surface == "commit" else None, attempt_task_id=attempt.task_id if surface == "commit" else "",
-            degraded=handoff["degraded_reasons"])
-    if wait is None:
+    row_deferred, foreign = None, attempt.task_id != str(ctx.task_id)
+    if not durable:
+        # An answer for this caller cannot settle the attempt, free readers or claim a new listener.
         ctx._left_review_wait = None
-    try:  # A concurrent settlement may have advanced the ledger while the attempt row was busy.
-        latest = load_record(ledger_root(ctx), record["record_id"])
-    except (OSError, StoreError, ValueError):
-        latest = None  # this call already has a durable canonical readback
+        latest = None
+    else:
+        try:
+            settle_collected_attempt(root, attempt, [s for s in seats if not _row_is_pending(s)] if read_only else seats,
+                                     settled, **({"ledger": ledger_root(ctx)} if foreign else {}))
+        except ReviewStateLockError as exc:
+            row_deferred = _row_deferred(exc, collect=collect)
+        except (OSError, StoreError, LookupError, ValueError) as exc:
+            if not foreign:
+                raise
+            row_deferred = _row_deferred(exc, "source_attempt_unavailable")
+        release_recorded_frames(ctx, attempt, settled, seats)  # the final settlement: no seat still reads the frames
+        surface = reference_for(record, attempt)["surface"]
+        if skill_lifecycle and surface == "skill":
+            from ouroboros.review_continuation import continued_operations
+
+            wait = review_pause.bind_wave_settlement(ctx, handoff, surface=surface, retry_key=attempt.review_retry_key,
+                durable=True, skill_lifecycle=True, continued=continued_operations(settled))
+        else:
+            wait = review_pause.watch_left_review(ctx, surface=surface, retry_key=attempt.review_retry_key,
+                attempt=int(attempt.attempt or 0) if surface == "commit" else 0, record_id=record["record_id"], reissue=reissue,
+                attempt_root=root if surface == "commit" else None, attempt_task_id=attempt.task_id if surface == "commit" else "",
+                degraded=handoff["degraded_reasons"])
+        if wait is None:
+            ctx._left_review_wait = None
+        try:  # A concurrent settlement may have advanced the ledger while the attempt row was busy.
+            latest = load_record(ledger_root(ctx), record["record_id"])
+        except (OSError, StoreError, ValueError):
+            latest = None  # this call already has a durable canonical readback
     final = latest or settled
     result = review_result(final, reused=not continuation,
                            cost=continued_bill(final, collector._review_continuation_sends))
@@ -544,7 +570,10 @@ def collect_wave(ctx, root, attempt, record, continue_seats=None, *, reissue, re
     result["degraded_reasons"].extend(handoff["degraded_reasons"])  # a wait its record could not keep
     if "settlement" in handoff and result["state"] == "pending":
         result["settlement"] = handoff["settlement"]
-    result.update(offered_now(ctx, root, attempt, latest or settled) if result["continuable_seats"] else {})
+    if not durable:
+        result["durable"] = False
+    if result["continuable_seats"]:
+        result.update(offered_now(ctx, root, attempt, final if durable else record))
     if row_deferred:
         result["attempt_row"] = row_deferred
     return {**result, "continuation": continuation} if continuation else result

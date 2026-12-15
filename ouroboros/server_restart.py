@@ -599,6 +599,8 @@ def _safe_restart_serialized(safe_restart_fn, *, reason: str, unsynced_policy: s
     from supervisor import git_ops
     from supervisor.update_merge import acquire_update_lock, read_update_tx_strict, release_update_lock
 
+    if not body_replacement_refusal() and (refusal := git_ops._update_checkout.boot_checkout_refusal(git_ops.current_repo_dir())):
+        return False, f"Restart was deferred; no work was stopped: {refusal}"
     try:
         lock_fh = acquire_update_lock(restart=True)
     except RuntimeError:

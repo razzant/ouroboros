@@ -100,6 +100,7 @@ def test_manual_restore_uses_writer_fence_before_reset(monkeypatch):
 
     lock = object()
     released = []
+    monkeypatch.setattr(control, "boot_checkout_refusal", lambda _repo: "")  # the writer fence is the unit under test
     monkeypatch.setattr(control, "_acquire_repo_mutation_lock", lambda: (lock, None))
     monkeypatch.setattr(control, "_release_repo_mutation_lock", released.append)
     monkeypatch.setattr(

@@ -35,20 +35,27 @@ def test_git_failure_keeps_status_and_diagnostics_through_the_owned_capture(tmp_
     assert (failure.value.stdout, failure.value.stderr) == ("с\n", "failed \\x81\n")
 
 
-@pytest.mark.parametrize("status,out,expected", [
-    (0, "https://example.invalid/с\r\n".encode("utf-8"), "https://example.invalid/с"),
-    (1, b"fatal \x81\n", ""),
-])
-def test_remote_reader_uses_only_successful_git_output(tmp_path, status, out, expected):
-    context = SimpleNamespace(hidden_run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, status, out, b"\x81"))
-    assert boot._remote_url(context, tmp_path, "origin") == expected
+def test_remote_reader_updates_a_proved_named_remote_with_non_ascii_output(tmp_path):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[1:])
+        return subprocess.CompletedProcess(cmd, 0, "с\r\n".encode("utf-8"), b"\x81")
+
+    manifest = {"managed_remote_name": "с", "managed_remote_url": "https://example.invalid/remote"}
+    boot._ensure_managed_remote(SimpleNamespace(hidden_run=run), tmp_path, manifest)
+    assert calls[:2] == [["remote"], ["remote", "set-url", "с", manifest["managed_remote_url"]]]
 
 
 @pytest.mark.parametrize("read_head", [False, True])
 def test_machine_output_is_strict_but_stderr_cannot_hide_it(tmp_path, monkeypatch, read_head):
-    stdout = b"b" * 40 + b"\n" if read_head else b"https://example.invalid/remote\n"
+    stdout = b"b" * 40 + b"\n" if read_head else b"managed\n"
 
     def run(cmd, **kwargs):
+        if cmd[1:] == ["rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(cmd, 0, os.fsencode(tmp_path) + b"\n", b"")
+        if cmd[1:] == ["rev-parse", "--absolute-git-dir"]:
+            return subprocess.CompletedProcess(cmd, 0, os.fsencode(tmp_path / ".git") + b"\n", b"")
         result = subprocess.CompletedProcess(cmd, 0, stdout, b"bad diagnostic \x81\n")
         if kwargs.get("text") or kwargs.get("encoding"):
             result.stdout = result.stdout.decode(kwargs.get("encoding", "cp1252"), kwargs.get("errors", "strict"))
@@ -56,23 +63,30 @@ def test_machine_output_is_strict_but_stderr_cannot_hide_it(tmp_path, monkeypatc
         return result
 
     if read_head:
+        (tmp_path / ".git").mkdir()
         monkeypatch.setattr(boot.subprocess, "run", run)
-        read = lambda: boot.checkout_sha(tmp_path)
-    else:
-        read = lambda: boot._remote_url(SimpleNamespace(hidden_run=run), tmp_path, "origin")
-    assert read() == stdout.decode().strip()
+    def read():
+        if read_head:
+            return boot.checkout_sha(tmp_path)
+        return boot._remote_names(SimpleNamespace(hidden_run=run), tmp_path)
+
+    assert read() == ("b" * 40 if read_head else {"managed"})
     stdout = b"bad machine value \xff\n"
     with pytest.raises(UnicodeDecodeError):
         read()
 
 
-def test_malformed_remote_names_stop_bootstrap_before_writes(tmp_path):
+@pytest.mark.parametrize("status,error", [(0, UnicodeDecodeError), (4, subprocess.CalledProcessError)])
+def test_unreadable_remote_names_stop_bootstrap_before_writes(tmp_path, status, error):
     def run(cmd, **kwargs):
         assert cmd[1:] == ["remote"], "unreadable names must not select a mutation"
-        return subprocess.CompletedProcess(cmd, 0, b"managed\x81\n", b"")
+        result = subprocess.CompletedProcess(cmd, status, b"managed\x81\n", b"fatal \x81\n")
+        if kwargs.get("check"):
+            result.check_returncode()
+        return result
 
     manifest = {"managed_remote_name": "managed", "managed_remote_url": "https://example.invalid/remote"}
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(error):
         boot._ensure_managed_remote(SimpleNamespace(hidden_run=run), tmp_path, manifest)
 
 

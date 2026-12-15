@@ -62,9 +62,12 @@ export function syncReviewGateItem(record, detail) {
         record.reviewGateLine = noticeLine;
         return true;
     }
-    // Each part's count only grows and each latest carries its time (a skill left on again keeps its count and moves
-    // its latest): the sum of counts, then the newest of those times, orders two reads of one work's fact.
-    const total = counted(fact) + counted(fact?.continued) + counted(fact?.landed) + counted(fact?.skills);
+    // Every write of the fact adds one to a count: a part's own, or `again` when a skill left on again keeps its
+    // count. Their sum orders two reads of one work's fact whatever the clocks say; the newest time breaks a tie
+    // only between reads stored before `again` existed.
+    const again = fact?.skills?.again;
+    const total = counted(fact) + counted(fact?.continued) + counted(fact?.landed) + counted(fact?.skills)
+        + (Number.isSafeInteger(again) && again > 0 ? again : 0);
     const at = [fact?.latest?.at, fact?.continued?.latest?.at, fact?.landed?.latest?.at, fact?.skills?.latest?.at]
         .map((value) => String(value || '')).sort().pop();
     const seen = record?.reviewGateTotal || 0;

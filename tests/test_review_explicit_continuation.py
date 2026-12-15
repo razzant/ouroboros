@@ -399,10 +399,11 @@ def test_a_successor_is_sent_only_into_the_store_that_admitted_its_stopped_run(s
     assert delegate_custody.replay(a.data)[successor].daemon_store_id == serving  # its own receipt's store
 
 
-@pytest.mark.parametrize("reissue,mail", [(False, True), (True, True), (False, False), (True, False)],
-                         ids=["reference", "identical-round", "reference-completed", "identical-round-completed"])
+@pytest.mark.parametrize("reissue,mail,unreadable", [
+    (False, True, False), (True, True, False), (False, False, False), (True, False, False), (True, True, True),
+], ids=["reference", "identical-round", "reference-completed", "identical-round-completed", "unreadable"])
 def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends_that_key_once(
-        stopped_wave, monkeypatch, reissue, mail):
+        stopped_wave, monkeypatch, reissue, mail, unreadable):
     """Real transitions on one synthetic wave: the choice records its successor START never handed off, then the
     deciding task enters a budget pause before the first POST. Nothing is sent and the START is held with its exact key
     and bytes. After Resume and a process restart a call sends that same START once; while it is being sent, a
@@ -460,6 +461,16 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
     a.engine.detail = delayed_answer
     if not mail:
         release.set()  # the resumed run answers while its sending call still waits
+    if unreadable:
+        from ouroboros.tools import review_change
+
+        original_revision = review_change.revise_record
+
+        def unavailable(drive, address, merge):
+            assert address == record_id
+            raise PermissionError("review ledger is unavailable at settlement")
+
+        monkeypatch.setattr(review_change, "revise_record", unavailable)
     thread = _change(a, outcome, **(INDEX_REVIEW if reissue else {"review_reference": reference}))
     try:
         if mail:
@@ -473,6 +484,11 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
             pending = _review_json(outcome["result"])
             assert pending["state"] == "pending" and pending["record_id"] == record_id, pending
             assert pending["cost"]["unknown"] is True, "its own run has not returned: what it pays is not known yet"
+            if unreadable:
+                assert pending["durable"] is False and a.ctx._left_review_wait is None
+                assert not pending["continuable_seats"]
+                assert any(reason.startswith("review_ledger_unwritten") for reason in pending["degraded_reasons"])
+                monkeypatch.setattr(review_change, "revise_record", original_revision)
             assert [entry["text"] for entry in drain_owner_entries(
                 a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)] == [message]
     finally:

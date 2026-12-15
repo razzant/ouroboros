@@ -114,7 +114,8 @@ def test_marker_gate_accepts_staged_deletion_and_binary_blob(tmp_path, monkeypat
     assert ok, message
 
 
-def test_materialize_projects_version_to_target_and_pins_m0(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", ["materialize", "boot", "boot-inventory-unreadable", "boot-projection-inventory-unreadable"])
+def test_materialize_projects_version_to_target_and_pins_m0(tmp_path, monkeypatch, path):
     """P9 projection (Q8): a conflicted VERSION file is mechanically resolved
     to the official target's side BEFORE the resolver sees the tree, and the
     pinned M0 baseline already includes that projection (the resolution delta
@@ -142,12 +143,54 @@ def test_materialize_projects_version_to_target_and_pins_m0(tmp_path, monkeypatc
     assert plan["kind"] == "conflicting", plan
     assert "VERSION" in (plan["doc_conflict_paths"] + plan["code_conflict_paths"])
 
-    ok, msg, m0 = update_merge.materialize_assisted_merge_live(
-        head, plan["base_sha"], plan["target_sha"], plan["base_sha"]
-    )
+    if path == "materialize":
+        ok, msg, m0 = update_merge.materialize_assisted_merge_live(
+            head, plan["base_sha"], plan["target_sha"], plan["base_sha"]
+        )
+        assert ok, msg
+        assert "VERSION projected to the target's version" in msg
+    else:
+        assert _git(repo, "merge", "--no-commit", "--no-ff", plan["target_sha"]).returncode == 1
+        assert update_merge.live_unmerged_paths() == ["VERSION"]
+        update_merge.write_update_tx({"phase": "materializing_assisted", "task_id": "resolver",
+                                      "pre_update_sha": plan["base_sha"], "pre_update_branch": head,
+                                      "target_sha": plan["target_sha"], "resolution_attempts": 1,
+                                      "conflict_paths": ["VERSION"]})
+        _stub_worker_gates(monkeypatch)
+        before = update_merge.read_update_tx()
+        enqueued = []
+        monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task",
+                            lambda candidate: enqueued.append(candidate.copy()) or "resolver")
+        capture = git_ops._run_git_process_bounded
+        reads = []
 
-    assert ok, msg
-    assert "VERSION projected to the target's version" in msg
+        def observe(command, **kwargs):
+            if path == "boot-projection-inventory-unreadable" and command == ["git", "diff", "--name-only", "--diff-filter=U"]:
+                return 128, "", "VERSION projection's own inventory could not be read"
+            if command == ["git", "diff", "--name-only", "--diff-filter=U", "-z"]:
+                assert kwargs["env"]["GIT_NO_LAZY_FETCH"] == "1" and kwargs["env"]["GIT_ALLOW_PROTOCOL"] == ""
+                reads.append(command)
+                if path == "boot-inventory-unreadable" and len(reads) == 2:
+                    return 128, b"", b"post-projection read failed"
+            return capture(command, **kwargs)
+
+        with monkeypatch.context() as recovery:
+            recovery.setattr(git_ops, "_run_git_process_bounded", observe)
+            result = update_merge.finalize_managed_update_on_boot()
+        assert len(reads) == (1 if path == "boot-projection-inventory-unreadable" else 2)
+        assert update_merge._merge_head_sha() == plan["target_sha"]
+        if path.endswith("unreadable"):
+            assert result["reason"] == "unknown_assisted_state" and not enqueued
+            assert update_merge.read_update_tx() == {**before, "assisted_recovery_hold": "git_unverified"}
+            assert _git(repo, "show", ":VERSION").stdout == "2.0.0\n"
+            assert not _supervisor_events(tmp_path, "managed_update_rescue_captured")
+            assert not update_merge.authorized_assisted_task("resolver", _authority_metadata(before))
+            result = update_merge.finalize_managed_update_on_boot()
+            assert "assisted_recovery_hold" not in update_merge.read_update_tx()
+        assert result["resumed"] and result["resolution_attempts"] == 2
+        saved = update_merge.read_update_tx()
+        assert saved["conflict_paths"] == enqueued[0]["conflict_paths"] == []
+        m0 = saved["m0_tree"]
     assert update_merge.live_unmerged_paths() == []  # VERSION was the only conflict
     assert _git(repo, "show", ":VERSION").stdout == "2.0.0\n"  # staged = target's token
     assert (repo / "VERSION").read_text() == "2.0.0\n"  # worktree matches
@@ -1273,6 +1316,109 @@ def _materialized_conflict_tx(tmp_path, monkeypatch):
     return repo, head, plan, tx
 
 
+@pytest.mark.parametrize("cause", ["boot_source", "lock", "foreign"])
+def test_unproved_boot_never_dispatches_a_saved_resolver(tmp_path, monkeypatch, cause):
+    from supervisor import workers
+
+    repo, _head, _plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "_unrecorded_assisted_hold", None)
+    marker = update_merge._update_tx_marker_path()
+    index = repo / ".git" / "index"
+    resolution = repo / "a.txt"
+    task = {"id": "resolver", "metadata": _authority_metadata(tx)}
+    before = [p.read_bytes() for p in (marker, index, resolution)]
+    assert workers.repo_writer_task_allowed(task)
+    with monkeypatch.context() as refused:
+        def unexpected(*_args, **_kwargs):
+            pytest.fail("unproved boot reached checkout recovery")
+
+        refused.setattr(update_merge, "_observe_assisted_checkout", unexpected)
+        if cause == "lock":
+            def busy():
+                raise RuntimeError("The managed lock belongs to another process")
+
+            refused.setattr(update_merge, "acquire_update_lock", busy)
+            refused.setattr(update_merge, "read_update_tx_strict", unexpected)
+            result = update_merge.finalize_managed_update_on_boot()
+            assert result["reason"] == "managed update lock unavailable"
+        elif cause == "boot_source":
+            result = update_merge.finalize_managed_update_on_boot(boot_source=(repo.resolve(), "0" * 40))
+            assert result["reason"] == "colab_boot_source_mismatch"
+        else:
+            (repo / ".git" / git_ops.MANAGED_REPO_META_NAME).write_text(json.dumps({
+                "colab_source_mode": True, "managed_repo_dir": str(tmp_path / "somewhere-else"),
+            }), encoding="utf-8")
+            result = update_merge.finalize_managed_update_on_boot()
+            assert result["reason"] == "foreign_colab_checkout" and not update_merge.active_update_tx()
+    assert before == [p.read_bytes() for p in (marker, index, resolution)]
+    assert not workers.repo_writer_task_allowed(task)
+    if cause == "foreign":
+        return
+
+    _stub_worker_gates(monkeypatch)
+    enqueued = []
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda row: enqueued.append(row.copy()) or "resolver")
+    result = update_merge.finalize_managed_update_on_boot()
+    assert result["resumed"] and enqueued[0]["task_id"] == task["id"]
+    assert workers.repo_writer_task_allowed(task) and resolution.read_bytes() == before[-1]
+
+
+def test_boot_does_not_rematerialize_a_paused_assisted_merge_with_no_marker(tmp_path, monkeypatch):
+    from ouroboros.owner_pause import install_fence
+    from ouroboros.task_results import write_task_result
+
+    repo, _head, _plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "_unrecorded_assisted_hold", None)
+    marker = update_merge._update_tx_marker_path()
+    index = repo / ".git" / "index"
+    resolution = repo / "a.txt"
+    (repo / ".git" / "MERGE_HEAD").unlink()
+    write_task_result(git_ops.DRIVE_ROOT, "resolver", "running")
+    install_fence(git_ops.DRIVE_ROOT, "resolver", request_id="owner-paused")
+    before = [p.read_bytes() for p in (marker, index, resolution)]
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("paused work must not be re-staged, rolled back or admitted")
+
+    for name in ("_rematerialize_assisted_on_boot", "rollback_managed_update_on_boot", "enqueue_assisted_resolution_task"):
+        monkeypatch.setattr(update_merge, name, unexpected)
+    assert update_merge.finalize_managed_update_on_boot()["reason"] == "unknown_assisted_state"
+    assert not update_merge.authorized_assisted_task("resolver", _authority_metadata(tx))
+    assert before == [p.read_bytes() for p in (marker, index, resolution)]
+
+
+@pytest.mark.parametrize("door", ["rollback", "orphan", "legacy-orphan"])
+def test_unverified_assisted_checkout_cannot_be_rolled_back(tmp_path, monkeypatch, door):
+    repo, _head, _plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    monkeypatch.setattr(update_merge, "_unrecorded_assisted_hold", None)
+    if door == "legacy-orphan":
+        tx["stash_restored"] = True
+        update_merge.write_update_tx(tx)
+    marker = update_merge._update_tx_marker_path()
+    index = repo / ".git" / "index"
+    resolution = repo / "a.txt"
+    before = [p.read_bytes() for p in (marker, index, resolution)]
+    # A terminal hook may have no server boot proof. A usable alternate index grants no authority.
+    alternate = tmp_path / "other-index"
+    alternate.write_bytes(before[1])
+    monkeypatch.setenv("GIT_INDEX_FILE", str(alternate))
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("unverified rollback reached Git after seeing a foreign index")
+
+    monkeypatch.setattr(git_ops, "git_capture", unexpected)
+    monkeypatch.setattr(git_ops, "rescue_git_capture", unexpected)
+    if door == "rollback":
+        outcome = update_merge.rollback_managed_update("test-redirected-checkout")
+        assert not outcome[0] and outcome.before_tree_effects is True and "GIT_INDEX_FILE" in outcome[1]
+    else:
+        result = update_merge.abort_orphaned_assisted_tx("resolver", _authority_metadata(tx))
+        assert not result["acted"] and result["reason"] == "unknown_assisted_state"
+        assert update_merge.assisted_recovery_held(tx)
+    assert [p.read_bytes() for p in (marker, index, resolution)] == before
+    assert alternate.read_bytes() == before[1]
+
+
 def test_orphan_rollback_rescues_uncommitted_resolutions(tmp_path, monkeypatch):
     repo, head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
     _stub_worker_gates(monkeypatch)
@@ -1494,6 +1640,28 @@ def test_boot_diverged_abandon_restores_the_stash(tmp_path, monkeypatch):
     assert update_merge.read_update_tx() == {}
 
 
+def test_boot_diverged_does_not_apply_the_stash_to_another_branch(tmp_path, monkeypatch):
+    repo, branch = _init_repo(tmp_path)
+    _point_at(monkeypatch, tmp_path, repo, branch)
+    base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    work = repo / "precious.txt"
+    work.write_text("owner work\n", encoding="utf-8")
+    status, stash, error = update_merge.stash_local_changes_for_update("diverged-branch")
+    assert status == "ok" and stash, error
+    assert _git(repo, "checkout", "-qb", "another-branch").returncode == 0
+    assert _git(repo, "commit", "--allow-empty", "-qm", "later work").returncode == 0
+    tx = {"phase": "assisted_resolution", "task_id": "resolver", "pre_update_branch": branch,
+          "pre_update_sha": base, "target_sha": "f" * 40, "stash_sha": stash}
+    update_merge.write_update_tx(tx)
+
+    result = update_merge.finalize_managed_update_on_boot()
+
+    assert result["reason"] == "unknown_assisted_state" and not result.get("abandoned")
+    assert _git(repo, "branch", "--show-current").stdout.strip() == "another-branch"
+    assert not work.exists()
+    assert update_merge.read_update_tx()["stash_sha"] == stash
+
+
 def test_materialize_projects_fork_only_version_bump_to_target(tmp_path, monkeypatch):
     """Q8 is unconditional: a fork-only VERSION bump (target side unchanged, so no
     conflict) still lands under the official target's version."""
@@ -1540,6 +1708,95 @@ def test_boot_cap_rollback_rescues_before_reset(tmp_path, monkeypatch):
     rolled = _supervisor_events(tmp_path, "managed_update_rolled_back")
     assert rolled and rolled[-1]["rescue_path"] == str(rescue_dirs[0])
     assert rolled[-1]["reason"] == "assisted_resolution_expired"
+
+
+def test_boot_keeps_an_assisted_merge_resolved_to_ours(tmp_path, monkeypatch):
+    repo, _head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    (repo / "a.txt").write_text(_git(repo, "show", "HEAD:a.txt").stdout, encoding="utf-8")
+    assert _git(repo, "add", "a.txt").returncode == 0
+    assert not _git(repo, "status", "--porcelain").stdout  # full resolution, not an absent merge
+    tx["m0_tree"] = update_merge.worktree_snapshot_tree("HEAD")[0]
+    assert tx["m0_tree"]
+    update_merge.write_update_tx(tx)
+    resumed = []
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda current: resumed.append(current.copy()) or "resolver")
+    _stub_worker_gates(monkeypatch)
+    index_before = (repo / ".git" / "index").read_bytes()
+
+    out = update_merge.finalize_managed_update_on_boot()
+
+    assert out["resumed"] and out["resolution_attempts"] == 1 and resumed[0]["task_id"] == "resolver"
+    saved = update_merge.read_update_tx()
+    assert saved["m0_tree"] == tx["m0_tree"] and saved["conflict_paths"] == []
+    assert update_merge._merge_head_sha() == plan["target_sha"]
+    assert (repo / ".git" / "index").read_bytes() == index_before
+    assert not _git(repo, "status", "--porcelain").stdout
+    assert not _supervisor_events(tmp_path, "managed_update_rescue_captured")
+
+
+@pytest.mark.parametrize(("fault", "attempts"), [
+    ("invalid-marker", 1), ("foreign-marker", 4), ("status", 1), ("conflicts", 4),
+    ("other-branch", 4), ("other-branch-after-commit", 4),
+])
+def test_boot_does_not_spend_or_discard_an_assisted_resolution_on_unknown_git(tmp_path, monkeypatch, fault, attempts):
+    repo, _head, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    assert _git(repo, "add", "a.txt").returncode == 0  # a real decision, already staged
+    assert _git(repo, "show", ":a.txt").stdout == "the resolver's precious resolution\n"
+    tx.update(resolution_attempts=attempts, conflict_paths=["a.txt"], m0_tree=plan["base_sha"])
+    update_merge.write_update_tx(tx)
+    _stub_worker_gates(monkeypatch)
+    marker = repo / ".git" / "MERGE_HEAD"
+    status = git_ops.rescue_git_capture
+    if fault == "invalid-marker":
+        marker.write_bytes(b"not a commit\n")
+    elif fault == "foreign-marker":
+        marker.write_text(plan["base_sha"] + "\n", encoding="utf-8")
+    elif fault == "status":
+        monkeypatch.setattr(git_ops, "rescue_git_capture", lambda command: (
+            (128, "", "index temporarily unreadable") if command == ["git", "status", "--porcelain"] else status(command)))
+    elif fault == "conflicts":
+        capture = git_ops._run_git_process_bounded
+        monkeypatch.setattr(git_ops, "_run_git_process_bounded", lambda command, **kw: (
+            (128, b"", b"conflict inventory unavailable") if "--diff-filter=U" in command else capture(command, **kw)))
+    elif fault in {"other-branch", "other-branch-after-commit"}:
+        if fault == "other-branch-after-commit":
+            assert _git(repo, "commit", "-qm", "not yet verified").returncode == 0
+            assert update_merge._assisted_head_state(tx) == "committed" and not marker.exists()
+            (repo / "a.txt").write_text("subsequent owner work\n", encoding="utf-8")
+        assert _git(repo, "branch", "unrelated", "HEAD").returncode == 0
+        assert _git(repo, "symbolic-ref", "HEAD", "refs/heads/unrelated").returncode == 0
+    enqueued = []
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda data: enqueued.append(data) or "resolver")
+    tx_path = update_merge._update_tx_marker_path()
+    before_tx = tx_path.read_bytes()
+    before = {p: p.read_bytes() for p in (repo / ".git" / "index", repo / "a.txt", repo / ".git" / "HEAD")}
+    merge_before = marker.read_bytes() if marker.exists() else None
+
+    out = update_merge.finalize_managed_update_on_boot()
+
+    assert out["reason"] == "unknown_assisted_state" and not (out.get("rolled_back") or out.get("abandoned")), out
+    assert not enqueued and all(path.read_bytes() == content for path, content in before.items())
+    assert update_merge.read_update_tx() == {**json.loads(before_tx), "assisted_recovery_hold": "git_unverified"}
+    assert (marker.read_bytes() if marker.exists() else None) == merge_before
+    assert not _supervisor_events(tmp_path, "managed_update_rescue_captured")
+    assert _supervisor_events(tmp_path, "managed_update_assisted_unknown_state")[-1]["detail"]
+    if fault == "status":
+        from supervisor import budget_resume, workers
+
+        resolver = {"id": "resolver", "chat_id": 1, "metadata": _authority_metadata(tx)}
+        assert not workers.repo_writer_task_allowed(resolver)
+        assert budget_resume._restart_or_update_refusal(
+            SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT, send_with_budget=lambda *_a, **_kw: None),
+            resolver, git_ops.DRIVE_ROOT, "resolver")["error"] == "update_in_progress"
+        assert not update_merge.abort_orphaned_assisted_tx("resolver", resolver["metadata"])["acted"]
+        assert update_merge.managed_assisted_tx_for("resolver", resolver["metadata"])[1]
+        assert all(path.read_bytes() == content for path, content in before.items())
+        # A marker from another installation can be out of scope; that does not release its old resolver.
+        door = SimpleNamespace(DRIVE_ROOT=git_ops.DRIVE_ROOT, repo_writer_admission_closed=lambda: "",
+                               repo_writer_task_allowed=lambda task: "managed_update" not in task.get("metadata", {}))
+        assert budget_resume._restart_or_update_refusal(door, resolver, git_ops.DRIVE_ROOT, "resolver")["error"] == (
+            "selection_authority_unavailable")
+        assert budget_resume._restart_or_update_refusal(door, {"id": "ordinary"}, git_ops.DRIVE_ROOT, "ordinary") is None
 
 
 def test_rollback_on_clean_tree_creates_no_rescue(tmp_path, monkeypatch):
@@ -1730,6 +1987,43 @@ def test_boot_rematerialize_rescues_dirty_work_and_points_resolver_at_it(tmp_pat
     assert update_merge.read_update_tx()["progress_rescue"]["path"] == str(rescue_dirs[0])
     assert str(rescue_dirs[0]) in captured[-1]["text"]
     assert "was rescued to" in captured[-1]["text"]
+
+
+@pytest.mark.parametrize("post_read_outage", [False, True])
+def test_boot_rematerialize_uses_actual_conflicts_after_projection(tmp_path, monkeypatch, post_read_outage):
+    from supervisor import worker_chat_lane, workers
+
+    repo, _branch, plan, tx = _materialized_conflict_tx(tmp_path, monkeypatch)
+    (repo / ".git" / "MERGE_HEAD").unlink()
+    tx.update(conflict_paths=[], m0_tree=plan["base_sha"], resolution_attempts=0)
+    update_merge.write_update_tx(tx)
+    _stub_worker_gates(monkeypatch)
+    monkeypatch.setattr(workers, "_repo_writer_gate_reason", "")
+    monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
+    admitted = []
+    monkeypatch.setattr(update_merge, "enqueue_assisted_resolution_task", lambda current: admitted.append(dict(current)) or "resolver")
+    capture = update_merge.live_unmerged_paths
+    reads = []
+
+    def inventory():
+        paths = capture()
+        reads.append(paths)
+        return None if post_read_outage and len(reads) == 2 else paths
+
+    monkeypatch.setattr(update_merge, "live_unmerged_paths", inventory)
+    result = update_merge.finalize_managed_update_on_boot()
+
+    assert reads[1] == ["a.txt"], reads
+    if post_read_outage:
+        assert result["reason"] == "unknown_assisted_state" and not admitted
+        held = update_merge.read_update_tx()
+        assert held["resolution_attempts"] == 0 and held["m0_tree"] != tx["m0_tree"]
+        assert held["progress_rescue"]["path"] and workers.repo_writer_admission_closed().startswith("managed_update_tx:")
+        assert not workers.repo_writer_task_allowed({"id": "resolver", "metadata": _authority_metadata(tx)})
+        result = update_merge.finalize_managed_update_on_boot()
+        assert admitted[0]["m0_tree"] == held["m0_tree"] and admitted[0]["progress_rescue"] == held["progress_rescue"]
+    assert result["resumed"] and result["resolution_attempts"] == 1
+    assert admitted[0]["conflict_paths"] == ["a.txt"] and "assisted_recovery_hold" not in admitted[0]
 
 
 def test_staged_marker_batch_keeps_binary_and_unusual_filename_bytes(tmp_path, monkeypatch):

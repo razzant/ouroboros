@@ -1243,13 +1243,13 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             came_from_detached_checkout=came_from_detached_checkout,
             require_release_tag=not bool(_managed_tx), preflight_reviewer=preflight_reviewer, panel=panel)
         if outcome.get("status") != "passed":
-            if _managed_tx:
+            if _managed_tx and _authorized_managed_update_resolver(ctx):
                 # Retain managed recovery for interrupted older attempts; current unstaging
                 # preserves MERGE_HEAD. Precommit verification still needs the managed parent.
                 try:
                     from supervisor.update_merge import reestablish_merge_head
 
-                    reestablish_merge_head(str(_managed_tx.get("target_sha") or ""))
+                    reestablish_merge_head(_managed_tx)
                 except Exception:
                     log.debug("reestablish_merge_head after blocked managed review failed", exc_info=True)
             return str(outcome.get("message", "") or "")
@@ -1265,6 +1265,8 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             # Check staged conflict markers (Git calls them resolved) and mark the two-parent commit before launch.
             from supervisor.update_merge import managed_assisted_marker_check
 
+            if not _authorized_managed_update_resolver(ctx):
+                return _fail("⚠️ MANAGED_UPDATE_ERROR: assisted recovery no longer authorizes this resolver.")
             _mok, _merr = managed_assisted_marker_check()
             if not _mok:
                 return _fail(_merr)

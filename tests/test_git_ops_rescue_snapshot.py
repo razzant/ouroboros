@@ -297,8 +297,9 @@ def test_ensure_local_version_tag_never_tags_a_development_marker(monkeypatch, t
 
 
 def test_ensure_local_version_tag_accepts_rc_versions(monkeypatch, tmp_path):
-    (tmp_path / "VERSION").write_text("4.50.0-rc.2\n", encoding="utf-8")
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    repo, _branch = _rescue_fixture_repo(tmp_path)
+    (repo / "VERSION").write_text("4.50.0-rc.2\n", encoding="utf-8")
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "_ensure_git_identity", lambda: None)
 
     calls = []
@@ -320,3 +321,14 @@ def test_ensure_local_version_tag_accepts_rc_versions(monkeypatch, tmp_path):
     git_ops._ensure_local_version_tag()
 
     assert ["git", "tag", "-a", "v4.50.0-rc.2", "-m", "Release v4.50.0-rc.2"] in calls
+
+
+def test_local_version_tag_refuses_discovery_of_the_enclosing_repo(monkeypatch, tmp_path):
+    outer, _branch = _rescue_fixture_repo(tmp_path)
+    inner = outer / "archive"
+    inner.mkdir()
+    (inner / "VERSION").write_text("4.50.0-rc.2\n", encoding="utf-8")
+    monkeypatch.setattr(git_ops, "REPO_DIR", inner)
+    git_ops._ensure_local_version_tag()
+    tags = subprocess.run(["git", "tag", "--list", "v4.50.0-rc.2"], cwd=outer, check=True, capture_output=True)
+    assert tags.stdout == b""

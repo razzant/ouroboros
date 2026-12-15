@@ -211,10 +211,10 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |
 | POST | `/api/reset` | legacy; refuses |
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
-| GET | `/api/git/log` | |
-| POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | off-loop recovery-point promotion under the managed update lock |
-| GET | `/api/update/status` | passive, no network/prose |
+| GET | `/api/git/log` | off-loop Recovery history of the verified checkout (§8) |
+| POST | `/api/git/rollback` | local Restore; index lock then checkout proof before stopping work (§8) |
+| POST | `/api/git/promote` | off-loop promotion of the verified checkout under the update lock (§8) |
+| GET | `/api/update/status` | passive, no network/prose; checkout refusal does not read a feed (§8) |
 | POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |

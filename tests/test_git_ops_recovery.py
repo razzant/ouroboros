@@ -83,6 +83,64 @@ def test_stable_push_keeps_the_destination_seen_before_local_promotion(tmp_path,
     assert ok and result["sha"] == second and not result["remote_pushed"] and result["remote_error"]
 
 
+def test_promotion_checks_the_scoped_worktree_and_recovery_log_checks_its_own(tmp_path, monkeypatch):
+    from supervisor.update_recovery import recovery_git_log
+
+    repo, first, second = _history_repo(tmp_path)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    _git(repo, "branch", "ouroboros-stable", first)
+    scoped = repo / "source-folder"
+    scoped.mkdir()
+    (scoped / ".git").mkdir()  # a broken checkout inside the verified default one
+
+    ok, refusal = git_ops.promote_branch_exact("ouroboros", "ouroboros-stable", repo_dir=str(scoped))
+    assert not ok and refusal["reason"] == "git_checkout_unverified"
+    assert _git(repo, "rev-parse", "ouroboros-stable") == first
+    ok, result = git_ops.promote_branch_exact("ouroboros", "ouroboros-stable", expected_source_sha=first)
+    assert not ok and "reviewed commit" in result["error"]
+    ok, result = git_ops.promote_branch_exact("ouroboros", "ouroboros-stable", expected_source_sha=second)
+    assert ok and _git(repo, "rev-parse", "ouroboros-stable") == result["sha"] == second
+    status, history = recovery_git_log()
+    assert status == 200 and history["commits"][0]["sha"] == second
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("read from a redirected checkout")
+
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))
+    monkeypatch.setattr(git_ops, "git_capture", unexpected)
+    status, refusal = recovery_git_log()
+    assert status == 409 and refusal["reason"] == "git_checkout_unverified"
+
+
+def test_update_status_rechecks_the_checkout_when_there_was_no_boot_hold(tmp_path, monkeypatch):
+    from supervisor import git_ops_updates
+
+    repo, _first, second = _history_repo(tmp_path)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
+    monkeypatch.setattr(git_ops_updates, "_boot_checkout_hold", (None, ""))
+    assert git_ops.compute_managed_update_status()["current_sha"] == second
+
+    nested = repo / "nested"
+    nested.mkdir()
+    marker = nested / ".git"
+    marker.mkdir()
+    # A legitimate managed record surviving loss of the rest of this checkout is not evidence for the parent.
+    (marker / git_ops.MANAGED_REPO_META_NAME).write_text('{"managed_remote_name":"managed"}', encoding="utf-8")
+    monkeypatch.setattr(git_ops, "REPO_DIR", nested)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("read history, change remotes or fetch before checkout proof")
+
+    monkeypatch.setattr(git_ops, "git_capture", unexpected)
+    monkeypatch.setattr(git_ops, "git_fetch_bounded", unexpected)
+    for fetch in (False, True):
+        result = git_ops.compute_managed_update_status(fetch=fetch)
+        assert result["managed"] and result["check_ok"] is False
+        assert not result["current_sha"] and not result["available"] and not result.get("checked_at")
+        assert result["warnings"][0].startswith("git_checkout_unverified:")
+
+
 def test_event_promotion_refuses_while_managed_update_is_active(monkeypatch):
     import supervisor.events as events
     import supervisor.update_merge as update_merge

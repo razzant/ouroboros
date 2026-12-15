@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { afterUpdateRows, applyTitle, preflightDescription, preflightEvidenceRows, updateOverReview, updateTarget } from '../modules/update_status.js';
+import { preflightDescription, preflightEvidenceRows, updateOverReview } from '../modules/update_letter_view.js';
+import { afterUpdateRows, applyTitle, updateTarget } from '../modules/update_status.js';
 import { factValueHtml, initUpdates } from '../modules/updates.js';
 import { setup } from './dashboard_dom_fixture.js';
 

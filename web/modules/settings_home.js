@@ -574,7 +574,7 @@ export function mountSettingsHome(root, { open, ctx = {}, store = claudexorStatu
         places: (signal) => fetchJson('/api/places', { cache: 'no-store', signal }),
         // The update status is the version row's and the Updates page's too (update_status.js shareStatusRead): the home's
         // own answer is ordered like theirs (heldStatusOutranks; a save of the channel counts as a reading), and one the
-        // server could not read leaves the check the home knew (overUnreadStatus). A read that failed outright is no
+        // server could not read leaves the check the home knew (overUnreadStatus), except a checkout refusal. A failed transport is no
         // reading: it leaves what the home holds and outranks no answer asked before it ("Not checked" where none stood).
         update: async (signal) => {
             const ticket = updateReadTicket();

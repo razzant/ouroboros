@@ -16,7 +16,7 @@ from ouroboros import headless, obligations
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.task_status import effective_task_result
 from ouroboros.test_evidence import diagnostic_directory, write_record
-from tests._store_shared import result_signature, unreadable_result
+from tests._store_shared import release_store_handles, result_signature, unreadable_result
 from tests._workspace_git import git_repository
 from tests.test_terminal_file_boundary import (  # noqa: F401 -- shared finite worker/reaper fixtures
     file_recovery,
@@ -722,6 +722,7 @@ def test_startup_shows_older_shared_files_without_certifying_a_capture(startup_c
         if child_state == "retired":
             assert not copied.get("child_drive_root") and not copied.get("drive_root")
             assert copied["headless_child_drive_root"] == str(child)
+            release_store_handles(child)
             shutil.rmtree(child)
     absent = next(path for path in previous if path.name.endswith(".manifest.json"))
     absent.unlink()

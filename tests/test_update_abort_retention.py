@@ -48,13 +48,13 @@ def _system(tmp_path, monkeypatch):
     from ouroboros.gateway import control
     from supervisor import git_ops, worker_pool_lifecycle, worker_process
     from ouroboros.utils import append_jsonl
+    from tests._workspace_git import git_repository
 
     admission = worker_pool_lifecycle.admissible_starts  # this system grows its project slot on demand
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(worker_pool_lifecycle, "admissible_starts", admission)
     _pool_events(workers, monkeypatch)
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
+    repo = git_repository(tmp_path / "repo")
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path)
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "_git_dir", lambda: repo / ".git")
@@ -685,10 +685,11 @@ def test_boot_recovery_resumes_once_every_child_imported_or_unwinds_for_the_owne
         (0, "", "") if command == ["git", "status", "--porcelain"] else capture(command, **kw)))
     monkeypatch.setattr(update_candidate, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
     monkeypatch.setattr(update_merge, "_assisted_head_state", lambda _tx: "in_progress")
-    monkeypatch.setattr(update_merge, "_merge_head_sha", lambda: "")
+    monkeypatch.setattr(update_merge, "_assisted_boot_merge_head", lambda: "")  # no merge choices to preserve
+    monkeypatch.setattr(update_merge, "live_unmerged_paths", lambda: [])
     monkeypatch.setattr(worker_chat_lane, "preload_owner_control_path", lambda: None)
     monkeypatch.setattr(git_ops, "rescue_into_tx", lambda *_args, **_kw: {})
-    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_args: materialized.append(
+    monkeypatch.setattr(update_merge, "materialize_assisted_merge_live", lambda *_args, **_kwargs: materialized.append(
         sorted(worker_ready(slot) for slot in system.workers.WORKERS.values())) or (True, "", "m0"))
     result = update_merge._recover_assisted_on_boot(tx, True)
     if child.startswith("spare_reports"):

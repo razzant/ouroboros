@@ -109,20 +109,23 @@ def test_the_cold_check_counts_the_packaged_trees_the_warm_check_only_what_is_lo
 
 def test_the_launchers_git_asks_for_a_hidden_window(tmp_path, monkeypatch):
     """The packaged GUI launcher is the one Ouroboros process without a console: its own Git calls would open a
-    console window each (one flash per start, two per restart) unless they ask Windows for none."""
+    console window each unless they ask Windows for none, including the probes before each HEAD read."""
     repo, seed, origin = checkout(tmp_path)
     land(repo, "launcher.py")
     head, seen, run = git(repo, "rev-parse", "HEAD"), [], subprocess.run
 
     def recorded(args, **kwargs):
-        seen.append((args[:2], kwargs.pop("creationflags", 0)))
+        seen.append((args, kwargs.pop("creationflags", 0)))
         return run(args, **kwargs)
 
     monkeypatch.setattr(platform_layer, "IS_WINDOWS", True)
     monkeypatch.setattr(bootstrap_module.subprocess, "run", recorded)
     assert bootstrap_module.checkout_sha(repo) == head
     assert bootstrap_module.launcher_sources_changed(repo, origin, bundle_dir=seed) is True
-    assert [args for args, _ in seen] == [["git", "rev-parse"], ["git", "rev-parse"], ["git", "diff"]]
+    executable = bootstrap_module.selected_git()
+    reads = [[executable, "rev-parse", arg] for arg in ("--show-toplevel", "--absolute-git-dir", "HEAD")]
+    assert [args for args, _ in seen[:-1]] == reads * 2
+    assert seen[-1][0][:6] == [executable, "diff", "--quiet", origin, head, "--"]
     assert all(flags & NO_WINDOW for _, flags in seen)
 
 

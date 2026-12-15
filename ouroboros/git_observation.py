@@ -6,10 +6,12 @@ import codecs
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+from pathlib import Path
 import re
 from typing import Callable, Dict, Iterable, Iterator, Optional, Sequence, Union
 
 from ouroboros import argv_budget
+from ouroboros.git_selection import read_git_marker
 
 
 _local_objects_only = ContextVar("git_local_objects_only", default=False)
@@ -121,6 +123,24 @@ def host_git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     result[f"GIT_CONFIG_KEY_{slot}"] = "diff.autoRefreshIndex"
     result[f"GIT_CONFIG_VALUE_{slot}"] = "false"
     return result
+
+
+def merge_head_record(repo: Path, raw_path: bytes) -> str:
+    """One full object ID, or '' only for a missing MERGE_HEAD at Git's reported path."""
+    if not raw_path.endswith(b"\n"):
+        raise ValueError("Git did not return the MERGE_HEAD path")
+    path = repo / os.fsdecode(raw_path.removesuffix(b"\n").removesuffix(b"\r"))
+    if path.name != "MERGE_HEAD":
+        raise ValueError("Git returned an invalid MERGE_HEAD path")
+    try:
+        value = read_git_marker(path, 128)
+    except FileNotFoundError:
+        if not path.parent.is_dir():
+            raise ValueError("the worktree's Git directory is unavailable")
+        return ""
+    if re.fullmatch(rb"[a-f0-9]{40}(?:[a-f0-9]{24})?", value):
+        return value.decode("ascii")
+    raise ValueError("MERGE_HEAD is not a single valid object ID")
 
 
 def unhide_live_entries(git: Callable[..., bytes], present: Callable[[str], bool]) -> set[str]:

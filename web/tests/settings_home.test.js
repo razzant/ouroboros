@@ -1220,6 +1220,32 @@ test('the Updates row takes the update status the version row or the Updates pag
     assert.equal(env.calls.filter((call) => call === '/api/update/status').length, 2, 'only the home\'s own reads went out');
 });
 
+test('the Settings Updates row drops its previous offer when its own GET cannot verify the checkout', async (t) => {
+    const { env, content } = world(t);
+    const { home, answer } = listHome(t, content);
+    await home.refresh([]); // Settings shows the list; a hidden list keeps shared facts without painting them.
+    const offer = { managed: true, update_channel: 'development', current_version: '7.13.3', current_sha: 'a'.repeat(40),
+        latest_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', available: true, safe_to_apply: true, check_ok: true };
+    const refused = { ...offer, current_sha: '', latest_version: '', checked_at: '', available: false, safe_to_apply: false,
+        check_ok: false, warnings: ['git_checkout_unverified:proof unavailable'] };
+    shareStatusRead(offer, updateReadTicket(), 'row');
+    await settle();
+    assert.equal(answer('updates'), '7.13.3 → 7.14.0');
+    const old = updateReadTicket();
+    let shared;
+    env.window.addEventListener('ouro:update-status-read', ({ detail }) => { if (detail.source === 'home') shared = detail.status; });
+    env.routes.set('/api/update/status', async () => reply(refused));
+    await home.refresh(['update']);
+    await settle();
+    assert.equal(answer('updates'), 'Updates are waiting for Git');
+    assert.equal(shared?.available, false);
+    shareStatusRead(offer, old, 'row');
+    assert.equal(answer('updates'), 'Updates are waiting for Git');
+    shareStatusRead(offer, updateReadTicket(), 'page');
+    await settle();
+    assert.equal(answer('updates'), '7.13.3 → 7.14.0');
+});
+
 test('the Updates row orders its own answers like the other readers\': a status the server could not read (HTTP 200) leaves the check it knew and says the attempt it read, and an answer still reading an earlier stage takes back no restart', async (t) => {
     const { env, content } = world(t);
     const gates = [];
