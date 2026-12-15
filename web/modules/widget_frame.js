@@ -248,7 +248,8 @@ export function moduleResizeScript(frameFloor, maxHeight, borderReserve,
             // showing it): the document then gets the height it asks for, once (probing), and stops there for good if
             // it still asks for more; asking nothing more, it stands with nothing armed. An eased box, whose tail asks
             // for a pixel or two at each echo as a follower does, so ends whole; an animation that moves nothing costs
-            // a follower one step.
+            // a follower one step. If motion at a confirmed echo or the next request already ended by the
+            // last confirmation, take that single look immediately and carry the excess across a remount.
             const settling = () => (document.getAnimations?.() || []).some((animation) => animation.playState === 'running'
                 && animation.effect?.getTiming?.().iterations !== Infinity);
             // The card's stop stands in the window it was made in, while it still fits below the ceiling.
