@@ -1534,6 +1534,9 @@ def test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place(more_u
             box.scrollTop = box.scrollHeight - box.clientHeight;
             window.__settingsWrites.length = 0;
             window.__kept = [box.querySelector('[data-provider-lead]').firstChild,
+                             box.querySelector('#agents-service-banner').firstChild,
+                             box.querySelector('#btn-harness-refresh').firstChild,
+                             box.querySelector('#btn-claudexor-restart').firstChild,
                              box.querySelector('[data-maintenance-details]'),
                              box.querySelector('[data-provider-turns]').firstChild];
         }""")
