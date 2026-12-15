@@ -330,6 +330,7 @@ class _Engine(BaseHTTPRequestHandler):
                 "jobId": held["runId"], "runId": held["runId"], "runDir": f"/host/runs/{held['runId']}",
                 "state": state.get("run_states", {}).get(held["runId"], state.get("run_state", "completed"))}})
         if url.path == "/v2/credential-profiles":
+            state.setdefault("profile_reasons", []).append(self.headers.get("X-Claudexor-Profile-Reasons"))
             if state.get("profiles_error"):
                 return self._reply(503, {"code": "accounts_unavailable", "message": "roster unreadable"})
             return self._reply(200, state.get("profiles", {"profiles": [], "accountPools": []}))

@@ -3279,7 +3279,10 @@ verified step for the line the engine runs (OpenCode: `opencode-ai@1`), else the
 engine cannot install an absent program, its family promises no sign-in: no Connect or Add account,
 its accounts stay, and each saved account's row offers no new Sign in either — Check status (the
 shared Refresh path), the Enabled toggle and Remove stay, a sign-in already running keeps its card,
-and an open name-a-account face honours the same decision at its submit. The list
+and an open name-a-account face honours the same decision at its submit. When the engine reports that
+Google ruled out this location for an Antigravity account (claudexor#793), that account's row says
+`Signed in · Unavailable in this location` and shows Google's full sentence. Neither signing in again
+nor refreshing is offered as a fix. The list
 names each program of the newest answered inventory: one lacked says “Not installed where Claudexor
 runs” or the reason, with one press (Install & connect for a family read without accounts, else
 Install: no second account). Stopped, it says once that Connect installs a missing program first,
@@ -3302,18 +3305,20 @@ with the engine's reason, an operation under way or the error of one the owner s
 the newest-release read has answered; without a Details disclosure. Its silence otherwise is
 intentional: an up-to-date program, an engine that is not running or a read the engine
 refused say nothing there (under the rows: the list's one line), while Accounts keeps “Program X ·
-Up to date”. A program the running engine lacks says so on a row read empty or holding one account
-the owner has not switched off, whose press, Install & connect, signs exactly that one in — from a
-CURRENT roster read (a remembered row is no one's choice) and never a disabled account, which the
-line installs for only. Elsewhere the saved accounts become an explicit choice: a select names each
-one, the press starts exactly the account it names, and none is guessed onto it. The answer is
+Up to date”. The row names a missing program and offers Install & connect if it can be installed and
+a CURRENT roster read shows no accounts or exactly one account, enabled and not refused in this
+location. In the latter case the press signs in that account. A remembered row is no one's choice.
+For a disabled account the line installs only. Elsewhere the saved accounts become an explicit choice:
+a select names each one, the press starts exactly the account it names, and none is guessed onto it.
+The answer is
 remembered the moment it is given: a rebuild that replaces the step's DOM renders the account the
 owner last chose, never the name an earlier paint happened to save, and an account the roster no
 longer offers — removed or switched off — never has another stand in as the answer. The select lists
 switched-off accounts among the choices as disabled options — visible, never used or re-enabled by
-the wizard; when nothing enabled is left to choose and the program is installed, the row's press is
-the ordinary Add another, the separate explicit step to a new account, and the off accounts stay
-listed — while the program is missing with saved accounts and no single usable default, the row
+the wizard. An account refused in this location stays listed without an offer to sign in again.
+When nothing usable is left to choose and the program is installed, the row's press is the ordinary
+Add another, the separate explicit step to a new account, and those accounts stay listed — while the
+program is missing with saved accounts and no single usable default, the row
 offers no press at all (the line installs, and an unnamed Connect would create a second account). Uninstallable: the line's reason and
 Check again; elsewhere the line installs it, only on a read that stands (none refused, the program
 listed; else its reason and Check again). Other programs share one “More programs” line. The

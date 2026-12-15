@@ -1022,6 +1022,71 @@ def test_mid_flight_account_change_fences_every_joined_passive_caller_and_error_
     assert claudexor_passive._quota_payload()["reads"]["quota"] == "ok"
 
 
+# Claudexor #793: Google refusing a signed-in Antigravity account where the engine runs, typed only for a reader that
+# asked for it. Synthetic: no real account, the engine's own fixed sentence.
+_AGY_REFUSED = {
+    "profile": {"profile_id": "abroad", "harness_id": "agy", "enabled": True, "kind": "config_dir_login"},
+    "status": {"harness_id": "agy", "profile_id": "abroad", "availability": "available", "verification": "failed",
+               "verification_source": "vendor", "verification_reason": "unsupported_location",
+               "detail": "Your current account is not eligible for Antigravity, because it is not currently available "
+                         "in your location.", "last_verified_at": "2026-12-13T08:00:00.000Z"},  # when Google was asked
+    "identity": None,
+}
+
+
+def test_the_passive_roster_asks_for_profile_reasons_and_keeps_a_typed_refusal_unchanged(passive_engine):
+    engine = passive_engine
+    roster = {"profiles": [deepcopy(_AGY_REFUSED)], "harnessAccounts": [], "accountPools": []}
+    engine.state["responses"]["/v2/credential-profiles"] = roster
+    asked = []
+    engine.state["hooks"]["/v2/credential-profiles"] = lambda request: asked.append(
+        request.headers.get(wire.PROFILE_REASONS_HEADER))
+    engine.provision()
+    with TestClient(_app()) as client:
+        payload = _read(client)
+    assert asked == ["1"]
+    assert payload["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+    assert payload["profiles"] == roster
+
+
+def test_a_sign_in_seen_settled_fences_a_passive_read_begun_before_it(passive_engine):
+    """The settled job may have changed the engine's verdict on its account: a passive read that crossed its answer
+    keeps its quota and drops its roster, and one asked after it starts its own read instead of joining."""
+    from ouroboros.gateway import claudexor_accounts
+
+    engine = passive_engine
+    engine.provision()
+    engine.state["responses"]["/v2/quota"] = deepcopy(ENGINE_FRESHNESS_QUOTA)
+    quota_entered, release = Event(), Event()
+    quota_calls = []
+
+    def hold_first_quota(_request):
+        quota_calls.append(1)
+        if len(quota_calls) == 1:
+            quota_entered.set()
+            assert release.wait(10)
+
+    engine.state["hooks"]["/v2/quota"] = hold_first_quota
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        before = pool.submit(claudexor_passive._quota_payload)
+        try:
+            assert quota_entered.wait(5)
+            claudexor_accounts._login_seen({"job": {"id": "j1", "state": "failed",
+                                                   "outcome": {"reason": "auth_not_ready"}}})
+            engine.state["responses"]["/v2/credential-profiles"] = {
+                "profiles": [deepcopy(_AGY_REFUSED)], "harnessAccounts": [], "accountPools": []}
+            after = pool.submit(claudexor_passive._quota_payload).result(5)
+        finally:
+            release.set()
+        fenced = before.result(5)
+    assert fenced["reads"] == {"catalog": "not_read", "accounts": "not_read", "quota": "ok"}
+    assert fenced["profiles"] == {} and fenced["unified_accounts"] is False
+    assert fenced["quota"] == ENGINE_FRESHNESS_QUOTA["snapshots"]
+    assert after["reads"] == {"catalog": "not_read", "accounts": "ok", "quota": "ok"}
+    assert after["profiles"]["profiles"] == [_AGY_REFUSED]
+    assert len(quota_calls) == 2 and claudexor_passive._PASSIVE_IN_FLIGHT == {}
+
+
 def test_simultaneous_http_quota_requests_coalesce_on_loop_before_thread_dispatch(
     passive_engine, monkeypatch,
 ):

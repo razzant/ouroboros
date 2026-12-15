@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { STATUS_READ_LIFETIME_MS } from '../modules/claudexor_status_store.js';
+import { STATUS_READ_LIFETIME_MS, accountRows } from '../modules/claudexor_status_store.js';
 import { normalizeConsciousness } from '../modules/consciousness_api.js';
 import { AUTONOMY_LEVELS } from '../modules/consciousness_autonomy.js';
 import { cardWords, initConsciousnessDashboard, waitWords } from '../modules/consciousness_dashboard.js';
@@ -18,7 +18,9 @@ import { CODE_PREFIX, applyPayload, setMissTransport } from '../modules/i18n.js'
 import { campaignView, initEvolution, whenMode, whenName, whenWords } from '../modules/evolution.js';
 import { CODECS, GUARDED_WRITERS, HIDDEN_WHEN, bindSettingRows, commitSetting, forgetSettingRows, outcomeLine, readSettings, settingsReadMessage, settingsRow,
     settingsSnapshot } from '../modules/settings_controls.js';
+import { quotaSummary } from '../modules/harness_accounts.js';
 import { spendGapsWords } from '../modules/route_editor_primitives.js';
+import { quotaBars } from '../modules/settings_accounts.js';
 import { ROWS, rowById, rowsOf } from '../modules/settings_rows.js';
 import { initStorage } from '../modules/storage.js';
 import { initUpdateStatus } from '../modules/update_status.js';
@@ -1782,6 +1784,64 @@ test('Subscriptions: one door per kind of account in counted facts (never an ave
     }
     assert.deepEqual(subscriptionDoors(null, { transportError: 'HTTP 502' }).map((door) => door.meta), ['The accounts could not be read now.']);
     assert.deepEqual(subscriptionDoors(passive({ profiles: { profiles: [] }, quota: [] }), { nowMs: NOW }).map((door) => door.meta), ['No subscription account yet.']);
+});
+
+test('Subscriptions: an account Google refuses where it runs takes no turn and has no room, said apart from the owner\'s switch (#793)', () => {
+    // Claudexor #793, synthetic: Google refuses "abroad" where the engine runs, typed on its own status; "home" has room.
+    const refused = { availability: 'available', verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+        detail: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const agy = (id, name, status = {}, enabled = true) => ({ profile: { harness_id: 'agy', profile_id: id, display_name: name, enabled },
+        status: { harness_id: 'agy', profile_id: id, ...status }, identity: {} });
+    const doors = subscriptionDoors(passive({ profiles: { profiles: [agy('home', 'Home'), agy('abroad', 'Abroad', refused),
+        agy('spare', 'Spare', refused, false)] }, quota: [windowOf('agy', 'home', 0.3, inHours(4))],
+        quota_absences: [{ subject: { harness: 'agy', subject_id: 'abroad' }, reason: 'refresh_failed', detail: refused.detail }] }), { nowMs: NOW });
+    assert.deepEqual(doors[0], { path: 'accounts/agy', name: 'Antigravity', harness: 'agy', value: 'Has room', tone: '',
+        meta: '1 in rotation · 1 unavailable in this location · 1 out of rotation' });
+    // Alone it leaves none in rotation, and its failed usage read is no measurement of room.
+    const alone = subscriptionDoors(passive({ profiles: { profiles: [agy('abroad', 'Abroad', refused)] }, quota: [] }), { nowMs: NOW });
+    assert.deepEqual([alone[0].value, alone[0].tone, alone[0].meta], ['None in rotation', '', '1 unavailable in this location']);
+});
+
+test('Subscriptions count a failed sign-in as Accounts does: waiting for its owner, never in rotation or room by its older window (#793)', () => {
+    // Synthetic Antigravity accounts: two signed in, one Google refuses where the engine runs, one whose sign-in expired.
+    const typed = { availability: 'available', verification: 'failed', verification_source: 'vendor', verification_reason: 'unsupported_location',
+        detail: 'Your current account is not eligible for Antigravity, because it is not currently available in your location.' };
+    const untyped = { availability: 'available', verification: 'failed', verification_source: 'vendor', detail: typed.detail };
+    const expired = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    const passed = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+    const agy = (id, status, enabled = true) => ({ profile: { harness_id: 'agy', profile_id: id, display_name: id, enabled },
+        status: { harness_id: 'agy', profile_id: id, ...status }, identity: {} });
+    const quota = [windowOf('agy', 'home', 0.3, inHours(4)), windowOf('agy', 'work', 1, inHours(6)), windowOf('agy', 'lapsed', 0.1, inHours(3))];
+    const mixed = passive({ profiles: { profiles: [agy('home', passed), agy('work', passed), agy('abroad', typed), agy('lapsed', expired)] }, quota });
+    const [door] = subscriptionDoors(mixed, { nowMs: NOW });
+    assert.deepEqual([door.value, door.tone, door.meta], ['1 of 2 have room', '',
+        '2 in rotation · 1 at the limit · next reset in 6h · 1 unavailable in this location · 1 needs sign-in']);
+    const { words } = quotaBars(accountRows(mixed), mixed);
+    for (const fact of ['2 in rotation', '1 unavailable in this location', '1 needs sign-in']) assert.ok(words.includes(fact), words);
+    // The expired account's window stays its own reading; only this summary no longer counts it as room.
+    assert.match(quotaSummary(quota, 'agy', 'lapsed', { nowMs: NOW }).label, /^10% used/);
+    // Google's words without the type (an older engine) are an ordinary failed sign-in; an unknown login stays in rotation,
+    // not checked, and a switched-off account stays out of rotation whatever its sign-in.
+    const plain = passive({ profiles: { profiles: [agy('home', passed), agy('fresh', { availability: 'unknown', verification: 'not_run' }),
+        agy('abroad', untyped), agy('lapsed', expired), agy('spare', expired, false)] }, quota });
+    assert.deepEqual(subscriptionDoors(plain, { nowMs: NOW }).slice(0, 1).map(({ value, meta }) => [value, meta]),
+        [['1 of 2 have room', '2 in rotation · 1 not checked · 2 need sign-in · 1 out of rotation']]);
+});
+
+test('Subscriptions: a failed token or key check takes no turn and asks for no native sign-in (#793)', () => {
+    // Only config_dir_login supports native login. An older engine may name no kind at all.
+    const failed = { availability: 'unavailable', verification: 'failed', verification_source: 'vendor', detail: 'Session expired.' };
+    const passed = { availability: 'available', verification: 'passed', verification_source: 'vendor' };
+    const claude = (id, kind, status, enabled = true) => ({ profile: { harness_id: 'claude', profile_id: id, display_name: id, enabled,
+        ...(kind ? { credential_kind: kind } : {}) }, status: { harness_id: 'claude', profile_id: id, ...status }, identity: {} });
+    const quota = [windowOf('claude', 'max', 0.4, inHours(3)), windowOf('claude', 'key', 0.1, inHours(4)), windowOf('claude', 'token', 0.1, inHours(5))];
+    const mixed = passive({ profiles: { profiles: [
+        claude('max', 'config_dir_login', passed), claude('key', 'api_key', failed), claude('token', 'oauth_token', failed),
+        claude('lapsed', 'config_dir_login', failed), claude('legacy', '', failed), claude('spare', 'api_key', failed, false)] }, quota });
+    assert.deepEqual(subscriptionDoors(mixed, { nowMs: NOW }).slice(0, 1).map(({ value, meta }) => [value, meta]),
+        [['Has room', '1 in rotation · 2 need sign-in · 2 failed verification · 1 out of rotation']]);
+    // The window stays the account's own reading, even though it can no longer count as room.
+    assert.match(quotaSummary(quota, 'claude', 'key', { nowMs: NOW }).label, /^10% used/);
 });
 
 test('Costs reads subscriptions only through the passive view, on show and Refresh, and its doors open Accounts with a way back', async (t) => {

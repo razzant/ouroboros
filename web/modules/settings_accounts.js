@@ -66,6 +66,28 @@ function providerMarkHtml(harness) {
     return `<svg width="16" height="16" viewBox="${mark.viewBox}" fill="currentColor" aria-hidden="true"><path d="${mark.path}"/></svg>`;
 }
 
+/** An account that takes turns now: switched on, with no failed sign-in check (`needsSignIn`), and not refused by
+ *  Google where it runs (#793). It does not prove a sign-in: an account whose login was never verified counts too.
+ *  A provider's head counts by it, and so does its page's lead. */
+const takesTurns = (row, known) => row.enabled !== false && !needsSignIn(row, known) && !row.location_refusal;
+
+/**
+ * A provider page's lead: what taking turns gives its accounts, promised to none out of rotation, waiting for a
+ * sign-in or refused where it runs. '' where they were not read, or where a program stands alone.
+ */
+export function providerLead(rows, known = true) {
+    if (!known) return '';
+    if (!rows.length) return 'No account yet.';
+    const turns = rows.filter((row) => takesTurns(row, known)).length;
+    if (turns === rows.length && turns === 1) return 'One account. Add a second one and they take turns.';
+    if (turns > 1) {
+        const count = turns === rows.length ? `${turns}` : `${turns} of ${rows.length}`;
+        return `${count} accounts take turns, so a spent quota does not stop the work.`;
+    }
+    if (rows.length === 1) return 'One account, not in rotation now.';
+    return `${rows.length} accounts, ${turns || 'none'} in rotation now.`;
+}
+
 /**
  * What a provider's head says in the list, from what the shared accounts store already holds (`group`: one of
  * `accountGroups`, or `{ programOnly }` for another program the engine lists): how many of its accounts take turns,
@@ -99,7 +121,7 @@ export function providerRowFacts(group, { accountsRead = READ_OK, asked = true, 
     const say = (words, chip = null) => ({ meta: [words, update].filter(Boolean).join(' · '), chip, action });
     const known = accountsRead === READ_OK;
     const waiting = group.rows.filter((row) => needsSignIn(row, known)).length;
-    const turns = group.rows.filter((row) => row.enabled !== false && !needsSignIn(row, known)).length;
+    const turns = group.rows.filter((row) => takesTurns(row, known)).length;
     const familyLine = () => `${turns} of ${total} in rotation${known ? '' : ' · last known'}`;
     const signInChip = () => (waiting ? { text: `${waiting} ${waiting === 1 ? 'needs' : 'need'} sign-in`, tone: 'warn' } : null);
     // The press speaks first. A family with accounts keeps its own line and the press rides beside it; a program alone,
@@ -151,28 +173,31 @@ export function quotaLeft(payload, row) {
 
 /**
  * A provider's accounts at a glance: one bar each, as tall as the quota it has left, and the line under them. `state`:
- * `ok` (in rotation; `left` null when its window was not read), `spent`, `need` (sign-in), `off` (out of rotation).
- * In the picture's order: the ones that take turns by what they have left, then spent, then the ones that wait.
+ * `ok` (in rotation; `left` null when its window was not read), `spent`, `away` (Google refuses it where it runs,
+ * #793), `need` (sign-in), `off` (out of rotation). In the picture's order: the ones that take turns by what they have
+ * left, then spent, then the ones that wait.
  */
 export function quotaBars(rows, payload, { accountsRead = READ_OK, quotaRead = READ_OK } = {}) {
     const known = accountsRead === READ_OK;
-    const rank = { ok: 0, spent: 1, need: 2, off: 3 };
+    const rank = { ok: 0, spent: 1, away: 2, need: 3, off: 4 };
     const bars = rows.map((row) => {
         const spent = quotaSummary(payload?.quota || [], row.harness, row.profile_id, { quotaRead, absences: payload?.quota_absences || [] }).exhausted;
-        const state = needsSignIn(row, known) ? 'need' : row.enabled === false ? 'off' : spent ? 'spent' : 'ok';
+        const state = needsSignIn(row, known) ? 'need' : row.enabled === false ? 'off' : row.location_refusal ? 'away' : spent ? 'spent' : 'ok';
         return { state, left: state === 'ok' && quotaRead === READ_OK ? quotaLeft(payload, row) : null };
     }).sort((a, b) => rank[a.state] - rank[b.state] || (b.left ?? -1) - (a.left ?? -1));
     const count = (state) => bars.filter((bar) => bar.state === state).length;
     const words = [`${count('ok') + count('spent')} in rotation`, count('spent') ? `${count('spent')} spent` : '',
+        count('away') ? `${count('away')} unavailable in this location` : '',
         count('need') ? `${count('need')} ${count('need') === 1 ? 'needs' : 'need'} sign-in` : '', count('off') ? `${count('off')} out of rotation` : ''];
     return { bars, words: words.filter(Boolean).join(' · ') };
 }
 
 /** The lead mark of an account's row: the owner's dot while it needs sign-in, else what is left of its window as a
- *  ring (an empty one when no reading says, or it is out of rotation). */
+ *  ring (an empty one when no reading says, or rotation does not take it: switched off, or refused by Google where it
+ *  runs, #793; what was read of its window stays under its More). */
 function accountMarkHtml({ row, badge }, payload) {
     if (row.enabled !== false && badge.tone === 'error') return statusMarkHtml('', { shape: 'dot', hue: 'owner' });
-    const left = row.enabled === false ? null : quotaLeft(payload, row);
+    const left = row.enabled === false || row.location_refusal ? null : quotaLeft(payload, row);
     const around = 2 * Math.PI * 9;
     const arc = (share, name) => `<circle class="${name}" cx="12" cy="12" r="9" stroke-dasharray="${(share * around).toFixed(2)} ${around.toFixed(2)}" transform="rotate(-90 12 12)"/>`;
     return `<svg class="settings-gauge" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">`
@@ -577,8 +602,7 @@ function mountProvider(container, { path }) {
         const rows = accountsUnsupported ? [] : accountRows(payload).filter((row) => row.harness === harness);
         // A program installed alone (no account family) has no account to speak of here.
         const known = reads.accountsRead === READ_OK && accountGroups(payload, { accountsUnsupported }).some((group) => group.harness === harness);
-        const lead = !known ? '' : rows.length > 1 ? `${rows.length} accounts take turns, so a spent quota does not stop the work.`
-            : rows.length ? 'One account. Add a second one and they take turns.' : 'No account yet.';
+        const lead = providerLead(rows, known);
         writeText(find('[data-provider-lead]'), lead);
         // The glance is for many accounts, over windows that were really read.
         const glance = known && reads.quotaRead === READ_OK && rows.length > 3 ? quotaBars(rows, payload, reads) : null;
