@@ -634,7 +634,7 @@ test('the API section is badged by what is entered: a key or a local model reads
         let html = '';
         await withWizard({ ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, ...initialState } }, query,
             ({ doc }) => { html = doc.getElementById('root').innerHTML; });
-        return html.match(/<span class="selection-badge">([^<]*)<\/span>/)?.[1];
+        return html.match(/<span[^>]*class="selection-badge"[^>]*>([^<]*)<\/span>/)?.[1];
     };
     assert.equal(await badge('badge=nothing', {}), 'Optional');
     assert.equal(await badge('badge=key', { openrouterKey: 'sk-or-v1-abcdefghijklmnop' }), 'Configured');
@@ -644,6 +644,35 @@ test('the API section is badged by what is entered: a key or a local model reads
     await withWizard({ ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, localSource: '/models/local-test.gguf' } },
         'badge=local-open', ({ doc }) => { html = doc.getElementById('root').innerHTML; });
     assert.match(html, /data-collapse="api-access"\s+open>/);
+    // A plan with no key: More options opens on what was entered and still reads Optional.
+    await withWizard({ ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, zaiPlan: 'coding' } },
+        'badge=plan-only', ({ doc }) => { html = doc.getElementById('root').innerHTML; });
+    assert.match(html, /data-collapse="more-providers"\s+open>/);
+    assert.match(html, /id="wizard-more-providers-badge" class="selection-badge">Optional</);
+});
+
+test('typing a key or a local source updates the inner disclosure badges live; clearing it reverts the badge', async () => {
+    await withWizard(BOOTSTRAP, 'badge=live-typing', async ({ doc }) => {
+        const badgeText = (id) => doc.getElementById(id).textContent;
+        const type = (id, value) => { const input = doc.getElementById(id); input.value = value; input.fire('input'); };
+        // The outer Accounts badge is drawn by accessRowState (its own test); here the two inner ones, which
+        // used to stay as rendered until the next full render.
+        type('zai-key', 'zai-test-key-not-real');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'typing a "more options" key live-badges that disclosure');
+        assert.equal(badgeText('wizard-local-model-badge'), 'Optional', 'unrelated to the local model disclosure');
+        type('zai-key', '');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'clearing it by typing reverts the badge the same way');
+        // A region or plan holds the section open but is no credential: no connection becomes ready, so it stays Optional.
+        type('zai-plan', 'coding');
+        type('minimax-region', 'cn_zh');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'a plan or region alone configures nothing');
+        type('zai-key', 'zai-test-key-not-real');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'its key makes the connection ready');
+        type('zai-key', '');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'the plan and region left behind configure nothing');
+        type('local-source', '/models/local-test.gguf');
+        assert.equal(badgeText('wizard-local-model-badge'), 'Configured', 'typing a local source live-badges that disclosure');
+    });
 });
 
 test('setup says why the built-in model runs on the processor, offers Stop while it loads, and takes an 80,000 window', async () => {
@@ -1445,6 +1474,36 @@ test('the summary warns, and still offers Start, when no reviewer reads the work
     assert.match(await summaryHtml('pool=reader', { availableSubagents: withReader }), /data-review-pool-warning hidden><\/div>/);
 });
 
+// With only a named key, the built-in key field and its note stay folded in More options.
+// Summary shows the same routing notice before Start on either path.
+test('before Start the summary says once how AI/ML API routes requests, for a flat or a named key that can send', async () => {
+    const note = BOOTSTRAP.contract.providerFields.find((field) => field.settingKey === 'AIMLAPI_API_KEY').note;
+    assert.match(note, /does not request zero data retention/);
+    const named = (extra = {}) => ({ kind: 'aimlapi', name: 'team', api_key: BOOTSTRAP.secretPlaceholder || '***', enabled: true, ...extra });
+    const summaryHtml = async (query, initial) => {
+        let html = '';
+        const bootstrap = { ...BOOTSTRAP, stepOrder: ['summary', ...BOOTSTRAP.stepOrder.filter((step) => step !== 'summary')],
+            initialState: { ...BOOTSTRAP.initialState, ...initial } };
+        await withWizard(bootstrap, query, ({ doc }) => { html = doc.getElementById('root').innerHTML; });
+        return html;
+    };
+    const shown = new RegExp(`</details>[\\s\\S]*<div class="wizard-inline-note" data-routing-notice>${note.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}</div>`);
+    for (const [query, initial] of [['named-only', { connections: [named()] }], ['flat', { aimlapiKey: 'fixture-key-not-real' }],
+        ['flat-and-named', { aimlapiKey: 'fixture-key-not-real', connections: [named()] }]]) {
+        const html = await summaryHtml(query, initial);
+        assert.match(html, shown, `${query}: visible after the folded assignments, never inside them`);
+        assert.equal(html.split('does not request zero data retention').length, 2, `${query}: said once on the screen`);
+        assert.match(html, /Start Ouroboros/);
+    }
+    // A key switched off, holding no credential, or none at all: nothing to claim.
+    for (const [query, initial] of [['disabled', { connections: [named({ enabled: false })] }],
+        ['unconfigured', { connections: [named({ api_key: '' })] }], ['none', {}]]) {
+        const html = await summaryHtml(query, initial);
+        assert.match(html, /data-routing-notice hidden><\/div>/, query);
+        assert.doesNotMatch(html, /does not request zero data retention/, query);
+    }
+});
+
 // Audit 05.11 item 13: with a subscription, Summary says what an exhausted quota does. A set Fallback continues the
 // work before any wait (PR #1443); without one the work waits for the reset. A model row names its source in words.
 test('Summary says what an exhausted subscription quota does, with and without a Fallback', async () => {
@@ -1530,6 +1589,14 @@ test('Summary says what an exhausted subscription quota does, with and without a
     partly = [{ name: 'all model roles', condition: 'off_peak_usd' }, { name: 'Web search', condition: 'usd' }];
     const partial = await summary('limits-partly-counted', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
     assert.match(partial.budget, /id="budget-gaps"[^>]*>Partly counted: all model roles \(text only, off-peak, USD only\); Web search \(USD only\)\.<\/div>/);
+    // AI/ML API: counted only when its reply states a price, so the line says so (and never "Not counted").
+    partly = [{ name: 'Main', condition: 'reported' }];
+    const reported = await summary('limits-aimlapi-reported', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
+    assert.match(reported.budget, /id="budget-gaps"[^>]*>Partly counted: Main \(when AI\/ML API reports a price\)\.<\/div>/);
+    assert.doesNotMatch(reported.budget, /Not counted/);
+    partly = [{ name: 'Fallback', condition: 'off_peak_usd' }, { name: 'Fallback', condition: 'reported' }];
+    const mixed = await summary('limits-mixed-conditions', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
+    assert.match(mixed.budget, /id="budget-gaps"[^>]*>Partly counted: Fallback \(text only, off-peak, USD only · when AI\/ML API reports a price\)\.<\/div>/);
 });
 
 // What the Consciousness step says its wakes spend follows how the draft reaches models: only subscriptions and Kimi Code
@@ -2447,6 +2514,19 @@ test('the Z.ai Vision default stays inside a Z.ai-only setup', async () => {
         const body = await finishFromAccounts(FRESH, `zai-boundary-${query}`, { inputs, models });
         assert.equal(body.OUROBOROS_MODEL_VISION, '', query);
     }
+});
+
+test('a fresh AI/ML API-only setup proposes its Main and Light, no separate Vision, and keeps a chosen one', async () => {
+    const key = 'aimlapi-test-key-not-a-secret';
+    const { main, light, vision } = BOOTSTRAP.modelDefaults.aimlapi;
+    assert.deepEqual([main, light, vision], ['aimlapi::anthropic/claude-sonnet-5.5', 'aimlapi::google/gemini-3.8-flash', '']);
+    const body = await finishFromAccounts(FRESH, 'aimlapi-fresh', { inputs: { 'aimlapi-key': key } });
+    // An empty Vision follows Main as usual; a separate model receives media originals only once the owner names one.
+    assert.deepEqual([body.AIMLAPI_API_KEY, body.OUROBOROS_MODEL, body.OUROBOROS_MODEL_LIGHT, body.OUROBOROS_MODEL_VISION],
+        [key, main, light, '']);
+    const chosen = await finishFromAccounts(FRESH, 'aimlapi-owner-vision',
+        { inputs: { 'aimlapi-key': key }, models: { 'vision-model': light } });
+    assert.equal(chosen.OUROBOROS_MODEL_VISION, light);
 });
 
 test('fresh local Main with a Z.ai key has no remote Vision suggestion in either input order', async () => {

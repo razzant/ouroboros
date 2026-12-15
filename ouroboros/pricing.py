@@ -869,7 +869,7 @@ def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
     Callers classifying a requested model may omit the provider to parse the route."""
     provider_name = str(provider or "").strip().lower()
     if provider_name in {"local", "openrouter", "openai", "anthropic", "openai-compatible", "cloudru", "gigachat",
-                         "minimax", "deepseek", "zai", "claudexor", "unknown"}:
+                         "minimax", "deepseek", "zai", "aimlapi", "claudexor", "unknown"}:
         return provider_name
     if provider_name:
         return "unknown"
@@ -1075,14 +1075,18 @@ def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, mo
                  search: bool = False, full_route: str = "", live: bool = False, has_nontext_input: bool = False) -> str:
     """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money), ``catalog``
     (its provider's live catalog, ``get_pricing``), ``manual`` (the owner's own tariff for a route no catalog prices,
-    ``manual_pricing``; ``full_route`` names its connection), ``unknown`` (a call adds nothing to known spend), or
-    only under a condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
+    ``manual_pricing``; ``full_route`` names its connection), ``reported`` (AI/ML API: no catalog or owner's tariff
+    prices it, a call counts by the price its reply states, ``_usage_response.response_reported_price``, and adds
+    nothing to known spend when it states none), ``unknown`` (a call adds nothing to known spend), or only under a
+    condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
     ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed in USD) or
     ``usd`` (a search on a key billed in USD). Cloud.ru uses ``live`` only for Settings' current read;
     a draft does not acquire a live dispatch revision. ``has_nontext_input`` needs a Cloud.ru free row."""
     kind = str(provider or "").strip().lower()
     if kind in ("local", "claudexor"):
         return "local" if kind == "local" else "subscription"
+    if kind == "aimlapi":
+        return "reported"
     if kind == "deepseek":
         from ouroboros.pricing_catalog import price_condition
 
@@ -1141,11 +1145,15 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
     configured ones has; the Safety Supervisor only while a Safety mode asks it), a leg of built-in web search (a
     later one runs when the earlier fails, as a fallback model does), enabled API helpers (``Agents``;
     ``subagents`` is the resolved catalog, else the document's). Partly counted, ``{name, condition}``: a group whose
-    every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``).
+    every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``;
+    ``reported``, a call whose reply states its price, stands beside either and beside an unpriced route, so such a
+    group is in both lists, its published condition kept): a group under two conditions is named once for each.
     ``off_peak_usd`` and the owner's flat tariff (``manual``) price text alone, so Vision, whose every call carries an
     image, is not counted there. Cloud.ru Vision needs a fresh free tariff; paid text rates cannot bound it.
-    A flat tariff does not cover a special mode (``special_mode``). The Main chat's own model joins Main's routes
-    only while the owner's tariff prices it, so an empty table leaves the display as it was.
+    Neither is a group whose calls on a route are sent in a special mode, the tier their dispatch resolves
+    (``special_mode``): a flat tariff does not cover it. The Main chat's own model joins Main's routes only while
+    the owner's tariff or its own replies price it (``manual``, ``reported``): with an empty table only an AI/ML API
+    chat changes what Main shows.
     ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
     beneath every role resolves here too."""
     from ouroboros.composer_cognition import main_chat_choice
@@ -1241,34 +1249,44 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
             return "unknown"
         return "unknown" if said == "manual" and special_mode(model, local, role, override=override) else said
 
-    def condition(sources: List[str]) -> str:
-        return ("unknown" if "unknown" in sources else "off_peak_usd" if "off_peak_usd" in sources
-                else "usd" if "usd" in sources else "")
+    def conditions(sources: List[str]) -> List[str]:
+        # An unpriced route hides a published entry's condition unless a reply's own price keeps the group partly
+        # counted: then every condition its counted calls carry is said beside the gap.
+        published = [c for c in ("off_peak_usd", "usd") if c in sources][:1]
+        reported = ["reported"] if "reported" in sources else []
+        head = (["unknown"] + (published if reported else [])) if "unknown" in sources else published
+        return head + reported
 
-    def manually_priced(model: str, local: bool) -> bool:
+    def joins_main(model: str, local: bool) -> bool:
         route = parse_model_route(model, use_local=local)
-        return price_source(route.kind, settings, route.model, full_route=model) == "manual"
+        return price_source(route.kind, settings, route.model, full_route=model) in ("manual", "reported")
 
     def role_routes(role: str) -> List[Tuple[str, bool]]:
         routes = _role_routes(settings, role)
         # An empty table retains the original notice. Once configured, a missing price is a gap,
         # never a reason to drop the deployment's reserve routes from its Safety group.
-        if role == "safety" and managed is not None and has_configured_tariffs(settings):
-            return [(model, local) for model, local, _account in managed.routes()]
-        if role == "main" and chat_route and chat_route not in routes and manually_priced(*chat_route):
+        if role == "safety" and managed is not None:
+            reserves = [(model, local) for model, local, _account in managed.routes()]
+            # Without one, a reserve that only its reply prices (reported) still joins: Safety can send it.
+            return reserves if has_configured_tariffs(settings) else [
+                *routes, *(route for route in reserves if route not in routes and source(*route, role=role) == "reported")]
+        if role == "main" and chat_route and chat_route not in routes and joins_main(*chat_route):
             return [*routes, chat_route]
         return routes
 
     routed = [(role, label, role_routes(role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
-    routed = [(label, condition([("unknown" if said in ("off_peak_usd", "manual") and role == "vision" else said)
-                                 for said in (source(model, local, role=f"fallback:{index}" if role == "fallback" else role)
-                                              for index, (model, local) in enumerate(routes))]))
+    routed = [(label, conditions([("unknown" if said in ("off_peak_usd", "manual") and role == "vision" else said)
+                                  for said in (source(model, local, role=f"fallback:{index}" if role == "fallback" else role)
+                                               for index, (model, local) in enumerate(routes))]))
               for role, label, routes in routed if any(model for model, _ in routes)]
     groups: List[Tuple[str, str]] = []
-    for kind in ("unknown", "off_peak_usd"):
-        roles = [label for label, said in routed if said == kind]
-        groups += [("all model roles", kind)] if len(roles) > 1 and len(roles) == len(routed) else [
-            (label, kind) for label in roles]
+    # Roles fold into `all model roles` only when each is counted alike; a role both unpriced and reported, or one
+    # under a condition the others lack, is named itself (one partly counted line), never folded and named again.
+    whole = len(routed) > 1 and all(said == routed[0][1] for _label, said in routed) and not (
+        len(routed[0][1]) > 1 and "unknown" in routed[0][1])
+    for kind in ("unknown", "off_peak_usd", "reported"):
+        roles = [label for label, said in routed if kind in said]
+        groups += [("all model roles", kind)] if whole and roles else [(label, kind) for label in roles]
     try:
         from ouroboros.search_routes import resolve_web_search_route
         legs = resolve_web_search_route(settings=settings).get("legs") or []
@@ -1281,15 +1299,12 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
             route = connection_id(name, leg.get("connection", "")) + "::" + (leg.get("model") or "search")
             price = price_source(name, settings, search=True, full_route=route)
             search_prices.append("unknown" if price == "catalog" and private_base(route) else price)
-    said = condition(search_prices)
-    if said:
-        groups.append(("Web search", said))
+    groups += [("Web search", said) for said in conditions(search_prices)]
     rows = [row for row in catalog_rows
             if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
-    said = condition([source(str(route.get("target_id") or ""), None,  # a row's label is its lane
-                             override=str(row.get("processing_preference") or "") or None)  # the row's own tier
-                      for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])
-    if said:
-        groups.append(("Agents", said))
+    groups += [("Agents", said) for said in conditions([
+        source(str(route.get("target_id") or ""), None,  # a row's label is its lane
+               override=str(row.get("processing_preference") or "") or None)  # the row's own tier
+        for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])]
     return ([name for name, kind in groups if kind == "unknown"],
             [{"name": name, "condition": kind} for name, kind in groups if kind != "unknown"])

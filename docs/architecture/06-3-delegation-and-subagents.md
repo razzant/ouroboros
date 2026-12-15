@@ -46,7 +46,7 @@ Tasks coordinate via `tree_note`/`tree_read`; a parent releases a child's constr
 
 Undisclosed cash adds zero only to known totals; `TOTAL_BUDGET` cannot fence it, and no bound or charge is invented.
 
-**Native input.** `_usage_response._normalized_input_token_usage` accepts exactly total/read/write nonnegative integers or null. `delegate_collection` appends `llm_usage` after accounting; reviewers observe attach-only. Read facts survive continuation/cancel failures; replay dedupes, and event loss never warrants repeat inference. Filters keep `input_token_usage`; `run_id`/`usage_scope=run` mark sessions (model unknown; final model and account in `observed_attempt`); legacy or tokenless rows stay unknown. `effort_evidence.session_prompt_cache_ttl_request` sends captured `promptCacheTtl` tiers; Default and continuations omit it.
+**Native input.** `delegate_custody_usage.disclosed_input_split` accepts exactly total/read/write nonnegative integers or null. `delegate_collection` appends `llm_usage` after accounting; reviewers observe attach-only. Read facts survive continuation/cancel failures; replay dedupes, and event loss never warrants repeat inference. Filters keep `input_token_usage`; `run_id`/`usage_scope=run` mark sessions (model unknown; final model and account in `observed_attempt`); legacy or tokenless rows stay unknown. `effort_evidence.session_prompt_cache_ttl_request` sends captured `promptCacheTtl` tiers; Default and continuations omit it.
 
 #### Nanny, transport and custody
 

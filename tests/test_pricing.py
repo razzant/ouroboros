@@ -179,6 +179,29 @@ def test_a_slash_key_is_a_literal_model_id_and_only_double_colon_names_a_provide
             assert usage_admission._route_evidence(("openai::gpt-x", False, "", False), "cache")[1] == bound
 
 
+def test_ai_ml_api_counts_only_its_replies_price_whatever_the_owners_table_says(monkeypatch):
+    """First release (#5240): an AI/ML API call counts by the price its reply states, even beside the owner's tariff
+    (``manual_pricing.PINNED_ROUTES``). Neither an explicit nor a bare zero tariff pins on it, so neither admits its paid
+    call at a reached global limit; a bare id keeps pricing every other route it names (the test above)."""
+    from ouroboros import usage_admission
+    from ouroboros.pricing import price_source
+
+    free = dict.fromkeys(("input", "cache_read", "cache_write", "output"), 0)
+    target = {"provider": "aimlapi", "usage_model": "aimlapi/m", "resolved_model": "m",
+              "base_url": "https://api.aimlapi.com/v1"}
+    monkeypatch.setenv("AIMLAPI_API_KEY", "fixture")
+    # An AI/ML API route is priced only by what its reply states; the neighbouring routes keep their own answers.
+    assert price_source("aimlapi") == "reported"
+    assert price_source("openrouter", {}) == "catalog" and price_source("openai", {}) == "unknown"
+    for table in ({"aimlapi::m": free}, {"m": free}):
+        assert _pin(target, table=table) == {"provider_reported_cost_only": True}
+        assert price_source("aimlapi", {"AIMLAPI_API_KEY": "fixture", "OUROBOROS_MANUAL_PRICING": table}, "m",
+                            full_route="aimlapi::m") == "reported"
+        with patch("ouroboros.config.runtime_setting", lambda key, default="", table=table: json.dumps(table)
+                   if key == "OUROBOROS_MANUAL_PRICING" else default):
+            assert usage_admission._route_evidence(("aimlapi::m", False, "", False), "cache")[1] is None
+
+
 def test_an_invalid_selected_tariff_stays_unknown_and_blocks_a_cheaper_fallback():
     valid = {"input": 0.0, "cache_read": 0.0, "output": 0.0}
     for broken in (None, [], "1", {}, {"input": 1}, {**_RATES, "input": -1}, {**_RATES, "input": True},
@@ -399,6 +422,14 @@ def test_manual_coverage_uses_the_deployments_own_safety_routes_and_tier(monkeyp
         assert ("Safety Supervisor" in spend_coverage({**settings, "OUROBOROS_MANUAL_PRICING": active})[0]) == gap
     for disabled in ({}, "{}", "", "invalid"):
         assert "Safety Supervisor" not in spend_coverage({**settings, "OUROBOROS_MANUAL_PRICING": disabled})[0]
+    # Without a table a reserve that only its reply prices still names that condition; an unpriced one stays unnamed.
+    policy = deployment_policy.parse_policy(b'{"version":1,"safety":{"checker":{"model":"claudexor::codex=org-judge",'
+                                            b'"fallbacks":["openai::a","aimlapi::anthropic/claude-sonnet-5.5"]}}}')
+    settings = deployment_policy.effective_settings(settings)
+    for disabled in ({}, "invalid"):
+        gaps, conditions = spend_coverage({**settings, "OUROBOROS_MANUAL_PRICING": disabled})
+        assert "Safety Supervisor" not in gaps
+        assert {"name": "Safety Supervisor", "condition": "reported"} in conditions
 
 
 def test_spend_coverage_keeps_a_switched_off_catalogs_rows_independent_reviewers(monkeypatch):
@@ -523,8 +554,9 @@ def test_costs_names_the_groups_the_dispatch_sends_in_a_special_mode(monkeypatch
 def test_the_main_label_separates_the_chats_own_model_from_mains_authored_tier(monkeypatch):
     """The Main chat on a model of its own runs there as the lead role: at its chip's tier, never at Main's authored
     one, so a Fast Main role does not make its Default or Standard chat uncounted — only its own Fast chip does. The
-    chat's model joins Main's routes only while the owner's tariff prices it, so an empty table leaves the display as
-    it was: Main's catalog-priced route stays counted and the chat's unpriced model never appears."""
+    chat's model joins Main's routes only while the owner's tariff or its own replies price it, so an empty table
+    leaves the display as it was: Main's catalog-priced route stays counted and the chat's unpriced model never
+    appears, while a chat on AI/ML API puts Main under its condition beside Main's OpenRouter work."""
     from ouroboros import search_routes
     from ouroboros.pricing import spend_coverage
 
@@ -550,6 +582,110 @@ def test_the_main_label_separates_the_chats_own_model_from_mains_authored_tier(m
     priced = {**empty, "OUROBOROS_MANUAL_PRICING": {"openai::chat-model": _RATES},
               "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}
     assert gaps(priced) == {"Main"}  # the owner's tariff for the chat's model brings its Fast chip under Main
+    reported = {**empty, "AIMLAPI_API_KEY": "fixture", "OUROBOROS_MAIN_CHAT_MODEL": "aimlapi::vendor/chat"}
+    assert spend_coverage(reported) == ([], [{"name": "Main", "condition": "reported"}])
+
+
+# What the limits can count of AI/ML API spend: a call counts only when its reply states its own price.
+# ``pricing.spend_coverage`` feeds Dashboard › Costs and the setup wizard's limits step (one shared line,
+# ``spendGapsWords``). AI/ML API has no price table, so a route there is neither ``Not counted`` (a reply that states
+# its price does count) nor plainly counted (one that carries no sum adds nothing): it is partly counted, under the
+# condition ``reported``.
+_AIMLAPI_KEY = "aimlapi-test-key-not-real"
+_SONNET = "aimlapi::anthropic/claude-sonnet-5.5"
+_FLASH = "aimlapi::google/gemini-3.8-flash"
+_REPORTED = "reported"
+_NO_SEARCH = {"OUROBOROS_WEBSEARCH_BACKEND": "ddgs"}  # the free backend carries no price of its own
+
+
+def _api_helper(target_id, ident="helper"):
+    return {"subagent_id": ident, "enabled": True, "route": {"kind": "api_model", "target_id": target_id}}
+
+
+def test_a_role_on_aimlapi_is_partly_counted_never_hidden_and_never_not_counted():
+    from ouroboros.pricing import spend_coverage
+
+    gaps, partial = spend_coverage({"AIMLAPI_API_KEY": _AIMLAPI_KEY, "OUROBOROS_MODEL": _SONNET, **_NO_SEARCH})
+    assert gaps == [], "a reply that states its price counts: no `Not counted`"
+    assert partial == [{"name": "all model roles", "condition": _REPORTED}], "a reply without a sum counts nothing"
+
+
+def test_roles_inheriting_main_and_explicit_ones_are_named_one_by_one():
+    from ouroboros.pricing import spend_coverage
+
+    base = {"AIMLAPI_API_KEY": _AIMLAPI_KEY, "OPENAI_API_KEY": "k", "OUROBOROS_MODEL": _SONNET, **_NO_SEARCH}
+    gaps, partial = spend_coverage({**base, "OUROBOROS_MODEL_LIGHT": _FLASH})
+    assert partial == [{"name": "all model roles", "condition": _REPORTED}] and gaps == []
+    gaps, partial = spend_coverage({**base, "OUROBOROS_MODEL_LIGHT": "openai::gpt-6"})
+    assert "Light" in gaps and "Main" not in gaps, "a route with no known price stays not counted"
+    assert {"name": "Main", "condition": _REPORTED} in partial
+    assert all(entry["name"] not in ("Light", "all model roles") for entry in partial)
+
+
+def test_fallbacks_and_agents_on_aimlapi_are_partly_counted_beside_an_unknown_member():
+    from ouroboros.pricing import spend_coverage
+
+    settings = {"AIMLAPI_API_KEY": _AIMLAPI_KEY, "OPENAI_API_KEY": "k", "OUROBOROS_MODEL": _SONNET,
+                "OUROBOROS_MODEL_FALLBACKS": _FLASH, **_NO_SEARCH}
+    gaps, partial = spend_coverage(settings, {"items": [_api_helper(_SONNET)]})
+    assert gaps == [] and partial == [{"name": "all model roles", "condition": _REPORTED},
+                                      {"name": "Agents", "condition": _REPORTED}]
+    gaps, partial = spend_coverage({**settings, "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-6"},
+                                   {"items": [_api_helper(_SONNET)]})
+    assert "Fallback" in gaps and {"name": "Fallback", "condition": _REPORTED} not in partial
+    gaps, partial = spend_coverage(settings, {"items": [_api_helper(_SONNET), _api_helper("openai::gpt-6", "other")]})
+    # Both facts stay: the unpriced member is not counted, while AI/ML API's reply-priced calls still count.
+    assert "Agents" in gaps and {"name": "Agents", "condition": _REPORTED} in partial
+    # A listed-price OpenRouter helper beside them changes neither list: the line names the gap, never "the rest".
+    three = [_api_helper(_SONNET), _api_helper("openai::gpt-6", "other"), _api_helper("openrouter::vendor/model", "third")]
+    assert spend_coverage({**settings, "OPENROUTER_API_KEY": "fixture-key"}, {"items": three}) == (gaps, partial)
+    # Every role unpriced, Main's chat priced by its replies: no `all model roles` hides that Main partly counts.
+    gaps, partial = spend_coverage({"OPENAI_API_KEY": "k", "AIMLAPI_API_KEY": _AIMLAPI_KEY, **_NO_SEARCH,
+                                    "OUROBOROS_MODEL": "openai::gpt-6", "OUROBOROS_MAIN_CHAT_MODEL": "aimlapi::vendor/chat"})
+    assert "all model roles" not in gaps and "Main" in gaps and partial == [{"name": "Main", "condition": _REPORTED}]
+    off = {**_api_helper(_SONNET), "enabled": False}
+    assert "Agents" not in [entry["name"] for entry in spend_coverage(settings, {"items": [off]})[1]]
+
+
+def test_deepseek_conditions_stay_and_a_group_under_two_conditions_is_named_once_for_each(monkeypatch):
+    from ouroboros import pricing_catalog
+    from ouroboros.pricing import price_source, spend_coverage
+
+    # DeepSeek's published entry as a condition, without the retained catalog: v4 models only, off-peak and USD.
+    monkeypatch.setattr(pricing_catalog, "price_condition",
+                        lambda model, *, search=False: "usd" if search else (
+                            "off_peak_usd" if "deepseek-v4" in model else ""))
+    deepseek = {"DEEPSEEK_API_KEY": "k", "AIMLAPI_API_KEY": _AIMLAPI_KEY, "OUROBOROS_MODEL": "deepseek::deepseek-v4-pro",
+                "OUROBOROS_MODEL_LIGHT": _FLASH, **_NO_SEARCH}
+    gaps, partial = spend_coverage(deepseek)
+    assert gaps == ["Vision"], "Vision follows Main: a text-only off-peak tariff prices none of its images"
+    assert {"name": "Main", "condition": "off_peak_usd"} in partial
+    assert {"name": "Light", "condition": _REPORTED} in partial
+    mixed = {**deepseek, "OUROBOROS_MODEL_FALLBACKS": "deepseek::deepseek-v4-flash," + _FLASH}
+    _, partial = spend_coverage(mixed)
+    assert [entry for entry in partial if entry["name"] == "Fallback"] == [
+        {"name": "Fallback", "condition": "off_peak_usd"}, {"name": "Fallback", "condition": _REPORTED}]
+    helpers = {"items": [_api_helper("deepseek::deepseek-v4-pro"), _api_helper(_SONNET, "other")]}
+    _, partial = spend_coverage(deepseek, helpers)
+    assert [entry for entry in partial if entry["name"] == "Agents"] == [
+        {"name": "Agents", "condition": "off_peak_usd"}, {"name": "Agents", "condition": _REPORTED}]
+    # Unpriced, off-peak and reply-priced members at once: the gap and both conditions its counted calls carry.
+    three = {"items": [*helpers["items"], _api_helper("openai::gpt-6", "third")]}
+    gaps, partial = spend_coverage({**deepseek, "OPENAI_API_KEY": "k"}, three)
+    assert "Agents" in gaps and [entry for entry in partial if entry["name"] == "Agents"] == [
+        {"name": "Agents", "condition": "off_peak_usd"}, {"name": "Agents", "condition": _REPORTED}]
+    # Without a reply-priced member an unpriced one still hides the published condition, as before.
+    two = {"items": [_api_helper("deepseek::deepseek-v4-pro"), _api_helper("openai::gpt-6", "other")]}
+    gaps, partial = spend_coverage({**deepseek, "OPENAI_API_KEY": "k"}, two)
+    assert "Agents" in gaps and all(entry["name"] != "Agents" for entry in partial)
+    # Every role reply-priced, the fallback chain also off-peak: no `all model roles` names Fallback a second time.
+    chain = {"DEEPSEEK_API_KEY": "k", "AIMLAPI_API_KEY": _AIMLAPI_KEY, "OUROBOROS_MODEL": _SONNET,
+             "OUROBOROS_MODEL_FALLBACKS": "deepseek::deepseek-v4-flash," + _FLASH, **_NO_SEARCH}
+    gaps, partial = spend_coverage(chain)
+    assert gaps == [] and all(entry["name"] != "all model roles" for entry in partial)
+    assert [entry["condition"] for entry in partial if entry["name"] == "Fallback"] == ["off_peak_usd", _REPORTED]
+    assert {"name": "Main", "condition": _REPORTED} in partial
+    assert price_source("deepseek", {}, search=True) == "usd"
 
 
 def test_a_search_leg_is_answered_by_its_own_route_and_never_by_the_owner_table(monkeypatch):
