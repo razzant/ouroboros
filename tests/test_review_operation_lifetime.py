@@ -631,6 +631,41 @@ def test_a_real_remote_operation_consumes_its_exact_decision_and_a_closed_one_is
     assert dead.status_code == 409
 
 
+@pytest.mark.parametrize("initial", [False, True])
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_a_review_toggle_takes_effect_only_with_its_own_receipt(env, monkeypatch, initial, withdrawn):
+    """The controller can hold an earlier copy when the gateway retires the claim."""
+    wait = review_operation._OperationWait(task={"id": TASK, "model_wait_owner_id": "panel"},
+        drive_root=env.root, event_queue=env.events, worker_slot_held=False)
+    role = "reviewer:one"
+    row = {"wait_id": "toggle", "revision": 1, "state": "waiting", "task_attempt": 1, "role": role,
+           "model_wait_owner_id": wait.owner_id, "auto_continue": initial, "source": "codex"}
+    action = {"action": "auto_continue", "auto_continue": not initial, "request_id": "change"}
+    wait.waits["toggle"] = row
+    wait.auto_continue[role] = initial
+    wait.mutate_row("toggle", lambda _: {**row, "pending_action": action})
+    read = wait.read_rows
+
+    def interleaved():
+        snapshot = read()
+        if withdrawn:
+            wait.mutate_row("toggle", lambda _: {**row, "revision": 2})
+        return snapshot
+
+    monkeypatch.setattr(wait, "read_rows", interleaved)
+    wait._drain_controls()
+    stored = read()["toggle"]
+    expected = initial if withdrawn else not initial
+    assert row["auto_continue"] is wait.auto_continue[role] is stored["auto_continue"] is expected
+    assert stored.get("applied_request_id") == (None if withdrawn else "change")
+    assert env.events.qsize() == (0 if withdrawn else 1)
+    if withdrawn:
+        assert "_check_now" not in row
+    else:
+        assert row["_check_now"] is expected
+        assert stored["requires_owner_action"] is not expected
+
+
 @pytest.mark.parametrize("surface", ["task_acceptance", "plan_review"])
 def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_its_own_receipt(
         env, monkeypatch, surface):
@@ -650,12 +685,19 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
     canonical = lambda wait_id: (load_task_result(f.root, TASK).get("model_waits") or {}).get(wait_id) or {}  # noqa: E731
     between_reads = {}
     closed = review_operation._RemoteOperationController.closed
+    from supervisor import message_bus
+    forwarded = []
+    monkeypatch.setattr(message_bus, "try_get_bridge", lambda: SimpleNamespace(push_log=forwarded.append))
 
     def racing(controller):
         # Only the post-claim read meets a pending action; the earlier liveness read has none.
         request_id = (canonical(controller.wait_id).get("pending_action") or {}).get("request_id")
         if request_id in between_reads:
             between_reads.pop(request_id)(controller.wait_id)
+            if request_id == "probe-gap":
+                with monkeypatch.context() as gap:
+                    gap.setattr(review_operation, "operation_stop_state", lambda *_: "unknown")
+                    return closed.fget(controller)
         return closed.fget(controller)
 
     monkeypatch.setattr(review_operation._RemoteOperationController, "closed", property(racing))
@@ -684,7 +726,8 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
 
         # Rows of the same LIVE controller under their own open pointers: a closure
         # between the reads that did not apply this claim is still task_not_live.
-        for wait_id, close in (("ended-between", end_without_applying), ("applied-another", apply_another)):
+        for wait_id, close in (("ended-between", end_without_applying), ("applied-another", apply_another),
+                               ("probe-gap", lambda _: None)):
             owner_id = f"forged-{wait_id}"
             forged = {**row, "wait_id": wait_id, "model_wait_owner_id": owner_id,
                       "review_operation": {**block, "owner_id": owner_id}}
@@ -698,8 +741,16 @@ def test_a_decision_the_remote_operation_applies_between_the_gateway_reads_is_it
                 assert answer["applied"] is False and "pending_action" not in answer["wait"]
                 current = canonical(wait_id)
                 assert "pending_action" not in current and current.get("applied_request_id") != wait_id
-                if wait_id == "ended-between":
+                if wait_id in ("ended-between", "probe-gap"):
                     assert answer["wait"]["revision"] == current["revision"] == forged["revision"] + 1
+                    [event] = [event for event in forwarded if event.get("wait_id") == wait_id]
+                    for final in (event, answer["wait"], current):
+                        assert "pending_action" not in final
+                        if wait_id == "probe-gap":
+                            assert final["state"] == "waiting"
+                        else:
+                            assert final["state"] == "resolved" and final["resolution"] == "task_ended"
+                            assert final["requires_owner_action"] is False
                 else:
                     assert answer["wait"]["applied_request_id"] == current["applied_request_id"] == "another-request"
             finally:
