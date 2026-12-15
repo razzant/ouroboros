@@ -7,7 +7,9 @@ the root's stat, so a new process must try again. No timer or shared retry count
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
+import posixpath
 import stat
 import subprocess
 from pathlib import Path
@@ -53,21 +55,131 @@ def retired(row: Dict[str, Any], data_root: Any) -> None:
     artifact_changed(data_root, immediate=True)
 
 
-def _worktree_field(path: Path) -> str:
-    if not stat.S_ISREG(path.lstat().st_mode):
-        raise ValueError("not a regular Git metadata file")
-    with path.open("rb") as stream:
-        raw = stream.read(4097)
+def _worktree_field(path: Path, *, work: bool = False) -> str:
+    """A Git metadata file's text; ``work``: a work-domain file, read only through its confined reader."""
+    if work:
+        from ouroboros import work_domain
+
+        try:
+            raw = work_domain.read_bytes(path, limit=4097, strict=True)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+                raise ValueError("not a regular Git metadata file") from exc
+            raise
+    else:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("not a regular Git metadata file")
+        with path.open("rb") as stream:
+            raw = stream.read(4097)
     if len(raw) > 4096 or b"\0" in raw:
         raise ValueError("invalid Git metadata field")
     return os.fsdecode(raw.removesuffix(b"\n"))
 
 
-def worktree_gitdir(path: Path) -> Path:
-    prefix, _, name = _worktree_field(path / ".git").partition(" ")
+def worktree_gitdir(path: Path, *, work: bool = False) -> Path:
+    prefix, _, name = _worktree_field(path / ".git", work=work).partition(" ")
     if prefix != "gitdir:" or not name:
         raise ValueError("invalid worktree gitfile")
     return path / name
+
+
+def worktree_admin_path(worktree: Path, *, work: bool = False) -> Path:
+    """Compare a forward pointer by its registry's address without ever following its final admin entry."""
+    from ouroboros import work_domain
+
+    admin = worktree_gitdir(worktree, work=work)
+    spelling = work_domain.work_spelling(admin.parent)
+    if not admin.name or admin.name == ".." or bool(spelling) != work:
+        raise ValueError(f"Git worktree admin directory is outside its registry: {worktree}")
+    return (Path(spelling) if work else admin.parent.resolve(strict=False)) / admin.name
+
+
+def directory_identity(path: Path) -> list:
+    """Name a directory and its filesystem identity, not a possibly retired referring checkout. A work-domain one
+    keeps its spelling and is measured through the confined descent: the service never resolves it."""
+    from ouroboros import work_domain
+
+    if spelling := work_domain.work_spelling(path):
+        resolved, info = spelling, work_domain.lstat(spelling)
+    else:
+        resolved = path.resolve(strict=True)
+        info = resolved.stat()
+    if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        raise ValueError(f"directory identity unavailable: {resolved}")
+    return [str(resolved), info.st_dev, info.st_ino]
+
+
+def _registry_entries(registry: Path, work: bool) -> List[Tuple[Path, str]]:
+    """A ``worktrees`` folder's ``(entry, kind)``, a link named and never followed; none while it does not exist."""
+    from ouroboros import work_domain
+
+    try:
+        if work:
+            return [(registry / name, kind) for name, kind in work_domain.entries(registry)]
+        found = []
+        for entry in sorted(registry.iterdir()):
+            with contextlib.suppress(FileNotFoundError):  # gone meanwhile
+                mode = entry.lstat().st_mode
+                found.append((entry, "link" if stat.S_ISLNK(mode) else "dir" if stat.S_ISDIR(mode) else "file"))
+        return found
+    except FileNotFoundError:
+        return []
+
+
+def worktree_registration_identity(common: Path, worktree: Path) -> list:
+    """Bind a signed-off preparation to its exact admin entry, even before Git writes the forward link or after Git
+    removed the entry a stale one names. An entry Git itself never lists (a file such as ``.DS_Store``, a folder
+    without a readable ``gitdir``) is skipped; a link there, or a ``gitdir`` that is a link, a special file or too long
+    to read, is evidence this cannot read and raises. A work-domain repository is read through the confined descent
+    and compared by spelling, which needs the container to spell both as the service does (else it raises)."""
+    from ouroboros import work_domain
+
+    work = bool(work_domain.work_spelling(common))
+    if work != work_domain.is_work(worktree) or (
+            work and not (work_domain.identity(common) and work_domain.identity(worktree))):
+        raise ValueError(f"Git in the work domain names this registration at another address: {worktree}")
+
+    def spelled(path: Path) -> Path:  # as the repository's own domain names it: the service never resolves a work path
+        return Path(posixpath.normpath(os.fspath(path))) if work else path.resolve(strict=False)
+
+    def backlink(admin: Path) -> Optional[Path]:  # None: no gitdir Git can read, so Git lists this entry nowhere
+        link = admin / "gitdir"
+        if admin.parent != registry or (work != work_domain.is_work(link)) or (work and not work_domain.identity(link)):
+            raise ValueError(f"Git worktree admin directory is outside its registry: {worktree}")
+        try:
+            if not stat.S_ISDIR(work_domain.lstat(admin).st_mode):
+                raise ValueError(f"Git worktree entry {admin.name} is not a directory: {worktree}")
+            if stat.S_ISDIR(work_domain.lstat(link).st_mode):
+                return None
+        except FileNotFoundError:
+            return None
+        return spelled(admin / _worktree_field(link, work=work))
+
+    registry = spelled(common / "worktrees")
+    if work != work_domain.is_work(registry) or (work and not work_domain.identity(registry)):
+        raise ValueError(f"Git worktree registry is outside its domain: {worktree}")
+    spelling = work_domain.work_spelling(worktree)
+    expected = Path(posixpath.join(spelling, ".git")) if spelling else worktree.resolve(strict=False) / ".git"
+    try:
+        admin = worktree_admin_path(worktree, work=work)
+        target = backlink(admin)
+    except FileNotFoundError:  # no forward link yet
+        admin, target = None, None
+    if target is None:
+        matches = []
+        for entry, kind in _registry_entries(registry, work):
+            if kind == "link":
+                raise ValueError(f"Git worktree entry {entry.name} is a link this cannot read: {worktree}")
+            if kind == "dir" and backlink(entry) == expected:
+                matches.append(entry)
+        if not matches:
+            return []
+        if len(matches) != 1:
+            raise ValueError(f"ambiguous Git worktree registration: {worktree}")
+        admin, target = matches[0], expected
+    if target != expected:
+        raise ValueError(f"Git worktree links do not agree: {worktree}")
+    return directory_identity(admin)
 
 
 def _repo_git(repo: Path):
@@ -112,15 +224,17 @@ def _legacy_worktree(registry: Path, worktree: Path, matches) -> Tuple[str, str,
     return "registered", str(path), (_worktree_field(lock) or None) if _entry_mode(lock) is not None else ""
 
 
-def listed_worktree(repo: Path, worktree: Path, *, git=None) -> Tuple[str, str, str | None]:
-    """Read (state, Git's path spelling, lock reason); None means locked without a reason. Only a rejected ``-z`` falls back."""
+def listed_worktree(repo: Path, worktree: Path, *, git=None, literal: bool = False) -> Tuple[str, str, str | None]:
+    """Read (state, Git's path spelling, lock reason); None means locked without a reason. Only a rejected ``-z`` falls
+    back. ``literal``: Git ran in the work domain, so its paths match only as spelled and an old porcelain is unknown;
+    this host's metadata never answers for them."""
     run = git or _repo_git(repo)
     want = os.fspath(worktree)
-    real = os.path.normcase(os.path.realpath(want))
+    real = want if literal else os.path.normcase(os.path.realpath(want))
     leaves = {os.path.basename(want.rstrip("/\\")).lower(), os.path.basename(real).lower()}
 
     def matches(path):
-        if os.path.basename(path.rstrip("/\\")).lower() in leaves:
+        if not literal and os.path.basename(path.rstrip("/\\")).lower() in leaves:
             with contextlib.suppress(OSError):
                 return os.path.normcase(os.path.realpath(path)) == real or os.path.samefile(path, want)
         return path == want
@@ -137,7 +251,7 @@ def listed_worktree(repo: Path, worktree: Path, *, git=None) -> Tuple[str, str, 
                                    if field == "locked" or field.startswith("locked ")), "")
                     return "registered", path, reason
             return "not listed", "", ""
-        if (rc == 129 and not out and err.split("\n", 1)[0].rstrip("\r") == "error: unknown switch `z'"
+        if (not literal and rc == 129 and not out and err.split("\n", 1)[0].rstrip("\r") == "error: unknown switch `z'"
                 and (registry := repo_worktrees_registry(repo, git=run))):
             return _legacy_worktree(registry, Path(worktree), matches)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -145,9 +259,10 @@ def listed_worktree(repo: Path, worktree: Path, *, git=None) -> Tuple[str, str, 
     return "unknown", "", ""
 
 
-def remove_worktree_registration(repo: Path, worktree: Path, *, git=None,
-                                 override_initializing: bool = False, timeout: float = 30) -> str:
-    """Remove one registration; double-force an exact ``initializing`` lock only with proven ownership and writer exit."""
+def remove_worktree_registration(repo: Path, worktree: Path, *, git=None, override_initializing: bool = False,
+                                 timeout: float = 30, literal: bool = False) -> str:
+    """Remove one registration; double-force an exact ``initializing`` lock only with proven ownership and writer exit.
+    ``literal`` reads Git's list as ``listed_worktree`` does for a work-domain repository."""
     run = git or _repo_git(repo)
 
     def attempt(target: str, *, extra_force: bool = False) -> str:
@@ -161,7 +276,7 @@ def remove_worktree_registration(repo: Path, worktree: Path, *, git=None,
     try:
         if not (why := attempt(want)):
             return ""
-        state, path, reason = listed_worktree(repo, worktree, git=run)
+        state, path, reason = listed_worktree(repo, worktree, git=run, literal=literal)
         if state != "registered":
             return "" if state == "not listed" else "Git could not list its worktrees"
         if override_initializing and reason == "initializing":

@@ -18,7 +18,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from types import SimpleNamespace
-from ouroboros.owner_pause import run_operation, OwnerPauseRefused
+from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
@@ -62,7 +62,7 @@ from ouroboros.review_session_custody import (
     checkpoint_pending_invocation, failed_start_seat_evidence, settle_unbound_review_start,
     recover_review_start,
     recorded_review_shape,
-    review_recovery_facts, continuation_send_admitted, rejoin_recorded_review,
+    review_recovery_facts, review_start_submission, rejoin_recorded_review,
     continuation_send_source, refuse_budget_pausing_send, paused_review_launch, prepare_live_review_reader,
     join_recorded_review_continuation, stopped_review_failure, full_session_answer,
 )
@@ -827,8 +827,6 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
 
             def submit():
                 nonlocal start_attempted
-                continuation_send_admitted(invocation, generation_end, custody_drive,
-                    replay_source=launch_source if recovering and author is None else None)
                 start_attempted = True  # Admission and preparation are not a POST.
                 if use_thread:
                     from ouroboros.review_thread_continuity import start_review_thread_turn
@@ -836,7 +834,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 return gateway.start_run(run_request, idempotency_key=invocation_id, **(
                     {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
             try:
-                handle = run_operation(launch_source, submit)
+                handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
+                    launch_source, submit, request=run_request, replay_source=launch_source if recovering and author is None else None))
             except ClaudexorUnavailable as exc:
                 if (remote_unrun := getattr(gateway, "stages_workspace", False) and start_proven_unrun(exc, recovering=recovering)):
                     raise

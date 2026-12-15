@@ -605,6 +605,29 @@ def test_reuse_lookup_reads_the_hot_index_first_and_opens_the_archive_only_on_a_
     assert rl.find_reusable(tmp_path, "", lookup=(lookup := {})) is None and lookup["rows_read"] == 0
 
 
+def test_an_exact_unreadable_purchase_blocks_only_its_buyers_miss_not_a_readable_answer(tmp_path):
+    key, refused_key = "same-exact-change", "prior-predispatch-refusal"
+    older = rl.write_record(tmp_path, rl.build_wave_record(
+        _facts(_panel(), reuse_key=key), surface="change", drive_root=tmp_path))
+    hot = rl.index_path(tmp_path)
+    hot.replace(hot.with_name("index.20261215T000000.jsonl"))
+    newer = rl.write_record(tmp_path, rl.build_wave_record(
+        _facts(_panel(), reuse_key=key), surface="change", drive_root=tmp_path))
+    refused = rl.write_record(tmp_path, rl.build_wave_record(
+        _facts([], reuse_key=refused_key, dispatch_refusal={"kind": "review_cycles_exhausted"}),
+        surface="change", drive_root=tmp_path))
+    rl.record_path(tmp_path, newer["record_id"]).unlink()
+    rl.record_path(tmp_path, refused["record_id"]).unlink()
+    lookup = {}
+    assert rl.find_reusable(tmp_path, key, lookup=lookup, owner_task=older["task_id"])["record_id"] == older["record_id"]
+    assert lookup == {"rows_read": 3, "archive_segments": 1}
+    rl.record_path(tmp_path, older["record_id"]).unlink()
+    with pytest.raises(ValueError, match=f"indexed prior review {newer['record_id']}"):
+        rl.find_reusable(tmp_path, key, owner_task=older["task_id"])
+    assert rl.find_reusable(tmp_path, key, owner_task="another-task") is None
+    assert rl.find_reusable(tmp_path, refused_key, owner_task=older["task_id"]) is None
+
+
 def test_index_keeps_heavy_fields_for_a_row_whose_source_does_not_resolve(tmp_path, monkeypatch):
     rows = _panel()
     rows[1]["answers"] = {"change": _answer("change", "FAIL", [CRITICAL])}

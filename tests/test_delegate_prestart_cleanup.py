@@ -524,15 +524,39 @@ def test_a_pause_holds_a_continuation_send_only_while_its_start_was_never_handed
 def test_a_handoff_mark_that_did_not_land_sends_nothing_and_claims_nothing(tmp_path, monkeypatch):
     """The mark precedes the transport call: when it does not land, the send is refused before any POST, unknown (not
     held), and the record keeps the fact it had."""
+    from ouroboros.owner_pause import run_operation
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import bind_review_operation
-    from ouroboros.review_session_custody import continuation_send_admitted
+    from ouroboros.review_session_custody import review_start_submission
 
     invocation = _selected_start(tmp_path)
+    invocation.continuation_sends = {}
     real = custody.emit
     monkeypatch.setattr(custody, "emit", lambda root, kind, payload, **kw: False if kind == custody.START_HANDOFF
                         else real(root, kind, payload, **kw))
+    posted = []
+    submission = review_start_submission(invocation, None, tmp_path, None, lambda: posted.append("POST"),
+                                         request={"prompt": "continue"})
     with bind_review_operation(_deciding_operation(root=tmp_path)), pytest.raises(ReviewRouteUnavailable) as caught:
-        continuation_send_admitted(invocation, None, tmp_path)
+        run_operation(None, submission)
     assert (caught.value.code, caught.value.held_before_send) == ("review_continuation_handoff_unrecorded", False)
-    assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "unsent"
+    assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "unsent" and not posted
+    assert invocation.continuation_sends == {}
+
+
+@pytest.mark.parametrize("prior, first", [("unsent", True), ("entered", False)])
+def test_checked_handoff_notes_the_sending_call_first_or_repost(tmp_path, prior, first):
+    from ouroboros.owner_pause import run_operation
+    from ouroboros.review_operation import bind_review_operation
+    from ouroboros.review_session_custody import review_start_submission
+
+    invocation = _selected_start(tmp_path, handoff=prior)
+    invocation.continuation_sends = {}
+
+    def post():
+        assert custody.invocation_record(tmp_path, "selected-token")["handoff"] == "entered"
+        return dict(invocation.continuation_sends)
+
+    with bind_review_operation(_deciding_operation(root=tmp_path)):
+        submission = review_start_submission(invocation, None, tmp_path, None, post, request={"prompt": "continue"})
+        assert run_operation(None, submission) == {invocation.operation_id: first}

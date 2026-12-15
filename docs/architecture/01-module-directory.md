@@ -623,7 +623,7 @@ ouroboros/ — agent core and shared runtime (§6)
     preflight_review.py — `preflight_review` (`advisory_review`), free `deterministic_only`, `review_status` (§6 Commit preflight)
     commit_gate.py — block classification, paid cycle cap, contract fingerprint
     parallel_review.py — pre-wave seat prep/admission (§6 Surfaces and money admission)
-    review_subject.py — frozen review subjects, managed deltas, isolated reviewer checkouts; identities/reuse derive from captured subject (§6 Subject operation)
+    review_subject.py — frozen subjects and managed deltas; review_checkout.py — checkout preparation, writer-end holds and retirement under Keep (§6 Subject operation)
     review_change.py — `review_change` on any root without committing (§6 Change review on any root)
     review_change_custody.py — open-wave rejoin (§6 Subject operation)
     review_result.py — `review_change(subject="result")` (§6 Result review)
