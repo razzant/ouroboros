@@ -93,6 +93,22 @@ def test_quoted_windows_unc_remains_a_full_share_path(monkeypatch, quote):
     assert checked == [expected]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics")
+def test_packaged_attach_never_reads_a_path_on_an_unresolved_drive(monkeypatch):
+    monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
+    monkeypatch.delenv(CALLER_DIR_ENV, raising=False)
+    checked = Mock(return_value=SimpleNamespace(is_file=lambda: True))
+    monkeypatch.setattr(cli_attachments, "Path", checked)
+    with pytest.raises(cli.CLIError, match="give an absolute path"):
+        cli_attachments._attach_path(r"\incoming\letter.txt")
+    monkeypatch.setenv(CALLER_DIR_ENV, r"C:\caller")
+    with pytest.raises(cli.CLIError, match="give an absolute path"):
+        cli_attachments._attach_path(r"D:incoming\letter.txt")
+    checked.assert_not_called()
+    cli_attachments._attach_path(r"\incoming\letter.txt")
+    checked.assert_called_once_with(r"C:\incoming\letter.txt")
+
+
 @pytest.mark.parametrize("quoted", [False, True])
 def test_attach_spaced_path_is_one_file(tmp_path, monkeypatch, quoted):
     monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
@@ -122,6 +138,21 @@ def test_attach_keeps_posix_escaped_quote(tmp_path, monkeypatch):
     ("explicit-foreign", [(True, False), (False, False)]),
     ("cold-unverified", [(True, None), (False, False)]),
     ("cold-unverified-absolute", [(True, False)]),
+    pytest.param(("cold-unverified", [(True, None), (False, False)], "rooted-workspace"),
+                 marks=pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics"),
+                 id="windows-cold-unverified-rooted-workspace"),
+    pytest.param(("cold-unverified", [(True, None), (False, False)], "rooted-attach"),
+                 marks=pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics"),
+                 id="windows-cold-unverified-rooted-attach"),
+    pytest.param(("cold-unverified-absolute", [(True, False)], "absolute"),
+                 marks=pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics"),
+                 id="windows-cold-unverified-drive-and-unc"),
+    pytest.param(("cold-explicit", [(True, True), (False, True)], "rooted-both"),
+                 marks=pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics"),
+                 id="windows-cold-localhost-rooted-paths"),
+    pytest.param(("cold-explicit", [(True, True), (False, True)], "drive-relative"),
+                 marks=pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics"),
+                 id="windows-cold-localhost-drive-relative"),
     ("cold-ipv6", [(True, None)]),
     ("explicit-remote", [(False, False)]),
     ("packaged", [(True, False)]),
@@ -130,7 +161,7 @@ def test_attach_keeps_posix_escaped_quote(tmp_path, monkeypatch):
 def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monkeypatch, capsys, case):
     from ouroboros import config
 
-    route, invocations = case
+    route, invocations, *path_case = case
     caller, managed = tmp_path.resolve() / "independent caller", tmp_path.resolve() / "managed checkout"
     caller.mkdir()
     managed.mkdir()
@@ -243,8 +274,20 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
     flags = ["--url", url] if url else []
     attached = ["README.md", "~/remote home.txt"] if route == "explicit-remote" else ["README.md"]
     workspace = "."
+    input_base = caller
     if route == "cold-unverified-absolute":
         workspace, attached = str(caller), [str(caller / "README.md")]
+    if path_case:
+        [kind] = path_case
+        workspace = r"\caller-project" if kind in ("rooted-workspace", "rooted-both") else str(caller)
+        attached = ["/caller-input/README.md" if kind in ("rooted-attach", "rooted-both")
+                    else r"\\fixture.invalid\share\README.md"]
+        if kind == "drive-relative":
+            other = "Z:" if caller.drive.upper() != "Z:" else "Y:"
+            input_base = Path(os.path.abspath(other))
+            workspace, attached = caller.drive + "project", [other + r"subdir\..\input.txt"]
+            monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", caller.drive + "override.json")
+            monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", other + "worktrees")
     workspace_args = [] if route == "cold-ipv6" else ["--workspace", workspace]
     argv = [*flags, "run", "--detach", *workspace_args, *(part for path in attached for part in ("--attach", path))]
     for wants_start, expected_caller in invocations:
@@ -261,8 +304,8 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
         assert transport == ("checked" if expected_caller else "ordinary")
         assert posted_to == (serving if expected_caller else request_origin) + "/api/tasks"
         assert task["workspace_mode"] == "external" and task["memory_mode"] == "forked"
-        assert task["workspace_root"] == (str(caller) if expected_caller else workspace)
-        assert task["attachments"] == [{"path": str(caller / path) if expected_caller else path} for path in attached]
+        assert task["workspace_root"] == (str(caller / workspace) if expected_caller else workspace)
+        assert task["attachments"] == [{"path": str(input_base / path) if expected_caller else path} for path in attached]
 
     assert checked.call_count == sum(expected_caller is True for _, expected_caller in invocations)
     if route in {"explicit-remote", "packaged", "cold-ipv6"}:
@@ -280,5 +323,8 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
         source = Path(cli.__file__).resolve().parents[1]
         assert spawn.call_args.kwargs["cwd"] == source and source != caller
         assert spawn.call_args.kwargs["env"]["PYTHONPATH"] == str(source)
+        if path_case == ["drive-relative"]:
+            assert spawn.call_args.kwargs["env"]["OUROBOROS_SETTINGS_PATH"] == str(caller / "override.json")
+            assert spawn.call_args.kwargs["env"]["OUROBOROS_SUBAGENT_WORKTREE_ROOT"] == str(input_base / "worktrees")
     else:
         spawn.assert_not_called()

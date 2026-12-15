@@ -521,7 +521,7 @@ def option_rows(block: dict) -> list[dict]:
     } for i, item in enumerate(options)]
 
 
-def row_keys(row: dict, room: int) -> list[tuple]:
+def row_keys(row: dict, room: int) -> tuple[list[tuple], tuple | None]:
     """History identities first; compare the contract's live twins only within their address room."""
     home = physical_room(row) or room
     keys = [("h", home, row.get("history_id"), row.get("ts"))] if row.get("history_id") else []
@@ -530,7 +530,11 @@ def row_keys(row: dict, room: int) -> list[tuple]:
     if row.get("system_type") == "project_completion_summary" and row.get("delivery_id"):
         keys.append(("completion", row["delivery_id"]))  # one outbox delivery, including different observed appends
     cmid = row.get("client_message_id")
-    if cmid and (row.get("role") == "user" or row.get("row_client_message_id")):
+    if cmid and row.get("role") == "user":
+        # Imports can reuse an owner client ID. A legacy echo shares its row's time,
+        # but its correlation can never override two known persisted identities.
+        return keys, (home, cmid, row.get("ts"))
+    if cmid and row.get("row_client_message_id"):
         keys.append(("m", home, cmid))
     quiz = question(row)
     card = mapping(row.get("card"))
@@ -545,7 +549,24 @@ def row_keys(row: dict, room: int) -> list[tuple]:
         digest = hashlib.sha256(str(row.get("text", "")).encode("utf-8", "surrogatepass")).digest()
         keys.append(("text", home, row.get("ts"), row.get("task_id") or "", row.get("role"),
                      row.get("system_type") or "", row.get("source") or "", bool(row.get("is_progress")), digest))
-    return keys
+    return keys, None
+
+
+def row_seen(seen: set[tuple], identity: tuple[list[tuple], tuple | None], *, remember: bool = False) -> bool:
+    keys, echo = identity
+    known = not seen.isdisjoint(keys)
+    if echo is not None:
+        correlation, provisional = ("echo", *echo), ("legacy_echo", *echo)
+        known |= (provisional if keys else correlation) in seen
+        if remember:
+            seen.add(correlation)
+            if keys:
+                seen.discard(provisional)  # the saved address adopts the earlier legacy echo once
+            elif not known:
+                seen.add(provisional)
+    if remember:
+        seen.update(keys)
+    return known
 
 
 def history_path(room: int, *, cursor: str = "", older: bool = False, reason: str = "open") -> str:

@@ -170,7 +170,7 @@ def _merge_delivery(previous: Any, incoming: Any) -> dict:
 
 
 def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False, announce: bool = True,
-            reread: bool = False, read_at: int | None = None) -> None:
+            reread: bool = False, read_at: int | None = None, arrived_at: int | None = None) -> None:
     key = question_key(quiz)
     if key is None:
         return
@@ -183,7 +183,9 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     regresses = _regresses(prior, state) or (prior in _SETTLED and prior != state)
     old_delivery = wire.mapping(old.get("question_delivery"))
     delivery = wire.mapping(quiz.get("question_delivery"))
-    observed_at = read_at if read_at is not None else monotonic_ns()
+    observed_at = read_at if read_at is not None else arrived_at
+    if observed_at is None:
+        observed_at = monotonic_ns()
     updates_delivery = (not regresses and observed_at >= old.get("_delivery_at", 0)
                         and (bool(delivery) or read_at is not None))
     if regresses or earlier:
@@ -253,13 +255,13 @@ def _ordinary_closure(quiz: dict) -> bool:
     return quiz.get("state") == "closed" and not quiz.get("secret_request")
 
 
-def frame(session: Any, view: Any, event: dict) -> bool:
+def frame(session: Any, view: Any, event: dict, *, arrived_at: int) -> bool:
     # A lifecycle frame's address may be the publication chat, not this copy's room.
     # Match an existing card/offer by exact identity; this frame cannot introduce one.
     key = question_key(event)
     if key and (key in view.questions or key in view.answers or key in questions(view, session.state, secret=True)):
-        session.observe_question(view, {"task_id": key[0], "quiz_id": key[1],
-                                       **{k: event[k] for k in _LIFECYCLE_FIELDS if k in event}}, show=False)
+        observe(session, view, {"task_id": key[0], "quiz_id": key[1],
+                               **{k: event[k] for k in _LIFECYCLE_FIELDS if k in event}}, show=False, arrived_at=arrived_at)
         return True
     return False
 

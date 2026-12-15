@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import signal
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -109,20 +110,38 @@ def test_packaged_inner_keeps_caller_distinct_from_managed_repo(tmp_path, monkey
     assert signal.getsignal(signal.SIGINT) is old_sigint
 
 
-@pytest.mark.parametrize("interactive", [True, False], ids=["interactive-mac", "run-windows"])
-def test_relative_packaged_paths_reach_bootstrap_inner_cli_and_app(tmp_path, monkeypatch, interactive):
+@pytest.mark.parametrize("interactive, rooted_windows", [
+    pytest.param(True, False, id="interactive-mac"),
+    pytest.param(False, False, id="run-windows"),
+    pytest.param(False, True, marks=pytest.mark.skipif(os.name != "nt", reason="native Windows pathname semantics"),
+                 id="windows-other-drive"),
+])
+def test_relative_packaged_paths_reach_bootstrap_inner_cli_and_app(tmp_path, monkeypatch, interactive, rooted_windows):
     caller, app = tmp_path.resolve() / "caller", tmp_path.resolve() / "Ouroboros.app"
     caller.mkdir()
     monkeypatch.chdir(caller)
     rel = dict(zip(packaged_cli.TUPLE_KEYS, ["profile", "managed", "data", "settings.json", "lock", "port"], strict=True))
     rel.update(zip(packaged_cli.WORK_ROOT_KEYS, ["worktrees", "projects", "deliverables"], strict=True))
+    if rooted_windows:
+        drive = "Z:" if caller.drive.upper() != "Z:" else "Y:"
+        app = Path(drive + r"\fixture\Ouroboros.exe")  # no need to mount that drive: Popen is mocked
+        rel.update(OUROBOROS_SETTINGS_PATH=r"\other profile\settings.json",
+                   OUROBOROS_SUBAGENT_WORKTREE_ROOT="/other profile/worktrees",
+                   OUROBOROS_SUBAGENT_PROJECTS_ROOT=drive + r"fixture\projects",
+                   OUROBOROS_DELIVERABLES_ROOT=r"\\fixture.invalid\share\deliverables")
     for key, value in rel.items():
         monkeypatch.setenv(key, value)
     absolute = {key: str(caller / value) for key, value in rel.items()}
+    if rooted_windows:
+        assert app.drive != caller.drive
+        assert absolute["OUROBOROS_SETTINGS_PATH"] == caller.drive + r"\other profile\settings.json"
+        assert absolute["OUROBOROS_SUBAGENT_WORKTREE_ROOT"] == caller.drive + r"\other profile\worktrees"
+        absolute["OUROBOROS_SUBAGENT_PROJECTS_ROOT"] = str(Path(os.path.abspath(drive)) / "fixture" / "projects")
     managed = caller / "managed"
     managed.mkdir()
     monkeypatch.setattr(packaged_cli, "_find_bundle_root", lambda _: app)
     monkeypatch.setattr(packaged_cli, "_find_embedded_python", lambda _: app / "python")
+    monkeypatch.setattr(packaged_cli, "_read_version", lambda _: "fixture")
     monkeypatch.setattr(packaged_cli, "_set_global_bytecode_suppression", lambda _: None)
     monkeypatch.setattr(packaged_cli, "select_git", lambda *_a, **_kw: "fixture")
     monkeypatch.setattr(packaged_cli, "IS_MACOS", interactive)
@@ -135,7 +154,8 @@ def test_relative_packaged_paths_reach_bootstrap_inner_cli_and_app(tmp_path, mon
     monkeypatch.setattr(packaged_cli.subprocess, "Popen", spawn)
 
     def bootstrap(context):
-        assert (context.repo_dir, context.data_dir, context.settings_path) == (managed, caller / "data", caller / "settings.json")
+        assert (context.repo_dir, context.data_dir, str(context.settings_path)) == (
+            managed, caller / "data", absolute["OUROBOROS_SETTINGS_PATH"])
         context.hidden_run(["inert bootstrap subprocess"], cwd=managed, env=os.environ.copy())
 
     def run(cmd, *, cwd, env):

@@ -281,8 +281,10 @@ def _effort_field(args: argparse.Namespace) -> Dict[str, str]:
 
 
 def _source_run_path(value: str) -> str:
+    from ouroboros.launch_roots import bind_caller_path
+
     # Like task admission, trim outer whitespace; don't collapse symlink-sensitive components.
-    return str(pathlib.Path(value.strip()).expanduser().absolute()) if value.strip() else value
+    return str(bind_caller_path(pathlib.Path(value.strip()).expanduser())) if value.strip() else value
 
 
 def _run_command(args: argparse.Namespace) -> int:
@@ -321,7 +323,7 @@ def _run_command(args: argparse.Namespace) -> int:
             workspace = _source_run_path(workspace)
             attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
         elif getattr(client, "started_here", False) and any(
-                value.strip() and not os.path.isabs(value.strip()) for value in (workspace, *args.attach)):
+                value.strip() and not pathlib.Path(value.strip()).is_absolute() for value in (workspace, *args.attach)):
             raise CLIError("Could not verify the newly started server for caller-relative paths. Use absolute "
                            "paths for --workspace and --attach; no task was sent.")
     disabled_tools = []
@@ -562,17 +564,17 @@ def _note_destination(args: argparse.Namespace, named: tuple[str, str]) -> Any:
 
 def _from_caller(value: str, flag: str) -> str:
     """A note's path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
-    repository and hands over the folder it was called from; an app too old to do that gets a refusal for a relative
-    path, never that repository's own folder or file."""
+    repository and hands over the calling folder. Refuse anything that still needs an unknown folder or drive."""
     if os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
         return value
-    from ouroboros.packaged_cli import CALLER_DIR_ENV
 
-    caller = os.environ.get(CALLER_DIR_ENV, "")
-    if not caller and not os.path.isabs(value):
-        raise CLIError(f"{flag} {value!r}: this app's command did not say which folder it was called from (an older "
-                       "app does not); give an absolute path; nothing was sent")
-    return os.path.join(caller, value)  # an absolute path stays itself
+    caller = _caller_folder()
+    path = os.path.join(caller, value)
+    if not pathlib.Path(path).is_absolute():
+        why = ("this app's command did not say which folder it was called from (an older app does not)"
+               if not caller else "the calling folder does not resolve this path")
+        raise CLIError(f"{flag} {value!r}: {why}; give an absolute path; nothing was sent")
+    return path
 
 
 def _caller_folder() -> str:
@@ -582,7 +584,7 @@ def _caller_folder() -> str:
         from ouroboros.packaged_cli import CALLER_DIR_ENV
 
         caller = os.environ.get(CALLER_DIR_ENV, "")
-        return caller if os.path.isabs(caller) else ""
+        return caller if pathlib.Path(caller).is_absolute() else ""
     try:
         return os.getcwd()
     except OSError:  # a folder removed under the shell
@@ -1184,7 +1186,7 @@ def _default_base_url(*, installation: bool = False) -> str:
 def _start_local_server(base_url: str) -> subprocess.Popen:
     if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
         raise CLIError("packaged CLI must launch the desktop app for --start, not source server.py")
-    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, AmbiguousDataRoot, direct_data_dir
+    from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, AmbiguousDataRoot, bind_caller_path, direct_data_dir
     from ouroboros.platform_layer import subprocess_new_group_kwargs
 
     try:  # the server's own refusal would be lost with its discarded output
@@ -1201,10 +1203,10 @@ def _start_local_server(base_url: str) -> subprocess.Popen:
     for key in TUPLE_KEYS:
         if key in env and (key != "OUROBOROS_PORT_FILE" or env[key].strip()):
             value = env[key].strip() if key == "OUROBOROS_PORT_FILE" else env[key]
-            env[key] = str(pathlib.Path(value).absolute())
+            env[key] = str(bind_caller_path(pathlib.Path(value)))
     for key in WORK_ROOT_KEYS:
         if (value := env.get(key, "").strip()) and not value.startswith("~"):
-            env[key] = str(pathlib.Path(value).absolute())
+            env[key] = str(bind_caller_path(pathlib.Path(value)))
     cmd = [sys.executable, "-m", "ouroboros.cli", "server", "--host", host, "--port", str(port)]
     return subprocess.Popen(
         cmd,

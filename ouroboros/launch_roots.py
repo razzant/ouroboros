@@ -80,6 +80,13 @@ def home_parent() -> Path:
     return Path.home() / "Ouroboros"
 
 
+def bind_caller_path(path: Path) -> Path:
+    """Freeze a local CLI path before changing cwd, without resolving links or collapsing `..`."""
+    if path.drive and not path.root:  # older pathlib does not bind Windows drive-relative paths like D:notes
+        return Path(os.path.abspath(path.drive)) / path
+    return path.absolute()
+
+
 def app_root(environ: Any = None) -> Path:
     env = os.environ if environ is None else environ
     return Path(env.get("OUROBOROS_APP_ROOT", home_parent()))

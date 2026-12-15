@@ -143,23 +143,28 @@ def test_host_progress_keeps_the_full_warning_and_system_voice(client):
 
 
 @pytest.mark.parametrize("first", ["live", "saved"])
-def test_project_transcript_does_not_hide_distinct_main_and_project_rows(client, first):
+@pytest.mark.parametrize("same_room", [False, True], ids=["main-and-project", "same-room"])
+def test_project_transcript_keeps_distinct_saved_owner_rows(client, first, same_room):
     async def walk():
         session, view = client(PROJECT)
-        rows = [saved(text, pos=i, role="user", client_message_id="reused-id",
-                      row_address=f"row:{chat}@{STAMP}#{i:012x}")
-                for i, (chat, text) in enumerate(((1, "Main Reply"), (view.chat, "Project message")), 1)]
-        live = outbound(rows[0]["text"], pos=1, role="user", client_message_id="reused-id", also_rooms=[view.chat])
+        # A legacy import can preserve two messages with the same client ID in the same physical room.
+        left = "Previous Project message" if same_room else "Main Reply"
+        written = view.chat if same_room else 1
+        stamps = [STAMP, "2026-12-15T10:00:01Z" if same_room else STAMP]
+        rows = [saved(text, pos=i, role="user", client_message_id="reused-id", ts=ts,
+                      row_address=f"row:{chat}@{ts}#{i:012x}") for i, (chat, text, ts) in
+                enumerate(zip((written, view.chat), (left, "Project message"), stamps), 1)]
+        live = outbound(left, pos=1, role="user", written=written, client_message_id="reused-id", also_rooms=[view.chat])
         live.pop("stored_history_id")  # legacy WS shape, has neither persisted identity
         if first == "live":
             session.receive(live)
         session.apply_history(view, page(*rows), True)
         session.receive(live)
         await session.state_task
-        assert [text.strip() for text, _ in session.term.voices] == ["You: Main Reply", "You: Project message"]
+        assert [text.strip() for text, _ in session.term.voices] == [f"You: {left}", "You: Project message"]
         session.apply_history(view, page(*rows, *rows), True, latest=True)
         assert [text.strip() for text, _ in session.term.voices][-3:] == [
-            "Latest saved messages", "You: Main Reply", "You: Project message"]
+            "Latest saved messages", f"You: {left}", "You: Project message"]
 
     asyncio.run(walk())
 

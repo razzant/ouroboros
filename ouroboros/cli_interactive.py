@@ -116,7 +116,7 @@ class Session:
         self.first_connection = asyncio.Event()
         self.baseline = False
         self.outage = ""
-        self.during_read: list[dict] = []
+        self.during_read: list[tuple[dict, int]] = []
         self.read_gap = False
         self.state: dict = {}
         self.net_task: asyncio.Task | None = None
@@ -508,8 +508,8 @@ class Session:
             owed = reconnected and any(item.state == "pending" for item in view.recoveries.values())
             reason = "navigate" if latest else "read_receipt" if recheck_sends else "refresh" if quiet else "reconnect"
             # A new serving process can know that a saved row no longer owes dispatch without appending anything.
-            read_at = time.monotonic_ns()
-            page, newest, reset = await self.catch_up(view, "" if latest or recheck_sends or owed else view.after, reason=reason)
+            page, newest, reset, read_at = await self.catch_up(
+                view, "" if latest or recheck_sends or owed else view.after, reason=reason)
             if self.view is not view or self.ws is not ws:
                 return
             await self._match_profile(page)
@@ -569,27 +569,32 @@ class Session:
             view.history_gap = True
             self.term.say("Some live updates were missed during the read. /history can read the saved messages.", "system")
         frames, self.during_read, self.read_gap = self.during_read, [], False
-        for frame in frames:
-            self.frame(view, frame)
+        for frame, arrived_at in frames:
+            self.frame(view, frame, arrived_at=arrived_at)
 
-    async def catch_up(self, view: RoomView, after: str, *, reason: str) -> tuple[dict, bool, bool]:
+    async def catch_up(self, view: RoomView, after: str, *, reason: str) -> tuple[dict, bool, bool, int]:
         reset = False
         if after:
             try:
-                return await self.gateway.call("GET", wire.history_path(view.chat, cursor=after,
-                                                                         reason=reason)), False, False
+                read_at = time.monotonic_ns()
+                page = await self.gateway.call("GET", wire.history_path(view.chat, cursor=after, reason=reason))
+                return page, False, False, read_at
             except wire.WireError as exc:
                 if exc.status != 409:
                     raise
                 reset = True
-        return await self.gateway.call("GET", wire.history_path(view.chat, reason=reason)), True, reset
+        # A 409 has no observation; the replacement request has its own start.
+        read_at = time.monotonic_ns()
+        page = await self.gateway.call("GET", wire.history_path(view.chat, reason=reason))
+        return page, True, reset, read_at
 
     def apply_history(self, view: RoomView, page: dict, newest: bool, *, earlier: bool = False,
                       reset: bool = False, reconnected: bool = False, latest: bool = False, read_at: int | None = None) -> None:
         if not isinstance(page.get("messages"), list):
             raise wire.WireError("The server did not return a history page.")
         rows = wire.rows(page["messages"])
-        disjoint = bool(newest and view.seen and rows and not any(self.seen(view, row) for row in rows))
+        disjoint = bool(newest and view.seen and rows
+                        and not any(wire.row_seen(view.seen, wire.row_keys(row, view.chat)) for row in rows))
         replacement = newest and (latest or reset or (reconnected and disjoint))
         if earlier or replacement or (newest and view.older is None):
             view.older = str(page.get("next_cursor") or "") if page.get("has_more") else ""
@@ -643,17 +648,17 @@ class Session:
             if self.ready:
                 self.sync(quiet=True)
         elif self.view is not None and self.ready and not (self.sync_task and not self.sync_task.done()):
-            self.frame(self.view, frame)
+            self.frame(self.view, frame, arrived_at=time.monotonic_ns())
         elif kind in wire.STORED or kind in ("quiz_state", "message_annotation"):
             if len(self.during_read) < 256:
-                self.during_read.append(frame)
+                self.during_read.append((frame, time.monotonic_ns()))
             else:
                 self.read_gap = True
 
-    def frame(self, view: RoomView, frame: dict) -> None:
+    def frame(self, view: RoomView, frame: dict, *, arrived_at: int) -> None:
         kind = frame.get("type")
         if kind == "quiz_state":
-            if cli_questions.frame(self, view, frame) or wire.visible(frame, view.chat):
+            if cli_questions.frame(self, view, frame, arrived_at=arrived_at) or wire.visible(frame, view.chat):
                 self.refresh_state()
             return
         if kind == "message_annotation":
@@ -668,19 +673,16 @@ class Session:
         if kind in ("task_named", "conversation_finished", "typing"):
             self.refresh_state()
         elif kind in wire.STORED:
-            self.show(view, wire.as_history(frame), live=True)
+            self.show(view, wire.as_history(frame), arrived_at=arrived_at)
             if (kind == "quiz" or frame.get("task_terminal_status") or frame.get("task_event") == "task_done"
                     or (frame.get("system_type") != "initialization_notice" and not self.works())):
                 self.refresh_state()
 
-    def seen(self, view: RoomView, row: dict) -> bool:
-        return any(key in view.seen for key in wire.row_keys(row, view.chat))
-
-    def show(self, view: RoomView, row: dict, *, earlier: bool = False, live: bool = False,
-             page_seen: set[tuple] | None = None, read_at: int | None = None) -> None:
+    def show(self, view: RoomView, row: dict, *, earlier: bool = False, page_seen: set[tuple] | None = None,
+             read_at: int | None = None, arrived_at: int | None = None) -> None:
         cmid = row.get("client_message_id")
         item = view.sends.get(cmid) if isinstance(cmid, str) else None
-        if (live and item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
+        if (arrived_at is not None and item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
                 and wire.chat_id(row.get("chat_id")) == view.chat):
             cli_receipts.notice(view, item, row)
             self.term.refresh()
@@ -688,17 +690,15 @@ class Session:
         if mine:
             self.receipt(view, cmid, row, earlier=earlier)
         keys = wire.row_keys(row, view.chat)
-        seen = not view.seen.isdisjoint(keys)
-        view.seen.update(keys)
-        reread = page_seen is not None and page_seen.isdisjoint(keys)
-        if page_seen is not None:
-            page_seen.update(keys)
-        self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread, read_at=read_at)
+        seen = wire.row_seen(view.seen, keys, remember=True)
+        reread = page_seen is not None and not wire.row_seen(page_seen, keys, remember=True)
+        self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread,
+                       read_at=read_at, arrived_at=arrived_at)
         for line in view.routing_receipts.observe(row, under_row=reread or (not seen and not mine), reread=reread):
             self.term.say(line, "system")
 
     def _show_row(self, view: RoomView, row: dict, *, mine: bool, seen: bool, earlier: bool, reread: bool,
-                  read_at: int | None) -> None:
+                  read_at: int | None, arrived_at: int | None) -> None:
         kind = row.get("system_type")
         if (kind == "task_summary" or (row.get("summary_kind") and row.get("historical_terminal"))
                 or row.get("lifecycle_virtual") or row.get("schedule_report_only")):
@@ -706,7 +706,7 @@ class Session:
         quiz = wire.question(row)
         if kind in {"task_evidence", "task_model_wait"}:
             if quiz and not earlier:
-                self.observe_question(view, quiz, show=False)
+                cli_questions.observe(self, view, quiz, show=False, arrived_at=arrived_at)
             return
         if quiz:
             evidence = kind in {"quiz_answer", "quiz_closed"}
@@ -715,14 +715,11 @@ class Session:
             full = (evidence or quiz.get("state_verified") is True or quiz.get("state") in cli_questions._SETTLED
                     or (kind == "project_question_pointer" and row.get("source_status") != "unavailable"))
             cli_questions.observe(self, view, quiz, show=not evidence and (reread or not seen), earlier=earlier,
-                                  reread=reread, read_at=read_at if full else None)
+                                  reread=reread, read_at=read_at if full else None, arrived_at=arrived_at)
             return
         if (not reread and (seen or mine)) or row.get("reasoning") or row.get("suppress_bubble"):
             return
         self.term.show_message(row, self.gateway.base_url)
-
-    def observe_question(self, view: RoomView, quiz: dict, *, show: bool, earlier: bool = False) -> None:
-        cli_questions.observe(self, view, quiz, show=show, earlier=earlier)
 
     def receipt(self, view: RoomView, cmid: str, row: dict, *, earlier: bool) -> None:
         cli_receipts.receipt(view, view.sends[cmid], row, earlier=earlier)

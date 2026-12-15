@@ -40,7 +40,7 @@ if __name__ == "__main__":  # the shipped CLI decides in its own process, before
     refuse_while_setup_changes(sys.executable, console=True)
 
 from ouroboros.git_selection import GitUnverified, select_git
-from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, LaunchRoots, configured_roots
+from ouroboros.launch_roots import TUPLE_KEYS, WORK_ROOT_KEYS, LaunchRoots, bind_caller_path, configured_roots
 from ouroboros.launcher_bootstrap import (
     BootstrapContext, appimage_extracts_and_runs, bootstrap_repo, embedded_python_env,
 )
@@ -142,8 +142,8 @@ def resolve_packaged_runtime() -> PackagedRuntime:
     embedded_python = _find_embedded_python(bundle_root)
     app_version = _read_version(bundle_root)
     # Bootstrap, the managed CLI and the app can all use a different cwd. Bind paths before any handoff.
-    roots = LaunchRoots(*(path.absolute() for path in configured_roots()))
-    work_roots = tuple((key, os.path.expanduser(value) if value.startswith("~") else str(pathlib.Path(value).absolute()))
+    roots = LaunchRoots(*(bind_caller_path(path) for path in configured_roots()))
+    work_roots = tuple((key, os.path.expanduser(value) if value.startswith("~") else str(bind_caller_path(pathlib.Path(value))))
                        for key in WORK_ROOT_KEYS if (value := os.environ.get(key, "").strip()))
     return PackagedRuntime(
         bundle_root=bundle_root,
@@ -503,7 +503,7 @@ def _launch_desktop_app(runtime: PackagedRuntime) -> None:
         # The Linux app, including the outer AppImage runtime, must outlive the terminal that opened it.
         group = {} if IS_WINDOWS else subprocess_new_group_kwargs()
         subprocess.Popen([str(app)], cwd=str(app.parent),
-                         env={key: roots[key] if key in roots and not os.path.isabs(value) else value
+                         env={key: roots.get(key, value)
                               for key, value in launch_env.items() if key.upper() != "PYTHONPYCACHEPREFIX"},
                          **group)
 

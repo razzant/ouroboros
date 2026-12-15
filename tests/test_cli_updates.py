@@ -231,6 +231,53 @@ async def test_reconnect_rebases_an_exhausted_older_chain(attached, reset):
 
 
 @run_async
+@pytest.mark.parametrize("arrival", ["projects", "before-reload", "during-latest"])
+async def test_buffered_question_delivery_uses_arrival_and_actual_history_read_start(attached, arrival):
+    session, view, gateway, _ = attached(PROJECT)
+    key = "project-task", "project-question"
+    delivery = {"kind": "answer", "state": "owed", "reason_code": "mailbox_write_failed"}
+    answer = {"quiz_id": key[1], "state": "answered", "comment": "Keep my answer"}
+    evidence = row("Keep my answer", 4, chat_id=view.chat, task_id=key[0], role="system",
+                   system_type="quiz_answer", quiz=answer)
+    event = {"type": "quiz_state", "task_id": key[0], **answer, "question_delivery": delivery}
+    gateway.history = page({**evidence, "quiz": {**answer, "question_delivery": delivery}}, after="known")
+    session.sync()
+    await session.sync_task
+    assert view.questions[key]["question_delivery"] == delivery
+    where = []
+
+    async def project():
+        if arrival == "projects":
+            where.append("projects")
+            session.receive(event)
+        return {"profile_scope": PROFILE, "projects": [gateway.project.copy()]}
+
+    async def history(query):
+        if query.get("mode") == "after" and arrival == "before-reload":
+            where.append("before-reload")
+            session.receive(event)
+            raise wire.WireError("The previous view changed", 409)
+        if arrival == "during-latest":
+            assert "cursor" not in query
+            where.append("during-latest")
+            session.receive(event)
+        return page(evidence)  # current saved evidence, without the earlier owed field
+
+    gateway.project_hook, gateway.history_hook = project, history
+    before = len(session.term.lines)
+    session.sync(latest=arrival == "during-latest")
+    await session.sync_task
+
+    assert where == [arrival] and session.ready
+    assert view.questions[key]["state"] == "answered" and not view.answers
+    if arrival == "during-latest":
+        assert view.questions[key]["question_delivery"] == delivery
+    else:
+        assert "question_delivery" not in view.questions[key]
+        assert not any("delivery remains pending" in line for line in session.term.lines[before:])
+
+
+@run_async
 async def test_main_takes_telegram_owner_words_from_its_server_filtered_history(attached):
     session, view, gateway, _ = attached()
     view.after = "before-owner-note"
