@@ -982,6 +982,44 @@ def test_a_local_folderless_copy_publishes_its_results_as_task_files_too(tmp_pat
     assert (_store(ctx) / FIGURE_NAME).read_bytes() == FIGURE
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse capture")
+def test_a_new_local_folderless_result_stays_sparse_in_capture_and_publication(tmp_path, monkeypatch):
+    from ouroboros import artifact_storage
+
+    body = b"head" + bytes((2 << 20) - 4) + b"tail" + bytes((1 << 20) - 4)
+    probe = tmp_path / "sparse-probe"
+    with probe.open("xb") as handle:
+        handle.write(b"head")
+        handle.truncate(len(body))
+    if probe.stat().st_blocks * 512 >= len(body) // 4:
+        pytest.skip("the test filesystem does not expose sparse allocation")
+
+    _, metadata = _folderless(tmp_path)
+    ctx, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    run_id = start()["run_id"]
+    held = custody.replay(ctx.drive_root)[run_id]
+    _product(engine, {"disk.img": (None, body)})
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+
+    block = _capture(ctx, held, engine)
+    assert block["disposition"] == custody.EVIDENCE_RETAINED and engine.decisions == [{"action": "discard"}], block
+    assert "final/files/0/after" in engine.requested
+    capture_dir = custody.delegated_capture_dir(ctx.drive_root, held.task_id, run_id)
+    manifest = json.loads((capture_dir / "workspace_patch.json").read_bytes())
+    [capture] = [record for record in manifest["file_outputs"] if record.get("side") == "after"]
+    [published] = block["published"]
+    target = _store(ctx) / _named("disk.img", body)
+    assert published["outcome"] == "published" and published["read"]["path"] == str(target)
+    digest = sha256(body).hexdigest()
+    for path, record in ((capture_dir / capture["name"], capture), (target, published)):
+        assert path.read_bytes() == body
+        info = path.stat()
+        assert (record["size"], record["sha256"], info.st_size) == (len(body), digest, len(body))
+        allocated = info.st_blocks * 512
+        print(f"{path.name} logical bytes={info.st_size} allocated bytes={allocated} sha256={digest}")
+        assert allocated < len(body) // 4
+
+
 def test_an_unconfirmed_discard_keeps_the_copy_and_a_definite_nothing_held_settles_it(tmp_path, monkeypatch):
     from ouroboros.delegate_directory import NOTHING_HELD
     from ouroboros.gateways.claudexor import ClaudexorUnavailable

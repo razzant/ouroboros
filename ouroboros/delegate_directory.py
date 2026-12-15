@@ -10,7 +10,6 @@ captured result is ``delegate_folder_delivery``'s.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
 from functools import partial
 import errno
 import json
@@ -386,7 +385,7 @@ def _download(gateway, run_id, source, destination, expected=None, *, secrets=()
     temporary = temporary_sibling(destination)  # the atomic signature: no deliverable, and reaped after a hard kill
     try:
         from ouroboros.secret_masking import SecretScan
-        with temporary.open("xb") as sink, (sparse_file_sink(sink) if local else nullcontext(sink)) as output:
+        with temporary.open("xb") as sink, sparse_file_sink(sink) as output:
             scan = SecretScan(secrets, output)
             stream = scan
             if budget is not None:
