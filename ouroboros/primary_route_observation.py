@@ -14,6 +14,7 @@ import logging
 import time
 from typing import Any
 
+from ouroboros.context_budget import PLANNED_REPLY_CAP_PREFIX
 from ouroboros.model_slots import local_lane_label
 
 log = logging.getLogger(__name__)
@@ -376,9 +377,16 @@ def failed_attempt_facts(usage: dict, model: str, use_local: bool, *, fresh: boo
     estimate, raw, window = (usage.get(f"_context_{name}") for name in ("prompt_estimate", "raw_input_tokens", "window"))
     density = ("at the density of this conversation's own last accepted request"
                if usage.get("_context_anchor_input_tokens") is not None else "density not measured on this conversation")
-    size = (f" That request: input estimated {int(estimate):,} tokens from about {int(raw or 0) * 4:,} characters "
-            f"({density}), reply allowance {int(usage.get('_context_reply_allowance_tokens') or 0):,}"
-            f"{'; ' + window['text'] if isinstance(window, dict) and window.get('text') else ''}." if estimate else "")
+    sizes = []
+    if estimate:
+        sizes.append(f"input estimated {int(estimate):,} tokens from about {int(raw or 0) * 4:,} characters ({density})")
+    if reply := failure.get("physical_reply_allowance"):
+        sizes.append(f"sent reply allowance {reply:,}")
+    elif estimate and (planned := usage.get("_context_reply_allowance_tokens")):
+        sizes.append(f"{PLANNED_REPLY_CAP_PREFIX}{int(planned):,}")
+    if sizes and isinstance(window, dict) and window.get("text"):
+        sizes.append(window["text"])
+    size = f" That request: {'; '.join(sizes)}." if sizes else ""
     if kind == "context_overflow":
         basis = (f"a cited {answer['limit']:,} equal to the {answer.get('limit_kind')} limit of {answer.get('declaration')}"
                  if answer.get("limit") else _BASIS_WORDS.get(str(answer.get("basis") or ""), "its own measurement"))

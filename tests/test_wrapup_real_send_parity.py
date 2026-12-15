@@ -253,8 +253,8 @@ def test_every_wire_option_of_the_send_reaches_the_priced_copy():
 @pytest.mark.parametrize("api_surface", ["responses", "chat_completions"])
 @pytest.mark.parametrize("learned", [False, True])
 def test_wrapup_parity_after_learned_responses_effort_repair(monkeypatch, tmp_path, api_surface, learned):
-    import ouroboros.llm_fallback as fallback
     import ouroboros.request_wire_contract as wire
+    from ouroboros import llm_attempt
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import (
         finalize_wire_response, note_wire_send_succeeded, plan_wire_retry_from_exception,
@@ -285,7 +285,7 @@ def test_wrapup_parity_after_learned_responses_effort_repair(monkeypatch, tmp_pa
     # A Responses repair must not leak onto the same model's Chat surface.
     monkeypatch.setenv("OPENAI_API_SURFACE", api_surface)
     finalized, captured = [], {}
-    real_finalize = llm_module._finalized_physical_candidate
+    real_finalize = llm_attempt._finalized_physical_candidate
 
     def finalize(*args, **kwargs):
         payload = real_finalize(*args, **kwargs)
@@ -293,7 +293,7 @@ def test_wrapup_parity_after_learned_responses_effort_repair(monkeypatch, tmp_pa
         return payload
 
     monkeypatch.setattr(llm_module, "_finalized_physical_candidate", finalize)
-    monkeypatch.setattr(fallback, "_finalized_physical_candidate", finalize)
+    monkeypatch.setattr(llm_attempt, "_finalized_physical_candidate", finalize)
 
     def execute(request, send, before_dispatch):
         captured["request"] = request

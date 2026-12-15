@@ -483,6 +483,35 @@ def test_a_paged_copy_gets_the_reply_its_one_notice_gets_and_never_less():
                     bound_reply_allowance(built_in, {**payload, "max_tokens": 20_000})
 
 
+def test_raised_projected_reply_prices_one_notice_but_admits_the_whole_copy(monkeypatch):
+    from ouroboros import context_fit, llm_attempt as attempts, response_limits, usage_accounting as ua
+    from ouroboros.request_wire_recovery import request_wire_call_scope
+    from tests._context_fit_fixtures import _proven
+
+    def count(payload, _fallback):
+        return 98_330 if any("[SYSTEM NOTICE continues" in row["content"] for row in payload["messages"]) else 98_300
+
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", count)
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: response_limits.ResponseLimit(
+        262_144, "asserted", "owner_ack"))
+    room, pages = _room()
+    canonical = [_system(room, pages), {"role": "user", "content": SAID}, MANIFEST]
+    final = []
+    for layered in (False, True):
+        rows, _, notice = project_local_system_prefix(copy.deepcopy(canonical), layered=layered)
+        target = {"provider": "openai-compatible", "keyless": True, "base_url": "http://127.0.0.1:8080/v1",
+                  "resolved_model": "m", "wire_layout": {"notice": notice}}
+        body = {"model": "m", "messages": project_wire_messages(rows), "max_tokens": 262_144}
+        ctx = _proven(262_144, window_observation_fp=attempts.recipient_scope(target))
+        with ua.bind_physical_attempt_context(ctx), request_wire_call_scope():
+            candidate = attempts._finalized_physical_candidate(target, body, "chat.completions")
+            request = attempts._attempt_request(target, candidate)
+        assert candidate["messages"] == body["messages"]
+        assert request.prompt_tokens_bounded_estimate == (98_330 if layered else 98_300)
+        final.append(request.max_completion_tokens)
+    assert final == [131_076, 131_076]  # paged framing alone would have taken 30 reply tokens
+
+
 def test_a_page_never_ends_behind_blank_text_a_template_would_trim():
     """A template trims each message's text: a person's row ending in spaces keeps them only inside a message, so no
     page ends there; the page runs on to the next end."""

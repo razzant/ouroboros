@@ -19,6 +19,7 @@ from ouroboros.context_budget import (MAIN_REPLY_CEILING_TOKENS, NANO_MIN_HEADRO
                                       RECLAIM_LOW_WATER_DIVISOR, reply_allowance_tokens)
 from ouroboros.context_fit import bounded_prompt_tokens_for_payload
 from ouroboros.request_wire_recovery import current_wire_candidate
+from tests._context_fit_fixtures import _proven
 from tests.test_processing_transport import transport as _transport
 
 transport = _transport
@@ -132,19 +133,6 @@ def test_low_and_max_payloads_are_byte_identical_to_an_unbound_send(transport, p
     assert sent[0] == sent[1] and sent[0]["max_completion_tokens"] == C
 
 
-
-def _proven(window, *, mode="max", profile="owner_max", kind="total", **extra):
-    """A measured Main context on a typed ``kind`` window (what a fitted round's admission carries)."""
-    from ouroboros.context_window import WindowLimit, WindowRecord
-
-    limit = WindowLimit(window, kind, "provider_metadata", "2026-11-29T00:00:00+00:00")
-    return ua.PhysicalAttemptContext(
-        profile=profile, rendered_mode=mode, measurement_basis="fresh_route_usage", route_fp="r", round_id="x:round:1",
-        target_total_tokens=None, capacity_total_tokens=window, context_target_miss=False, automatic_pass_used=False,
-        measurement_density=1.0, response_reserve_tokens=C, window_record=WindowRecord("r", **{kind: limit}, reserve=C),
-        **extra)
-
-
 @pytest.mark.parametrize(("acked", "extra", "expected"), [
     (131_072, {}, MAIN_REPLY_CEILING_TOKENS),  # a stated maximum on a known 1M total: the whole raised ceiling
     (128_000, {}, 128_000),  # an acknowledged 128,000 is never exceeded
@@ -152,20 +140,60 @@ def _proven(window, *, mode="max", profile="owner_max", kind="total", **extra):
     (131_072, {"required_book_tokens": 40_000}, C),  # a required handbook keeps the reply it had without it
     (131_072, {"first_contact_plan": ("chat_function_raw_v2:s:65536", True)}, C),  # a hinted start keeps its scope's
     (131_072, {"kind": "input"}, C),  # an input-only window leaves the room of a larger reply unknown
+    (393_216, {}, 393_216),  # the owner's own maximum past the ceiling, into the room the known total leaves
+    (393_216, {"required_book_tokens": 40_000}, C),
+    (393_216, {"kind": "input"}, C),
 ])
 def test_a_main_request_above_the_reserve_keeps_it_only_on_this_sends_own_proof(transport, acked, extra, expected):
     from ouroboros.response_limits import record_response_ack
 
     root, client, sent = transport
     model = "openai::test-model"
+    target = client._resolve_remote_target(model)
     if acked:
-        target = client._resolve_remote_target(model)
         record_response_ack(root, provider=target["provider"], model=model, base_url=target["base_url"],
                             max_output_tokens=acked)
-    with ua.bind_physical_attempt_context(_proven(1_048_576, **extra)):
+    with ua.bind_physical_attempt_context(_proven(1_048_576, window_observation_fp=llm_attempt.recipient_scope(target), **extra)):
         client.chat([{"role": "user", "content": "complete source " * 6_000}], model,
-                    max_tokens=MAIN_REPLY_CEILING_TOKENS, tools=[TOOL])
+                    max_tokens=max(acked, MAIN_REPLY_CEILING_TOKENS), tools=[TOOL])
     assert _sent_payload(sent[0])["max_completion_tokens"] == expected
+
+
+def test_a_max_asked_back_keeps_its_works_room_on_the_projected_tool_catalog(transport, monkeypatch):
+    """Use a fixed counted prefix plus the real projection overhead (avoid a multi-MB fixture). The longer custom
+    grammar, added after the function-schema source, fit at Auto but consumed Max's work room with a raised reply."""
+    from ouroboros.request_wire_recovery import registered_source_payload, request_wire_call_scope
+    from ouroboros.response_limits import record_response_ack
+
+    root, client, _ = transport
+    model, field, total, work = "openai::test-model", "max_completion_tokens", 1_048_576, 262_144
+    target = client._resolve_remote_target(model)
+    record_response_ack(root, provider="openai", model=model, max_output_tokens=262_144)
+    context = _proven(total, window_observation_fp=llm_attempt.recipient_scope(target))
+    body = client._build_remote_kwargs(target, [{"role": "user", "content": "short"}], "high", 262_144, "auto", None, [TOOL])
+    def count(payload, fallback):
+        return 600_000 + bounded_prompt_tokens_for_payload(payload, fallback)
+
+    monkeypatch.setattr("ouroboros.context_fit.bounded_prompt_tokens_for_payload", count)
+
+    def admitted(_request):
+        return True
+
+    admitted.start_room = lambda: work
+    with ua.bind_physical_attempt_context(context, candidate_predicate=admitted), request_wire_call_scope():
+        final = llm_attempt._finalized_physical_candidate(target, body, "chat.completions")
+        assert final["tools"][0]["type"] == "custom"
+        assert count(final, 0) > count(body, 0)
+        assert MAIN_REPLY_CEILING_TOKENS < final[field] == total - work - count(final, 0)
+        assert registered_source_payload(final)[field] == final[field]
+        request = llm_attempt._attempt_request(target, final)
+        assert current_wire_candidate().candidate_sha256 == request.candidate_raw_sha256
+        assert llm_attempt.main_context_fit_refusal(request, start_room=work) is None
+        assert llm_attempt._finalized_physical_candidate(target, final, "chat.completions") == final
+        auto = llm_attempt._finalized_physical_candidate(target, {**body, field: MAIN_REPLY_CEILING_TOKENS}, "chat.completions")
+        assert auto[field] == MAIN_REPLY_CEILING_TOKENS and auto["tools"] == final["tools"]
+    with ua.bind_physical_attempt_context(context), request_wire_call_scope():
+        assert llm_attempt._finalized_physical_candidate(target, body, "chat.completions")[field] == 262_144
 
 
 @pytest.mark.parametrize("mode", ["max", "low"])

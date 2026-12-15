@@ -623,8 +623,7 @@ WITHHELD_REPEAT = "it held rows of a linked conversation this work may not show 
 
 
 def exact_repeat_grant(asked: Any, sent: Any, attempt_id: Any) -> Dict[str, Any]:
-    """What a repeat granted over my Max ask must match: ``asked``, its admitted candidate's digest, and the recipient
-    of ``sent`` where that is the timed-out attempt's own capture (else none, which matches nothing). {} without an ask."""
+    """A repeat over my Max ask binds the admitted digest and its timed-out attempt's recipient."""
     own = sent if attempt_id and getattr(sent, "attempt_id", None) == attempt_id else None
     return {"max_ask": asked, "recipient": _recipient_digest(own)} if asked else {}
 

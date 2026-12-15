@@ -580,6 +580,24 @@ for (const [name, retype] of [
     });
 }
 
+test('a saved maximum above every catalogue still reads as a limit after Apply, a read and reopening', async (t) => {
+    const scene = await maximumProposalScene(t, null, undefined, { OUROBOROS_MODEL: 'fixture/route-a' });
+    const main = scene.role('main');
+    const windowRequirement = /known context window.*room after input/i;
+    assert.match(scene.note(), /2,048 tokens.*your maximum/);
+    await scene.type('393216');
+    await scene.apply();
+    assert.deepEqual(scene.writes, [[scene.a, `fp-${scene.a}`, 393216]]);
+    assert.match(scene.note(), /393,216 tokens.*your maximum/);
+    assert.match(scene.note(), /server[’']s output limit/i);
+    assert.doesNotMatch(scene.note(), windowRequirement, 'Safety shares the route, not the Main hint');
+    assert.equal(main.field.value, '393216');
+    assert.match(main.note(), windowRequirement);
+    const [, reopened] = await scene.remountFallbacks();
+    assert.equal(reopened.field.value, '393216');
+    assert.match(reopened.note(), /393,216 tokens.*your maximum/);
+});
+
 test('a confirmed wizard maximum is not carried to a new inherited model', async (t) => {
     const scene = await maximumProposalScene(t);
     await scene.type('8192');

@@ -876,13 +876,17 @@ def _room_short(measured: Any, work: int, *, provider: str = "", reply: Optional
     (``estimated_input_tokens``: this conversation's anchor carries what its last send added to the transcript it was
     prepared from, else the estimator's count at the round's density), beside the whole reply this request asks and the
     work's room (``llm_attempt.main_context_fit_refusal`` at the start line). The reply asked is ``reply`` where the
-    sender names what its wire binds (the round limit's forced send), else the round's raised reply; it is charged only where
+    sender names what its wire binds (the round limit's forced send), else the round's raised reply, held where the send
+    holds it (``context_budget.max_return_reply``); it is charged only where
     the final candidate declares it on the wire: Claudexor's ``max_completion_tokens`` is a logical reserve, not an
     engine payload field, so preparation charges it no more than the send does. A size this route refused is no bound
     here: its cause may have been one row that this request no longer carries (the facts line names it)."""
+    from ouroboros.context_budget import max_return_reply
+
     fit = getattr(measured, "measurement", None)
     record = getattr(fit, "window_record", None)
-    asked = fit.raised_reply_tokens if reply is None else reply
+    asked = max_return_reply(fit.raised_reply_tokens if reply is None else reply,
+                             getattr(getattr(record, "total", None), "tokens", None), fit.estimated_input_tokens + work)
     reply = fit.response_reserve_tokens
     original = record
     if provider == "claudexor":

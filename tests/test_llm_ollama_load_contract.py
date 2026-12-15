@@ -724,6 +724,54 @@ def test_an_unloaded_or_unread_runner_is_no_capacity(tmp_path, monkeypatch, inst
     assert _accepted(runner) == [3_000] and turn.totals()["prompt_tokens"] == 6_500
 
 
+@pytest.mark.parametrize("state,asynchronous", [
+    ("unloaded", False), ("unloaded", True), ("loaded", False), ("unread", False),
+    ("independent", False), ("manual", False),
+])
+def test_raised_native_reply_uses_current_load_or_independent_total(
+        tmp_path, monkeypatch, install_http, state, asynchronous):
+    from ouroboros import context_fit, llm_ollama, response_limits, usage_accounting as ua
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.context_window import WindowLimit
+    from tests._context_fit_fixtures import _proven
+    from tests._ollama import MESSAGES
+
+    requested = 524_288 if state == "manual" else 0
+    runner, server, _tag = _replaceable_runner(monkeypatch, tmp_path, install_http, 524_288, main=requested)
+    server.window = 262_144 if state == "independent" else 524_288
+    turn = _Turn(runner, runner.plan())
+    record = turn.fit().window_record
+    assert record.load == requested and record.total.tokens == server.window
+    if state == "independent":
+        # An independent owner declaration was larger than the old runner and did not decide the fit.
+        owner_total = WindowLimit(524_288, "total", "owner_ack", acceptance_can_raise=False)
+        record = replace(record, declared=(*record.declared, owner_total))
+    if state not in {"loaded", "unread"}:
+        server.loaded, server.window = False, 262_144
+    if state == "unread":
+        # /ps answered and the tag is present; the runner's window value is unknown, not zero.
+        server.window = None
+
+    ctx = replace(_proven(record.total.tokens, window_observation_fp=runner.scope), window_record=record,
+                  capacity_total_tokens=record.admitted_equivalent, requested_load_window=requested)
+    monkeypatch.setattr(context_fit, "bounded_prompt_tokens_for_payload", lambda _payload, _fallback: 30_000)
+    monkeypatch.setattr(response_limits, "response_limit_for_target", lambda _target: response_limits.ResponseLimit(
+        393_216, "asserted", "owner_ack"))
+    expected = MAIN_REPLY_RESERVE_TOKENS if state == "unloaded" else 393_216
+    scope = ua.UsageScope(drive_root=tmp_path, task_id="native-output", root_task_id="native-output")
+    with ua.usage_scope(scope), ua.bind_physical_attempt_context(ctx):
+        prospective = llm_ollama.prospective_request(dict(runner.target), MESSAGES, None, "high", 393_216, False,
+                                                      requested=requested)
+        assert prospective.max_completion_tokens == expected and not server.posts
+        msg, _ = chat(asynchronous=asynchronous, target=dict(runner.target), window=requested, max_tokens=393_216)
+        assert ua.current_physical_attempt_context() is ctx and ctx.window_record is record
+        assert ua.last_physical_attempt_capture().candidate_raw_sha256 == prospective.candidate_raw_sha256
+    [sent] = server.posts
+    assert msg["content"] == "391"
+    assert sent["options"]["num_predict"] == expected
+    assert sent["options"].get("num_ctx", 0) == requested and sent["truncate"] is False
+
+
 @pytest.mark.parametrize("extension", [
     {"ollama_load_statement": 7}, {"ollama_load_statement": "runner"}, {"ollama_load_statement": ["scope", 3]},
     {"ollama_load_statement": {"scope": 1}, "ollama_context": {"loaded": 999_999}, "capacity_input_tokens": 1},

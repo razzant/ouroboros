@@ -24,12 +24,12 @@ On a subscription Main, owned (`@default` included) or on a named engine, an una
 
 ### LLM output token budgets
 
-OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `max_completion_tokens` (Responses: `max_output_tokens`), never by model name (§10 invariant 13). Budgets are floors lowered by known route maxima:
+`max_tokens` (OpenRouter/Anthropic-compatible), `max_completion_tokens` (OpenAI Chat) and `max_output_tokens` (Responses) follow the API (§10 inv. 13). Floors yield to known route maxima; growth proof is in §6.6.
 
 | Surface | Output-token budget |
 |---------|---------------------|
 | `LLMClient.chat()` / `chat_async()` defaults | 65,536 |
-| Main task loop (`context_budget` reserve; proven ceiling) | 65,536; 131,072 |
+| Main (`context_budget` reserve; proven Auto ceiling) | 65,536; 131,072 |
 | `LLMClient.vision_query()` and VLM tools (`analyze_screenshot`, `vlm_query`) | 32,768 |
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |
 | Post-task evolution promotion decision (`post_task_evolution`; no `max_tokens`, the client default) | 65,536 |

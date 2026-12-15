@@ -159,6 +159,23 @@ def _read_endpoint_catalog(model: str, allow_live_fetch: bool = True, *,
     return _read_catalog(*read, allow_live_fetch, force_refresh=force_refresh) if read else {}
 
 
+class OrdinaryCatalogReseal(Exception):
+    """A complete quote obtained before any reservation: rebuild the unsent Chat candidate with these rows."""
+
+    def __init__(self, rows: PriceRows):
+        super().__init__("unsent Chat candidate needs the ordinary endpoint catalog")
+        self.rows = rows
+
+
+def ordinary_reservation_second_look(request):
+    if not request.reseal_ordinary_chat or request.openrouter_catalog is not None:
+        return request
+    rows = _read_endpoint_catalog(request.model)
+    if rows and not isinstance(rows, PartialEndpointCatalog):
+        raise OrdinaryCatalogReseal(rows)
+    return replace(request, openrouter_catalog=rows)  # failed reads cannot price the candidate or fetch twice
+
+
 def read_openrouter_endpoint_catalog(
     model: str, *, allow_live_fetch: bool = False, force_refresh: bool = False,
 ) -> Tuple[PriceRows | PartialEndpointCatalog, str]:
@@ -569,7 +586,7 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
                            processing_mode: str = "",
                            routing_pinned: Optional[bool] = None,
                            has_nontext_input: bool = False,
-                           require_fresh: bool = False) -> Optional[float]:
+                           require_fresh: bool = False, openrouter_catalog=None) -> Optional[float]:
     """Estimate cost from exact provider/model data, preserving unknown as None.
 
     A received reply passes a text count it did not report as None (``_usage_response.text_token_counts``):
@@ -603,12 +620,13 @@ def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_
     ``routing_pinned`` is the priced candidate's own routing fact (``llm_routing.routing_admits_any_endpoint``);
     None, for a figure with no candidate, reads the settings (``_routing_pinned``). ``require_fresh`` (a binding
     decision's quote) prices by no catalog past its TTL, as ``zero_tariff`` reads them: such a price is unknown.
+    A raised dispatch's ``openrouter_catalog`` is the result of this reservation's own lookup, even if it found nothing.
     """
     route = _route(model, provider)
     if route == "local":
         return 0.0
     billed = _billed_rows(model, route, processing_mode, allow_live_fetch, routing_pinned, require_fresh=require_fresh,
-                          has_nontext_input=has_nontext_input)
+                          has_nontext_input=has_nontext_input, openrouter_catalog=openrouter_catalog)
     if billed is None:
         return None
     _rows, pool, endpoint = billed
@@ -628,7 +646,7 @@ def _route(model: Any, provider: Optional[str]) -> str:
 
 def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch: bool, routing_pinned: Optional[bool],
                  *, require_fresh: bool = False,
-                 has_nontext_input: bool = False) -> Optional[Tuple[List[tuple], Any, bool]]:
+                 has_nontext_input: bool = False, openrouter_catalog=None) -> Optional[Tuple[List[tuple], Any, bool]]:
     """The tariff rows a request of this shape is priced by before its size is known, the one selection
     ``estimate_cost_optional`` and ``zero_tariff`` share: ``(rows, pool, endpoint)`` (every row of the catalog read;
     ``pool(prompt_tokens)`` the rows a prompt of that length may be billed by, None when nothing bounds it; whether
@@ -660,7 +678,10 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
     if (route != "openrouter" or not openrouter_endpoint_slug(raw_model)
             or (mode is None and processing_mode != "ordinary")):
         return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
-    endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+    endpoints = (get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+                 if openrouter_catalog is None else openrouter_catalog)
+    if isinstance(endpoints, PartialEndpointCatalog):
+        return None
     if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
         return None
     rows = list(endpoints.values())
