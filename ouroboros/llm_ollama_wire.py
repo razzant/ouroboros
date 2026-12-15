@@ -20,6 +20,35 @@ from ouroboros.llm_stream import (
 from ouroboros.transport_custody import ProviderNotDispatched
 
 
+def _version_number(doc):
+    version = (doc or {}).get("version")
+    if isinstance(version, str) and re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version):
+        return version
+    return ""
+
+
+# Wire fact (External facts, docs/development/02-naming-and-boundaries.md): the lower bound 0.12.6 comes
+# from ollama/ollama#12582, the release whose /api/chat takes truncate:false and shift:false (sent by us).
+# The dated link, api/types.go at v0.40.16 (https://github.com/ollama/ollama/blob/v0.40.16/api/types.go),
+# read 2026-11-18, is documentation of the wire shape: not a new live observation and not proof for the
+# exact server. Separately, a reply's prompt_eval_cached_count is read and validated when present
+# (llm_ollama_wire.Reply._terminal_usage) but proves nothing about input being kept.
+# Re-check: a native send refreshes version and /api/ps; _load_window re-reads /api/show when the version
+# or digest changed, the digest is unconfirmed or the record is stale. Stale support risks silent input
+# loss or a wrong window/reasoning mode; stale absence can refuse a working server.
+GUARD_SINCE = "0.12.6"  # the first release whose /api/chat takes truncate:false and shift:false
+
+
+def _supports_guard(version):
+    release, since = (tuple(map(int, re.match(r"\d+\.\d+\.\d+", text)[0].split("."))) for text in (version, GUARD_SINCE))
+    return release > since or release == since and "-" not in version.partition("+")[0]
+
+
+def update_to(version):
+    """The release an Ollama version read must reach for that guard: '' when it has it, or is no version."""
+    return "" if not _version_number({"version": version}) or _supports_guard(version) else GUARD_SINCE
+
+
 # Only the native /api/chat boundary types these protocol errors. Generic
 # OpenAI-compatible prose is still classified solely by context_budget.
 _NATIVE_CONTEXT_ERROR = re.compile(

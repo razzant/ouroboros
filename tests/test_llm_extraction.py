@@ -266,18 +266,27 @@ def test_llm_mixin_composition_order_is_pinned():
             owners[name] = base.__name__
 
 
-def test_llm_leaf_import_graph_is_acyclic_and_shallow():
-    """Leaves may depend on siblings, never in a cycle."""
+def _leaf_import_graph():
+    """Include package imports such as 'from ouroboros import llm_ollama_guard as guard'."""
     edges: dict[str, set[str]] = {}
     for module in _LEAVES:
         name = module.__name__.rsplit(".", 1)[-1]
         tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
-        edges[name] = {
-            node.module.rsplit(".", 1)[-1]
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-            and str(node.module or "").startswith("ouroboros.llm_")
-        }
+        targets = edges[name] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if (node.module or "").startswith("ouroboros.llm_"):
+                    targets.add(node.module.rsplit(".", 1)[-1])
+                elif node.module == "ouroboros":
+                    targets.update(alias.name for alias in node.names if alias.name.startswith("llm_"))
+            elif isinstance(node, ast.Import):
+                targets.update(alias.name.split(".")[1] for alias in node.names if alias.name.startswith("ouroboros.llm_"))
+    return edges
+
+
+def test_llm_leaf_import_graph_is_acyclic_and_shallow():
+    """Leaves may depend on siblings, never in a cycle."""
+    edges = _leaf_import_graph()
     seen: set[str] = set()
 
     def walk(node: str, stack: tuple[str, ...]) -> None:
@@ -292,12 +301,8 @@ def test_llm_leaf_import_graph_is_acyclic_and_shallow():
 
 
 def test_native_ollama_imports_do_not_cycle_back_to_the_router():
-    edges = {}
-    for module in _LEAVES:
-        name = module.__name__.split(".")[-1]
-        tree = ast.parse(pathlib.Path(module.__file__).read_text(encoding="utf-8"))
-        edges[name] = {n.module.split(".")[-1] for n in ast.walk(tree)
-                       if isinstance(n, ast.ImportFrom) and (n.module or "").startswith("ouroboros.llm_")}
+    edges = _leaf_import_graph()
+
     def walk(node, stack):
         if node in stack:
             cycle = stack[stack.index(node):]
