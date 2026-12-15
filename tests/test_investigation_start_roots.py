@@ -18,13 +18,17 @@ from pathlib import Path
 import pytest
 
 from ouroboros import delegate_custody as custody, workspace_preflight
+from ouroboros.delegate_evidence import START_BLOCKED
 from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
+from ouroboros.delegate_shared import AGENT_FAULT_CODE, SUBSTRATE_REFUSAL_CODE
 from ouroboros.delegate_start_instructions import FOLDER_RESULTS, INVESTIGATION_INSTRUCTION, UNOWNED_SCRATCH, scratch_fact
 from ouroboros.unindexed import COPIES
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, SNAPSHOT_ENVIRONMENT_NOTE
 from tests.test_session_service_directories import _synthetic_temp_parent  # noqa: F401 -- this run's own scratch
 from tests._investigation_consumer import (  # noqa: F401 -- shared with other suites
-    ENGINE_VERSION, Engine, _consumer, _folderless, _scratch_files)
+    ENGINE_VERSION, FUTURE_REPORT, SAMPLE_MARKER, Engine, _assert_unstaged_refusal, _configured_start,
+    _consumer, _folderless, _sample_inputs, _scratch_files, _task_input,
+)
 
 
 def _git(cwd, *args):
@@ -336,19 +340,197 @@ def test_folderless_project_investigation_copies_the_staged_inputs(tmp_path, mon
     assert _scratch_files(scratch) == before
 
 
-def test_folderless_project_readonly_control_keeps_the_ask_scratch(tmp_path, monkeypatch):
-    scratch, metadata = _folderless(tmp_path)
-    ctx, engine, start = _consumer(tmp_path, monkeypatch, "readonly", metadata=metadata)
-    result = start()
+def test_folderless_git_scratch_investigation_copies_only_selected_inputs(tmp_path, monkeypatch):
+    scratch, metadata = _sample_inputs(tmp_path)
+    _git(scratch, "init", "-q")
+    _git(scratch, "add", "--", "notes.txt", SAMPLE_MARKER)
+    _git(scratch, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "seed")
+    ctx, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    assert ctx.active_repo_dir() == scratch
+
+    result = start(input_files=[_task_input("notes.txt")])
+    assert result["status"] == "started", result
+    [request] = engine.starts
+    assert request["execution"] == {"isolation": "envelope", "delegated": True,
+                                    "workspaceKind": "directory", "scopePaths": ["."]}
+    staged = Path(request["scope"]["root"])
+    assert staged.parent == scratch / "delegated_readonly_inputs"
+    assert request["scope"] == {"kind": "project", "root": str(staged), "ephemeral": True}
+    [selected] = staged.rglob("notes.txt")
+    assert selected.read_bytes() == (scratch / "notes.txt").read_bytes()
+    assert not list(staged.rglob("marker.txt"))
+
+
+@pytest.mark.parametrize("access, options", [
+    pytest.param("readonly", {}, id="readonly-row"),
+    pytest.param("workspace_write", {"mode": "ask"}, id="automatic"),
+    pytest.param("workspace_write", {"mode": "ask", "input_files": [_task_input(SAMPLE_MARKER), _task_input("notes.txt")]},
+                 id="selected"),
+    pytest.param("workspace_write", {"mode": "ask", "directory_strategy": "direct", "scope_paths": [],
+                                     "input_files": [_task_input(SAMPLE_MARKER), _task_input("notes.txt")]},
+                 id="explicit-defaults"),
+])
+def test_folderless_project_readonly_control_keeps_the_ask_scratch(tmp_path, monkeypatch, access, options):
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
+    ctx, engine, start = _consumer(tmp_path, monkeypatch, access, metadata=metadata)
+    result = start(**options)
     assert result["status"] == "started", result
     [request] = engine.starts
     assert (request["access"], request["mode"]) == ("readonly", "ask") and "execution" not in request
     staged = Path(request["scope"]["root"])
     assert staged.parent == scratch / "delegated_readonly_inputs" and (staged / "inputs.json").is_file()
     assert "READONLY INPUTS" in request["instructions"] and "DIRECTORY COPY" not in request["instructions"]
+    manifest = json.loads((staged / "inputs.json").read_bytes())
+    if "input_files" in options:
+        assert {row["selected_path"]: (staged / row["local"]).read_bytes() for row in manifest} == {
+            path: originals[str(Path(path))] for path in (SAMPLE_MARKER, "notes.txt")}
+    else:
+        marker = next(row["local"] for row in manifest if row["local"].endswith("/" + SAMPLE_MARKER))
+        assert marker.startswith("inputs/task_drive/")
+        assert (staged / marker).read_bytes() == originals[str(Path(SAMPLE_MARKER))]
     held = custody.replay(ctx.drive_root)[result["run_id"]]
     assert not held.authority_source and not held.target_root and not held.resource_ref
+    assert _scratch_files(scratch) == originals
     custody._CUSTODY.clear()
+
+
+@pytest.mark.parametrize("path, options", [
+    pytest.param("sample-folder", {"scope_paths": ["./sample-folder"]}, id="automatic-inputs"),
+    pytest.param("sample-folder", {"scope_paths": [".", "./sample-folder"], "input_files": [_task_input("notes.txt")]},
+                 id="whole-and-named"),
+    pytest.param("notes.txt", {"scope_paths": ["notes.txt"], "input_files": []}, id="empty-selection"),
+    pytest.param("inputs.json", {"scope_paths": ["inputs.json"], "input_files": [_task_input("notes.txt")]},
+                 id="manifest-collision"),
+])
+def test_folderless_scope_refuses_original_entries_even_if_a_prepared_name_might_match(tmp_path, monkeypatch, path, options):
+    scratch, metadata = _sample_inputs(tmp_path)
+    if path == "inputs.json":
+        (scratch / path).write_bytes(b"the task's own manifest\n")
+    originals = _scratch_files(scratch)
+    _, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+
+    result = start(**options)
+    _assert_unstaged_refusal(result, scratch, originals, engine, path)
+    assert result["host_code"] == AGENT_FAULT_CODE
+    assert "Only if you intend to send all eligible lineage files, pass input_files=[] and omit directory options" in result["detail"]
+
+
+def test_folderless_scope_refusal_names_all_existing_entries_only(tmp_path, monkeypatch):
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
+    _, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+
+    result = start(scope_paths=["sample-folder", "notes.txt", FUTURE_REPORT], input_files=[_task_input("notes.txt")])
+    _assert_unstaged_refusal(result, scratch, originals, engine, "sample-folder", detail="scope_paths")
+    assert "notes.txt" in result["detail"] and FUTURE_REPORT not in result["detail"], result
+    assert result["host_code"] == AGENT_FAULT_CODE
+
+
+@pytest.mark.parametrize("scope", ["sample-folder", [123], ""], ids=["string", "number-entry", "empty-string"])
+def test_folderless_investigation_refuses_malformed_scope_with_selected_inputs(tmp_path, monkeypatch, scope):
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
+    ctx, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    events = custody.event_log_path(custody.custody_root(ctx))
+    before = len(list(custody._iter_rows(events)))
+
+    result = start(scope_paths=scope, input_files=[_task_input("notes.txt")])
+    assert (result["status"], result["reason"], result["definitely_unrun"]) == (
+        "refused", "directory_execution_unavailable", True), result
+    assert "scope_paths must contain relative paths" in result["detail"]
+    assert not engine.starts and not engine.registered and _scratch_files(scratch) == originals
+    rows = list(custody._iter_rows(events))[before:]
+    assert [(row["task_id"], row["reason"]) for row in rows if row["type"] == START_BLOCKED] == [
+        (ctx.task_id, result["reason"])]
+    assert not any(row["type"] in (custody.START_REQUESTED, custody.STARTED) for row in rows)
+
+
+def test_folderless_scope_does_not_follow_an_intermediate_link(tmp_path, monkeypatch):
+    scratch, metadata = _sample_inputs(tmp_path)
+    try:
+        (scratch / "linked").symlink_to(scratch / "sample-folder", target_is_directory=True)
+    except (NotImplementedError, OSError) as exc:
+        pytest.skip(f"directory symlinks unavailable: {exc}")
+    originals = _scratch_files(scratch)
+    _, engine, start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    path = "linked/absent.txt"
+
+    # Following the link would misclassify the missing leaf as an absent output.
+    result = start(scope_paths=[path])
+    _assert_unstaged_refusal(result, scratch, originals, engine, path, detail="could not be verified as absent")
+    assert result["host_code"] == SUBSTRATE_REFUSAL_CODE
+
+
+def test_empty_bootstrap_scope_does_not_hide_a_new_named_scope(tmp_path, monkeypatch):
+    from ouroboros.delegate_readonly_inputs import CONTAINER, SCOPED_OUT
+
+    scratch, metadata = _sample_inputs(tmp_path)
+    ctx, engine, _ = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    start = _configured_start(ctx, scope_paths=[])
+    first = start()
+    assert first["status"] == "started", first
+    [wide] = engine.starts
+    assert wide["execution"]["scopePaths"] == ["."]
+    assert custody.emit(ctx.drive_root, custody.SETTLED, {"run_id": first["run_id"], "state": "succeeded"})
+    custody._CUSTODY.clear()
+    staged = set((scratch / CONTAINER).iterdir())
+
+    refused = start(prompt="Read the requested folder.", scope_paths=["sample-folder"], input_files=[_task_input("notes.txt")])
+    assert refused["reason"] == "directory_execution_unavailable" and refused["definitely_unrun"] is True, refused
+    assert "sample-folder" in refused["detail"] and "input_files" in refused["detail"]
+    assert engine.starts == [wide] and not engine.registered
+    assert set((scratch / CONTAINER).iterdir()) == staged
+
+    result = start(prompt="Write only the new report.", scope_paths=[FUTURE_REPORT])
+    assert result["status"] == "started", result
+    _, narrow = engine.starts
+    assert narrow["execution"]["scopePaths"] == [FUTURE_REPORT]
+    assert SCOPED_OUT in narrow["instructions"]
+
+
+@pytest.mark.parametrize("placement", [
+    pytest.param({}, id="omitted"),
+    pytest.param({"directory_strategy": "direct"}, id="direct-default"),
+    pytest.param({"scope_paths": []}, id="empty-scope"),
+    pytest.param({"directory_strategy": "direct", "scope_paths": []}, id="both-defaults"),
+])
+@pytest.mark.parametrize("initial", [True, False], ids=["bootstrap", "replacement"])
+def test_scheduled_investigation_defaults_keep_the_whole_staged_copy(tmp_path, monkeypatch, placement, initial):
+    from ouroboros.subagent_bootstrap import _pre_start_leaf
+
+    scratch, metadata = _sample_inputs(tmp_path)
+    originals = _scratch_files(scratch)
+    ctx, engine, plain_start = _consumer(tmp_path, monkeypatch, "workspace_write", metadata=metadata)
+    start = _configured_start(ctx, **placement)
+    if initial:
+        receipt = _pre_start_leaf(ctx, {"id": ctx.task_id}, ctx._configured_actor_bootstrap)
+        assert receipt and json.loads(receipt)["status"] == "configured_session_started", receipt
+    else:
+        # Settle a valid predecessor independently of its restored placement defaults.
+        first = plain_start()
+        assert first["status"] == "started", first
+        assert custody.emit(ctx.drive_root, custody.SETTLED, {"run_id": first["run_id"], "state": "succeeded"})
+        custody._CUSTODY.clear()
+        replaced = start(prompt="")
+        assert replaced["status"] == "started", replaced
+    assert len(engine.starts) == (1 if initial else 2)
+    request = engine.starts[-1]
+    assert (request["access"], request["mode"]) == ("workspace_write", "agent")
+    assert request["execution"] == {"isolation": "envelope", "delegated": True,
+                                    "workspaceKind": "directory", "scopePaths": ["."]}
+    staged = Path(request["scope"]["root"])
+    assert staged.parent == scratch / "delegated_readonly_inputs" and request["scope"]["ephemeral"]
+    manifest = json.loads((staged / "inputs.json").read_bytes())
+    [marker] = [row["local"] for row in manifest if row["local"].endswith("/" + SAMPLE_MARKER)]
+    assert (staged / marker).read_bytes() == originals[str(Path(SAMPLE_MARKER))]
+
+    # The same spelling is a real caller request when given to delegate_start itself.
+    refused = start(prompt="Work in the source folder itself.", directory_strategy="direct")
+    assert (refused["status"], refused["reason"]) == ("refused", "directory_execution_unavailable"), refused
+    assert refused["definitely_unrun"] is True and "private copy" in refused["detail"]
+    assert len(engine.starts) == (1 if initial else 2) and not engine.registered
+    assert _scratch_files(scratch) == originals
 
 
 def test_ordinary_folder_investigation_note_never_offers_apply(tmp_path, monkeypatch):
