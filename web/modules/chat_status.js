@@ -81,16 +81,24 @@ export function createChatStatus({ statusBadge, ws, hostStart, workState, liveCa
     function withHistoryRoomUpdate(write) {
         if (historyRoomUpdate) return write();
         const pending = historyRoomUpdate = { status: false, work: false };
+        let complete = false;
         try {
             const result = write();
-            if (pending.status || pending.work) withStableViewport(() => {
-                if (pending.status && !isAway()) paintChatStatus();
-                // Scan the final rows; remote details can change their layout.
-                if (pending.work) paintRoomWork();
-            });
+            complete = true;
             return result;
         } finally {
-            historyRoomUpdate = null;
+            // Earlier card changes survive a later row's failure. Reflect them without masking the draw error.
+            try {
+                if (pending.status || pending.work) withStableViewport(() => {
+                    if (pending.status && !isAway()) paintChatStatus();
+                    if (pending.work) paintRoomWork();
+                });
+            } catch (error) {
+                if (complete) throw error;
+                console.error('Status update after failed history draw', error);
+            } finally {
+                historyRoomUpdate = null;
+            }
         }
     }
 

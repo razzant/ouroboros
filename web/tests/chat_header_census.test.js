@@ -176,10 +176,12 @@ test('a failed history draw reports the original error and leaves live status an
         html.set.call(this, value);
     });
     const errors = t.mock.method(console, 'error', () => {});
+    const statusWrites = fx.watchStatus();
     assert.equal((await fx.instance.refreshHistory({ revision: 1 })).painted, false);
     assert.ok(errors.mock.calls.some(({ arguments: args }) => args.includes(fault)));
-
-    const statusWrites = fx.watchStatus();
+    assert.equal(fx.card('replay-model-access').dataset.modelWaiting, '1');
+    assert.ok(statusWrites.length > 0, 'settle the retained card change even when a later row fails');
+    statusWrites.length = 0;
     fx.handlers.get('log')({ chat_id: 7, data: { ...replayWait(2), type: 'task_model_wait' } });
     assert.ok(statusWrites.length > 0, 'failure releases the status deferral before the next live frame');
     state.history = [replayWait(1, 'waiting'), replayWait(2), replayWait(3, 'waiting', 'retry')];
