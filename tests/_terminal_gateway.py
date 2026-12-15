@@ -33,7 +33,8 @@ class Gateway:
     def __init__(self):
         self.projects = []
         self.history = {}
-        self.older = {}
+        self.older = {}  # room -> consecutive older pages
+        self.history_limits = []
         self.tasks = {}
         self.state = {"works": [], "rooms": {}, "current_questions": []}
         self.frames = []
@@ -87,15 +88,24 @@ class Gateway:
             room = int(query["chat_id"])
             history = list(self.history.get(room, ()))
             after = f"after-{len(history)}"
-            if query.get("mode") == "after":
+            mode = query.get("mode")
+            pages = self.older.get(room, ())
+            page = 0
+            if mode == "after":
                 history = history[int(query["cursor"].removeprefix("after-")):]
-            if query.get("mode") == "older":
-                if query["cursor"] != f"older-{room}":
+            elif mode == "older":
+                cursors = [f"older-{room}-{i}" for i in range(len(pages))]
+                if query["cursor"] not in cursors:
                     return JSONResponse({"messages": [], "has_more": True, "error": "history_cursor_invalid"}, 400)
-                history = self.older[room]
-            more = room in self.older and not query.get("cursor")
-            return JSONResponse({"messages": history, "after_cursor": after, "profile_scope": self.profile,
-                                 "has_more": more, **({"next_cursor": f"older-{room}"} if more else {})})
+                page = cursors.index(query["cursor"])
+                history = pages[page]
+                page += 1
+            more = mode != "after" and page < len(pages)
+            limits = [] if mode == "older" else self.history_limits
+            return JSONResponse({"messages": history, "profile_scope": self.profile,
+                                 "window": {"truncated_by": limits}, "has_more": more,
+                                 "next_cursor": f"older-{room}-{page}" if more else None,
+                                 **({"after_cursor": after} if mode != "older" and not limits else {})})
         if path == "/api/health":
             return JSONResponse({"status": "ok", "abi_version": "test-abi", "boot": {"phase": "ready"}})
         if path == "/api/projects":

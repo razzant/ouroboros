@@ -46,9 +46,8 @@ def run(args: Any) -> int:
     from ouroboros import cli
 
     try:
-        selected = cli_rooms.start_local(args).base_url if getattr(args, "start", False) else args.url or cli._default_base_url()
-        url = wire.origin(selected)
-        gateway = wire.Gateway(url, cli_rooms.verified_local(url))
+        url, local = cli_rooms.session_endpoint(args)
+        gateway = wire.Gateway(url, local)
         folder = cli._caller_folder() if gateway.local else ""
         return asyncio.run(_session(gateway, folder))
     except KeyboardInterrupt:
@@ -86,9 +85,8 @@ class RoomView:
     sends: dict[str, Send] = dataclasses.field(default_factory=dict)
     staged: list[dict] = dataclasses.field(default_factory=list)
     reply: tuple[str, str] | None = None
-    older: str = ""
+    older: str | None = None  # no starting page yet; "" means this chain is exhausted
     after: str = ""
-    has_history: bool = False
     history_gap: bool = False
 
     @property
@@ -99,10 +97,6 @@ class RoomView:
 def _quiz_key(row: dict) -> tuple[str, str] | None:
     task, quiz = row.get("task_id"), row.get("quiz_id")
     return (task, quiz) if isinstance(task, str) and task and isinstance(quiz, str) and quiz else None
-
-
-def _quiz_form(quiz: dict) -> tuple:
-    return quiz.get("question"), tuple(row.get("label") for row in wire.option_rows(quiz))
 
 
 class Session:
@@ -133,7 +127,7 @@ class Session:
         self.panic_ack = asyncio.Event()
         self.panic_saved = False
         self.exit_code = 0
-        self.term = Terminal(self.status, self.submit, self.escape, self.special)
+        self.term = Terminal(self.status, self.submit, self.escape, self.special, self.answer_target)
 
     async def run(self) -> int:
         self.net_task = asyncio.create_task(self.network())
@@ -249,15 +243,15 @@ class Session:
         self.term.say("Enter sends · /help for keys")
         self.sync()
 
-    def submit(self, text: str) -> None:
+    def submit(self, text: str, target: tuple | None) -> None:
         if self.panic_task:
             self.term.say("Panic was attempted. /exit leaves this session.", "system")
             return
         parts = text.split(maxsplit=1)
         word = parts[0].casefold() if parts else ""
         arg = parts[1] if len(parts) > 1 else ""
-        actions = {"/room": self._room, "/history": self.history, "/answer": self.answer, "/secret": self.secret,
-                   "/attach": self.attach, "/again": self.again, "/reply": self.reply, "/actions": self.actions}
+        actions = {"/room": self._room, "/history": self.history, "/answer": lambda arg: self.answer(arg, target),
+                   "/secret": self.secret, "/attach": self.attach, "/again": self.again, "/reply": self.reply, "/actions": self.actions}
         if word == "/help":
             self.term.show_help()
         elif self.modal is not None and not self.modal.done():
@@ -410,7 +404,6 @@ class Session:
             if reconnected and any(item.state == "unknown" for item in view.sends.values()):
                 self.term.say("Send not confirmed as saved. Check /again; nothing was resent.", "system")
             self.term.say(f"{'Reconnected to' if reconnected else 'Connected to'} {self.gateway.base_url} · {one(view.room.title)}.")
-            self.term.refresh()
         except wire.WrongProfile as exc:
             self.outage = "Reopen the terminal"
             self.term.say(one(exc), "system")
@@ -421,7 +414,7 @@ class Session:
             self.outage = "Room not ready"
             self.ready = False
             self.term.say(f"Room could not be synchronized: {one(exc).rstrip('.')}. "
-                          "Use /history to retry or /room to choose again.", "system")
+                          "Use /history latest to retry or /room to choose again.", "system")
             self.term.refresh()
 
     async def catch_up(self, view: RoomView) -> tuple[dict, bool]:
@@ -435,20 +428,22 @@ class Session:
                 self.term.say("The previous history window could not be continued. Reading the latest saved messages.")
         return await self.gateway.call("GET", wire.history_path(view.chat)), True
 
-    def apply_history(self, view: RoomView, page: dict, newest: bool) -> None:
+    def apply_history(self, view: RoomView, page: dict, newest: bool, *, earlier: bool = False) -> None:
         if not isinstance(page.get("messages"), list):
             raise wire.WireError("The server did not return a history page.")
         rows = wire.rows(page["messages"])
-        if newest:
-            if view.has_history and rows and not any(self.seen(view, row) for row in rows):
-                self.term.say("There may be earlier messages between views; /history reads back from here.", "system")
-            view.has_history = True
+        if earlier or (newest and view.older is None):
             view.older = str(page.get("next_cursor") or "") if page.get("has_more") else ""
-        view.after = str(page.get("after_cursor") or "")
-        limits = wire.mapping(page.get("window")).get("truncated_by") or []
-        view.history_gap = any(limit not in {"page", "quota"} for limit in limits)
+        if earlier:
+            self.term.say("\nEarlier messages")
+        else:
+            if newest and view.seen and rows and not any(self.seen(view, row) for row in rows):
+                self.term.say("There may be messages between these views. /history latest starts again here.", "system")
+            view.after = str(page.get("after_cursor") or "")
+            limits = wire.mapping(page.get("window")).get("truncated_by") or []
+            view.history_gap = any(limit not in {"page", "quota"} for limit in limits)
         for row in rows + wire.rows(page.get("repairs")):
-            self.show(view, row)
+            self.show(view, row, earlier=earlier)
 
     def receive(self, frame: dict) -> None:
         kind = frame.get("type")
@@ -510,8 +505,8 @@ class Session:
             item = view.sends[cmid]
             if item.state == "sending":
                 item.state, item.note = "unknown", "Save unconfirmed"
-        if row.get("role") == "user" and cmid in view.sends and not earlier:
-            self.receipt(view, cmid, row)
+        if row.get("role") == "user" and cmid in view.sends:
+            self.receipt(view, cmid, row, earlier=earlier)
         seen = self.seen(view, row)
         view.seen.update(wire.row_keys(row, view.chat))
         quiz = wire.question(row)
@@ -554,12 +549,13 @@ class Session:
             self.term.show_question(quiz, self.gateway.base_url)
         self.term.refresh()
 
-    def receipt(self, view: RoomView, cmid: str, row: dict) -> None:
+    def receipt(self, view: RoomView, cmid: str, row: dict, *, earlier: bool) -> None:
         item = view.sends[cmid]
         next_state = None
         if row.get("ingress_dispatched") is True:
             next_state = ("dispatched", "Dispatched")
-        elif item.state != "dispatched" and row.get("ingress_accepted") is True:
+        elif (row.get("ingress_accepted") is True and item.state != "dispatched"
+              and (not earlier or item.state in {"sending", "unknown"})):
             next_state = (("pending", "Saved · dispatch pending") if row.get("ingress_pending") is True
                           else ("saved", "Saved"))
         if row.get("row_address"):
@@ -709,18 +705,18 @@ class Session:
             self.term.say("No option selected. The message draft is unchanged.")
         return items[value][1] if value is not None else None
 
-    async def history(self, _arg: str) -> None:
+    async def history(self, arg: str) -> None:
         view, ws = self.view, self.ws
         if not view or not ws:
             self.term.say("Not connected to a room. No history read.")
             return
-        if self.sync_task and not self.sync_task.done():
-            self.term.say("Reading this room’s history…")
-            return
-        if not self.ready or self.has_unconfirmed() or view.history_gap or _arg == "latest":
-            if view.history_gap or _arg == "latest":
-                view.after = ""
-            self.sync()
+        if not self.online or view.older is None or arg == "latest":
+            if self.sync_task and not self.sync_task.done():
+                self.term.say("Reading this room’s history…")
+            else:
+                if arg == "latest":
+                    view.after, view.older = "", None
+                self.sync()
             return
         if not view.older:
             self.term.say("No earlier page is available here." if view.history_gap else "No earlier page remains.")
@@ -731,16 +727,12 @@ class Session:
                 return
             if self.profile != str(page.get("profile_scope") or ""):
                 raise wire.WrongProfile("The data profile has changed. Reopen the terminal.")
+            self.apply_history(view, page, newest=False, earlier=True)
         except wire.WireError as exc:
             self.term.say(f"Earlier history could not be read: {one(exc)}", "system")
-            if exc.status == 409:
-                view.after = ""
+            if exc.status == 409 and self.ws is ws and self.view is view:
+                view.after, view.older = "", None
                 self.sync()
-            return
-        view.older = str(page.get("next_cursor") or "") if page.get("has_more") else ""
-        self.term.say("\nEarlier messages")
-        for row in wire.rows(page.get("messages")):
-            self.show(view, row, earlier=True)
 
     async def attach(self, arg: str) -> None:
         from ouroboros.cli import _from_caller
@@ -819,11 +811,17 @@ class Session:
             raise wire.WireError("The question is no longer confirmed in this room. Open its card in the app.")
         return {**block, "task_id": task, "options": wire.option_rows(block)}
 
-    async def answer(self, arg: str) -> None:
+    def answer_target(self) -> tuple:
+        if self.ready and (view := self.view):
+            keys = self.questions(view, self.state) or view.answers
+            if len(keys) == 1 and (quiz := view.questions.get(key := next(iter(keys)))):
+                return key, self.term.quiz_form(quiz)
+        return ()
+
+    async def answer(self, arg: str, target: tuple | None = None) -> None:
         view, ws = self.view, self.ws
         if not view or not self.ready:
             return
-        shown = view.questions.copy()  # what the words entered at this prompt could have answered
         state = await self.read_state()
         if not state or not self.same(view, ws):
             return
@@ -855,9 +853,9 @@ class Session:
             view.answers.pop(key, None)
             return
         self.term.show_question(quiz, self.gateway.base_url)
-        known = key in shown and _quiz_form(shown[key]) == _quiz_form(quiz)
+        known = target == (key, self.term.quiz_form(quiz))
         if arg and not known:
-            self.term.say("This question was not shown with these options. Choose an answer below.")
+            self.term.say("This draft is not bound to the question shown here. Choose an answer below.")
         words = (arg if known else "") or (await self.term.ask("Option number or your own words: ") or "").strip()
         if not words or not self.same(view, ws):
             return

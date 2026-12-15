@@ -165,10 +165,13 @@ def test_verified_binding_owner_is_rechecked_before_create(tmp_path, monkeypatch
     gateway = ProjectGateway()
     monkeypatch.setattr(cli_local_http, "main_binding", Mock(side_effect=[
         {"port": 8765, "host": "0.0.0.0"}, {"port": 9901, "host": "127.0.0.1"}]))
-    monkeypatch.setattr(cli_local_http, "LocalOwnerClient", lambda _: gateway)
+    monkeypatch.setattr(cli_local_http.LocalOwnerClient, "request",
+                        lambda _owner, method, path, body=None: gateway.request(method, path, body))
     monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
     client = SimpleNamespace(base_url=gateway.base_url)
-    result, lines = choose(client, rooms.place(client, str(tmp_path)), "1", None)
+    placement = rooms.place(client, str(tmp_path))
+    assert placement.options[0].attach == (tmp_path.name, str(tmp_path))
+    result, lines = choose(client, placement, "1", None)
     assert result is None and any("No folder was sent" in line for line in lines)
     assert gateway.requests == [("GET", "/api/projects?all=1", None)]
 

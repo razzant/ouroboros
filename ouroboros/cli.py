@@ -161,12 +161,13 @@ class OuroborosHTTPClient:
 
 
 def _interactive_command(args: argparse.Namespace) -> int:
-    from ouroboros.cli_rooms import endpoint, safe_text
+    from ouroboros.cli_rooms import endpoint, named_url, safe_text
 
     if not _terminal_available():
         raise CLIError("interactive mode needs a terminal; scripts use the one-shot commands (ouroboros --help)")
     try:
-        endpoint(args.url or _default_base_url())
+        if url := named_url(args):
+            endpoint(url)
     except ValueError as exc:
         raise CLIError(safe_text(exc)) from None
     from ouroboros.cli_interactive import run

@@ -3,7 +3,9 @@
 import asyncio
 import threading
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
@@ -23,15 +25,16 @@ async def editor(gateway, opening="Open another Project"):
 
         write = write_raw
 
-    async def shown(words, repeat=1):
+    async def shown(words, repeat=1, *, after=0):
         async def wait():
-            while "".join(chunks).count(words) < repeat:
+            while "".join(chunks)[after:].count(words) < repeat:
                 await asyncio.sleep(0.01)
 
         try:
             await asyncio.wait_for(wait(), 5)
         except asyncio.TimeoutError:
             raise AssertionError(f"Missing {words!r}: {''.join(chunks)!r}") from None
+        return sum(map(len, chunks))
 
     with create_pipe_input() as keys, create_app_session(input=keys, output=Output()):
         running = asyncio.create_task(_session(Client(gateway.url), ""))
@@ -114,6 +117,81 @@ def test_terminal_does_not_apply_a_number_to_a_new_unshown_question():
         asyncio.run(run())
     [(path, body)] = [(path, body) for method, path, body in gateway.requests if method == "POST"]
     assert (path, body["decision_id"], body["option_index"]) == ("/api/decisions", "quiz:current:now", 0)
+
+
+@pytest.mark.parametrize("borrow_editor", [False, True], ids=["while-typing", "while-in-actions"])
+def test_terminal_requires_a_new_choice_when_the_question_changes_while_typing(borrow_editor):
+    with Gateway() as gateway:
+        old = {"quiz_id": "a", "question": "First question", "options": ["First option"], "state": "open"}
+        new = {"quiz_id": "b", "question": "Replacement question", "options": ["New option"], "state": "open"}
+        gateway.row(1, old["question"], task_id="first", msg_type="quiz", quiz=old)
+        gateway.tasks["second"] = {"task_id": "second", "question_rooms": {"b": {"state": "known", "chat_id": 1}},
+                                   "owner_quiz": {"b": new}}
+        gateway.replies["POST", "/api/decisions"] = (200, {"ok": True, "state": "answered", "answered_index": 0})
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                await shown(" · Main.")
+                send("/answer 1")
+                await shown("/answer 1")
+                if borrow_editor:
+                    send("\x1b")
+                    await shown("Esc goes back")
+                gateway.push({"type": "quiz_state", "task_id": "first", "quiz_id": "a", "state": "closed"})
+                await shown("Question closed: First question")
+                gateway.push({"type": "quiz", "chat_id": 1, "task_id": "second", **new})
+                shown_new = await shown("New option")
+                if borrow_editor:
+                    send("\x03")  # return to the same draft and its original question, not to a new choice
+                    await shown("› /answer 1", after=shown_new)
+                send("\r")
+                await shown("Option number or your own words")
+                assert not any(method == "POST" for method, _, _ in gateway.requests)
+                send("1\r")
+                await shown("Answer recorded: New option")
+
+        asyncio.run(run())
+    [body] = [body for method, _, body in gateway.requests if method == "POST"]
+    assert (body["decision_id"], body["option_index"]) == ("quiz:second:b", 0)
+
+
+@pytest.mark.parametrize("gap", [False, True], ids=["unconfirmed", "unconfirmed-with-stream-gap"])
+def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(gap):
+    with Gateway() as gateway:
+        gateway.row(1, "Newest saved note")
+        gateway.history_limits = ["chat_projection_failed"] if gap else []
+        gateway.keep = False
+
+        async def run():
+            async with editor(gateway) as (send, shown):
+                send("1\r")
+                await shown(" · Main.")
+                send("Save after the live echo was lost\r")
+                [frame] = await asyncio.to_thread(gateway.wait_for, lambda: gateway.frames)
+                # By the next newest read, this exact receipt is below that window. A page of
+                # new arrivals also cannot find it; the older cursor is how the user reaches it.
+                gateway.older[1] = [[gateway.row(1, "First earlier page", store=False)], [
+                    gateway.row(1, frame["content"], store=False, role="user", ingress_accepted=True,
+                                ingress_dispatched=True, client_message_id=frame["client_message_id"]),
+                    gateway.row(1, "Second earlier page", store=False),
+                ]]
+                send("/history latest\r")
+                await shown(" · Main.", 2)
+                send("/history\r")
+                await shown("Ouroboros: First earlier page")
+                gateway.push({"type": "heartbeat"})  # includes a full newest read when no after cursor could be issued
+                await shown(" · Main.", 3)
+                send("/history\r")
+                await shown("Ouroboros: Second earlier page")
+                send("/again\r")
+                await shown("No unconfirmed send to retry")
+                assert gateway.frames == [frame]
+
+        asyncio.run(run())
+    cursors = [parse_qs(urlsplit(path).query)["cursor"][0] for method, path, _ in gateway.requests
+               if method == "GET" and "mode=older" in path]
+    assert cursors == ["older-1-0", "older-1-1"]
 
 
 def test_terminal_keeps_its_draft_when_the_project_folder_changes():

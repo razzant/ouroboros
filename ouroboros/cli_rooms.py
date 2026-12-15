@@ -76,6 +76,17 @@ def endpoint(base_url: str) -> urllib.parse.SplitResult:
     return parsed
 
 
+def _installed_client() -> Any:
+    """The live main binding of the configured installation, independent of any port hint."""
+    from ouroboros import cli_local_http
+    from ouroboros.cli import ConnectionCLIError
+
+    binding = cli_local_http.main_binding()
+    if binding.get("host") not in (cli_local_http.LOOPBACK, "0.0.0.0"):
+        raise ConnectionCLIError("This installation's main server does not listen on IPv4 loopback.")
+    return cli_local_http.LocalOwnerClient(binding)
+
+
 def local_owner_client(base_url: str) -> Any:
     """Return the addressed installation's direct owner client, or None without evidence.
 
@@ -90,16 +101,36 @@ def local_owner_client(base_url: str) -> Any:
         url = endpoint(base_url)
         if url.scheme != "http" or url.hostname != cli_local_http.LOOPBACK or url.port is None:
             return None
-        binding = cli_local_http.main_binding()
+        client = _installed_client()
     except (ConnectionCLIError, ValueError):
         return None
-    if binding["port"] != url.port or binding.get("host") not in (cli_local_http.LOOPBACK, "0.0.0.0"):
-        return None
-    return cli_local_http.LocalOwnerClient(binding)
+    return client if client.binding["port"] == url.port else None
 
 
 def verified_local(base_url: str) -> bool:
     return local_owner_client(base_url) is not None
+
+
+def named_url(args: Any) -> str:
+    return args.url or os.environ.get("OUROBOROS_URL", "").strip()
+
+
+def session_endpoint(args: Any) -> tuple[str, bool]:
+    """Return the terminal origin and whether every exchange must use the checked local transport."""
+    from ouroboros.cli import ConnectionCLIError
+
+    if getattr(args, "start", False):
+        url = start_local(args).base_url
+        if not verified_local(url):
+            raise ConnectionCLIError("Could not verify this server after --start. Check the app and try again.")
+        return url, True
+    if url := named_url(args):
+        return url, verified_local(url)
+    try:
+        return _installed_client().base_url, True
+    except ConnectionCLIError as exc:
+        raise ConnectionCLIError("Could not verify this installation's local server. Open the app or run "
+                                 "`ouroboros interactive --start`. To choose another server, pass --url.") from exc
 
 
 def local_health(base_url: str) -> dict[str, Any] | None:
@@ -117,7 +148,12 @@ def start_local(args: Any) -> Any:
     """Start only this installation, through its existing source or packaged lifecycle owner."""
     from ouroboros import cli
 
-    named = args.url or os.environ.get("OUROBOROS_URL", "").strip()
+    named = named_url(args)
+    if not named:
+        try:
+            return cli.OuroborosHTTPClient(_installed_client().base_url)
+        except cli.ConnectionCLIError:
+            pass  # only --start permits a launch; its port hint is not a client binding
     default_url = cli._default_base_url(installation=True)
     url = (named or default_url).rstrip("/")
     try:

@@ -27,7 +27,7 @@ Ctrl+C: clear input or leave a choice
 Ctrl+D on an empty input: leave
 
 /room          Switch rooms
-/history       Read saved messages
+/history       Read earlier saved messages (/history latest restarts from the newest page)
 /reply         Reply to running work
 /answer        Answer a question
 /attach <file> Add a file to the next send
@@ -134,17 +134,20 @@ def work_label(name: str, target: str, names: list[str]) -> str:
 
 
 class Terminal:
-    def __init__(self, status: Callable[[int], str], submit: Callable[[str], None], escape: Callable[[], None],
-                 done: Callable[[str], bool]):
+    def __init__(self, status: Callable[[int], str], submit: Callable[[str, tuple | None], None],
+                 escape: Callable[[], None], done: Callable[[str], bool], answer_target: Callable[[], tuple]):
         from prompt_toolkit import PromptSession
         from prompt_toolkit.history import DummyHistory
 
         self.status, self.submit, self.escape, self.done = status, submit, escape, done
+        self.answer_target = answer_target
+        self.drawn_target: tuple = ()
+        self.draft_target: tuple | None = None  # None: no draft; (): began with no exact question
         self.ending = False
         self.mark = prompt_mark(sys.stdout.encoding)
         self.color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
         self.question: tuple[asyncio.Future[str | None], Document, str] | None = None
-        self.drafts: dict[int, Document] = {}
+        self.drafts: dict[int, tuple[Document, tuple | None]] = {}
         self.room: int | None = None
         self.lines: list[str] = []
         self.session = PromptSession(history=DummyHistory(), key_bindings=self._bindings(), multiline=True,
@@ -156,6 +159,18 @@ class Terminal:
         self.session.app.ttimeoutlen = 0.10
         self.session.app.timeoutlen = 0.05
         self.session.app.before_render += self._paint_lines
+        self.session.app.after_render += self._capture_target
+        self.session.default_buffer.on_text_changed += self._track_draft
+
+    def _capture_target(self, _app: Any) -> None:
+        self.drawn_target = self.answer_target()
+
+    def _track_draft(self, buffer: Any) -> None:
+        if self.question is None:
+            if not buffer.text:
+                self.draft_target = None
+            elif self.draft_target is None:
+                self.draft_target = self.drawn_target
 
     def _paint(self, text: str, tone: str) -> str:
         return f"\x1b[{_STYLES[tone]}m{text}\x1b[0m" if self.color and tone else text
@@ -184,6 +199,8 @@ class Terminal:
             buffer = event.current_buffer
             text = buffer.text
             if self.done(text):
+                if self.question is None:
+                    self.draft_target = None
                 buffer.reset()
                 return
             if not self.question and buffer.document.is_cursor_at_the_end and text.endswith("\\"):
@@ -194,12 +211,14 @@ class Terminal:
                 self._end_question(text)
                 return
             original = buffer.document
+            target, self.draft_target = self.draft_target, None
             buffer.reset()
-            self.submit(text)
+            self.submit(text, target)
             # Nothing typed in a borrowed editor is sent to chat. The main editor can be repopulated
             # synchronously by submit() when nothing could be sent, keeping both its words and caret.
             if buffer.text == text and text:
                 buffer.document = original
+                self.draft_target = target
 
         @keys.add("escape", "enter")
         @keys.add("c-j")
@@ -210,6 +229,7 @@ class Terminal:
         @keys.add("c-c")
         def clear(event: Any) -> None:
             if not self._end_question(None):
+                self.draft_target = None
                 event.current_buffer.reset()
 
         @keys.add("c-d")
@@ -258,10 +278,10 @@ class Terminal:
         if self.question is None:
             return False
         which, draft, _ = self.question
-        self.question = None
         # Bytes already queued after Esc/Enter must reach the restored editor.
         self.session.default_buffer.reset(document=draft)
         self.session.default_buffer.selection_state = draft.selection
+        self.question = None
         if not which.done():
             which.set_result(result)
         self.refresh()
@@ -276,8 +296,10 @@ class Terminal:
     def open_room(self, chat: int) -> None:
         buffer = self.session.default_buffer
         if self.room is not None:
-            self.drafts[self.room] = buffer.document
-            buffer.reset(document=self.drafts.pop(chat, None))
+            self.drafts[self.room] = buffer.document, self.draft_target
+            draft, target = self.drafts.pop(chat, (None, None))
+            buffer.reset(document=draft)
+            self.draft_target = target
         # No previous room: carry the unaddressed draft into the selected room; never submit it.
         self.room = chat
         self.refresh()
@@ -328,6 +350,10 @@ class Terminal:
         if source.get("snippet"):
             text = f"Reply to {one(source.get('author_label') or 'a message')}: {one(source['snippet'])}\n{text}"
         self.say(f"\n{label}: {text}".rstrip(), tone)
+
+    @staticmethod
+    def quiz_form(quiz: dict) -> tuple:
+        return quiz.get("question"), tuple((row.get("label"), row.get("detail") or "") for row in wire.option_rows(quiz))
 
     def show_question(self, quiz: dict, origin: str) -> None:
         if quiz.get("secret_request"):
