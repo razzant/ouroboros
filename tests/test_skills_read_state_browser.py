@@ -400,6 +400,79 @@ def test_a_menu_opened_during_a_reread_survives_it(skills_browser, browser_name)
             skills.close(browser)
 
 
+UNMET = {"name": "error_tracker", "state": "unmet", "reason": "grant", "detail": "It needs your grant for SENTRY_DSN.",
+         "process": {"role": "server"}}
+
+
+@pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
+def test_the_organization_notice_keeps_its_nodes_until_its_words_change(skills_browser, browser_name):
+    """A re-read with the same unmet requirement leaves the notice's nodes in place (#4769: its markup has valueless
+    attributes the browser writes back as `=""`, so comparing the container's serialization replaced the notice on
+    every repaint and an element screenshot found it detached). New words replace the old words, nothing unmet hides
+    the notice, a later gap shows it again, and a new container is painted regardless of another's markup."""
+    browser = getattr(skills_browser, browser_name).launch(headless=True)
+    skills = None
+    try:
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        skills = open_skills(page, extensions=[WEATHER])
+
+        def listing(*rows):
+            skills.answers["/api/extensions"] = {"skills": [WEATHER], "live": {},
+                                                 "deployment": {"when_unmet": "warn", "required": list(rows)}}
+
+        def keep():  # the notice now drawn, and the node writes (replacements) inside its place from here on
+            page.evaluate("() => { window.keptNotice = document.querySelector('[data-skills-org-requirements]');"
+                          " window.noticeWrites = 0; }")
+
+        kept = ("() => ({ same: keptNotice === document.querySelector('[data-skills-org-requirements]'),"
+                " attached: keptNotice.isConnected, writes: noticeWrites })")
+        listing(UNMET)
+        page.goto(URL, wait_until="networkidle")
+        notice = page.locator("#skills-org-requirements > [data-skills-org-requirements]")
+        notice.wait_for()
+        page.evaluate("""() => { window.noticeWrites = 0; new MutationObserver((records) => {
+            window.noticeWrites += records.filter((record) => record.type === 'childList').length;
+        }).observe(document.getElementById('skills-org-requirements'), { childList: true, subtree: true }); }""")
+        keep()
+        refresh(page)  # the listing read anew with the same requirement unmet: the controller paints it again
+        assert page.evaluate(kept) == {"same": True, "attached": True, "writes": 0}, "an unchanged notice is not redrawn"
+        assert notice.is_visible()
+
+        listing({**UNMET, "detail": "Its SDK isn't installed & nothing ran."})
+        refresh(page)
+        words = notice.inner_text()
+        assert "Its SDK isn't installed & nothing ran." in words and UNMET["detail"] not in words, words
+        keep()
+        refresh(page)  # those words again: the current notice is the one remembered
+        assert page.evaluate(kept) == {"same": True, "attached": True, "writes": 0}
+
+        listing({**UNMET, "state": "met"})
+        refresh(page)
+        assert page.evaluate("() => { const box = document.getElementById('skills-org-requirements');"
+                             " return [box.hidden, box.innerHTML]; }") == [True, ""], "nothing unmet: no notice"
+        listing(UNMET)
+        refresh(page)
+        notice.wait_for()
+        assert "It needs your grant for SENTRY_DSN." in notice.inner_text(), "a gap that returns is said again"
+
+        fresh = page.evaluate("""async (deployment) => {
+            const { paintRequirementNotice } = await import('/static/modules/skill_card_renderer.js');
+            const box = document.createElement('div');
+            box.hidden = true;
+            document.body.append(box);
+            paintRequirementNotice(box, deployment);
+            const drawn = { shown: !box.hidden, words: box.textContent.includes('SENTRY_DSN') };
+            box.remove();
+            return drawn;
+        }""", {"when_unmet": "warn", "required": [UNMET]})
+        assert fresh == {"shown": True, "words": True}, "a new container is painted though another holds the same markup"
+    finally:
+        if skills:
+            skills.close(browser)
+        else:
+            browser.close()
+
+
 @pytest.mark.parametrize("browser_name", ["chromium", "webkit"])
 def test_a_failed_install_row_says_nothing_was_installed_and_finds_the_skill_in_browse(skills_browser, browser_name):
     browser = getattr(skills_browser, browser_name).launch(headless=True)

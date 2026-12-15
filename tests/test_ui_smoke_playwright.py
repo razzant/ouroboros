@@ -19,6 +19,7 @@ from tests.candidate_checkout import (
     case_checkout, require_candidate_interpreter, verify_checkout,
 )
 from ouroboros.test_environment import isolated_environment, owned_process_temp
+from tests._shared import suite_python
 from ouroboros.test_evidence import diagnostic_directory, keep_startup_log
 from tests.settings_section_helpers import open_extensions
 from tests.fixtures_mock_llm import MockLLMServer
@@ -31,10 +32,12 @@ REPO_ROOT = os.path.dirname(os.path.dirname(__file__))
 
 
 def _fixture_interpreter() -> str:
-    """Use the real Windows interpreter, bypassing the venv PID redirector."""
+    """The server's Python, probed as launched. POSIX: ``suite_python()``, which keeps a gate's verified managed site
+    that ``isolated_environment`` drops (DEVELOPMENT 14). Windows: the real base interpreter, bypassing the venv PID
+    redirector, with this venv's site handed below."""
     if os.name == "nt":
         return str(getattr(sys, "_base_executable", sys.executable))
-    return sys.executable
+    return suite_python()
 
 
 def _fixture_python() -> str:
