@@ -1,0 +1,361 @@
+name: "Evidence delivery and preflight receipt qualification"
+
+'on':
+  push:
+    branches: [qual/review-inputs-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: 'b33b3c7129703d79b2a9ddc591ed1f0508e5c385'
+      PRODUCT_TREE: '762ca53ea7a910e2ddbd0f8cc3bd99db9e6db52f'
+      TARGET_BASE: 'f1ce5012b589ab7d93538676e73dda2ad3c7966e'
+      QUAL_CASES: |
+        1 tests/test_remote_review_seats.py::test_the_pools_remote_seat_keeps_its_engine_through_the_vectors_to_its_gateway
+        1 tests/test_remote_review_seats.py::test_every_result_seat_reads_one_brief_and_a_remote_one_gets_exactly_what_it_names
+        2 tests/test_remote_review_seats.py::test_retained_inputs_use_one_spool_and_are_not_reopened
+        1 tests/test_remote_review_seats.py::test_result_wave_opens_paged_inputs_at_the_posted_paths_and_rejoins
+        1 tests/test_remote_review_seats.py::test_result_inputs_survive_a_proven_staging_retry_but_not_a_second_post
+        1 tests/test_remote_review_seats.py::test_a_folderless_result_seat_on_another_engine_reads_exactly_its_subject_and_copies
+        1 tests/test_remote_review_seats.py::test_inline_result_with_no_retained_text_never_uses_its_drive_as_an_upload_root
+        1 tests/test_remote_review_seats.py::test_a_result_seat_of_a_changed_project_reads_it_beside_the_exact_copies[git]
+        1 tests/test_remote_review_seats.py::test_a_result_seat_of_a_changed_project_reads_it_beside_the_exact_copies[ordinary]
+        1 tests/test_remote_review_seats.py::test_a_writable_result_seat_checks_its_staged_copy_with_the_exact_copies_beside_it
+        1 tests/test_remote_review_seats.py::test_a_named_copy_gone_denied_or_holding_other_bytes_refuses_before_anything_is_sent[gone-remote_input_missing]
+        1 tests/test_remote_review_seats.py::test_a_named_copy_gone_denied_or_holding_other_bytes_refuses_before_anything_is_sent[rewritten-remote_input_changed]
+        1 tests/test_remote_review_seats.py::test_a_named_copy_gone_denied_or_holding_other_bytes_refuses_before_anything_is_sent[denied-remote_source_unreadable]
+        1 tests/test_remote_review_seats.py::test_a_declared_text_limit_prices_the_brief_with_its_host_path_map
+        1 tests/test_remote_review_seats.py::test_a_writable_seat_of_a_folderless_result_is_refused_typed_before_anything_is_staged
+        11 tests/test_two_part_brief.py::test_a_framed_packet_fits_the_installed_screen_rules_at_the_actual_chat_boundary
+        1 tests/test_external_review_operator_lane.py::test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them
+        1 tests/test_result_review.py::test_each_delivery_is_told_its_means_as_a_fact
+        1 tests/test_result_review.py::test_every_seat_answers_the_one_result_question_and_the_same_subject_is_reused_free
+        1 tests/test_review_contract_completeness.py::test_what_each_seat_is_told_of_its_means_and_readers_is_inside_its_contract
+        1 tests/test_review_reuse_identity.py::test_a_session_seat_moved_to_a_remote_engine_is_a_new_result_review
+        5 tests/test_preflight_execution_recovery.py::test_nonrefused_gate_keeps_real_test_and_skip_exhibits
+        1 tests/test_preflight_execution_recovery.py::test_legacy_test_identity_does_not_supply_an_execution_surface
+        2 tests/test_preflight_execution_recovery.py::test_crash_before_first_ledger_write_rejoins_the_original_request_exhibit
+        1 tests/test_preflight_receipts_consumers.py::test_a_managed_wave_shows_every_seat_the_full_tested_tree_while_it_reviews_the_m0_delta
+        1 tests/test_preflight_receipts_consumers.py::test_the_contributor_lane_hands_every_seat_its_tested_base_before_dispatch
+        1 tests/test_preflight_receipts_consumers.py::test_a_contributor_rerun_on_the_same_review_drive_reuses_the_proposals_run
+        1 tests/test_receptive_commit_review.py::test_a_held_collection_keeps_the_paid_wave_s_own_tests_fact
+        1 tests/test_receptive_commit_review.py::test_a_collection_that_runs_the_tests_records_them
+        2 tests/test_git_review_tests_gate.py::TestCollectedRecordTestsFact::test_a_later_collection_reports_only_the_tests_it_ran
+        4 tests/test_git_review_tests_gate.py::TestCollectedRecordTestsFact::test_the_first_cyber_pro_wave_records_what_its_own_gate_observed
+        1 tests/test_external_review_script.py::test_contributor_packet_is_the_pre_move_packet
+        2 tests/test_external_review_operator_lane.py::test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog
+        1 tests/test_two_part_brief.py::test_a_tool_less_packet_delivers_at_least_its_measured_delivery
+        1 tests/test_commit_review_task_evidence.py::test_real_packet_assembly_carries_the_frames_section_and_nothing_else_changes
+        1 tests/test_commit_review_task_evidence.py::test_a_packet_that_cannot_hold_the_recorded_runs_counts_them_and_cuts_nothing_else
+        1 tests/test_git_review_preflight_gate.py::test_a_skipped_gate_shows_this_works_runs_on_its_bytes_and_counts_the_rest
+        1 tests/test_git_review_preflight_gate.py::test_what_this_calls_tests_did_is_decided_after_the_runner_returns
+        5 tests/test_git_review_preflight_gate.py::test_a_passed_exhibit_hands_the_author_the_tier_and_node_scope_its_seats_were_shown
+        1 tests/test_review_ledger.py::test_tests_evidence_lands_only_on_the_record_of_the_tested_tree
+        1 tests/test_review_contract_completeness.py::test_every_surface_has_a_valid_contract_digest
+        1 tests/test_review_contract_completeness.py::test_a_framed_body_packet_hashes_its_screen_navigation
+        1 tests/test_preflight_receipts_consumers.py::test_a_run_that_minted_no_proof_states_what_its_runner_observed_and_never_running[lane_never_returned]
+        1 tests/test_preflight_receipts_consumers.py::test_a_first_lane_whose_launch_failed_is_never_reported_started_or_passed[pytest-full-no_process]
+        1 tests/test_remote_review_seats.py::test_result_host_inputs_reach_the_mapped_post_at_its_text_limit
+        1 tests/test_preflight_receipts_consumers.py::test_a_lane_that_started_and_then_timed_out_is_interrupted_never_passed[node-full]
+        1 tests/test_review_operation_collection.py::test_a_seat_saved_on_a_remote_engine_is_final_with_its_cause_and_its_wave_is_delivered
+        1 tests/test_preflight_receipts.py::test_the_exhibit_never_claims_a_run_for_a_candidate_edited_after_it
+        1 tests/test_preflight_receipts_consumers.py::test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fact_records_it_failed
+        1 tests/test_preflight_receipts_consumers.py::test_a_selected_red_run_of_earlier_bytes_reaches_a_public_review_as_their_history_never_this_subjects
+        7 tests/test_remote_start_outcome.py::test_remote_start_keeps_permission_and_copy_unless_nonstart_is_proven
+        1 tests/test_remote_start_outcome.py::test_a_sweep_that_closed_staging_first_leaves_the_post_lookup_only
+        1 tests/test_remote_start_outcome.py::test_recovered_remote_start_rechecks_pending_input_authority_after_staging
+        1 tests/test_remote_start_outcome.py::test_fresh_remote_start_withdrawn_after_staging_retires_its_copy_and_permission
+        1 tests/test_remote_start_outcome.py::test_a_post_that_recorded_posting_first_keeps_a_stale_sweep_from_closing_it
+        1 tests/test_remote_start_outcome.py::test_recovering_sends_proven_unposted_staging_once_under_its_first_bound
+        1 tests/test_remote_start_outcome.py::test_a_fresh_start_no_request_indexed_still_posts_as_a_direct_call
+        1 tests/test_remote_start_outcome.py::test_a_recovering_start_whose_indexed_row_vanished_before_posting_stays_lookup_only
+        1 tests/test_remote_engines.py::test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects
+        4 tests/test_remote_folder_copy.py::test_the_prepared_folder_travels_as_plain_files_and_the_engine_copies_it
+        6 tests/test_review_continuation_unsent.py::test_a_rejoin_with_an_unwritable_record_keeps_its_prior_purchase
+        1 tests/test_preflight_receipts_consumers.py::test_a_first_lane_whose_launch_failed_is_never_reported_started_or_passed[node-full-custody_failed]
+        1 tests/test_preflight_receipts_consumers.py::test_a_first_lane_whose_launch_failed_is_never_reported_started_or_passed[node-full-no_process]
+        2 tests/test_remote_review_seats.py::test_remote_result_refuses_unbound_sources_before_retaining_a_new_subject
+        2 tests/test_remote_folder_copy.py::test_an_ordinary_folder_writer_still_refuses_before_anything_is_sent
+        1 tests/test_remote_folder_copy.py::test_a_readonly_helper_keeps_its_in_place_scope
+        1 tests/test_remote_engines.py::test_a_continuation_in_the_same_copy_brings_its_remote_predecessors_work_home_first
+        1 tests/test_design_review_delivery.py::test_a_change_under_web_carries_the_design_bible_when_the_whole_book_does_not_fit
+        1 tests/test_design_review_delivery.py::test_inline_design_is_content_without_duplicate_map
+        8 tests/test_design_review_delivery.py::test_python_word_evidence_uses_only_design_bible
+        1 tests/test_design_review_delivery.py::test_a_share_too_small_for_the_whole_bible_still_carries_its_principles
+        1 tests/test_design_review_delivery.py::test_missing_bible_excerpt_never_falls_back_to_whole_design
+        2 tests/test_design_review_delivery.py::test_final_packet_preserves_design_delivery_and_omission_facts
+        2 tests/test_design_review_delivery.py::test_missing_design_is_named_without_claiming_content
+        1 tests/test_governance_context_layers.py::test_the_packets_own_room_settles_what_the_inline_share_selected
+        1 tests/test_governance_context_layers.py::test_a_unit_rides_its_documents_file_only_while_the_packet_carries_the_installed_text
+        1 tests/test_context_layout.py::test_a_packet_index_states_its_notation_once_and_keeps_an_annotated_chapter_list
+        1 tests/test_governance_context.py::test_design_is_inline_only_when_a_touched_path_is_under_web
+        1 tests/test_governance_context.py::test_the_share_budget_bounds_the_selection_and_names_the_rest
+        1 tests/test_governance_context.py::test_a_zero_window_inlines_no_change_class_rules_and_names_all_of_them
+        1 tests/test_governance_context.py::test_a_retrieving_row_receives_the_navigation_and_no_sections
+        1 tests/test_commit_review_task_evidence.py::test_authored_frames_are_frozen_once_and_a_later_edit_changes_nothing_sent
+        1 tests/test_commit_review_task_evidence.py::test_the_round_identity_changes_with_the_frames_and_never_without_them
+        1 tests/test_commit_review_task_evidence.py::test_a_framed_rounds_identity_covers_the_words_the_host_writes_around_the_frames
+        6 tests/test_commit_review_task_evidence.py::test_each_seat_receives_the_authors_frames_by_its_own_road
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the workflow carrier and detach at the reviewed product
+        id: bind
+        run: |
+          set -euo pipefail
+          for id in "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE"; do
+            [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-review-inputs.yml'
+          test "$(git rev-parse --verify "$TARGET_BASE^{commit}")" = "$TARGET_BASE"
+          test "$(git show -s --format=%P "$PRODUCT_SHA")" = "$TARGET_BASE"
+          git checkout --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/qual-review-inputs"
+          printf 'workflow=%s product=%s tree=%s base=%s run=%s attempt=%s os=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" |
+            tee "$RUNNER_TEMP/qual-review-inputs/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Qualify the exact checkout with synthetic inputs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-review-inputs"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "proof.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=(), counts=None):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              coverage_drift = {}
+              if counts is not None:
+                  assert set(counts) == set(selectors), phase
+                  for selector, expected in counts.items():
+                      observed = sum(covers(selector, node) for node in selected)
+                      if observed != expected:
+                          coverage_drift[selector] = [expected, observed]
+              missed = [s for s in selectors if s not in skips and not any(covers(s, n) for n in passed)]
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and not coverage_drift and set(phases) == set(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["nodeid"] in phases and r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc, coverage_drift=coverage_drift,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          cases = {}
+          for line in os.environ['QUAL_CASES'].splitlines():
+              if not line.strip(): continue
+              count, node = line.split(maxsplit=1)
+              assert count.isdecimal() and int(count) > 0
+              assert node.startswith('tests/') and '.py::' in node and node not in cases
+              cases[node] = int(count)
+          assert cases
+          windows = platform.system() == 'Windows'
+          skips = (('tests/test_remote_review_seats.py::test_result_wave_opens_paged_inputs_at_the_posted_paths_and_rejoins', 'tests/test_remote_review_seats.py::test_result_inputs_survive_a_proven_staging_retry_but_not_a_second_post', 'tests/test_remote_review_seats.py::test_a_folderless_result_seat_on_another_engine_reads_exactly_its_subject_and_copies', 'tests/test_remote_review_seats.py::test_inline_result_with_no_retained_text_never_uses_its_drive_as_an_upload_root', 'tests/test_remote_review_seats.py::test_a_result_seat_of_a_changed_project_reads_it_beside_the_exact_copies[git]', 'tests/test_remote_review_seats.py::test_a_result_seat_of_a_changed_project_reads_it_beside_the_exact_copies[ordinary]', 'tests/test_remote_review_seats.py::test_a_writable_result_seat_checks_its_staged_copy_with_the_exact_copies_beside_it', 'tests/test_remote_review_seats.py::test_a_named_copy_gone_denied_or_holding_other_bytes_refuses_before_anything_is_sent[gone-remote_input_missing]', 'tests/test_remote_review_seats.py::test_a_named_copy_gone_denied_or_holding_other_bytes_refuses_before_anything_is_sent[rewritten-remote_input_changed]', 'tests/test_remote_review_seats.py::test_a_named_copy_gone_denied_or_holding_other_bytes_refuses_before_anything_is_sent[denied-remote_source_unreadable]', 'tests/test_remote_review_seats.py::test_a_declared_text_limit_prices_the_brief_with_its_host_path_map', 'tests/test_remote_review_seats.py::test_a_writable_seat_of_a_folderless_result_is_refused_typed_before_anything_is_staged', 'tests/test_remote_engines.py::test_a_declared_remote_workspace_works_there_and_reports_its_remote_effects', 'tests/test_remote_engines.py::test_a_continuation_in_the_same_copy_brings_its_remote_predecessors_work_home_first') if windows else ())
+          checks = [run('targeted', list(cases), skips=skips, counts=cases, expected_count=sum(cases.values()))]
+
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Retain qualification facts only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-review-inputs-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-review-inputs/binding.txt
+            ${{ runner.temp }}/qual-review-inputs/proof.json
+          retention-days: 7
+          if-no-files-found: error
