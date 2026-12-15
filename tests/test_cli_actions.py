@@ -4,6 +4,9 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 
 from ouroboros.cli_interactive import RoomView, Session
@@ -53,7 +56,8 @@ class Owner:
 
 
 def session_for(client):
-    s = Session(client, "")
+    with create_app_session(input=DummyInput(), output=DummyOutput()):
+        s = Session(client, "")
     s.view, s.ws, s.online, s.ready = RoomView(Room()), object(), True, True
     return s
 

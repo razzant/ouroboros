@@ -723,9 +723,13 @@ def test_old_free_consumer_accepts_transport_stamps_and_rejects_mixed_frames(tmp
 
     def receipt(rid):
         until = time.monotonic() + 6
-        while (row := read_receipt(root, rid, wait_sec=.1)) is None and time.monotonic() < until:
-            time.sleep(.02)
-        return row
+        while True:
+            # A PERSIST writer can block the read itself while publishing the refusal.
+            row = read_receipt(root, rid, wait_sec=max(0, until - time.monotonic()))
+            remaining = until - time.monotonic()
+            if row is not None or remaining <= 0:
+                return row
+            time.sleep(min(.02, remaining))
 
     preview = emit(dry_run=True)
     events.dispatch_event(preview, host)
