@@ -227,6 +227,141 @@ def test_a_work_root_swapped_for_a_link_reaches_nothing_of_the_service(env, monk
 
 
 @posix_host
+@pytest.mark.parametrize("redirect", [False, True], ids=["mapped-subfolder", "moved-subfolder"])
+def test_restore_binds_git_scope_and_writes_to_the_same_work_checkout(env, monkeypatch, redirect):
+    # The fake executor uses distinct folders for the two spellings of a bind.
+    backend = env.root / "backend"
+    mapping = {"host_path": str(env.work), "backend_path": str(backend)}
+    docker = _managed(env, monkeypatch, executor=section(env, path_mappings=[mapping])["executor"])
+    app, sub = "app\\name \n", "sub\\name \n"
+    files = {f"{sub}/edit.txt": "base\n", "neighbor.txt": "outside scope\n"}
+    host = _work_repo(env.work / app, files)
+    work = _work_repo(backend / app, files)
+    registry = _registry(env, host / sub)
+    (host / sub / "edit.txt").write_bytes(b"host bytes\n")
+    (work / sub / "edit.txt").write_bytes(b"work bytes\n")
+    (work / "neighbor.txt").write_bytes(b"neighbour's edit\n")
+    if redirect:
+        other = _work_repo(backend / "other", {"deep/edit.txt": "other base\n"})
+        (other / "deep/edit.txt").write_bytes(b"other bytes\n")
+        (work / sub).rename(work / "kept")
+        (work / sub).symlink_to(other / "deep", target_is_directory=True)
+
+    with service_effects_on(env.work, backend, allowed_opens=(str(env.work),)) as seen:
+        result = registry.execute("vcs_restore", {"paths": ["edit.txt"], "confirm": True})
+
+    assert seen == [], seen
+    assert (host / sub / "edit.txt").read_bytes() == b"host bytes\n"
+    assert (work / "neighbor.txt").read_bytes() == b"neighbour's edit\n"
+    if redirect:
+        assert "Git worktree and prefix do not match the bound folder" in result, result
+        assert not attached(docker, "checkout")
+        assert (work / "kept/edit.txt").read_bytes() == b"work bytes\n"
+        assert (other / "deep/edit.txt").read_bytes() == b"other bytes\n"
+    else:
+        assert "Restored 1 path(s)" in result and attached(docker, "checkout"), result
+        assert (work / sub / "edit.txt").read_bytes() == b"base\n"
+
+
+@posix_host
+@pytest.mark.parametrize("state", ["mapped-orphan", "unmapped-log", "missing-reader", "wrong-path", "unborn"])
+def test_restore_proves_unborn_head_in_the_domain_that_owns_git(env, monkeypatch, state):
+    backend = env.root.resolve() / "backend" if state in {"mapped-orphan", "unmapped-log"} else env.work
+    backend.mkdir(exist_ok=True)
+    checkout = "linked work"
+    host, work = env.work / checkout, backend / checkout
+    host.mkdir()
+    if state == "unborn":
+        _git(work, "init", "-q")
+    else:
+        admin_root = env.root.resolve() / "unmapped" if state == "unmapped-log" else backend
+        origin = _work_repo(admin_root / "origin ", {"base.txt": "base\n"})
+        _git(origin, "config", "core.logAllRefUpdates", "true")
+        _git(origin, "worktree", "add", "--detach", str(work), "HEAD")
+        _git(work, "switch", "--orphan", "empty-head")
+    history = pathlib.Path(_git(work, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD")
+                           .decode().removesuffix("\n"))
+    if state != "unborn":
+        assert history.stat().st_size > 0
+    if state == "unmapped-log":
+        history.unlink()  # this spelling is still outside the mappings, even when nothing is there
+    loose = work / "loose.txt"
+    loose.write_bytes(b"working bytes\n")
+    index = _git(work, "ls-files", "-s", "-z")
+    mapping = {"host_path": str(env.work), "backend_path": str(backend)}
+    docker = _managed(env, monkeypatch, executor=section(env, path_mappings=[mapping])["executor"])
+    registry = _registry(env, host)
+    host_stat = pathlib.Path.stat
+    run = work_domain.run_in_work
+    failed_reads = []
+
+    def no_host_history_stat(path, *args, **kwargs):
+        assert path != history, "a backend Git address must not be stat'ed by the service"
+        return host_stat(path, *args, **kwargs)
+
+    def fail_read(argv, **kwargs):
+        if argv[0] != "head":
+            return run(argv, **kwargs)
+        failed_reads.append(argv)
+        if state == "missing-reader":
+            code, stderr = 127, b"env: 'head': No such file or directory\n"
+        else:
+            other = os.fsencode(history.with_name("other"))
+            code, stderr = 1, b"head: " + other + b": No such file or directory\n"
+        outcome = subprocess.CompletedProcess(argv, code, stdout=b"", stderr=stderr)
+        outcome.backend_settled = True
+        return outcome
+
+    with monkeypatch.context() as guarded:
+        guarded.setattr(pathlib.Path, "stat", no_host_history_stat)
+        if state in {"missing-reader", "wrong-path"}:
+            guarded.setattr(work_domain, "run_in_work", fail_read)
+        result = registry.execute("vcs_restore", {"paths": [loose.name], "confirm": True})
+
+    if state == "unborn":
+        assert "Removed 1 untracked path(s)" in result and not loose.exists(), result
+    else:
+        assert "could not be read or verified as unborn" in result, result
+        assert loose.read_bytes() == b"working bytes\n" and not attached(docker, "clean -fx")
+        assert bool(attached(docker, "head -c 1 --")) is (state == "mapped-orphan")
+    if state in {"missing-reader", "wrong-path"}:
+        expected = ["head", "-c", "1", "--", str(history)]
+        assert failed_reads and all(argv == expected for argv in failed_reads)
+    assert _git(work, "ls-files", "-s", "-z") == index
+
+
+@posix_host
+def test_restore_stops_after_unsettled_rmdir_even_when_its_exit_is_zero(env, monkeypatch):
+    docker = _managed(env, monkeypatch)
+    repo = _work_repo(env.work / "app", {"tracked.txt": "base\n"})
+    _git(repo, "rm", "--", "tracked.txt")
+    parent = repo / "tracked.txt"
+    parent.mkdir()
+    loose = parent / "loose.txt"
+    loose.write_bytes(b"selected loose bytes\n")
+    run = work_domain.run_in_work
+    rmdirs = []
+
+    def unconfirmed(argv, **kwargs):
+        if argv[0] != "rmdir":
+            return run(argv, **kwargs)
+        rmdirs.append(argv)
+        result = subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        result.backend_settled = False
+        return result
+
+    monkeypatch.setattr(work_domain, "run_in_work", unconfirmed)
+    registry = _registry(env, repo)
+    result = registry.execute("vcs_restore", {"paths": [parent.name], "confirm": True})
+
+    assert rmdirs == [["rmdir", "--", str(parent)]]
+    assert "RESTORE_PARTIAL" in result and "confirming its process group ended" in result, result
+    assert "file cleanup: tracked.txt/loose.txt" in result and "Stopped at post-cleanup checks" in result, result
+    assert not loose.exists() and parent.is_dir() and not attached(docker, "checkout --no-overlay")
+    assert _git(repo, "diff", "--cached", "--name-status") == b"D\ttracked.txt\n"
+
+
+@posix_host
 def test_a_failing_work_domain_never_falls_back_to_the_service(env, monkeypatch):
     """When the container refuses or the service has no Docker CLI, writes, Git and reads fail typed; nothing is
     done on the service instead, and the work tree is unchanged."""

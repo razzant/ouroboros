@@ -12,6 +12,7 @@ from typing import Callable, Dict, Iterable, Iterator, Optional, Sequence, Union
 
 from ouroboros import argv_budget
 from ouroboros.git_selection import read_git_marker
+from ouroboros.platform_layer import IS_WINDOWS
 
 
 _local_objects_only = ContextVar("git_local_objects_only", default=False)
@@ -25,6 +26,29 @@ def local_git_objects(*, enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _local_objects_only.reset(token)
+
+
+def git_output_line(raw: bytes) -> str:
+    """Remove only Git's final line terminator, never bytes in the reported path."""
+    ending = b"\r\n" if IS_WINDOWS and raw.endswith(b"\r\n") else b"\n"
+    return raw.removesuffix(ending).decode("utf-8", "surrogateescape")
+
+
+def git_reflog_empty(repo: Path, address: str) -> bool:
+    """Whether Git's absolute reflog address is absent or empty in its own domain."""
+    from ouroboros import work_domain
+
+    path = Path(address)
+    if not path.is_absolute():
+        return False
+    in_work = work_domain.is_work(repo)
+    if in_work:
+        path = work_domain.mapped_host_path(address)
+    try:
+        return not work_domain.read_in_work(path, limit=1, timeout_sec=5) if in_work else path.stat().st_size == 0
+    except FileNotFoundError as exc:
+        # A missing executor is not a missing file. The reader names the file only on a settled ENOENT.
+        return not in_work or (exc.filename == str(path) and not getattr(exc, "process_not_started", False))
 
 
 def numstat_paths(output: Union[str, bytes], command: Sequence[str],

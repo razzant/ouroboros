@@ -118,18 +118,24 @@ def _fake_vcs_git(monkeypatch, run):
 
 @pytest.mark.parametrize("name,args", [
     ("vcs_restore", {"paths": [":(glob)*"]}),
+    ("vcs_restore", {"paths": ["dir/../:!ordinary.txt"]}),
     ("vcs_restore", {"paths": ["../outside"]}),
     ("vcs_restore", {"paths": [" "]}),
+    ("vcs_restore", {"paths": ["ordinary.txt", None]}),
+    ("vcs_restore", {"paths": "ordinary.txt"}),
+    ("vcs_restore", {"paths": None}),
+    ("vcs_restore", {"confirm": "false"}),
+    ("vcs_restore", {"confirm": 1}),
     ("vcs_revert", {"sha": " "}),
 ])
 def test_vcs_validation_family_never_dispatches_git(tmp_path, monkeypatch, name, args):
-    from ouroboros.tools import review_helpers
+    from ouroboros.tools import git_vcs_ops
     from ouroboros.task_results import load_task_result
 
     registry, queue, workers = _registry(tmp_path, monkeypatch)
     dispatched = []
-    monkeypatch.setattr(review_helpers, "list_changed_paths_from_git_status",
-                        lambda *_a, **_kw: dispatched.append("status") or ["ordinary.txt"])
+    monkeypatch.setattr(git_vcs_ops, "_restore_git",
+                        lambda *a, **_kw: dispatched.append(a) or b"")
     _fake_vcs_git(monkeypatch, lambda cmd: dispatched.append(cmd) or "")
     refused = registry.execute_result(name, {"root": "active_workspace", **args})
     assert refused.meta.get("operation_outcome") == "completed_no_effect", refused

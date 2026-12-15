@@ -764,16 +764,17 @@ def test_the_schema_weight_shown_is_the_weight_loaded(registry):
 # For #3418, only Main's three Low/Max review_change lines change: saved wait, free read, potentially paid rejoin.
 # For #5364, the same forms also include the chronicle_write and close_project description changes.
 # For #5068, only the cold delegate_start description changes in Main's three Low/Max maps.
+# #5098 changes only the vcs_restore line in Main's three Low/Max maps.
 BASE_MAPS = {
-    "main": ("f832050633a9ef4a807ac8c821fbef3a9b0eedda2ba95e837e8845524c161b6f",
+    "main": ("d0b31506ce94b2fe63de0308dc9a05e15f413fdc46daf67aa9b9fc0eec15d591",
              "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
     "helper": ("e3cbadb5a720b33688fa1ad1c01f6e73bd382b04170a99545dd34a1053b3438e",
                "2a3e44b492401a59a9c0c3ccfb73e2c1bcdbe1fab989ddd0cd52aea0fbe03948"),
-    "main without list_available_tools": ("ad3e521a8552e6d8b48859d8283898fdde4082039f477ebeabfeca3d185b9b23",
+    "main without list_available_tools": ("c06dd79d7e8d36f609008d44de520265ba8103030f98ca14e92d45dfc2143f9a",
                                           "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
     "helper without list_available_tools": ("8c376527c3882d423039008a7fe71da3e4253c9b35b90faedb10cce16f9e924c",
                                             "c2cc58bc653dc07cfe58a0821bd318fab6d4237cd64e3a78283a2a3e4891013c"),
-    "main without enable_tools": ("4cd236635ccb9d8ddb7da937dcd4725ae59a335e99e91e5c3380f0a53b67c139",
+    "main without enable_tools": ("f86e57fe72e3fd5bffe71b9b07c2d9d65405d4cd79df28b5057232da5fdd686d",
                                   "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
     "helper without enable_tools": ("e0c723e7ab8283216ee120f77a6d69f17096f569c5f75747e1bd89b905faed7a",
                                     "fa5fc71fd25246168988febea60e11ee05c3c3aa0f190c89a424dff0b6baa27b"),
