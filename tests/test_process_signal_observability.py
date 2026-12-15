@@ -746,7 +746,7 @@ def _skill_child_facts(monkeypatch, *, returncode=0, timed_out=False, overflow=F
             return self.returncode
 
     monkeypatch.setattr(skill_exec, "Popen", lambda *_a, **_k: _FakeProc())
-    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda _p: None)
+    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda _p, **_kw: True)
 
     def _fake_drain(_pipe, _cap, _buf, flag, label):
         if overflow:
@@ -811,7 +811,7 @@ def test_skill_preflight_timeout_reports_no_returncode_instead_of_fake_minus_nin
     proc, registry = _FakeProc(), set()
     monkeypatch.setattr(shell_process, "_active_subprocesses", registry)
     monkeypatch.setattr(preflight, "Popen", lambda *_a, **_k: proc)
-    monkeypatch.setattr(preflight, "_kill_process_group", lambda _p: None)
+    monkeypatch.setattr(preflight, "_kill_process_group", lambda _p, **_kw: True)
     result = preflight._run_check(["node", "--check", "x.js"], cwd=tmp_path)
     assert result["returncode"] is None
     assert result["timeout"] is True and result["killed_by_host"] is True
@@ -857,13 +857,13 @@ def test_skill_preflight_missing_runtime_reports_typed_pre_exec_cause(tmp_path, 
     assert "exit_code" not in facts
 
 
-def _run_extension_child(tmp_path, monkeypatch, proc):
+def _run_extension_child(tmp_path, monkeypatch, proc, request=lambda _proc, **_kw: False):
     from ouroboros import extension_process_runner
 
     monkeypatch.setattr(
         extension_process_runner.subprocess, "Popen", lambda *_a, **_k: proc
     )
-    monkeypatch.setattr(extension_process_runner, "_kill_process_group", lambda _p: None)
+    monkeypatch.setattr(extension_process_runner, "_kill_process_group", request)
     try:
         extension_process_runner._run_child(
             {"skill_name": "facts-probe"},
@@ -912,8 +912,18 @@ def test_extension_child_clean_exit_publishes_zero(tmp_path, monkeypatch):
     assert "signal" not in facts
 
 
-def test_extension_child_timeout_publishes_host_kill(tmp_path, monkeypatch):
+@pytest.mark.parametrize("accepted", [True, False], ids=["requested", "busy-for-the-whole-grace"])
+def test_extension_timeout_shares_one_cleanup_window_and_records_only_a_confirmed_request(tmp_path, monkeypatch,
+                                                                                           accepted):
     import io
+
+    from ouroboros import extension_process_runner as runner, process_containment
+
+    waits, requests = [], []
+    clock = SimpleNamespace(now=0.)
+    timer = SimpleNamespace(monotonic=lambda: clock.now, sleep=lambda _seconds: setattr(clock, "now", 1.))
+    monkeypatch.setattr(runner, "time", timer)
+    monkeypatch.setattr(process_containment, "time", timer)
 
     class _NeverExits:
         pid = 9002
@@ -928,10 +938,23 @@ def test_extension_child_timeout_publishes_host_kill(tmp_path, monkeypatch):
             return None
 
         def wait(self, timeout=None):
-            return None
+            waits.append(timeout)
+            clock.now += timeout
+            raise subprocess.TimeoutExpired("synthetic-extension", timeout)
 
-    facts = _run_extension_child(tmp_path, monkeypatch, _NeverExits())
-    assert facts["timed_out"] is True and facts["killed_by_host"] is True
+    child = _NeverExits()
+    grace = runner.EXTENSION_CHILD_CLEANUP_GRACE_SEC
+
+    def request(proc, *, deadline):
+        assert proc is child
+        requests.append(deadline - clock.now)
+        clock.now += grace / 2 if accepted else grace
+        return accepted  # deliberately keep the root unobserved after either answer
+
+    facts = _run_extension_child(tmp_path, monkeypatch, child, request)
+    assert requests == [grace] and waits == ([grace / 2] if accepted else [0.])
+    assert facts["timed_out"] is True and "exit_code" not in facts
+    assert facts.get("killed_by_host", False) is accepted
 
 
 def test_windows_host_kill_carries_no_forged_signal(tmp_path):

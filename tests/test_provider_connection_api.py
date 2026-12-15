@@ -78,6 +78,21 @@ def test_get_masks_row_secrets_and_describes_every_connection(settings_client):
     assert [row["id"] for row in body["_meta"]["connections"]][:2] == ["openrouter", "openrouter@byok"]
 
 
+def test_settings_get_masks_built_in_and_named_aimlapi_secrets(settings_client):
+    client, on_disk, _ = settings_client
+    flat = "flat-fixture-5240"
+    named = {"kind": "aimlapi", "name": "team", "api_key": "named-fixture-5240"}
+    on_disk.update(AIMLAPI_API_KEY=flat, OUROBOROS_CONNECTIONS=[named])
+
+    response = client.get("/api/settings")
+    assert response.status_code == 200
+    assert flat not in response.text and named["api_key"] not in response.text
+    body = response.json()
+    assert body["AIMLAPI_API_KEY"] == "flat-fix..."
+    assert body[CONNECTIONS_KEY] == [{**named, "api_key": "named-fi..."}]
+    assert {"aimlapi", "aimlapi@team"} <= {row["id"] for row in body["_meta"]["connections"]}
+
+
 def test_a_consent_is_saved_as_the_id_of_its_endpoint_and_read_back_as_the_admission(settings_client, monkeypatch, tmp_path):
     """A compatible key's consent (``llm_ollama_guard``) names its base URL: the save keeps that endpoint's id, so
     no path, query or userinfo is written a second time; the read says whether it admits the endpoint the key has."""

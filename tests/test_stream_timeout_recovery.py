@@ -265,9 +265,12 @@ def test_parent_reads_failure_facts_after_actual_drive_settlement(wire_env, slee
     prior = [{"role": "assistant", "content": "Saved finding."}, {"role": "user", "content": "Continue."}]
     text, usage, trace, _ = child_loop(wire_env, llm, prior=prior)
     deliver_to_parent(wire_env, monkeypatch, text, usage, trace)
-    parent_tools(wire_env)
+    reader = parent_tools(wire_env)
     result_before = load_effective_task_result(wire_env, CHILD)
     drive = child_drive(wire_env)
+    running = settle_child_drive(wire_env, CHILD, drive, live=lambda _: False)
+    assert running["reason"] == "related_work_active" and drive.is_dir(), running
+    write_task_result(wire_env, PARENT, "completed")
     # GC arms the existing maintenance duty; promotion must finish before removal.
     pending = settle_child_drive(wire_env, CHILD, drive, live=lambda _: False)
     assert pending["reason"] == "call_inventory_pending", pending
@@ -275,7 +278,7 @@ def test_parent_reads_failure_facts_after_actual_drive_settlement(wire_env, slee
     settled = settle_child_drive(wire_env, CHILD, drive, live=lambda _: False)
     assert settled["status"] == "removed", settled
     assert not drive.exists()
-    result = parent_tools(wire_env).execute_result("query_data", {
+    result = reader.execute_result("query_data", {
         "op": "json", "kind": "task_result", "ids": [CHILD], "select": "trace_refs.timeout_repeat"})
     assert result.status == "ok", result.text
     facts = json.loads(result.text)["data"]

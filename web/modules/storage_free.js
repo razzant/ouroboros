@@ -9,7 +9,7 @@
 
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
-import { DOTS, formatBytes, isSize, number, plural, whenLabel } from './storage_format.js';
+import { DOTS, formatBytes, freeDeleting, freeFailed, freeNotStarted, freePhaseWords, freeRemovalWords, freeStopResult, freeStopping, freeStuck, isSize, number, plural, whenLabel } from './storage_format.js';
 import { filesWord, mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf, payloadOutcomeSize } from './storage_payloads.js';
 
 export { payloadConfirmCopy, payloadFacts, payloadOf };
@@ -128,6 +128,9 @@ export const OUTDATES_PLAN = new Set(['preview_outdated', 'unknown_group', 'unkn
 export const CAUSES = {
     task_live: 'the task has a live owner', liveness_unknown: 'whether the task is still in use could not be established',
     owner_paused: 'the task is paused', owner_processes_live: 'a process of this task is still running',
+    related_work_active: 'related work is still in progress', related_work_unreadable: 'related work’s status could not be confirmed',
+    continuation_pending: 'a continuation is still being prepared', task_process_exit_unconfirmed: 'a process’s exit could not be confirmed',
+    task_process_custody_unreadable: 'the record of an owned process could not be read',
     child_result_unadopted: 'the child result is not adopted yet', adoption_deferred: 'child adoption is queued for the next pass', child_refs_pending: 'some result files are not copied yet',
     call_inventory_pending: 'model call records are not saved yet', call_inventory_changed: 'model call records changed during cleanup',
     inputs_uncustodied: 'input files are not saved yet', unread_mailbox_uncustodied: 'messages are not saved yet',
@@ -177,6 +180,7 @@ export const CAUSES = {
     prior_workers_unconfirmed: 'closed log files waiting for the next app restart (the previous run’s background processes are not confirmed stopped)',
     closed_set_changed: 'closed log files waiting for the next app restart (their log’s archive changed since the last run saw it)',
     unlistable_directory: 'Git could not list a folder inside it',
+    populated_gitlink: 'a submodule folder holds contents this copy cannot save',
 };
 /** A code's words from the one map, `''` when it has none. */
 const causeWords = (code) => CAUSES[code] || KEPT_REASONS[code] || '';
@@ -214,12 +218,11 @@ const NOTICES = {
     lostDiscard: 'The answer to Discard was lost and the list has changed since; whether it removed anything is not known here. Nothing is sent again.',
 };
 /** The action whose answer was lost: 'Free' (saved groups), 'Discard' (copies by hand), else 'Remove' (the pool). */
-const lostAction = (postUnknown) => (postUnknown === 'Free' || postUnknown === 'Discard' ? postUnknown : 'Remove');
 export const lostNotice = (postUnknown) => (postUnknown === 'Free' ? 'lostFree' : postUnknown === 'Discard' ? 'lostDiscard' : 'lost');
 /** `counting`: a size count holds the server, so a new check cannot start yet and is not asked for until it ends. */
 export function attemptSentences(ui, counting = false) {
     if (!ui || ui.dismissed) return [];
-    const action = lostAction(ui.postUnknown);
+    const action = ui.postUnknown === 'Free' || ui.postUnknown === 'Discard' ? ui.postUnknown : 'Remove';
     const later = 'When the count ends or is stopped, a new list can be checked.';
     const lost = ui.confirming ? `The answer to ${action} was lost. Reading what the server says now; nothing is sent again.`
         : `The answer to ${action} was lost. It may still start, so nothing is sent again from this list. ${counting ? later : 'Check again for a new one.'}`;
@@ -230,8 +233,13 @@ export function attemptSentences(ui, counting = false) {
         ui.postUnknown ? fmt(lost) : '',
     ].filter(Boolean);
 }
-const attemptHtml = (ui, free) => attemptSentences(ui, free.state === 'measuring')
-    .map((sentence) => `<p class="ui-status storage-status" data-tone="warn" data-i18n-fmt="storage.free.attempt">${text(sentence)}</p>`).join('');
+const attemptHtml = (ui, free) => {
+    const stop = freeStopResult(free);
+    const tone = free.stop?.state === 'exit_unconfirmed' ? 'class="ui-status storage-status" data-tone="warn"' : 'class="storage-tray-text"';
+    return attemptSentences(ui, free.state === 'measuring')
+        .map((sentence) => `<p class="ui-status storage-status" data-tone="warn" data-i18n-fmt="storage.free.attempt">${text(sentence)}</p>`).join('')
+        + (stop ? `<p ${tone} data-i18n-fmt="storage.free.stop">${text(stop)}</p>` : '');
+};
 /** A Remove, Free, Discard or Count sizes is out, or a removal's answer was lost: the flow neither hides nor takes a new choice until the server says what happened. */
 export const heldFlow = (ui) => Boolean(ui?.sending || ui?.postUnknown);
 const askedCount = (ui) => ui.sending === 'count';  // Count sizes is out: the rest waits under its own words, for nothing says yet that the server counts
@@ -529,16 +537,12 @@ function reviewActions(free, ui, facts) {
 
 const figure = (label, value, meta = '', quiet = false) => `<div class="storage-cleanup-figure${quiet ? ' is-quiet' : ''}"><span class="storage-kicker">${text(fmt(label))}</span><span class="storage-cleanup-amount" data-i18n-fmt="storage.size">${text(value)}</span>${meta ? `<span class="storage-meta" data-i18n-fmt="storage.free.figure">${text(meta)}</span>` : ''}</div>`;
 
-/** The optional count covers all groups, including whole folders inside a copy. The mounted tab updates this text in place. */
-export function countProgress({ done, total }) {
-    return total > 0 ? fmt('Counting sizes in every group · {done} of {total}. Nothing is removed.', { done: number(done), total: number(total) })
-        : fmt('Counting sizes. Nothing is removed.');
-}
+export const countProgress = (free) => freePhaseWords({ ...free, state: 'measuring' }, true);
 
 /** Stop stays available even on a lost answer. Only offer a count for items shown here; payloads already have sizes. */
 function sizesHtml(free, ui, saved = false) {
     if (free.state === 'measuring') {
-        return `<div class="storage-free-picks" data-free-sizes><p class="storage-meta storage-progress" data-i18n-fmt="storage.free.measuring">${DOTS}<span data-storage-moving>${ui.liveProgress ? '' : text(countProgress(free))}</span></p>${button('Stop', 'data-free-stop')}</div>`;
+        return `<div class="storage-free-picks" data-free-sizes><p class="storage-meta storage-progress" data-i18n-fmt="storage.free.measuring">${DOTS}<span data-storage-moving>${ui.liveProgress ? '' : text(countProgress(free))}</span></p>${button('Stop', 'data-free-stop', 'btn-default', '', inert(freeStopping(free)))}</div>`;
     }
     const manual = manualOf(free);
     const nested = saved || !(manual?.needs_count > 0) ? '' : uncounted(free)
@@ -843,11 +847,6 @@ export function manualConfirmCopy(list, picked, notYet = false) {
 
 // --- Progress and the result ---
 
-const deletingSentence = (run) => (run?.deleting ? plural(run.deleting, '{n} is still being deleted.', '{count} are still being deleted.') : '');
-const stuckSentence = (run) => (run?.stuck ? plural(run.stuck, '{n} could not be deleted yet; the app retries at its next maintenance run.', '{count} could not be deleted yet; the app retries at its next maintenance run.') : '');
-const failedSentence = (run) => (run?.failed ? plural(run.failed, '{n} could not be deleted.', '{count} could not be deleted.') : '');
-const notStartedSentence = (run) => (run?.not_started ? plural(run.not_started, '{n} was not started and stays as it was.', '{count} were not started and stay as they were.') : '');
-
 /** A partial count is a floor. The zero of an uncounted list and a total that might mix size bases are omitted. */
 const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(free) && !run.removed_bytes) && !mayIncludePayloads(free, run)
     ? run.removed_bytes : null);
@@ -855,17 +854,17 @@ const removedSize = (free, run) => (isSize(run?.removed_bytes) && !(uncounted(fr
 function runningHtml(free) {
     const { run } = free;
     const counts = { done: number(run?.done), total: number(run?.selected || free.total) };
-    const sentence = removedSize(free, run) === null ? fmt('Removing · {done} of {total}. You can leave this tab.', counts)
+    const sentence = freeStopping(free) ? freePhaseWords(free)
+        : removedSize(free, run) === null ? fmt('Removing · {done} of {total}. You can leave this tab.', counts)
         : fmt(run.bytes_complete === false ? 'Removing · {done} of {total} · at least {size} of their counted size gone so far. You can leave this tab.'
             : 'Removing · {done} of {total} · {size} of their counted size gone so far. You can leave this tab.', { ...counts, size: formatBytes(run.removed_bytes) });
-    return `<p class="storage-progress" data-i18n-fmt="storage.free.running">${DOTS}<span>${text([sentence, deletingSentence(run)].filter(Boolean).join(' '))}</span></p>
-        <div class="storage-actions">${button('Stop', 'data-free-stop')}</div>`;
+    return `<p class="storage-progress" data-i18n-fmt="storage.free.running">${DOTS}<span>${text([sentence, freeDeleting(run)].filter(Boolean).join(' '))}</span></p>
+        <div class="storage-actions">${button('Stop', 'data-free-stop', 'btn-default', '', inert(freeStopping(free)))}</div>`;
 }
 
-function listingHtml() {
-    // Listing names every object and sizes none: the sizes are counted on request once the list is ready.
-    return `<p class="storage-progress" data-i18n-fmt="storage.free.listing">${DOTS}<span>${text(fmt('Checking for files to remove. Nothing is removed.'))}</span></p>
-        <div class="storage-actions">${button('Stop', 'data-free-stop')}</div>`;
+function listingHtml(free) {
+    return `<p class="storage-progress" data-i18n-fmt="storage.free.listing">${DOTS}<span>${text(freePhaseWords(free, true))}</span></p>
+        <div class="storage-actions">${button('Stop', 'data-free-stop', 'btn-default', '', inert(freeStopping(free)))}</div>`;
 }
 
 /** The result in the owner's words, what went wrong first: `{problems, lead, rest, spoken}`. The size is what the removed
@@ -874,21 +873,22 @@ function listingHtml() {
 export function resultSentences(free, volume = null, now = new Date()) {
     const run = free?.run;
     if (!run) return { problems: [], lead: '', rest: [], spoken: '' };
-    const removed = itemsWord(run.removed || 0);
-    const [pending, untouched] = [deletingSentence(run), notStartedSentence(run)];
+    const [pending, untouched] = [freeDeleting(run), freeNotStarted(run)];
     // A by-hand request where heavy files were offered may have released only part of some (said per item): no removal is claimed.
-    const byHand = mayIncludePayloads(free, run);
-    const lead = run.stopped ? [fmt(byHand ? 'Finished with {items}, then stopped.' : 'Removed {items}, then stopped.', { items: removed }), pending, untouched].filter(Boolean).join(' ')
-        : fmt(byHand ? 'Finished with {items}.' : 'Removed {items}.', { items: removed });
+    // Keep measured removals visible even if the command that was stopping may still be running.
+    const unconfirmed = free.stop?.phase === 'running' && free.stop.state === 'exit_unconfirmed';
+    const result = freeRemovalWords(run, mayIncludePayloads(free, run), unconfirmed);
+    const lead = run.stopped ? [result, pending, untouched].filter(Boolean).join(' ') : result;
     const kept = (run.kept || []).filter((row) => row.count > 0).map((row) => (
         plural(row.count, '{n} was kept: {reason}.', '{count} were kept: {reason}.').replace('{reason}', row.causes?.length ? row.causes.map((entry) => `${number(entry.count)} ${reasonWords(row.reason, entry.cause)}`).join(' · ') : reasonWords(row.reason))));
     const free_ = isSize(volume?.free_bytes)
         ? fmt('Free now: {size}, read {when}.', { size: formatBytes(volume.free_bytes), when: whenLabel(volume.observed_at, now) }) : fmt('Free space could not be read.');
     return {
         problems: [
+            unconfirmed ? fmt('A cleanup command may still be running after Stop. Check what was removed before trying again.') : '',
             run.error ? fmt('Freeing stopped: {reason}.', { reason: String(run.error).replace(/\.$/, '') }) : '',
-            failedSentence(run),
-            stuckSentence(run),
+            freeFailed(run),
+            freeStuck(run),
         ].filter(Boolean),
         lead,
         rest: [
@@ -899,7 +899,7 @@ export function resultSentences(free, volume = null, now = new Date()) {
             run.stopped ? '' : untouched,
             fmt('The next count will show the new total.'),
         ].filter(Boolean),
-        spoken: !pending ? lead : [fmt(run.stopped ? 'Removal stopped; some items are still being deleted.' : 'Removal ended; some items are still being deleted.'), run.stopped ? untouched : ''].filter(Boolean).join(' '),
+        spoken: !pending ? lead : [fmt(run.stopped && !unconfirmed ? 'Removal stopped; some items are still being deleted.' : 'Removal ended; some items are still being deleted.'), run.stopped ? untouched : ''].filter(Boolean).join(' '),
     };
 }
 
@@ -950,7 +950,7 @@ export function trayHtml(free, ui, days = 7, { volume = null, now = new Date() }
     }
     // Every other phase is the server's; a notice of the owner's last attempt stands before it.
     const notice = attemptHtml(held, free);
-    if (state === 'listing') return notice + listingHtml();
+    if (state === 'listing') return notice + listingHtml(free);
     // Not knowing a size yet, or having none to offer, is a sentence beside the door, never a figure (U070).
     if (state === 'empty') return `${notice}<p class="storage-tray-text">${text(fmt('No files of finished work are waiting.'))}</p>`;
     if (state === 'running') return notice + runningHtml(free);

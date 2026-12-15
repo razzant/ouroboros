@@ -25,11 +25,18 @@ import json
 import math
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
-from ouroboros.provider_models import ROUTE_KINDS, ZAI_PLAN_ENDPOINTS, normalize_anthropic_model_id, parse_model_route
+from ouroboros.provider_models import (
+    ROUTE_KINDS,
+    ZAI_PLAN_ENDPOINTS,
+    aimlapi_reply_meta,
+    normalize_anthropic_model_id,
+    parse_model_route,
+)
 
 SETTING_KEY = "OUROBOROS_MANUAL_PRICING"
-# Routes whose price source is never the owner's table: the local lane, the subscription engine, the pinned catalogs.
-PINNED_ROUTES = ("local", "claudexor", "cloudru", "deepseek")
+# Routes whose price source is never the owner's table: the local lane, the subscription engine, the pinned catalogs
+# and AI/ML API, whose calls count only by the price their own replies state (``pricing.price_source``).
+PINNED_ROUTES = ("local", "claudexor", "cloudru", "deepseek", "aimlapi")
 RATES = ("input", "cache_read", "cache_write", "output")
 # Processing modes a flat ordinary tariff may price; an explicit special tier (priority, flex, fast...) bills otherwise.
 SERVED_ORDINARY = ("", "default", "standard", "auto")
@@ -184,7 +191,8 @@ def _selected(target: Mapping[str, Any], table: Any) -> Optional[Tuple[str, Any]
 
 def owner_prices(target: Mapping[str, Any]) -> bool:
     """Whether the owner's table may price this resolved endpoint at all: never the local lane, the subscription
-    engine, a pinned catalog's route (Cloud.ru, DeepSeek, relocated or not), the public OpenRouter API (its catalog
+    engine, a pinned catalog's route (Cloud.ru, DeepSeek, relocated or not), AI/ML API (its replies' own price only:
+    no zero tariff, explicit or bare, admits its paid call at a reached limit), the public OpenRouter API (its catalog
     prices it), the exact OpenCode Go Chat route (its own ``usage.cost``), Z.ai Coding Plan or Kimi Code membership."""
     from ouroboros.kimi_code import is_kimi_code
     from ouroboros.opencode_go import is_go_chat_route
@@ -271,13 +279,14 @@ class StreamTiers:
     returned an error finish (``_usage_response.failed_chat_completion``). A completed reply needs it only under a
     priced pin (``pinned``; an ``unpriced`` one is none): conflicting modes rule out the flat rate. Otherwise the
     last top-level service_tier is authoritative, including an explicit null. A tier on a frame with usage or money
-    (including error.usage) stays with that bill; a later null withdraws only earlier statements from frames
-    carrying neither."""
+    (including error.usage, and AI/ML API's own ``meta.usage`` on that route) stays with that bill; a later null
+    withdraws only earlier statements from frames carrying neither."""
 
-    def __init__(self) -> None:
+    def __init__(self, provider: str = "") -> None:
         self._billed: Dict[str, None] = {}  # both are ordered sets
         self._bare: Dict[str, None] = {}
         self.every_frame = False  # set by _account_response before either reader sees the completed reply
+        self.provider = provider
 
     def observe(self, frame: Mapping[str, Any]) -> None:
         error = frame.get("error") if isinstance(frame.get("error"), Mapping) else {}
@@ -289,7 +298,8 @@ class StreamTiers:
         words = [word for word in words if isinstance(word, str) and word]
         if not words:
             return  # the ordinary frame says nothing about a tier
-        billed = any(usage is not None for usage in usages) or frame.get("total_cost_usd") is not None
+        billed = (any(usage is not None for usage in usages) or frame.get("total_cost_usd") is not None
+                  or aimlapi_reply_meta(frame, self.provider, "usage") is not None)
         (self._billed if billed else self._bare).update(dict.fromkeys(words))
 
     def words(self) -> Tuple[str, ...]:

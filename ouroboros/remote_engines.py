@@ -319,6 +319,7 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
     (otherwise at most ``_OUTPUT_CAP`` bytes are kept, more is a typed overflow). A non-zero exit raises unless
     ``check`` is False."""
     from ouroboros.platform_layer import merge_hidden_kwargs, subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
     from ouroboros.tools.shell_process import (CommandAdmissionClosed, _kill_process_group, contained_popen,
                                                retire_tracked, tracked_start)
 
@@ -366,20 +367,22 @@ def run_tracked(argv: List[str], *, timeout_sec: float, what: str, feed: Optiona
                for index, target in enumerate((drain_out, drain_err, *((write_in,) if feed else ())))]
     for thread in threads:
         thread.start()
+    stop_by = None
     try:
         code = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
-        _kill_process_group(proc)
+        stop_by = time.monotonic() + 5
+        _kill_process_group(proc, deadline=stop_by)
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=seconds_left(stop_by))
         except Exception:
             pass
-        raise _unavailable("remote_ssh_timeout", f"{what}: no answer within {timeout_sec:.0f}s; the command was "
-                           "stopped on this computer, and its effect on the host is unknown.") from exc
+        raise _unavailable("remote_ssh_timeout", f"{what}: no answer within {timeout_sec:.0f}s; "
+                           "its effect on the host is unknown.") from exc
     finally:
-        retire_tracked(proc)
+        retire_tracked(proc, deadline=stop_by)
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=10 if stop_by is None else seconds_left(stop_by))
     result = SshResult(code, bytes(out), bytes(err))
     if check and code != 0:  # the host's own words first: a refused stream also breaks its pipe
         raise ssh_failure(code, result.stderr, what)

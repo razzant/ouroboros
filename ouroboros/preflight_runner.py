@@ -955,6 +955,7 @@ def _add_hermetic_worktree(repo, worktree, timeout: float = 60) -> tuple[int, st
     sweep after the owner died keeps the whole container meanwhile; no marker written, no Git started."""
     from ouroboros.git_observation import host_git_env
     from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.process_containment import seconds_left
     from ouroboros.tools.shell_process import (
         CommandAdmissionClosed, _kill_process_group, contained_popen, retire_tracked, tracked_start)
     from ouroboros.test_evidence import stamp_preflight_owner
@@ -974,18 +975,21 @@ def _add_hermetic_worktree(repo, worktree, timeout: float = 60) -> tuple[int, st
         with contextlib.suppress(OSError, ValueError, TypeError):  # no child; a failed clear only holds the container
             stamp_preflight_owner(container, materializing=False)
         return 127, f"git worktree add did not start: {exc}", ""
-    rc, error, settled = None, "", False
+    rc, error, stop_by = None, "", None
     try:
         _out, raw = proc.communicate(timeout=timeout)
         rc, error = int(proc.returncode), (raw or b"").decode("utf-8", "replace").strip()
     except subprocess.TimeoutExpired:
-        error = f"git worktree add exceeded {timeout:g}s; termination requested"
+        error = f"git worktree add exceeded {timeout:g}s"
     finally:
         if rc is None:
-            _kill_process_group(proc)
+            stop_by = time.monotonic() + 10
+            requested = _kill_process_group(proc, deadline=stop_by)
+            if error:
+                error += "; termination requested" if requested is True else "; termination request unconfirmed"
             with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                proc.communicate(timeout=10)
-        settled = retire_tracked(proc)
+                proc.communicate(timeout=seconds_left(stop_by))
+        settled = retire_tracked(proc, deadline=stop_by)
     if settled:  # only this measurement ends ``materializing``; a failed clear leaves the container held, not removed
         with contextlib.suppress(OSError, ValueError, TypeError):
             stamp_preflight_owner(container, materializing=False)

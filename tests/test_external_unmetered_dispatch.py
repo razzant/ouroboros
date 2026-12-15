@@ -193,18 +193,17 @@ def test_skill_exec_timeout_keeps_one_post_spawn_disclosure(tmp_path, monkeypatc
         return process
 
     monkeypatch.setattr(skill_exec, "Popen", fake_popen)
-    # Force the first loop iteration past the deadline without sleeping. Three
-    # reads: the child's start stamp (typed process facts), the deadline, and
-    # the first loop check.
+    # Force the first loop iteration past the deadline without sleeping; then
+    # hold the clock at 2 s for the bounded termination and drain.
     ticks = iter((0.0, 0.0, 2.0))
     # Replace the module reference, not attributes on the process-global
     # ``time`` module (pytest itself calls monotonic on Windows).
     monkeypatch.setattr(
         skill_exec,
         "time",
-        SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _seconds: None),
+        SimpleNamespace(monotonic=lambda: next(ticks, 2.0), sleep=lambda _seconds: None),
     )
-    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc: setattr(proc, "returncode", -9))
+    monkeypatch.setattr(skill_exec, "_kill_process_group", lambda proc, **_kw: setattr(proc, "returncode", -9))
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="task-1")
 
     def disclose():
@@ -1043,16 +1042,16 @@ def test_extension_child_timeout_keeps_one_post_spawn_disclosure(tmp_path, monke
         spawned["value"] = True
         return process
 
-    # Three reads: the child's start stamp (typed process facts), the deadline,
-    # and the first loop check.
-    ticks = iter((0.0, 0.0, 2.0))
+    # The start and run deadline see 0; after that the clock advances to the cleanup window.
+    ticks = iter((0.0, 0.0))
     monkeypatch.setattr(extension_runner.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         extension_runner,
         "time",
-        SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _seconds: None),
+        SimpleNamespace(monotonic=lambda: next(ticks, 2.0), sleep=lambda _seconds: None),
     )
-    monkeypatch.setattr(extension_runner, "_kill_process_group", lambda proc: setattr(proc, "returncode", -9))
+    monkeypatch.setattr(extension_runner, "_kill_process_group",
+                        lambda proc, **_kw: setattr(proc, "returncode", -9) or True)
 
     def disclose():
         assert spawned["value"] is True

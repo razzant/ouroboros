@@ -39,6 +39,10 @@ _PROMOTE_CONFIRM_TIMEOUT_SEC = get_promote_confirm_wait_sec()
 _PROMOTE_CONFIRM_POLL_SEC = 0.05
 
 
+# These operations must never be sent again after a possibly accepted put.
+_NO_UNCERTAIN_RESEND = ("budget_resume_child", "free_storage")
+
+
 def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = False) -> dict:
     """Send once per requester attempt; an uncertain ACK never duplicates the request."""
     import time
@@ -70,7 +74,7 @@ def request_restart_intent(ctx: ToolContext, reason: str, *, evolution: bool = F
 
 
 def _emit_control_event(ctx: ToolContext, evt: Dict[str, Any]) -> str:
-    """Emit live when possible; a child choice with ambiguous delivery is never deferred for resend."""
+    """Emit live when possible; an ambiguous choice of exact effects is never deferred for resend."""
     def _mark_typed_routing_action() -> None:
         event_type = str(evt.get("type") or "")
         if not any(event_type in events for events in ROUTING_VERBS.values()):
@@ -141,7 +145,7 @@ def _emit_control_event(ctx: ToolContext, evt: Dict[str, Any]) -> str:
         except queue.Full:
             pass
         except Exception:
-            if evt.get("type") == "budget_resume_child":
+            if evt.get("type") in _NO_UNCERTAIN_RESEND:
                 return "unconfirmed"  # the call may have reached the supervisor
             log.warning("Live control event emission failed; falling back to pending_events", exc_info=True)
     with _SCHEDULE_EMIT_LOCK:
@@ -187,7 +191,7 @@ def child_resume_tree(ctx: ToolContext, drive_root: Path, requester: str) -> str
 
 
 def drain_pending_events(ctx: ToolContext, submit: Callable[[dict], None]) -> None:
-    """Warm park drains in order; a possibly sent child choice cannot reach the final drain."""
+    """Warm park drains in order; a possibly sent choice cannot reach the final drain."""
     while ctx.pending_events:
         event = ctx.pending_events[0]
         try:
@@ -195,7 +199,7 @@ def drain_pending_events(ctx: ToolContext, submit: Callable[[dict], None]) -> No
         except queue.Full:
             raise  # proven unsent; keep the buffer as before
         except Exception:
-            if event.get("type") == "budget_resume_child":
+            if event.get("type") in _NO_UNCERTAIN_RESEND:
                 del ctx.pending_events[0]
             raise
         del ctx.pending_events[0]

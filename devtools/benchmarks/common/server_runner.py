@@ -36,8 +36,13 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
 from devtools.benchmarks.common.manifests import ACTIVE_MODEL_SLOT_KEYS, MODEL_SLOT_KEYS, runtime_attestation
-from devtools.benchmarks.common.secrets import isolated_credential_grants  # noqa: F401 (re-export)
+from devtools.benchmarks.common.secrets import (
+    grant_provider_credentials,
+    isolated_credential_grants,  # noqa: F401 (re-export)
+    run_flat_credential_keys,
+)
 from ouroboros.context_mode_compat import normalize_context_mode_compat
+from ouroboros.model_slots import migrate_legacy_slot_keys
 from ouroboros.platform_layer import (
     kill_pid_tree,
     subprocess_new_group_kwargs,
@@ -90,7 +95,7 @@ STALE_INHERITED_ENV_KEYS = (
 # is gated on the run's DECLARED slots below instead of riding an unconditional prefix.
 _ISO_SETTINGS_ALLOW_PREFIX = ("OUROBOROS_MODEL", "OUROBOROS_EFFORT", "LOCAL_MODEL_")
 # NON-credential review/budget/model keys. Provider credentials are deliberately NOT here —
-# see _grant_provider_credentials. Deliberately NOT a `*_API_KEY` pattern either: a custom
+# see grant_provider_credentials. Deliberately NOT a `*_API_KEY` pattern either: a custom
 # skill secret could be named `<x>_API_KEY` and must NOT be copied.
 _ISO_SETTINGS_ALLOW_EXACT = frozenset({
     # The roster carries the delegation actor AND the review pool (its marked rows).
@@ -113,7 +118,8 @@ _ISO_SETTINGS_ALLOW_EXACT = frozenset({
 })
 
 
-# Provider credentials the isolated agent legitimately needs in its env (kept); every other
+# Provider credentials the isolated agent legitimately needs in its env (kept, in the env-first mode
+# only where a route of the run reads them: ``IsolatedServer._env``); every other
 # secret-shaped inherited env var is stripped so untrusted benchmark tasks (which inherit the
 # server env via shell tools) cannot read owner/skill secrets like TELEGRAM_BOT_TOKEN.
 _PROVIDER_ENV_KEYS = frozenset({
@@ -155,6 +161,7 @@ _AUTHORITATIVE_ENV_PREFIXES = (
     "MINIMAX_",
     "DEEPSEEK_",
     "ZAI_",
+    "AIMLAPI_",
     "CLOUDRU_",
     "GIGACHAT_",
     "CLAUDE_",
@@ -196,6 +203,15 @@ def _is_secret_env_key(key: str) -> bool:
     )
 
 
+def _settings_document(path: pathlib.Path) -> dict:
+    """A server's written settings file, ``{}`` when unreadable (its server then boots on the defaults)."""
+    try:
+        loaded = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def build_isolated_settings(
     live_cfg: dict,
     *,
@@ -204,7 +220,8 @@ def build_isolated_settings(
 ) -> dict:
     """Build an isolated benchmark settings.json from live settings: copy the non-credential
     model/effort/budget/review allowlist above, apply the explicit isolated overrides, and
-    then grant ONLY the provider credentials the resulting run's DECLARED model slots need.
+    then narrow the grant from the run's DECLARED model slots and search legs to credentials
+    its routes read. Runnable roster rows can select within that grant, not widen it.
 
     Owner/control secrets (GITHUB_TOKEN, OUROBOROS_NETWORK_PASSWORD, transport/skill secrets,
     owner knobs) were never copied and still are not. What changes here is narrower and was
@@ -217,9 +234,11 @@ def build_isolated_settings(
 
     Credentials travel in whole GROUPS (``PROVIDER_CREDENTIAL_GROUPS``), so a key never
     arrives without the endpoint/auth fields it is useless without (GigaChat
-    CREDENTIALS+PASSWORD+endpoint+scope, Cloud.ru key+base_url). An explicit override always
-    wins over the derived grant. Use ``isolated_credential_grants`` on the RESULT to record
-    what was granted."""
+    CREDENTIALS+PASSWORD+endpoint+scope, Cloud.ru key+base_url), and only to built-in routes
+    whose connection is on: a named connection travels as its own row, beside each built-in connection's saved on/off
+    choice, never the whole saved list (``secrets.grant_provider_credentials``). An explicit override always
+    wins over the derived grant for supported providers; strip-only kinds have no grant.
+    Use ``isolated_credential_grants`` on the RESULT to record what was granted."""
     out: dict = {}
     for key, value in (live_cfg or {}).items():
         ks = str(key)
@@ -229,7 +248,10 @@ def build_isolated_settings(
             continue  # gated below on the declared slots, never copied wholesale
         if ks in _ISO_SETTINGS_ALLOW_EXACT or ks.startswith(_ISO_SETTINGS_ALLOW_PREFIX):
             out[ks] = value
-    out.update(overrides)
+    # Slots as the isolated server reads them (``config.normalize_settings_raw``): a legacy spelling
+    # names its renamed slot unless that slot is set, a blank included; an override keeps precedence.
+    migrate_legacy_slot_keys(out)
+    out.update(migrate_legacy_slot_keys(dict(overrides)))
     # Historical manifest keys are never execution settings for a new run.
     for key in set(MODEL_SLOT_KEYS) - set(ACTIVE_MODEL_SLOT_KEYS):
         out.pop(key, None)
@@ -237,15 +259,8 @@ def build_isolated_settings(
         # A benchmark override is an explicit operator choice, not ambiguous legacy disk state.
         out["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] = "false"
     out = normalize_context_mode_compat(out)
-    for key in provider_credential_plan(
-        out,
-        include_claude_sdk_defaults=include_claude_sdk_defaults,
-    )["planned_keys"]:
-        if key in (overrides or {}):
-            continue
-        value = (live_cfg or {}).get(key)
-        if value not in (None, ""):
-            out[key] = value
+    plan = provider_credential_plan(out, include_claude_sdk_defaults=include_claude_sdk_defaults)
+    grant_provider_credentials(live_cfg or {}, out, plan, overrides)
     return out
 
 
@@ -640,6 +655,12 @@ class IsolatedServer:
                     continue
                 if key in _AUTHORITATIVE_ENV_EXACT or key.startswith(_AUTHORITATIVE_ENV_PREFIXES):
                     env.pop(key, None)
+        else:
+            # Use the written settings plus the launch inputs the runtime accepts; a saved
+            # blank role does not let the inherited environment select another provider.
+            for key in ALL_PROVIDER_CREDENTIAL_KEYS - run_flat_credential_keys(
+                    _settings_document(self.settings_path), env):
+                env.pop(key, None)
         # Then apply the isolated overrides explicitly (these win over anything inherited).
         env.update({
             "OUROBOROS_APP_ROOT": str(self.clone.parent),

@@ -1,6 +1,7 @@
 """A published replica is the same capture at boot, after copyback and after its drive is retired."""
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -15,8 +16,9 @@ from ouroboros.task_reads import TaskReads
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.task_status import execution_owner_record, load_effective_task_result
 from ouroboros.tools.subagent_integration import _locate_child_patch
+from ouroboros.workspace_patch_rules import declared_capture_paths, unapplied_file_rows
 from tests._task_file_http import task_file_client
-from tests._workspace_git import git_repository, publish_capture
+from tests._workspace_git import commit, git_repository, publish_capture
 from tests.test_delegate_sweep_refresh import _kill_env
 
 
@@ -117,6 +119,79 @@ def test_boot_can_finish_an_already_adopted_publication_but_not_replace_its_clai
         assert headless.current_workspace_manifest(root, tid, stored).read_bytes() == (original / "workspace_patch.json").read_bytes()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+def test_ordinary_copyback_pins_the_first_recovery_file(tmp_path, monkeypatch):
+    root, child, work, task, facts = _case(tmp_path, monkeypatch)
+    tid = task["id"]
+    original = b"unapplied\0file"
+    (work / r"saved\file.bin").write_bytes(original)
+    location, _ = publish_capture(child, task)
+    assert location == headless.task_artifacts_dir(child, tid)
+    write_task_result(child, tid, "completed", result="settled replica")
+    [member] = [row for row in load_task_result(child, tid)["artifacts"]
+                if row["kind"] == workspace_file_outputs.UNAPPLIED_FILE_ARTIFACT]
+    Path(member["path"]).write_bytes(b"!" * len(original))  # same length, wrong bytes before the ordinary copy
+    write_task_result(root, tid, "running", **facts, child_drive_root=str(child), artifact_status="pending")
+
+    adopted = headless.adopt_child_drive(root, child, tid)
+    [pending] = [row for row in adopted["child_ref_promotion"]["pending_refs"]
+                 if row.get("path") == member["path"]]
+    assert pending["failure_kind"] == "immutable_identity_mismatch" and pending["sha256"] == member["sha256"]
+    assert not (headless.task_artifacts_dir(root, tid) / member["name"]).exists()
+    retired = settle_child_drive(root, tid, child, live=lambda _: False)
+    assert retired["status"] == "retained" and child.is_dir(), retired
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+@pytest.mark.parametrize("postimage", ["file", "symlink", "deleted"])
+def test_recapture_does_not_rewrite_the_fixed_recovery_manifest(tmp_path, monkeypatch, postimage):
+    from ouroboros import workspace_patch_capture
+
+    root, _, work, task, _ = _case(tmp_path, monkeypatch)
+    literal = work / r"saved\file.bin"
+    original = b"old\0bytes that the tracked blob keeps"
+    literal.write_bytes(original)
+    if postimage != "file":
+        commit(work)
+        monkeypatch.setattr(workspace_patch_capture, "_PATCH_FILE_REFERENCE_BYTES", 24)
+        (work / "report.txt").write_bytes(b"new ordinary output\n")
+        literal.unlink()
+        if postimage == "symlink":
+            literal.symlink_to("report.txt")
+
+    base, first = publish_capture(root, task)
+    assert base == headless.task_artifacts_dir(root, task["id"])
+    [row] = unapplied_file_rows(first)
+    assert row["path"] == literal.name
+    side = row["unapplied_postimage"]
+    assert (side["kind"] if side is not None else "deleted") == postimage
+    members = list(workspace_file_outputs.unapplied_file_artifacts(first))
+    previous = {"workspace_patch.json": (base / "workspace_patch.json").read_bytes()}
+    if postimage == "file":
+        [member] = members
+        previous[member["name"]] = original
+        literal.write_bytes(b"new\0bytes")
+    else:
+        assert members == []  # only the manifest can witness the first result
+        if postimage == "symlink":
+            assert side["link_target"] == "report.txt"
+            literal.unlink()
+        literal.write_bytes(original)  # the new capture no longer has an omission to recover
+
+    current, manifest = publish_capture(root, task)
+    assert current.parent == base / "captures"
+    prefix = current.relative_to(base).as_posix()
+    assert (base / "workspace_patch.json").read_bytes() == previous["workspace_patch.json"]
+    if postimage == "file":
+        [new] = list(workspace_file_outputs.unapplied_file_artifacts(manifest))
+        previous[f"{prefix}/{new['name']}"] = b"new\0bytes"
+    else:
+        assert not list(unapplied_file_rows(manifest))
+    publication, view = _visible(root, task["id"], f"{prefix}/workspace_patch.json", previous, history=base / "workspace_patch.json")
+    assert all(item["name"] not in publication["files"] for item in members)
+    assert declared_capture_paths(view) == ["report.txt"]
+
+
 def test_current_replica_and_prior_history_survive_repeat_and_retirement(tmp_path, monkeypatch):
     root, child, _, task, facts = _case(tmp_path, monkeypatch)
     tid = task["id"]
@@ -163,7 +238,8 @@ def _reopen_fixed_capture(root, child, task, facts, *, resumed=None):
     records = headless.finalize_task_artifacts(root, task)
     base = headless.task_artifacts_dir(root, tid)
     old = {Path(row["path"]).relative_to(base).as_posix(): Path(row["path"]).read_bytes() for row in records
-           if row["kind"] in {"workspace_patch_manifest", "workspace_patch", "workspace_registered_output"}}
+           if row["kind"] in {"workspace_patch_manifest", "workspace_patch", "workspace_registered_output",
+                              workspace_file_outputs.UNAPPLIED_FILE_ARTIFACT}}
     assert "workspace_patch.json" in old
     if resumed is not None:
         # Dispatch writes a fresh handoff before its RUNNING mirror, then the loop reopens the capture.
@@ -470,11 +546,18 @@ def test_a_page_reads_capture_rows_back_once_and_only_for_ended_replicas(tmp_pat
 
 
 @pytest.mark.parametrize("layout", ["git", "git-alias", "direct", "direct-immutable", "direct-immutable-missing",
-                                    "damaged-git", "earlier-attempt"])
+                                    "damaged-git", "earlier-attempt", "git-recovery", "damaged-git-recovery"])
 def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_path, monkeypatch, layout):
     direct = layout.startswith("direct")
     immutable = layout.startswith("direct-immutable")
+    recovery = layout.endswith("-recovery")
+    if recovery and os.name == "nt":
+        pytest.skip("literal backslash is a POSIX filename")
+    damaged = layout.startswith("damaged-git")
     root, child, work, task, facts = _case(tmp_path, monkeypatch, direct=direct)
+    literal = work / r"saved\file.bin"
+    if recovery:
+        literal.write_bytes(b"earlier\0recovery")
     alias = _link(root.with_name("caller-data"), root) if layout == "git-alias" else None
     tid = task["id"]
     task["execution_owner"] = facts["execution_owner"] = execution_owner_record(root, task, "pooled")
@@ -488,6 +571,8 @@ def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_pa
     assert "capture_started" not in handoff
     earlier_attempt = layout == "earlier-attempt"
     (work / "report.txt").write_bytes(b"earlier attempt only\n" if earlier_attempt else b"current attempt only\n")
+    if recovery:
+        literal.write_bytes(b"current\0recovery")
     ordinary = None
     if direct:
         registered = copy_file_to_task_artifacts(SimpleNamespace(drive_root=child, task_id=tid), work / "report.txt",
@@ -501,6 +586,11 @@ def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_pa
     dependency = (Path(manifest["registered_outputs"][0]["path"]).relative_to(original).as_posix()
                   if direct else "workspace.patch")
     raw = {rel: (original / rel).read_bytes() for rel in ("workspace_patch.json", dependency)}
+    if recovery:
+        [member] = list(workspace_file_outputs.unapplied_file_artifacts(manifest))
+        dependency = member["name"]  # damage/retirement now challenge the recovery bytes, not the patch
+        assert dependency not in old and (original / dependency).read_bytes() == b"current\0recovery"
+        raw[dependency] = b"current\0recovery"
     assert raw["workspace_patch.json"] != old["workspace_patch.json"]
     (work / "report.txt").write_bytes(b"a later edit to the shared folder\n")
     monkeypatch.setattr(headless, "write_workspace_patch_artifacts", lambda *a, **kw: pytest.fail("recaptured workspace"))
@@ -512,12 +602,12 @@ def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_pa
     shown, whole, _ = _shown(root, tid)
     assert shown["status"] == whole["status"] == "running"
     assert "artifacts" not in shown
-    if layout == "damaged-git":
+    if damaged:
         (original / dependency).write_bytes(b"!" * len(raw[dependency]))
     report = recover_terminal_task_files(root, set())
     stored = load_task_result(root, tid)
     assert stored["task_attempt"] == 2 and stored["execution_owner"] == resumed["execution_owner"]
-    if layout == "damaged-git" or earlier_attempt:
+    if damaged or earlier_attempt:
         assert report["unresolved"] == [tid] and not report["recovered"], report
         assert stored["artifact_status"] == "pending" and stored["status"] == "running"
         assert not any(row["kind"] == "workspace_patch_manifest" for row in stored["artifacts"])
@@ -535,6 +625,8 @@ def test_boot_keeps_an_overlapping_replica_together_at_a_separate_address(tmp_pa
     expected = {**old, **{f"{prefix}/{rel}": data for rel, data in raw.items()}}
     publication, view = _visible(root, tid, f"{prefix}/workspace_patch.json", expected)
     assert set(publication["files"]) == {f"{prefix}/{rel}" for rel in raw}
+    if recovery:
+        assert declared_capture_paths(view) == ["report.txt"] and not view["verified_file_rows"]
     if direct:
         assert view["apply_state"] == "already_applied"
         assert list(view["verified_registered_paths"].values()) == [str(pointer.parent / dependency)]

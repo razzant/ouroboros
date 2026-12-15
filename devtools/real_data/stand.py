@@ -42,6 +42,7 @@ if str(REPO_ROOT) not in sys.path:
 from devtools.benchmarks.common.server_runner import IsolatedServer, _api, supervisor_state_is_ready  # noqa: E402
 from devtools.real_data import sandbox, snapshot  # noqa: E402
 from ouroboros.platform_layer import subprocess_new_group_kwargs  # noqa: E402
+from ouroboros.provider_models import ROUTE_CREDENTIAL_SETTING_KEYS  # noqa: E402
 
 PROBE_DIR = pathlib.Path(__file__).resolve().parent / "probe"
 MARKER_RE = re.compile(r"STAND-[A-Za-z0-9]+-T\d+-[0-9a-f]{6}")
@@ -92,6 +93,10 @@ class SandboxedServer(IsolatedServer):
 
     def _env(self) -> dict:
         env = super()._env()
+        # The stand is keyless: its settings file holds the stub's own fields, so no provider key, endpoint
+        # or connection row of the operator's shell reaches it (a search leg would spend an inherited key).
+        for key in ROUTE_CREDENTIAL_SETTING_KEYS:
+            env.pop(key, None)
         (self.arm_root / "tmp").mkdir(exist_ok=True)
         (self.arm_root / "probe").mkdir(exist_ok=True)
         env.update({"TMPDIR": str(self.arm_root / "tmp"), "PYTHONPATH": str(PROBE_DIR),
@@ -422,14 +427,14 @@ def _free_gib(path: pathlib.Path) -> float:
 
 
 def run_snapshot(args) -> Dict[str, Any]:
-    from ouroboros.provider_models import ACTIVE_MODEL_SETTING_KEYS, ALL_PROVIDER_CREDENTIAL_KEYS, LEGACY_MODEL_SETTING_KEYS
+    from ouroboros.provider_models import ACTIVE_MODEL_SETTING_KEYS, LEGACY_MODEL_SETTING_KEYS
     from tests.system_e2e.harness import MOCK_SLUG
 
     stand = pathlib.Path(args.out).resolve()
     stand.mkdir(parents=True, exist_ok=True)
     return snapshot.make_snapshot(pathlib.Path(args.live), stand / "base",
                                   model_keys=(*ACTIVE_MODEL_SETTING_KEYS, *LEGACY_MODEL_SETTING_KEYS),
-                                  credential_keys=ALL_PROVIDER_CREDENTIAL_KEYS, stub_slug=MOCK_SLUG)
+                                  credential_keys=ROUTE_CREDENTIAL_SETTING_KEYS, stub_slug=MOCK_SLUG)
 
 
 def main(argv=None) -> int:

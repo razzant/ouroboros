@@ -21,69 +21,16 @@ from ouroboros.store_import import ensure_current_store
 from ouroboros.task_results import task_result_path
 from ouroboros.usage_ledger import LEDGER_REL
 from ouroboros.utils import atomic_write_json
+from tests._legacy_store_fixture import result
 from tests._store_shared import release_store_handles
-from tests._usage_store_testing import seed
-from tests.test_store_import import drives_of, fixture_root, load, meta, result, rows, snapshot
+from tests._store_switch_fixtures import Owner, REPO, git, switch_root as _switch_root, target_repo as _target_repo
+from tests.test_store_import import drives_of, load, meta, rows, snapshot
 
-REPO = pathlib.Path(__file__).resolve().parents[1]
-
-
-def git(repo: pathlib.Path, *args: str) -> str:
-    env = {**os.environ, "LC_ALL": "C", "LANG": "C", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
-           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
-    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True, env=env).stdout.strip()
-
-
-@pytest.fixture
-def target_repo(tmp_path):
-    """``old``: a tree without the store modules (a pin file included); ``new``: with them, its dialogue
-    store naming the thread format it reads (``dialogue_store.THREAD_FORMAT``)."""
-    from ouroboros.dialogue_store import THREAD_FORMAT
-
-    repo = tmp_path / "repo"
-    (repo / "ouroboros").mkdir(parents=True)
-    git(repo, "init", "-q")
-    shutil.copy(REPO / "ouroboros" / "claudexor_runtime_pin.json", repo / "ouroboros" / "claudexor_runtime_pin.json")
-    (repo / "ouroboros" / "task_results.py").write_text("# old\n", encoding="utf-8")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "old")
-    old = git(repo, "rev-parse", "HEAD")
-    for name in ("store.py", "usage_store.py", "dialogue_store.py"):
-        (repo / "ouroboros" / name).write_text("# new\n", encoding="utf-8")
-    (repo / "ouroboros" / "dialogue_store.py").write_text(f"THREAD_FORMAT = {THREAD_FORMAT!r}\n", encoding="utf-8")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "new")
-    return repo, old, git(repo, "rev-parse", "HEAD")
-
-
-@pytest.fixture
-def switch_root(tmp_path, monkeypatch):
-    """A root with a published facts store (child drive included) and a money store
-    imported from a two-attempt journal kept in place."""
-    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path / "data"))
-    root = fixture_root(tmp_path)
-    ensure_current_store(root)
-    seed(root, 2)
-    usage_store.migrate_from_journal(root)
-    yield root
-    usage_store.forget(root)
+switch_root, target_repo = _switch_root, _target_repo
 
 
 def intent(root: pathlib.Path, target_sha: str, door: str = "ui_rollback") -> dict:
     return store_switch.record_switch_intent(root, target_sha=target_sha, target_ref="v7.6.0", reason="test", door=door)
-
-
-class Owner:
-    """A switching owner that does what the real ones do to the checkout: HEAD lands on the target."""
-
-    def __init__(self, repo, ok=True):
-        self.repo, self.calls, self.ok = repo, [], ok
-
-    def __call__(self, intent):
-        self.calls.append(intent)
-        if self.ok:
-            git(self.repo, "checkout", "-q", "--detach", intent["target_sha"])
-        return self.ok, f"switched to {intent['target_sha'][:8]}"
 
 
 def state(root: pathlib.Path) -> dict:

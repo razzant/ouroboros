@@ -193,6 +193,14 @@ async def _fetch_openai_compatible_model_catalog(
         model_id = str(item.get("id", "") or "").strip()
         if not model_id:
             continue
+        # AI/ML API lists every surface in one /models, each row typed. Checked 2026-12-12 (public GET, no key; both
+        # /v1/models and /v1/models?include=all): 1504 rows, all typed, 357 ``openai/chat-completions``, among them
+        # the default ids. Re-check with those two reads. The chat lane sends to /chat/completions, so the picker
+        # recommends only rows typed for it, judged per row (a same-id row of another type changes nothing). A row
+        # with no ``type`` proves nothing either way: it is left out of the picker, not called non-chat, and its
+        # exact id typed by hand still goes wherever that surface accepts it.
+        if provider_id == "aimlapi" and item.get("type") != "openai/chat-completions":
+            continue
         models.append(
             _build_model_catalog_entry(
                 provider_id,
@@ -294,7 +302,7 @@ async def _fetch_gigachat_model_catalog(
 
 # The catalog label of each kind's built-in items (OpenRouter items carry their vendor).
 _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSeek", "zai": "Z.ai (GLM)",
-                   "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
+                   "aimlapi": "AI/ML API", "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
 async def _no_listed_models(_client) -> list[dict]:

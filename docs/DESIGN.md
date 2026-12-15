@@ -3170,13 +3170,11 @@ is a reading, a missing one leaves the total unknown, and shared space is said t
 use. In results, label the size of the files moved or, if none moved, the proposed file
 size. Omit it when the record cannot tell which. **Kept** names concrete causes, each item accessible on request.
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
-plan offers Check again. Results put problems first and keep every item reachable.
-**Folders** lists every measured place in two columns (one on phones), each opening
-to its reason, removers and parts; a place nothing removes, such as model calls, names
-no remover. Not learned is said as such, never as done; unfinished work says it is in
-progress. Free disk space is
-secondary, with its own reading date: a count never promises free space. An
-environment goes whole.
+plan offers Check again. Say what is unknown, underway or done. After Stop, show
+unconfirmed exit beside observed removals. Results lead with problems; every item is reachable.
+**Folders**: two columns (one on phones). Each measured place opens to its
+reason, removers if any and parts. Model calls have no remover. Free disk space is
+secondary, dated separately: a count never promises free space. An environment goes whole.
 `Folders of deleted projects`: a read-only fold under the groups, no key, share,
 headline or action. Folders sit under their place or outside the total; one row
 per shared folder, nested folders join their parent. Keep five answers: not counted
@@ -3262,7 +3260,7 @@ Models and Agents edit assignments; connections widen choices. Wizard proposals 
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
 figure, except under Vision, whose calls send images; there, as under any API role without a price it pays, the
-line says `Price unknown`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
+line says `Price unknown`, and an AI/ML API role with its key, listed or not, on any tier and after a catalog's read note, `Counted when AI/ML API reports a price`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
 tokens · 1M window`): the one its route is sized with, else the catalog's, else none. Under a local route a line of its own says, dated, what its server showed of its chat template (the ordinary request refused and rebuilt; a template without tools, as its server states it, as Ouroboros measured it or by a tool call and its result refused: conversation only) and the one step that removes it on that kind of server (`route_notes`; no model names). In setup the catalog is the draft's own (a key typed
 there lists and prices its models before any save); its limits step says Dashboard › Costs' one line:
 `Not counted: …`, then `Partly counted: …` with each group's condition. Nothing forecasts a call's tokens or cost. The account is a property of that role: Auto

@@ -22,6 +22,7 @@ from ouroboros.delegate_output import delegated_output_source_projection
 from ouroboros.task_finalization import prepare_terminal_send_event, terminal_host_notice_text
 from ouroboros.task_results import load_task_result, write_task_result
 from supervisor import owner_stop
+from tests._wrap_up_fixtures import _capture, _client, _download, _wrap_up
 from tests.test_delegate_body_collection import started
 from tests.test_delegate_body_collection import terminal as detail
 
@@ -35,18 +36,8 @@ RAW_CODES = ("ready_with_changes", "not_recorded", "observation_only", "retained
 DOOR = "Download “Work saved at Wrap up” from this task's Files for the full list and every saved text."
 
 
-def _capture(root, task_id, stop=()):
-    owner_stop._child_result_projection(SimpleNamespace(DRIVE_ROOT=root), task_id, stop=stop)
-    return (load_task_result(root, task_id) or {}).get("delegate_terminal_reconciliation") or {}
-
-
 def _child(root, tid="kid", **kwargs):
     write_task_result(root, tid, "cancelled", root_task_id="parent1", parent_task_id="parent1", **kwargs)
-
-
-def _wrap_up(root, task_id="parent1"):
-    intent = request_cancel(root, task_id, scope=SCOPE_CASCADE, requested_stop_policy=STOP_POLICY_FINALIZE)
-    return intent, (task_id, intent["request_id"])
 
 
 def _collect(root, monkeypatch, *, tid="kid", rid="run-one", state="cancelled", money=False, text="saved child answer"):
@@ -81,31 +72,6 @@ def _retained_long(root, *, tid="kid", rid="run-long", whole="The long answer be
         "full_content": True, "sha256": artifact["sha256"],
         "terminal_sha": current.run(root, rid).terminal_source["sha256"]})
     return current.run(root, rid)
-
-
-def _client(root):
-    """The real detail and file routes the Files row uses (``tests/test_task_file_serving._client``)."""
-    from starlette.applications import Starlette
-    from starlette.routing import Route
-    from starlette.testclient import TestClient
-
-    from ouroboros.gateway.tasks import api_task_artifact, api_task_get
-
-    (root / "state").mkdir(parents=True, exist_ok=True)
-    (root / "state" / "queue_snapshot.json").write_text('{"pending": [], "running": []}', encoding="utf-8")
-    app = Starlette(routes=[
-        Route("/api/tasks/{task_id}", endpoint=api_task_get, methods=["GET"]),
-        Route("/api/tasks/{task_id}/artifacts/{name}", endpoint=api_task_artifact, methods=["GET", "HEAD"]),
-    ])
-    app.state.drive_root = root
-    return TestClient(app)
-
-
-def _download(client, task_id="parent1", **kwargs):
-    """The owner's door: the task detail's ``wrap_up_document``, addressed as ``taskWrapUpDocumentUrl`` builds it."""
-    saved = client.get(f"/api/tasks/{task_id}").json()["wrap_up_document"]
-    return saved, client.get(f"/api/tasks/{task_id}/artifacts/{saved['name']}",
-                             params={"wrap_up": saved["request_id"]}, **kwargs)
 
 
 def _document(root, task_id="parent1"):
@@ -806,12 +772,15 @@ def test_literal_published_reader_survives_child_drive_retention(tmp_path, monke
     headless.copy_child_task_result(parent, {"id": "kid", "drive_root": str(child)})
     promoted = headless.retry_child_task_refs(parent, child, "kid")
     assert promoted["child_ref_promotion"]["status"] == "complete"
+    held = task_custody.settle_child_drive(parent, "kid", child, live=lambda _: False)
+    assert held["reason"] == "related_work_unreadable" and child.is_dir(), held
+    write_task_result(parent, "parent1", "completed")
     assert task_custody.settle_child_drive(parent, "kid", child, live=lambda _: False)["status"] == "removed"
+    assert not child.exists()
     drive = tmp_path / "reader"
     drive.mkdir()
     ctx = ToolContext(repo_dir=tmp_path, drive_root=drive, task_id="parent1")
     ctx.budget_drive_root = parent
-    write_task_result(parent, "parent1", "running")
     _capture(parent, "parent1")
     for source in literal:
         metadata = call(ctx, source["tool"], **source["arguments"])

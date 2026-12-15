@@ -238,10 +238,9 @@ def test_exact_child_disposition_releases_despite_parent_run_custody(tmp_path):
 
 
 @pytest.mark.parametrize("release", ["integrated", "explicit_cancel", "lead_over"])
-def test_an_unaccepted_cancelled_childs_drive_settles_while_the_trash_keeps_its_scratch(tmp_path, release):
-    """A child cancelled without its parent's word is not accepted. Its drive settles (its own bytes are custodied),
-    which never deletes the scratch: the trash pass keeps it in its own entry until the parent's exact-result
-    decision, its explicit cancel or its proven end."""
+def test_an_unaccepted_cancelled_childs_drive_outlives_early_session_scratch_release(tmp_path, release):
+    """Keep both under a live parent; the scratch's exact decision or cancel
+    can release it earlier than the ordinary drive, which needs the work's end."""
     from types import SimpleNamespace
 
     from ouroboros import artifacts
@@ -264,11 +263,8 @@ def test_an_unaccepted_cancelled_childs_drive_settles_while_the_trash_keeps_its_
     write_task_result(data, CHILD, "cancelled", result="Cancelled.", child_drive_root=str(drive),
                       parent_task_id=LEAD, root_task_id=LEAD, delegation_role="subagent")
     assert _classes(release_finished_scratch(data, OVER)) == [PENDING]
-    assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["status"] == "removed"
-    report = task_custody.remove_custody_trash(data)
-    assert (report["removed"], _classes(report)) == (1, [PENDING]) and (scratch / "snapshot.sqlite").is_file()
-    [entry] = (data / "state" / "custody_trash").iterdir()
-    assert entry.name.startswith(f"{CHILD}+scratch-")
+    assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["reason"] == "related_work_active"
+    assert pathlib.Path(capture["path"]).is_file() and (scratch / "snapshot.sqlite").is_file()
     if release == "integrated":
         _decide(data, "integrated")
     elif release == "explicit_cancel":
@@ -276,7 +272,13 @@ def test_an_unaccepted_cancelled_childs_drive_settles_while_the_trash_keeps_its_
     else:
         write_task_result(data, LEAD, "completed")
         _queue(data)
+    assert release_finished_scratch(data, OVER)["released"]
     assert task_custody.remove_custody_trash(data)["removed"] == 1 and not scratch.exists()
+    if release != "lead_over":
+        assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["reason"] == "related_work_active"
+        write_task_result(data, LEAD, "completed")
+    assert task_custody.settle_child_drive(data, CHILD, drive, live=OVER)["status"] == "removed"
+    assert (data / "task_results" / "artifacts" / CHILD / capture["name"]).is_file()
 
 
 @pytest.mark.parametrize("child", [CHILD, "data"])

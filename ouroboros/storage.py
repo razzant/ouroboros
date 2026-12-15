@@ -354,7 +354,8 @@ class _Walk:
                  own: str = "", *, seen: Optional[Set[Tuple[int, int]]] = None, until: Optional[float] = None,
                  marks: Optional[Dict[Tuple[int, int], FolderMark]] = None, place: Optional[str] = None,
                  progress: Optional[Callable[[str, int, int], None]] = None, sources: Optional[List[int]] = None,
-                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 checkpoint: Optional[Callable[[], None]] = None) -> None:
         self.skip = skip or {}
         self.reserved = reserved or {}
         self.own = own
@@ -367,10 +368,13 @@ class _Walk:
         self.until = until
         self.spent = False
         self._progress = progress
+        self._checkpoint = checkpoint
         self._clock, self._sleep = clock, sleep
         self._reported = clock()
 
     def paced(self) -> None:
+        if self._checkpoint is not None:
+            self._checkpoint()
         self.stats += 1
         if self.stats % _PACE_EVERY == 0:
             self._sleep(0.001)
@@ -706,17 +710,19 @@ def _same_device(path: str, device: Optional[int]) -> bool:
 
 def size_paths(paths: List[str], *, progress: Optional[Callable[[Dict[str, Any]], None]] = None,
                each: Optional[Callable[[Dict[str, Any]], None]] = None,
-               clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> List[Dict[str, Any]]:
+               clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+               checkpoint: Optional[Callable[[], None]] = None) -> List[Dict[str, Any]]:
     """Size each directory in PATHS on its own (a link counted once inside one folder, never
     across folders, so an item's size is what that folder occupies). EACH receives every result
-    as it is known; PROGRESS a ``{done, total, bytes}`` dict at most every 250 ms."""
+    as it is known; PROGRESS a ``{done, total, bytes}`` dict at most every 250 ms. CHECKPOINT runs
+    before each root open or entry stat, independently of progress."""
     sizes: List[Dict[str, Any]] = []
     total_bytes = 0
     for index, path in enumerate(paths):
         def send(_current: str, counted: int, _files: int, index=index) -> None:
             if progress is not None:
                 progress({"done": index, "total": len(paths), "bytes": total_bytes + counted})
-        walk = _Walk(progress=send, clock=clock, sleep=sleep)
+        walk = _Walk(progress=send, clock=clock, sleep=sleep, checkpoint=checkpoint)
         counted = _walk_roots([(os.path.realpath(path), ())], walk)
         row = {"path": path, "bytes": counted["bytes"], "files": counted["files"], "unreadable": counted["unreadable"]}
         total_bytes += counted["bytes"] or 0

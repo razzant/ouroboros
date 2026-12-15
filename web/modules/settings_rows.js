@@ -497,6 +497,7 @@ export const HAND_WRITTEN = [
     { id: 'accounts:key:minimax', keys: ['MINIMAX_API_KEY', 'MINIMAX_REGION'], page: 'accounts/key/minimax', name: 'MiniMax key', aliases: ['MiniMax', 'More providers'] },
     { id: 'accounts:key:deepseek', keys: ['DEEPSEEK_API_KEY'], page: 'accounts/key/deepseek', name: 'DeepSeek key', aliases: ['DeepSeek', 'More providers'] },
     { id: 'accounts:key:zai', keys: ['ZAI_API_KEY', 'ZAI_PLAN'], page: 'accounts/key/zai', name: 'Z.ai key', aliases: ['Z.ai (GLM)', 'GLM', 'More providers'] },
+    { id: 'accounts:key:aimlapi', keys: ['AIMLAPI_API_KEY'], page: 'accounts/key/aimlapi', name: 'AI/ML API key', aliases: ['AI/ML API', 'AIMLAPI', 'More providers'] },
     { id: 'accounts:key:gigachat', keys: ['GIGACHAT_CREDENTIALS', 'GIGACHAT_SCOPE', 'GIGACHAT_USER', 'GIGACHAT_PASSWORD', 'GIGACHAT_BASE_URL', 'GIGACHAT_VERIFY_SSL_CERTS'],
         page: 'accounts/key/gigachat', name: 'GigaChat key', aliases: ['GigaChat', 'More providers'] },
     // Claudexor engines (settings_computers.js): each saved server engine is a head opening its page
