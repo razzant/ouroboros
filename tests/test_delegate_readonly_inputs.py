@@ -35,6 +35,99 @@ def test_admitted_placed_source_handle_carries_digest_to_copy(tmp_path, monkeypa
     assert receipt["sha256"] == ref["sha256"] and pathlib.Path(receipt["local"]).read_bytes() == data
 
 
+@pytest.mark.parametrize("identity_failure", [False, True], ids=["occupied-address", "artifact-identity"])
+def test_selected_input_refusal_survives_cleanup_error(tmp_path, monkeypatch, caplog, identity_failure):
+    from ouroboros import artifacts, delegate_readonly_inputs as inputs, work_domain
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / "copies"
+    if identity_failure:
+        monkeypatch.setattr(work_domain, "is_work", lambda path: path == str(source))
+        monkeypatch.setattr(work_domain, "measure", artifacts.stream_artifact_file)
+        row["_expected"] = {"size": source.stat().st_size + 1}
+    else:
+        [first] = inputs.copy_selection([row], root)
+        occupant = pathlib.Path(first["local"])
+        occupant.write_bytes(b"unrelated bytes")
+
+    cleanup_error = PermissionError("selected staging file cannot be removed")
+    unlink = pathlib.Path.unlink
+
+    def fail_owned_unlink(path, *args, **kwargs):
+        if path.parent == root / inputs.SELECTED_DIR and path.name.startswith(f".{source.name}.tmp."):
+            raise cleanup_error
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_owned_unlink)
+    with pytest.raises(inputs.InputSelectionError) as refused:
+        inputs.copy_selection([row, row], root)
+    error = refused.value
+    assert error.code == "input_files_unavailable"
+    failed, later = error.results
+    assert failed["source"] == str(source) and later["status"] == "not_attempted"
+    assert failed["detail"] == str(error.__cause__)
+    if identity_failure:
+        assert isinstance(error.__cause__, artifacts.ArtifactIdentityError)
+        assert failed["status"] == "changed"
+    else:
+        assert failed["status"] == "copy_failed" and "already holds other bytes" in failed["detail"]
+        assert occupant.read_bytes() == b"unrelated bytes"
+    [warning] = [record for record in caplog.records if record.name == inputs.__name__]
+    assert warning.exc_info[1] is cleanup_error
+    assert str(root / inputs.SELECTED_DIR) in warning.getMessage()
+
+
+def test_selected_input_cleanup_only_error_surfaces_inside_callers_exception_handler(tmp_path, monkeypatch):
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / "copies"
+    [first] = inputs.copy_selection([row], root)
+    cleanup_error = OSError("redundant staging file cannot be removed")
+    unlink = pathlib.Path.unlink
+
+    def fail_redundant_unlink(path, *args, **kwargs):
+        if path.parent == root / inputs.SELECTED_DIR and path.name.startswith(f".{source.name}.tmp."):
+            raise cleanup_error
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", fail_redundant_unlink)
+    try:
+        raise ValueError("unrelated caller error")
+    except ValueError:
+        with pytest.raises(OSError) as caught:
+            inputs.copy_selection([row], root)
+    assert caught.value is cleanup_error
+    assert pathlib.Path(first["local"]).read_bytes() == source.read_bytes()
+
+
+def test_selected_input_refusal_preserves_replacement_at_staging_name(tmp_path, monkeypatch):
+    from ouroboros import delegate_readonly_inputs as inputs
+
+    source = tmp_path / "brief.txt"
+    source.write_bytes(b"selected bytes")
+    row = {"root": "active_workspace", "path": source.name, "source": str(source)}
+    root = tmp_path / "copies"
+    selected = root / inputs.SELECTED_DIR
+
+    def refuse(_reader, _path):
+        [staging] = selected.iterdir()
+        staging.rename(tmp_path / "moved-original")
+        staging.write_bytes(b"another writer's file")
+        raise PermissionError("receiver cannot read selected address")
+
+    monkeypatch.setattr(inputs, "_admit_copy_address", refuse)
+    with pytest.raises(inputs.InputSelectionError) as refused:
+        inputs.copy_selection([row], root, receiving=object())
+    assert refused.value.results[0]["status"] == "denied"
+    [staging] = selected.iterdir()
+    assert staging.read_bytes() == b"another writer's file"
+
+
 @pytest.mark.parametrize("flag", [
     pytest.param(0, id="stream-without-copystat"),
     pytest.param(stat.UF_IMMUTABLE, id="macos-immutable",

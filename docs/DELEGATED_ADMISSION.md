@@ -475,7 +475,9 @@ The selecting task's artifact store retains verified bytes under
 with an `inputs.json` source map. Ordinary local selections and their restaged copies use the verified
 copier with the source's permission bits and fresh timestamps. Immutable or append-only sources stream
 without passing on flags that would block renaming or removal. A failed retention attempt removes its
-incomplete folder when it can still verify ownership.
+incomplete folder when it can still verify ownership. During copying, an error removing an owned
+staging file is logged if a copy refusal is already in flight, preserving its per-entry results.
+A cleanup error on its own fails preparation.
 A schedule receipt gives the caller its absolute
 `read_file` address, subject to ordinary read policy. A colliding occupied address refuses. Long paths
 can still fail on Windows. Source handles survive drive retirement, stay out of
