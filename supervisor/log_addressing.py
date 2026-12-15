@@ -10,6 +10,7 @@ import logging
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
+from supervisor.event_observation import carried_activity, retained_activity_put
 
 log = logging.getLogger(__name__)
 
@@ -280,6 +281,7 @@ class TurnEventQueue:
         self._chat_id = None if chat_id is None else int(chat_id)
         self._initiator = str(initiator or "")
         self._lineage = task_lineage(lineage)
+        self._program_turn = bool((lineage or {}).get("admission_author"))
         self._direct_chat = bool(direct_chat)
         self._telemetry_only = bool(telemetry_only)
         # Fired once, on the first frame this proxy stamps as WORK (below):
@@ -338,6 +340,8 @@ class TurnEventQueue:
             if isinstance(resolution, dict):
                 self._lineage.update(task_lineage(resolution))
             return item
+        if self._program_turn and kind == "send_message" and data.get("is_progress") is True:
+            data["local_only"] = True  # immutable host admission; the turn may end before this row is served
         if self._telemetry_only and kind not in _TELEMETRY_KINDS:
             return item
         self.stamp_payload(data)
@@ -371,7 +375,15 @@ class TurnEventQueue:
         return item
 
     def put(self, item: Any, *args: Any, **kwargs: Any) -> Any:
-        return self._inner.put(self.stamp(item), *args, **kwargs)
+        item = self.stamp(item)
+        offer = retained_activity_put.get()
+        if offer is not None and (claim := carried_activity(item)) and claim[0] == offer.run:
+            put_retained = getattr(self._inner, "put_retained_activity", None)
+            if callable(put_retained):
+                offer.result = False  # an uncertain manager reply is not an acceptance receipt
+                offer.result = put_retained(item)
+                return None
+        return self._inner.put(item, *args, **kwargs)
 
     def put_nowait(self, item: Any) -> Any:
         return self._inner.put_nowait(self.stamp(item))
@@ -382,6 +394,10 @@ class TurnEventQueue:
 
     def put_unless_outstanding(self, item: Any) -> bool:
         return self._inner.put_unless_outstanding(self.stamp(item))
+
+    def delivered_activity(self, task_id: str, run_id: str) -> Optional[list]:
+        from supervisor.event_observation import delivered_activity
+        return delivered_activity(self._inner, task_id, run_id)
 
 
 # This process's task endpoints by task id, for the rows the worker's log sink

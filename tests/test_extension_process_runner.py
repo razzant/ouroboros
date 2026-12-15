@@ -730,9 +730,8 @@ def test_child_deadline_keeps_its_timeout_before_any_result_handoff(tmp_path, mo
     from ouroboros import extension_process_runner as runner
 
     proc = SimpleNamespace(poll=lambda: None, stdout=BytesIO(), stderr=BytesIO())
-    child = SimpleNamespace(proc=proc, result_path=tmp_path / "absent.json", started_ts=1.0)
+    child = SimpleNamespace(proc=proc, result_path=tmp_path / "absent.json", started_ts=1.0, stop=lambda: False)
     monkeypatch.setattr(runner, "_child_process", lambda *args, **kw: nullcontext(child))
-    monkeypatch.setattr(runner, "_kill_process_group", lambda process: None)
     monkeypatch.setattr(runner, "_publish_child_facts", lambda *args, **kw: None)
     clock = iter([1.0, 2.0])
     monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: next(clock)))

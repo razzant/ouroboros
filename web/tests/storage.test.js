@@ -135,6 +135,9 @@ test('the live region carries one sentence per phase, never the progress figures
     assert.equal(stopped({ removed: 1, deleting: 2 }), 'Not counted yet. Removal stopped; some items are still being deleted. 4 were not started and stay as they were.');
     assert.equal(stopped({ removed: 2, deleting: 1 }), stopped({ removed: 1, deleting: 2 }), 'a deletion that ends changes nothing heard until the last');
     assert.equal(stopped({ removed: 3, deleting: 0 }), 'Not counted yet. Removed 3 items, then stopped. 4 were not started and stay as they were.');
+    const unconfirmed = { ...free, state: 'stopped', plan: 'p', stop: { operation: 'o', phase: 'running', state: 'exit_unconfirmed' }, run: { stopped: true, removed: 3, not_started: 4, kept: [] } };
+    assert.equal(announceSentence(response({ free: unconfirmed }), { now: NOW, tray }),
+        'Not counted yet. A cleanup command may still be running after Stop. Check what was removed before trying again. Removed 3 items before Stop. 4 were not started and stay as they were.', 'the run\'s unconfirmed exit is heard once, never "Nothing was removed"');
     const ready = { ...free, state: 'ready', plan: 'p', pool: { count: 9, bytes: 1, bytes_complete: true, kinds: {}, excluded: [] } };
     assert.equal(announceSentence(response({ free: ready }), { now: NOW, tray }), 'Not counted yet. 9 items ready to remove.');
     const failedRun = { ...free, state: 'failed', plan: 'p', run: { removed: 2, failed: 1, error: 'OSError', kept: [] } };

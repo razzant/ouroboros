@@ -463,11 +463,12 @@ def settled_frame(ask_id: str, participants: Sequence[Mapping[str, Any]], object
     unread = sum(1 for p in participants if p.get("status") == "unparseable")
     failed = sum(1 for p in participants if p.get("status") == "failed")
     unsent = sum(1 for p in participants if p.get("status") == "not_dispatched")
-    unresolved = [str(p.get("seat_id") or "?") for p in participants if p.get("status") == "pending" and p.get("unresolved")]
+    unresolved = [sid for sid, p in recorded.items() if p.get("status") == "pending" and p.get("unresolved")]
+    unresolved += [sid for sid, state in (custody or {}).items() if state == RELEASED_UNRESOLVED and sid not in unresolved
+                   and (sid not in recorded or recorded[sid].get("status") == "pending")]
     held = [sid for sid, state in (custody or {}).items() if state and state != RELEASED_UNRESOLVED
             and (sid not in recorded or (recorded[sid].get("status") == "pending" and not recorded[sid].get("unresolved")))]
-    waiting = [str(p.get("seat_id") or "?") for p in participants
-               if p.get("status") == "pending" and not p.get("unresolved") and str(p.get("seat_id") or "?") not in held]
+    waiting = [sid for sid, p in recorded.items() if p.get("status") == "pending" and sid not in unresolved and sid not in held]
     advisers = [sid for sid in waiting if not recorded[sid].get("owner_marked")]
     waiting = [sid for sid in waiting if recorded[sid].get("owner_marked")]
     own = [o for o in objections if o.get("ask_id") == ask_id]

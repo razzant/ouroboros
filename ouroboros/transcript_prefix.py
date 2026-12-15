@@ -252,7 +252,7 @@ def same_tools(recorded: Any, schemas: Any) -> bool:
 # (``openai_chat_dispatch.sanitize_function_tools``), and Claudexor (``llm_claudexor._wire_ordered_tools``). As handed:
 # GigaChat's ``functions`` (``LLMClient._gigachat_functions``) and the local lane (``llm_local``).
 NAME_ORDER_SENDERS = frozenset({"anthropic", "claudexor", "cloudru", "deepseek", "minimax", "openai",
-                                "openai-compatible", "openrouter", "zai"})
+                                "openai-compatible", "openrouter", "zai", "aimlapi"})
 HANDED_ORDER_SENDERS = frozenset({"gigachat", "local"})
 
 

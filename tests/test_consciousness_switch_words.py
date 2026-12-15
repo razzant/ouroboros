@@ -438,7 +438,7 @@ def test_state_publication_refreshes_the_local_stop_without_a_saved_write(tmp_pa
     snap.update(st={"bg_consciousness_enabled": True}, runtime_identity=("", ""), limit=0,
                 accounting_available=False, accounting={})
 
-    def produce(_direct, _checkout, _authors):
+    def produce(_direct, _checkout, _authors, _folder_waits):
         view = V.describe_consciousness_state({"enabled": not held, "stop_held_here": held}, True)
         return {"fields": P.produced_fields({**snap, "bg_state": view}), "task_bindings": {}}
 

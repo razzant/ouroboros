@@ -547,7 +547,10 @@ Received prices, zero included, outrank missing counts and error shape. The ledg
 to the gateway charge (`cost_basis: byok_gateway_plus_upstream`), or stays unknown without a valid upstream figure.
 Other replies keep their own charge (that field repeats it), without rewriting settled history. Invalid cash
 (`_usage_response.provider_cost_value`) stays unknown despite tariffs; `cost_invalid` survives settlement, loop and
-Safety. Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
+Safety. AI/ML API uses reported prices only: a usable standard bill (zero included) takes precedence, else its
+`meta.usage.usd_spent`. A provisional zero does not price work; an unreadable amount with no valid bill sets
+`cost_invalid`. The bounded `meta.provider` can survive independently as `response_provider`, even on failure.
+Raised HTTP, returned body errors and SSE read the envelope's and nested error's usage and routing metadata
 together for billing and pre-work refusal. A BYOK label alone does not show work. Partial charges constrain a whole
 bill and keep its late-receipt right. An attributed, fully read typed refusal can support a wire repair, while its
 routing evidence still vetoes a bare `usage.cost: 0`. A consistent
@@ -558,8 +561,8 @@ OpenRouter's sealed `unpriced_add_on` needs a reported total even after reconcil
 `provider_reported_cost_only` (non-public namespaces, compatible or relocated endpoints) bars public rates for
 reserves, estimates and Costs ratios. Where a catalog cannot price, `OUROBOROS_MANUAL_PRICING` can pin a live owner
 tariff per candidate (`manual_pricing.attempt_fields`) for all three purposes; a missing write rate or a non-finite
-amount does not bound a request. No manual price for Cloud.ru or DeepSeek (relocated too), public OpenRouter, OpenCode
-Go Chat or Z.ai Coding Plan. Settlement's `cost_evidence.tariff_pricing` rules out pricing by text counts that cannot
+amount does not bound a request. No manual price for Cloud.ru or DeepSeek (relocated too), AI/ML API, public
+OpenRouter, OpenCode Go Chat or Z.ai Coding Plan. Settlement's `cost_evidence.tariff_pricing` rules out pricing by text counts that cannot
 carry the bill: an asked or reported server tool, media, special or conflicting mode, partial bill, absent or
 inconsistent total, or cache reads and writes beyond the prompt.
 The client returns the last top-level `service_tier` of a Chat stream, including an explicit null.

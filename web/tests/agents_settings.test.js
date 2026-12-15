@@ -45,9 +45,10 @@ const ROSTER = () => [
     api('scout', 'openai::gpt-6-luna'),
 ];
 
-// The settings server's roster half: the stored list, its token, and one queue of scripted answers.
-function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, delay = 0 } = {}) {
-    const server = { roster: { enabled: true, items }, saved, version: 0, posts: [], generic: [], answers: [], reads: 0, delay,
+// The settings server's roster half: the stored list, its token, and one queue of scripted answers. `hold`: a promise
+// each read of the document waits on, so a test says when that read answers.
+function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, hold = null } = {}) {
+    const server = { roster: { enabled: true, items }, saved, version: 0, posts: [], generic: [], answers: [], reads: 0, hold,
         meta, plain: { OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS: '', OUROBOROS_MAX_ACTIVE_SUBAGENTS_PER_ROOT: 6, OUROBOROS_MAX_SUBAGENT_DEPTH: 3,
             OUROBOROS_SUBAGENT_WORKTREE_ROOT: '', OUROBOROS_SUBAGENT_PROJECTS_ROOT: '' } };
     server.token = () => `roster@${server.version}`;
@@ -68,8 +69,11 @@ function fakeServer(env, { items = ROSTER(), saved = true, meta = {}, delay = 0 
         return response({ ok: true, changes: { [KEY]: { withheld: 'structure', token: server.token() } } });
     };
     env.routes.set('/api/settings', async (_url, init = {}) => {
-        if (server.delay) await new Promise((resolve) => setTimeout(resolve, server.delay));
-        if (init.method !== 'POST') { server.reads += 1; return response(server.document()); }
+        if (init.method !== 'POST') {
+            if (server.hold) await server.hold;
+            server.reads += 1;
+            return response(server.document());
+        }
         const body = JSON.parse(init.body);
         server.generic.push(body);
         const changes = Object.fromEntries(Object.keys(body).filter((key) => key in server.plain)
@@ -573,29 +577,45 @@ test('discovery-only automatic chrome change falls back to full paint without st
 });
 
 test('an agent\'s page names its source from a descriptor that arrives late, and the form keeps what the owner typed', async (t) => {
-    const items = [api('sub', 'claudexor::agy-models=claude-x')];
+    const items = [api('late-descriptor', 'claudexor::agy-models=claude-x')];
     const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [] };
     // The descriptor arrives when the test lets it, after the owner typed: a fixed delay raced the page's own
     // opening on a loaded runner, and the descriptor could land before the first look.
-    let arrive;
+    const asked = [];
+    const subscribers = claudexorStatus.subscriberCount;
+    let arrive, page;
     const late = new Promise((resolve) => { arrive = resolve; });
-    const page = await open(t, 'agents/sub', { items, meta, catalog: async (url) => {
-        if (url.includes('view=sources')) await late;
-        return response({ read_state: 'ok', items: [], errors: [], model_sources: url.includes('view=sources')
-            ? [{ id: 'agy-models', label: 'Antigravity models', credentialHarness: 'agy' }] : [] });
-    } });
-    t.after(arrive);
-    const lead = () => page.container.querySelector('.settings-page-lead').textContent;
-    assert.match(lead(), /agy-models/, 'before the descriptor the source names its own id');
-    const purpose = page.container.querySelector('[data-subagent-field="recommended_use"]');
-    purpose.value = 'my own words';
-    await purpose.fire('input', { target: purpose });
-    arrive();
-    await new Promise((resolve) => setTimeout(resolve, 140));
-    await settle();
-    assert.match(lead(), /Antigravity models/, 'the descriptor that arrived late names the program');
-    assert.equal(page.container.querySelector('[data-subagent-field="recommended_use"]').value, 'my own words',
-        'the form keeps what the owner typed');
+    try {
+        page = await open(t, 'agents/late-descriptor', { items, meta, catalog: async (url) => {
+            const query = url.split('?')[1];
+            asked.push(query);
+            if (query === 'view=sources') await late;
+            return response({ read_state: 'ok', items: [], errors: [], model_sources: query === 'view=sources'
+                ? [{ id: 'agy-models', label: 'Antigravity models', credentialHarness: 'agy' }] : [] });
+        } });
+        assert.ok(claudexorStatus.subscriberCount > subscribers, 'the page subscribes to account status');
+        const lead = () => page.container.querySelector('.settings-page-lead').textContent;
+        assert.deepEqual(asked.filter((query) => query === 'view=sources'), ['view=sources'], 'the descriptor read is out, unanswered');
+        assert.match(lead(), /agy-models/, 'before the descriptor the source names its own id');
+        const purpose = page.container.querySelector('[data-subagent-field="recommended_use"]');
+        purpose.value = 'my own words';
+        await purpose.fire('input', { target: purpose });
+        // From the answer to the page, only promise reactions remain: settle() runs them, with no clock to wait out.
+        arrive();
+        await settle();
+        assert.match(lead(), /Antigravity models/, 'the descriptor that arrived late names the program');
+        assert.equal(page.container.querySelector('[data-subagent-field="recommended_use"]').value, 'my own words',
+            'the form keeps what the owner typed');
+    } finally {
+        try {
+            page?.handle.unmount();
+        } finally {
+            // The fake response ignores AbortSignal; release it even on failure, before the fixture restores globals.
+            arrive();
+            await settle();
+        }
+    }
+    assert.equal(claudexorStatus.subscriberCount, subscribers, 'unmount releases the page\'s status subscriptions');
 });
 
 test('a legacy core takes the source descriptors from the one catalogue read: the program\'s own mark, with no second read', async (t) => {
@@ -618,13 +638,39 @@ test('a legacy core takes the source descriptors from the one catalogue read: th
 });
 
 test('a page left while its settings read is out starts no catalogue read of its own', async (t) => {
-    const asked = [];
     const meta = { setup_contract: { scopedModelCatalogs: true }, connections: [{ id: 'openrouter', configured: true }] };
-    const page = await open(t, 'agents', { items: [api('a', 'vendor/model-a')], meta, delay: 60,
-        catalog: (url) => { asked.push(String(url)); return response({}, 503); } });
-    page.handle.unmount();
-    await new Promise((resolve) => setTimeout(resolve, 140));
-    assert.deepEqual(asked, [], 'the page that was left asks for no catalogue');
+    // The settings read answers when the test says so. The same page still shown at that answer reads its key's rate:
+    // without that control, a left page asking for nothing would prove nothing.
+    for (const left of [false, true]) {
+        const name = left ? 'left before the answer: no catalogue read' : 'still shown at the answer: its key\'s rate is read';
+        await t.test(name, async (pageTest) => {
+            const asked = [];
+            let answer, page, mounted = false;
+            const hold = new Promise((resolve) => { answer = resolve; });
+            // Whatever an assertion says, the page goes exactly once and the held read answers within this subtest.
+            const unmount = () => { if (mounted) { mounted = false; page.handle.unmount(); } };
+            try {
+                page = await open(pageTest, 'agents', { items: [api('a', 'vendor/model-a')], meta, hold,
+                    catalog: (url) => { asked.push(url.split('?')[1]); return response({}, 503); } });
+                mounted = true;
+                assert.deepEqual([page.env.calls.filter((url) => url === '/api/settings').length, page.server.reads], [1, 0],
+                    'the page\'s settings read is out, unanswered');
+                if (left) unmount();
+                answer();
+                await settle();
+                assert.equal(page.server.reads, 1, 'the read answered');
+                assert.deepEqual(asked, left ? [] : ['provider_id=openrouter'],
+                    left ? 'the page that was left asks for no catalogue' : 'the page still shown reads its key\'s rate');
+            } finally {
+                try {
+                    unmount();
+                } finally {
+                    answer();
+                    await settle();
+                }
+            }
+        });
+    }
 });
 
 test('a door\'s view is the list\'s first filter: Reviewers opens the list on its reviewers, any other on all', async (t) => {

@@ -452,7 +452,7 @@ def _assert_round_fact_deletions(ci, sent, physical, meter, capture, spans, **ro
     # Both templates and both meter routes must detect missing facts on the meter side alone.
     for pattern in (
         r" \| window [0-9][^|]+(?= \| )", r" \| target 85,000(?= \| )", r" \| (?:target room|over target) [^|]+(?= \| )",
-        r" \| input ~[^|]+(?= \| )", r" \| reply reservation [^|]+(?= \| )", r" \| predicted free ~[^|]+(?= \| )",
+        r" \| input ~[^|]+(?= \| )", r" \| planned reply cap [^|]+(?= \| )", r" \| predicted free ~[^|]+(?= \| )",
         r"(?<=memory: story )[\d,]+", r"(?<=\) \+ rooms )[\d,]+",
         r"; shown only by address: [^;]+", r"; held note heads: [\d,]+ tokens stand whole",
         *(re.escape(WAITING_CLASSES["drafts"][field]) for field in ("reader", "act")),
@@ -506,7 +506,7 @@ def _wire_input_facts(header, window, *, reference, compact=False):
     before, marker, rest = header.partition(" | input ~")
     before, target_label, target = before.rpartition(" | target ")
     value, estimate_label, rest = rest.partition(" before this line (")
-    basis, reserve_label, rest = rest.partition(") | reply reservation ")
+    basis, reserve_label, rest = rest.partition(") | planned reply cap ")
     reservation, free_label, rest = rest.partition(" | predicted free ~")
     free, _, rest = rest.partition(" | ")
     balance, tail_label, _ = rest.partition(" | largest by kind ")
@@ -514,22 +514,22 @@ def _wire_input_facts(header, window, *, reference, compact=False):
     claim = "unexplained shared wire bytes: input facts"
     assert target_label and target == "85,000" and marker and estimate_label and reserve_label and free_label and tail_label, claim
     assert basis == cold or (not reference and basis == "fresh same-model measurement at comparable input size"), claim
-    reserve = re.fullmatch(r"([\d,]+)(?: \(reply floor ([\d,]+)\))?", reservation)
+    reserve = re.fullmatch(r"([\d,]+)(?: \(fit reserve ([\d,]+)\))?", reservation)
     assert reserve and re.fullmatch(r"[\d,]+", value) and re.fullmatch(r"-?[\d,]+", free), claim
     number = lambda text: int(text.replace(",", ""))
     allowance = number(reserve[1])
     floor = number(reserve[2]) if reserve[2] else allowance
     assert (floor == 8_192 and allowance >= floor and (not reference or allowance == floor)
             and number(value) > 0 and number(free) == window - number(value) - floor), claim
-    suffix = f" (reply floor {floor:,})" if allowance != floor else ""
-    assert reservation == f"{allowance:,}{suffix}", claim
+    fit = f" (fit reserve {floor:,})" if allowance != floor else ""
+    assert reservation == f"{allowance:,}{fit}", claim
     slack = 85_000 - number(value) - floor
     cue = over_target_cue(input_only=False, compact_callable=compact) if slack < 0 else ""
     assert balance == ((f"target room {slack:,}" if slack >= 0 else f"over target {-slack:,}")
-                       + (f" ({cue})" if cue else "") + suffix), claim
+                       + (f" ({cue})" if cue else "") + fit), claim
     # Work is absent from one request, so these independently checked estimates can give different balances.
     return before, (target_label + target + marker + "<estimate>" + estimate_label + "<basis>)"
-                    + " | reply reservation " + f"{floor:,}" + free_label + "<room> | <target balance>")
+                    + f" | planned reply cap {floor:,}" + free_label + "<room> | <target balance>")
 
 
 def _wire_memory_facts(header, memory):

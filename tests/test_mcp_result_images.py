@@ -620,12 +620,16 @@ def _retire(env, drive, trace, **fields):
     from ouroboros import headless, task_custody
     from ouroboros.task_results import write_task_result
 
-    write_task_result(drive, CHILD, "completed", result="done", artifact_status="ready", trace_refs={
+    write_task_result(drive, CHILD, "completed", result="done", artifact_status="ready",
+        root_task_id=PARENT, parent_task_id=PARENT, delegation_role="subagent", trace_refs={
         "tool_call_refs": [{"manifest_ref": row["trace_ref"]["manifest_ref"]} for row in trace["tool_calls"]]},
         **fields)
     headless.copy_child_task_result(env.data, {"id": CHILD, "drive_root": str(drive)})
     promoted = headless.retry_child_task_refs(env.data, drive, CHILD)
     assert promoted["child_ref_promotion"]["status"] == "complete", promoted["child_ref_promotion"]
+    held = task_custody.settle_child_drive(env.data, CHILD, drive, live=lambda _: False)
+    assert held["reason"] == "related_work_active" and drive.is_dir(), held
+    write_task_result(env.data, PARENT, "completed")
     assert task_custody.settle_child_drive(env.data, CHILD, drive, live=lambda _: False)["status"] == "removed"
     assert task_custody.remove_custody_trash(env.data)["removed"] == 1
     assert not drive.exists()

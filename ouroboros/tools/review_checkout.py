@@ -25,6 +25,7 @@ import uuid
 from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
 from ouroboros.tools.review_binary_context import StagedDiffUnavailable
+from ouroboros.work_domain_commands import checkpoint, command_owner
 
 if TYPE_CHECKING:
     from ouroboros.tools.review_subject import FrozenSubject
@@ -57,20 +58,28 @@ def _checkout_git(repo, args, *, timeout=300):
     ordinary Stop (even at publication) carries ``_OWNED_STOP_EXIT``, not a Git refusal or a Panic receipt."""
     from ouroboros import work_domain
     from ouroboros.git_observation import host_git_env
-    from ouroboros.tools.shell_process import CommandAdmissionClosed
+    from ouroboros.tools.shell_process import CommandAdmissionClosed, CommandStopped
     from supervisor.git_ops import _run_git_process_bounded
 
+    owner = command_owner()
+    stop = owner.stopped if owner else None
+
     def local(cmd, *, cwd, env, timeout, capture_output):
-        try:
-            code, out, err = _run_git_process_bounded(cmd, cwd=cwd, env=env, timeout=timeout, text=False,
-                                                     require_settled=True, raise_start_failure=True,
-                                                     stop_code=_OWNED_STOP_EXIT)
-        except CommandAdmissionClosed as exc:
-            raise work_domain.WorkDomainRefused(str(exc)) from exc
+        with owner.watch_local() if owner else contextlib.nullcontext():
+            try:
+                code, out, err = _run_git_process_bounded(cmd, cwd=cwd, env=env, timeout=timeout, text=False,
+                                                         require_settled=True, raise_start_failure=True,
+                                                         stop_code=_OWNED_STOP_EXIT, stop=stop)
+            except CommandAdmissionClosed as exc:
+                if stop is not None and stop():
+                    ended = CommandStopped(cmd, "", "", exit_observed=True)
+                    ended.process_not_started = True
+                    raise ended from exc
+                raise work_domain.WorkDomainRefused(str(exc)) from exc
         return subprocess.CompletedProcess(cmd, code, out, err)
 
     return work_domain.run(["git", *args], cwd=str(repo), env=host_git_env(),
-                           timeout=timeout, capture_output=True, local_runner=local)
+                           timeout=timeout, capture_output=True, local_run=local, stop=stop)
 
 
 def _checkout_domain(root: str, checkout: pathlib.Path) -> bool:
@@ -293,15 +302,33 @@ def _unlink_marker(path: pathlib.Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _release_empty_token(checkout_root: pathlib.Path) -> None:
+@contextlib.contextmanager
+def _observe_removal(on_effect):
+    """Keep a returned or possibly started effect; a refusal before start says nothing about earlier effects."""
+    try:
+        yield
+    except BaseException as exc:
+        if on_effect is not None and not _never_started(exc):
+            on_effect()
+        raise
+    else:
+        if on_effect is not None:
+            on_effect()
+
+
+def _release_empty_token(checkout_root: pathlib.Path, *, on_effect=None) -> None:
     from ouroboros import work_domain
 
     names = ([name for name, _ in work_domain.entries(checkout_root)] if work_domain.is_work(checkout_root)
              else os.listdir(checkout_root))
     if any(name != CHECKOUT_MARKER for name in names):
         raise ValueError("other files remain under the checkout token")
-    _unlink_marker(checkout_root / CHECKOUT_MARKER)
-    _rmdir(checkout_root)
+    checkpoint()
+    if CHECKOUT_MARKER in names:
+        with _observe_removal(on_effect):
+            _unlink_marker(checkout_root / CHECKOUT_MARKER)
+    with _observe_removal(on_effect):
+        _rmdir(checkout_root)
 
 
 def _settled_preparation_repo(marker: Optional[dict], checkout: pathlib.Path, task_id: str,
@@ -367,7 +394,7 @@ def _owner_gate(data_root: pathlib.Path, owner: str) -> Iterator[str]:
 
 
 def _discard_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, *, task_id: str = "",
-                      git_dir: str = "", retired: bool = False, own: Optional[dict] = None) -> str:
+                      git_dir: str = "", retired: bool = False, own: Optional[dict] = None, on_effect=None) -> str:
     """Record intent before removal, under the Keep of the task the marker names (``_owner_gate``), which a release
     and every other remover take too. After a failed preparation, let Git remove owned files and rmdir the empty
     shell (``_removed``). An unconfirmed writer, including a remover, keeps everything."""
@@ -389,11 +416,11 @@ def _discard_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.
         except (OSError, ValueError) as exc:
             return f"cannot record worktree removal: {exc!r}"
         return _removed(root, checkout_root, checkout, removal, task_id=task_id, git_dir=git_dir, retired=retired,
-                        own=own)
+                        own=own, on_effect=on_effect)
 
 
 def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, marker: Optional[dict], *,
-             task_id: str, git_dir: str, retired: bool, own: Optional[dict]) -> str:
+             task_id: str, git_dir: str, retired: bool, own: Optional[dict], on_effect) -> str:
     """Remove linked files only through Git, under Keep. Once Git may have touched a copy it never becomes readable
     again. Retry a measured failure through the same registration, not whatever replaced it at that path."""
     from ouroboros import work_domain
@@ -455,6 +482,7 @@ def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, mar
         if linked and current and (proof := prior.get("finished_checkout")) is not None and (
                 proof != [directory_identity(checkout), current[0]]):
             return "the finished checkout's folder or Git pointer changed"
+        checkpoint()
         work_domain.make_dirs(checkout_root)
         removing = {"schema_version": 1, "task_id": task_id, **prior,
                     "writer_common": prior.get("writer_common", []) if missing_common else directory_identity(common),
@@ -467,6 +495,15 @@ def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, mar
         return f"cannot record worktree removal: {exc!r}"
 
     unknown = touched = False
+    recheck_error = None
+
+    def recheck(read, /, *args, **kwargs):
+        nonlocal recheck_error
+        try:
+            return read(*args, **kwargs)
+        except BaseException as exc:
+            recheck_error = exc  # this reader's unknown exit cannot change a previous writer's exit
+            raise
 
     def retain_after_failure() -> None:
         if touched and not failed:  # its files may be partial now: never read again, only removed again
@@ -482,7 +519,7 @@ def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, mar
         nonlocal unknown, touched
         argv = ["--git-dir", git_dir, *args] if git_dir else args
         if args[:2] != ["worktree", "remove"]:
-            result = _git_run(root, argv, timeout=timeout)
+            result = recheck(_git_run, root, argv, timeout=timeout)
         else:
             if unknown:
                 raise subprocess.SubprocessError("the earlier remove's end is not confirmed")
@@ -490,8 +527,10 @@ def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, mar
                     worktree_registration_identity(common, checkout) != current) or (
                     _presence(checkout) != "absent" and not _linked_checkout(checkout)):
                 raise ValueError("the checkout or its Git registration changed before removal")
+            checkpoint()  # after the final identity/Keep checks, before the command can change files
             try:
-                result = _checkout_git(root, argv, timeout=timeout)
+                with _observe_removal(on_effect):
+                    result = _checkout_git(root, argv, timeout=timeout)
             except BaseException as exc:
                 stopped = getattr(exc, "tree_ended", False) is True
                 unknown, touched = unknown or not (_never_started(exc) or stopped), touched or stopped
@@ -506,58 +545,65 @@ def _removed(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, mar
                 raise subprocess.SubprocessError("Git returned without confirming its writer ended")
         return result.returncode, os.fsdecode(result.stdout or b""), os.fsdecode(result.stderr or b"")
 
-    why = ""
-    if was_present == "present" and (not current or not linked):
-        try:
-            if detached and _detached_finished(checkout, prior, common):
-                touched = True  # only this finished, still-bound directory may be removed after its producer vanished
-                work_domain.remove_tree(checkout, local=force_rmtree)
-            else:
-                _rmdir(checkout)  # absence cannot confer ownership of its contents
-        except (work_domain.WorkDomainUnsettled, subprocess.TimeoutExpired) as exc:
-            return f"worktree remove failed ({exc!r}); its end is not confirmed"
-        except OSError as exc:
-            why = f"its unlinked folder cannot be removed as an empty directory ({exc!r})"
-    if not why and current:
-        try:
-            why = remove_worktree_registration(pathlib.Path(root), checkout, git=git, timeout=300,
-                                               override_initializing=override, literal=literal)
-        except BaseException:
-            if not unknown:
-                try:
-                    if _checkout_marker(checkout_root) == removing:
-                        retain_after_failure()
-                except Exception:
-                    log.warning("Could not record the interrupted checkout removal; its intent stays held", exc_info=True)
-            raise
-    if unknown:
-        return f"worktree remove failed ({why}); its end is not confirmed"
-    if not why:
-        states = ("not listed", "not listed") if missing_common and _presence(common) == "absent" else _registrations(
-            root, checkout, other, git_dir=git_dir)
-        for path, registration in zip((checkout, other), states):
-            if registration != "not listed" or (folder := _presence(path)) != "absent":
-                why = f"Git answers {registration} at {path.name}" if registration != "not listed" else (
-                    f"Git answers {registration}, folder {folder} at {path.name}")
-                break
     try:
-        if _checkout_marker(checkout_root) != removing:
-            return "the checkout marker changed during removal"
-    except (OSError, ValueError) as exc:
-        return f"could not reread the checkout marker: {exc!r}"
-    try:
-        if not why:
+        why = ""
+        if was_present == "present" and (not current or not linked):
+            checkpoint()
             try:
-                _release_empty_token(checkout_root)
-                return ""
+                with _observe_removal(on_effect):
+                    if detached and _detached_finished(checkout, prior, common):
+                        touched = True  # only a finished, still-bound directory may go after its producer vanished
+                        work_domain.remove_tree(checkout, local=force_rmtree)
+                    else:
+                        _rmdir(checkout)  # absence cannot confer ownership of its contents
+                touched = True
             except (work_domain.WorkDomainUnsettled, subprocess.TimeoutExpired) as exc:
                 return f"worktree remove failed ({exc!r}); its end is not confirmed"
-            except (OSError, ValueError) as exc:
-                why, touched = f"the checkout token could not be removed as an empty directory ({exc!r})", True
-        retain_after_failure()
-    except (OSError, ValueError) as exc:
-        return f"worktree remove failed ({why or 'registration ended'}; could not restore checkout marker: {exc!r})"
-    return f"worktree remove failed ({why})"
+            except OSError as exc:
+                why = f"its unlinked folder cannot be removed as an empty directory ({exc!r})"
+        if not why and current:
+            why = remove_worktree_registration(pathlib.Path(root), checkout, git=git, timeout=300,
+                                               override_initializing=override, literal=literal)
+        if unknown:
+            return f"worktree remove failed ({why}); its end is not confirmed"
+        if not why:
+            states = ("not listed", "not listed") if missing_common and _presence(common) == "absent" else recheck(
+                _registrations, root, checkout, other, git_dir=git_dir)
+            for path, registration in zip((checkout, other), states):
+                if registration != "not listed" or (folder := _presence(path)) != "absent":
+                    why = f"Git answers {registration} at {path.name}" if registration != "not listed" else (
+                        f"Git answers {registration}, folder {folder} at {path.name}")
+                    break
+        try:
+            if _checkout_marker(checkout_root) != removing:
+                return "the checkout marker changed during removal"
+        except (OSError, ValueError) as exc:
+            return f"could not reread the checkout marker: {exc!r}"
+        try:
+            if not why:
+                try:
+                    _release_empty_token(checkout_root, on_effect=on_effect)
+                    return ""
+                except (work_domain.WorkDomainUnsettled, subprocess.TimeoutExpired) as exc:
+                    return f"worktree remove failed ({exc!r}); its end is not confirmed"
+                except (OSError, ValueError) as exc:
+                    why, touched = f"the checkout token could not be removed as an empty directory ({exc!r})", True
+            retain_after_failure()
+        except BaseException as exc:
+            if isinstance(exc, (OSError, ValueError)) or why and _never_started(exc):
+                return f"worktree remove failed ({why or 'registration ended'}; could not restore checkout marker: {exc!r})"
+            raise
+        return f"worktree remove failed ({why})"
+    except BaseException as exc:
+        if not unknown and (exc is recheck_error or not getattr(exc, "unconfirmed", False)):
+            try:
+                if _checkout_marker(checkout_root) == removing:
+                    retain_after_failure()
+            except BaseException as restore:
+                if not isinstance(restore, Exception) and not _never_started(restore):
+                    raise
+                log.warning("Could not record the interrupted checkout removal; its intent stays held", exc_info=True)
+        raise
 
 
 def checkout_path(parent: pathlib.Path) -> pathlib.Path:

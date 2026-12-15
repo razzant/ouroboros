@@ -502,10 +502,10 @@ def _host_receipt(drive_root: Any, row: Dict[str, Any], token: str, *, write: bo
             key: value for key, value in fields.items() if key == "host_admission" or key not in existing}
     try:
         stored = write_task_result(drive_root, tid, STATUS_SCHEDULED, strict_existing_dict=True,
-                                   create_only=True, **fields) if write else {}
+                                   create_only=True, _admitted_closure=(), **fields) if write else {}
         if _own_receipt(stored, token) == "pending":
             stored = write_task_result(drive_root, tid, STATUS_SCHEDULED, strict_existing_dict=True,
-                                       _field_projector=completed_seed, **fields)
+                                       _field_projector=completed_seed, _admitted_closure=(), **fields)
         if _own_receipt(stored, token) == "accepted":
             return "landed"
     except Exception:
@@ -732,10 +732,8 @@ def _working_resume_granted(task: dict, drive_root: Any, *, existing: Optional[d
 def _exact_resume_granted(task: dict, drive_root: Any, *, existing: Optional[dict] = None) -> bool:
     """Whether the owner's single-use exact Resume grant is this row's handoff authority.
 
-    A mid-run pause was dispatched, so it never has first-dispatch 'none'. Its
-    durable pause row must still name the SAME unconsumed, unrevoked grant the
-    row carries; the grant continues that run and never authorizes a replay.
-    An unreadable pause row raises, keeping the hold.
+    A mid-run pause was dispatched: only its matching, unused durable grant continues it, never a replay.
+    An unreadable pause raises, keeping the hold.
     """
     from ouroboros.budget_pause import STATE_RESUME_GRANTED
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
@@ -811,7 +809,7 @@ def revalidate_project_holds() -> None:
     from supervisor.update_merge import assisted_resume_authorizes
     from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.store_bindings import projection
-    from ouroboros.project_placement import pending_placement, refresh_pending_placement
+    from ouroboros.project_placement import pending_placement, refresh_pending_placement, retained_placement
     from ouroboros.owner_wait import restore_owner_wait_allowed
     from ouroboros.delegate_recovery import planned_handoff_resume_allowed
     from ouroboros.workspace_admission import admitted_absent_workspace
@@ -906,8 +904,11 @@ def revalidate_project_holds() -> None:
                 continue  # keep the original Project hold until its own proof can be read
             stored = load_task_result(queue.DRIVE_ROOT, tid, strict=True) or {}
             governing = governing_continuation(task)  # the final dispatch's selection, no fallback
-            granted = (owner_resume if governing == "owner_wait"
-                       else _exact_resume_granted(task, queue.DRIVE_ROOT) if governing == "exact_pause"
+            payer = pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT)
+            source_row = (load_task_result(payer, tid, strict=True) or {}
+                          if governing == "exact_pause" and payer != queue.DRIVE_ROOT else stored)
+            exact = governing == "exact_pause" and _exact_resume_granted(task, payer, existing=source_row)
+            granted = (owner_resume if governing == "owner_wait" else exact if governing == "exact_pause"
                        else governing == "working" and _working_resume_granted(task, queue.DRIVE_ROOT, existing=stored)
                        ) or assisted_resume_authorizes(task, stored)
             # Planned authority never replaces a governing loop carrier, valid or invalid.
@@ -949,7 +950,9 @@ def revalidate_project_holds() -> None:
                 raise ValueError("Task scope information is unreadable; recovery will be checked automatically when it is readable.") from bindings_error
             binding = project_binding_for_task(queue.DRIVE_ROOT, tid, strict=True, bindings_snapshot=bindings)
             placement = pending_placement(queue.DRIVE_ROOT, task, bindings_snapshot=bindings)
-            if placement and not refresh_pending_placement(queue.DRIVE_ROOT, task, binding=placement):
+            deferred = placement and exact and retained_placement(
+                queue.DRIVE_ROOT, task, placement, source_row["budget_pause"], snapshot=snapshot)
+            if placement and not deferred and not refresh_pending_placement(queue.DRIVE_ROOT, task, binding=placement):
                 raise ValueError("The committed placement cannot be readmitted yet.")
             basis = task.get("_project_admission")
             unscoped = host_unscoped(task)
@@ -958,8 +961,7 @@ def revalidate_project_holds() -> None:
                 raise ProjectAdmissionError(ASSIGNMENT_UNPROVEN, unproven)
             if not unscoped and basis["project_id"] != str(task.get("project_id") or ""):
                 raise ProjectAdmissionError("project_routing_fence_changed", "The original Project scope changed.")
-            # The occurrence's own accepted receipt (its token, schedule and row) keeps the folder that row froze; the
-            # top level beside it may omit it. One saved folder is compared, for a Project and an attested absence.
+            # An accepted occurrence freezes its folder even when the top level omits it; compare one saved folder.
             receipt = own_receipt(task, stored)
             ours = bool(receipt) and receipt.get("status", "accepted") == "accepted"
             saved = str(stored.get("workspace_root") or ours and receipt["task"].get("workspace_root") or "")
@@ -978,7 +980,7 @@ def revalidate_project_holds() -> None:
                 if binding and basis["project"] is None:
                     raise ProjectAdmissionError(ASSIGNMENT_UNPROVEN, "The original registered Project identity is "
                                                 "missing; automatic recovery is not authorized.")
-                if binding and binding["project_id"] != basis["project_id"]:
+                if binding and binding["project_id"] != basis["project_id"] and not deferred:
                     raise ProjectAdmissionError("project_routing_fence_changed", "The task's original Project binding changed.")
                 guard = project_admission_guard(queue.DRIVE_ROOT, basis, snapshot=snapshot)
             with guard:

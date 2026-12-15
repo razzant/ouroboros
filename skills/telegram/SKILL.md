@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.9
+version: 1.6.10
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -240,8 +240,9 @@ the Mini App's saved Light or Dark, else Telegram's own, as the page that follow
 Silent mode means no sound: replies, the final answer and progress,
 Ouroboros's own technical notes included, arrive without sound, every authored message
 stays its own message, and only a one-message progress note is replaced, by the next one
-of its task episode and reply origin (Continue episodes stay separate); questions, files
-and problems keep their sound. A question card is the
+of its task episode and reply origin (Continue episodes stay separate). If an older read of the
+same run arrives during that episode, it neither replaces the note nor creates a new one.
+Questions, files and problems keep their sound. A question card is the
 answer's receipt: it shows the answer Ouroboros recorded, never the words or option sent
 from here, and whether its delivery is saved for the task, pending or unknown; no line
 says the task read it. A tap also gets a toast. A tap or a reply gets one message
@@ -363,9 +364,12 @@ not; the bot sends nothing itself and logs no words. A client without Mini App A
 and Copy stays.
 
 Delegated task cards lead with the executor's latest words (marked earlier
-when retained), followed by problems and compact activity counts. These are
-attributed observations, not the supervising task's narration or a completion
-receipt; journal gaps and preview omissions remain visible.
+when retained), followed by problems and compact activity counts. Older journal
+steps recovered by the app do not replace a newer read of the same run on that
+card while it remains in the editable-card index, even after another run or a
+helper note updates it or the separate Reply reference expires. These are attributed
+observations, not the supervising task's narration or a completion receipt;
+journal gaps and preview omissions remain visible.
 
 Set `TELEGRAM_BOT_TOKEN` in Settings → Accounts and keys (or enter it in the form setup asks with),
 grant it to this skill, enable the skill, and send the bot a private message to

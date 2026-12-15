@@ -559,7 +559,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     if expected_panic_hold_id and located_state is not None:
         panic_money = observe_panic_resume_money(q, located_state, result_root, task_id,
                                                   exact=exact, external=external)
-    with q._queue_lock, contextlib.ExitStack() as held:
+    with contextlib.ExitStack() as after_grant, q._queue_lock, contextlib.ExitStack() as held:
         task = next((item for item in q.PENDING if str(item.get("id") or "") == task_id), None)
         wake = bool((external or {}).get("wake_allowance"))
         refusal, locked_tree = held.enter_context(panic_selection_lock(q, task, expected_panic_hold_id, selected_by, wake=wake))
@@ -577,8 +577,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             if task is not located or (task != located_state and not confirmed_during_resume_observation(
                     result_root, located_state, task, selected_by=selected_by)):
                 return {"ok": False, "error": "selection_authority_changed"}
-            return grant_exact_budget_resume(task, pause, selected_by=selected_by, external=external,
-                                             panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
+            return grant_exact_budget_resume(task, pause, after_grant=after_grant, selected_by=selected_by,
+                                             external=external, panic_only=bool(expected_panic_hold_id), panic_money=panic_money)
         if expected_panic_hold_id and (refusal := panic_working_resume_refusal(q, task, result_root, task_id, panic_money)):
             return refusal
         if observation is not None:
@@ -1278,12 +1278,12 @@ def _task_ownership_reason(task_id: str, *, ignore_review_operation: str = '', o
         ) else ""
 
 
-def task_settlement_liveness(task_id: str) -> Optional[bool]:
+def task_settlement_liveness(task_id: str, *, ownership=None) -> Optional[bool]:
     """The probe a destructive custody settlement asks (``task_custody.settle_child_drive``):
     True while ``task_has_live_ownership`` holds or the id waits in PENDING, None while a
     reap of this task (its slot or a queued/deferred reap job) makes absence inconclusive
     or the queue cannot be read, False only for proven absence. StoreBusy retains the
-    distinct busy cause. Callers without live maps cannot prove absence."""
+    distinct busy cause. Drive-family proofs can supply signed ownership reads, never a cached liveness verdict."""
     q = _queue_module()
     from supervisor import task_reaper, workers
 
@@ -1295,8 +1295,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
         from ouroboros.store import StoreBusy
 
         locked = q._queue_lock._is_owned()
-        reads = settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)
-        if reads is None:
+        if (reads := ownership or settlement_reads(q.DRIVE_ROOT, task_id, locked=locked)) is None:
             return None
         if not locked:
             _task_ownership_reason(task_id, ownership=reads)  # Prepare before the mutation lock.
@@ -1313,7 +1312,7 @@ def task_settlement_liveness(task_id: str) -> Optional[bool]:
             if any(worker.reaping and worker.busy_task_id == task_id for worker in workers.WORKERS.values()) \
                     or any(isinstance(job, dict) and str(job.get("task_id") or "") == task_id for job in jobs):
                 return None  # a reap of this task is queued or holds its slot: its process may live
-        if not locked:
+        if not locked and ownership is None:
             settlement_reads(q.DRIVE_ROOT, task_id, locked=False, prepared=reads)
         return False
     except StoreBusy:

@@ -231,7 +231,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
-| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: stop listing/count/run; no undo |
+| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: request Stop; `free.stop` follows its outcome; no undo |
 | GET | `/api/evolution-data` | |
 | GET | `/api/projects` | list/lookup; unavailable ≠ empty (CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | |
@@ -293,7 +293,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | ANY | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/telegram/feed/{operation}` | `host_telegram_feed.py`, `telegram_owner_bot.py` |
 | WS | `127.0.0.1:${OUROBOROS_HOST_SERVICE_PORT:-8767}/events` | |
 
-Update-status, log-tail and schedule-list run off-loop. `/api/state` gives `current_questions`/`main_attention`, `works` and `rooms` with completeness and typed gaps (§3); `active_chat_activities` is root-only. GET scans no chat and changes no work. `gateway/state_publication.py` shares display by revision and park clock unless the census reports a failed or unconfirmed read. Actions use `/api/decisions` and task endpoints.
+Update-status, log-tail and schedule-list run off-loop. `/api/state` gives `current_questions`/`main_attention`, `works` and `rooms` with completeness and typed gaps (§3); `active_chat_activities` is root-only. GET neither scans chat nor mutates work. `state_publication` reuses by revision and park clock unless census failed or is unconfirmed; probe/body share folder waits. Actions: `/api/decisions` and task endpoints.
 
 ### WebSocket protocol
 

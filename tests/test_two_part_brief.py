@@ -21,6 +21,7 @@ import pytest
 
 from ouroboros import work_domain
 from ouroboros.review_ledger import PART_CHANGE, PART_COUPLING, seat_parts
+from ouroboros.tools.release_sync import is_development_marker
 from ouroboros.tools import review_file_pack as file_pack
 from ouroboros.tools.review_admission import build_two_part_brief
 from ouroboros.tools.review_prompt_text import format_prompt_code_block
@@ -299,6 +300,10 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # #5294 shortens chapter 05 after #5288: at the same 100k window the whole design section also fits at 255;
 # 256 falls back to the nine principles. Check both sides, including the source under the heading.
 
+# The title of ARCHITECTURE.md includes the development suffix. Its eight characters now put
+# one extra fixture line just outside the packet on development, but inside it on a release.
+_DEVELOPMENT = is_development_marker((pathlib.Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8"))
+
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
@@ -315,8 +320,11 @@ MEASURED_DELIVERY = [
     # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
     # On 433b900226 with chapter 10 enlarged (#5364), the shorter chapter 05 moves the whole section
     # from 255 to 261 and the last whole source from 261 to 268. The last diff still omits 05 at 564.
-    (150, 261, 100_000, "diff"),     # the last size with the whole design section
-    (150, 262, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+    (150, 261, 100_000, "diff"),
+    # #5528 shortened invariant 32 by 60 characters. Restoring only chapter 10 restores the 261/262 edge.
+    # Both the development and release titles now give the whole section at 262 and the principles at 263.
+    (150, 262, 100_000, "diff"),
+    (150, 263, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
                                      # This pair moves with the inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
@@ -324,13 +332,14 @@ MEASURED_DELIVERY = [
                                      # 279/280 and the history windows below; the re-measures of 8 and 9 Dec 2026 are
                                      # on the development title only.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 564, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 564, 100_000, "diff"),     # the last size on development: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
                                      # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
                                      # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
                                      # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
                                      # 573 at af0af6411f; 572 on storage step 2)
-    (150, 565, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (150, 565, 100_000, "refused" if _DEVELOPMENT else "diff"),
+    (150, 566, 100_000, "refused"),  # refused even with the shorter release title
     (261, 0, 100_000, "full"),
     (262, 0, 100_000, "full"),
     (268, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
@@ -352,12 +361,14 @@ SELECTED = {
     (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 261): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 263): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
     (150, 564): _RULES,
+    (150, 565): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (150, 565): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:

@@ -62,8 +62,8 @@ from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
     _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
-    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
-    chat_usage_receipt, sdk_choice_has_finish_reason, text_token_counts,
+    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, reply_upstream,
+    response_reported_price, chat_usage_receipt, sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -74,11 +74,6 @@ log = logging.getLogger("ouroboros.llm")
 
 
 _FALSE_LIKE_ENV_VALUES = {"", "0", "false", "no", "off"}
-
-# The Chat body fields OpenRouter's ``require_parameters`` matches by name against an endpoint's
-# ``supported_parameters`` (``extra_body.reasoning`` as ``reasoning``); stream and routing carriers are no parameters.
-_REQUIRE_MATCHED = frozenset({"max_tokens", "temperature", "response_format", "tools", "tool_choice"})
-
 
 def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The OpenAI-family send copy of a declared leading system message.
@@ -569,22 +564,27 @@ class _OpenAICompatibleLaneMixin:
             if supported is not None:
                 dropped = [param for param in _OPTIONAL_DROPPABLE_PARAMS if param not in supported and param in kwargs]
                 note_provider_metadata_drop_fields(dropped)
-        # The pool check prices this request as sent: its tool list with the server tool, and the fields a
-        # ``require_parameters`` filter matches against an endpoint's ``supported_parameters``: those this body
-        # carries to the wire (``_REQUIRE_MATCHED``), its reasoning object always, a field dropped just above never.
-        routing = openrouter_chat_routing(
-            target, messages, tools=[*(tools or []), *([server_web_tool] if server_web_tool else [])],
-            reply_tokens=max_tokens, parameters=frozenset({"reasoning", *_REQUIRE_MATCHED.intersection(kwargs)}
-                                                          - set(dropped)))
-        if routing:
-            extra_body["provider"] = routing
-        apply_chat_compression_policy(target.get("base_url"), kwargs)
-        apply_pdf_engine_policy(target.get("base_url"), kwargs)
+        from ouroboros.context_budget import MAIN_REPLY_CEILING_TOKENS
+        from ouroboros.openrouter_serving_fit import request_parameters
+        from ouroboros.usage_accounting import current_physical_attempt_context
+
+        # Raised Main compares its actual clocked Chat copy and dispatch tariff. Auto and helpers keep their path.
         apply_processing_preference(target, kwargs)
-        seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
                 and (layout := self._cache_declared_system_context(messages, kwargs))):
             target["wire_layout"] = layout
+        parameters = request_parameters(kwargs).difference(dropped)
+        target.pop("_raised_openrouter_parameters", None)
+        if public_openrouter and max_tokens > MAIN_REPLY_CEILING_TOKENS and current_physical_attempt_context() is not None:
+            target["_raised_openrouter_parameters"] = parameters
+        else:
+            routing = openrouter_chat_routing(target, messages, reply_tokens=max_tokens, parameters=parameters,
+                tools=[*(tools or []), *([server_web_tool] if server_web_tool else [])])
+            if routing:
+                extra_body["provider"] = routing
+        apply_chat_compression_policy(target.get("base_url"), kwargs)
+        apply_pdf_engine_policy(target.get("base_url"), kwargs)
+        seal_openrouter_session_id(target, kwargs)
         return kwargs
 
     def _responses_kwargs(self, target: Dict[str, Any], messages: List[Dict[str, Any]], max_tokens: int,
@@ -614,7 +614,7 @@ class _OpenAICompatibleLaneMixin:
         and terminal facts attached (``attach_reply_facts``); every other step is the one Chat takes."""
         responses_facts = None
         cost, cost_invalid, cost_basis, _ = response_reported_price(
-            resp_dict, dict(resp_dict.get("usage") or {}), wire_completion)
+            resp_dict, dict(resp_dict.get("usage") or {}), wire_completion, provider=str(target.get("provider") or ""))
         if responses_route(target):
             # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
             details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None
@@ -634,6 +634,8 @@ class _OpenAICompatibleLaneMixin:
                 usage["cost_invalid"] = True
             if cost_basis:
                 usage["cost_basis"] = cost_basis
+            elif target.get("provider") == "aimlapi":
+                usage.pop("cost_basis", None)  # Only the reconciled bill can identify a wallet pair.
         usage.pop("processing", None)  # The adapter constructs this receipt, including on compatible endpoints.
         usage.pop("service_tier", None)
         if "service_tier" in resp_dict:
@@ -698,7 +700,7 @@ class _OpenAICompatibleLaneMixin:
         later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}
         if isinstance(wire_completion, AssembledResponse) and (label := later.get(str(first_choice.get("index")))):
             usage[LATER_OUTPUT_LIMIT_USAGE_KEY] = label
-        response_provider = _bounded_response_metadata_label(resp_dict.get("provider"))
+        response_provider = reply_upstream(resp_dict, str(target.get("provider") or ""))
         if response_provider is not None:
             # This optional upstream serving label never replaces the accounting
             # provider assigned below.

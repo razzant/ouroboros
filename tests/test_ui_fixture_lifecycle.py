@@ -469,10 +469,16 @@ def test_ui_fixture_preserves_reap_diagnostic_when_parent_survives(tmp_path, mon
     monkeypatch.setattr(ui, "_free_port", lambda: 27991)
     monkeypatch.setattr(ui, "_wait_health", lambda _: None)
     monkeypatch.setattr(ui, "_wait_supervisor_ready", lambda _: None)
+    # The interpreter validated is the one launched, with the server's own env and cwd: on POSIX suite_python(), which
+    # keeps a gate's verified managed site (outside a gate it is sys.executable, so a sentinel stands in for it); on
+    # Windows the base interpreter the venv names.
+    chosen = str(getattr(sys, "_base_executable", sys.executable))
+    if os.name != "nt":
+        chosen = str(tmp_path / "suite-python-sentinel" / "bin" / "python")
+        monkeypatch.setattr(ui, "suite_python", lambda: chosen)
     gen = ui.direct_server_with_data.__wrapped__(tmp_path, copy, SimpleNamespace())
     next(gen)
-    # The interpreter validated is the one launched, with the server's own env and cwd.
-    assert probed == spawned and spawned[0][0] == ui._fixture_interpreter()
+    assert probed == spawned and probed[0][0] == spawned[0][0] == chosen
     expected = subprocess.TimeoutExpired if reap_result == "clean" else RuntimeError
     with pytest.raises(expected) as failure:
         gen.close()

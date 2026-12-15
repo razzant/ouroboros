@@ -131,6 +131,28 @@ def test_signature_retry_leaves_a_textual_context_overflow_to_size_recovery():
     assert inst._openrouter_signature_retry_kwargs(target, kwargs, routed(bound)) is not None
 
 
+def test_signature_retry_excludes_the_refused_physical_output_field():
+    from types import SimpleNamespace
+
+    import httpx
+    from openai import APIStatusError
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.request_wire_contract import physical_candidate_sha256
+
+    client = LLMClient.__new__(LLMClient)
+    target = {"supports_openrouter_extensions": True}
+    source = {"messages": _thinking_history(), "max_tokens": 524_288}
+    sent = {**source, "max_tokens": 131_072}
+    native = {"type": "invalid_request_error", "message": "max_tokens: 131072 > 98304, "
+              "which is the maximum allowed number of output tokens for this model"}
+    response = httpx.Response(400, json={"error": native}, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"))
+    error = APIStatusError("output refused", response=response, body=native)
+    error.physical_attempt_capture = SimpleNamespace(provider_status_code=400, state="unresolved",
+        max_completion_tokens=131_072, candidate_raw_sha256=physical_candidate_sha256(sent))
+    assert client._openrouter_signature_retry_kwargs(target, source, error, sent) is None
+
+
 def test_sanitize_on_model_switch_strips_cross_family_preserves_same_family():
     from ouroboros.llm import LLMClient
     hist = _thinking_history()
@@ -432,6 +454,53 @@ def test_alibaba_size_refusal_does_not_strip_reasoning(monkeypatch, declared, pu
     assert reads == ([{'provider': 'openrouter', 'model': named}] if public else [])
     if retry is not None:
         assert not client._has_replayed_reasoning_metadata(retry['messages'])
+
+
+@pytest.mark.parametrize("reason", ["declared_input", "equal_to_sent", "signature"])
+def test_openrouter_signature_recovery_uses_the_reply_actually_sent(tmp_path, monkeypatch, reason):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.response_limits import ResponseLimit
+    from ouroboros.usage_accounting import UsageScope, usage_scope
+    from tests._size_refusal import _sdk_error
+
+    limit = 131_072 if reason == "equal_to_sent" else 262_144
+    fixture = Path(__file__).with_name("fixtures") / "size_refusals/bodies/issue-3518-openrouter-alibaba.body.json"
+    body = (b'{"error":{"code":400,"message":"Invalid signature in thinking block"}}' if reason == "signature"
+            else fixture.read_bytes().replace(b"983616", str(limit).encode()))
+    refusal = _sdk_error(400, body)
+    monkeypatch.setattr("ouroboros.pricing.get_pricing", lambda **_route: {})
+    monkeypatch.setattr("ouroboros.pricing.declared_token_limits", lambda *_args: {limit: ("input", "catalogue")})
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda *_a, **_kw: ResponseLimit(131_072, "confirmed", "legacy_owner_ceiling"))
+    client = LLMClient()
+    target = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1", "usage_model": "qwen/fixture",
+              "resolved_model": "qwen/fixture", "supports_openrouter_extensions": True,
+              "_routing_provenance": {"allow_fallbacks": "host_pin"}}
+    kwargs = {"model": "qwen/fixture", "messages": _thinking_history(), "max_tokens": 393_216,
+              "extra_body": {"provider": {"allow_fallbacks": False}}}
+    sent = []
+
+    def create(**candidate):
+        sent.append(candidate)
+        if len(sent) == 1:
+            raise refusal
+        return SimpleNamespace(model_dump=lambda: {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    with usage_scope(UsageScope(drive_root=tmp_path, task_id="signature-recovery")):
+        if reason == "declared_input":
+            with pytest.raises(type(refusal)) as caught:
+                client._create_chat_completion_with_retries(create, kwargs, target)
+            assert caught.value is refusal and len(sent) == 1
+        else:
+            client._create_chat_completion_with_retries(create, kwargs, target)
+            assert len(sent) == 2 and not client._has_replayed_reasoning_metadata(sent[1]["messages"])
+            assert "allow_fallbacks" not in (sent[1].get("extra_body") or {}).get("provider", {})
+    assert kwargs["max_tokens"] == 393_216 and all(post["max_tokens"] == 131_072 for post in sent)
+    assert sent[0]["extra_body"]["provider"]["allow_fallbacks"] is False
+    assert client._has_replayed_reasoning_metadata(sent[0]["messages"])
 
 
 def test_openai_compatible_preserves_string_reasoning_content_including_empty_and_drops_non_str():

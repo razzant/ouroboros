@@ -6,28 +6,17 @@ with a typed reason interruptible by Stop, Panic or deadline. ``post_batch`` rec
 results or a continuing no-tool round. ``candidate`` precedes review or delivery. An exact
 Resume writes ``resumed`` with the budget tail before it consumes its grant.
 
-The file (``task_results/artifacts/<task>/source_handles/working/working_checkpoint-a<attempt>.json``,
-never a deliverable: every artifact/evidence scanner skips ``source_handles``)
-has exactly one writer, its attempt's loop. Writes use atomic replacement (temp + ``os.replace``; no fsync,
-so no power-loss promise). Under Keep the old file remains readable at its canonical name until replacement
-succeeds, also when the old bytes must be copied on a linkless volume. It stores each repeated element once:
-every dict element of a list reached through dicts (messages, tool schemas, trace
-tool calls, owner directives, call refs, the copies inside the context
-observations) on which custody projection and redaction are no-ops is a blob of
-the observability CAS (the same part a request view stores,
-``shared_values``), listed once per attempt by the manifest
-``observability/calls/<task>/working-a<attempt>.json`` (``call_type``
-``working_parts``: the packer keeps and retires them with the task); this union
-of every part the attempt named is written before the checkpoint that names it.
-Crashing between a part write and its manifest leaves an orphan of one element,
-the same class of orphan as a whole observability blob.
-Each part holds its ``_json_bytes`` and is named by ``{"$shared": <sha256>}``; the file
-is the wrapper ``{"format": "working_shared_v1", "state": <skeleton>}``, which
-an older body refuses as an identity mismatch, keeping its original-prompt path
-(fail closed). Elements that are not plain JSON or not public-safe stay inline;
-a state carrying a token-shaped dict is written whole. ``read_working`` expands
-the state (a part nothing holds is typed ``SharedValueMissing``); the frozen
-recovery source and any pause completed from it are always the expanded whole.
+The private rolling file under ``source_handles/working/`` has exactly one writer, its attempt's loop;
+artifact/evidence scanners skip it. Atomic replacement (temp + ``os.replace``, no fsync) makes no power-loss
+promise. Under Keep the old name stays readable until replacement, including on linkless volumes.
+``working_checkpoint_encoding`` owns the ``working_shared_v1`` skeleton, the exact public-safe observability
+CAS parts shared with request views, and the task-qualified ``working_parts`` manifest (PERSISTENCE).
+Its ``{"$shared": <sha256>}`` tokens name exact JSON bytes; other elements stay inline, and a state carrying
+a token-shaped dict is written whole. A matching legacy manifest only seeds the union.
+Parts are listed before the checkpoint names them; a crash before listing leaves an orphan observability blob.
+The older reader refuses this wrapper on identity mismatch and keeps its original-prompt path.
+``read_working`` expands verified parts in bounded groups. ``SharedValueMissing`` means no copy holds the part;
+a contended read is not loss. Frozen recovery and pauses completed from it hold the expanded whole.
 One live file per attempt retires after a durable result, owed final or exact pause, or after the successor loads its frozen copy.
 Freeze alone is not durable ownership. Keep pins the current rolling bytes, or the first publication if none exist.
 The loop still rolls its canonical name without pinning each intermediate save.
@@ -322,13 +311,13 @@ def save_terminal(limit_ctx: Any) -> None:
                     getattr(ctx, "task_id", ""), exc_info=True)
 
 
-def discard(root: Any, task_id: str) -> None:
-    """Remove a task's working states once its result, pause or recovery source is durable."""
+def discard(root: Any, task_id: str, attempt: int) -> None:
+    """Retire this attempt's rolling file once its result, pause or recovery source is durable; an earlier attempt's
+    file is the retirer's, under its holds (``saved_state_retirement.prune_worked_copies``)."""
     from ouroboros.saved_state_retirement import retire_rolling
 
     try:
-        for path in _working_dir(root, task_id).glob(f"{FILE_PREFIX}*.json"):
-            retire_rolling(root, task_id, path)
+        retire_rolling(root, task_id, checkpoint_path(root, task_id, attempt))
     except Exception:
         log.debug("Working checkpoint of %s not removed", task_id, exc_info=True)
 
@@ -338,14 +327,15 @@ def discard(root: Any, task_id: str) -> None:
 _ARCHIVE_ADMISSION = contextvars.ContextVar("working_archive_admission", default=None)
 
 
+def _defer_xz(path):
+    if path.suffix == ".xz":
+        raise BlockingIOError("packed working checkpoint awaits archive recovery")
+
+
 @contextlib.contextmanager
 def defer_packed_parts():
-    """The dead worker returns its slot before archive recovery reads packed checkpoint parts."""
-    def loose_only(path):
-        if path.suffix == ".xz":
-            raise BlockingIOError("packed working checkpoint awaits archive recovery")
-
-    token = _ARCHIVE_ADMISSION.set(loose_only)
+    """The reaper can read SQLite groups; .xz parts wait for archive recovery after it returns the slot."""
+    token = _ARCHIVE_ADMISSION.set(_defer_xz)
     try:
         yield
     finally:
@@ -353,24 +343,42 @@ def defer_packed_parts():
 
 
 def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = None) -> Dict[str, Any]:
-    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` (else the task its state names) is a lookup hint.
-
-    ``SharedValueMissing`` keeps the original-prompt or terminal path. ``EvidenceUnavailable``
-    propagates so recovery keeps the exact locator. Neither yields a partial continuation.
-    """
+    """Use the task hint (else the saved task) for batches of up to 256 positions in expansion order.
+    Only the reaper's XZ-only refusal permits batches under admission. The ordinary reader handles arbitrary
+    admission and misses at their positions. ``SharedValueMissing`` keeps the original-prompt or terminal path;
+    ``EvidenceUnavailable`` retains the exact locator, never a partial state."""
     import gzip
+    import itertools
+    import sqlite3
     import zlib
 
-    from ouroboros.evidence_packs import SidecarCorrupt, blob_bytes
-    from ouroboros.shared_values import SharedValueMissing, expand
+    from ouroboros.evidence_packs import EvidenceUnavailable, SidecarCorrupt, blob_bytes
+    from ouroboros.observability import container_parts
+    from ouroboros.shared_values import SharedValueMissing, expand, expand_order
+    from ouroboros.store import busy
 
     state = wrapper.get("state")
     task_id = task_id or (state.get("task_id") if isinstance(state, dict) else None)  # its parts' call container
+    admit, order, ahead, window, left = _ARCHIVE_ADMISSION.get(), expand_order(state), [], {}, 0
+    sqlite_admitted = admit is None or admit is _defer_xz
 
     def part(digest: str) -> Any:
+        nonlocal window, left
+        if not left and sqlite_admitted:
+            window = {}  # the previous group is released before the next one is read
+            ahead.extend(itertools.islice(order, 256 - len(ahead)))
+            window, left = container_parts(root, task_id, ahead)
+            del ahead[:left]
+        left = max(0, left - 1)
+        if (raw := window.get(digest)) is not None:
+            return json.loads(raw)
         try:
             return json.loads(blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
-                                         expected_kind="json", task_id=task_id, admit=_ARCHIVE_ADMISSION.get()))
+                                         expected_kind="json", task_id=task_id, admit=admit))
+        except sqlite3.OperationalError as exc:
+            if sqlite_admitted and busy(exc, exact=True):  # an arbitrary callback can itself refuse with SQLite errors
+                raise EvidenceUnavailable("evidence_unavailable: working checkpoint part is busy", reason="busy") from exc
+            raise
         except FileNotFoundError:
             raise SharedValueMissing(digest, "working checkpoint") from None
         except SidecarCorrupt as exc:  # direct sidecar failure left after the placement search
@@ -394,25 +402,24 @@ def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str 
         if expected_sha256:
             raise ValueError("held working checkpoint is missing") from None
         return b"", {}
-    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+    digest = hashlib.sha256(data).hexdigest() if expected_sha256 or retain_unavailable else ""
+    if expected_sha256 and digest != expected_sha256:
         raise ValueError("held working checkpoint changed")
-    rolling_digest = hashlib.sha256(data).hexdigest() if retain_unavailable else ""
-    state = json.loads(data.decode("utf-8"))
-    wrapper = state if isinstance(state, dict) and state.get("format") == WORKING_SHARED_FORMAT else None
-    if wrapper is not None:
-        state = wrapper.get("state")
+    parsed = json.loads(data.decode("utf-8"))
+    wrapped = isinstance(parsed, dict) and parsed.get("format") == WORKING_SHARED_FORMAT
+    state = parsed.get("state") if wrapped else parsed
     if (not isinstance(state, dict) or state.get("task_id") != str(task_id)
             or int(state.get("task_attempt") or 0) != int(attempt) or not isinstance(state.get("working"), dict)):
         raise ValueError("working checkpoint identity mismatch")
-    if wrapper is not None:
+    if wrapped:
         try:
-            state = expand_working(root, wrapper, str(task_id))
+            state = expand_working(root, parsed, str(task_id))
         except OSError:  # an unreadable copy can still hold the exact bytes
             if not retain_unavailable:
                 raise
-            return b"", {**state, "_pending_rolling_sha256": rolling_digest}
+            return b"", {**state, "_pending_rolling_sha256": digest}
         data = json.dumps(state, ensure_ascii=False).encode("utf-8")
-    return data, {**state, "_pending_rolling_sha256": rolling_digest} if rolling_digest else state
+    return data, {**state, "_pending_rolling_sha256": digest} if retain_unavailable else state
 
 
 def recorded_park(row: Dict[str, Any], attempt: Optional[int]) -> str:
@@ -530,16 +537,14 @@ def adopt_registered_answer(root: Any, task: Dict[str, Any], task_id: str, *, at
         "result": answer["text"] or notice,
     }
     if origin == TERMINAL_ORIGIN_HOST_SALVAGE:
-        # The owed text is the short receipt; the full bytes the host preserved before the
-        # send are the result an ordinary store would have written, with their path.
-        from ouroboros.observability import preserved_salvage_path
+        # The registry's text is a short receipt. Only its delivery ID can bind a full draft.
+        from ouroboros.observability import salvage_for_delivery
 
-        path = preserved_salvage_path(pathlib.Path(registry_root if registry_root is not None else root), task_id)
-        try:
-            if path:
-                fields.update(terminal_salvage_path=path, result=pathlib.Path(path).read_text(encoding="utf-8"))
-        except OSError:
-            log.warning("Preserved host salvage of %s could not be read; the receipt stays the result", task_id)
+        salvage_root = pathlib.Path(registry_root if registry_root is not None else root)
+        path, text = salvage_for_delivery(salvage_root, task_id, answer["delivery_id"])
+        fields["terminal_salvage_path"] = path  # the merge must not keep an earlier answer's path
+        if path:
+            fields["result"] = text
     if answer["text"] and origin:  # the producer's stamp travels; an unstamped legacy row claims none
         fields["terminal_origin"] = origin
     from ouroboros.dialogue_provenance import is_presence_task
@@ -633,7 +638,7 @@ def attach_recovery(root: Any, task: Dict[str, Any], *, source_task_id: str, fro
     queue/snapshot publication, so a crash or refused publication here must find
     the same file and freeze the same bytes again. Only the consumer that loaded
     the frozen source removes it (``consume_recovery``); terminal cleanup removes
-    whatever is left (``discard``)."""
+    its own attempt's file (``discard``), the retirer an earlier one's."""
     from ouroboros.store import StoreBusy
 
     prior = dict(prior_task or {})
@@ -832,8 +837,9 @@ def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
     from ouroboros.saved_state_retirement import retire_rolling
 
     source_task = str(handoff.get("source_task_id") or ctx.task_id)
+    rolling = str(handoff.get("source_kind") or SOURCE_WORKING) == SOURCE_WORKING
     try:
-        if str(handoff.get("source_kind") or SOURCE_WORKING) == SOURCE_WORKING:
+        if rolling:
             path = checkpoint_path(_root(ctx), source_task, int(handoff.get("from_attempt") or 0))
             retire_rolling(_root(ctx), source_task, path)
             return
@@ -843,7 +849,11 @@ def consume_recovery(ctx: Any, handoff: Dict[str, Any]) -> None:
                                                       "resume_reason": "recovered_after_stop"},
                            expected_wait_id=str(handoff["wait_id"]))
     except Exception:
-        log.warning("Recovered source of %s was not retired; terminal cleanup retries", source_task, exc_info=True)
+        if rolling:
+            log.warning("Could not retire %s's earlier rolling checkpoint after recovery; maintenance can retire it once eligible",
+                        source_task, exc_info=True)
+        else:
+            log.warning("Could not mark the recovered owner wait of %s resumed", source_task, exc_info=True)
 
 
 def close_unanswered_calls(messages: List[Dict[str, Any]], kind: str) -> List[str]:

@@ -67,8 +67,8 @@ def _history(kind="thinking"):
 
 
 def _thinking(payload):
-    return [block for row in payload["messages"] for block in row["content"]
-            if block.get("type") in {"thinking", "redacted_thinking"}]
+    return [block for row in payload["messages"] if isinstance(row["content"], list) for block in row["content"]
+            if isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"}]
 
 
 @pytest.fixture
@@ -100,8 +100,8 @@ def lane(tmp_path, monkeypatch):
     pop_replay_omission()
 
 
-def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stream=False):
-    args = (lane.target, messages, None, effort, 64, "auto")
+def _run(lane, messages, *, asynchronous=False, adopt=False, effort="high", stream=False, max_tokens=64):
+    args = (lane.target, messages, None, effort, max_tokens, "auto")
 
     def scope():
         return main_send_scope(None, messages) if adopt else contextlib.nullcontext()
@@ -181,6 +181,84 @@ def test_normal_success_does_not_report_or_adopt_an_omission(lane, asynchronous)
     assert not isinstance(result, BaseException), result
     assert omitted is False and messages == original
     assert len(lane.sent) == 1 and len(lane.builds) == 1 and _thinking(lane.sent[0])
+
+
+@pytest.mark.parametrize("second", ["signature", "output_limit", "below_reserve", "named_model"])
+def test_native_replay_repair_still_runs_after_the_numeric_retry(lane, monkeypatch, second):
+    from ouroboros import usage_accounting as ua
+    from ouroboros.capability_evidence import utc_now_iso
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.response_limits import ResponseLimit
+
+    scope = recipient_scope(lane.target)
+    at = utc_now_iso()
+    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    ctx = ua.PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "native", None,
+        total.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=total, reserve=65_536))
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda *_a, **_kw: ResponseLimit(524_288, "confirmed", "owner_ack", at, route_fp=scope))
+    # The output recovery requires a real HTTP response object, including on this mocked transport.
+    bound = 98_304 if second == "output_limit" else 32_768
+    second_refusal = ("Invalid signature in thinking block" if second == "signature"
+                      else f"Invalid max_tokens value, the valid range of max_tokens is [1, {bound}]")
+    first_refusal = "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]"
+    if second == "named_model":
+        first_refusal = ("max_tokens: 524288 > 393216, which is the maximum allowed number of output tokens "
+                         f"for {lane.target['resolved_model']}")
+        second_refusal = "Invalid signature in thinking block"
+    lane.script[:] = [_Response(400, first_refusal),
+                      _Response(400, second_refusal), _Response()]
+    post = requests.post
+
+    def post_http(url, **kw):
+        fixture = post(url, **kw)
+        response = requests.Response()
+        response.status_code, response.reason, response.url = fixture.status_code, fixture.reason, url
+        response._content, response._content_consumed = fixture.text.encode(), True
+        return response
+
+    monkeypatch.setattr(requests, "post", post_http)
+    messages = _history()
+    original = copy.deepcopy(messages)
+    with ua.bind_physical_attempt_context(ctx):
+        result, omitted = _run(lane, messages, adopt=True, max_tokens=524_288)
+    assert {**lane.sent[0], "max_tokens": 131_072} == lane.sent[1] and _thinking(lane.sent[1])
+    if second in {"output_limit", "below_reserve"}:
+        assert isinstance(result, requests.HTTPError) and second_refusal in str(result)
+        assert len(lane.sent) == 2 and len(lane.builds) == 1
+        assert messages == original and omitted is False and not lane.wire_state.exists()
+        return
+    assert not isinstance(result, BaseException), result
+    assert [sent["max_tokens"] for sent in lane.sent] == [524_288, 131_072, 131_072]
+    assert len(lane.builds) == 2 and not _thinking(lane.sent[2])
+    assert omitted is True and not lane.wire_state.exists()
+
+
+@pytest.mark.parametrize("signature", [True, False], ids=["signature", "overflow"])
+def test_cache_repair_leaves_text_in_native_replay_retry(lane, signature):
+    messages = _history()
+    messages[1]["cache_control"] = {"type": "ephemeral"}
+    original = copy.deepcopy(messages)
+    reason = ("Invalid signature in thinking block" if signature
+              else "prompt is too long: 1000794 tokens > 1000000 maximum")
+    lane.script[:] = [_Response(400, "messages.0.content.0.cache_control: Extra inputs are not permitted"),
+                      _Response(400, reason)]
+    if signature:
+        lane.script.append(_Response())
+    result, omitted = _run(lane, messages, adopt=True)
+    assert lane.sent[0]["messages"][0]["content"][0]["cache_control"]["type"] == "ephemeral"
+    assert lane.sent[1]["messages"][0]["content"] == original[1]["content"]
+    assert _thinking(lane.sent[0]) == _thinking(lane.sent[1]) and _thinking(lane.sent[1])
+    assert omitted is signature and not lane.script
+    if signature:
+        assert result[0]["content"] == "Recovered answer."
+        assert len(lane.sent) == 3 and not _thinking(lane.sent[2])
+        assert lane.sent[2]["messages"][0] == lane.sent[1]["messages"][0]
+    else:
+        assert isinstance(result, requests.HTTPError) and reason in str(result)
+        assert len(lane.sent) == 2 and messages == original and not lane.wire_state.exists()
 
 
 @pytest.mark.parametrize("scenario", ["text_overflow", "no_native_thinking", "status_500"])

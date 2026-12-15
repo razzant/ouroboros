@@ -922,6 +922,18 @@ def _handle_promote_chat_to_task(evt: Dict[str, Any], ctx: Any) -> Dict[str, Any
     return outcome
 
 
+def _dispatch_ensure_project_scope(evt: Dict[str, Any], ctx: Any) -> None:
+    from functools import partial
+    from ouroboros.project_placement import submit_project_write
+
+    def refuse():
+        _emit_routing_receipt(ctx, evt, action="ensure_project_scope", target=str(evt.get("project_id") or ""),
+                              status="rejected", reason="ensure_project_scope_failed", publish=False)
+
+    if not submit_project_write(partial(_handle_ensure_project_scope, dict(evt), ctx), on_stopped=refuse):
+        refuse()
+
+
 def _handle_ensure_project_scope(evt: Dict[str, Any], ctx: Any) -> None:
     """Frozen receipt adapter for placement of the current work."""
     from supervisor.workers import ensure_project_scope

@@ -95,8 +95,10 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
 def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> None:
     """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration."""
     from ouroboros.subagent_worktrees import _force_rmtree
+    from ouroboros.work_domain_commands import checkpoint
 
     common = _common_dir(path, git)  # read before the files, and a copy's own pointer, go
+    checkpoint()
     _force_rmtree(path)  # best-effort; its return value is not a deletion receipt
     if _checking_area_present(path):  # dangling links and unreadable paths are not absence
         raise CheckingAreaUnavailable(f"checking cleanup unverified or residual at {path}")
@@ -197,8 +199,9 @@ def _seat_locked(home: pathlib.Path, *, wait: bool = True, name: str = SEAT_LOCK
 def _git(cwd: Any, *args: str, env: Optional[Dict[str, str]] = None, check: bool = True,
          input_bytes: Optional[bytes] = None, stdout: Any = None) -> subprocess.CompletedProcess:
     from ouroboros.subagent_worktrees import isolated_git_env
+    from ouroboros.work_domain_commands import local_runner
 
-    result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", *args],
+    result = local_runner(subprocess.run)(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=", *args],
                             cwd=str(cwd), stdout=subprocess.PIPE if stdout is None else stdout,
                             stderr=subprocess.PIPE, timeout=600,
                             env={**isolated_git_env(), **(env or {})}, input=input_bytes)

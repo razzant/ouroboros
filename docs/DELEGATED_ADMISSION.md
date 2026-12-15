@@ -507,6 +507,39 @@ first start verifies the originals unless replaced (including `[]`); later start
 select their own. `resource_intent` keeps its contract: `explicit_resource` for a chosen workspace_root,
 `explicit_none` for folderless. The nanny's rights differ from the leaf's.
 
+### Keep a child output for the root and Continue
+
+1. Ask a native child that can run commands to declare a named output, such as
+   `outputs=["handoff.json"]` on `run_command` in its authorized workspace. The
+   host registers it in the child's `artifact_store`. A read-only child can
+   return small text in its answer for the parent to save. Treat a file left
+   only in `task_drive` or the child's disposable working folder as scratch.
+   Dashboard → Storage → Free and ordinary drive settlement reclaim that
+   folder once the child is finished and nothing live holds it; this handoff
+   does not say when that happens.
+2. Use `get_task_result(task_id=<child>, include_authority=True)` to find the
+   saved file's path and SHA-256. Copy-back or settlement puts the child's
+   saved file under `<data root>/task_results/artifacts/<child>/`. A parent whose
+   `runtime_data` reaches that path can open it using `read_file` with
+   `root="runtime_data"` and the saved path. The parent's `artifact_store`
+   selects its own files. Save the input
+   the root will need in the root's own `artifact_store` and check the copy's
+   hash. `write_file` and `read_file` are text tools. For binary data or exact
+   line endings, use an authorized byte copy and check the hash, or have the
+   owner download the child artifact and attach it to the work.
+3. Keep the filename, SHA-256 and canonical path in the root's saved notes or
+   result. The canonical copy is under `<data root>/task_results/artifacts/<root>/`.
+   For a split execution drive, confirm copy-back before relying on that address.
+   An owner **Continue** can use `read_file` with `root="artifact_store"` and
+   that absolute path for text in its immediate predecessor's store. Carry the
+   needed file into the new root's own store if another Continue will need it.
+   The address grants no write access or general access to other tasks' stores.
+
+Ordinary drive retirement leaves the canonical artifact files in place. An
+eligible heavy file can still be proposed for explicit owner release in
+**Storage → Free → Heavy files of finished work**. Keep a file out of that
+selection while the work still needs its bytes.
+
 ## 4. Compatibility floors and applied evidence
 
 The constants in `ouroboros/config.py` answer request-compatibility questions:

@@ -39,11 +39,14 @@ def world(tmp_path, monkeypatch):
     _init_repo(repo)
     data.mkdir()
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.setenv("OUROBOROS_SUBAGENT_WORKTREE_ROOT", str(root))
     return repo, data, root
 
 
-def _copy(world, task_id):
+def _copy(world, task_id, *, kind="plain"):
     repo, data, root = world
+    if kind == "body":
+        return pathlib.Path(body_candidate._provision(repo, task_id, data)["path"])
     return pathlib.Path(sw.provision_worktree(repo_dir=repo, task_id=task_id, worktree_root=root, data_dir=data).path)
 
 
@@ -245,15 +248,18 @@ def test_a_snapshot_surviving_its_removal_keeps_its_row_and_pin_and_only_selects
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
     one = sw.provision_execution_snapshot(target_root=repo, task_id="t1", snapshot_id="snapOne", worktree_root=root, data_dir=data)
     two = sw.provision_execution_snapshot(target_root=repo, task_id="t2", snapshot_id="snapTwo", worktree_root=root, data_dir=data)
+    reasons = {}
     with monkeypatch.context() as failed:
         failed.setattr(sw, "_force_rmtree", lambda _path: None)
-        report = sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"})
+        report = sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"}, reasons=reasons)
     assert report == {"removed": [], "kept": ["snapOne"]}
+    assert reasons == {str(one.path): "other"}
     assert sw.find_execution_snapshot("snapOne", data_dir=data)["removal_failed"]
     assert pathlib.Path(one.path).is_dir() and pathlib.Path(two.path).is_dir()
     assert _git(repo, "rev-parse", "--verify", one.baseline_ref).stdout.strip(), "the pin stays with the row"
     (pathlib.Path(one.path) / "released").touch()
-    assert sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"}) == {"removed": ["snapOne"], "kept": []}
+    report = sw.prune_execution_snapshots(set(), worktree_root=root, data_dir=data, only={"snapOne"}, reasons=reasons)
+    assert report == {"removed": ["snapOne"], "kept": []} and not reasons
     assert not pathlib.Path(one.path).exists() and pathlib.Path(two.path).is_dir()
     assert sw.find_execution_snapshot("snapTwo", data_dir=data) is not None
 
@@ -267,9 +273,7 @@ def test_pruning_locks_only_the_retired_copy_and_preserves_a_concurrent_registra
             target_root=repo, task_id="done", snapshot_id="closed", worktree_root=root, data_dir=data)
         path = pathlib.Path(handle.path)
     else:
-        path = _copy(world, "done")
-        if kind == "body":
-            _set(data, "done", kind="body_candidate")
+        path = _copy(world, "done", kind=kind)
     write_task_result(data, "done", "completed")
     _age(data)
     real_remove, real_drop = sw._force_rmtree, sw._drop_record
@@ -371,9 +375,7 @@ def test_failed_removal_waits_for_changed_directory_identity_without_rewriting_f
                                                  worktree_root=root, data_dir=data)
         path = pathlib.Path(handle.path)
     else:
-        path = _copy(world, "done")
-        if kind == "body":
-            _set(data, "done", kind="body_candidate")
+        path = _copy(world, "done", kind=kind)
     write_task_result(data, "done", "completed")
     _age(data)
     monkeypatch.setattr("supervisor.queue.task_settlement_liveness", lambda _task: False)
@@ -457,9 +459,7 @@ def test_a_deep_survivor_retries_once_in_each_new_process(world, monkeypatch, ki
         path = pathlib.Path(sw.provision_execution_snapshot(
             target_root=repo, task_id="done", snapshot_id="deep", worktree_root=root, data_dir=data).path)
     else:
-        path = _copy(world, "done")
-        if kind == "body":
-            _set(data, "done", kind="body_candidate")
+        path = _copy(world, "done", kind=kind)
     write_task_result(data, "done", "completed")
     _age(data)
     held = path / "nested" / "deep" / "held.txt"

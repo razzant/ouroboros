@@ -153,7 +153,7 @@ def _install(monkeypatch, document: dict) -> dict:
     for key in ("OUROBOROS_SUBAGENTS", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
                 "OPENAI_COMPATIBLE_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_BASE_URL", "USE_LOCAL_MAIN",
                 "LOCAL_MODEL_SOURCE", "OUROBOROS_MODEL", "OUROBOROS_REVIEW_MODELS", "GIGACHAT_CREDENTIALS",
-                "CLOUDRU_FOUNDATION_MODELS_API_KEY", "DEEPSEEK_API_KEY", "MINIMAX_API_KEY", "ZAI_API_KEY"):
+                "CLOUDRU_FOUNDATION_MODELS_API_KEY", "DEEPSEEK_API_KEY", "MINIMAX_API_KEY", "ZAI_API_KEY", "AIMLAPI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     loaded = cfg.normalize_settings_raw(dict(document))
     assert SLOTS not in loaded, "the read seam consumed the lane key"

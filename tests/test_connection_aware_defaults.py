@@ -542,6 +542,101 @@ def test_the_wizard_bootstrap_proposes_on_the_api_of_the_only_named_key(tmp_path
     assert [row.get("api_surface") for row in state["connections"]] == [row.get("api_surface") for row in rows]
 
 
+# --- the profile the bootstrap proposes (``initialState``) follows the connections that serve now ----
+# The wizard mirrors it in ``setupProviderProfile``: one enabled named key of a kind is a source, a key the default
+# override switched off is not, and a named OpenAI key's own API surface decides the Responses profile.
+
+_FIXTURE_KEY = "test-key-not-real"
+
+
+def _key(kind, name, **extra):
+    return {"kind": kind, "name": name, "api_key": _FIXTURE_KEY, "enabled": True, **extra}
+
+
+def _initial(settings):
+    from ouroboros.settings_setup_contract import build_initial_setup_state
+
+    return build_initial_setup_state(settings)
+
+
+def test_a_single_named_aimlapi_key_proposes_its_profile_and_defaults():
+    from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS
+
+    state = _initial(_doc(_key("aimlapi", "work")))
+    assert (state["providerProfile"], state["connections"][0]["kind"]) == ("aimlapi", "aimlapi")
+    assert state["mainModel"] == DIRECT_PROVIDER_DEFAULTS["aimlapi"]["main"] == "aimlapi::anthropic/claude-sonnet-5.5"
+    assert state["lightModel"] == DIRECT_PROVIDER_DEFAULTS["aimlapi"]["light"]
+    # No separate Vision is proposed (an empty one follows Main); a saved choice stays as saved, as does a saved Main.
+    assert state["visionModel"] == "" and "vision" not in DIRECT_PROVIDER_DEFAULTS["aimlapi"]
+    chosen = _doc(_key("aimlapi", "work"), OUROBOROS_MODEL_VISION=state["lightModel"])
+    assert _initial(chosen)["visionModel"] == state["lightModel"]
+    saved = _initial(_doc(_key("aimlapi", "work"), OUROBOROS_MODEL="openai::gpt-x"))
+    assert (saved["providerProfile"], saved["mainModel"]) == ("aimlapi", "openai::gpt-x")
+
+
+def test_only_a_serving_key_is_a_profile_source():
+    def profile(*rows, **flat):
+        return _initial(_doc(*rows, **flat))["providerProfile"]
+
+    off_builtin = {"kind": "openai", "name": "default", "enabled": False}  # the built-in key's default override, off
+    assert profile(off_builtin, _key("aimlapi", "work"), OPENAI_API_KEY=_FIXTURE_KEY) == "aimlapi"
+    assert profile(_key("deepseek", "off", enabled=False), AIMLAPI_API_KEY=_FIXTURE_KEY) == "aimlapi"
+    assert profile(_key("aimlapi", "off", enabled=False)) == "openrouter"
+    # Several keys of one kind are one kind; a flat key beside a named one of another kind is a multi setup.
+    assert profile(_key("aimlapi", "a"), _key("aimlapi", "b"), AIMLAPI_API_KEY=_FIXTURE_KEY) == "aimlapi"
+    assert profile(_key("aimlapi", "work"), DEEPSEEK_API_KEY=_FIXTURE_KEY) == "direct-multi"
+
+
+def test_openrouter_a_compatible_endpoint_and_a_local_source_rank_as_before():
+    named = _key("aimlapi", "work")
+    assert _initial(_doc(named, OPENROUTER_API_KEY=_FIXTURE_KEY))["providerProfile"] == "openrouter"
+    endpoint = _key("openai-compatible", "lab", base_url="https://models.example.test/v1")
+    assert _initial(_doc(named, endpoint))["providerProfile"] == "openai-compatible"
+    legacy = _doc(named, OPENAI_API_KEY=_FIXTURE_KEY, OPENAI_BASE_URL="https://models.example.test/v1")
+    assert _initial(legacy)["providerProfile"] == "openai-compatible"
+    assert _initial({})["providerProfile"] == "openrouter"
+    assert _initial({"LOCAL_MODEL_SOURCE": "org/model"})["providerProfile"] == "local"
+    assert _initial(_doc(named, LOCAL_MODEL_SOURCE="org/model"))["providerProfile"] == "aimlapi"
+
+
+@pytest.mark.parametrize("profiled", [
+    _key("openai-compatible", "qwen", profile="qwencloud", base_url="https://maas.qwencloudapi.com/compatible-mode/v1"),
+    _key("openai-compatible", "kimi", profile="kimi-code", base_url=KIMI_URL),
+], ids=["qwencloud", "kimi-code"])
+def test_a_profiled_compatible_key_counts_only_when_nothing_else_serves(profiled):
+    """QwenCloud and Kimi Code alike, as ``setupProviderProfile`` and ``exclusive_direct_kind`` count them: beside
+    AI/ML API, flat or named, its profile and defaults are proposed; alone it is a compatible setup, as is a server."""
+    from ouroboros.provider_models import DIRECT_PROVIDER_DEFAULTS
+
+    main = DIRECT_PROVIDER_DEFAULTS["aimlapi"]["main"]
+    for aimlapi in (_doc(profiled, _key("aimlapi", "work")), _doc(profiled, AIMLAPI_API_KEY=_FIXTURE_KEY)):
+        state = _initial(aimlapi)
+        assert (state["providerProfile"], state["mainModel"]) == ("aimlapi", main)
+    assert _initial(_doc(profiled))["providerProfile"] == "openai-compatible"
+    lab = _key("openai-compatible", "lab", base_url="https://models.example.test/v1")
+    assert _initial(_doc(profiled, lab, _key("aimlapi", "work")))["providerProfile"] == "openai-compatible"
+
+
+@pytest.mark.parametrize("surface, profile", [
+    ("responses", "openai-responses"), ("chat_completions", "openai"), ("", "openai")])
+def test_a_named_openai_keys_own_surface_picks_the_openai_profile(surface, profile):
+    from ouroboros.provider_models import OPENAI_RESPONSES_DIRECT_DEFAULTS
+    from ouroboros.settings_setup_contract import model_defaults_for_profile
+
+    row = _key("openai", "work", **({"api_surface": surface} if surface else {}))
+    assert _initial(_doc(row))["providerProfile"] == profile
+    if profile == "openai-responses":
+        assert model_defaults_for_profile(profile)["main"] == OPENAI_RESPONSES_DIRECT_DEFAULTS["main"]
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+def test_several_named_openai_keys_leave_the_surface_unguessed_whatever_their_order(order):
+    rows = {"a": _key("openai", "a", api_surface="responses"), "b": _key("openai", "b")}
+    assert _initial(_doc(*(rows[name] for name in order)))["providerProfile"] == "openai"
+    # The built-in key decides alone, whatever named rows stand beside it.
+    assert _initial(_doc(*(rows[name] for name in order), OPENAI_API_KEY=_FIXTURE_KEY))["providerProfile"] == "openai"
+
+
 # --- several direct kinds and no router: unauthored Light follows Main, Fallbacks stay off (owner 2026-11-22) ---
 
 ANTHROPIC_WORK = {"kind": "anthropic", "name": "work", "api_key": "row-anthropic"}

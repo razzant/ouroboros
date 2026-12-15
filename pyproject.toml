@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ouroboros"
-version = "7.13.4a0"
+version = "7.14.1a0"
 description = "Self-creating AI agent with constitution, background consciousness, and persistent identity"
 readme = "README.md"
 license = {text = "MIT"}
@@ -29,6 +29,7 @@ dependencies = [
     "openai>=1.66.0",
     "gigachat>=0.2.1,<0.3",
     "requests",
+    "urllib3>=2.8.1",
     # Runtime self-update and install paths execute ``sys.executable -m pip``.
     # uv-created source/tool environments do not seed pip unless it is declared.
     # Floor: pip's vendored CA bundle drops the distrusted emSign ECC Root CA - G3 from 26.2.2.
@@ -50,9 +51,11 @@ dependencies = [
     # working; that branch stays vulnerable until the app is reinstalled (docs/DEPLOYMENT.md).
     "Pillow>=12.3.0,<13; python_version < '3.11'",
     "Pillow>=13.0.0; python_version >= '3.11'",
-    "pypdf>=7.0",
+    "pypdf>=7.4.0",
     "uvicorn[standard]",
-    "websockets",
+    "websockets>=15.0.1",  # The terminal's asyncio client explicitly disables proxies and redirects.
+    # The editable composer of ``ouroboros interactive``, imported only by that mode.
+    "prompt_toolkit>=3.0.50",
     "pytest>=7.0",
     # Runtime, not test-only: the hermetic commit gate's parallel pass hard-blocks
     # with PREFLIGHT_PLUGIN_MISSING rather than degrading to serial, so a wheel /

@@ -832,13 +832,10 @@ def publish_process_facts(
 
     ``duration_ms`` is always recorded; ``exit_code``/``signal`` only when the
     child actually returned a code (a timeout or a pre-exec failure has none).
-    Returns the facts it published. ``timed_out`` says the host stopped the child on its deadline,
-    ``killed_by_host`` that the host killed it at all (a deadline kill sets
-    both), and ``pre_exec_failure`` carries the typed cause — the exception
-    class the platform raised — of a child that never started. On POSIX a
-    host kill is normally ALSO visible as ``signal``; on Windows it is not,
-    and ``killed_by_host`` beside whatever ``TerminateProcess`` left in
-    ``exit_code`` is the whole honest fact the platform gives.
+    ``timed_out`` says the command wait timed out, independently of ``killed_by_host`` (the caller's termination
+    action, never proof of exit). ``pre_exec_failure`` carries the platform's exception class for a child that
+    never started. An observed POSIX signal comes from the exit code, never from either flag; Windows has no
+    POSIX signal to report. Returns the facts it published.
     """
     facts: Dict[str, object] = {
         "duration_ms": max(0, int((time.monotonic() - float(started_ts)) * 1000)),
@@ -946,3 +943,47 @@ def describe_returncode(returncode: int, *, cwd=None, binding=None,
             target.append(f"skill={binding.skill_name}")
         target_suffix = "; " + ", ".join(target)
     return f"exit_code={returncode}{rendered_suffix}{target_suffix}"
+
+
+def _format_process_output(stdout: str, stderr: str) -> str:
+    """Mask each stream before joining it. Whole text goes to the exact-source delivery, which bounds only the view."""
+    stdout_text = redact_process_data(str(stdout or ""), stream=True)
+    stderr_text = redact_process_data(str(stderr or ""), stream=True)
+    parts = []
+    if stdout_text.strip():
+        parts.append(f"STDOUT:\n{stdout_text}")
+    if stderr_text.strip():
+        parts.append(f"STDERR:\n{stderr_text}")
+    return "\n\n".join(parts) if parts else "STDOUT:\n(empty)"
+
+
+def _publish_finished_process_facts(ctx, res, started_ts) -> int:
+    """Publish typed facts for a returned child; return its measured lifetime in ms."""
+    lived_ms = max(0, int((time.monotonic() - started_ts) * 1000))
+    publish_process_facts(returncode=getattr(res, "returncode", None), started_ts=started_ts,
+                          resolved_runtime=active_resolved_runtime(ctx), memory_oom=getattr(res, "memory_oom", None))
+    return lived_ms
+
+
+def _service_memory_note() -> str:
+    """Where commands get their own memory group, a service does not: say so beside the advice to start one."""
+    from ouroboros import command_memory
+
+    return (" (a service has no memory group of its own here: a runaway one can take the room of the whole runtime)"
+            if command_memory.isolating() else "")
+
+
+def _publish_unfinished_process_facts(ctx, started_ts, *, timed_out=False, spawn_error=None, killed=False,
+                                      memory_oom=None, kill_requested=None) -> None:
+    """The child's missing return code, a timeout, a Stop and a pre-exec refusal are separate facts.
+
+    An OSError at spawn (or a memory refusal) names a pre-exec cause; an error around execution does not.
+    Existing timeout and Stop producers may not carry a request receipt. A retained witness that refused a signal
+    must not be reported as a host kill. Kernel OOM is independent of the host's request.
+    """
+    publish_process_facts(started_ts=started_ts, resolved_runtime=active_resolved_runtime(ctx), timed_out=timed_out,
+                          killed_by_host=kill_requested is not False and (timed_out or killed),
+                          pre_exec_failure=(type(spawn_error).__name__
+                                            if isinstance(spawn_error, OSError)
+                                            or getattr(spawn_error, "memory_oom", None) else ""),
+                          memory_oom=memory_oom or getattr(spawn_error, "memory_oom", None))

@@ -295,13 +295,13 @@ def _asleep(task: Dict[str, Any]) -> bool:
 
 def _sleepers(pending: Iterable[Any]) -> dict[int, tuple[dict, str, bool]]:
     """Pooled sleepers by row identity: the row, its actual folder, and accepted cold custody."""
-    from ouroboros.sleep_custody import carrier_receipt
+    from ouroboros.sleep_custody import carrier_keeps_custody
     from supervisor.conversation_lane import resumes_on_lane
 
     observed = {}
     for task in pending:
         if _is_lane_occupant(task) and (task.get("_budget_pause") or task.get("_budget_pause_resume")):
-            cold = bool(carrier_receipt(task).get("retains_project_lane"))
+            cold = carrier_keeps_custody(task, project_lane=True)
             if (cold or _asleep(task)) and not resumes_on_lane(task):
                 observed[id(task)] = (task, recorded_folder(task) or _body_lane(task), cold)
     return observed
@@ -442,11 +442,12 @@ def task_lane_project_state(running: Any, pending: Any, tid: Any) -> dict:
 
 
 def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authority: str = "",
-                      project: dict | None = None, restore: dict | None = None) -> bool:
+                      project: dict | None = None, restore: dict | None = None, bound_at: str | None = None) -> bool:
     """Mark PENDING work only, under Q, after its durable binding commits.
 
     RUNNING owns its old execution lease until it leaves that execution. Folder
-    and admission evidence are refreshed together at its next assignment.
+    and admission evidence are refreshed together at its next assignment. A
+    repeat of the same binding does not replace an already admitted basis.
     """
     key = str(tid or "")
     scope = str(pid or "").strip()
@@ -463,12 +464,18 @@ def mark_task_project(running: Any, pending: Any, tid: Any, pid: Any, *, authori
         str(row.get("project_id") or "").strip() not in ("", scope) for row in rows
     ):
         return False
+    from ouroboros.project_placement import applied_placement
+    from ouroboros.sleep_custody import carrier_keeps_custody
+
     updated = False
     if project is not None:
         from ouroboros.project_admission import project_admission_basis, validate_project_admission
 
         basis = validate_project_admission(project_admission_basis(scope, project, frozen=True))
     for row in rows:
+        if authority == "binding" and (row.get("_launch_claim") or carrier_keeps_custody(row, project_lane=True)
+                                       or bound_at and applied_placement(row) == bound_at):
+            continue  # a claim, a retained carrier or the applied stamp already owns this execution
         row["project_id"] = scope
         if restore is not None:
             for field in ("project_id", "_project_admission"):

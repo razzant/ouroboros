@@ -24,12 +24,12 @@ On a subscription Main, owned (`@default` included) or on a named engine, an una
 
 ### LLM output token budgets
 
-OpenRouter/Anthropic-compatible calls send `max_tokens`; direct OpenAI sends `max_completion_tokens` (Responses: `max_output_tokens`), never by model name (§10 invariant 13). Budgets are floors lowered by known route maxima:
+`max_tokens` (OpenRouter/Anthropic-compatible), `max_completion_tokens` (OpenAI Chat) and `max_output_tokens` (Responses) follow the API (§10 inv. 13). Floors yield to known route maxima; growth proof is in §6.6.
 
 | Surface | Output-token budget |
 |---------|---------------------|
 | `LLMClient.chat()` / `chat_async()` defaults | 65,536 |
-| Main task loop (`context_budget` reserve; proven ceiling) | 65,536; 131,072 |
+| Main (`context_budget` reserve; proven Auto ceiling) | 65,536; 131,072 |
 | `LLMClient.vision_query()` and VLM tools (`analyze_screenshot`, `vlm_query`) | 32,768 |
 | Light memory drafts (`consolidator.LIGHT_ANSWER_CEILING_TOKENS`) | 16,384 |
 | Post-task evolution promotion decision (`post_task_evolution`; no `max_tokens`, the client default) | 65,536 |
@@ -71,7 +71,8 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | DEEPSEEK_API_KEY | "" | DeepSeek key (`deepseek::`) |
 | ZAI_API_KEY | "" | Z.ai key (`zai::`) |
 | ZAI_PLAN | "" | Endpoint: empty/`payg` or `coding` |
-| OUROBOROS_CONNECTIONS | [] | Extra direct-provider keys/URLs, never exported; launch rows: Turn off, not Remove |
+| AIMLAPI_API_KEY | "" | AI/ML API key (`aimlapi::`); masked in Settings, passed to skills only on manifest request with a grant for their current bytes (§13). If used as a custom secret, rename it and its manifest references before updating. |
+| OUROBOROS_CONNECTIONS | [] | Named provider settings; credentials masked in Settings, list not exported to the host environment. A skill grant covers the whole list, including AI/ML API rows, separately from flat keys. Launch rows: Turn off, not Remove. |
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Named SSH engines (§6) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Owner-confirmed engine store (§6) |
 | OUROBOROS_ENGINE_SCOPES | "[]" | Recipient and scope consent; checked at send (§6) |
@@ -167,7 +168,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_PREFLIGHT_TIMEOUT_SEC | unset | Bounded preflight budget (`preflight_runner.py`; unset 1800, Android 3600, full none) |
 | OUROBOROS_PREFLIGHT_SERIAL | unset | `1` serial pytest; scrubbed from candidate |
 | OUROBOROS_PREFLIGHT_TEST_WORKERS | unset | Env-only: requested xdist workers, capped by memory and other runs (`test_parallelism.py`); scrubbed from candidate |
-| OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Auto-grant manifest requests to hash-bound accepted bytes (§13) |
+| OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS | true | Auto-grant manifest requests to accepted bytes (§13), even before a requested provider key is saved |
 | OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS | true | Derived Built-in trust (`false` = review) until sources saved |
 | OUROBOROS_CONTEXT_MODE | low | Main `nano`/`low`/`max` (brand-new installs `low`; existing unauthored `settings.json` `max`; owner-only outside Cyber; §6) |
 | OUROBOROS_STANDING_TOOLS | "" | Comma-separated built-in tool names, skill names, `ext_<slug>` extension namespaces, or `mcp_<server>` names whose call schemas are pinned from task start in `low`/`max` (`tool_policy.py`; §6) |
@@ -243,6 +244,7 @@ Direct prefixes hit official APIs while proxies/mirrors (and Z.ai's China host) 
 - **DeepSeek (`deepseek::`)**: `DEEPSEEK_BASE_URL`, `DEEPSEEK_REASONING_EFFORT_ALIASES`; forced tools disable thinking.
 - **MiniMax**: `MINIMAX_DIRECT_DEFAULTS` (saved choices stay); exact direct `MiniMax-M3.1-Flash` maps none/minimal→low, ultra→max (`MINIMAX_FLASH_EFFORT_ALIASES`); `reasoning_split=true` replays verbatim same-route (display-only details; live wire unverified). Move PAYG M2.7 pins before [18 Nov 2026](https://platform.minimax.io/docs/faq/models.md).
 - **Z.ai (`zai::`)**: GLM via `ZAI_PLAN`/`resolve_zai_base_url` and `ZAI_REASONING_EFFORT_ALIASES` (absent `reasoning_effort` runs at max); forced tool choice keeps its tier; 429 code 1113 is billing (Coding Plan keys on PAYG included), so Test reports `No credits`, not `Rate limited`.
+- **AI/ML API (`aimlapi::`)**: fixed `AIMLAPI_BASE_URL`, no redirects or ambient SDK credentials (`net_transport.profiled_client`); `/models` lists rows typed `openai/chat-completions`. A sole key proposes Main and Light (`AIMLAPI_DIRECT_DEFAULTS`), with no deep-review or Vision pin. Vision follows Main when unset; only an explicit Vision route gets video, audio or PDF originals. Requests use automatic routing without a zero-retention requirement. Loop and ledger take a usable standard price first, then `meta.usage.usd_spent` (the [final stream chunk](https://docs.aimlapi.com/capabilities/request-tracing-and-cost), or also the error object on failure). An explicit zero is a price; an unreadable amount stays `cost_invalid`. No manual tariff applies (`manual_pricing.PINNED_ROUTES`): a zero rate cannot admit paid work at the limit. `meta.provider` names the intermediary's reported upstream, which may not be the ultimate provider ([contributor probes](https://github.com/razzant/ouroboros/pull/5240), 9 Dec 2026). Tests use synthetic frames; no full live reply is recorded.
 - **GigaChat (`gigachat::`)**: native `gigachat` library (`llm_gigachat.py`, not compatible lane), one tool call/turn, omits `reasoning_effort` (hidden reasoning can exhaust the output budget and return empty content); with no live cost source, cost stays unknown, never a static tariff; scope rows retrieve on their own window (§6 Review stack).
 
 ---

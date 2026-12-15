@@ -714,7 +714,7 @@ _profiled_client_classes: dict = {}
 
 
 def _profiled_client_class(base):
-    """Do not inherit ambient SDK headers or allow redirects for a bound profile key.
+    """Do not inherit ambient SDK headers or allow redirects for a bound key (``profiled_client``).
 
     The SDK rereads OPENAI_CUSTOM_HEADERS and organization/project even in copy/with_options.
     In particular an ambient Authorization header can replace or duplicate the bound key.
@@ -733,11 +733,11 @@ def _profiled_client_class(base):
 
 
 def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
-    """The openai SDK client class for ``target``: the SDK's own, its keyless form, its query form, or both.
+    """The openai SDK client class for ``target``: ordinary, profiled, keyless or query-bearing as needed.
 
     Only the route declares an endpoint keyless (``target["keyless"]``: the dedicated
     OpenAI-compatible endpoint saved without a key, "Leave empty for no auth"); a key on
-    the target always wins, and every other target gets the SDK class unchanged. openai 2.x
+    the target always wins. openai 2.x
     refuses a blank key twice before any HTTP: construction raises "Missing credentials"
     and each request "Could not resolve authentication method". A route that needs its key
     and has none refuses here instead, typed (``credential_refusal.require_key``; a compatible route with no address,
@@ -771,8 +771,11 @@ def _keyless(target: Dict[str, Any]) -> bool:
 
 def profiled_client(target: Dict[str, Any]) -> bool:
     """Whether ``target``'s client is the profiled one, which drops the SDK's environment (``_profiled_client_class``):
-    the one predicate client construction and ``sdk_environment_identity`` share; a keyless target is never it."""
-    return target.get("provider") == "openai-compatible" and bool(target.get("profile")) and not _keyless(target)
+    a compatible row's ``profile`` (QwenCloud, Kimi Code) or AI/ML API, the one predicate client construction and
+    ``sdk_environment_identity`` share; a keyless target is never it."""
+    profiled = target.get("provider") == "aimlapi" or (
+        target.get("provider") == "openai-compatible" and bool(target.get("profile")))
+    return profiled and not _keyless(target)
 
 
 _SDK_ACCOUNT_ENV = {"organization": "OPENAI_ORG_ID", "project": "OPENAI_PROJECT_ID"}
@@ -810,7 +813,7 @@ def sdk_environment_identity(target: Dict[str, Any]) -> list:
     (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
     organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
     ``Authorization`` a keyless endpoint omits from every request, and all of it on a profiled client
-    (``profiled_client``: QwenCloud, Kimi Code)."""
+    (``profiled_client``: QwenCloud, Kimi Code, AI/ML API)."""
     if profiled_client(target):
         return []  # its client drops the SDK's environment (``_profiled_client_class``)
     direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}

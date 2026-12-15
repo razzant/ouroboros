@@ -205,6 +205,19 @@ def test_part_bytes_decides_which_elements_stay_inline_and_expansion_never_searc
     assert sv.tokenize({"messages": [public, carrier]}, _json_bytes, part_bytes=part_bytes) is None
 
 
+def test_expand_order_names_what_expand_resolves_in_its_order():
+    """A reader may fetch ahead of ``expand``: ``expand_order`` yields each position ``expand`` resolves, in its
+    order, a repeat as often as it occurs, never a token-shaped dict inside an element or outside the rule."""
+    a, b, c = ("a" * 64, "b" * 64, "c" * 64)
+    document = {"messages": [sv.token(a), {"role": "user", "inner": [sv.token(b)]}, sv.token(b), sv.token(a), "x"],
+                "nested": {"deeper": {"schemas": [sv.token(c), sv.token(a)]}, "plain": [1, [sv.token(a)]]},
+                "lists": [[sv.token(b)]], "value": {"ref": sv.token(c)}, "count": 3}
+    resolved: list = []
+    sv.expand(document, lambda digest: resolved.append(digest) or {})
+    assert list(sv.expand_order(document)) == resolved == [a, b, a, c, a]
+    assert list(sv.expand_order(["not", "a", "dict"])) == []
+
+
 def test_a_dangling_reference_is_malformed_never_a_shorter_document():
     document = {"messages": [{"role": "user", "content": "one"}, {"role": "user", "content": "two"}]}
     tokenized = sv.tokenize(document, _json_bytes)

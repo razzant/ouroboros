@@ -411,15 +411,19 @@ def test_body_candidate_captures_files_the_patch_rules_exclude_and_releases_igno
     seed_result(data, "t-body", {"id": "t-body", "task_id": "t-body", "status": "completed"})
     row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body", "branch": "cand-b", "candidate_id": "c1"}
 
-    # A failed capture of the non-ignored excluded file keeps the candidate, and writes nothing.
-    with monkeypatch.context() as failing:
-        failing.setattr(wr, "capture_workspace_to_container", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
-        held = body_candidate.retention_verdict(row, expired=True, data_dir=data)
-    assert held["remove"] is False and held["reason"] == "unproven_excluded_inputs"
-
-    # Captured: scratch.tmp reads back byte-exact from the task's container; the ignored file is listed, not captured.
+    # A preview only prepares the Git commit. The body copy lock owns both publications.
     verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
     assert verdict["remove"] is True and verdict["reason"] == "preserved_on_pin" and "ignored" not in verdict
+    assert not tss.list_sources(data, "t-body", category="workspace_residual")
+    with monkeypatch.context() as failing:
+        failing.setattr(wr, "capture_workspace_to_container", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk")))
+        with sw._record_lock(cand, data, op="test-body-residual"):
+            assert not body_candidate.verdict_holds(row, held := dict(verdict), data_dir=data)
+    assert held["refusal"] == "unproven_excluded_inputs"
+
+    # Captured: scratch.tmp reads back byte-exact from the task's container; the ignored file is listed, not captured.
+    with sw._record_lock(cand, data, op="test-body-residual"):
+        assert body_candidate.verdict_holds(row, verdict, data_dir=data)
     sources = tss.list_sources(data, "t-body", category="workspace_residual")
     blobs = {tss.get_source_bytes(data, "t-body", s["path"]) for s in sources if "/blobs/" in s["path"]}
     assert b"excluded but not ignored\n" in blobs and b"ignored notes\n" not in blobs
@@ -441,6 +445,8 @@ def test_body_candidate_captures_an_excluded_file_beside_a_named_pipe_and_goes(t
     row = {"path": str(cand), "repo_dir": str(repo), "task_id": "t-body-fifo", "branch": "cand-fifo", "candidate_id": "c-fifo"}
     verdict = body_candidate.retention_verdict(row, expired=True, data_dir=data)
     assert verdict["remove"] is True and verdict["reason"] == "no_unique_work"
+    with sw._record_lock(cand, data, op="test-body-residual"):
+        assert body_candidate.verdict_holds(row, verdict, data_dir=data)
     blobs = {tss.get_source_bytes(data, "t-body-fifo", s["path"])
              for s in tss.list_sources(data, "t-body-fifo", category="workspace_residual") if "/blobs/" in s["path"]}
     assert b"excluded but not ignored\n" in blobs
@@ -579,14 +585,20 @@ def test_saved_state_retirement_replay_no_unbound_and_no_false_sources_sqlite(tm
     vpath = folder / ref["path"]
     info = tsv.ContainerEntryStat(size=len(payload), mtime_ns=time.time_ns(),
                                   rel_path=ref["path"], sha256=ref["sha256"], container_path=tss.container_path_for_task(data, tid))
+    call = observability.persist_call(data, task_id=tid, call_id="llm_1_request", call_type="llm_request",
+                                      payload={"messages": [{"role": "user", "content": "fixture"}]})
+    request = Path(call["manifest_ref"]["path"]).relative_to(data).as_posix()
     # First retirement writes JSONL line and retires row in sources.sqlite; packed=[] because .xz doesn't hold it.
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
-                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, request=request, recorded=set(), packed=[])
+    [line] = ssr.retired_lines(data, tid)
+    assert line["verified_request"] == request
     assert "sources.sqlite" not in ssr.retired_message(data, tid, vpath.name)
-    # Replay with key already in recorded does not raise UnboundLocalError.
-    recorded = {(vpath.name, info.st_size, info.st_mtime_ns)}
+    # Replay syncs the recorded generation without adding another retirement line.
     ssr._retire(data, vpath, "owner-wait", info, task_id=tid, status="completed",
-                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=recorded, packed=[])
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, request=request,
+                recorded=ssr._recorded(data, tid), packed=[])
+    assert ssr.retired_lines(data, tid) == [line]
 
 
 def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypatch):
@@ -637,8 +649,11 @@ def test_backslash_branch_seat_retirement_and_custody_safety(tmp_path, monkeypat
     loose_dup.parent.mkdir(parents=True, exist_ok=True)
     loose_dup.write_bytes(b'{"dup":1}')
     lst = loose_dup.lstat()
+    call = observability.persist_call(data, task_id="t-dup", call_id="llm_1_request", call_type="llm_request",
+                                      payload={"messages": [{"role": "user", "content": "fixture"}]})
+    request = Path(call["manifest_ref"]["path"]).relative_to(data).as_posix()
     ssr._retire(data, loose_dup, "owner-wait", lst, task_id="t-dup", status="completed",
-                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, sources=["call1"], recorded=set(), packed=[])
+                when={"finished_at": "2026-01-01T00:00:00+00:00"}, days=7, request=request, recorded=set(), packed=[])
     assert not loose_dup.exists() and tss.get_source_bytes(data, "t-dup", ref_dup["path"]) is None
 
     # 6. try_adopt_unadopted_drive returns "deferred" on StoreBusy or stop.
@@ -1342,17 +1357,17 @@ def test_filename_sanitization_discard_offer_capture_id_and_work_domain(tmp_path
             wd_events.append(f"copy_file:{Path(source).name}")
             shutil.copy2(source, target)
 
-        def _wd_discard(p):
-            wd_events.append(f"discard:{Path(p).name}")
-            shutil.rmtree(p, ignore_errors=True)
+        def _wd_remove(p):
+            wd_events.append(f"remove_tree:{Path(p).name}")
+            shutil.rmtree(p)
 
         mp.setattr(work_domain, "is_work", lambda p: Path(p) == wt_f1)
         mp.setattr(work_domain, "private_dir", _wd_private)
         mp.setattr(work_domain, "copy_file", _wd_copy)
-        mp.setattr(work_domain, "discard", _wd_discard)
+        mp.setattr(work_domain, "remove_tree", _wd_remove)
         assert trail in wr.safe_checkout_work(wt_f1)["untracked"]
     assert wd_events[0] == f"private_dir:{wt_f1.name}" and wd_events[1] == "copy_file:index"
-    assert wd_events[-1].startswith("discard:obo-residual-index-")
+    assert wd_events[-1].startswith("remove_tree:obo-residual-index-")
 
 
 def test_remote_ignored_post_receipt_tamper_work_domain_batch_and_posix_bytes(tmp_path: Path, monkeypatch):

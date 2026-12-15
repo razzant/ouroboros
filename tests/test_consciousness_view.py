@@ -304,8 +304,13 @@ def test_a_wake_reads_its_cache_writes_once_and_carries_them_in_every_form(monke
     monkeypatch.setattr(view, "place_views", lambda root, window: None)
     monkeypatch.setattr(consciousness_wake, "observe_wake", lambda root, **kw: SimpleNamespace(full_text=lambda: "EVENTS"))
     monkeypatch.setattr(consciousness_wake, "previous_wake_text", lambda *a, **kw: "none")
-    monkeypatch.setattr(consciousness_wake, "bind_wake_observation",
-                        lambda root, task, observation, render: forms.extend([render("OVERVIEW"), render("POINTER")]))
+
+    def bind(root, task, observation, render, *, opening, safety):
+        assert str(opening) == task["text"]
+        assert callable(safety[0])
+        forms.extend([render("OVERVIEW"), render("POINTER")])
+
+    monkeypatch.setattr(consciousness_wake, "bind_wake_observation", bind)
     task = {"id": "w1", "chat_id": 1, "text": "[Wake-up · heartbeat]", "metadata": {}, "_wake_prepare": {
         "boundary": None, "since": 10.0, "now": 20.0, "reason": "heartbeat", "level": "act", "repo_dir": str(repo),
         "last_wake_at": 5.0, "last_wake_task_id": "", "disabled_tools": [], "counted_roots": [], "max_tasks": 2,

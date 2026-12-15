@@ -184,10 +184,10 @@ def _task_for_sources(task_id: Any) -> str:
         return "review-ledger"
 
 
-def retain_text_source(drive_root: Any, task_id: str, *, record_id: str, seat_id: str, role: str,
-                       part: str = "", text: Any) -> Dict[str, Any]:
+def retain_text_source(drive_root: Any, task_id: str, *, record_id: str, seat_id: str, role: str, part: str = "",
+                       text: Any, on_error: Callable[[Exception], Any] = lambda exc: None, loose: bool = False) -> Dict[str, Any]:
     """Retain one brief or one raw answer as exact bytes BEFORE any index row names
-    it. A failure is recorded as an ``unavailable`` ref, never dropped."""
+    it. A failure is recorded as an ``unavailable`` ref, never dropped, unless ``on_error`` raises its own refusal."""
     body = str(text if text is not None else "")
     ref: Dict[str, Any] = {"role": role, "part": part, "seat_id": seat_id, "chars": len(body),
                            "status": "retained" if body else "empty", "ref": None}
@@ -195,13 +195,13 @@ def retain_text_source(drive_root: Any, task_id: str, *, record_id: str, seat_id
         return ref
     try:
         from ouroboros.artifacts import store_actor_source_bytes
-
         owner = _task_for_sources(task_id)
         ref["ref"] = store_actor_source_bytes(
-            drive_root, owner, category=_SOURCE_CATEGORY, data=body.encode("utf-8"), extension="txt",
+            drive_root, owner, category=_SOURCE_CATEGORY, data=body.encode("utf-8"), extension="txt", loose=loose, fsync=loose,
             source_id=f"review-ledger-{record_id}-{seat_id}-{role}" + (f"-{part}" if part else ""))
         ref["task_id"] = owner
     except Exception as exc:
+        on_error(exc)
         ref.update(status="unavailable", error=f"{type(exc).__name__}: {exc}")
     return ref
 

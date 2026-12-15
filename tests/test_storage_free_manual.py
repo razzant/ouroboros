@@ -456,6 +456,69 @@ def test_the_discard_removes_exactly_that_copy_and_keeps_every_saved_fact(copies
     assert load_task_result(copies[0], "finished")["status"] == "completed"
     run = owner.projection(copies[0])["run"]
     assert (run["removed"], run["selected"], run["groups"]) == (1, 1, [])
+    assert run["includes_payloads"] is False, "copies alone: the counted size is theirs"
+
+
+@pytest.mark.parametrize("stage", ["proof", "unregister", "last_unregister", "returned"])
+def test_discard_stop_keeps_the_addressed_result_at_the_deletion_boundary(copies, monkeypatch, stage):  # noqa: F811
+    from ouroboros import workspace_residual
+    from ouroboros.storage_free_view import request_sentence
+    from ouroboros.tools.shell_process import CommandStopped
+
+    monkeypatch.setattr(body, "live_lineage_processes", lambda *_args: [])
+    _, path, unique = _held(copies)
+    _, other, other_unique = _held(copies, "second")
+    owner = _ready(copies, {"second": False})
+    group = next(group for group in owner._plan["groups"] if group["id"] == "working_copies")
+    group["excluded"].sort(key=lambda item: item.path != path)
+    chosen = [row["id"] for row in _page(owner, copies)["items"]
+              if stage in ("proof", "unregister") or row["path"] == str(path)]
+    operations, real = [], owner._read_git
+
+    def read(root, cmd, **kwargs):
+        boundary = "status" in cmd if stage == "proof" else cmd[:3] == ["git", "worktree", "remove"]
+        if not boundary:
+            return real(root, cmd, **kwargs)
+        operation = owner.projection(root)["operation"]
+        operations.append(operation)
+        if stage != "proof":
+            assert owner.cancel(operation)
+        with owner._watch_command():
+            assert stage == "proof" and owner.cancel(operation)
+            raise CommandStopped(cmd, "", "", exit_observed=True)
+
+    monkeypatch.setattr(owner, "_read_git", read)
+    if stage == "returned":
+        discard = workspace_residual.discard_unsaved_copy
+
+        def partial(target):
+            assert Path(target) == path
+            unique.unlink()
+
+        def then_stop(*args, **kwargs):
+            result = discard(*args, **kwargs)
+            assert result is False and sw._record_at(path, copies[0])["removal_failed"]
+            operation = owner.projection(copies[0])["operation"]
+            assert owner.cancel(operation)
+            operations.append(operation)
+            return result
+
+        monkeypatch.setattr(sw, "_force_rmtree", partial)
+        monkeypatch.setattr(workspace_residual, "discard_unsaved_copy", then_stop)
+    assert _discard(owner, copies, chosen)["started"]
+    view = owner.projection(copies[0])
+    assert view["stop"] == {"operation": operations[0], "phase": "running", "state": "stopped"}
+    run = view["run"]
+    assert (run["removed"], run["not_started"], run["failed"]) == {
+        "proof": (0, 2, 0), "unregister": (1, 1, 0), "last_unregister": (1, 0, 0), "returned": (0, 0, 1),
+    }[stage]
+    assert view["state"] == ("stopped" if stage in ("proof", "unregister") else "done")
+    assert unique.is_file() is (stage == "proof")
+    assert other.is_dir() and other_unique.read_bytes() == b"only here"
+    if stage == "returned":
+        assert path.is_dir() and run["stopped"] is False and _outcome(owner, copies)[0] == "failed"
+        sentence = request_sentence({"outcome": run, "stop": view["stop"]})
+        assert "some files may have been deleted; 1 failed" in sentence and "Stop interrupted" not in sentence
 
 
 def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # noqa: F811
@@ -468,7 +531,7 @@ def test_the_discard_leaves_a_record_of_what_was_lost(copies, monkeypatch):  # n
     monkeypatch.setattr(server_maintenance, "_prune_event", lambda *args, **kwargs: events.append(kwargs["report"]))
     _discard(owner, copies)
     assert events[0]["manual_discards"] == {row["id"]: {"unsaved_count": 1, "unsaved_bytes": 9}}
-    assert row["id"] in events[0]["removed_ids"]
+    assert row["id"] in events[0]["removed_ids"] and "includes_payloads" not in events[0]
 
 
 def test_commits_on_its_branch_stay_with_the_branch(copies):  # noqa: F811
@@ -616,6 +679,92 @@ def test_a_repository_inside_a_copy_is_named_at_once_and_only_its_counted_bytes_
 
     _preview(owner, copies[0], copies[0].parent)  # a new list, counted: the bytes it names are what a discard accepts
     assert _discard(owner, copies) == {"started": True, "reason": ""} and not path.exists()
+
+
+@pytest.mark.parametrize("case", ("files", "empty-dirs", "skipped-entries", "short-folders"))
+def test_discard_stop_interrupts_the_nested_size_walk_before_removal(copies, monkeypatch, case):  # noqa: F811
+    """Stop interrupts the real recheck even when the progress clock never advances."""
+    from stat import S_IFLNK
+
+    from ouroboros import work_domain
+
+    path = Path(_copy(copies).path)
+    vendors = [_vendored(path, f"vendor-{i}") for i in range(3 if case == "short-folders" else 1)]
+    entries = set()
+    if case != "short-folders":
+        tail = vendors[0] / "stop-test-tail"
+        tail.mkdir()
+        for i in range(3):
+            entry = tail / f"stop-test-entry-{i}"
+            if case == "empty-dirs":
+                entry.mkdir()
+            else:
+                entry.touch()
+            entries.add(entry.name)
+
+    _fake_sizer(monkeypatch)
+    owner = _ready(copies)
+    row, loss = _loss(owner, copies)
+    assert all(loss[vendor.name] > 0 for vendor in vendors) and not row["manual"].get("needs_count")
+    record = sw._record_at(path, copies[0])
+    assert record
+    named_roots = {str(vendor) for vendor in vendors}
+    real_roots = {os.path.realpath(vendor) for vendor in vendors}
+    walk, listing_stat, open_root = storage.size_paths, storage._listing_stat, storage._open_root
+    seen, opened, completed, stops = [], [], [], []
+
+    def press_stop():
+        stops.append(owner.cancel(owner.projection(copies[0])["operation"]))
+
+    def observe_entry(entry, directory_fd):
+        info = listing_stat(entry, directory_fd)
+        if entry.name in entries:
+            seen.append(entry.name)
+            if len(seen) == 1:
+                press_stop()
+            if case == "skipped-entries":
+                return SimpleNamespace(st_mode=S_IFLNK)  # real skip branch without Windows symlink privileges
+        return info
+
+    def observe_root(base, parts):
+        if not parts and base in real_roots:
+            opened.append(base)
+        return open_root(base, parts)
+
+    def observe_walk(paths, **kwargs):
+        if len(paths) != 1 or paths[0] not in named_roots:
+            return walk(paths, **kwargs)
+
+        def after_size(_row):
+            if case == "short-folders" and not completed:
+                press_stop()  # first short walk is done; discard's recheck still owes the next two
+
+        result = walk(paths, **{**kwargs, "clock": lambda: 0.0, "sleep": lambda _: None, "each": after_size})
+        completed.append(paths[0])
+        return result
+
+    remove_tree = work_domain.remove_tree
+
+    def remove(target, **options):
+        assert target != path, "no checkout removal may start after Stop inside its proof"
+        return remove_tree(target, **options)
+
+    monkeypatch.setattr(storage, "_listing_stat", observe_entry)
+    monkeypatch.setattr(storage, "_open_root", observe_root)
+    monkeypatch.setattr(storage, "size_paths", observe_walk)
+    monkeypatch.setattr(work_domain, "remove_tree", remove)
+    assert _discard(owner, copies)["started"]
+    assert stops == [True]
+    assert opened == [os.path.realpath(vendors[0])]
+    if case == "short-folders":
+        assert completed == [str(vendors[0])]
+    else:
+        assert len(seen) == 1 and not completed
+    assert _outcome(owner, copies) == ("not_started", None)
+    view = owner.projection(copies[0])
+    assert (view["state"], view["stop"]["state"], view["run"]["failed"]) == ("stopped", "stopped", 0)
+    assert all((vendor / "lib.bin").read_bytes() == b"v" * 4096 for vendor in vendors)
+    assert sw._record_at(path, copies[0]) == record
 
 
 @pytest.mark.skipif(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0,

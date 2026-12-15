@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import copy
 import contextlib
-import functools
 import contextvars
 import hashlib
 import json
@@ -38,6 +37,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import (
     ACTIVE_MODEL_SETTING_KEYS,
+    AIMLAPI_BASE_URL,
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
     RouteParts,
@@ -159,7 +159,8 @@ def _resolve_or_provider(connection_routing: Any = None) -> Dict[str, Any]:
 
 def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list], *, drive_root: Any = None,
                             tools: Any = None, reply_tokens: int = 0, parameters: frozenset = frozenset(),
-                            mind: bool = True) -> Dict[str, Any]:
+                            mind: bool = True, processing_mode: Optional[str] = None, input_counts=None,
+                            catalog=None) -> Dict[str, Any]:
     """Chat provider filters composed through the single OpenRouter composer.
 
     Authority precedence:
@@ -179,10 +180,9 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     missing filter lets an endpoint drop or refuse fields.
     """
     from ouroboros.config import get_runtime_mode
-    from ouroboros.llm_helper_window import wire_input_tokens, wire_reply_ceiling
     from ouroboros.model_slots import resolve_processing_preference
     from ouroboros.openrouter_routing import compose_openrouter_routing_for_dispatch, merge_owner_words_layers
-    from ouroboros.response_limits import response_limit_for_target
+    from ouroboros.openrouter_serving_fit import comparison_fields
     from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
     from ouroboros.serving_preferences import (
         attach_mind_layer_shed_context, canonical_route_key, prepare_dispatch_refusal_layers, stamp_refusal_drop_provenance,
@@ -195,7 +195,7 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     owner_floor = _resolve_or_provider(target.get("provider_routing"))
     route_key = canonical_route_key(route_model)
     ctx_work_opts, ctx_work_by, ctx_rt_mode = current_work_route_binding(route_key)
-    if isinstance(target, Mapping) and "work_route_options" in target and target["work_route_options"] is not None:
+    if target.get("work_route_options") is not None:
         work_opts, work_by = copy.deepcopy(target["work_route_options"]), str(target.get("work_route_options_by") or "mind").strip() or "mind"
     else:
         work_opts, work_by = ctx_work_opts, ctx_work_by
@@ -221,15 +221,13 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
     # and suppress mind standing ({} != None) so mind preferences cannot veto owner_words.
     eff_owner_words, eff_work_mind = (merge_owner_words_layers(owner_words_opts, work_opts), {}) if work_by == "owner_words" and work_opts is not None else (owner_words_opts, work_opts)
     effective_mode = str(target.get("effective_runtime_mode") or ctx_rt_mode or get_runtime_mode() or "").strip()
-    proc_mode = str((target["processing_preference"] if isinstance(target, Mapping) and "processing_preference" in target else resolve_processing_preference()) or "").strip()
-    limit = functools.cache(lambda: response_limit_for_target(target))
+    proc_mode = processing_mode if processing_mode is not None else str((target["processing_preference"] if "processing_preference" in target else resolve_processing_preference()) or "").strip()
     common = dict(route_model=route_model, route_key=route_key, host_pins=pins, owner_floor=owner_floor,
-                  owner_words_options=eff_owner_words, cyber_pro=mode_has_unrestricted_agency(effective_mode), processing_mode=proc_mode)
+                  owner_words_options=eff_owner_words, cyber_pro=mode_has_unrestricted_agency(effective_mode),
+                  processing_mode=proc_mode, catalog=catalog)
     composed = compose_openrouter_routing_for_dispatch(
         **common, standing_options=standing_opts, work_options=eff_work_mind,
-        request_input=(lambda: wire_input_tokens(target, messages, tools)) if messages else None, reply_tokens=reply_tokens,
-        request_parameters=parameters,
-        reply_for=(lambda routing: wire_reply_ceiling(reply_tokens, limit(), target, routing)) if messages and reply_tokens else None)
+        **comparison_fields(target, messages, tools, reply_tokens, parameters, counts=input_counts))
     if isinstance(target, dict):
         prov = dict(composed.provenance)
         stamp_refusal_drop_provenance(prov, standing_refused, work_refused)
@@ -239,7 +237,6 @@ def openrouter_chat_routing(target: Mapping[str, Any], messages: Optional[list],
             drive_root=drive_root, composed_provider=composed.provider, owner_baseline_provider=base_prov,
             eff_work_mind=eff_work_mind, standing_opts=standing_opts, provenance=prov)
     return composed.provider
-
 
 def _resolver_route(model: str) -> RouteParts:
     """The route the resolver reads: always the network's, where a trailing `` (local)`` is part of the model id."""
@@ -412,13 +409,10 @@ class OriginalNotHeld(ProviderNotDispatched):
 
 
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
-    """The keepalive client and default headers for ``target``'s SDK client.
-
-    Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
-    cannot omit its conversation header; a send carrying an attached original goes to the
-    resolved address or nowhere. Only other routes keep the old unlabelled
-    SDK fallback if a redirect-free transport cannot be built. A route to the person's own model takes a client whose
-    sends can be cut (``net_transport.sdk_http_client``)."""
+    """The keepalive client and default headers for ``target``'s SDK client. Dedicated OpenRouter, OpenCode Go, a send
+    carrying an attached original and each profiled client (``net_transport.profiled_client``: QwenCloud, Kimi Code,
+    AI/ML API) refuse an SDK fallback; other routes may drop app identity to take the SDK's default. The person's own
+    model takes a client whose sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
 
     single_send = single_physical_send_active()
@@ -439,9 +433,10 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
             # Go requires the conversation headers, so the SDK's ordinary fallback
             # (which may follow redirects) cannot serve this route.
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenCode Go")
-        logging.getLogger(__name__).warning(
-            "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
-        headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
+        if OPENROUTER_APP_HEADERS.keys() & headers.keys():
+            logging.getLogger(__name__).warning(
+                "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
+            headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
     return http_client, headers
 
 
@@ -488,11 +483,12 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # accepted for foreign turns — probed 2026-09-01).
         return {"api_key": get("api_key", ""), "base_url": DEEPSEEK_BASE_URL, "default_headers": {},
                 "requires_reasoning_echo": True, **_DIRECT_LANE}
-    if provider == "zai":
-        # Plan-selected official endpoint (PAYG default; the Coding Plan endpoint is
-        # intended for supported tools only).
+    if provider == "zai":  # the plan selects the endpoint (provider_models.ZAI_PLAN_ENDPOINTS)
         return {"api_key": get("api_key", ""), "base_url": resolve_zai_base_url(get("plan", "")),
                 "default_headers": {}, **_DIRECT_LANE}
+    if provider == "aimlapi":  # fixed: its key goes only to AIMLAPI_BASE_URL, which answers no redirect
+        return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {},
+                "follow_redirects": False, **_DIRECT_LANE}
     if provider == "cloudru":
         return {"api_key": get("api_key", ""),
                 "base_url": (get("base_url", "") or "").strip() or "https://foundation-models.api.cloud.ru/v1",
@@ -867,7 +863,7 @@ class _ProviderRoutingMixin:
             return resolved_model
         if provider == "claudexor":
             return f"claudexor::{resolved_model}"
-        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai"}
+        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai", "aimlapi"}
         return f"{provider if known else 'openai-compatible'}/{resolved_model}"
 
     def _resolve_remote_target(

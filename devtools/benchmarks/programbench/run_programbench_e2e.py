@@ -40,6 +40,7 @@ from devtools.benchmarks.common.run_roots import (
     run_root,
     safe_join_under,
 )
+from devtools.benchmarks.common.secrets import declared_settings_view
 from devtools.benchmarks.programbench.programbench_adapter import (
     _checkpoint_task_id,
     build_instruction,
@@ -87,43 +88,18 @@ def _ensure_docker_host() -> None:
         os.environ["DOCKER_HOST"] = f"unix://{colima_sock}"
 
 
-def _setting_or_env(settings: dict[str, Any], key: str) -> str:
-    """Settings value with env fallback — the server treats settings.json as SSOT
-    and falls back to the launch environment for keys it does not carry."""
-    raw = settings.get(key)
-    if raw is None or str(raw).strip() == "":
-        raw = os.environ.get(key, "")
-    return str(raw or "").strip()
-
-
 def _active_direct_provider(settings: dict[str, Any]) -> str:
-    """Mirror config._exclusive_direct_remote_provider_env over settings+env.
+    """The direct kind the server respells saved ids onto (``server_runtime.apply_runtime_provider_defaults``),
+    decided over settings+env: the one direct-only kind (``exclusive_direct_kind``) whose built-in connection
+    serves (``proposal_connection``). Only presence is read; nothing is granted.
 
-    '' means the OpenRouter-style route (or an ambiguous key set), where
-    ``provider/model`` ids are canonical and must NOT be rewritten.
+    '' means the OpenRouter-style route (or an ambiguous key set, or a kind reached only through
+    named connections), where ``provider/model`` ids are canonical and must NOT be rewritten.
     """
-    if any(
-        _setting_or_env(settings, key)
-        for key in ("OPENROUTER_API_KEY", "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_BASE_URL")
-    ):
-        return ""
-    direct = [
-        provider
-        for provider, key in (
-            ("openai", "OPENAI_API_KEY"),
-            ("anthropic", "ANTHROPIC_API_KEY"),
-            ("minimax", "MINIMAX_API_KEY"),
-            ("cloudru", "CLOUDRU_FOUNDATION_MODELS_API_KEY"),
-            ("deepseek", "DEEPSEEK_API_KEY"),
-            ("zai", "ZAI_API_KEY"),
-        )
-        if _setting_or_env(settings, key)
-    ]
-    if _setting_or_env(settings, "GIGACHAT_CREDENTIALS") or (
-        _setting_or_env(settings, "GIGACHAT_USER") and _setting_or_env(settings, "GIGACHAT_PASSWORD")
-    ):
-        direct.append("gigachat")
-    return direct[0] if len(direct) == 1 else ""
+    from ouroboros.provider_models import exclusive_direct_kind, proposal_connection
+
+    kind = exclusive_direct_kind(settings)
+    return kind if kind and proposal_connection(kind, settings) == "" else ""
 
 
 def preflight_model_slots(settings_path: pathlib.Path, *, solve_model: str = "") -> dict[str, str]:
@@ -142,11 +118,12 @@ def preflight_model_slots(settings_path: pathlib.Path, *, solve_model: str = "")
             settings = loaded
     except (OSError, json.JSONDecodeError):
         settings = {}
+    settings = declared_settings_view(settings, os.environ)
     provider = _active_direct_provider(settings)
     problems: list[str] = []
     slots: dict[str, str] = {}
     for key in _MODEL_ID_SLOT_KEYS:
-        raw = _setting_or_env(settings, key)
+        raw = str(settings.get(key) or "").strip()
         if not raw:
             continue
         parts = [part.strip() for part in raw.split(",") if part.strip()]

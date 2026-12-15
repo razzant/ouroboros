@@ -49,7 +49,9 @@ def test_each_boundary_replaces_one_attempt_file_with_the_one_serializer(tmp_pat
     ctx.task_attempt = 2  # a later attempt is a different single writer
     wc.save_round(limit_ctx, "ready")
     assert _file(tmp_path, attempt=2).is_file() and _file(tmp_path, attempt=1).is_file()
-    wc.discard(tmp_path, "pause-task")
+    wc.discard(tmp_path, "pause-task", 2)  # an attempt retires its own file; an earlier one's is the retirer's
+    assert _file(tmp_path, attempt=1).is_file() and not _file(tmp_path, attempt=2).exists()
+    wc.discard(tmp_path, "pause-task", 1)
     assert not list(_file(tmp_path).parent.glob("working_checkpoint-a*"))
 
 

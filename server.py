@@ -37,7 +37,7 @@ from ouroboros.server_entrypoint import (ResetLaunch, ServerAdmissionRefused, ad
                                          find_free_port, parse_server_args, raise_gc_threshold, reserved_service_ports,
                                          shorten_switch_interval, unisolated_test_root, write_port_file)
 from ouroboros.launcher_bootstrap import automatic_launch_allowed
-from ouroboros import body_adoption, consciousness_clock, display_projections, host_notice, places, process_scope, server_boot, store_switch
+from ouroboros import body_adoption, display_projections, host_notice, places, process_scope, server_boot, store_switch
 from ouroboros.server_web import TEXT_COMPRESSION, ServedUI
 from ouroboros.config import resolve_port_file
 from ouroboros.process_logging import configure_process_logging
@@ -379,20 +379,19 @@ def _handle_bridge_update_batch(bridge, updates, offset: int, ctx: Any, cursor: 
         reply_source = origin_message_ref if msg.get("accepted_source_ref") else None
         def reply(body: str, status: str = "completed", said=None) -> None:  # said: a host notice's fields (principle 7)
             ctx.send_with_budget(chat_id, body, **host_notice.carried(host_operation_reply_kwargs(reply_source, status, client_message_id), said), role="system", system_type="command_reply")
-        def _stamp_owner_activity(live: dict) -> None:
+        def bind_primary_owner(live: dict) -> None:
             # Global owner = primary chat for outbound notices (web on desktop, the first
             # transport on headless Colab), bound once — only into a slot KNOWN to be empty.
             if control_value(live, "owner_id") == (True, None) and external_identity_present:
                 live["owner_id"] = user_id
                 live["owner_chat_id"] = _owner_binding_chat_id(ctx, chat_id, is_external_transport)
-            live["last_owner_message_at"] = now_iso
-            consciousness_clock.note_owner_zone(live, task_metadata, own=not is_external_transport or bound_external_owner, message=origin_message_ref, at=now_iso, accepted=msg.get("accepted_source_row"))
 
-        try:
-            if not declared:
-                ctx.update_state(_stamp_owner_activity)
-        except StateUnavailable as exc:
-            log.warning("Owner activity not stamped: %s", exc)  # the message itself still proceeds
+        if not declared:
+            display_projections.record_owner_activity(
+                ctx, st, now_iso, bind_primary_owner, ordinary=not is_slash_command,
+                sender=(sender_id, conversation_id) if is_external_transport else None,
+                owns_zone=not is_external_transport or bound_external_owner,
+                metadata=task_metadata, accepted=msg.get("accepted_source_row"), message=origin_message_ref)
 
         if not text and not image_base64 and not (task_metadata or {}).get("chat_attachment_uploads"):
             continue

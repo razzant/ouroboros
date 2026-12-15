@@ -717,6 +717,82 @@ def test_a_continued_fork_reads_its_predecessors_memory_export_through_its_linea
         assert "FORK-LOCAL EDIT" not in memory and memory.startswith("⚠️"), memory
 
 
+def test_continue_reads_a_named_child_handoff_after_drive_settlement(pool):
+    from hashlib import sha256
+
+    from ouroboros import artifacts, headless, task_custody
+    from ouroboros.agent_startup_checks import validate_task_authority_sources
+    from ouroboros.contracts.task_contract import build_task_contract
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.core import _write_file
+    from ouroboros.tools.core_file_tools import _read_file, display_source_segments
+    from ouroboros.tools.control_task_results import _get_task_result
+    from ouroboros.tools.registry import ToolContext
+    from supervisor.queue_transitions import task_settlement_interlock, task_settlement_liveness
+    from tests.test_continue_api_opening import _door
+    from tests.test_continue_execution_budget import _start
+
+    _pool_ready(pool.mp, pool.workers)
+    response = _door(pool).post("/api/tasks", json={"description": "Collect the child's handoff"})
+    assert response.status_code == 200, response.text
+    parent = response.json()["task_id"]
+    pool.mp.setattr(pool.workers, "WORKERS", {})
+    sent, _ = _start(pool, parent, executed=5)
+
+    child, name = "handoff-child", "handoff.json"
+    expected = '{"input":"café"}\n'.encode("utf-8")
+    digest = sha256(expected).hexdigest()
+    drive = headless.prepare_task_drive(pool.root, child, "empty")
+    scratch = drive / name
+    scratch.write_bytes(expected)
+    registered = artifacts.copy_file_to_task_artifacts(SimpleNamespace(drive_root=drive, task_id=child),
+                                                       scratch, kind="process_output")
+    lineage = {"parent_task_id": parent, "root_task_id": parent, "delegation_role": "subagent"}
+    write_task_result(drive, child, "completed", result="Saved handoff.json", artifacts=[registered],
+                      artifact_status="ready", **lineage)
+    write_task_result(pool.root, child, "running", child_drive_root=str(drive), **lineage)
+    # The real copy-back publishes the answer and the file while the parent still runs. When the
+    # child's drive goes is the settlement's business, not this handoff's.
+    copied = headless.copy_child_task_result(pool.root, {"id": child, "drive_root": str(drive)})
+    assert [row["name"] for row in copied["artifacts"]] == [name]
+    assert parent in pool.workers.RUNNING
+
+    repo = pool.root / "repo"
+    caller = ToolContext(repo_dir=repo, drive_root=pool.root, task_id=parent)
+    authority = json.loads(_get_task_result(caller, child, include_authority=True))["authority"]
+    saved = next(item for item in authority["artifacts"] if item["name"] == name)
+    assert saved["sha256"] == digest
+    assert pathlib.Path(saved["path"]) == artifacts.task_artifact_dir_path(pool.root, child) / name
+    shown = _read_file(caller, root="runtime_data", path=saved["path"])
+    assert caller.last_read_view and caller.last_read_view["source_revision"] == digest, shown
+    spans = display_source_segments(caller.last_read_view, shown)
+    assert spans, shown
+    handed_off = "".join(shown[start:end] for start, end, _ in spans)
+    assert handed_off.encode("utf-8") == expected
+    assert _write_file(caller, root="artifact_store", path=name, content=handed_off).startswith("OK:")
+    parent_file = artifacts.task_artifact_dir_path(pool.root, parent) / name
+    assert parent_file.read_bytes() == expected
+
+    _provider_failed(pool, parent, sent)
+    # Copy-back publishes the file before maintenance finishes retaining the child's history refs.
+    headless.retry_child_task_refs(pool.root, drive, child)
+    report = task_custody.settle_child_drive(pool.root, child, drive, live=task_settlement_liveness,
+                                             guard=task_settlement_interlock)
+    assert report["status"] == "removed" and not drive.exists(), report
+    successor, _ = _continue(pool, parent)
+    assert validate_task_authority_sources(SimpleNamespace(drive_root=pool.root), successor) == {}
+    reader = ToolContext(repo_dir=repo, drive_root=pool.root, task_id=successor["id"])
+    reader.task_contract = build_task_contract(successor)
+    shown = _read_file(reader, root="artifact_store", path=str(parent_file))
+    assert reader.last_read_view and reader.last_read_view["source_revision"] == digest, shown
+    spans = display_source_segments(reader.last_read_view, shown)
+    assert spans and "".join(shown[start:end] for start, end, _ in spans).encode("utf-8") == expected, shown
+    # The child's canonical copy still exists; the successor only inherits its parent's store.
+    assert pathlib.Path(saved["path"]).read_bytes() == expected
+    denied = _read_file(reader, root="artifact_store", path=saved["path"])
+    assert denied.startswith("⚠️") and reader.last_read_view is None, denied
+
+
 @pytest.mark.parametrize("left", ["scratch-only", "nothing"])
 def test_a_removed_drive_is_never_advertised_and_a_scratch_folder_is_named_as_itself(pool, tmp_path_factory, monkeypatch,
                                                                                       left):

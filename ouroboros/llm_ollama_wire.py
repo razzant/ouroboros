@@ -253,7 +253,8 @@ def native_copy(target, messages, image_urls=None, alternating=None, paged=False
 
 
 def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
-                *, stream, response_format, window, image_urls=None, alternating=None, tools_optional=False):
+                *, stream, response_format, window, image_urls=None, alternating=None, tools_optional=False,
+                defer_reply=False):
     """``alternating``: send the copy a strict template accepts (a Jinja template Ollama took from a GGUF refused the
     ordinary one, ``local_role_order``); None asks the route's record. Go templates join turns themselves.
 
@@ -292,7 +293,8 @@ def payload_for(target, messages, tools, reasoning_effort, max_tokens, tool_choi
             if target.get("ollama_tools") is False:  # Ollama refuses it; the caller's other routes take the round
                 target["tools_refused"] = template_caution(REFUSED if NO_WALK.get() else ROUTED, target,
                                                            target.get("ollama_selected") or target["resolved_model"])
-    logical = bound_reply_allowance(target, logical)
+    if not defer_reply:  # only raised Main limits wait for the clock-stamped native copy
+        logical = bound_reply_allowance(target, logical)
     payload = {"model": logical["model"], "messages": rows, "stream": bool(stream),
                "truncate": False, "shift": False, "options": {"num_predict": logical["max_tokens"]}}
     if window:

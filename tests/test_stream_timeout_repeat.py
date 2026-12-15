@@ -273,6 +273,90 @@ def test_first_timeout_then_success_sends_exactly_twice_and_keeps_the_failed_att
     assert {k: v for k, v in llm.sent[0].items() if k != "timeout"} == {k: v for k, v in llm.sent[1].items() if k != "timeout"}
 
 
+@pytest.mark.parametrize("mode", ["max", "low"], ids=["exact-max-ask", "ordinary-child"])
+def test_timeout_repeat_keeps_the_reduced_cap_and_the_original_routing(wire_env, sleeps, monkeypatch, mode):
+    import httpx
+    from openai import APIStatusError
+    from ouroboros.capability_evidence import utc_now_iso
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.model_wait import task_model_wait_scope
+    from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
+    from ouroboros.pricing import PricingSchedule
+    from ouroboros.primary_route_observation import failed_attempt_facts
+    from ouroboros.response_limits import ResponseLimit
+    from ouroboros.subagent_bootstrap import bootstrap_before_context, is_configured_api_child
+    from ouroboros.task_results import write_task_result
+
+    monkeypatch.delenv("OUROBOROS_OR_PROVIDER", raising=False)
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(wire_env))
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", wire_env)
+    error = {"type": "invalid_request_error", "message": "Invalid max_tokens value, the valid range of max_tokens is [1, 393216]"}
+    response = httpx.Response(400, json={"error": error}, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"))
+    llm = WireLLM(APIStatusError("output refused", response=response, body=error), timeout_wire(), ok_wire())
+    scope, at = recipient_scope(llm._resolve_remote_target(MODEL)), utc_now_iso()
+    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    ctx = ua.PhysicalAttemptContext(f"owner_{mode}", mode, "fresh_route_usage", scope, "round", None,
+        total.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=total, reserve=65_536))
+    catalog = {name: PricingSchedule((0.5, 0.05, None, 2.0), source={
+        "tag": name, "endpoint_tag": name, "provider_name": name, "status": 0,
+        "context_length": total.tokens, "max_completion_tokens": cap,
+    }) for name, cap in (("small", 131_072), ("wide", 524_288))}
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *_a, **_kw: catalog)
+    monkeypatch.setattr("ouroboros.response_limits.response_limit_for_target",
+                        lambda *_a, **_kw: ResponseLimit(524_288, "confirmed", "owner_ack", at, route_fp=scope))
+    usage, requested, priced = {}, [], []
+    record = call_mod.record_main_request
+    monkeypatch.setattr(call_mod, "record_main_request", lambda *a, **kw: (requested.append(kw["max_tokens"]), record(*a, **kw))[1])
+
+    def price(request, **_kw):
+        priced.append((request.max_completion_tokens, (request.sealed_layout.get("route_drop") or {}).get("drop_code")))
+        return request.max_completion_tokens / 524_288
+
+    monkeypatch.setattr(ua, "_reservation_cost", price)
+
+    def heard(capture):
+        if mode == "max" and capture.state in OBSERVED:
+            usage.setdefault(call_mod.MAX_ASK_ATTEMPTS_KEY, {})[capture.attempt_id] = capture.candidate_raw_sha256
+
+    # The selected API child's saved mind layer must yield for 524,288; it fits the reduced send, but that alone
+    # cannot select it for a repeat of the already composed provider request.
+    tool_ctx = ToolRegistry(repo_dir=wire_env, drive_root=wire_env)._ctx
+    configured = {"route": {"kind": "api_model"}, "route_options": {"only": ["small"]}, "route_options_route": MODEL}
+    task = {"id": CHILD, "type": "task", "parent_task_id": PARENT, "root_task_id": PARENT,
+            "configured_subagent": configured}
+    write_task_result(wire_env, PARENT, "running", root_task_id=PARENT)
+    write_task_result(wire_env, CHILD, "running", parent_task_id=PARENT, root_task_id=PARENT,
+                      delegation_role="subagent")
+    tool_ctx.task_id = CHILD
+    tool_ctx.task_metadata = task
+    bootstrap_before_context(tool_ctx, task, object())
+    assert is_configured_api_child(tool_ctx)
+    messages = [{"role": "system", "content": "Preserve the evidence."}, {"role": "user", "content": "research"}]
+    with (ua.usage_scope(ua.UsageScope(drive_root=wire_env, task_id=CHILD, root_task_id=PARENT)),
+          task_model_wait_scope(task=task, drive_root=wire_env, event_queue=None, worker_slot_held=False,
+                                owner_control=lambda: "") as waiter, observe_dispatch(heard)):
+        waiter.tool_context = tool_ctx
+        msg, _cost = call_llm_with_retry(llm, messages, MODEL, None, "low", 3,
+            wire_env / "logs", CHILD, 1, None, usage, "task", max_tokens=524_288,
+            configured_api_child=is_configured_api_child(tool_ctx), physical_context=ctx)
+    assert msg["content"] == "Recovered answer." and len(sleeps) == 1 and TIMEOUT_REPEAT_KEY not in usage
+    assert requested == [524_288, 524_288]
+    assert [post["max_tokens"] for post in llm.sent] == [cap for cap, _ in priced] == [524_288, 131_072, 131_072]
+    assert priced[0][1] == priced[2][1] == "pool_window_too_small"  # not a silently ignored child-layer fixture
+    assert all("only" not in post["extra_body"].get("provider", {}) for post in llm.sent)
+    assert len({post["extra_body"]["session_id"] for post in llm.sent}) == 1
+    assert {k: v for k, v in llm.sent[1].items() if k != "timeout"} == {k: v for k, v in llm.sent[2].items() if k != "timeout"}
+    rows = attempts(wire_env)
+    assert len({row["attempt_id"] for row in rows}) == 3 and rows[1]["state"] == "unresolved" and rows[2]["state"] == "settled"
+    assert [row["reservation_upper_bound_usd"] for row in rows] == [1.0, 0.25, 0.25]
+    failure, = (row for row in usage["llm_call_refs"] if row.get("explicit_timeout"))
+    assert failure["physical_attempt_id"] == rows[1]["attempt_id"]
+    facts = failed_attempt_facts({**usage, "_last_llm_failure": failure}, MODEL, False)
+    assert "sent reply allowance 131,072" in facts and "524,288" not in facts
+
+
 def test_a_code_less_typed_timeout_frame_earns_the_same_one_repeat(wire_env, sleeps):
     """No HTTP-shaped code (a ``stream_rejected`` provider error) but the provider's typed ``error_type``."""
     llm, usage = WireLLM(timeout_wire(code=None), timeout_wire(code=None, gen="gen-2"), ok_wire()), {}

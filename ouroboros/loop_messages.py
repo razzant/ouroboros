@@ -5,7 +5,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 
 from __future__ import annotations
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
+from ouroboros.context_budget import FIT_RESERVE_PREFIX, HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
@@ -993,7 +993,9 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                          focus_fact: str = "", subagents_fact: Optional[str] = None,
                          now: Optional[float] = None) -> tuple[str, Dict[str, Any]]:
     """Build the round's ``[CONTEXT_FACTS]`` text and its structured delta state (5A)."""
-    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS, delta_segment, facts_delta_baseline, over_target_cue
+    from ouroboros.context_budget import (
+        OWNER_LOW_TARGET_TOKENS, PLANNED_REPLY_CAP_PREFIX, delta_segment, facts_delta_baseline, over_target_cue,
+    )
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
     from ouroboros.event_usage import format_cumulative_token_fact
@@ -1058,16 +1060,18 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
             how = "fresh same-model measurement at comparable input size"
         if usage.get("_context_measurement_basis") == "refused_input":  # a changed candidate is counted, not stated
             how = "host estimate at the density of the size-refused request: its provider-stated input over its estimate"
-        floor = int(usage.get("_context_response_reserve_tokens") or reserve or 0)
+        planned_cap = int(reserve or 0)
+        floor = int(usage.get("_context_response_reserve_tokens") or planned_cap)
+        fit_suffix = f" ({FIT_RESERVE_PREFIX}{floor:,})" if floor != planned_cap else ""
         parts.append(f"input ~{int(estimate):,} before this line ({how})")
-        delta_segment(parts, carried, delta_state, "reserve", f"reply reservation {int(reserve or 0):,}"
-                      + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else ""))
-        # Known-window admission acts on this prediction; a reservation is no provider observation.
+        delta_segment(parts, carried, delta_state, "reserve", f"{PLANNED_REPLY_CAP_PREFIX}{planned_cap:,}{fit_suffix}")
+        # Admission prices the fit reserve; each physical attempt records what it actually sends.
         parts.append(f"predicted free ~{int(capacity) - int(estimate) - floor:,}" if capacity is not None
                      and refused is None else "free unknown (acceptance established no reply room)")
         book = int(usage.get("_context_required_book_tokens") or 0)
         if effective_target is not None:  # a directly required handbook stands beside the target, never inside it
             input_only = target_input is not None
+            balance_suffix = "" if input_only else fit_suffix
             excess = (int(estimate) - int(effective_target) - book) if input_only else (
                 int(estimate) + floor - int(effective_target) - book)
             if excess > 0:
@@ -1083,14 +1087,12 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                 cue = over_target_cue(input_only=input_only, compact_callable=compact_callable, window_capped=capped)
                 emit_cue = bool(cue and (not over_active or cue_shown != cue))
                 cue_suffix = f" ({cue})" if emit_cue else ""
-                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
-                parts.append(f"over target {excess:,}{cue_suffix}{floor_suffix}")
+                parts.append(f"over target {excess:,}{cue_suffix}{balance_suffix}")
                 delta_state["over_target_active"] = True
                 if emit_cue:
                     delta_state["over_target_cue_shown"] = cue
             else:
-                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
-                parts.append(f"target room {-excess:,}{floor_suffix}")
+                parts.append(f"target room {-excess:,}{balance_suffix}")
                 delta_state["over_target_active"] = False
     from ouroboros.context_compaction import context_units
     from ouroboros.tools.compact_context import view_count_facts

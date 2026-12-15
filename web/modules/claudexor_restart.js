@@ -14,6 +14,7 @@
 //
 // Pure helpers up top are node-tested without a DOM.
 
+import { writeText } from './kept_rows.js';
 import { apiFetch } from './api_client.js';
 import { RESTART_ENDPOINT } from './claudexor_status_store.js';
 import { openConfirmDialog } from './confirm_dialog.js';
@@ -194,7 +195,7 @@ export function createRestartController({ store, render = () => {}, onStart = ()
     function paint(button, payload, blocked = false) {
         if (!button) return;
         button.hidden = !restartOffered(payload);
-        button.textContent = view.busy ? RESTART_BUSY_LABEL : RESTART_LABEL;
+        writeText(button, view.busy ? RESTART_BUSY_LABEL : RESTART_LABEL);
         button.disabled = Boolean(view.busy || blocked);
     }
     return { run, paint, clear() { view.note = null; },
