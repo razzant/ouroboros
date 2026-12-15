@@ -97,21 +97,92 @@ _PRESS_RECORDER = """(ids) => {
         document.addEventListener(type, () => { window.__rwPress[type] = rects(); }, { capture: true, once: true });
 }"""
 
-# Every frame for a while: one row's word, the reason beside it and settledness, its ⋯ and any open shared menu.
-_FRAME_RECORDER = """([selector, ms]) => {
-    window.__rwFrames = [];
-    const start = performance.now();
-    const tick = () => {
+# Every frame of one row from the call on, read after the app's own work of the frame and before its paint (an
+# observer made in a frame's animation callback is delivered after the app's, as in test_feed_session_replay_browser.py
+# KEY_FRAMES): its word, the reason beside it, tone and settledness, its ⋯, the list's note and any open shared menu,
+# whether that menu is drawn and whether it is this row's own (its ⋯ says it is open). The call returns the row as it
+# stands then. `first` is the first frame whose row differs from the row at the call. That frame and each `stop()` end
+# the run `rest` frames later; a held read ends only `rest` frames past a `stop()`. With `quizId` the observation is the
+# reading place instead of the work row: whether that exact question appeared, took focus or offered Back.
+_FRAME_RECORDER = """([selector, rest, untilStop, quizId]) => {
+    const read = quizId ? () => {
+        const back = document.querySelector('#page-chat .rw-back');
+        return { scroll: document.getElementById('chat-messages').scrollTop, back: Boolean(back && !back.hidden),
+            questionFocused: document.activeElement?.classList.contains('chat-quiz-question'),
+            cards: document.querySelectorAll(`.chat-quiz-card[data-quiz-id="${CSS.escape(quizId)}"]`).length };
+    } : () => {
         const row = document.querySelector(selector);
+        const note = row?.closest('.rw-surface')?.querySelector('.rw-note');
         const menu = document.querySelector('body > .task-control-menu');
-        window.__rwFrames.push({ t: Math.round(performance.now() - start),
-            word: row?.querySelector('.rw-word')?.textContent || '',
-            secondary: row?.querySelector('.rw-secondary')?.textContent || '', settled: row?.dataset.settled || '',
-            more: Boolean(row?.querySelector('.rw-more')),
-            menu: menu ? [...menu.querySelectorAll('.task-control-item')].map((item) => item.dataset.taskControl) : null });
-        if (performance.now() - start < ms) requestAnimationFrame(tick);
+        const box = menu?.getBoundingClientRect();
+        return { word: row?.querySelector('.rw-word')?.textContent || '',
+            secondary: row?.querySelector('.rw-secondary')?.textContent || '', tone: row?.dataset.tone || '',
+            settled: row?.dataset.settled || '', more: Boolean(row?.querySelector('.rw-more')),
+            note: note && !note.hidden ? note.textContent : '',
+            menu: menu ? [...menu.querySelectorAll('.task-control-item')].map((item) => item.dataset.taskControl) : null,
+            menuShown: Boolean(box?.width && box?.height) && getComputedStyle(menu).visibility !== 'hidden',
+            owned: row?.querySelector('.rw-more')?.getAttribute('aria-expanded') === 'true' };
+    };
+    const base = read(), start = performance.now();
+    const changed = (frame) => ['word', 'secondary', 'tone', 'settled', 'more'].some((key) => frame[key] !== base[key]);
+    const run = window.__rwFrames = { base, frames: [], first: null, end: null, done: false };
+    run.stop = () => { run.end = run.frames.length + rest; };
+    const probe = document.body.appendChild(document.createElement('div'));
+    probe.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none';
+    const sample = () => {
+        const frame = { t: Math.round(performance.now() - start), ...read() };
+        run.frames.push(frame);
+        if (run.first === null && changed(frame)) {
+            run.first = run.frames.length - 1;
+            if (!untilStop) run.stop();
+        }
+        if (run.end !== null && run.frames.length >= run.end) { run.done = true; probe.remove(); }
+    };
+    const tick = () => {
+        if (run.done) return;
+        const seen = new ResizeObserver(() => { seen.disconnect(); sample(); });
+        seen.observe(probe);
+        requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
+    return base;
+}"""
+# The frames a recording keeps after its row first differs (or after its last stop): the 1.2 s the fixed windows
+# watched, at 60 Hz. A menu that goes a frame late or comes back within them fails; a slower engine only watches longer.
+_FRAMES_AFTER = 72
+
+# The header of the one held read `Transport.release(task_id, tagged=route)` answers marked, its value the task id.
+HELD_READ = "x-test-held-read"
+
+# Observe the product's own Response.json() call on that exact reply, without changing its returned promise. Its
+# successfully decoded fixture starts the tail of the recording before the caller's next paint. A failed or wrong
+# reply cannot make an absent menu/card count as protection against a valid late reply.
+_HELD_READ = """([header, taskId, quizId]) => {
+    const json = Response.prototype.json;
+    const read = window.__rwRead = { taskId, quizId, frame: null, error: null };
+    Response.prototype.json = function () {
+        const body = json.call(this);
+        if (this.headers.get(header) !== taskId) return body;
+        Response.prototype.json = json;
+        body.then(detail => {
+            if (!this.ok) { read.error = `task detail HTTP ${this.status}`; return; }
+            if (detail?.task_id !== taskId || detail.status !== 'running') {
+                read.error = `expected running ${taskId}, got ${detail?.task_id} (${detail?.status})`;
+                return;
+            }
+            if (quizId) {
+                const quiz = detail.owner_quiz?.[quizId], room = detail.question_rooms?.[quizId];
+                if (quiz?.quiz_id !== quizId || quiz.state !== 'open' || !quiz.question || !quiz.options?.length
+                    || room?.state !== 'known' || room.chat_id !== 1 || room.project_id !== '') {
+                    read.error = `expected open question ${quizId} with text, choices and Main as its resolved room`;
+                    return;
+                }
+            }
+            read.frame = window.__rwFrames.frames.length;
+            window.__rwFrames.stop();
+        }, error => { read.error = `task detail JSON rejected: ${error}`; });
+        return body;
+    };
 }"""
 
 _CLIPBOARD = """(() => {
@@ -132,6 +203,63 @@ OTHER_PROJECT = {"id": "rw-proj-two", "name": "Release notes", "chat_id": 43, "l
 
 def settle_frames(page):
     page.evaluate(_SETTLE_FRAMES)
+
+
+def wait_for_reading(page, at, *, tolerance=2, back_hidden=False):
+    return page.wait_for_function("""([at, tolerance, backHidden]) => {
+        const feed = document.getElementById('chat-messages');
+        const placed = !feed.closest('[hidden], [inert]') && feed.clientHeight > 0
+            && feed.scrollTop > 0 && feed.scrollTop < feed.scrollHeight - feed.clientHeight
+            && Math.abs(feed.scrollTop - at) <= tolerance
+            && document.getElementById('chat-scroll-bottom').classList.contains('visible')
+            && (!backHidden || document.querySelector('#page-chat .rw-back')?.hidden);
+        if (!placed) { delete feed.__rwReadingSample; return false; }
+        // A visible feed is not necessarily laid out at rest. The same interior position and bounds
+        // must hold across consecutive painted frames, even if the first scroll already hit its target.
+        const sample = `${feed.scrollTop}:${feed.scrollHeight}:${feed.clientHeight}`;
+        if (feed.__rwReadingSample !== sample) { feed.__rwReadingSample = sample; return false; }
+        delete feed.__rwReadingSample;
+        return feed.scrollTop;
+    }""", arg=[at, tolerance, back_hidden], polling="raf").json_value()
+
+
+def place_main_reader(page, fraction):
+    # Hydration opens at the latest message in two frames; place the reader after that work, away from either edge.
+    feed = page.locator('#chat-messages[data-history-hydrated="true"]')
+    feed.wait_for(state="visible")
+    settle_frames(page)
+    at = feed.evaluate("(el, fraction) => { const at = Math.round(el.scrollHeight * fraction); el.scrollTop = at; return at; }",
+                       fraction)
+    return wait_for_reading(page, at)
+
+
+def recorded_frames(page, what):
+    """The run `_FRAME_RECORDER` took, once it ended; twenty seconds without its end is a failure, not a wait."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    try:
+        page.wait_for_function("() => window.__rwFrames.done || window.__rwRead?.error", timeout=20_000)
+    except PlaywrightTimeoutError:
+        state = page.evaluate("() => ({ first: window.__rwFrames.first, last: window.__rwFrames.frames.slice(-3),"
+                              " read: window.__rwRead ?? null })")
+        raise AssertionError(f"the recording never ended ({what}): {state}") from None
+    run = page.evaluate("() => ({ frames: window.__rwFrames.frames, first: window.__rwFrames.first,"
+                        " read: window.__rwRead ?? null })")
+    assert not (run["read"] and run["read"]["error"]), (what, run["read"])
+    return run
+
+
+def release_and_record(transport, held, task_id, selector, *, quiz_id=None):
+    """Record from before release through the first frame after valid JSON and the 72 following frames."""
+    page = transport.page
+    page.evaluate(_FRAME_RECORDER, [selector, _FRAMES_AFTER + 1, True, quiz_id])
+    page.evaluate(_HELD_READ, [HELD_READ, task_id, quiz_id])
+    transport.hold.discard(task_id)
+    transport.release(task_id, tagged=held)
+    run = recorded_frames(page, f"after the page parsed the held {task_id} detail")
+    read, frames = run["read"], run["frames"]
+    assert read and read["frame"] is not None and len(frames) - read["frame"] == _FRAMES_AFTER + 1, read
+    return read, frames
 
 
 def _ts(minute, second=0):
@@ -284,22 +412,26 @@ class Transport:
             return
         self._detail(route, task_id)
 
-    def _detail(self, route, task_id):
+    def _detail(self, route, task_id, headers=None):
         detail = self.details.get(task_id)
         if detail is None:
-            route.fulfill(status=404, json={"error": "task not found"})
+            route.fulfill(status=404, json={"error": "task not found"}, headers=headers)
         else:
-            route.fulfill(json=detail)
+            route.fulfill(json=detail, headers=headers)
 
     def _decision(self, route):
         self.posts.append((urlparse(route.request.url).path, route.request.post_data_json or {}))
         route.fulfill(json={"ok": True, "state": "answered"})
 
     # -- driving
-    def release(self, task_id):
+    def release(self, task_id, tagged=None):
+        """Answer the held reads of `task_id`; the one held by the route `tagged` answers marked HELD_READ."""
         for held_id, route in [item for item in self.held if item[0] == task_id]:
             self.held.remove((held_id, route))
-            self._detail(route, held_id)
+            if route is tagged:
+                self._detail(route, held_id, headers={HELD_READ: held_id})
+            else:
+                self._detail(route, held_id)
 
     def send(self, frame):
         self.sockets[-1].send(json.dumps(frame))
@@ -315,17 +447,23 @@ class Transport:
         self.page.wait_for_timeout(150)
         settle_frames(self.page)
 
-    def disconnect(self):
+    def disconnect(self, *, hold_reconnect=False):
         count = len(self.sockets)
+        if hold_reconnect:
+            # Let the real close handler run, but don't let a retry open before the test has seen the outage.
+            self.page.evaluate("() => { window.__ouroWs.connect = () => {}; }")
         self.sockets[-1].close()
         return count
 
-    def await_reconnect(self, count, timeout=20):
+    def await_reconnect(self, count, timeout=20, *, release_held=False):
+        if release_held:
+            self.page.evaluate("() => { const ws = window.__ouroWs; delete ws.connect; ws.connect(); }")
         deadline = time.monotonic() + timeout
         while len(self.sockets) <= count and time.monotonic() < deadline:
             self.page.wait_for_timeout(100)
         assert len(self.sockets) > count, "the page never reconnected"
-        self.page.wait_for_timeout(300)
+        self.page.wait_for_function("scope => window.__ouroWs.isConnected() && window.__ouroWs.servingProfileScope() === scope",
+                                    arg=setup_browser.PREVIEW_SCOPE, timeout=max(1, (deadline - time.monotonic()) * 1000))
 
     def set(self, task_id, **fields):
         row = next(row for row in self.activities if row["activity_id"] == task_id)
@@ -1085,14 +1223,15 @@ def test_controls_follow_the_exact_attempt_partial_census_disconnect_and_finish(
     transport.activities.append(activity("rw-other"))
     transport.refresh()
     wait_facts(page, "main", lambda f: row(f, "rw-other")["more"], "both confirmed again")
-    count = transport.disconnect()
-    offline = wait_facts(page, "main", lambda f: f["note"].startswith("Reconnecting"), "the reconnecting note")
+    count = transport.disconnect(hold_reconnect=True)
+    offline = wait_facts(page, "main", lambda f: f["tone"] == "offline" and f["note"].startswith("Reconnecting"),
+                         "the reconnecting note while the socket is closed")
     evidence("offline", offline)
     assert offline["note"] == "Reconnecting — showing the last known state."
     assert all(item["tone"] == "unknown" and not item["more"] and not item["resume"] for item in offline["rows"]), offline
     assert [item["id"] for item in offline["rows"]] == ["rw-live", "rw-other"], "order holds while open"
     capture(page, "offline-open")
-    transport.await_reconnect(count)
+    transport.await_reconnect(count, release_held=True)
     transport.refresh()
     online = wait_facts(page, "main", lambda f: not f["note"] and all(item["more"] for item in f["rows"]),
                         "controls back after reconnect")
@@ -1135,6 +1274,9 @@ def test_controls_follow_the_exact_attempt_partial_census_disconnect_and_finish(
 # Parent hypothesis 1: an open shared menu never outlives the census state it was opened for.
 
 FULL_MENU = ["finalize", "hurry", "pause", "stop_now"]
+# The row a dropped socket leaves until a census answers again: kept, unconfirmed, without a reason or controls.
+UNCONFIRMED = {"word": "Activity unconfirmed", "secondary": "", "tone": "unknown", "more": False}
+RECONNECTING = "Reconnecting — showing the last known state."
 
 
 @pytest.mark.parametrize("ending", ["finished", "offline"])
@@ -1142,7 +1284,7 @@ FULL_MENU = ["finalize", "hurry", "pause", "stop_now"]
 def test_open_task_menu_never_outlives_its_census_state(room_ui, subject, ending):
     """The shared menu opened from a row is for that row's state when it opened. Pausing keeps a retry of Pause;
     Paused offers only Stop now (Resume is the row's own button); a finished or offline row offers nothing.
-    A stale menu must go (or match) by the frame the row says its new state, and a
+    A stale menu must go (or match) by the frame the row first says its new state and in every frame after it, and a
     withdrawn Pause or Hurry pressed in it must post nothing (the menu calls them before any caller guard)."""
     task_id = "rw-live" if subject == "card" else "rw-far"
     history = {1: [*reading(6), *([progress("rw-live", "Comparing the cited pages.", 30,
@@ -1151,12 +1293,23 @@ def test_open_task_menu_never_outlives_its_census_state(room_ui, subject, ending
         "rw-far": {"task_id": "rw-far", "status": "running", "suggested_name": "Index the archived notes"}})
     page = open_app(room_ui, transport)
     trigger(page).click()
-    wait_facts(page, "main", lambda f: row(f, task_id) and row(f, task_id)["more"] and row(f, task_id)["name"],
-               "the row's controls")
+    # Each subject's own row, shown with its controls, before any menu opens: a loaded card's row goes to that card,
+    # under the card's name; a card-less row can only look its message up in the room's history, named by its detail.
+    target, name = ("card", "Compare the cited pages") if subject == "card" else ("history", "Index the archived notes")
+    wait_facts(page, "main", lambda f: not f["surfaceHidden"] and row(f, task_id) and row(f, task_id)["more"]
+               and (row(f, task_id)["target"], row(f, task_id)["name"]) == (target, name), f"the {subject} row")
     selector = f"#page-chat .rw-row[data-id='{task_id}']"
     more = page.locator(f"{selector} .rw-more")
     observed: dict = {}
+    problems = []
     count = None
+    withheld = None  # from the offline drop until the reopened socket's census is judged
+
+    def census_read(route):
+        if withheld is None:
+            transport._state(route)
+        else:
+            withheld.append(route)
 
     def open_menu():
         if facts(page)["menu"] is None:
@@ -1164,25 +1317,35 @@ def test_open_task_menu_never_outlives_its_census_state(room_ui, subject, ending
             page.locator("body > .task-control-menu").wait_for(state="visible")
         return facts(page)["menu"]
 
-    def transition(label, reached, change):
-        before = facts(page)["menu"]
-        page.evaluate(_FRAME_RECORDER, [selector, 1500])
+    def transition(label, change, *, opened, holds, menus):
+        """The row from before `change` to `_FRAMES_AFTER` frames past the first frame in which it differs. As the
+        recording starts, the menu `opened` stands drawn on this row's own ⋯ (a menu already gone proves nothing); the
+        first frame that differs and every one after it (returned) must have `holds` and show one of `menus`, and the
+        change posts nothing."""
+        posted = len(transport.posts)
+        base = page.evaluate(_FRAME_RECORDER, [selector, _FRAMES_AFTER])
+        observed[label] = {"base": base}
+        assert (base["menu"], base["menuShown"], base["owned"]) == (opened, True, True), (
+            f"{label}: the row's own menu {opened} was not open and drawn as the change began", base)
         change()
-        page.wait_for_timeout(1600)
-        frames = page.evaluate("() => window.__rwFrames")
-        first = next((frame for frame in frames if reached(frame)), None)
-        observed[label] = {"menu_before": before, "first_frame": first, "last_frame": frames[-1],
-                           "transitions": [frame for frame in frames if frame["menu"] != before or reached(frame)][:6]}
-        assert first, (label, frames[-3:])
-        return first, frames[-1]
+        run = recorded_frames(page, label)
+        shown = run["frames"][run["first"]:]
+        broken = [frame for frame in shown
+                  if frame["menu"] not in menus or any(frame[key] != value for key, value in holds.items())]
+        observed[label].update({"before": run["frames"][:run["first"]][-3:], "frames": shown,
+                                "posts": transport.posts[posted:]})
+        if broken:
+            problems.append(f"{label}: {len(broken)} of the {len(shown)} frames from the first that says it do not "
+                            f"hold it (a stale line, ⋯ or menu): {broken[:3]}")
+        if transport.posts[posted:]:
+            problems.append(f"{label}: the change posted {transport.posts[posted:]}")
+        return shown
 
     def census(**fields):
         def change():
             transport.set(task_id, **fields)
             transport.refresh()
         return change
-
-    problems = []
 
     def press_stale(stage, menu_items):
         """A stale menu's consequence: its Hurry/Pause run before any caller guard and post."""
@@ -1200,11 +1363,8 @@ def test_open_task_menu_never_outlives_its_census_state(room_ui, subject, ending
     try:
         assert open_menu() == FULL_MENU
         # Pausing retains the coalescing Pause retry, but withdraws Hurry and Wrap up.
-        first, last = transition("pausing", lambda f: (f["word"], f["secondary"]) == ("Pausing…", ""),
-                                 census(phase="budget_pausing", pause_cause="owner"))
-        if first["menu"] not in (None, ["pause", "stop_now"]) or last["menu"] not in (None, ["pause", "stop_now"]):
-            problems.append(f"pausing: a stale menu outlived Working → Pausing (first frame {first['menu']}, "
-                            f"after {last['t']} ms {last['menu']})")
+        transition("pausing", census(phase="budget_pausing", pause_cause="owner"), opened=FULL_MENU,
+                   holds={"word": "Pausing…", "secondary": ""}, menus=(None, ["pause", "stop_now"]))
         press_stale("pausing", facts(page)["menu"])
         assert open_menu() == ["pause", "stop_now"], "a fresh menu keeps the accepted Pause retry"
         posted = len(transport.posts)
@@ -1218,11 +1378,8 @@ def test_open_task_menu_never_outlives_its_census_state(room_ui, subject, ending
         notice.wait_for(state="detached")
         assert open_menu() == ["pause", "stop_now"]
         # Paused: a fresh open offers only Stop now (Resume is the row's own button); the old menu must go or match.
-        first, last = transition("paused", lambda f: (f["word"], f["secondary"]) == ("Paused", ""),
-                                 census(phase="budget_paused"))
-        if first["menu"] not in (None, ["stop_now"]) or last["menu"] not in (None, ["stop_now"]):
-            problems.append(f"paused: a stale menu outlived Pausing → Paused (first frame {first['menu']}, "
-                            f"after {last['t']} ms {last['menu']})")
+        transition("paused", census(phase="budget_paused"), opened=["pause", "stop_now"],
+                   holds={"word": "Paused", "secondary": ""}, menus=(None, ["stop_now"]))
         press_stale("paused", facts(page)["menu"])
         assert open_menu() == ["stop_now"]
         if facts(page)["menu"]:
@@ -1238,26 +1395,54 @@ def test_open_task_menu_never_outlives_its_census_state(room_ui, subject, ending
                 transport.details[task_id] = {"task_id": task_id, "status": "completed"}
                 transport.drop(task_id)
                 transport.refresh()
-            first, last = transition("ended", lambda f: f["settled"] == "1" and not f["more"], end)
+            transition("ended", end, opened=FULL_MENU, holds={"settled": "1", "more": False}, menus=(None,))
         else:
-            count = len(transport.sockets)
+            page.route("**/api/state*", census_read)
 
             def end():
-                transport.disconnect()
-            first, last = transition("ended", lambda f: not f["more"], end)
+                # Keep the socket closed through every recorded offline frame, even on a slow runner.
+                nonlocal count, withheld
+                withheld = []
+                count = transport.disconnect(hold_reconnect=True)
+            shown = transition("ended", end, opened=FULL_MENU, holds=UNCONFIRMED, menus=(None,))
+            assert len(shown) == 1 + _FRAMES_AFTER
+            if shown[0]["note"] != RECONNECTING:
+                problems.append(f"offline: the row changed without the list saying it reconnects: {shown[0]}")
+            assert not page.evaluate("window.__ouroWs.isConnected()") and len(transport.sockets) == count
         stale = facts(page)["menu"]
         observed["stale_menu_after_end"] = stale
-        if first["menu"] is not None or last["menu"] is not None or stale is not None:
-            problems.append(f"{ending}: a menu outlived its row (first frame {first['menu']}, "
-                            f"after {last['t']} ms {last['menu']}, now {stale})")
+        if stale is not None:
+            problems.append(f"{ending}: a menu outlived its row (now {stale})")
         press_stale(ending, stale)
         assert not problems, problems
+        capture(page, f"menu-lifetime-{subject}-{ending}")
+        if count is not None:  # answered, a census confirms the row again, with its controls and no menu
+            posted = len(transport.posts)
+            with page.expect_request(lambda request: request.method == "GET" and urlparse(request.url).path == "/api/state"
+                                     and len(transport.sockets) > count) as request:
+                transport.await_reconnect(count, release_held=True)
+            setup_browser.held_route(page, lambda: withheld, request.value, "GET")
+            awaiting = wait_facts(page, "main", lambda f: f["note"] != RECONNECTING,
+                                  "the open socket, with its census still held")
+            observed["awaiting_census"] = awaiting
+            pending_row = row(awaiting, task_id)
+            assert not awaiting["surfaceHidden"] and awaiting["menu"] is None and pending_row, awaiting
+            assert all(pending_row[key] == expected for key, expected in UNCONFIRMED.items()), pending_row
+            assert not transport.posts[posted:], transport.posts[posted:]
+            capture(page, f"menu-lifetime-{subject}-awaiting-census")
+
+            reads, withheld = withheld, None
+            for route in reads:
+                transport._state(route)
+            again = wait_facts(page, "main", lambda f: row(f, task_id) and row(f, task_id)["word"] == "Working"
+                               and row(f, task_id)["more"], "the row confirmed again")
+            observed["confirmed"] = again
+            assert not again["surfaceHidden"] and again["menu"] is None and row(again, task_id)["tone"] == "live", again
+            assert not transport.posts[posted:], transport.posts[posted:]
     finally:
         observed["problems"] = problems
         observed["posts"] = list(transport.posts)
         evidence(f"menu-lifetime-{subject}-{ending}", observed)
-        if count is not None:
-            transport.await_reconnect(count)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1277,9 +1462,10 @@ def test_cardless_controls_never_open_after_close_leave_or_offline(room_ui, leav
     wait_facts(page, "main", lambda f: row(f, "rw-far") and row(f, "rw-far")["name"] == "Index the archived notes",
                "the card-less row")
     transport.hold.add("rw-far")
-    page.locator("#page-chat .rw-row[data-id='rw-far'] .rw-more").click()
-    page.wait_for_timeout(200)
-    assert any(task_id == "rw-far" for task_id, _ in transport.held), "the strict detail read is in flight"
+    with page.expect_request(lambda request: urlparse(request.url).path == "/api/tasks/rw-far") as read:
+        page.locator("#page-chat .rw-row[data-id='rw-far'] .rw-more").click()
+    # The press's strict detail read is held before anything leaves.
+    held = setup_browser.held_route(page, lambda: [route for _, route in transport.held], read.value, "GET")
     assert facts(page)["menu"] is None
     count = None
     if leave == "escape":
@@ -1293,25 +1479,21 @@ def test_cardless_controls_never_open_after_close_leave_or_offline(room_ui, leav
         open_project(page, PROJECT)
         wait_facts(page, "main", lambda f: f["surfaceHidden"], "the list closed by leaving")
     else:
-        count = transport.disconnect()
-        wait_facts(page, "main", lambda f: f["note"].startswith("Reconnecting") or f["surfaceHidden"], "offline")
-    transport.hold.discard("rw-far")
-    page.evaluate(_FRAME_RECORDER, ["#page-chat .rw-row[data-id='rw-far']", 1200])
-    transport.release("rw-far")
-    page.wait_for_timeout(1300)
-    frames = page.evaluate("() => window.__rwFrames")
+        count = transport.disconnect(hold_reconnect=True)
+        wait_facts(page, "main", lambda f: f["tone"] == "offline" and (f["note"] == RECONNECTING or f["surfaceHidden"]),
+                   "offline before the held detail is released")
+    # Only a valid held detail ends the recording. In the offline case it arrives while the socket is still closed.
+    parsed, frames = release_and_record(transport, held, "rw-far", "#page-chat .rw-row[data-id='rw-far']")
     expanded = page.evaluate("() => document.querySelector(\"#page-chat .rw-row[data-id='rw-far'] .rw-more\")"
                              "?.getAttribute('aria-expanded') ?? null")
-    evidence(f"cardless-{leave}", {"frames": frames[:5] + frames[-3:], "facts": facts(page), "expanded": expanded})
-    try:
-        assert all(frame["menu"] is None for frame in frames), (
-            "a menu opened after " + leave, [f for f in frames if f["menu"]][:3])
-        assert page.locator(".task-control-menu").count() == 0
-        assert expanded in (None, "false"), ("the ⋯ claims an open menu", expanded)
-        assert transport.posts == []
-    finally:
-        if count is not None:
-            transport.await_reconnect(count)
+    evidence(f"cardless-{leave}", {"frames": frames, "read": parsed, "facts": facts(page), "expanded": expanded})
+    assert all(frame["menu"] is None for frame in frames), (
+        "a menu opened after " + leave, [f for f in frames if f["menu"]][:3])
+    assert page.locator(".task-control-menu").count() == 0
+    assert expanded in (None, "false"), ("the ⋯ claims an open menu", expanded)
+    assert transport.posts == []
+    if count is not None:
+        transport.await_reconnect(count, release_held=True)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1334,11 +1516,8 @@ def test_view_question_reaches_the_exact_question_and_proves_its_room(room_ui):
         activity("p-wrong", chat_id=42, project_id=PROJECT["id"], **waited("q-wrong")),
     ])
     page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
-    feed = page.locator("#chat-messages")
+    reading_at = place_main_reader(page, 0.45)
     assert page.locator("#chat-messages .chat-quiz-card").count() == 0, "the question is outside the loaded history"
-    feed.evaluate("el => { el.scrollTop = Math.round(el.scrollHeight * 0.45); }")
-    page.wait_for_timeout(200)
-    reading_at = feed.evaluate("el => el.scrollTop")
     page.locator("#chat-input").fill("Draft stays for Main")
     trigger(page).click()
     wait_facts(page, "main", lambda f: row(f, "rw-ask") and row(f, "rw-ask")["question"], "View question")
@@ -1366,9 +1545,7 @@ def test_view_question_reaches_the_exact_question_and_proves_its_room(room_ui):
     assert transport.decision_posts() == [], "View question answers nothing"
     capture(page, "question-landed")
     page.locator("#page-chat .rw-back").click()
-    page.wait_for_timeout(300)
-    assert abs(feed.evaluate("el => el.scrollTop") - reading_at) <= 40, "Back to reading returns to the passage left"
-    assert facts(page)["back"] == ""
+    wait_for_reading(page, reading_at, tolerance=40, back_hidden=True)
 
     # A Main question whose detail does not prove Main's exact chat is not rendered.
     for task_id in stamped:
@@ -1401,6 +1578,39 @@ def test_view_question_reaches_the_exact_question_and_proves_its_room(room_ui):
 # A late question read: after a gesture it never steals reading; after leaving it never reveals or
 # offers Back to reading (parent hypothesis 3).
 
+# The reader's wheel, observed on the feed: a point where the feed itself is hit (the open list floats over its top,
+# the composer over its foot), then whether the feed got the wheel, where it stood and stands, and whether the motion is
+# over by the reading module's own measure (chat_reading_position.js HELD_FRAMES: after a wheel's glide, that many
+# frames without a scroll, the last scroll's own frame not one of them).
+_WHEEL_REST_FRAMES = 12
+_WHEEL_WATCH = """(restFrames) => {
+    const feed = document.getElementById('chat-messages'), box = feed.getBoundingClientRect();
+    const x = Math.round(box.left + box.width / 2), middle = Math.round(box.top + box.height / 2), ys = [];
+    for (let step = 0; step < box.height / 2; step += 8) ys.push(middle + step, middle - step);
+    const y = ys.find((at) => feed.contains(document.elementFromPoint(x, at)));
+    if (y === undefined) return null;
+    const watch = window.__rwWheel = { from: feed.scrollTop, at: feed.scrollTop, wheels: 0, scrolls: 0, rested: false };
+    const wheel = () => { watch.wheels += 1; }, scroll = () => { watch.scrolls += 1; };
+    feed.addEventListener('wheel', wheel, { passive: true });
+    feed.addEventListener('scroll', scroll, { passive: true });
+    let seen = watch.scrolls, quiet = 0;
+    const frame = () => {
+        quiet = watch.scrolls === seen ? quiet + 1 : 0;
+        seen = watch.scrolls;
+        watch.at = feed.scrollTop;
+        if (watch.wheels && watch.scrolls && quiet >= restFrames) {
+            watch.rested = true;
+            feed.removeEventListener('wheel', wheel);
+            feed.removeEventListener('scroll', scroll);
+            return;
+        }
+        requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+    return [x, y];
+}"""
+
+
 @pytest.mark.parametrize("interrupt", ["wheel", "project", "project-and-back", "socket-reopen"])
 def test_late_question_read_never_steals_reading_or_offers_back(room_ui, interrupt):
     rows = [owner(ASK_TEXT, "cm-ask", 0), *reading(14, 1)]
@@ -1409,48 +1619,103 @@ def test_late_question_read_never_steals_reading_or_offers_back(room_ui, interru
         activities=[activity("rw-ask", kind="direct_chat", client_message_id="cm-ask", **waited("q-main"))])
     page = open_app(room_ui, transport, viewport={"width": 1100, "height": 722})
     feed = page.locator("#chat-messages")
-    feed.evaluate("el => { el.scrollTop = Math.round(el.scrollHeight * 0.4); }")
-    page.wait_for_timeout(200)
+
+    reading_at = place_main_reader(page, 0.4)
     trigger(page).click()
     wait_facts(page, "main", lambda f: row(f, "rw-ask") and row(f, "rw-ask")["question"], "View question")
     transport.hold.add("rw-ask")
-    page.locator("#page-chat .rw-row[data-id='rw-ask'] .rw-pill-question").click()
-    page.wait_for_timeout(200)
-    assert any(task_id == "rw-ask" for task_id, _ in transport.held), "the question read is in flight"
+    with page.expect_request(lambda request: urlparse(request.url).path == "/api/tasks/rw-ask") as read:
+        page.locator("#page-chat .rw-row[data-id='rw-ask'] .rw-pill-question").click()
+    # The question's read is held before the gesture.
+    held = setup_browser.held_route(page, lambda: [route for _, route in transport.held], read.value, "GET")
+    wheeled = None
     if interrupt == "socket-reopen":
-        count = transport.disconnect()
-        transport.await_reconnect(count)
+        assert abs(feed.evaluate("el => el.scrollTop") - reading_at) <= 2, "the held read has not moved the reader"
+        count = transport.disconnect(hold_reconnect=True)
+        wait_facts(page, "main", lambda f: f["tone"] == "offline", "the prior connection withdrawn")
+
+        def reconnect_history(request):
+            url = urlparse(request.url)
+            query = parse_qs(url.query)
+            return url.path == "/api/chat/history" and "chat_id" not in query and query.get("reason") == ["reconnect"]
+
+        reconnect_routes = []
+        page.route("**/api/chat/history*", lambda route: reconnect_routes.append(route)
+                   if reconnect_history(route.request) else route.fallback())
+        with page.expect_request(reconnect_history) as recent:
+            transport.await_reconnect(count, release_held=True)
+        history = setup_browser.held_route(page, lambda: reconnect_routes, recent.value, "GET")
+        wait_facts(page, "main", lambda f: f["tone"] == "updating", "the room catching up with the history still held")
+
+        # A later census asks with this binding revision only after the page sequencer applied the fresh body.
+        # The empty map marks the read without changing any work, question, message or selection.
+        revision = "test-post-reconnect-census"
+
+        def reconnect_state(route):
+            body = transport.body()
+            turn = body["rooms"]["1"]["turn"]
+            assert any(item.get("task_id") == "rw-ask" and item.get("quiz_id") == "q-main" for item in turn), turn
+            route.fulfill(json={**body, "task_bindings": {}, "task_bindings_revision": revision})
+
+        def applied_census(request):
+            url = urlparse(request.url)
+            return url.path == "/api/state" and parse_qs(url.query).get("bindings_since") == [revision]
+
+        with page.expect_request(applied_census):
+            page.route("**/api/state*", reconnect_state)
+            with page.expect_response(lambda response: response.request is recent.value) as answered:
+                transport._history(history)
+            assert answered.value.ok and answered.value.finished() is None
+        wait_facts(page, "main", lambda f: f["tone"] == "wait", "the question after the reconnect history settled")
+        assert "Retry" not in page.locator("#chat-scroll-bottom").get_attribute("aria-label")
+        assert abs(feed.evaluate("el => el.scrollTop") - reading_at) <= 2, "reconnect kept the original place"
     elif interrupt == "wheel":
-        box = feed.bounding_box()
-        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        # The reader's own wheel reaches the feed and moves it, and that motion is over before the held read answers.
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        point = page.evaluate(_WHEEL_WATCH, _WHEEL_REST_FRAMES)
+        assert point, "no point of the feed takes a wheel: the open list and the composer cover it"
+        page.mouse.move(*point)
         page.mouse.wheel(0, -500)
-        page.wait_for_timeout(300)
+        try:
+            page.wait_for_function("() => window.__rwWheel.rested", timeout=20_000)
+        except PlaywrightTimeoutError:
+            state = page.evaluate("() => window.__rwWheel")
+            raise AssertionError(f"the wheel never moved the feed to rest: {state}") from None
+        wheeled = page.evaluate("() => window.__rwWheel")
+        assert wheeled["at"] < wheeled["from"], ("the wheel did not move the reader up the feed", wheeled)
     else:
+        before_project = feed.evaluate("el => el.scrollTop")
         open_project(page, PROJECT)
         if interrupt == "project-and-back":
             page.locator("#project-panel-close").click()
             page.wait_for_function("() => document.getElementById('project-panel').hidden")
-            page.wait_for_timeout(300)
+            settle_frames(page)  # the panel finished leaving; let Main put its saved reading position back
+            wait_for_reading(page, before_project)
     position = feed.evaluate("el => el.scrollTop")
     active = page.evaluate("() => document.activeElement?.className || ''")
-    transport.hold.discard("rw-ask")
-    transport.release("rw-ask")
-    page.wait_for_timeout(800)
-    settle_frames(page)
+    parsed, frames = release_and_record(transport, held, "rw-ask", None, quiz_id="q-main")
     result = {"before": position, "after": feed.evaluate("el => el.scrollTop"),
               "active_before": active, "active_after": page.evaluate("() => document.activeElement?.className || ''"),
-              "facts": facts(page), "cards": page.locator('.chat-quiz-card[data-quiz-id="q-main"]').count()}
+              "facts": facts(page), "cards": page.locator('.chat-quiz-card[data-quiz-id="q-main"]').count(),
+              "read": parsed, "frames": frames, "wheel": wheeled}
     evidence(f"late-question-{interrupt}", result)
+    # The wheel has come to rest before the recording. The superseded read must not insert a form even off screen.
+    shown = frames if interrupt == "wheel" else frames[parsed["frame"]:]
+    wrong = [frame for frame in shown if frame["back"] or frame["questionFocused"]
+             or abs(frame["scroll"] - position) > 2 or frame["cards"]]
+    assert not wrong, ("a late question disturbed the reading in a painted frame", wrong[:3])
     assert result["facts"]["back"] == "", ("a late read offered Back to reading", result)
     assert "chat-quiz-question" not in result["active_after"], ("a late read took focus", result)
     assert abs(result["after"] - result["before"]) <= 2, ("a late read moved the reader", result)
+    assert result["cards"] == 0, ("an interrupted attempt's late read created an answer form", interrupt, result)
     if interrupt == "socket-reopen":
-        assert result["cards"] == 0, ("a prior connection's Header read created an answer form", result)
         if facts(page)["surfaceHidden"]:
             trigger(page).click()
         page.locator("#page-chat .rw-row[data-id='rw-ask'] .rw-pill-question").click()
-        page.locator('.chat-quiz-card[data-quiz-id="q-main"]').wait_for(state="visible")
-        page.wait_for_function("() => document.activeElement?.classList.contains('chat-quiz-question')")
+        question = '#chat-messages .chat-quiz-card[data-task-id="rw-ask"][data-quiz-id="q-main"] .chat-quiz-question'
+        page.locator(question).wait_for(state="visible")
+        page.wait_for_function("selector => document.activeElement?.matches(selector)", arg=question)
         assert page.locator('.chat-quiz-card[data-quiz-id="q-main"]').count() == 1
         capture(page, "header-fresh-question-after-reopen")
     assert transport.decision_posts() == []
