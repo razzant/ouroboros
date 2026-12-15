@@ -316,13 +316,14 @@ copies and a byte-identical run body; `[]` adds none. API children refuse the se
 With shared input sources, `schedule_subagent(inherited_attachment_paths=...)` controls
 automatic attachment copies for either route. Omit it for the usual copies, pass `[]`
 for none, or list up to 32 distinct staged `attachments/<name>` paths from the parent's
-initial input or owner mailbox manifest. Images can be copied. To import documents as
-well, name them separately in `attachment_paths` within the selected subset. A missing,
-ambiguous or changed selected file refuses before queueing. The empty selection requires
-no parent manifest or document custody read.
+initial input or ordinary owner text mailbox, excluding quiz answers. Images can be copied.
+To import documents as well, name them in `attachment_paths` within the selected subset.
+A missing, ambiguous or changed selected file or path refuses before queueing. The empty
+selection requires no parent manifest or document custody read.
 
 The child keeps its owner's words, file references and marks. Birth rendering and
-relay of the same birth row do not stage those references again. A folderless session's automatic inputs
+relay of the same birth row use the scheduled copies, including when a paused nanny
+resumes and delivers the row's words. A folderless session's automatic inputs
 include the child's eligible copies and skip ancestor attachment directories. Explicit
 `input_files` follow §3b. A named workspace or separately delivered owner message
 keeps its own file behavior. This governs host copies. Existing read authority,

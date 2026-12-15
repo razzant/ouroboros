@@ -619,6 +619,76 @@ def test_carried_files_respect_the_birth_copy_selection(tmp_path, already_at_bir
         assert copied.read_bytes() == b"owner evidence"
 
 
+@pytest.mark.parametrize("frozen_in_order, previously_carried", [(False, False), (True, False), (True, True)],
+                         ids=["saved-nanny-view", "session-work-order", "prior-passive-carriage"])
+def test_paused_session_nanny_delivers_birth_words_without_copying_their_files(
+        tmp_path, frozen_in_order, previously_carried):
+    from ouroboros import owner_wait, owner_words
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.chat_uploads import claim_refs, store_upload
+    from ouroboros.owner_relay import owner_quote
+    from ouroboros.subagent_work_order import compile_external_work_order
+
+    def owner_input(client_id, text, name):
+        _, upload = store_upload(text.encode(), name, data_dir=tmp_path)
+        claim_refs([upload], tmp_path)
+        row = dialogue_store.append(tmp_path, "chat", {
+            "chat_id": 1, "direction": "in", "ts": "2026-10-01T00:00:00Z",
+            "text": text, "client_message_id": client_id, "attachments": [upload],
+        }).row
+        address = format_address(row_address(row))
+        words = owner_words._chat_words(row, key=address, carrier="room", source="room_message", root=tmp_path)
+        return row, address, words, upload
+
+    birth, birth_address, birth_words, birth_upload = owner_input("before", "Earlier owner text.", "earlier.txt")
+    child = tmp_path / "child"
+    nanny = _helper(child)
+    nanny._configured_subagent_route_kind = "agent_session"
+    nanny.task_metadata["task_contract"] = {"inherited_attachment_paths": []}
+    if frozen_in_order:
+        nanny.task_metadata[owner_words.ROOM_FIELD] = birth_words
+        order = compile_external_work_order({"id": "helper", "objective": "Read the selected evidence.",
+                                             "metadata": nanny.task_metadata})
+        assert birth["text"] in order
+    opening = owner_words.render_owner_words([] if frozen_in_order else birth_words, audience="child")
+    messages = [{"role": "system", "content": opening}, {"role": "user", "content": "Your assignment."},
+                {"role": "assistant", "content": "Waiting for the owner."}]
+    seen = set()
+    if previously_carried:
+        assert write_relay(child, "helper", relay_id=f"carry-context:{birth_address}", note="",
+                           quotes=[owner_quote(tmp_path, birth, address=birth_address)], chat_id=1,
+                           teller_task_id="root", canonical_root=tmp_path,
+                           host_carried={"went_to": "sibling", "context_only": True})[1]
+        _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=nanny)
+        assert birth["text"] in messages[-1]["content"]
+    state = owner_wait.continuation_state(nanny, messages, {}, {}, 1, [], seen)
+    new, new_address, new_words, new_upload = owner_input("during", "New owner text.", "new.txt")
+    for row, address in ((birth, birth_address), (new, new_address)):
+        assert _carried_entry(tmp_path, child, "helper", owner_quote(tmp_path, row, address=address))[1]
+
+    resumed = _helper(child)
+    resumed._configured_subagent_route_kind = "agent_session"
+    resumed.task_metadata = nanny.task_metadata
+    messages, seen = [], set()
+    owner_wait.restore_continuation_state(SimpleNamespace(_ctx=resumed), state, messages, {}, {}, seen)
+    # A refreshed room view may show text written after the pause. It cannot make its files birth inputs.
+    messages[0] = {"role": "system", "content": owner_words.render_owner_words(new_words, audience="child")}
+    assert resumed._restore_accepted_owner_mail
+    boundary = len(messages)
+    controls = _drain_incoming_messages(messages, queue.Queue(), child, "helper", None, seen, owner_ctx=resumed)
+    assert controls["owner_carried_addressed"] == [birth_address, new_address]
+    delivered = "\n".join(str(message["content"]) for message in messages[boundary:])
+    assert new["text"] in delivered
+    if previously_carried:
+        assert birth["text"] not in delivered and "in your context was addressed" in delivered
+    else:
+        assert birth["text"] in delivered
+    assert set(held_owner_messages(resumed)) == {birth_address, new_address}
+    copies = task_artifact_dir_path(child, "helper") / "attachments"
+    assert not (copies / birth_upload["upload"]).exists()
+    assert (copies / new_upload["upload"]).read_bytes() == new["text"].encode()
+
+
 @pytest.mark.parametrize("selected", [False, True], ids=["plain", "selected-reply"])
 def test_a_carried_row_told_on_keeps_the_address_its_store_answers_to(tmp_path, selected):
     """A row the host carried is held with its carriage fact beside it. Told on to another work, and on again, it

@@ -685,6 +685,45 @@ def test_schedule_refuses_a_selection_the_parent_does_not_hold(docs, monkeypatch
     assert "attachment_import='new' needs a nonempty attachment_paths" in result
 
 
+def test_shared_subset_keeps_the_staged_dotfile_name_through_session_document_start(docs, monkeypatch):
+    from ouroboros import subagent_bootstrap
+    from ouroboros.artifacts import attachment_manifest_projection, resolve_attachment_manifest, stage_task_attachments
+    from ouroboros.tools import control
+    from supervisor.task_dispatch import build_scheduled_task_payload
+    from tests._shared import configure_test_subagent
+
+    parent = _scheduler_ctx(docs)
+    name = "." + "x" * 195 + ".txt"
+    source = docs.sources / name
+    source.write_bytes(b"The selected long-name document.\n")
+    [row] = stage_task_attachments(docs.root, parent.task_id, [str(source)])
+    path = f"attachments/_{name}"
+    assert row["relpath"] == path and len(pathlib.PurePosixPath(path).name) == 201
+    parent.task_metadata["task_contract"].update(attachment_manifest_projection(
+        docs.root, parent.task_id, [*docs.rows.values(), row]))
+    selected = configure_test_subagent(monkeypatch, kind="agent_session", target="some-route=weak-model")
+    result = control._schedule_task(parent, subagent_id=selected, objective="Read the long-name document",
+                                    expected_output="A summary", inherited_attachment_paths=[path],
+                                    attachment_paths=[path], input_sources="shared")
+    [event] = [event for event in parent.pending_events if event["type"] == "schedule_subagent"]
+    task = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": parent.task_id,
+                                         "desc": event["objective"]})
+    child_drive = pathlib.Path(task["drive_root"])
+    assert [item["relpath"] for item in resolve_attachment_manifest(
+        child_drive, task["id"], task["task_contract"])] == [path], result
+    child = _delegating_ctx(child_drive, acting=False, task_id=task["id"])
+    child.budget_drive_root = docs.root
+    child.task_metadata = task["metadata"]
+    custody._CUSTODY.clear()
+    receipt = json.loads(subagent_bootstrap.bootstrap_before_context(
+        child, task, SimpleNamespace(executor="harness", blocked=False, availability={})))
+    assert receipt["status"] == "configured_session_started", receipt
+    (_, _, declared), (_, _, replay) = docs.engine.of("import")
+    assert declared["name"] == replay["name"] == f"_{name}"
+    assert [call[2] for call in docs.engine.of("put")] == [source.read_bytes()]
+    assert docs.engine.of("run")[0][2]["attachments"] == [{"resourceId": "res_1"}]
+
+
 def test_bootstrap_carries_only_the_saved_first_start_selection(plan_setup, monkeypatch):
     from ouroboros import subagent_bootstrap, subagent_runtime
     from ouroboros.delegate_shared import delegate_result

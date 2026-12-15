@@ -1442,6 +1442,9 @@ def _materialize_child_attachment_manifest(
         copied, error = materialize_inherited_attachment_manifest(inherited, target_root, task_id)
         if error:
             return {}, error
+        required_paths = set(inherited_paths or ()) | set(selected or ())
+        if missing := required_paths - {row["relpath"] for row in copied if row.get("status") == "staged"}:
+            raise ValueError(f"selected attachment paths changed during copying: {sorted(missing)!r}")
         return attachment_manifest_projection(target_root, task_id, copied), ""
     except DocumentSelectionError as exc:
         return {}, f"{exc.code}: {exc.detail}"

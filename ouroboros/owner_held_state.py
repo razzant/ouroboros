@@ -372,6 +372,14 @@ def restore_held_rows(ctx, state: dict) -> None:
     """Join source facts on restore independently of the open-return and confirmed-reply state."""
     same_work = bool(ctx.task_id and str(state.get("task_id") or "") == str(ctx.task_id))
     ctx._restore_accepted_owner_mail = same_work
+    if same_work and getattr(ctx, "_configured_subagent_route_kind", "") == "agent_session":
+        from ouroboros.context_input_selection import session_birth_owner_rows
+        from ouroboros.delegate_documents import task_contract
+
+        if "inherited_attachment_paths" in task_contract(ctx):
+            # Use the parked view before continuation fitting replaces its system row.
+            ctx._restored_attachment_birth = session_birth_owner_rows(
+                getattr(ctx, "task_metadata", None) or {}, state.get("messages") or [])
     parked, live = state.get("held_owner_messages"), getattr(ctx, "_held_owner_messages", None)
     helper = (getattr(ctx, "task_metadata", None) or {}).get("delegation_role") == "subagent"
     # A provisional prebuild can already own a dictionary. The reply seed below is unrelated to whether its read finished.

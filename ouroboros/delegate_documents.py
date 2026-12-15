@@ -162,7 +162,7 @@ def task_contract(ctx: Any) -> Dict[str, Any]:
 
 
 def retained_inputs(drive_root: Any, task_id: str, contract: Any) -> List[Dict[str, Any]]:
-    """This task's retained inputs: its manifest plus owner-mailbox rows, from its own store.
+    """This task's retained inputs: its manifest plus ordinary owner text mail, from its own store.
 
     The staged path is rebuilt from the manifest relpath under this task's artifact root;
     a serialized host path never redirects the reader.

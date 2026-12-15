@@ -175,6 +175,7 @@ def test_shared_attachment_copies(registry, tmp_path, monkeypatch, kind, indices
 @pytest.mark.parametrize("case, expected", [
     ("unknown", "attachment_path_unknown"), ("duplicate", "distinct relpaths"),
     ("traversal", "exact 'attachments/<name>'"), ("changed", "sha256"),
+    ("renamed", "selected attachment paths changed during copying"),
     ("declared", "requires shared"), ("import_outside", "must be a subset"),
 ])
 def test_invalid_shared_attachment_selection_refuses_without_queueing(
@@ -191,6 +192,13 @@ def test_invalid_shared_attachment_selection_refuses_without_queueing(
     elif case == "changed":
         paths.append(right["relpath"])
         Path(right["abs_path"]).write_bytes(b"new.txt")
+    elif case == "renamed":
+        # A retained manifest whose basename would need sanitizing cannot promise this exact path.
+        [entry, _] = registry._ctx.task_contract["attachment_manifest"]
+        original = Path(entry["abs_path"])
+        entry["abs_path"] = str(original.rename(original.with_name("legacy name.txt")))
+        entry["relpath"] = "attachments/legacy name.txt"
+        paths = [entry["relpath"]]
     elif case == "declared":
         extra = {"input_sources": "declared"}
     else:
@@ -221,6 +229,21 @@ def test_a_selected_image_reaches_native_input_without_other_files(registry, tmp
     content = _first_user_content({**event, "id": event["task_id"]}, SimpleNamespace(drive_root=ctx.drive_root))
     assert sum(block["type"] == "image_url" for block in content) == 1
     assert "one.txt" not in str(content) and "two.txt" not in str(content)
+
+
+def test_shared_copy_selector_excludes_quiz_answer_attachments(registry, tmp_path):
+    from ouroboros.artifacts import stage_task_attachments
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER, write_owner_message
+
+    ctx = registry._ctx
+    source = tmp_path / "quiz-answer.txt"
+    source.write_text("Evidence for this answer.")
+    rows = stage_task_attachments(ctx.drive_root, ctx.task_id, [str(source)])
+    assert write_owner_message(ctx.drive_root, "An answer.", ctx.task_id,
+                               kind=KIND_QUIZ_ANSWER, attachment_manifest=rows)
+    result = _schedule(registry, inherited_attachment_paths=[rows[0]["relpath"]])
+    assert result.status == "error" and "attachment_path_unknown" in result.text
+    assert ctx.pending_events == []
 
 
 @pytest.mark.parametrize("context", ["COMMON_FACTS: specimen A has two marks.", ""])

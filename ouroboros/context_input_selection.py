@@ -78,6 +78,20 @@ def owner_row_standing(row) -> str:
     return "context" if carrier in _BACKGROUND_CARRIERS or carrier.startswith("went to ") else "tree"
 
 
+def session_birth_owner_rows(metadata: dict, messages: list) -> tuple[set, set]:
+    """The session work order's saved row digests and the nanny system view's stamped references.
+
+    Both still identify birth inputs on recovery. Later transcript rows can attest delivery,
+    but do not establish that the birth selector decided their copies.
+    """
+    from ouroboros.owner_relay import first_request_stamps
+    from ouroboros.subagent_work_order import work_order_owner_rows
+
+    rows, _, _ = work_order_owner_rows(metadata) or ([], "", False)
+    system = messages[:1] if messages and messages[0].get("role") == "system" else []
+    return {row["row_sha256"] for row in rows if row.get("row_sha256")}, set(first_request_stamps(system))
+
+
 def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=None) -> dict[str, str]:
     """Exact row identities in the helper's rendered owner-word fragment, at its system slot.
 
