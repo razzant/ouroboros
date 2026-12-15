@@ -368,6 +368,18 @@ def keeps_fallback(lead: Mapping, model: str, role: str, use_local: bool) -> boo
     return not same_source or bool(route_binding(model, use_local, role)[2])
 
 
+def switch_refusal(metadata: Any, model: str, use_local: bool) -> str:
+    """Why this work's own ``switch_model`` may not take ``model``, "" where it may: under a lead Auto wrote, judged or
+    not, the acting model never moves the work onto a priced API (Main's or Light's included). An owner's act is no such
+    switch and is never refused here."""
+    from ouroboros.provider_models import provider_for_model
+
+    if auto_lead(metadata) is None or provider_for_model(model, use_local=use_local) in ("claudexor", "local"):
+        return ""
+    return (f"This work runs under Auto, which never opens a paid answer by itself: {model} is a priced API. A "
+            "subscription or local model can take it; only my human can choose a priced one (the model card).")
+
+
 # --- the judgment ---------------------------------------------------------------------------------------
 
 def visible_reply(text: str) -> str:

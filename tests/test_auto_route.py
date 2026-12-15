@@ -708,6 +708,19 @@ def test_the_chosen_model_on_its_own_account_is_never_its_own_fallback(isolated_
     assert [row[1] for row in fallback_candidates(ctx, SOL, False, "", None)] == ["fallback:1"]
 
 
+@pytest.mark.parametrize("lead", [HELD, {"source": "auto", "model": ASTRA, "use_local": False}])
+def test_the_minds_own_switch_never_moves_autos_work_onto_a_priced_api(isolated_runtime, lead):  # noqa: F811
+    """Main or Light priced: the acting model may not open the paid answer Auto never opens; my human still may."""
+    from ouroboros.tools.control_models import tactical_switch_refusal
+
+    save_owner({"OUROBOROS_MODEL": ASTRA, "OUROBOROS_MODEL_LIGHT": PRICED})
+    ctx = types.SimpleNamespace(task_metadata={"lead": lead}, primary_route={"model": ASTRA, "role": "main", "use_local": False})
+    assert "never opens a paid answer" in tactical_switch_refusal(ctx, PRICED, False)
+    assert auto_route.switch_refusal({"lead": lead}, SOL, False) == ""
+    assert auto_route.switch_refusal({"lead": lead}, "qwen3", True) == ""  # the local lane
+    assert auto_route.switch_refusal({"lead": MAIN}, PRICED, False) == ""  # work Auto did not judge keeps every switch
+
+
 def test_autos_work_never_falls_back_to_a_priced_route(isolated_runtime):  # noqa: F811
     from ouroboros.loop_routes import fallback_candidates
 
