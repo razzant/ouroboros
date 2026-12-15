@@ -96,6 +96,7 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "GET /api/tasks",
     "GET /api/tasks/{task_id}",
     "GET /api/tasks/{task_id}/artifacts/{name}",
+    "GET /api/tasks/{task_id}/window-preview",
     "GET /api/tasks/{task_id}/reviews",
     "GET /api/tasks/{task_id}/reviews/skill/{job_id}",
     "GET /api/tasks/{task_id}/reviews/{record_id}/{seat_id}",
@@ -507,6 +508,11 @@ HTTP_SHAPES: dict[str, Shape] = {
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
     "GET /api/tasks": Shape("200:TaskListResponse 503:ErrorResponse", query="status limit queue_only"),
     "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait"),
+    "GET /api/tasks/{task_id}/window-preview": Shape(
+        "200:file 204,403,409,503:empty", query="attempt room session after",
+        headers="X-Window-Preview! X-Profile-Scope!",
+        note="local desktop owner only; image/png with X-Window-Frame ASCII JSON on 200; "
+             "204 with the same header when the current sequence equals after; all no-store"),
     "GET /api/tasks/{task_id}/artifacts/{name}": Shape(
         "200,206:file 400,404,409,410,500,503:ErrorResponse", query="relpath archive source letter", headers="Range",
         note="Range supported; x-ouroboros-artifact-sha256 when the bytes are verified; ?letter=<letter id> with "

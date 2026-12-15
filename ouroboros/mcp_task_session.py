@@ -261,6 +261,10 @@ class TaskSession:
                 self._ready.set_exception(failure or TaskSessionUnavailable("the session closed before it was ready"))
             if self.guard is not None:
                 self.guard.close()  # after the process is gone: it could still ask until then
+            if self.server_id == "mac_window_session" and self._host_env:
+                from ouroboros.window_preview import retire
+
+                retire(self._host_env)
             if not self.close_reason:  # nobody asked it to end: say how it ended, for a replacement's note
                 self.close_reason = (f"its session failed: {type(failure).__name__}" if failure
                                      else "its transport ended")
@@ -527,6 +531,10 @@ def _session_for(ctx: Any, cfg: Any, deadline: float, live: Callable[..., bool])
         try:
             session.guard = BrowserGuard(ctx) if cfg.browser_policy else None
             env = session.guard.environment() if session.guard is not None else {}
+            if cfg.id == "mac_window_session":
+                from ouroboros.window_preview import launch_env
+
+                env.update(launch_env(ctx, cfg))
             session._host_env = scoped_child_env(env, task_launch_target(invocation_binding()))
             if not live(cfg, lambda: _register(session)):  # seen by every later retirement, or refused now
                 raise TaskSessionUnavailable(stale)

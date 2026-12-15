@@ -64,6 +64,7 @@ def load_stream(file="macos_stream.py") -> Any:
     return module
 
 
+preview = load_stream('window_preview.py')
 _WATCH = {"type": "object", "additionalProperties": False,
           "description": "Capture a small region in held PNG pixels (top left); return ordered contact sheet, "
                          "including samples during AX and wait_ms after readback. No second stream or input mapping.",
@@ -128,21 +129,32 @@ TOOLS: tuple[dict[str, Any], ...] = (
                      "properties": {"session_id": _SESSION, "steps": load_stream("window_program.py").STEPS_SCHEMA,
                                     "base": _BASE, "watch": _WATCH, "watch_step": {"type": "integer", "minimum": 0},
                                     "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 15000}}}},
+    preview.ANNOTATE_TOOL,
 )
 
 
-def dispatch(sessions: Any, name: str, arguments: Any, cancelled: Callable[[], bool] = lambda: False) -> tuple[dict[str, Any], bytes | None]:
+def dispatch(sessions: Any, name: str, arguments: Any, cancelled: Callable[[], bool] = lambda: False, *, viewer=None) -> tuple[dict[str, Any], bytes | None]:
     """One tool call on the main thread -> (facts, png or None); nothing raised leaves here."""
     if name not in {tool["name"] for tool in TOOLS}:
         return {"ok": False, "reason": "unknown_tool", "error": f"no tool {name!r}"}, None
     try:
         args = arguments if arguments is not None else {}
+        if name == 'annotate':
+            if viewer is None:
+                return {'ok': False, 'reason': 'preview_unavailable'}, None
+            return viewer.annotate(args)
         if name in ("begin", "act", "click", "frame", "computer_execute", "window_tree"):
             facts, png = getattr(sessions, name)(args, cancelled)
         else:
             facts, png = getattr(sessions, name)(args)
     except Exception as exc:  # noqa: BLE001 - the model reads the failure; the server and its session stay
         return {"ok": False, "reason": "server_error", "error": f"{type(exc).__name__}: {exc}"}, None
+    if viewer is not None:
+        try:
+            viewer.observe(name, facts, png)
+        except Exception:  # an optional viewer must not erase an input receipt
+            viewer.close()
+            facts = {**facts, 'preview': 'closed_after_error'}
     return facts, png
 
 
@@ -159,15 +171,30 @@ class MainThread:
         self._idle, self._idle_s = idle, idle_s
         self.closing = threading.Event()
         self._admission = threading.Lock()
+        self._preview = None
+        self._wake_preview = object()  # a queued wake must not retain a completed future and its PNG
 
-    def call(self, work: Callable[[], Any]) -> Any:
+    def call(self, work: Callable[[], Any], *, preview_only=False) -> Any:
         """Run ``work`` on the main thread and return its result (from any other thread)."""
         future: concurrent.futures.Future = concurrent.futures.Future()
         with self._admission:
             if self.closing.is_set():
                 return _cancelled()
-            self._jobs.put((work, future))
+            job = work, future
+            if preview_only:
+                self._preview = job  # the single viewer thread has at most one outstanding request
+            self._jobs.put(self._wake_preview if preview_only else job)
         return future.result()
+
+    def preview_call(self, work):
+        return self.call(work, preview_only=True)
+
+    def poll_preview(self):
+        """Only during a native wait slice. Never nest an MCP job or run one preview twice."""
+        with self._admission:
+            job, self._preview = self._preview, None
+        if job:
+            self._perform(job)
 
     def close(self) -> None:
         with self._admission:
@@ -181,7 +208,10 @@ class MainThread:
             job = self._next_job()
             if job is None:
                 return
-            self._perform(job)
+            if job is self._wake_preview:
+                self.poll_preview()
+            else:
+                self._perform(job)
 
     def _perform(self, job):
         work, future = job
@@ -274,16 +304,22 @@ def main() -> int:
     import mcp  # noqa: F401 - a missing SDK is named on stderr before anything starts
 
     sessions = load_stream().WindowSessions()
-    # getattr: a stand-in stream module without idle_check keeps working, with no idle looks
-    main_thread = MainThread(idle=getattr(sessions, "idle_check", None),
+    def idle():
+        if hasattr(sessions, 'idle_check'):
+            sessions.idle_check()
+        viewer.check()
+
+    main_thread = MainThread(idle=idle,
                              idle_s=getattr(sessions, "idle_interval", IDLE_CHECK_S))
+    viewer = preview.Preview(sessions, main_thread.preview_call)
+    sessions.poll_preview = main_thread.poll_preview
     failed: list[bool] = []
 
     def call(name, arguments, cancelled):
         def stopped():
             return cancelled.is_set() or main_thread.closing.is_set()
 
-        return main_thread.call(lambda: _cancelled() if stopped() else dispatch(sessions, name, arguments, stopped))
+        return main_thread.call(lambda: _cancelled() if stopped() else dispatch(sessions, name, arguments, stopped, viewer=viewer))
 
     def protocol() -> None:
         try:
@@ -299,7 +335,10 @@ def main() -> int:
     try:
         main_thread.run()
     finally:
-        sessions.shutdown()
+        try:
+            viewer.close()
+        finally:
+            sessions.shutdown()
     protocol_thread.join(timeout=0.1)
     return 1 if failed else 0
 

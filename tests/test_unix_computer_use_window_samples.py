@@ -193,3 +193,22 @@ def test_stream_stop_during_last_text_read(scene):  # noqa: F811
     s.sessions._native.op_act = stop_after_guard
     result, image = s.sessions.act({**PRESS, 'do': 'set_value', 'text': 'Green'})
     assert result['reason'] == 'cancelled' and not result['dispatched'] and image is None and 'perform' not in s.log
+
+
+def test_preview_does_not_mint_revoke_or_advance_input(scene):  # noqa: F811
+    s = scene
+    original = start(s)
+    point = observe(s.sessions, s.bridge)
+    token = s.sessions._input.image
+    s.bridge.crop_rgb = lambda buf, rect: b'\x01\x02\x03' * (rect[2] * rect[3])
+    before = len(s.bridge.written)
+    preview, data = s.sessions.preview_frame()
+    assert preview['session_id'] == original['session_id'] and preview['app_id'] == 'e' and pixel(data, 0, 0) == 1
+    assert 'click_frame' not in preview and len(s.bridge.written) == before
+    assert s.sessions.preview_frame(preview['seq'])[0]['reason'] == 'no_newer_frame'
+    assert s.sessions._input.image is token and point['click_frame'] == token[-1]
+    s.sessions._native.op_act = Native(s.log)
+    assert s.sessions.act({'do': 'press', 'select': {'identifier': 'open'}})[0]['ok']
+    assert s.sessions._input.image is None
+    s.bridge.listed = False
+    assert s.sessions.preview_frame(2**63 - 1)[1] is None and s.bridge.stores[0].stop

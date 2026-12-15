@@ -187,6 +187,42 @@ def test_window_grant_and_ended_receipts(scene):  # noqa: F811
     assert 'perform' not in s.log
 
 
+def test_preview_wait_slice_never_nests_or_reorders_inputs(server):  # noqa: F811
+    import threading
+
+    main = server.MainThread()
+    log = []
+    ready = threading.Event()
+
+    def program():
+        log.append('start')
+        ready.set()
+        until = time.monotonic() + 2
+        while 'preview' not in log and time.monotonic() < until:
+            main.poll_preview()
+            time.sleep(.005)
+        log.append('end')
+
+    def client():
+        try:
+            main.call(program)
+            main.call(lambda: log.append('next input'))
+        finally:
+            main.close()
+
+    def viewer():
+        assert ready.wait(2)
+        main.preview_call(lambda: log.append('preview'))
+
+    threads = [threading.Thread(target=job) for job in (client, viewer)]
+    for worker in threads:
+        worker.start()
+    main.run()
+    for worker in threads:
+        worker.join(2)
+    assert log == ['start', 'preview', 'end', 'next input']
+
+
 def test_fill_and_clear_have_explicit_empty_values():
     from skills.unix_computer_use import window_program
     from tests.test_unix_computer_use_window_changes import E, read, window

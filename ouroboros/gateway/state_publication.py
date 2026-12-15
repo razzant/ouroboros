@@ -314,6 +314,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     ``authors`` are a refresh's observations (``checkout_identities``, ``live_presence_roots``), read here if absent."""
     from ouroboros.cancel_intents import _intents_path_read
     from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from ouroboros.window_preview import directory
     from supervisor.consciousness_carriers import observed_stop_here
 
     every = sorted({str(drive_root), *map(str, roots)})
@@ -325,6 +326,7 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
+        ("window_preview", _file_stamps([directory(drive_root)])),
         ("consciousness_stop_here", observed_stop_here(drive_root)),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),

@@ -27,6 +27,7 @@ import { createChatDecision } from './chat_decision.js';
 import { createRoomWork } from './room_work.js';
 import { SERVER_ANSWERS_EVENT } from './ws.js';
 import { disposeCardModel, followCardCatalogue, paintCardModel } from './card_model.js';
+import { closeWindowPreviews, disposeWindowPreview, followWindowPreviews } from './window_preview.js';
 import { applyCardWorkViews, cardControls, changedOffers, emptyWorkState, memberActivityEvidenced, memberState, noteControlQueue, ownStopPress, promoteChildCard, reconcileWorkState, roomStatusView, syncCardControls } from './work_status.js';
 import { statusMarkHtml } from './status_mark.js';
 import { createMainWaiting } from './main_waiting.js';
@@ -372,6 +373,7 @@ export function createChatInstance({
         record?.regions?.forEach((dispose) => dispose());
         const kept = episodes.release(record);
         if (record) disposeCardModel(record);
+        if (record) disposeWindowPreview(record);
         if (record) taskMaps.release(record);
         if (record?.episodeDisclosure) releaseMessageNode(record.episodeDisclosure);
         if (record?.root) releaseMessageNode(record.root);
@@ -379,8 +381,7 @@ export function createChatInstance({
         liveCardRecords.delete(id);
         if (!destroyed) kept?.();
     }
-    // A subscription fact's mark follows the window's catalog (card_model.js): one listener for the room's life,
-    // over the room's own live cards, each pass inside the stable-viewport seam. Disposed by destroy().
+    // One catalog listener per room, released by destroy().
     const unfollowCatalogue = followCardCatalogue({ records: liveCardRecords, viewport: withStableViewport });
     const markReviewAnchor = (r, on = false) => setReviewAnchor(r, on, setLiveCardPhase);
     const explicitCardExpansion = new Map();
@@ -578,6 +579,7 @@ export function createChatInstance({
         workState = reconcileWorkState(workState, data, chatId, wsUp(), snapshotRequestedAt);
         if (Array.isArray(data?.works)) settleAbsentChildren(snapshotRequestedAt);
         withStableViewport(() => applyCardWorkViews(liveCardRecords, workState));
+        withStableViewport(() => followWindowPreviews(liveCardRecords, workState, { room: chatId, census: data, viewport: withStableViewport }));
         chatDecision.syncWorks(workState);
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach(syncCancelRunButton);
         syncHeaderControlState(data ?? { accounting: { available: false } });
@@ -3335,20 +3337,17 @@ export function createChatInstance({
         forJump: () => catchUp.forJump(reading),
         search: replies.search,
         cancelHistoryPaint: readReceipt.cancel,
-        // app.js offers each room its /api/state snapshots (it polls); a room away takes none, catching up on return.
+        // Rooms away catch up on return.
         hydrateStateSnapshot,
-        // True once a history snapshot has actually been fetched and painted;
-        // app.js uses it to decide whether a reopen needs a forced repaint.
+        // app.js checks this before forcing a repaint on reopen.
         hasPaintedHistory: () => historyLoaded && lastHistorySyncSucceeded,
         // That, or this browser's saved text of the room (chat_preview.js): the docked panel comes in with either.
         hasPaintedWords: () => (historyLoaded && lastHistorySyncSucceeded) || preview.shown(),
         archiveOpen: () => archive?.active,
-        // Unsendable state (staged Files, an upload in flight, an unsaved send and its Send again): room_retire.js keeps
-        // such a room even when its project goes away.
+        // room_retire.js keeps pending sends even after project removal.
         hasPendingWork: () => composer.hasPendingWork() || unconfirmed.count > 0,
-        // Another place covers the room: a reader or file dialog its card opened closes, its place is kept; `pause`
-        // (another place replaces it) also pauses what plays. Staged files stay.
-        closeTransient: (pause) => { archive?.close(); roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause);
+        // Cover closes transient views; replacement also pauses playback. Keep staged files.
+        closeTransient: (pause) => { archive?.close(); roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause); closeWindowPreviews(liveCardRecords);
             historyControls.hideNotice(); taskMaps.closeLists(); },
         // Away keeps the place, pausing paint and reads (room_retire.js).
         leave: () => {
@@ -3361,6 +3360,7 @@ export function createChatInstance({
             // readiness polled meanwhile. Before the first open there is none: that open keeps the boot read.
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
             roomWork?.leave(); keepPlace(); leaving = true; shown(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
+            closeWindowPreviews(liveCardRecords);
             readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
             rowSleep.destroy(); chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
             reading.suspend();
@@ -3404,6 +3404,7 @@ export function createChatInstance({
             disposeReadingGestures();
             document.removeEventListener('selectionchange', retryHistoricalUpserts);
             chatMedia.destroy();
+            closeWindowPreviews(liveCardRecords);
             roomWork?.destroy();
             chatDecision.destroy();
             modelWaits.destroy();

@@ -3556,11 +3556,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-window-toggle:not([hidden]), > .chat-live-window-note:not([hidden]), > .chat-live-foot-end > .chat-live-actions > *)) {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-window-toggle:not([hidden]), ~ .chat-live-foot > .chat-live-window-note:not([hidden]), ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
     padding-bottom: var(--space-4);
 }
 
@@ -3589,6 +3589,112 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    name gives way first. */
 .chat-live-foot-end:has(> .chat-live-bound-pointer) { flex-wrap: nowrap; }
 .chat-live-foot-end > .chat-live-bound-pointer ~ .chat-live-actions { flex-shrink: 0; }
+
+/* App Cast (window_preview.js): a running task's window, closed by default. Its door is the shared quiet control at the
+   end of the facts row, after the telemetry line, so its coming and going moves no fact before it; like the model's fact
+   its body shows only under the pointer and the press, offset into the gutter so a wrapped door keeps the facts' edge.
+   Its caret turns with the view, as Details' does. */
+button.chat-live-window-toggle.btn-ghost {
+    --control-pad-x: var(--space-2);
+    position: relative;
+    inset-inline-start: calc(-1 * var(--space-2));
+    flex: 0 0 auto;
+    font-weight: 500;
+}
+.chat-live-window-toggle[hidden],
+.chat-live-window-note[hidden],
+.chat-live-window[hidden] { display: none; }
+/* Where the view cannot open (a browser tab), the card says where it can: a fact of the row in meta ink, no control. */
+.chat-live-window-note {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.chat-live-window-glyph { display: inline-flex; color: var(--text-secondary); }
+
+/* The view: a tray inside the card under its foot. The picture's box keeps one shape (16:10) whatever the window's size,
+   so frames, a changed window or a blank never move the card; the picture is contained and centred in it, never drawn
+   larger than its own pixels (window_preview.js fitStage), and the box's own fill stands where nothing is shown. */
+.chat-live-window {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding: 0 var(--live-card-inset-inline) var(--space-4);
+}
+.chat-live-window-box {
+    position: relative;
+    inline-size: 100%;
+    max-inline-size: 480px;
+    aspect-ratio: 16 / 10;
+    border-radius: var(--radius-inner);
+    background: var(--surface-tray);
+    overflow: hidden;
+}
+.chat-live-window-stage {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+}
+.chat-live-window-frame {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+}
+/* Where Ouroboros points without clicking: a passive mark over the snapshot it pointed on, never pressable. The ring is
+   the accent with a light core so it reads over any picture; its label floats over the picture in the float material. */
+.chat-live-window-point {
+    position: absolute;
+    inline-size: 0;
+    block-size: 0;
+    pointer-events: none;
+}
+.chat-live-window-point-ring {
+    position: absolute;
+    inset-inline-start: -11px;
+    inset-block-start: -11px;
+    inline-size: 22px;
+    block-size: 22px;
+    box-sizing: border-box;
+    border-radius: var(--pill-radius);
+    border: 3px solid var(--tone-crimson);
+    box-shadow: inset 0 0 0 2px var(--tone-crimson-ink), var(--elev-float);
+}
+.chat-live-window-point-label {
+    position: absolute;
+    inset-block-start: 16px;
+    inset-inline-start: 10px;
+    max-inline-size: 220px;
+    padding: 2px var(--space-2);
+    border-radius: var(--pill-radius);
+    background: var(--surface-float);
+    backdrop-filter: var(--glass);
+    box-shadow: var(--elev-float);
+    color: var(--text-primary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.chat-live-window-point[data-side="start"] > .chat-live-window-point-label { inset-inline-start: auto; inset-inline-end: 10px; }
+.chat-live-window-point[data-lift="above"] > .chat-live-window-point-label { inset-block-start: auto; inset-block-end: 16px; }
+/* The caption says what the picture is (Live, a guide snapshot with its age, the last frame's age) or why there is none,
+   on one line that never changes the card's height; the live word is the room's live word. */
+.chat-live-window-status {
+    margin: 0;
+    max-inline-size: 480px;
+    color: var(--text-secondary);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.chat-live-window-status[data-state="live"] > .chat-live-window-lead { color: var(--tone-crimson-word); }
 
 /* Episodes of one work (Continue): one meta line each under the title, never a chip column. */
 .chat-live-episodes {
