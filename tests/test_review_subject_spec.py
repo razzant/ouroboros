@@ -320,8 +320,20 @@ def _run_wave(monkeypatch, ctx, subject=None):
 
 
 def test_frozen_system_index_wave_is_byte_identical_to_the_gate(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from ouroboros.review import diff_pulse
+    from ouroboros.tools.git_review_cycle import _fingerprint_staged_diff, _receptive_wave
+
     repo = _system_repo(tmp_path)
-    today = _run_wave(monkeypatch, _ctx(repo, tmp_path))
+    # The synchronous gate now supplies its own frozen subject, bound to this commit.
+    gate = _ctx(repo, tmp_path, _current_review_retry_key="gate-key")
+    binding = _fingerprint_staged_diff(repo)["binding"]
+    with ExitStack() as wave:
+        bound, warning = _receptive_wave(gate, wave, review_only=True, staged_binding=binding)
+        assert not warning and bound.bound_gate and not bound.checkout
+        today = _run_wave(monkeypatch, gate, subject=bound)
+    assert today["retry_key"] == "gate-key"
     ctx = _ctx(repo, tmp_path)
     frozen = freeze_subject(ctx, _index_spec(repo))
     parametric = _run_wave(monkeypatch, ctx, subject=frozen)
@@ -331,16 +343,24 @@ def test_frozen_system_index_wave_is_byte_identical_to_the_gate(tmp_path, monkey
     for key in ("prompt", "briefs", "parts", "models", "target_repo",
                 "review_err", "coupling_status", "reason", "advisory"):
         assert parametric[key] == today[key], key
-    volatile = {"started_ts", "retry_key", "subject", "layer"}
+    volatile = {"started_ts", "retry_key"}
     assert {k: v for k, v in parametric["structured"].items() if k not in volatile} == \
         {k: v for k, v in today["structured"].items() if k not in volatile}
     assert parametric["structured"]["subject"] == frozen.record_subject() and parametric["structured"]["layer"] == "body"
-    assert "subject" not in today["structured"]
     # Identity (c): the subject's retry key was set on the context BEFORE dispatch.
     assert parametric["retry_key"] == review_retry_key(frozen) == ctx._current_review_retry_key
-    # The gate's own key (set by its free-cycle gate) is kept when present.
-    kept = _ctx(repo, tmp_path, _current_review_retry_key="gate-key")
-    assert _run_wave(monkeypatch, kept, subject=freeze_subject(kept, _index_spec(repo)))["retry_key"] == "gate-key"
+
+    # A caller without a pinned subject has no live-measurement disclaimer.
+    # It differs by exactly that text in the packet and both retrieving briefs.
+    plain = _run_wave(monkeypatch, _ctx(repo, tmp_path))
+    assert "subject" not in plain["structured"]
+    pulse = diff_pulse(repo, staged=True)
+    notice = ("Live checkout size measurement (context only): this section reads the index and HEAD, "
+              "which may differ from the pinned review subject or change during measurement.\n\n")
+    assert pulse
+    for live, pinned in zip([plain["prompt"], *plain["briefs"]], [today["prompt"], *today["briefs"]], strict=True):
+        assert notice not in live and live.count(pulse) == 1
+        assert pinned == live.replace(pulse, notice + pulse)
 
 
 def test_frozen_foreign_base_head_wave_runs_the_core_layer_on_every_delivery(tmp_path, monkeypatch):

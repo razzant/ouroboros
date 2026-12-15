@@ -478,6 +478,9 @@ def direct_commit(paused_env, monkeypatch):
     f.ctx.repo_dir = git_repository(f.root / "candidate")
     (f.ctx.repo_dir / "candidate.py").write_text("value = 1\n", encoding="utf-8")
     run_git(f.ctx.repo_dir, "add", "candidate.py")
+    # Capture the staged tree, its parents and the canonical patch before stubbing Git effects.
+    fingerprint = git._fingerprint_staged_diff(f.ctx.repo_dir)
+    assert fingerprint["ok"], fingerprint
     f.ctx.current_task_type = "task"
     f.ctx.emit_progress_fn = lambda *_a, **_kw: None
     effects, records, locks = [], [], []
@@ -495,7 +498,6 @@ def direct_commit(paused_env, monkeypatch):
     monkeypatch.setattr(git, "_prepare_review_commit_worktree", lambda *_a: (False, ""))
     monkeypatch.setattr(git, "_stage_candidate_for_review", lambda *_a, **_kw: (["candidate.py"], ["candidate.py"], None))
     monkeypatch.setattr(git, "protected_paths_in", lambda *_a: [])
-    fingerprint = {"ok": True, "fingerprint": "unchanged-candidate", "binding": {"tree_sha": "tree"}}
     monkeypatch.setattr(git, "_fingerprint_staged_diff", lambda *_a: fingerprint)
     monkeypatch.setattr(git, "commit_review_contract_fingerprint", lambda: "test-commit-contract")
     monkeypatch.setattr(git, "_preflight_and_tests_gate", lambda *_a, **_kw: None)
@@ -543,8 +545,7 @@ def direct_commit(paused_env, monkeypatch):
 
 
 def _land(d, returned):
-    """The author's explicit continuation on the outcome its earlier call returned before Git; this fixture's
-    stubbed wave binds no subject in its record, so the continuation names the paths it lands."""
+    """The author explicitly continues the previous review with the selected candidate path."""
     with _parent(d.f):
         return d.git._commit_reviewed(d.f.ctx, "candidate", review_reference=returned_reference(returned),
                                       author_disposition=dict(LANDING_DECISION), paths=["candidate.py"])
