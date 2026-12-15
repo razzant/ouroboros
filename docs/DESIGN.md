@@ -4208,15 +4208,15 @@ The shared disclosure caret (`.ui-caret` and `details.ui-disclosure`) uses Fluen
 
 ### Touch and containment
 
-Under a coarse pointer every target is at least 44 px
-(`--touch-target-min`); a control whose look is smaller keeps its look and gains
-the invisible hit area of the one `.ui-hit-area` recipe in `web/ui.css`, which a
-link inside a sentence takes too so the sentence keeps its lines. A chevron is an
-element (the Reviews door's), so a control's `::after` stays the recipe's; a row
-that wraps on a phone (a question's recovery, an account's actions) and a strip of
-chips that scrolls gives its controls the minimum as their own height, so no
-reach covers a neighbour or is clipped (audit №4, owner 2026-10-28T22:09Z); so do a
-disclosure's summary and a field. One exception, the folded composer row's last step before Model is cut ("Composer
+Under a coarse pointer every target is at least 44 px (`--touch-target-min`).
+Smaller controls and inline links use the invisible `.ui-hit-area` in `web/ui.css`
+so their look and line breaks stay the same. A chevron (as on the Reviews door)
+is an element, leaving `::after` for the hit area. In rows that wrap on a phone
+(a question's recovery, an account's actions), scrolling chip strips and wrapping
+filter strips, controls take the minimum height themselves so no reach covers a
+neighbour or is clipped (audit №4, owner 2026-10-28T22:09Z). So do disclosure
+summaries and fields. Filter chips are also at least that wide.
+One exception, the folded composer row's last step before Model is cut ("Composer
 owner controls"). In a capsule's open levels on a narrow phone a value
 keeps only its drawn height. Touch actions need no hover: hold a Project row for its menu. Lifting after a hold or swipe
 activates nothing under the finger; the next tap acts immediately.
