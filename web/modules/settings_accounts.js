@@ -571,14 +571,14 @@ function mountProvider(container, { path }) {
         <div id="harness-accounts-groups" class="agent-family-list"></div>
         <div id="harness-login-card"></div>`;
     const find = (selector) => container.querySelector(selector);
-    let bars = '', turns = '';
+    let bars = '', turns = '', paintedLead = '';
     const paintOverview = (payload, { accountsUnsupported, ...reads }) => {
         const rows = accountsUnsupported ? [] : accountRows(payload).filter((row) => row.harness === harness);
         // A program installed alone (no account family) has no account to speak of here.
         const known = reads.accountsRead === READ_OK && accountGroups(payload, { accountsUnsupported }).some((group) => group.harness === harness);
         const lead = !known ? '' : rows.length > 1 ? `${rows.length} accounts take turns, so a spent quota does not stop the work.`
             : rows.length ? 'One account. Add a second one and they take turns.' : 'No account yet.';
-        if (find('[data-provider-lead]').textContent !== lead) find('[data-provider-lead]').textContent = lead;
+        if (paintedLead !== lead) find('[data-provider-lead]').textContent = paintedLead = lead;
         // The glance is for many accounts, over windows that were really read.
         const glance = known && reads.quotaRead === READ_OK && rows.length > 3 ? quotaBars(rows, payload, reads) : null;
         find('[data-provider-quota]').hidden = !glance;
