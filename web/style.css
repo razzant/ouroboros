@@ -5686,6 +5686,15 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     gap: 4px;
     /* --composer-air (the room's, so its feed reserves the same): above the capsule row, the bottom edge clears at its end */
     padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
+    /* At rest too it leaves under the bar's measured reserve what floats above it needs, ↓'s height and gap less its
+       air, so ↓, Back to reading and an offer kept to that band (composer_fold.js) never reach the bar: as under a
+       keyboard (below) its field gives way, to one line, while its staged files lack their floor (composer_fold.js
+       --composer-chrome), and a room short for them still scrolls them (data-short-room). The keyboard's rules
+       below set their own. */
+    max-height: calc(100% - var(--chat-top-reserve, 56px) - var(--control-h-float) - var(--space-2)
+        + var(--composer-air));
+    --message-field-max-height: clamp(calc(1.45em + 10px), calc(var(--vvh) - var(--chat-top-reserve, 56px)
+        - var(--composer-chrome, 0px) - var(--control-h-float) - var(--space-2) + var(--composer-air)), 140px);
     align-items: stretch;
     position: absolute;
     bottom: 0;
@@ -5709,6 +5718,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     align-items: stretch;
     gap: var(--space-2);
     min-width: 0;
+    min-height: 0;  /* under the area's cap its staged files' strip gives way */
 }
 
 /* The field (DESIGN "The composer field"): one floating object holding a staged reply's strip and the text row. Its
@@ -5746,6 +5756,17 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     min-width: 0;
     padding: var(--space-2);
 }
+/* A failed Send's line above the text row (composer.js `sendFailed`): the shared status sentence, its dot and danger
+   ink, clear of the field's corner; empty, it takes no room (ui.css). Every word wraps, a name without a space too;
+   past three lines the rest scrolls inside the line (its space kept outside, so it shows whole lines), its edge
+   fading where more waits. A tap on it, which composer.js holds over a phone's keyboard, flashes no highlight. */
+.chat-send-failure {
+    margin: var(--space-2) var(--space-4) 0;
+    max-height: calc(3 * var(--type-meta) * var(--line-meta));
+    overflow-y: auto;
+    overflow-wrap: anywhere;
+    -webkit-tap-highlight-color: transparent;
+}
 
 /* "Chat freed" cue (P3): a brief fuchsia brighten when a task moves out to a
    project, signalling the main chat is free again. The animation owns the
@@ -5775,11 +5796,13 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 /* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
    field lights, in the soft crimson of a choice (under forced colours, which drop the fill, in the highlight's
    outline), and says where the file goes: where the placeholder stands in an empty field (in two small lines there,
-   where one line does not fit), and beside a typed draft in a small line of its own, the field's first line: under a
-   staged reply and above the draft, whose box it never enters. The field grows by that line while the drag runs; the
-   draft, "+", Send and the transcript keep their places. The module measures the words and writes the ones that show whole, so they
-   are laid out at rest too, unseen: it can ask before a field lights. The words keep to the part of the field that
-   shows (--file-drop-covered: what a docked Project's panel covers of Main's) and end before Send. */
+   where one line does not fit, else on the line a typed draft gives them), ending before Send, and beside a typed
+   draft in a small line of its own, the field's first line, across its whole text row above "+" and the controls:
+   under a staged reply and above the draft, whose box it never enters. The field grows by that line while the drag
+   runs; the draft, "+", Send and the transcript keep their places. The module measures the words and writes the ones
+   that show whole, so they are laid out at rest too, unseen, where they would show: it can ask before a field lights.
+   The words keep to the part of the field that shows (--file-drop-covered: what a docked Project's panel covers of
+   Main's, at its right in either writing direction). */
 :is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
 @media (forced-colors: active) {
     :is(#chat-input-area, .chat-input-area).drag-active .chat-field { outline: 2px solid Highlight; outline-offset: -2px; }
@@ -5810,25 +5833,28 @@ textarea:placeholder-shown + .chat-drop-hint[data-wraps] {
     line-height: var(--line-meta);
     white-space: normal;
 }
-textarea:not(:placeholder-shown) + .chat-drop-hint {
-    font-size: var(--type-meta);
-    line-height: var(--line-meta);
-}
-.drag-active .chat-text-box { flex-wrap: wrap; }
-.drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
-    position: static;
-    order: -1;
-    flex: none;
-    width: calc(100% - 8px - var(--file-drop-covered, 0px));
+/* Beside a draft the text row holds that line, inset by its padding and the words' own: half of its upper padding is
+   the line's, and the draft's column makes room for the rest while the line shows. An empty field whose placeholder's
+   column holds none of the words (a narrow room beside the mic's Transcribing… and Cancel) gives them the same line
+   (window_file_drop.js `data-row`). */
+.chat-text-row:has(> .chat-text-box > textarea:not(:placeholder-shown)),
+.chat-text-row:has(> .chat-text-box > .chat-drop-hint[data-row]) { position: relative; }
+.chat-text-box:has(> textarea:not(:placeholder-shown)),
+.chat-text-box:has(> .chat-drop-hint[data-row]) { position: static; }
+textarea:not(:placeholder-shown) + .chat-drop-hint,
+.chat-drop-hint[data-row] {
+    inset: calc(var(--space-2) - var(--space-1)) calc(var(--space-2) + 4px) auto;
+    right: max(calc(var(--space-2) + 4px), calc(4px + var(--file-drop-covered, 0px)));
     height: var(--space-4);
-    /* Half of the text row's upper padding is the line's. What the panel covers is at the field's right in either
-       writing direction, as for the words over an empty field: the sides are physical. */
-    margin: calc(var(--space-1) - var(--space-2)) calc(4px + var(--file-drop-covered, 0px)) 0 4px;
+    font-size: var(--type-meta);
     line-height: var(--space-4);
 }
+.drag-active .chat-text-box:has(> textarea:not(:placeholder-shown)),
+.drag-active .chat-text-box:has(> .chat-drop-hint[data-row]) { padding-top: calc(var(--space-4) - var(--space-1)); }
 /* The composer rises by what that line adds to the field (its height less the padding it takes), into the air above
    its capsule row: its box keeps its height, so the room's reserve and the transcript stay where they are. */
-.drag-active .chat-input-wrap:has(textarea:not(:placeholder-shown)) {
+.drag-active .chat-input-wrap:has(textarea:not(:placeholder-shown)),
+.drag-active .chat-input-wrap:has(.chat-drop-hint[data-row]) {
     margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
 }
 /* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show and the
@@ -5997,7 +6023,7 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     bottom: calc(100% + var(--space-2));
     z-index: 7;
     box-sizing: border-box;
-    width: min(100%, 420px);
+    width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
     padding: var(--space-3);
     border-radius: var(--radius-object);
     background: var(--surface-float);
@@ -6006,8 +6032,15 @@ textarea:not(:placeholder-shown) + .chat-drop-hint {
     -webkit-backdrop-filter: var(--glass);
     backdrop-filter: var(--glass);
 }
-.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.voice-offer-text { margin: 0; max-height: 6.5em; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+/* Its note and its words scroll as one body: the words' 6.5em under the note's line. */
+.voice-offer-text {
+    --offer-body-max: calc(6.5em + var(--type-meta) * var(--line-meta) + var(--space-1));
+    max-height: var(--offer-body-max);
+    overflow-y: auto;
+}
+/* The room sets the sheet and action order; a fallback note or a transcription reads in its own direction. */
+.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); unicode-bidi: plaintext; }
+.voice-offer-words { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; unicode-bidi: plaintext; }
 .voice-offer-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
 .voice-offer-close {
     display: inline-flex;
@@ -8596,19 +8629,20 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .toast > .toast-dismiss { --control-pad-x: 0; grid-column: 2; grid-row: 1 / span 2; width: var(--control-h); color: var(--text-meta); }
 .toast > .toast-dismiss:not(:disabled):hover { background: transparent; color: var(--text-primary); }
 .toast > .toast-dismiss > svg { width: 16px; height: 16px; }
-/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right (below an open room sheet, at that
-   room's composer where it stands higher: toast.js --toast-lift), and the notices it keeps scroll there as one column:
+/* The page's stack ends 18 px above the screen's bottom, as it keeps from its right (at a composer it would cross where
+   that stands higher, a float above it too: toast.js --toast-lift), and the notices it keeps scroll there as one column:
    every word and close button is reached by wheel, touch or keyboard (toast.js names it a region once cut). A
    scrolling box clips what it holds, so its padding is the toasts' shadow room (the float shadow, 18px down and 44px
    of blur): left and below them, and the 18 px to the right edge that `right` kept before; below them never more than
-   the column's own room, since a box is never shorter than its padding and the column ends where it must (a composer
-   under an open sheet). Room notices keep their own place. */
+   the column's room less a finger's reach, since a box is never shorter than its padding and the column ends where it
+   must (above a composer): scrolled to its very end, a short column still shows a notice's words and its close, never
+   only shadow. Room notices keep their own place. */
 #toast-stack {
     inset-inline-end: 0;
     box-sizing: border-box;
     --toast-room: calc(var(--vvh) - var(--toast-top) - var(--inset-bottom) - 18px - var(--toast-lift, 0px));
     max-height: var(--toast-room);
-    padding-block: 0 min(62px, var(--toast-room));
+    padding-block: 0 clamp(0px, calc(var(--toast-room) - var(--touch-target-min)), 62px);
     padding-inline: 44px 18px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -8626,8 +8660,12 @@ html[data-layout="docked"] #toast-stack {
    carry it into its shadow's room. */
 #toast-stack[tabindex] { pointer-events: auto; }
 #toast-stack:not([tabindex]) { overflow-y: hidden; }
-/* A notice taller than the column shows keeps its close button on screen, at the nearer edge. */
+/* A notice taller than the column shows keeps its close button on screen, at the nearer edge; under a finger as far
+   from it as the close's reach runs past it (ui.css touch reach), so the column clips none of that reach. */
 #toast-stack .toast-dismiss { position: sticky; top: 0; bottom: 0; }
+@media (pointer: coarse) {
+    #toast-stack .toast-dismiss { inset-block: max(0px, calc((var(--touch-target-min) - var(--control-h)) / 2)); }
+}
 /* The focused scroll region uses the same ring as other keyboard controls. */
 #toast-stack:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 /* Words the column's edge cuts wear the shared edge (.scroll-fade-y, ui.css), and only they: toast.js lays it over the
@@ -10254,17 +10292,17 @@ body.keyboard-open .chat-find {
         calc(var(--vvh) - var(--chat-header-bar, 56px) - var(--chat-composer-height, 92px) - 2 * var(--space-1)));
 }
 /* A short room's composer keeps --space-1 between its rows (a folded row takes it along) and inside the field (one
-   line there: its corner stays a capsule's, the sheet radius clamped to half its height). */
+   line there: its corner stays a capsule's, the sheet radius clamped to half its height); a failed Send's words keep
+   one line there too, like the draft's, and scroll the rest, so the field's line and staged files keep their place. */
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
     --composer-wrap-gap: var(--space-2);
     gap: var(--composer-wrap-gap);
-    min-height: 0;
 }
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
     --message-field-max-height: calc(1.45em + 10px);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap {
@@ -10273,8 +10311,12 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-text-row {
     padding-block: var(--space-1);
 }
-/* A room short only for a staged reply and staged files (composer_fold.js syncShortRoom) keeps its feed's 60px: its
-   short-room composer stops that far under the bar, so what floats above the composer stays in the clear. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-send-failure {
+    margin-top: var(--space-1);
+    max-height: calc(var(--type-meta) * var(--line-meta));
+}
+/* A room short only for its staged files, a staged reply with them or not (composer_fold.js syncShortRoom), keeps its
+   feed's 60px: its short-room composer stops that far under the bar, so what floats above the composer stays clear. */
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room="staged"] :is(#chat-input-area, .chat-input-area) {
     max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px) - 60px);
 }
@@ -10286,14 +10328,14 @@ body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-attachment-prev
 }
 /* A short room's staged files lie in one row that scrolls sideways, each file whole with its ×; the strip's edge fades
    where more files wait, as a sideways strip's does, with no scrollbar of its own. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview.visible {
     flex-wrap: nowrap;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-attachment-preview::-webkit-scrollbar { display: none; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .attach-badge { flex: none; }
 /* There (short by height, or for them) a staged reply and staged files have no room to lie whole together above the
    field's line: they scroll together in the composer, whose line ("+", the words, Send, and ☰ beside them) stays
    anchored at its foot on the field's own material, so the row of files and the reply each come whole into the sight
@@ -10302,7 +10344,7 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
    composer (↓, Back to reading, a dictation's offer), which the scroll then neither clips nor carries; the scroll keeps
    the field's focus ring inside its clip, its foot concentric with the field's corner. The wrap holds the one :has()
    (DEVELOPMENT "Design System"): its rows ask their siblings, and ☰ reads the place the wrap sets. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])) {
     position: static;
     flex-direction: column-reverse;
     overflow: hidden auto;
@@ -10311,24 +10353,26 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     padding: 0 var(--space-1) var(--space-1);
     margin: 0 calc(-1 * var(--space-1)) calc(-1 * var(--space-1));
     border-radius: 0 0 calc(var(--radius-sheet) + var(--space-1)) calc(var(--radius-sheet) + var(--space-1));
-    /* ☰ at the scroll's foot beside "+": the typing air and the line's padding below it, plus the fold's move down,
-       which the fold's own translate takes back; and what floats above the composer measured from the area: its air
-       above the wrap, its gutters beside it. */
+    /* ☰ at the scroll's foot beside "+": the typing air (at rest the area's own foot, and the line's wider padding)
+       and the line's padding below it, plus the fold's move down, which the fold's own translate takes back; and what
+       floats above the composer measured from the area: its air above the wrap, its gutters beside it. */
     --staged-frame-block: var(--composer-air);
     --staged-frame-inline: var(--room-gutter, var(--space-4));
     --staged-menu-position: absolute;
     --staged-menu-start: calc(var(--room-gutter, var(--space-4)) + 6px);
-    --staged-menu-bottom: calc(var(--composer-typing-pad) + var(--space-1) + var(--fold-menu-dy, 0px));
+    --staged-menu-bottom: calc(var(--composer-typing-pad, max(16px, var(--inset-bottom)) + var(--space-1))
+        + var(--space-1) + var(--fold-menu-dy, 0px));
 }
-/* A file drag's rise for the words' own line above a typed draft holds here too: this wrap's margins would set it back
-   and the feed would move by that line. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(textarea:not(:placeholder-shown)) {
+/* A file drag's rise for the words' own line above a typed draft (or an empty field's, data-row) holds here too: this
+   wrap's margins would set it back and the feed would move by that line. */
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(textarea:not(:placeholder-shown)),
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(.chat-drop-hint[data-row]) {
     margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field:has(> .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 0; }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field > .chat-quote--composer:not([data-motion="shut"]) ~ .chat-text-row {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field:has(> .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible ~ .chat-field > .chat-quote--composer:not([data-motion="shut"]) ~ .chat-text-row {
     position: sticky;
     bottom: 0;
     z-index: 2;
@@ -10338,32 +10382,55 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     backdrop-filter: var(--glass);
 }
 /* The folded ☰ stays where the fold puts it, on the line beside "+", unless the wrap above places it. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap[data-folded] .chat-toolbar-row > .composer-menu {
     position: var(--staged-menu-position, relative);
     inset-inline-start: var(--staged-menu-start, auto);
     bottom: var(--staged-menu-bottom, auto);
 }
 /* A short room's capsule row frames nothing, in either layout (the stack's row never does): ↓ stands against the wrap,
    or against the area where the wrap scrolls a staged reply and files, as the rules below place it. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-toolbar-row {
     position: static;
 }
-/* Where that place lies in the bar's band (composer_fold.js data-floats-in-bar: the band between the bar and the composer
-   cannot hold ↓), nothing that floats above the composer is shown, ↓, Back to reading or a dictation's offer: a press
-   there would meet the bar's controls. They come back with the band, or once the keyboard goes down. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room][data-floats-in-bar] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+/* Where the band between the bar and a typing composer cannot hold ↓ (composer_fold.js data-floats-in-bar: a short room,
+   or a taller one whose staged reply takes the band), nothing that floats above the composer is shown, ↓, Back to
+   reading or a dictation's offer: a press there would meet the bar's controls. ↓ among a wide docked composer's
+   capsules ("beside") stands below the bar and stays. They come back with the band, or once the keyboard goes down. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-floats-in-bar] .chat-input-wrap :is(.rw-back, .voice-offer),
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-floats-in-bar=""] .chat-input-wrap .chat-scroll-bottom-btn {
     visibility: hidden;
 }
 /* ↓, Back to reading and a dictation's offer keep their place against the composer's top whichever box frames them, the
    wrap or the area (above): their own rules' offsets, the area's air and gutters taken off. */
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap :is(.chat-scroll-bottom-btn, .rw-back, .voice-offer) {
     bottom: calc(100% + var(--space-2) - var(--staged-frame-block, 0px));
 }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
-body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer {
-    inset-inline-end: var(--staged-frame-inline, 0px);
-    width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 420px);
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .chat-scroll-bottom-btn { inset-inline-end: calc(var(--space-2) + var(--staged-frame-inline, 0px)); }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .rw-back { inset-inline-start: var(--staged-frame-inline, 0px); }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap .voice-offer { inset-inline-end: var(--staged-frame-inline, 0px); }
+/* A dictation's offer whose sheet would reach under the bar (a short room's band, a field at its cap, a resting
+   composer's staged files: composer_fold.js data-offer-row) keeps to the band between the bar and its place
+   (--float-band): one row, its note and words scrolling together beside Insert, Copy and Discard, ↓'s height, so the
+   row fits wherever ↓ does. It is as wide as they ask, up to the composer's width less its frame, at most 560px. */
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .chat-input-wrap .voice-offer {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: max-content;
+    max-width: min(calc(100% - 2 * var(--staged-frame-inline, 0px)), 560px);
+    padding-block: 0;
+    padding-inline: var(--space-3) var(--space-1);
+}
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer > .scroll-fade-focus-frame { flex: 1 1 auto; min-width: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-text {
+    max-height: min(var(--float-band), var(--offer-body-max));
+    padding-block: var(--space-1);
+}
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-note { margin-bottom: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-actions { flex: none; margin-top: 0; }
+:is(#page-chat, .chat-instance-panel, .project-panel)[data-offer-row] .voice-offer-close {
+    width: var(--control-h-float);
+    height: var(--control-h-float);
 }
 
 /* ===========================================================================

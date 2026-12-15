@@ -8,7 +8,8 @@
  * - `threshold`: a swipe on a message reached its Reply point (again after pulling back under it): a medium impact,
  *   once per crossing, as Telegram's own swipe to reply.
  * - `stop`: the owner stopped a work (Stop now, or an earlier attempt): a rigid impact, once, on the press.
- * - `error`: the owner's own action did not go through (its error toast; toast.js): the error notification.
+ * - `error`: the owner's own action did not go through (its error toast, toast.js; a failed Send's line, composer.js):
+ *   the error notification.
  * - `pickup`: a widget was picked up to be moved: a medium impact.
  * Nothing on send, copy or an ordinary toggle, and no `warning` (Telegram iOS plays a sound for it). */
 import { hostCall, isTelegramHost } from './host_telegram.js';

@@ -267,6 +267,13 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
         if (item.thumb) try { URL.revokeObjectURL(item.thumb); } catch { /* already released */ }
         item.thumb = '';
     };
+    // A primary press on × leaves a focused field its focus, so a phone keeps its keyboard (as "+" and the capsules
+    // do): its mousedown, where a tap moves the focus, is held back, never its pointerdown, which WebKit answers by
+    // dropping a touch's click. The file goes on the click: a swipe that cancels the press removes nothing, and an
+    // unfocused field, a keyboard or a screen reader press × as before.
+    const keepField = (event) => {
+        if (event.button === 0 && input.ownerDocument?.activeElement === input) event.preventDefault();
+    };
 
     function render() {
         preview.classList.toggle('visible', pending.length > 0);
@@ -279,6 +286,7 @@ export function createComposerAttachments({ preview, attachBtn, fileInput, input
             </span>
         `).join('');
         preview.querySelectorAll('[data-attachment-remove]').forEach((button) => {
+            button.addEventListener('mousedown', keepField);
             button.addEventListener('click', () => {
                 if (uploading) return;
                 const removeId = button.dataset.attachmentRemove || '';

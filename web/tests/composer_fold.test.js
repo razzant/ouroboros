@@ -371,31 +371,108 @@ test('docked under a finger a typing room short by height says so; the keyboard 
     }
 });
 
-test('a short keyboard room says when ↓ would stand in its bar\'s band; with the band or the keyboard down it does not', () => {
+test('a typing room, short or not, says when what floats above its composer has no band under its bar, wherever ↓ itself stands; with the band or the keyboard down it does not', () => {
     const prior = globalThis.document;
     globalThis.document = { documentElement: { dataset: { layout: 'docked', pointer: 'coarse' } } };
     try {
         const keys = new Set(['keyboard-open']);
         const attrs = new Map();
-        const place = { downTop: 16 };  // ↓ above a composer that reaches the bar: inside the bar's 64px band
+        // What floats stands ↓'s 44px and --space-2's 8px above the composer's top: at 16px, inside the bar's 64px band,
+        // where ↓ floats too (a short room).
+        const place = { room: 150, wrapTop: 68, downTop: 16 };
         const bar = { getBoundingClientRect: () => ({ height: 64, bottom: 64 }) };
-        const down = { getBoundingClientRect: () => ({ top: place.downTop }) };
-        const room = { getBoundingClientRect: () => ({ height: 150 }),
-            querySelector: (selector) => (selector.includes('scroll-bottom') ? down : selector.includes('page-header') ? bar : null),
+        const down = { getBoundingClientRect: () => ({ top: place.downTop, height: 44 }) };
+        const wrap = { getBoundingClientRect: () => ({ top: place.wrapTop }),
+            querySelector: (selector) => (selector.includes('scroll-bottom') ? down : null) };
+        const room = { getBoundingClientRect: () => ({ height: place.room }),
+            querySelector: (selector) => (selector.includes('input-wrap') ? wrap : selector.includes('page-header') ? bar : null),
             hasAttribute: (name) => attrs.has(name), getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
             setAttribute: (name, value) => attrs.set(name, value), removeAttribute: (name) => attrs.delete(name),
-            toggleAttribute: (name, on) => { if (on) attrs.set(name, ''); else attrs.delete(name); return on; },
+            ownerDocument: { body: { classList: { contains: (c) => keys.has(c) } },
+                defaultView: { getComputedStyle: () => ({ getPropertyValue: (name) => (name === '--space-2' ? ' 8px' : '') }) } } };
+        const marks = () => [attrs.get('data-short-room') ?? null, attrs.get('data-floats-in-bar') ?? null];
+        syncShortRoom(room);
+        assert.deepEqual(marks(), ['', ''], 'no band under the bar');
+        Object.assign(place, { wrapTop: 130, downTop: 78 });  // the composer lower: what floats stands below the bar
+        syncShortRoom(room);
+        assert.deepEqual(marks(), ['', null], 'the band back');
+        // A taller room (172px under the bar: not short) whose staged reply raised its wide docked composer, ↓ among its
+        // capsules below the bar: Back to reading and an offer would stand at 40px, in the bar's band; ↓ stays.
+        Object.assign(place, { room: 236, wrapTop: 92, downTop: 98 });
+        syncShortRoom(room);
+        assert.deepEqual(marks(), [null, 'beside'], 'taller, no band; ↓ among the capsules');
+        place.downTop = 40;  // a narrower composer: ↓ above it, in the band too
+        syncShortRoom(room);
+        assert.deepEqual(marks(), [null, ''], 'taller, no band; ↓ above the composer');
+        keys.clear();  // the keyboard down
+        syncShortRoom(room);
+        assert.deepEqual(marks(), [null, null], 'the keyboard down');
+    } finally {
+        globalThis.document = prior;
+    }
+});
+
+test('a room keeps a waiting dictation offer whose sheet would reach under its bar to the band there, in one row, typing or at rest', () => {
+    const prior = globalThis.document;
+    globalThis.document = { documentElement: { dataset: { layout: 'docked', pointer: 'coarse' } } };
+    try {
+        const keys = new Set(['keyboard-open']);
+        const attrs = new Map(), props = new Map();
+        // A tablet typing at 295px, its field at its cap (#4683): the offer's baseline 120px under the bar's bottom,
+        // its ordinary sheet 132px tall above it; its row, once drawn, only as tall as its actions. Laid out as a sheet
+        // again, a body whose words fit there loses the place the reader scrolled it to (as an engine clamps it).
+        let barReads = 0;
+        const bar = { getBoundingClientRect: () => { barReads += 1; return { height: 56, bottom: 56 }; } };
+        const place = { bottom: 176 };  // the offer's baseline, where the composer's top leaves it
+        const frame = { width: 420, getBoundingClientRect() { return { width: this.width }; } };
+        const words = { scrollTop: 0 };
+        const offerOf = (sheet) => ({ offsetParent: frame, querySelector: (selector) => (selector.includes('voice-offer-text') ? words : null),
+            getBoundingClientRect: () => {
+                const height = attrs.has('data-offer-row') ? 44 : sheet;
+                return { top: place.bottom - height, bottom: place.bottom, height };
+            } });
+        const offer = offerOf(132);
+        let waiting = offer, sheets = 0;
+        const room = { getBoundingClientRect: () => ({ height: 295 }),
+            querySelector: (selector) => (selector.includes('voice-offer') ? waiting : selector.includes('page-header') ? bar : null),
+            hasAttribute: (name) => attrs.has(name), getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            setAttribute: (name, value) => attrs.set(name, value),
+            removeAttribute: (name) => { if (name === 'data-offer-row' && attrs.has(name)) { sheets += 1; words.scrollTop = 0; } attrs.delete(name); },
+            toggleAttribute: (name, on) => { if (on) attrs.set(name, ''); else room.removeAttribute(name); return on; },
+            style: { getPropertyValue: (name) => props.get(name) ?? '', setProperty: (name, value) => props.set(name, value),
+                removeProperty: (name) => props.delete(name) },
             ownerDocument: { body: { classList: { contains: (c) => keys.has(c) } }, defaultView: {} } };
+        const marks = () => [attrs.has('data-short-room'), attrs.has('data-offer-row'), props.get('--float-band') ?? null];
         syncShortRoom(room);
-        assert.deepEqual([attrs.get('data-short-room'), attrs.has('data-floats-in-bar')], ['', true], 'no band under the bar');
-        place.downTop = 78;  // the composer lower: ↓ stands below the bar
+        assert.deepEqual(marks(), [false, true, '120px'], 'its sheet would reach under the bar: one row in the band');
+        words.scrollTop = 30;  // the reader scrolls the row's words to their end, then types on
         syncShortRoom(room);
-        assert.equal(attrs.has('data-floats-in-bar'), false, 'the band back');
-        place.downTop = 16;
+        assert.deepEqual(marks(), [false, true, '120px'], 'read again from its sheet as it was laid out: the same row');
+        assert.deepEqual([sheets, words.scrollTop], [0, 30], 'the live row is never laid out as a sheet while the owner types');
+        frame.width = 400;  // a rotation, a split screen: the sheet is read again, its words' place kept
         syncShortRoom(room);
-        keys.clear();  // the keyboard down: no short room
+        assert.deepEqual(marks(), [false, true, '120px']);
+        assert.deepEqual([sheets, words.scrollTop], [1, 30], 'laid out as a sheet once, the reader\'s place given back');
+        waiting = offerOf(100);  // a shorter transcription: its sheet holds below the bar
         syncShortRoom(room);
-        assert.deepEqual([attrs.has('data-short-room'), attrs.has('data-floats-in-bar')], [false, false], 'the keyboard down');
+        assert.deepEqual(marks(), [false, false, null], 'the ordinary sheet');
+        waiting = offer;
+        syncShortRoom(room);
+        waiting = null;  // the offer closed
+        syncShortRoom(room);
+        assert.deepEqual(marks(), [false, false, null], 'no offer waits');
+        waiting = offer;
+        syncShortRoom(room);
+        keys.clear();  // the keyboard down, the resting composer leaving the offer the same band (#4683)
+        syncShortRoom(room);
+        assert.deepEqual(marks(), [false, true, '120px'], 'the keyboard down: the same row, never a sheet under the bar');
+        place.bottom = 260;  // a taller room at rest: the composer lower, its sheet holds below the bar
+        syncShortRoom(room);
+        assert.deepEqual(marks(), [false, false, null], 'the ordinary sheet where the band holds it');
+        waiting = null;  // no offer at rest: nothing to place, the bar not even read
+        const reads = barReads;
+        syncShortRoom(room);
+        assert.deepEqual([...marks(), barReads], [false, false, null, reads], 'a resting room without an offer');
     } finally {
         globalThis.document = prior;
     }
@@ -425,14 +502,14 @@ test('shortRoom measures the room height left below its bar without relying on @
     assert.equal(shortRoom(null), false);
 });
 
-test('a taller typing room is short for a staged reply and files its composer cannot hold with a line and the feed\'s 60px', () => {
+test('a taller typing room is short for staged files, a reply with them or not, its composer cannot hold with a line and the feed\'s 60px', () => {
     const prior = globalThis.document;
     globalThis.document = { documentElement: { dataset: { layout: 'stack' } } };
     try {
         const keys = new Set(['keyboard-open']);
         // 300px of room under a 56px bar: 244px, of which the composer may take 184 and keep the feed's 60. The field's
         // one line is 33.2px (its line-height and padding).
-        const strip = { on: true };
+        const strip = { on: true, height: 60, getBoundingClientRect() { return { height: this.height }; } };
         const reply = {};
         const field = { offsetHeight: 33.2 };
         const area = { height: 180, getBoundingClientRect() { return { height: this.height }; },
@@ -464,8 +541,8 @@ test('a taller typing room is short for a staged reply and files its composer ca
         assert.equal(syncShortRoom(room), false, 'its short-room form (168px) cannot show the need: the room stays short');
         assert.equal(mark(), 'staged');
         area.reply = null;
-        assert.equal(syncShortRoom(room), true, 'the reply goes: the room is no longer short for it');
-        assert.equal(mark(), null);
+        assert.equal(syncShortRoom(room), false, 'the reply cancelled: the files it was short for stay, and so does the room');
+        assert.equal(mark(), 'staged');
         area.reply = reply;
         area.height = 235;
         syncShortRoom(room);
@@ -479,6 +556,19 @@ test('a taller typing room is short for a staged reply and files its composer ca
         assert.equal(syncShortRoom(room), false, 'a reply without staged files is not short for them');
         assert.equal(mark(), null);
         strip.on = true;
+        area.reply = null;
+        // Files alone, their strip where its clamp keeps it (style.css: 72px in this room, above its one-row floor): the
+        // composer, 1.2px over the 104px that clamp counts for it, still holds them, as their strip gives way first.
+        area.height = 185.2;
+        strip.height = 72;
+        assert.equal(syncShortRoom(room), false, 'files alone whose strip can still give way to one row are held');
+        assert.equal(mark(), null);
+        // A lower room: their strip at its one row (60px), the composer still over what the room may give it.
+        room.height = 280;
+        area.height = 173.2;
+        strip.height = 60;
+        assert.equal(syncShortRoom(room), true, 'staged files alone its composer cannot hold with one row make it short (#4683)');
+        assert.equal(mark(), 'staged');
         room.height = 210;
         assert.equal(syncShortRoom(room), true, 'a room short by height is short whatever it holds');
         assert.equal(mark(), '');
@@ -544,6 +634,81 @@ test('a room short for its staged reply and files asks again when its composer w
     }
 });
 
+test('at rest staged files take their floor from the field first, then make the room short for them (#4683)', () => {
+    const prior = globalThis.document;
+    globalThis.document = { documentElement: { dataset: { layout: 'docked', pointer: 'coarse' } } };
+    try {
+        const keys = new Set();
+        // A phone held sideways at rest, 420px under a 64px bar: its composer capped under the bar's band at 328px with
+        // a reply, four files (92px of them in their strip) and a long draft at the field's 140px; one line is 33.2px.
+        const strip = { on: true, height: 28.9, scrollHeight: 92,
+            getBoundingClientRect() { return { height: this.height }; } };
+        const wrap = { scrollHeight: 288, clientHeight: 288 };
+        const field = { offsetHeight: 140, getBoundingClientRect() { return { height: this.offsetHeight }; } };
+        const parts = { textarea: field, '.chat-input-wrap': wrap };
+        const area = { height: 328, folded: false, getBoundingClientRect() { return { height: this.height }; },
+            querySelector: (selector) => (selector.includes('attachment-preview') ? strip.on && strip
+                : selector.includes('chat-quote--composer') ? {} : selector.includes('data-fold') ? area.folded && {}
+                    : parts[selector] ?? null) };
+        const bar = { getBoundingClientRect: () => ({ height: 64 }) };
+        const attrs = new Map(), props = new Map();
+        const room = { height: 420, getBoundingClientRect() { return { height: this.height }; },
+            querySelector: (selector) => (selector.includes('page-header') ? bar
+                : selector.includes('input-area') ? area : null),
+            hasAttribute: (name) => attrs.has(name), getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+            setAttribute: (name, value) => attrs.set(name, value), removeAttribute: (name) => attrs.delete(name),
+            style: { getPropertyValue: (name) => props.get(name) ?? '',
+                setProperty: (name, value) => props.set(name, value), removeProperty: (name) => props.delete(name) },
+            ownerDocument: { body: { classList: { contains: (c) => keys.has(c) } },
+                defaultView: { getComputedStyle: () => ({ lineHeight: '23.2px', paddingTop: '5px', paddingBottom: '5px',
+                    borderTopWidth: '0px', borderBottomWidth: '0px' }) } } };
+        const marks = () => [room.getAttribute('data-short-room'), props.get('--composer-chrome') ?? null];
+        const lay = (height, fieldHeight, stripHeight, over = 0) => {
+            area.height = height;
+            field.offsetHeight = fieldHeight;
+            strip.height = stripHeight;
+            wrap.scrollHeight = wrap.clientHeight + over;
+        };
+        assert.equal(syncShortRoom(room), true, 'its files lack 31.1px of their floor, which its field gives first');
+        assert.deepEqual(marks(), [null, '219px'], 'not short: the composer beside its field, files at their floor');
+        lay(328.1, 109, 60);  // the field at its cap (style.css), the files at their floor
+        assert.equal(syncShortRoom(room), false, 'the field and the strip traded height: nothing moves');
+        area.folded = true;  // reading back folds the row: a shorter composer leaves the field's cap as it was
+        lay(288.1, 109, 60);
+        assert.equal(syncShortRoom(room), false, 'a fold moves nothing');
+        assert.deepEqual(marks(), [null, '219px']);
+        area.folded = false;
+        room.height = 320;  // a lower room: the composer capped at 236px, its strip at 6px and its wrap 9px over
+        lay(236, 80, 6, 9);
+        assert.equal(syncShortRoom(room), true, 'one line would still leave the files lacking: short for them');
+        assert.deepEqual(marks(), ['rest', '219px'], 'its short-room form keeps the field to a line (style.css)');
+        lay(183, 33.2, 46);
+        strip.scrollHeight = 46;
+        assert.equal(syncShortRoom(room), false, 'its short-room form cannot show the need: the room stays short');
+        keys.add('keyboard-open');
+        assert.equal(syncShortRoom(room), true, 'the fold hears keyboard entry even with the same boxes and files');
+        assert.deepEqual(marks(), ['staged', '219px']);
+        keys.clear();
+        assert.equal(syncShortRoom(room), true, 'the fold hears keyboard exit without waiting for a resize');
+        assert.deepEqual(marks(), ['rest', '219px']);
+        room.height = 420;  // the room grows: it asks again from the composer as laid out
+        lay(328.1, 109, 60);
+        strip.scrollHeight = 92;
+        assert.equal(syncShortRoom(room), true);
+        assert.deepEqual(marks(), [null, '219px']);
+        strip.on = false;  // the last file cleared: its strip and the gap above it gone
+        lay(260.1, 109, 0);
+        assert.equal(syncShortRoom(room), true, 'the field may take back what the strip had');
+        assert.deepEqual(marks(), [null, '151px']);
+        keys.add('keyboard-open');  // typing: the keyboard's rules cap the field (chat.js reads its chrome)
+        lay(200, 109, 0);
+        assert.equal(syncShortRoom(room), false);
+        assert.deepEqual(marks(), [null, '151px'], 'the resting chrome is left as it was while typing');
+    } finally {
+        globalThis.document = prior;
+    }
+});
+
 test('composerHeightAtRest matches offsetHeight across fractional reply-strip motion frames', () => {
     const prior = globalThis.getComputedStyle;
     let margins = { marginTop: '0px', marginBottom: '0px' };
@@ -569,6 +734,32 @@ test('composerHeightAtRest matches offsetHeight across fractional reply-strip mo
         delete strip.dataset.motion;
         area.rectHeight = 129.1875 + 54.984375;
         assert.equal(composerHeightAtRest(area), 184, 'settled offsetHeight matches with zero end-of-motion step');
+    } finally {
+        globalThis.getComputedStyle = prior;
+    }
+});
+
+test('a composer at its cap keeps its height through a reply strip\'s motion: its staged files\' strip takes the change', () => {
+    const prior = globalThis.getComputedStyle;
+    const margins = { marginTop: '0px', marginBottom: '0px' };
+    globalThis.getComputedStyle = (el) => (el.maxHeight ? { maxHeight: el.maxHeight } : margins);
+    try {
+        // At rest under the bar's band (#4683) the composer stays at 291px: its files' strip, 136px at most, shows
+        // 84px of its 200px of files. The reply's whole 48px would stay in the feed's reserve, the composer not moving.
+        const files = { maxHeight: '136px', scrollHeight: 200, clientHeight: 84 };
+        const reply = { dataset: { motion: 'open' }, height: 0, getBoundingClientRect() { return { height: this.height }; },
+            style: { getPropertyValue: (k) => (k === '--reply-room' ? '48px' : '') } };
+        const area = { offsetHeight: 291, getBoundingClientRect: () => ({ height: 291 }),
+            querySelectorAll: () => (reply.dataset.motion ? [reply] : []),
+            querySelector: (selector) => (selector.includes('attachment-preview') ? files : null) };
+        assert.equal(composerHeightAtRest(area), 291, 'a reply opening: the strip gives way, the composer stays');
+        reply.dataset.motion = 'shut';
+        reply.height = 48;
+        assert.equal(composerHeightAtRest(area), 291, 'a reply closing: the strip takes back the 52px it lacks');
+        files.clientHeight = 116;  // the strip lacks only 20px
+        assert.equal(composerHeightAtRest(area), 263, 'beyond what the strip lacks the composer shrinks');
+        files.clientHeight = 136;  // a composer under its cap moves with the reply as before
+        assert.equal(composerHeightAtRest(area), 243);
     } finally {
         globalThis.getComputedStyle = prior;
     }

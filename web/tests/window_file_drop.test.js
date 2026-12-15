@@ -60,7 +60,8 @@ function projectPanel() {
 
 // A room whose composer offered its field: shown and live until `page.shown` or `page.inert` says otherwise. Its
 // words' box is `box`; `hint.fits(words, small)` says whether those words show whole there, on one line or (`small`)
-// in two small lines, which is all the module reads of the rendered words.
+// in two small lines (`hint.row`: on the line of their own across the text row), which is all the module reads of the
+// rendered words.
 function room({ main = false, panel = null, box = { left: 500, right: 900 } } = {}) {
     const lit = new Set(), staged = [];
     const page = { shown: true, inert: false,
@@ -68,9 +69,9 @@ function room({ main = false, panel = null, box = { left: 500, right: 900 } } = 
         closest: (selector) => (selector === '[inert]' ? (page.inert ? page : null) : selector === '.project-panel' ? panel : null),
         contains: (node) => holds(page, node) };
     panel?.pages.push(page);
-    const hint = { textContent: '', small: false, covered: null, fits: () => true, clientWidth: 100, clientHeight: 20, scrollHeight: 20,
-        get scrollWidth() { return hint.fits(hint.textContent, hint.small) ? 100 : 101; },
-        toggleAttribute(name, on) { if (name === 'data-wraps') hint.small = on; },
+    const hint = { textContent: '', small: false, row: false, covered: null, fits: () => true, clientWidth: 100, clientHeight: 20,
+        scrollHeight: 20, get scrollWidth() { return hint.fits(hint.textContent, hint.small) ? 100 : 101; },
+        toggleAttribute(name, on) { if (name === 'data-wraps') hint.small = on; if (name === 'data-row') hint.row = on; },
         parentElement: { getBoundingClientRect: () => box }, style: { setProperty: (name, value) => { hint.covered = [name, value]; } } };
     const release = takeFileDrops({ page, hint, main, stage: (files) => staged.push(...files),
         inputArea: { classList: { toggle: (name, on) => (on ? lit.add(name) : lit.delete(name)) } } });
@@ -314,6 +315,49 @@ test('the field says the words that show whole in the part of it that shows: the
         main.hint.fits = () => true;
         sh.fire('dragover', strip);
         assert.deepEqual(says(main), ['Drop files to attach to Main', false, ['--file-drop-covered', '0px']]);
+        // Beside a typed draft the words stand in the whole text row, their offset parent (style.css): what the panel
+        // covers is measured against that box, not against the draft's column (#5035).
+        main.hint.offsetParent = { getBoundingClientRect: () => ({ left: 440, right: 940 }) };
+        sh.doc.panel = { left: 700, right: 1400 };
+        sh.fire('dragover', strip);
+        assert.deepEqual(says(main)[2], ['--file-drop-covered', '240px']);
+    } finally { main.release(); project.release(); sh.restore(); }
+});
+
+test('an empty field whose placeholder column holds no words gives them the line across its text row; who receives stays (#5035)', () => {
+    const sh = shell();
+    const panel = projectPanel();
+    const main = room({ main: true }), project = room({ panel });
+    try {
+        // A narrow docked Project, its empty field beside the mic's Transcribing… and Cancel: no words show whole in the
+        // placeholder's column; across the text row (the line a typed draft gives them) the compact ones do.
+        let empty = true;
+        project.hint.previousElementSibling = { matches: (selector) => selector === ':placeholder-shown' && empty };
+        project.hint.fits = (words) => (project.hint.row || !empty) && words === 'Attach to this project';
+        const says = (each) => [each.lit(), each.hint.textContent, each.hint.row, each.hint.small];
+        sh.fire('dragover', inside(project.page));
+        assert.deepEqual(says(project), [true, 'Attach to this project', true, false], 'the words on their own line, whole');
+        assert.equal(sh.receives(), 'project');
+        sh.fire('drop', inside(project.page), { files: [FILE] });
+        assert.deepEqual([main.staged.length, project.staged.length], [0, 1], 'the Project the field named takes the file');
+        // A typed draft gives the words that line anyway: no mark of the empty field's own.
+        empty = false;
+        sh.fire('dragover', inside(project.page));
+        assert.deepEqual(says(project), [true, 'Attach to this project', false, false]);
+        // Where the placeholder's column holds them (a wider room), they stand there as before.
+        empty = true;
+        project.hint.fits = () => true;
+        sh.fire('dragover', inside(project.page));
+        assert.deepEqual(says(project), [true, 'Drop files to attach to this project', false, false]);
+        // Whether Main beside it is covered is read from its field's own column: a Main that could say its words only
+        // on that line stays covered, and the Project takes the file from Main's strip.
+        main.hint.previousElementSibling = { matches: () => true };
+        main.hint.fits = (words) => main.hint.row && words === 'Attach to Main';
+        sh.fire('dragover', chrome('project-panel-backdrop'));
+        assert.deepEqual([main.lit(), main.hint.row, sh.receives(), project.hint.textContent],
+            [false, false, 'project', 'Drop files anywhere to attach to this project']);
+        sh.fire('drop', chrome('project-panel-backdrop'), { files: [FILE] });
+        assert.deepEqual([main.staged.length, project.staged.length], [0, 2]);
     } finally { main.release(); project.release(); sh.restore(); }
 });
 
