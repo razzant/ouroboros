@@ -297,8 +297,9 @@ def note_override_landing(ctx: Any, commit_sha: str) -> None:
 
 def note_skill_over_review(ctx: Any, skill: str, gate: Any, door: str) -> None:
     """A skill that is on in this work although no review passed its current files (``skill_review_status.runs_over``):
-    the work's ``skills`` part, each skill once, the latest with what it was left on over and how (``door``: the mind
-    turned it on, it was on after its review, or its author accepted its files). Without a work nothing is written:
+    the work's ``skills`` part, each skill once (``again`` counts each later note of one already seen), the latest
+    with what it was left on over and how (``door``: the mind turned it on, it was on after its review, or its
+    author accepted its files). Without a work nothing is written:
     the owner's own switch and a review started from the Skills page leave the skill's card and the audit row. Best
     effort like every record here; it never changes the skill."""
     from ouroboros.skill_review_status import runs_over
@@ -310,10 +311,14 @@ def note_skill_over_review(ctx: Any, skill: str, gate: Any, door: str) -> None:
 
     def keep(fact: Dict[str, Any]) -> Dict[str, Any]:
         part = fact.get("skills") if isinstance(fact.get("skills"), dict) else {}
-        seen = [name for name in part.get("seen") or [] if name != noted["skill"]] + [noted["skill"]]
-        # Timed at the write: a skill left on again keeps its count, so its time is what tells the open card that
-        # the part changed, also after another task's outcome landed while this note waited for the store.
-        return {**fact, "skills": {"count": len(seen), "latest": {**noted, "at": utc_now_iso()}, "seen": seen}}
+        prior = list(part.get("seen") or [])
+        seen = [name for name in prior if name != noted["skill"]] + [noted["skill"]]
+        again = part.get("again") if type(part.get("again")) is int and part["again"] > 0 else 0
+        # A skill left on again keeps its count, so the same write counts the repeat in ``again``: the open card
+        # orders two reads by their counts (review_gate_card.js), never by this time, which two writes can share
+        # within one tick of a coarse clock and which a clock stepped back can lower.
+        return {**fact, "skills": {"count": len(seen), "again": again + (noted["skill"] in prior),
+                                   "latest": {**noted, "at": utc_now_iso()}, "seen": seen}}
 
     _keep_on_work(ctx, keep)
 
