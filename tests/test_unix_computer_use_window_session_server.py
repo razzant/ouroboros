@@ -39,7 +39,7 @@ def stream():
 
 
 def test_the_tools_list_without_loading_any_native_code(server):
-    assert [tool["name"] for tool in server.TOOLS] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
+    assert [tool["name"] for tool in server.TOOLS] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute", "annotate"]
     begin_schema = server.TOOLS[0]["inputSchema"]
     assert begin_schema["required"] == ["app", "window"] and begin_schema["additionalProperties"] is False
     assert begin_schema["properties"]["window"]["type"] == ["integer", "string"]
@@ -195,7 +195,7 @@ def test_a_result_is_one_json_object_and_an_image_only_when_the_facts_say_so(ser
                             (("frame", {"after_seq": 2}), ("begin", {"app": "Editor", "window": 7}), ("release", {}))]
 
     listed, (frame, begun, released) = anyio.run(talk)
-    assert [tool.name for tool in listed.tools] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
+    assert [tool.name for tool in listed.tools] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute", "annotate"]
     assert seen[0] == ("frame", {"after_seq": 2}) and seen[1] == ("begin", {"app": "Editor", "window": 7})
     assert frame.isError is False and [part.type for part in frame.content] == ["text", "image"]
     assert json.loads(frame.content[0].text) == answers["frame"][0] and frame.structuredContent is None
@@ -243,7 +243,7 @@ def test_the_server_process_lists_refuses_and_ends_with_its_stdin(tmp_path):
                                            "clientInfo": {"name": "test", "version": "0"}})
         assert hello["serverInfo"]["name"] == SERVER_ID and "capture-only" in hello["instructions"].lower()
         server.send("notifications/initialized", notify=True)
-        assert [tool["name"] for tool in server.send("tools/list")["tools"]] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute"]
+        assert [tool["name"] for tool in server.send("tools/list")["tools"]] == ["begin", "frame", "act", "click", "release", "window_tree", "computer_execute", "annotate"]
         result, facts = server.tool("frame", {"wait_ms": 5000})  # no session: answered at once, nothing waited for
         assert result["isError"] is True and facts["reason"] == "no_session" and len(result["content"]) == 1
         result, facts = server.tool("release", {})
@@ -288,7 +288,7 @@ _EOF_STREAM = textwrap.dedent("""
 def test_stdin_eof_signals_the_active_click_before_the_sdk_has_joined_it(tmp_path):
     entry = tmp_path / "window_session_server.py"
     entry.write_bytes((SKILL / entry.name).read_bytes())
-    for sibling in ('window_program.py',):
+    for sibling in ('window_program.py', 'window_preview.py'):
         (tmp_path / sibling).write_bytes((SKILL / sibling).read_bytes())
     (tmp_path / "macos_stream.py").write_text(_EOF_STREAM)
     proc = subprocess.Popen([sys.executable, "-I", "-B", str(entry)], cwd=tmp_path,
@@ -334,7 +334,7 @@ def test_a_shutdown_that_raises_still_exits_without_interpreter_teardown(tmp_pat
     """The server's own exit is chosen whatever its end raised: a framework callback must not meet a finalizing
     interpreter. The real server file runs beside a stand-in ``macos_stream.py`` whose shutdown raises."""
     (tmp_path / "window_session_server.py").write_bytes((SKILL / "window_session_server.py").read_bytes())
-    for sibling in ('window_program.py',):
+    for sibling in ('window_program.py', 'window_preview.py'):
         (tmp_path / sibling).write_bytes((SKILL / sibling).read_bytes())
     (tmp_path / "macos_stream.py").write_text(_RAISING_STREAM.format(error=error), encoding="utf-8")
     done = subprocess.run([sys.executable, "-I", "-B", str(tmp_path / "window_session_server.py")], input="",

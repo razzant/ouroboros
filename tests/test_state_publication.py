@@ -1010,6 +1010,35 @@ def test_each_source_the_body_reads_moves_the_revision(serving):
         "the bindings' own revision moved, and provably (an unchanged root probes equal again)"
 
 
+def test_preview_bind_and_unlink_refresh_a_held_publication(serving):
+    import socket
+    import sys
+
+    from ouroboros import window_preview
+
+    if sys.platform != "darwin":
+        pytest.skip("Mac window sessions only")
+    folder = window_preview.directory(serving.root)
+    folder.mkdir(mode=0o700)
+    path = folder / ("a" * 20 + "." + "b" * 20 + "." + "c" * 32)
+
+    def generation():
+        return int(_get(serving.app).headers[publication.GENERATION_HEADER])
+
+    try:
+        before = generation()
+        assert generation() == before
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            live = generation()
+            assert live > before and generation() == live
+        path.unlink()
+        assert generation() > live
+    finally:
+        path.unlink(missing_ok=True)
+        folder.rmdir()
+
+
 def test_a_recorded_stop_and_the_presence_author_census_move_the_revision(serving, monkeypatch):
     """Two body facts no queue or store revision announces: a recorded Stop a live Presence turn has not taken yet
     (its work's ``stop_requested``: the cancel-intent projection) and whether the Presence author census could read

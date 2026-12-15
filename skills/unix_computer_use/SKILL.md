@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.10.0
+version: 0.11.0
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -23,8 +23,8 @@ tools:
 optional_mcp_servers: [{"id": "mac_window_session", "title": "Local Mac window capture and optional Accessibility actions", "runtime": "agent_python", "entry": "window_session_server.py", "task_session": true}]
 when_to_use: The user asks Ouroboros to inspect a desktop, take a screenshot, act in a named application (click/type/press keys there), drag, or operate a local/explicitly configured remote GUI under human or benchmark supervision.
 model_experience:
-  what_model_sees: Desktop tools include bounded AX reads (hierarchy, separate title/description/value/url with a chosen text_limit), local macOS element_act press/set_value without activation or pointer input (optionally followed by a read of the same window in the same call), explicit foreground input, screenshot observation IDs, capture-only images of one exact local macOS window, capabilities and connections. Screenshots auto-attach as images; receipts separate action dispatch, readback, the read after the action and front observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` starts a capture-only stream of that window on the local Mac for this task. `frame` returns the latest MCP image with its sequence and ages. `release` stops the stream. With `begin(input=true)` the session also acts on that window, `act` through Accessibility and `click` once a qualified route exists, while a visible Ouroboros pointer moves there first; receipts keep the pointer's facts apart from the action's. Use window_tree to get a full or differential view and computer_execute for bounded conditional programs with optional watch.
-  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds seven MCP tool schemas and its server instructions; window_tree can show changes instead of repeating the tree, computer_execute returns step receipts, and an optional watch adds one crop sheet; act and click receipts add a small pointer object; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
+  what_model_sees: Desktop tools include bounded AX reads (hierarchy, separate title/description/value/url with a chosen text_limit), local macOS element_act press/set_value without activation or pointer input (optionally followed by a read of the same window in the same call), explicit foreground input, screenshot observation IDs, capture-only images of one exact local macOS window, capabilities and connections. Screenshots auto-attach as images; receipts separate action dispatch, readback, the read after the action and front observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` starts a capture-only stream of that window on the local Mac for this task. `frame` returns the latest MCP image with its sequence and ages. `release` stops the stream. With `begin(input=true)` the session also acts on that window, `act` through Accessibility and `click` once a qualified route exists, while a visible Ouroboros pointer moves there first; receipts keep the pointer's facts apart from the action's. Use window_tree to get a full or differential view and computer_execute for bounded conditional programs with optional watch. Where supported, annotate marks a private viewer frame without app input.
+  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds eight MCP tool schemas and its server instructions; window_tree can show changes instead of repeating the tree, computer_execute returns step receipts, and an optional watch adds one crop sheet; act and click receipts add a small pointer object; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
 ---
 
 # Unix Computer Use
@@ -181,7 +181,7 @@ Recording grant. `begin` checks without prompting; without the grant it returns
 `unsupported_os`. macOS normally marks a running capture
 with its own indicator; an owner who ends the capture there is reported as
 `user_stopped`. The stream holds only the latest surface. An optional action watch copies small crops;
-the host keeps requested tool images with the call.
+an enabled private viewer can also hold one model-requested PNG. The host keeps requested tool images with the call.
 
 ### Acting on the held window
 
@@ -267,6 +267,10 @@ dispatch and up to the last 15 samples through native readback and the requested
 Read `watch.cells` left to right, then down. Display and receipt offsets are relative to the last send guard;
 `phase:unknown` means timing is uncertain. `omitted` counts evicted samples, not changes between frames.
 At 5 fps a flash can be missed. A quiet window may produce no new image. These are not click coordinates.
+
+`annotate` is viewer-only where the host has enabled a private local preview for a supported app; no browser
+tab or input is targeted. Show pins the last `frame()` PNG by session and sequence for up to 30 seconds;
+clear removes the annotation. No preview is needed to use the window tools.
 
 ## Choosing a control path
 

@@ -180,6 +180,7 @@ class WindowSessions:
         self._bridge: Any = None
         self._loaded = False
         self._ax = None  # one native binding and its fixed CFString cache for this server process
+        self.poll_preview = None
         self._session: dict[str, Any] | None = None
         self._scratch: str | None = None
         self._input: Any = None
@@ -654,6 +655,8 @@ class WindowSessions:
         self._bridge.pump(seconds)
         if self._pointer is not None:
             self._pointer.tick()
+        if seconds > 0 and self.poll_preview is not None:
+            self.poll_preview()
 
     # -- frame --------------------------------------------------------------------------------------------------
 
@@ -757,6 +760,36 @@ class WindowSessions:
                 input_facts = {"window_input": "stale_geometry"}
         return {"ok": True, "image": True, "frame_at_utc": at.isoformat(timespec="milliseconds"), **facts,
                 **input_facts}, data
+
+    def preview_frame(self, after_seq=0):
+        """Main-thread pull for the viewer. No wait, file, AX access, or input mapping side effects."""
+        session = self._session
+        if session is None:
+            return {'ok': False, 'image': False, 'reason': 'no_session'}, None
+        bridge, store = self._bridge, session['store']
+        self._pump(0)
+        ids = self._ids(session)
+        listed = self._listed(*ids)
+        if listed is False and not store.stop:
+            self._gone(session)
+        held, state = store.snapshot()
+        facts = {**self._identity(session), **state, 'image': False}
+        if listed is not True or store.stop or held is None:
+            reason = 'stream_stopped' if store.stop else ('window_lookup_unavailable' if listed is None else 'frame_withheld')
+            return {**facts, 'ok': False, 'reason': reason}, None
+        if held['seq'] <= after_seq:
+            return {**facts, 'ok': True, 'reason': 'no_newer_frame'}, None
+        w, h = held['width'], held['height']
+        with bridge.pool():
+            data = frames.png(w, h, bridge.crop_rgb(held['buffer'], (0, 0, w, h)))
+        bridge.pump(0)
+        listed = self._listed(*ids)
+        if listed is False and not store.stop:
+            self._gone(session)
+        with store.cond:
+            if listed is not True or store.stop or store.withheld or held['mapping_epoch'] != store.mapping_epoch:
+                return {**facts, 'ok': False, 'reason': 'preview_invalidated'}, None
+        return {**facts, 'ok': True, 'image': True}, data
 
     def _encode(self, bridge: Any, held: dict[str, Any]) -> bytes:
         if self._scratch is None:

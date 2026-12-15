@@ -371,7 +371,7 @@ def connected_skill(drive, seed_repo, settings, monkeypatch, record_property):
             for name, required in ((BEGIN, {"app", "window"}), (FRAME, {"after_seq", "wait_ms"}),
                                    (ACT, {"do", "select", "text", "watch"}), (CLICK, {"click_frame", "x", "y"}),
                                    ('computer_execute', {'session_id', 'steps', 'watch_step', 'watch', 'base'}),
-                                   ('window_tree', {'session_id', 'base'}),
+                                   ('window_tree', {'session_id', 'base'}), ('annotate', {'session_id', 'seq', 'x', 'y'}),
                                    (RELEASE, set())):
                 qualified = tool(name)
                 assert manager.resolve_tool_name(qualified).status == "callable"
@@ -580,7 +580,7 @@ def test_active_capture_loses_stdin(tmp_path, record_property):
                                        "clientInfo": {"name": "window-qa", "version": "1"}})
             server.send("notifications/initialized", notify=True)
             assert [row["name"] for row in server.send("tools/list")["tools"]] == [
-                BEGIN, FRAME, ACT, CLICK, RELEASE, "window_tree", "computer_execute"]
+                BEGIN, FRAME, ACT, CLICK, RELEASE, "window_tree", "computer_execute", "annotate"]
             producer = capture_server(os.getpid(), REPO / "skills" / SKILL / "window_session_server.py")
             assert producer.pid == server.proc.pid and not pyobjc_mapped(producer)
             _, started = server.tool(BEGIN, {"app": f"pid:{target.pid}", "window": target.title})

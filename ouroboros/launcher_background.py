@@ -921,6 +921,11 @@ class DesktopApi(DesktopHostingApproval):
     _background = None  # set by the inheriting MainApi; a leading underscore keeps it off the bridge
     _shell_facts = {}  # installed seed and loaded source, supplied by launcher.MainApi
 
+    def window_preview_ticket(self, task_id, attempt, room, session) -> str:
+        from ouroboros.preview_ticket import issue
+
+        return issue(self, task_id, attempt, room, session)
+
     def panic_stop(self) -> dict:
         """Independent desktop emergency door; no server or reconnect dependency. ``stopping`` with ``persisted``
         once the stop is saved for the next start, else ``unconfirmed``: the stop runs either way. A page treats a

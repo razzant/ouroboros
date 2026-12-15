@@ -535,7 +535,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
         version = {'live_conversation': '0.1.59', 'grok_realtime': '0.1.25', 'gemini_live': '0.1.29', 'openai_realtime': '0.1.21',
-                   'unix_computer_use': '0.10.0'}.get(name, '0.1.1')
+                   'unix_computer_use': '0.11.0'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)
         assert compute_content_hash(installed) != previous_hash
@@ -551,7 +551,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             paths += ["input_events.js", "mac_input.py", "paste_chord.js", "place.py", "remote.py", "capture.py",
                       "macos_capture.py", "macos_native.py",
                       "window_session_server.py", "macos_stream.py", "macos_window_input.py", "macos_route.py",
-                      "macos_cursor.py", "window_samples.py", "window_changes.py", "window_program.py"]
+                      "macos_cursor.py", "window_samples.py", "window_changes.py", "window_program.py", "window_preview.py"]
         for path in paths:
             assert (installed / path).read_bytes() == (repo / "skills" / name / path).read_bytes()
     assert all((state / path).read_bytes() == value for path, value in retained.items())

@@ -187,6 +187,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | saved detail |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | saved source; no paths |
 | GET | `/api/tasks/{task_id}/events` | integer rank |
+| GET | `/api/tasks/{task_id}/window-preview` | desktop grant, exact live worker/room/attempt/session; no-store PNG or unchanged 204 (CLIENT_CONTRACT §5) |
 | POST | `/api/tasks/{task_id}/events` | read-only v2 cursor (§3) |
 | GET | `/api/tasks/{task_id}/artifacts/{name}` | own stores: POSIX no-follow/Windows NT relative handles; admission before child-store metadata; SVG `sandbox` CSP + `nosniff`, an HTML/XML page also a download (`gateway/task_archive.py`) |
 | POST | `/api/tasks/{task_id}/cancel` | (§5) |

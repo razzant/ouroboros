@@ -433,6 +433,7 @@ class WorkMemberState(TypedDict):
     mark: str  # the member's own mark, independent of its tails
     queue_attempt: NotRequired[int]  # observed queue ordinal of this member's state, not an executor ordinal
     task_attempt: NotRequired[int]  # its physical attempt, as ``WorkProcessing.task_attempt`` names a root's
+    window_preview: NotRequired[str]  # current local window-session offer, not authority to view it
     standard_retry: NotRequired[Literal[True]]  # that attempt's provider answered the host's Standard resend
     last_resume: NotRequired[LastResume]
     close_expired: NotRequired[WorkControl]
