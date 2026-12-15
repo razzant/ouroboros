@@ -38,7 +38,7 @@ def _outside(count: int, past: bool = False, when: str = "") -> str:
             f"{when}; reading {'it' if count == 1 else 'them'} is not confirmed [{PREPARED}]")
 
 
-def _range_changes(rows: List[Mapping[str, Any]], spec: Mapping[str, Any]) -> str:
+def _range_changes(rows: List[Mapping[str, Any]], patch: Mapping[str, Any]) -> str:
     """The changed-file count of a frozen range, from the host's retained ``range.json`` only when its bytes still
     match the size and sha256 its preparer recorded (one ``changes`` record per line, as ``delegate_git_range``
     writes it, counted while the digest is taken); otherwise unknown, never zero."""
@@ -46,7 +46,8 @@ def _range_changes(rows: List[Mapping[str, Any]], spec: Mapping[str, Any]) -> st
 
     for row in rows:
         copy = row.get("retained") or row.get("local")
-        if row.get("git_range") == spec and row.get("path") == "range.json" and copy:
+        if (row.get("path") == "range.json" and copy
+                and all(row.get(key) == patch.get(key) for key in ("root", "source", "git_range"))):
             digest, size, count = hashlib.sha256(), 0, 0
             try:
                 with open(copy, "rb") as manifest:
@@ -62,16 +63,24 @@ def _range_changes(rows: List[Mapping[str, Any]], spec: Mapping[str, Any]) -> st
     return "changed files unknown"
 
 
+def inline_path(path: str) -> str:
+    """Quote unusual names in a single-line receipt; the structured receipt keeps exact paths."""
+    return path if path.splitlines() == [path] else repr(path)
+
+
 def inputs_text(rows: List[Mapping[str, Any]]) -> str:
     """Count and bytes of selected copies; each frozen range by base, head, changed files and patch size."""
+    from ouroboros.delegate_git_range import range_span
+
     plain = [row for row in rows if not row.get("git_range")]
     parts = [f"{_plural(len(plain), 'file')}, {sum(int(row.get('size') or 0) for row in plain)} bytes"] if plain else []
     for row in rows:
         spec = row.get("git_range")
         if spec and row.get("path") == "range.patch":
-            scope = f" {spec['path']}" if spec.get("path") else ""
-            parts.append(f"range {str(spec.get('base'))[:12]}..{str(spec.get('head'))[:12]}{scope}: "
-                         f"{_range_changes(rows, spec)}, patch {int(row.get('size') or 0)} bytes")
+            scope = f" {inline_path(spec['path'])}" if spec.get("path") else ""
+            source = f"{row['root']}:{inline_path(row['source'])} " if spec.get("kinds") else ""
+            parts.append(f"range {source}{range_span(spec, abbreviated=True)}{scope}: "
+                         f"{_range_changes(rows, row)}, patch {int(row.get('size') or 0)} bytes")
     return ", ".join(parts) or "none selected ([])"
 
 

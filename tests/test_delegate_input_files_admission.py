@@ -640,26 +640,64 @@ def test_inherited_presence_input_matches_the_receiving_childs_scope(chain, monk
 
 
 @pytest.mark.parametrize("consumer", ["session", "api"])
-def test_frozen_range_reaches_the_reader_after_refs_move(chain, monkeypatch, tmp_path, consumer):  # noqa: F811
+@pytest.mark.parametrize("staged", [False, True], ids=["commit-ref", "index"])
+def test_frozen_range_reaches_the_reader_after_refs_move(chain, monkeypatch, tmp_path, consumer, staged):  # noqa: F811
+    import os
     import subprocess
 
+    from ouroboros.headless import task_state_dir
+    from ouroboros.tools.registry import ToolRegistry
     from tests.test_delegate_input_files import _expected_range, _range_fixture, _unescape_range
 
-    rt, _parent, engine, sid = chain
+    rt, parent, engine, sid = chain
     repo = rt.repo / "source"
-    commits, _trees = _range_fixture(repo)
+    commits, trees = _range_fixture(repo)
+    if staged:
+        subprocess.run(["git", "read-tree", commits["head"]], cwd=repo, check=True)
+        parent.drive_root = task_state_dir(rt.drive, parent.task_id) / "data"
+        parent.drive_root.mkdir(parents=True, exist_ok=True)
+        parent.task_metadata["budget_drive_root"] = str(rt.drive)
     literal = "readme[1]"
     expected = _expected_range(repo, commits, literal)
-    child_folder = rt.repo / "child"
+    multiline = staged and os.name == "posix"
+    child_folder = rt.repo / ("child\nwrapped" if multiline else "child")
     child_folder.mkdir()
+    spec = {"root": "system_repo", "repository": "source", "base": "before",
+            "head": "[staged]" if staged else "after", "path": literal}
     reply, event = _schedule(chain, _api_row(monkeypatch) if consumer == "api" else sid,
-                             workspace_root=str(child_folder), input_sources="declared", input_files=[
-                                 {"git_range": {"root": "system_repo", "repository": "source",
-                                                "base": "before", "head": "after", "path": literal}}])
-    # c50-5: the receipt names the frozen range by its commits, changed files and raw patch size (range.json).
-    assert (f"range {commits['base'][:12]}..{commits['head'][:12]} {literal}: 1 changed file, "
+                             workspace_root=str(child_folder), input_sources="declared", input_files=[{"git_range": spec}])
+    requested, = [line for line in reply.splitlines() if line.startswith("requested: ")]
+    display_folder = repr(str(child_folder)) if multiline else str(child_folder)
+    assert f"folder: workspace_root={display_folder}" in requested, reply
+    assert event["workspace_root"] == str(child_folder), event
+    span = f"{commits['base']}..staged index {trees['head']}" if staged else f"{commits['base']}..{commits['head']}"
+    receipt = f"system_repo:{repo} {span}" if staged else f"{commits['base'][:12]}..{commits['head'][:12]}"
+    assert (f"range {receipt} {literal}: 1 changed file, "
             f"patch {len(expected)} bytes, retained before queueing (prepared is not read)") in reply
-    subprocess.run(["git", "update-ref", "refs/heads/after", commits["base"]], cwd=repo, check=True)
+    if staged:
+        subprocess.run(["git", "read-tree", commits["base"]], cwd=repo, check=True)
+    else:
+        subprocess.run(["git", "update-ref", "refs/heads/after", commits["base"]], cwd=repo, check=True)
+    if staged:
+        # Use the address the scheduling caller actually gets, in the caller's original tool context.
+        marker = "map read_file(path="
+        assert marker in reply, reply
+        tail = reply.split(marker, 1)[1]
+        location, end = json.JSONDecoder().raw_decode(tail)
+        assert tail[end:].startswith(")") and pathlib.Path(location).is_absolute(), tail
+        registry = ToolRegistry(repo_dir=rt.repo, drive_root=parent.drive_root)
+        registry.set_context(parent)
+        readback = registry.execute("read_file", {"path": location})
+        entries = json.loads("\n".join(line.split("\t", 1)[1] for line in readback.splitlines()[1:]))
+        selected = event["prepared_input_files"]
+        assert [(row["selected_path"], row["git_range"], row["sha256"], row["size"]) for row in entries] == [
+            (row["path"], row["git_range"], row["sha256"], row["size"]) for row in selected]
+        assert entries[0]["git_range"]["head"] == trees["head"]
+        assert entries[0]["git_range"]["kinds"]["head"] == "staged_index"
+        canonical = rt.drive / "task_results" / "artifacts" / parent.task_id
+        relative = pathlib.Path(location).relative_to(canonical.resolve()).as_posix()
+        miss = registry.execute("read_file", {"root": "artifact_store", "path": relative})
+        assert "NOT_FOUND" in miss, miss
     _admit(rt, event)
     payload = _restore(rt)
     if consumer == "session":
@@ -669,10 +707,11 @@ def test_frozen_range_reaches_the_reader_after_refs_move(chain, monkeypatch, tmp
         assert body["scope"]["root"] == str(child_folder)
         assert all(row["local"] in body["instructions"] for row in rows)
         assert all(row["source"] == str(repo) for row in rows)
+        assert span in body["instructions"] and span in body["prompt"]
     else:
         rows = payload["prepared_input_files"]
         first = _text_of(_first_input(tmp_path, payload)[0])
-        assert all(row["local"] in first for row in rows)
+        assert all(row["local"] in first for row in rows) and span in first
     paths = {row["path"]: row["local"] for row in rows}
     if consumer == "api":
         def read_text(name):
@@ -686,7 +725,12 @@ def test_frozen_range_reaches_the_reader_after_refs_move(chain, monkeypatch, tmp
     else:
         manifest = json.loads(pathlib.Path(paths["range.json"]).read_bytes())
         recovered = pathlib.Path(paths["range.patch"]).read_bytes()
-    assert manifest["commits"] == commits and manifest["changes"] == [{"path": literal, "status": "M"}]
+    assert manifest["commits"] == (dict(commits, head=None) if staged else commits)
+    assert manifest["trees"] == trees and manifest["changes"] == [{"path": literal, "status": "M"}]
+    assert manifest["requested"] == spec
+    if staged:
+        assert all(row["git_range"]["head"] == trees["head"] for row in rows)
+        assert manifest["kinds"] == {"base": "commit", "head": "staged_index"}
     assert recovered == expected and manifest["patch"]["sha256"] == hashlib.sha256(expected).hexdigest()
     # c50-5: a retained range.json that no longer matches its recorded digest gives no count: unknown, never 0.
     from ouroboros.helper_receipt import inputs_text

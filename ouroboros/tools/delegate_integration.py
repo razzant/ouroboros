@@ -208,10 +208,12 @@ def _validated_invocation(drive: Any, retry_token: str, task_id: str,
     if record["state"] == "started":  # what is saved of it, its binding told apart where not shown to be this start's
         saved = saved_start(drive, retry_token, run := record["run_id"])
         said = apart_note({**saved, "run_id": run}) or " ".join(filter(None, (known_end(None, saved), wait_words(run))))
+        facts = {**saved, **recorded_beside(record)}  # each may repeat its service_gap: one key
+        if isinstance(selected := record.get("input_files"), list):
+            facts["input_files"] = selected
         return None, _fail("delegate_start", "invocation_already_started", "That invocation is already bound in "
                            "custody under run_id (a run, or a command the engine accepted), so nothing is posted "
-                           f"again. {said}", retry_of=retry_token, run_id=record["run_id"],
-                           **{**saved, **recorded_beside(record)})  # each may repeat its service_gap: one key
+                           f"again. {said}", retry_of=retry_token, run_id=run, **facts)
     if record["state"] == "failed_definite":
         return None, _fail("delegate_start", "invocation_definitely_refused",
                            "That invocation is recorded as definitively refused (failed_definite); "
@@ -323,6 +325,7 @@ def _accepted_result(held: Any, read: Dict[str, Any], invocation_id: str, reques
         "effort": held.effort or "", "access": held.access, "mode": held.mode, "isolation": held.isolation or "envelope",
         "root": held.execution_root or str(scope.get("root") or ""), "note": f"{note}\n{render_receipt(build_receipt(facts))}", **ended,
         "lookup": {key: value for key, value in read.items() if key not in APART}, **beside,
+        **({"input_files": rows} if isinstance(rows, list) else {}),
     })
 
 
