@@ -1,0 +1,266 @@
+# One-off check of the accounts status change on a throwaway branch. Not a permanent CI job.
+name: Accounts status check
+
+on:
+  push:
+    branches: [qa/antigravity-status-af909190]
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 2fec4a268896bb22004440441b0c146e29e756a5
+  SUBJECT_TREE: af909190d0b555d23694e3690185e53f3cfb9e96
+  WORKFLOW_PATH: .github/workflows/accounts-check.yml
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the single-parent check commit and detach its parent
+        id: subject
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/qa/antigravity-status-af909190 ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          read -r -a commit <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ "${#commit[@]}" -eq 2 ]] || { echo "::error::HEAD must have exactly one parent"; exit 1; }
+          parent="${commit[1]}"
+          [[ "$parent" == 030ac13dcf750a7218fa462f793816c82437f856 ]]
+          [[ "$(git diff --name-status --no-renames "$parent" HEAD)" == $'A\t'"$WORKFLOW_PATH" ]]
+          [[ "$(git show -s --format=%P "$parent")" == "$BASE_SHA" ]]
+          [[ "$(git rev-parse "$parent^{tree}")" == "$SUBJECT_TREE" ]]
+          echo "commit=$parent" >> "$GITHUB_OUTPUT"
+          git checkout --detach "$parent"
+          [[ "$(git rev-parse HEAD)" == "$parent" && "$(git rev-parse 'HEAD^{tree}')" == "$SUBJECT_TREE" ]]
+          git diff --exit-code HEAD --
+          echo "Checking $parent (tree $SUBJECT_TREE) over $BASE_SHA"
+
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        id: setup_node
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        with:
+          node-version: '22'
+
+      - name: Ruff F on the changed Python files
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          names=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- '*.py')
+          mapfile -t files <<< "$names"
+          [[ "${#files[@]}" -eq 11 ]] || { echo "::error::expected eleven Python files"; exit 1; }
+          printf '%s\n' "${files[@]}"
+          python -m ruff check --select F "${files[@]}"
+
+      - name: Web no-undef lint
+        if: ${{ !cancelled() && steps.setup_node.outcome == 'success' }}
+        run: cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run lint:undef
+
+      - name: Size ratchet against BASE_SHA, strict
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_SHA }}
+          OURO_BOOK_GROWTH_MODE: block
+        # Measure one explicit base/tip pair. A generic branch push would skip the comparison.
+        run: env -u GITHUB_EVENT_NAME -u GITHUB_REF python -m pytest -o addopts="" -m size_ratchet tests/ -vv -rs --tb=short --timeout=300
+
+      - name: Documentation and structure tests
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          python -m pytest -o addopts="" -vv -rs --tb=short --timeout=300 \
+            tests/test_docs_sync.py \
+            tests/test_reference_book_balance.py \
+            tests/test_domain_manifest.py \
+            tests/test_domain_report.py \
+            tests/test_architecture_facts.py \
+            tests/test_generated_inventories.py \
+            tests/test_client_contract_bindings.py \
+            tests/test_client_contract_doc.py \
+            tests/test_gateway_client_contract.py
+
+      - name: Affected Python tests
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          python -m pytest -o addopts="" -vv -rs --tb=short --timeout=300 \
+            tests/test_claudexor_quota_passive.py \
+            tests/test_claudexor_status_freshness.py \
+            tests/test_subscription_census.py \
+            tests/test_claudexor_owned_daemon.py \
+            tests/test_remote_engines.py
+
+      - name: Web unit tests, changed files and neighbours
+        if: ${{ !cancelled() && steps.setup_node.outcome == 'success' }}
+        working-directory: web
+        run: |
+          node --test --test-concurrency=1 --test-reporter=tap \
+            tests/account_resources.test.js \
+            tests/accounts_model_retirement.test.js \
+            tests/claudexor_status_store.test.js \
+            tests/dashboard_settings.test.js \
+            tests/harness_accounts.test.js \
+            tests/harness_login_cards.test.js \
+            tests/onboarding_agents_step.test.js \
+            tests/remote_engines_ui.test.js \
+            tests/settings_accounts.test.js \
+            tests/settings_home.test.js \
+            tests/costs_limits.test.js \
+            tests/engine_status_facts.test.js \
+            tests/harness_accounts_activation.test.js \
+            tests/harness_login_card_close.test.js \
+            tests/harness_setup_login_capabilities.test.js \
+            tests/harness_signin_links.test.js \
+            tests/kept_rows.test.js \
+            tests/onboarding_wizard_render.test.js \
+            tests/settings_account_refresh.test.js \
+            tests/status_facet_freshness.test.js
+
+      - name: Install Playwright Chromium and WebKit for the Accounts tests
+        id: install_browsers
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        timeout-minutes: 28
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node chromium webkit
+
+      - name: Check held gestures, recovery and unchanged polls in both browsers
+        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
+        shell: bash
+        env:
+          OUROBOROS_RUN_UI_SMOKE: "1"
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          set -euo pipefail
+          test ! -e tests/test_agt_verdict_preview.py
+          cat > tests/test_agt_verdict_preview.py <<'CARD'
+          """One-off screenshot on synthetic transport, not part of the product tree."""
+          from urllib.parse import urlsplit
+
+          import pytest
+
+          from tests import test_account_row_gestures_browser as gestures
+          from tests.settings_browser_helpers import SETTLED, open_settings
+          from tests.test_account_resources_browser import ObservationTransport, frame_section, store_call
+          from tests.test_subscription_setup_browser import capture_window_themes
+
+          resources_ui = gestures.resources_ui
+          subscription_ui = gestures.subscription_ui
+          pytestmark = pytest.mark.ui_browser
+
+
+          def test_agy_refused_location_verdict_card(resources_ui):
+              from playwright.sync_api import expect
+
+              ui = resources_ui
+              page = gestures.fixture_page(ui)
+              status = ui["fixture"]["status"]
+              status["harnesses"].append({"id": "agy", "display_name": "Antigravity", "enabled": True,
+                                          "status": "ok", "models": []})
+              address = {"harness_id": "agy", "profile_id": "abroad"}
+              agy = {**address, "verification": "failed", "availability": "unavailable"}
+              status["profiles"]["profiles"].append({
+                  "profile": {**address, "display_name": "Abroad", "enabled": True},
+                  "status": agy, "identity": {"label": "Abroad"}})
+              observations = ObservationTransport(ui)
+              creates, polls = [], []
+              job = {"id": "agy-abroad-1", "profileId": "abroad"}
+
+              def login(route):
+                  req = route.request
+                  path = urlsplit(req.url).path
+                  if req.method == "POST" and path == "/api/claudexor/login":
+                      creates.append(req.post_data_json)
+                      route.fulfill(json={"job_id": job["id"], "job": {**job, "state": "running"},
+                                          "disclosure_native": True, "setup_login_source": "per_harness"})
+                  elif req.method == "GET" and path == "/api/claudexor/login/agy-abroad-1":
+                      polls.append(observations.calls.count("full"))
+                      agy.update(availability="available", verification_source="vendor",
+                                 verification_reason="unsupported_location", detail=gestures.REFUSAL,
+                                 last_verified_at="2026-12-15T08:00:00.000Z")
+                      route.fulfill(json={"job": {**job, "state": "failed", "outcome": {"reason": "auth_not_ready"}}})
+                  elif req.method == "DELETE":
+                      route.fulfill(json={"job": {**job, "state": "cancelled"}})
+                  else:
+                      route.fallback()
+
+              page.route("**/api/claudexor/login**", login)
+              page.set_viewport_size({"width": 1000, "height": 681})
+              page.goto(ui["url"] + "/#settings")
+              open_settings(page, "accounts/agy")
+              store_call(page, "s.refresh({afterCurrent: true})")
+              row = page.locator('.harness-account-row[data-harness="agy"][data-profile="abroad"]')
+              sign_in = row.locator("[data-harness-login]")
+              expect(sign_in).to_have_text("Sign in")
+              sign_in.click()
+              card = page.locator('[data-family-login="agy"] [data-login-card]')
+              verdict = card.locator("[data-login-verdict]")
+              expect(verdict).to_have_text("Signed in, but Google refused this account in this location.", timeout=30000)
+              expect(verdict).to_be_visible()
+              expect(verdict).to_have_attribute("data-tone", "warn")
+              assert polls and observations.calls.count("full") > polls[0]
+              assert [(d["harness"], d["profile_id"]) for d in creates] == [("agy", "abroad")]
+              expect(row.locator(".meta-fact[data-statement]")).to_have_text(gestures.REFUSAL)
+              expect(sign_in).to_have_count(0)
+              expect(card.locator("[data-login-retry],[data-login-external-terminal],[data-attach-command]")).to_have_count(0)
+              close = card.locator("[data-login-dismiss]")
+              expect(close).to_have_text("Close")
+              frame_section(card)
+              page.evaluate(SETTLED)
+              capture_window_themes(page, "agy-verdict", subject=card)
+              close.click()
+              expect(card).to_have_count(0)
+              page.evaluate(SETTLED)
+              assert len(creates) == 1
+              expect(sign_in).to_have_count(0)
+          CARD
+          targets=(
+            tests/test_agt_verdict_preview.py::test_agy_refused_location_verdict_card
+            tests/test_account_row_gestures_browser.py::test_a_refusal_reaching_an_open_row_keeps_a_held_sign_in_gesture_inert
+            tests/test_account_row_gestures_browser.py::test_the_more_that_takes_the_keyboard_stays_put_through_a_refusal_and_its_recovery
+            tests/test_account_row_gestures_browser.py::test_a_refused_row_keeps_its_translated_words_and_an_empty_ring_until_it_recovers
+            tests/test_account_resources_browser.py::test_unchanged_poll_near_the_end_keeps_the_program_and_quota_in_place
+          )
+          failed=0
+          for engine in chromium webkit; do
+            export OUROBOROS_UI_BROWSER_ENGINE="$engine"
+            export OUROBOROS_UI_EVIDENCE_DIR="$RUNNER_TEMP/account-frames/$engine"
+            echo "Accounts in $engine"
+            python -m pytest -o addopts="" -vv -m ui_browser --tb=short -rs --timeout=300 "${targets[@]}" --junitxml="$RUNNER_TEMP/$engine.xml" || failed=1
+            python -I -S - "$RUNNER_TEMP/$engine.xml" <<'PY' || failed=1
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall('.//testcase')
+          assert len(cases) == 8 and all(c.find('skipped') is None for c in cases)
+          PY
+            for name in refusal-translated recovered-translated refusal-pointer refusal-space verdict-$engine-light verdict-$engine-dark; do
+              test -s "$OUROBOROS_UI_EVIDENCE_DIR/agy-$name.png" || failed=1
+            done
+          done
+          exit "$failed"
+
+      - name: Keep the synthetic refusal and recovery frames
+        if: ${{ !cancelled() && steps.install_browsers.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: synthetic-account-frames
+          path: ${{ runner.temp }}/account-frames/*/agy-*.png
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Confirm the tracked tree is unchanged
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == '${{ steps.subject.outputs.commit }}' ]]
+          [[ "$(git rev-parse 'HEAD^{tree}')" == "$SUBJECT_TREE" ]]
+          git diff --exit-code HEAD --
+          git diff --cached --exit-code HEAD --
