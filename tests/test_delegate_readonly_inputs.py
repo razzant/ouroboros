@@ -872,8 +872,9 @@ def test_a_selected_exported_file_reaches_the_helper_as_its_own_copy_and_delegat
     assert pid == "" and code == "ACCESS_BLOCKED" and "only its current project" in refusal
 
 
+@pytest.mark.parametrize("sparse", [False, True], ids=["text", "sparse-binary"])
 def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivered_without_a_loose_copy(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, sparse,
 ):
     """A delegated run's captured file lives only in its task's container: an explicit ``input_files`` selection of
     it is admitted as ``read_file`` reads it, and its verified bytes stream into the selection's own retained copy,
@@ -885,6 +886,15 @@ def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivere
     ctx = _payload_ctx(tmp_path, monkeypatch)
     ctx.task_metadata = {"root_task_id": ctx.task_id, "resource_intent": {"kind": "explicit_none"}}
     body = b"the prior run's result, kept once in the task's container\n" * 64
+    if sparse:
+        if os.name != "posix":
+            pytest.skip("POSIX sparse allocation")
+        probe = tmp_path / "sparse-probe"
+        with probe.open("wb") as handle:
+            handle.truncate(2 << 20)
+        if probe.stat().st_blocks * 512 >= probe.stat().st_size // 8:
+            pytest.skip("this filesystem does not expose sparse allocation")
+        body = b"\0" * (1 << 18) + b"\xffretained extent\n" + b"\0" * (2 << 20)
     tss.put_source(ctx.drive_root, ctx.task_id, "delegated_runs/prior/after-0", body, category="delegated_capture",
                    source_id="prior")
     runs = task_artifact_dir_path(ctx.drive_root, ctx.task_id) / "delegated_runs"
@@ -903,6 +913,10 @@ def test_an_explicit_selection_of_a_capture_only_its_container_holds_is_delivere
     assert receipt["size"] == len(body) and pathlib.Path(receipt["retained"]).read_bytes() == body
     [view] = engine.views
     assert list(view["bytes"].values()) == [body]
+    if sparse:
+        for key in ("retained", "local"):
+            info = pathlib.Path(receipt[key]).stat()
+            assert info.st_size == len(body) and info.st_blocks * 512 < len(body) // 8
     assert [path.name for path in runs.rglob("*")] == [], "no loose copy of the capture"
 
 

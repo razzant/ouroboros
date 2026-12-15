@@ -502,7 +502,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
     address before it is published. Any failure refuses the whole selection."""
     from ouroboros import task_source_store as tss
-    from ouroboros.artifact_storage import temporary_sibling, unlink_owned_temp
+    from ouroboros.artifact_storage import sparse_file_sink, temporary_sibling, unlink_owned_temp
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
 
     def identity(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -530,15 +530,17 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                     staging.parent.mkdir(parents=True, exist_ok=True)
                     with staging.open("xb") as sink:
                         owned = os.fstat(sink.fileno())
-                        for chunk in tss.iter_source_chunks(*row["_contained"][0]):
-                            sink.write(chunk)
+                        with sparse_file_sink(sink) as output:
+                            for chunk in tss.iter_source_chunks(*row["_contained"][0]):
+                                output.write(chunk)
                     measured = stream_artifact_file(staging, expected=expected)
                 elif work_domain.is_work(origin):
                     # a work file's bytes: the streamed confined intake, never a service open
                     staging.parent.mkdir(parents=True, exist_ok=True)
                     with staging.open("xb") as sink:
                         owned = os.fstat(sink.fileno())
-                        measured = work_domain.measure(origin, sink)
+                        with sparse_file_sink(sink) as output:
+                            measured = work_domain.measure(origin, output)
                     if any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
                            for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())

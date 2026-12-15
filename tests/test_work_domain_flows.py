@@ -407,14 +407,28 @@ def test_staged_inputs_are_held_by_their_task_and_retired_with_it(env, monkeypat
 
     staging = env.work / "staging"
     _managed(env, monkeypatch, staging_root=str(staging))
-    repo = _work_repo(env.work / "app", {"input.txt": "selected input\n", "kept.txt": "kept input\n"})
+    repo = _work_repo(env.work / "app", {"kept.txt": "kept input\n"})
     registry = _registry(env, repo)
     drive = env.root / "drive" / "task_drives" / "exec-task"
+    source = repo / "input.bin"
+    with source.open("xb") as handle:
+        handle.seek(1 << 18)
+        handle.write(b"\xffselected extent\n")
+        handle.truncate(2 << 20)
+    expected = source.read_bytes()
     folders = []
-    for invocation, name in (("inv-1", "input.txt"), ("inv-2", "kept.txt")):
+    for invocation, name in (("inv-1", source.name), ("inv-2", "kept.txt")):
         inputs = delegate_readonly_inputs.prepare_readonly_inputs(
             registry._ctx, invocation, [{"root": "active_workspace", "path": name}])
-        folder = pathlib.Path(inputs.selected[0]["local"]).parents[3]
+        [row] = inputs.selected
+        local = pathlib.Path(row["local"])
+        if name == source.name:
+            retained = pathlib.Path(row["retained"])
+            assert (row["size"], row["sha256"]) == (len(expected), hashlib.sha256(expected).hexdigest())
+            assert retained.read_bytes() == local.read_bytes() == expected
+            if source.stat().st_blocks * 512 < len(expected) // 8:
+                assert retained.stat().st_blocks * 512 < len(expected) // 8
+        folder = local.parents[3]
         record = json.loads((drive / "session_scratch_owners" / f"inputs-{invocation}" / "scratch.json").read_text())
         assert folder.name == "w" and folder.parent.parent == staging / "scratch" and record["path"] == str(folder.parent), (folder, record)
         folders.append(folder)
