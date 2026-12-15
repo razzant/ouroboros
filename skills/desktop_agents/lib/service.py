@@ -187,6 +187,9 @@ class Service(Notices, Authority):
         if record:  # kept legacy answers and their delivery claims are historical only
             program, session_id = record["program"], record["session_id"]
             record = {**record, **unproved_reply(record)}
+            if record.get("state") == EXPIRED and cursor.unproved_expiry(record):
+                record.update(historical_status=record["status"],
+                              status=c.cursor_observed_status("unconfirmed", _took(record)))
         session_id = str(session_id or "").strip()
         if program not in c.PROGRAMS or not session_id:
             return {"status": c.FAILED, "error": "give (program, session_id) or correlation_id"}
@@ -204,8 +207,9 @@ class Service(Notices, Authority):
         kept = record is not None and record.get("reply_text") not in (None, "")
         if record:  # before the chat's turns, so a long or unreadable transcript never hides the kept answer
             out["correlation"] = {k: record.get(k) for k in (
-                "corr_id", "state", "status", "last_error", "at_expiry", "created_at", "reply_delivered_at",
-                "delivered_by", "late_delivery", "pointer", "delivered_as", "interrupted", "model_default")
+                "corr_id", "state", "status", "last_error", "at_expiry", "historical_status", "created_at",
+                "reply_delivered_at", "delivered_by", "late_delivery", "pointer", "delivered_as", "interrupted",
+                "model_default")
                 if record.get(k) not in (None, "")}
             if record.get("state") == WAITING or record.get("at_expiry"):  # until when the chat is looked at, or was
                 out["correlation"]["watched_until"] = record.get("expires_at")

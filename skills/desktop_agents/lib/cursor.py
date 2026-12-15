@@ -45,7 +45,8 @@ own completed follow-up can certify a legacy latest turn without a run record. T
 cannot certify any such turn for a socket letter. Its exact running ID can prove current placement; an old run
 record cannot. An interruption can carry the letter forward, even across an idle interval; watch without resending,
 until a later distinct execution completed without it in a whole, ordered store and the idle daemon keeps nothing of
-it (``cursor_history._displaced``): then the letter ends ``ambiguous``, taken and unanswered, and the chat takes letters again.
+it (``cursor_history._displaced``): then the letter ends ``ambiguous``, taken and unanswered, and only once that end
+is recorded does the chat take letters again.
 
 Cursor has no separate role for another agent's message: the signed letter is the chat's ordinary user input (by
 the socket or as the hook's follow-up), and the chat keeps its own sandbox, tool policy and approval mode (the letter
@@ -218,17 +219,23 @@ def _list(body: dict) -> tuple[list[dict], str]:
     return rows, ""
 
 
-def list_sessions(session_id: str = "") -> tuple[list[dict], str]:
+def list_sessions(session_id: str = "", *, include_archives: bool = False) -> tuple[list[dict], str]:
     """This user's chats from the daemon, or none and the reason (``gate``'s). An answer without a readable list,
     or with any row that is not a chat with its id, is unclear; only a list that is empty or omitted is no chats.
     With ``session_id`` the daemon is asked for that chat alone, archived or not; only a daemon that lacks that
-    question (``lacks``) or answers it without that chat is asked for all of them, once."""
+    question (``lacks``) or answers it without that chat is asked for all of them, once. With ``include_archives``
+    the broad question asks for the archived chats too, and a daemon that lacks that flag (``lacks``) is asked
+    once more without it; a refusal of rights is never retried."""
     reason = gate()
     if reason:
         return [], reason
     if session_id:
         rows, reason = _list({"allWorkspaces": True, "sessionId": session_id, "limit": 1, "includeArchived": True})
         if not lacks(reason) and (reason or any(r["sessionId"] == session_id for r in rows)):
+            return rows, reason
+    elif include_archives:
+        rows, reason = _list({"allWorkspaces": True, "includeArchived": True})
+        if not lacks(reason):
             return rows, reason
     return _list({"allWorkspaces": True})
 
@@ -308,13 +315,14 @@ _HOOK_STATUS = {"enabled": "hook_enabled", "on_first_send": "hook_on_first_send"
 def discover(*, hook: str = "on_first_send", include_closed: bool = False,
              select: Optional[Callable[[list[dict]], tuple[list[dict], Optional[list]]]] = None) -> dict:
     """The chats ``select`` picks (a folder, a position, a page, newest first), by the socket or (without one) from
-    Cursor's own metadata for the hook; only those are masked and previewed. A chat on the hook road can be written
+    Cursor's own metadata for the hook; only those are masked and previewed. ``include_closed`` also requests
+    archives when the daemon supports that option. A chat on the hook road can be written
     to only while that road is open: ``hook`` is ``enabled``, ``on_first_send`` (a send adds it) or ``off`` (the
     person disabled it, or turned automatic connection off before it was added). The socket is its own road,
     whatever the hook's. A refusal of rights lists nothing: the hook is no way around it. A reason that opens no
     other road either (``other_road``: a daemon without a clear answer, a socket not this user's private one) shows
     Cursor's own chats and offers none of them."""
-    rows, reason = list_sessions()
+    rows, reason = list_sessions(include_archives=include_closed)
     unclear = bool(reason) and not reason.startswith("access refused") and not other_road(reason)
     hook = "off" if unclear else hook
     if reason and not reason.startswith("access refused"):
@@ -720,8 +728,8 @@ def _unproved(mark: dict, why: str) -> tuple[str, None, dict]:
     return ("taken" if mark.get("took") else "unconfirmed"), None, {**mark, "why": why}
 
 
-_RETIRED = ("the turn on this letter ended unfinished and a later turn of this chat completed without it; nothing of "
-            "it runs, waits or is held, so no answer is its and the chat takes new letters")
+_RETIRED = ("This letter's turn has no confirmed result. A later turn completed without it. No answer can be attributed; "
+            "the watcher must record this outcome before the letter releases its hold")
 
 
 def progress(session_id: str, mark: dict, corr_id: str) -> tuple[str, Optional[str], dict]:
@@ -752,3 +760,10 @@ def progress(session_id: str, mark: dict, corr_id: str) -> tuple[str, Optional[s
         return _unproved(mark, gap or reason or "no record shows how the turn on this letter ended")
     return _unproved(mark, gap or reason or ("the chat's newer turns do not show this letter" if look["turn"] else
                                               "the chat's store shows no turn yet"))
+
+
+def unproved_expiry(record: dict) -> bool:
+    """Older socket watches wrote failed at timeout, not just on proven failure. Hook withdrawals are different."""
+    return (c.cursor_socket(record) and record.get("status") == c.FAILED
+            and record.get("at_expiry") in ("unclaimed", "unread", "started", "answer_unmasked")
+            and record.get("transport_status") in (c.SENT_UNCONFIRMED, c.QUEUED_NEXT_TURN, c.DELIVERED_WAITING))

@@ -125,6 +125,7 @@ an unconfirmed send may still have arrived, and a partial setup may already have
   signed letter itself. If no evidence remains, the outcome is unconfirmed, even if the chat reports a failure.
   `letter_taken` does not prove completion. `queued_held` can mean the chat took the letter and now needs input.
   Check `observed`, `observed_why` and `last_error`. `expired` ends observation; it does not establish failure.
+  A timeout an older version called a failure keeps that label as `historical_status`, not a current verdict.
   Only a completed run on the letter alone can supply an answer. Older answers without this proof stay in
   history but are not returned or announced. Look at the latest turn for context, including any other inputs.
 - An OS or daemon access refusal ends the attempt. Only a proven absent socket or incompatible interface

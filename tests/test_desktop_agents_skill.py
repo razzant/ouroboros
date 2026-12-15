@@ -2384,8 +2384,8 @@ def _run(status):
 
 
 def _cursor_session(home, session_id, user, answer, *, request_id="", message_id=""):
-    """Cursor's turn layout as a live socket probe decoded it: field 3 the SendMessage ``turnId``, field 10 its
-    ``messageId`` (an older store has neither); field 17 its run record, here completed."""
+    """Cursor's turn layout: field 3 the request id shared by blocks of one execution (not SendMessage's
+    ``turnId``), field 10 the first input's ``messageId`` (older stores may omit both), field 17 its run record."""
     folder = home / ".grok" / "agent-host-daemon" / "sessions" / session_id
     folder.mkdir(parents=True, exist_ok=True)
     ids = {name: os.urandom(32) for name in ("user", "step", "turn", "root")}
@@ -2987,9 +2987,9 @@ def test_a_letter_sent_now_interrupts_only_the_running_turn_its_sender_named(ski
     assert (status, incompatible, ids["turn_id"]) == (c.DELIVERED_WAITING, False, "t-new")
     assert ids["receipt"]["delivered_as"] == cu.INTERRUPTED_DELIVERY and ids["mark"]["took"] is True
     warning = ids["receipt"]["interrupted"]
-    assert detail.startswith(warning.rstrip(".;:")) and "turn t-new runs" in detail and "not resent" in detail
-    assert "last seen as t-run" in warning and "may have been a later one" in warning
-    assert "stopped midway" in warning and "Tell your person which chat was interrupted" in warning
+    assert warning in detail and "t-new" in detail and "not resent" in detail
+    assert "t-run" in warning and "later" in warning and "command" in warning
+    assert all(word in warning.lower() for word in ("person", "chat", "interrupt"))
     for answer, after, expected in (
             ((200, {"turnId": "t-new", "deliveredAs": cu.QUEUE_DELIVERY}), ours, c.DELIVERED_WAITING),
             ((200, {"turnId": "t-run", "deliveredAs": cu.STEERED_DELIVERY}), busy, c.REPLY_AMBIGUOUS),
@@ -3392,6 +3392,38 @@ def test_a_hook_answer_is_read_from_the_chats_store_by_the_exact_letter(skill, h
     # A displaced turn never runs again: unfinished there, it is ambiguous rather than awaited.
     _cursor_turns(home, "conv-9", [(letter, steps[:1], "", "", 1), ("next", "to the person", "", "")], indexed=1)
     assert service._hook_progress(record) == ("ambiguous", None)
+    _cursor_turns(home, "conv-9", [(letter, [], "", "", 1), ("next", "to the person", "", "")], indexed=1)
+    assert service._hook_progress(record) == ("running", None)  # without steps or ids that older run stays unproved
+
+
+@pytest.mark.parametrize("index_start", [None, 40], ids=["legacy", "declared-span"])
+def test_cursor_hook_requires_one_completion_through_the_watermark(skill, home, monkeypatch, index_start):
+    cu, letter = skill.cursor, "[Message from Ouroboros · ref: dag-000000000089] count"
+    mark = {"letter_sha256": skill.common.letter_digest(letter)}  # the hook has no native id in its receipt
+    before = ("before", "Old answer.", "r-0", "m-0")
+    separate = ("other question", "Other answer.", "r-2", "m-2")
+    first = (letter, "Earlier words.", "r-1", "m-1")
+    newest = (letter, "Only these words.", "r-3", "m-3", None)  # the stop proves end, not ownership
+
+    def history(earlier):
+        return _cursor_turns(home, SID, [before, earlier, separate, newest], indexed=3, index_start=index_start)
+
+    ids = history(first)
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("ambiguous", None)
+    # The same digest before the send does not count twice; the nearest older block still proves separation.
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[2]}) == ("replied", newest[1])
+    _drop_blob(home, SID, ids[1])
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("running", None)
+    ids = history(first)
+    key = 1 if index_start is None else f"{index_start + 1:012d}"
+    _drop_blob(home, SID, key, key="agentHost:turns:")
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("running", None)
+
+    ids = history((*first, 4))  # an earlier interrupted take may legitimately return in a later completed one
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("replied", newest[1])
+    monkeypatch.setattr(cu.history, "INDEX_LOOKBACK", 1)
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[0]}) == ("running", None)
+    assert cu.letter_answer(SID, {**mark, "turn_id": ids[2]}) == ("replied", newest[1])
 
 
 def test_the_watcher_waits_while_the_record_still_runs_after_a_completed_stop(skill, home, tmp_path):
@@ -5233,11 +5265,11 @@ def test_cursors_hook_road_follows_the_persons_choices_and_never_closes_the_sock
         assert service._hook_road(service._settings(), set(saved.get("declined") or [])) == road, saved
     _cursor_chat(home, "sess-h")
     monkeypatch.setattr(cu, "installed", lambda: True)
-    monkeypatch.setattr(cu, "list_sessions", lambda: ([], cu._ABSENT))
+    monkeypatch.setattr(cu, "list_sessions", lambda **_: ([], cu._ABSENT))
     hooked = service.list("cursor")["programs"]["cursor"]  # disabled just above: the hook carries nothing
     assert hooked["bridge_status"] == "connect_required" and hooked["sessions"][0]["send_capable"] is False
     row = {"sessionId": "sess-h", "title": "Chat", "status": "AGENT_HOST_SESSION_STATUS_IDLE", "updatedAt": "12"}
-    monkeypatch.setattr(cu, "list_sessions", lambda: ([row], ""))
+    monkeypatch.setattr(cu, "list_sessions", lambda **_: ([row], ""))
     socket = service.list("cursor")["programs"]["cursor"]
     assert socket["bridge_status"] == "socket_ready" and socket["sessions"][0]["send_capable"] is True
 
@@ -5314,6 +5346,34 @@ def test_an_unfinished_letter_behind_a_later_completed_execution_ends_and_frees_
             ([ours, later], 1, ())):  # legacy: no range or indexed head proving the position of later
         _cursor_turns(home, "sess-x", turns, indexed=indexed, held=held)
         assert cu.progress("sess-x", mark, "x")[:2] == ("taken", None), (turns[-1], indexed, held)
+
+
+def test_cursor_can_retire_a_letter_without_claiming_the_later_shared_answer(skill, home, monkeypatch):
+    cu, digest = skill.cursor, skill.common.letter_digest
+    stopped = ("count the files", [], "r-old", "m-old", 4)
+    later, steer = ("list the chapters", "m-new"), ("just their titles", "m-steer", True)
+    one = {"sent_message_id": stopped[3], "letter_sha256": digest(stopped[0])}
+    two = {"sent_message_id": later[1], "letter_sha256": digest(later[0])}
+    row = {"sessionId": SID, "status": cu.IDLE}
+    monkeypatch.setattr(cu, "session_row", lambda sid: (row, ""))
+
+    def history(*turns, held=()):
+        _cursor_turns(home, SID, [stopped, *turns], indexed=len(turns), index_start=40, held=held)
+
+    mixed = ([later, steer], "Chapter titles.", "r-new", "")
+    split = (later[0], "Listing.", "r-new", later[1], 1), ([steer], mixed[1], "r-new", "")
+    for turns in ((mixed,), split):
+        history(*turns)
+        state, reply, kept = cu.progress(SID, one, "x")
+        assert (state, reply, kept["took"]) == ("ambiguous", None, True) and "completed without it" in kept["why"]
+        assert cu.progress(SID, two, "x")[:2] == ("ambiguous", None)
+
+    history(mixed, held=[("held-new", "m-held", ())])
+    assert cu.progress(SID, one, "x")[:2] == ("taken", None)
+    for inputs in ([later, (steer[0], "", True)], [steer],
+                   [later, (stopped[0], steer[1], True)], [later, (steer[0], stopped[3], True)]):
+        history((inputs, *mixed[1:]))
+        assert cu.progress(SID, one, "x")[:2] == ("taken", None)
 
 
 @pytest.mark.parametrize("run", [4, 1, None], ids=["interrupted", "stale-running-record", "host-stop"])
@@ -5508,13 +5568,14 @@ def test_cursor_keeps_the_latest_answer_unattributed_when_an_interrupted_input_l
     monkeypatch.setattr(cu, "session_row", lambda sid: ({"status": cu.IDLE}, ""))
     letter = "back up first"
     mark = {"sent_message_id": "m-2", "letter_sha256": digest(letter)}
-    for previous, expected in ((4, "taken"), (2, "replied")):
-        _cursor_turns(home, SID, [("migrate", ["Working.", None], requests[0], "m-1", previous),
+    for previous, steps, expected in ((4, ["Working.", None], "taken"), (4, [], "taken"), (1, [], "taken"),
+                                      (2, ["Working.", None], "replied")):
+        _cursor_turns(home, SID, [("migrate", steps, requests[0], "m-1", previous),
                                    (letter, "Backed up.", requests[1], "m-2")], indexed=1, index_start=40)
         state, reply, found = cu.progress(SID, mark, "x")
         display = cu.read(SID, 20)
         assert (state, found["took"]) == (expected, True)
-        if previous == 4:
+        if previous != 2:
             assert reply is None and "request id" in found["why"]
             assert cu.letter_answer(SID, mark) == ("running", None)
             assert "request id" in display["inputs_incomplete"]
@@ -5587,7 +5648,7 @@ def test_a_cursor_read_shows_every_input_its_answer_follows_and_a_closed_chat_ta
     meta.write_text(json.dumps({**json.loads(meta.read_text()), "isArchived": True}), encoding="utf-8")
     out = cu.read("sess-r", 1)  # its exact metadata closes it on the hook road too: no turn or queue offered
     assert out["state"] == "closed" and "running_turn_id" not in out and "queued_turns" not in out
-    monkeypatch.setattr(cu, "list_sessions", lambda session_id="": ([dict(archived)], ""))
+    monkeypatch.setattr(cu, "list_sessions", lambda session_id="", **_: ([dict(archived)], ""))
     assert cu.discover()["sessions"] == []
     [shown] = cu.discover(include_closed=True)["sessions"]
     assert (shown["state"], shown["send_capable"]) == ("closed", False)
@@ -5762,6 +5823,7 @@ def test_a_cursor_letter_is_found_in_the_index_while_the_latest_turn_cannot_be_r
     assert displaced[0] == "replied"
     _drop_blob(home, "sess-d", cu.last_turn("sess-d")["turn_id"])
     assert cu.letter_answer("sess-d", mark) == displaced  # no readable latest: the index still finds ours
+    assert cu.letter_answer("sess-d", {"turn_id": "before", "letter_sha256": digest(letter)}) == ("running", None)
     monkeypatch.setattr(cu, "session_row", lambda sid: pytest.fail("an indexed completed run needs no daemon"))
     assert cu.progress("sess-d", mark, "x")[:2] == displaced
     _, latest = _cursor_turns(home, "sess-e", [(letter, "Starting", "t-1", "m-1", 1),

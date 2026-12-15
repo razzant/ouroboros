@@ -317,8 +317,8 @@ _WORDLESS = "the turn on this letter completed without final words after its las
 _NO_CURRENT_ROOT = "the chat's current manifest does not confirm this root"
 _INDEX_GAP = "an indexed turn cannot be read yet"
 _INDEX_HOLE = "the chat's index skips or repeats a turn here: the input order cannot be read in full"
-_INDEX_CUT = "the index cuts the turn before ours"
-_INPUT_GAP = "a request id is missing beside an unfinished turn with steps: its input may have been carried"
+_INDEX_CUT = "the index cuts the history before ours"
+_INPUT_GAP = "a request id is missing beside an unfinished turn: its input may have been carried"
 _OPEN_SHARED = "the chat does not show how the shared execution on this letter ended"
 _HOOK_ENDED = "the hook completed and a later turn finished, but there is no separate answer to this letter"
 _UNFINISHED = (INTERRUPTED, RUNNING, None)
@@ -327,8 +327,8 @@ _UNFINISHED = (INTERRUPTED, RUNNING, None)
 def _joins(older: dict, newer: dict) -> Optional[bool]:
     """How two adjacent input blocks relate: joined, separate, or missing the id that would tell them apart.
 
-    An input-only block can be carried despite different ids. A block with steps can belong to the same request
-    even if Cursor stopped it halfway; a missing id there is not evidence of a separate execution.
+    An input-only block can be carried despite different ids. Even a run Cursor stopped before its first step
+    can belong to the same request; a missing id there is not evidence of a separate execution.
     """
     if not older["inputs"] or not newer["inputs"]:
         return False
@@ -336,7 +336,7 @@ def _joins(older: dict, newer: dict) -> Optional[bool]:
         return True
     if older["request_id"] and newer["request_id"]:
         return older["request_id"] == newer["request_id"]
-    return None if older["steps"] and older["run"] in _UNFINISHED else False
+    return None if older["run"] in _UNFINISHED else False
 
 
 def _earlier_inputs(ids: list, newer: dict, broken: set, read, cut: str) -> tuple[list, str]:
@@ -365,27 +365,36 @@ def _mentions_letter(turn: dict, mark: dict) -> bool:
     return any((sent and sent == e["message_id"]) or c.is_our_letter(e["text"], mark) for e in turn["inputs"])
 
 
-def _completed_alone(turn: dict) -> bool:
-    return turn["run"] == COMPLETED and turn["steps"] > 0 and bool(turn["inputs"]) and _alone(turn)
+def _completed(turn: dict) -> bool:
+    return turn["run"] == COMPLETED and turn["steps"] > 0 and bool(turn["inputs"])
 
 
 def _displaced(group: list, newer: list, mark: dict) -> str:
     """Find a later separate completion from the end of a whole, ordered execution and its readable suffix.
 
-    Nothing in the suffix can be our watermark, repeat either identity of our input, or reuse a request id of the
-    group. This does not prove the daemon has no queued or held work: ``progress`` still owns that check.
+    All inputs in the suffix must be identified; none may repeat either identity of our input or use a request id
+    of the group. A later execution can complete on several inputs without belonging to our letter. This does not
+    prove the daemon has no queued or held work: ``progress`` still owns that check.
     """
     end = group[0]  # newest block of the execution, not necessarily the one holding our input
     if not end["request_id"] or end["run"] not in _UNFINISHED or _input_only(end):
         return ""
     requests = {t["request_id"] for t in group}
     if any(not t or not t["request_id"] or t["turn_id"] == mark.get("turn_id") or t["request_id"] in requests
-           or _mentions_letter(t, mark)
+           or any(not entry["message_id"] for entry in t["inputs"]) or _mentions_letter(t, mark)
            for t in newer):
         return ""
-    return next((turn["turn_id"] for following, turn, older in zip([None, *newer], newer, [*newer[1:], end])
-                 if _completed_alone(turn) and _joins(older, turn) is False
-                 and (following is None or _joins(turn, following) is False)), "")
+    older, completion = end, ""
+    has_base_input = False
+    for turn in reversed(newer):
+        if _joins(older, turn) is False:
+            if completion:
+                return completion
+            has_base_input = False
+        has_base_input |= any(not entry["steer"] for entry in turn["inputs"])
+        completion = turn["turn_id"] if has_base_input and _completed(turn) else ""
+        older = turn
+    return completion
 
 
 def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, current_root: bool
@@ -426,25 +435,22 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
                     observed[tid] = None
             return observed[tid]
 
-        pos, twice = 0, False
-        if mine is None:
-            start = int(bool(latest_id))
-            turns = [read(tid) for tid in ids[start:]]
-            matches = [(i, t) for i, t in enumerate(turns, start) if t is not None and _match(t, mark)]
-            # A later take can carry a previously interrupted input. A historical interruption cannot decide it.
-            candidates = [(i, t) for i, t in matches if t["run"] != INTERRUPTED] or matches[:1]
-            if not candidates:
-                return None, "", None, (_INDEX_GAP if None in turns else look["error"])
-            pos, mine = candidates[0]
-            twice = len(candidates) > 1
-            if head.span is not None and not current_root:
-                return mine, "", None, _NO_CURRENT_ROOT
-            if None in turns:
-                return mine, "", None, _INDEX_GAP
+        turns = [read(tid) for tid in ids]
+        matches = [(i, t) for i, t in enumerate(turns) if t is not None and _match(t, mark)]
+        # A later take can carry a previously interrupted input. A historical interruption cannot decide it.
+        candidates = [(i, t) for i, t in matches if t["run"] != INTERRUPTED] or matches[:1]
+        unread_index = None in turns[int(bool(latest_id)):]
+        if not candidates:
+            return None, "", None, _INDEX_GAP if unread_index else look["error"]
+        pos, mine = candidates[0]
+        if head.span is not None and not current_root:
+            return mine, "", None, _NO_CURRENT_ROOT
+        if unread_index:
+            return mine, "", None, _INDEX_GAP
         if conflict:
             return mine, "", None, _ORDER_CONFLICT
 
-        group, newer = [mine], [read(tid) for tid in ids[:pos]]
+        group, newer = [mine], turns[:pos]
         joined = False
         while newer:
             successor = newer[-1]
@@ -470,9 +476,9 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
             # Older hooks can positively stop even though neither of two separate stored blocks exposes a
             # request id. Preserve the historical no-answer result only with a later recorded completion;
             # this is not proof of separation, and cannot be used to reply or to retire a socket letter.
-            if (hook and current_root and head.span is None and not broken and not twice and not shared
-                    and len(newer) == 1 and look.get("held") == {} and not end["request_id"]
-                    and not newer[0]["request_id"] and _completed_alone(newer[0])
+            if (hook and current_root and head.span is None and not broken and len(candidates) == 1 and not shared
+                    and len(newer) == 1 and look.get("held") == {} and end["steps"] and not end["request_id"]
+                    and not newer[0]["request_id"] and _completed(newer[0]) and _alone(newer[0])
                     and not _mentions_letter(newer[0], mark)):
                 return mine, "ambiguous", None, _HOOK_ENDED
             return mine, "", None, _INPUT_GAP
@@ -492,9 +498,17 @@ def observe_letter(conn, look: dict, head: Head, mark: dict, *, hook: bool, curr
     if run == COMPLETED or implicit_hook:
         if shared:
             return (mine, "", None, _OPEN_SHARED) if implicit_hook else (mine, "ambiguous", None, _SHARED)
-        older = read(ids[pos + 1]) if pos + 1 < len(ids) else None
-        if twice or older and _match(older, mark) and older["run"] == COMPLETED:
+        if len(candidates) > 1:
             return mine, "ambiguous", None, _TWICE
+        # The hook supplies a digest, not a native message id. A complete adjacent group does not rule out
+        # another matching execution elsewhere between here and the watermark.
+        if hook and not mark.get("sent_message_id"):
+            if latest_id and latest is None:
+                return mine, "", None, _INDEX_GAP
+            if any(tid in broken for tid in ids if tid != watermark):
+                return mine, "", None, _INDEX_HOLE
+            if cut:
+                return mine, "", None, _INDEX_CUT
         try:
             mine = _words(conn, mine)
         except Unreadable as exc:
