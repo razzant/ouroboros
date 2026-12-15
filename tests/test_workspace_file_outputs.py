@@ -1,13 +1,21 @@
 """File-only and mixed Git results preserve complete bytes and conflict semantics."""
-from hashlib import sha256
+import errno
+import logging
 import os
+import stat
+import tempfile
+from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
+from ouroboros import workspace_file_outputs as outputs
 from ouroboros import workspace_patch_capture as capture
 from ouroboros.workspace_file_outputs import (
-    file_output_changes, prepare_file_outputs, verify_file_outputs,
+    file_output_changes,
+    prepare_file_outputs,
+    verify_file_outputs,
 )
 from tests._workspace_git import commit, git, publish_capture, repository
 
@@ -114,6 +122,90 @@ def test_all_target_paths_checked_before_any_file_apply(tmp_path):
     assert (target / "two.bin").read_bytes() == b"concurrent edit"
 
 
+def replaced_file_capture(tmp_path, monkeypatch):
+    """A tracked file replaced in the source: the target's copy is the preimage, as a file result."""
+    source = repository(tmp_path / "source")
+    (source / "data.bin").write_bytes(b"original\x00bytes")
+    baseline = commit(source)
+    (source / "data.bin").write_bytes(b"new\x00bytes")
+    monkeypatch.setattr(capture, "_PATCH_FILE_REFERENCE_BYTES", 8)
+    target = tmp_path / "target"
+    git(tmp_path, "clone", str(source), str(target))
+    _, manifest = capture.write_workspace_patch_artifacts(source, tmp_path / "capture", task={})
+    assert manifest["status"] == "ready_with_changes", manifest["errors"]
+    return target, file_output_changes(manifest, tmp_path / "capture"), baseline
+
+
+@pytest.mark.parametrize("raised", [False, True])
+def test_unreleased_staging_is_logged_never_raised_over_the_outcome(tmp_path, monkeypatch, caplog, raised):
+    target, manifest, cap_dir = two_file_capture(tmp_path)
+    rows = file_output_changes(manifest, cap_dir)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # own the intentionally retained staging directory
+
+    def busy(_path):
+        raise PermissionError(errno.EACCES, "staging busy")
+
+    monkeypatch.setattr(outputs, "force_rmtree", busy)
+    refusal = ValueError("refused by the caller")
+    outcome = pytest.raises(ValueError, match=str(refusal)) if raised else nullcontext()
+    with caplog.at_level(logging.WARNING, logger="ouroboros.workspace_file_outputs"), outcome as caught:
+        with prepare_file_outputs(rows, target) as prepared:
+            staging = prepared.temporary
+            if raised:
+                raise refusal
+            prepared.apply()
+    if raised:
+        assert caught.value is refusal
+    assert staging.is_dir()
+    assert prepared.verify_applied() is not raised
+    assert f"File-result staging {staging}" in caplog.text and "PermissionError" in caplog.text
+    assert "staging busy" not in caplog.text  # the path and kind only, never what the folder or an error carries
+
+
+def test_unreleased_postimage_beside_the_recovery_receipt_is_logged_not_raised(tmp_path, monkeypatch, caplog):
+    target, rows, baseline = replaced_file_capture(tmp_path, monkeypatch)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    chmod, after = Path.chmod, None
+
+    def refuse_after(self, mode):
+        if self == after:
+            raise PermissionError(errno.EACCES, "postimage busy")
+        return chmod(self, mode)
+
+    with caplog.at_level(logging.WARNING, logger="ouroboros.workspace_file_outputs"), monkeypatch.context() as patch:
+        patch.setattr(Path, "chmod", refuse_after)
+        with prepare_file_outputs(rows, target, baseline_sha=baseline) as prepared:
+            prepared.keep_preimages()
+            after = prepared.temporary / "0.after"
+    assert after.exists() and prepared.recovery_manifest.is_file()
+    assert str(after) in caplog.text and str(prepared.recovery_manifest) in prepared.recovery
+
+
+def test_locked_local_preimage_takes_the_mode_not_the_source_lock(tmp_path, monkeypatch):
+    if not hasattr(os, "chflags") or not hasattr(stat, "UF_IMMUTABLE"):
+        pytest.skip("file flags are a BSD property")
+    target, rows, baseline = replaced_file_capture(tmp_path, monkeypatch)
+    locked = target / "data.bin"
+    locked.chmod(0o640)  # the working file's permissions need not equal Git's 0o644
+    original_flags = locked.stat().st_flags
+    try:
+        os.chflags(locked, original_flags | stat.UF_IMMUTABLE)
+    except OSError as exc:
+        pytest.skip(str(exc))
+    try:
+        assert locked.stat().st_flags & stat.UF_IMMUTABLE
+        with prepare_file_outputs(rows, target, baseline_sha=baseline) as prepared:
+            staging, preimage = prepared.temporary, prepared.temporary / "0.before"
+            assert preimage.read_bytes() == b"original\x00bytes"
+            assert stat.S_IMODE(preimage.stat().st_mode) == 0o640
+            assert not preimage.stat().st_flags & stat.UF_IMMUTABLE
+        assert locked.stat().st_flags & stat.UF_IMMUTABLE
+    finally:
+        os.chflags(locked, original_flags)
+    assert not staging.exists()
+    assert locked.read_bytes() == b"original\x00bytes"
+
+
 def test_each_target_checked_again_when_an_editor_changes_later_file_during_copy(tmp_path, monkeypatch):
     from ouroboros import artifacts
     target, manifest, cap_dir = two_file_capture(tmp_path)
@@ -127,6 +219,7 @@ def test_each_target_checked_again_when_an_editor_changes_later_file_during_copy
         monkeypatch.setattr(artifacts, "copy_artifact_file", copy_with_other_editor)
         with pytest.raises(ValueError, match="changed during apply: two.bin"):
             prepared.apply()
+        assert prepared.applied == [0] and prepared.write_confirmed is True
         assert (target / "one.bin").read_bytes() == b"one.bin\x00answer"
         assert (target / "two.bin").read_bytes() == b"concurrent edit during first copy"
         prepared.rollback()

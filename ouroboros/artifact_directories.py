@@ -19,7 +19,7 @@ import zipfile
 from hashlib import sha256
 from typing import Any, Callable, Dict, Iterable, List, Union
 
-from ouroboros.artifact_storage import temporary_sibling
+from ouroboros.artifact_storage import sparse_file_sink, temporary_sibling
 from ouroboros.utils import atomic_write_json
 
 
@@ -196,8 +196,8 @@ def _received_members(source: pathlib.Path, entries: list, staged: pathlib.Path,
         elif work_domain.is_work(path):
             received = staged.joinpath("supplied", *rel.split("/"))
             received.parent.mkdir(parents=True, exist_ok=True)
-            with received.open("xb") as sink:
-                work_domain.measure(path, sink, strict=policy_checked)
+            with received.open("xb") as sink, sparse_file_sink(sink) as output:
+                work_domain.measure(path, output, strict=policy_checked)
             members.append((rel, received))
         else:
             members.append((rel, pathlib.Path(path)))  # the service's own file, checked by the packager as before
