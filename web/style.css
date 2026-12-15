@@ -8041,6 +8041,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .storage-decision-label { display:grid; min-width:0; color:var(--text-primary); font-size:var(--type-body); line-height:var(--line-body); font-weight:500; overflow-wrap:anywhere; }
 .storage-decision-label > .storage-meta { margin:0; font-weight:400; }
 .storage-decision-size { color:var(--text-primary); font-size:var(--type-body); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.storage-decision-row > .btn { grid-column:3; }
 @container dashboard (max-width:560px) {
  .storage-cleanup.has-door { display:block; }
  .storage-folders, .storage-cleanup-figures { grid-template-columns:minmax(0,1fr); }
@@ -9209,6 +9210,13 @@ dialog .confirm-dialog.is-simple {
     margin: 0;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+}
+
+/* A list whose values are long (the paths of files that go, confirm_dialog.js `stacked`): each label stands over its
+   value, which takes the dialog's whole measure at every width. */
+.confirm-dialog-detail-list.is-stacked .confirm-dialog-detail-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
 }
 
 /* Widgets page. Masonry (web/modules/masonry.js) measures and packs the cards

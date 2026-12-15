@@ -292,7 +292,8 @@ def _path_stat(path: str) -> os.stat_result:
     return os.lstat(path)
 
 
-def _allocated(info: os.stat_result) -> Optional[int]:
+def allocated_bytes(info: os.stat_result) -> Optional[int]:
+    """Disk allocation reported by this stat, including zero, or None if unavailable."""
     blocks = getattr(info, "st_blocks", None)
     return None if blocks is None else int(blocks) * 512
 
@@ -497,7 +498,7 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
                         if identity in walk.seen:
                             continue  # a hard link already counted in this walk
                         walk.seen.add(identity)
-                    size = _allocated(info)
+                    size = allocated_bytes(info)
                     size = info.st_size if size is None else size
                     counted += size
                     logical += info.st_size
@@ -587,7 +588,7 @@ def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io
     began, started_at = clock(), started_at or utc_now_iso()
     try:
         volume_device = os.stat(root).st_dev
-        basis: Literal["allocated", "logical"] = "allocated" if _allocated(os.stat(root)) is not None else "logical"
+        basis: Literal["allocated", "logical"] = "allocated" if allocated_bytes(os.stat(root)) is not None else "logical"
     except OSError:
         volume_device, basis = None, "logical"
     # Every root's path and identity first: a walk skips a folder another place owns, and a root an earlier place
@@ -1223,6 +1224,7 @@ __all__ = [
     "StorageRest",
     "StorageUnavailable",
     "StorageVolume",
+    "allocated_bytes",
     "count",
     "load_attempt",
     "load_saved",

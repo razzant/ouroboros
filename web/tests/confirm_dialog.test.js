@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openConfirmDialog } from '../modules/confirm_dialog.js';
-import { applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
+import { EXCLUDE_SELECTOR, SKIP_ROOTS, applyPayload, pendingMisses, setMissTransport } from '../modules/i18n.js';
 import { createLayerStack } from '../modules/layers.js';
 import { setup } from './dashboard_dom_fixture.js';
 
@@ -129,6 +129,31 @@ test('an open dialog says its filled body again in a new language, keeping the f
     assert.deepEqual(await answer, { confirmed: true, value: 'Garden notes, winter' });
     take({ language: 'art-x-test', english: false, revision: 3, entries: { [template]: { text: '«{name}»' } } });
     assert.equal(body.textContent, 'New name for “Garden notes”:', 'a closed dialog listens no more');
+});
+
+// Words a caller put together from several templates with counts and sizes in them (Storage's release of proposals) are
+// already said: with `composed` they lie outside the overlay's reach (i18n.js createTranslator's own selectors), so a
+// filled sentence is neither asked of the translation memory nor translated again. What the caller did not compose keeps
+// its rule: an authored value stays as written, the title, the summary and Cancel are the overlay's. Without it, as before.
+test('composed words stay as the caller said them; an authored value and the dialog\'s own words keep their rule', async (t) => {
+    setup(t);
+    const body = 'This deletes the 3 chosen files for good. File size 36 GB · On-disk size unknown.';
+    const label = '2 files · File size 26 GB · On disk 1.2 GB';
+    for (const composed of [true, false, undefined]) {
+        const answer = openConfirmDialog({ title: 'Release these files?', body, confirmLabel: 'Release 3 files', danger: true,
+            details: { summary: 'Show what goes', rows: [{ label, value: 'Compare sample catalogs', authored: true }] },
+            ...(composed === undefined ? {} : { composed }) });
+        const dialog = opened();
+        const [sentence, dt, dd, ok, cancel, title, summary] = ['[data-confirm-body]', 'dt', 'dd', '[data-confirm-ok]', '[data-confirm-cancel]', 'h3', 'summary']
+            .map((selector) => dialog.querySelector(selector));
+        const reached = (node) => !node.closest(EXCLUDE_SELECTOR) && !node.closest(SKIP_ROOTS);
+        assert.deepEqual([sentence.textContent, dt.textContent, ok.textContent], [body, label, 'Release 3 files'], `${composed}: as given`);
+        assert.deepEqual([sentence, dt, ok].map(reached), Array(3).fill(composed !== true), `${composed}: composed words are not the overlay's`);
+        assert.ok(dd.closest(SKIP_ROOTS), `${composed}: an authored value stays as written`);
+        assert.deepEqual([title, summary, cancel].map(reached), [true, true, true], `${composed}: the dialog's own words stay the overlay's`);
+        await press(dialog, '[data-confirm-cancel]');
+        assert.equal(await answer, false);
+    }
 });
 
 // A question that belongs to a sheet opened as a native modal (the place sheet's Disconnect, owner decision 27.11.2026,
