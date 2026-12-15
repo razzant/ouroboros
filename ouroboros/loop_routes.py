@@ -38,16 +38,16 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
 
     The task's primary binding comes first whenever another route is acting (a failing
     adopted fallback may return to it; the owner never duplicates Main in the chain), then
-    the ordered chain. Identity is the complete binding (``model_slots.route_binding``), so
-    a chain entry with Main's model on another account is a real alternative. Work under a lead Auto wrote
+    the ordered chain. Identity is the complete binding a send would use, the task's own pin included
+    (``primary_route_observation._prepared_binding``: a lead's account), so a chain entry with the acting model on
+    another account is a real alternative and one on the same account is not. Work under a lead Auto wrote
     (``auto_route.auto_lead``: judged or not) keeps only the rows ``keeps_fallback`` allows: no priced API, no unnamed
     account of a pinned source.
     """
     from ouroboros.auto_route import auto_lead, keeps_fallback
     from ouroboros.config import fallback_candidate_targets, runtime_setting
-    from ouroboros.model_slots import route_binding
+    from ouroboros.primary_route_observation import _prepared_binding
 
-    overrides = waiter.overrides if waiter is not None else None
     chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
     primary = getattr(tool_ctx, "primary_route", None)
     rows = ([(primary["model"], primary["role"], bool(primary["use_local"]), True)]
@@ -57,9 +57,9 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
     if lead := auto_lead(getattr(tool_ctx, "task_metadata", None)):
         rows = [row for row in rows if row[3] or keeps_fallback(lead, *row[:3])]
     role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
-    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
+    seen, candidates = {_prepared_binding(tool_ctx, active_model, active_use_local, role, waiter)}, []
     for model, row_role, use_local, is_primary in rows:
-        binding = route_binding(model, use_local, row_role, overrides=overrides)
+        binding = _prepared_binding(tool_ctx, model, use_local, row_role, waiter)
         if binding not in seen:
             seen.add(binding)
             candidates.append((model, row_role, use_local, is_primary))

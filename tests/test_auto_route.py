@@ -680,6 +680,18 @@ def test_a_pinned_account_is_not_left_by_the_fallback_chain(isolated_runtime):  
     assert chain() == [unnamed, named, other]
 
 
+def test_the_chosen_model_on_its_own_account_is_never_its_own_fallback(isolated_runtime):  # noqa: F811
+    """The lead's account is part of the acting binding: the same model on the same account is no alternative, on
+    another named account it is."""
+    from ouroboros.loop_routes import fallback_candidates
+
+    save_owner({"OUROBOROS_MODEL": ASTRA, "OUROBOROS_MODEL_FALLBACKS": f"{SOL},{SOL}",
+                ACCOUNTS: json.dumps({"main": "work", "fallback": ["work", "spare"]})})
+    lead = {"source": "auto", "model": SOL, "use_local": False, "account": "work"}
+    ctx = types.SimpleNamespace(task_metadata={"lead": lead}, primary_route={"model": SOL, "role": "lead", "use_local": False})
+    assert [row[1] for row in fallback_candidates(ctx, SOL, False, "", None)] == ["fallback:1"]
+
+
 def test_autos_work_never_falls_back_to_a_priced_route(isolated_runtime):  # noqa: F811
     from ouroboros.loop_routes import fallback_candidates
 
