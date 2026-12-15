@@ -6846,7 +6846,9 @@ textarea.chat-input::placeholder { color: var(--text-meta); opacity: 1; }
 }
 /* Last closed fit: spend spare frame spacing before cutting into a prefix. The dots are already
    separators; keep air before the words after a mark without adding a gap to every flex child. */
-.chat-toolbar-row[data-owner-tight-words] { --composer-fit-inset: 0px; }
+.chat-toolbar-row[data-owner-tight-words] {
+    --composer-fit-inset: 0px;
+}
 .chat-toolbar-row[data-owner-tight-words] .chat-model-head { padding-inline-end: 1px; }
 [data-owner-tight-words] .chat-capsule-computer { column-gap: 0; }
 [data-owner-tight-words] .chat-model-head > .chat-capsule-glyph { width: auto; padding-inline-start: var(--space-1); }
