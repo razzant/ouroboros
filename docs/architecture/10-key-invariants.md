@@ -56,7 +56,7 @@ Subject identity fixes before seat budgeting so changed sources invalidate it, a
 
 ### 10.2 Closed roads
 
-Explain rejected or retired approaches here only when no file owns the reason. Remove entries when their fork disappears.
+Explain rejected or retired approaches here only when no file owns the reason. Remove them when the fork disappears.
 
 - **Not a map of my body only for work on my own body**, because it is how I understand my capabilities, tools and accesses and so work effectively on any task: the Body Map is resident in every mode and focus (BIBLE P1).
 - **Not whole books resident by mode or binding**, because what they were resident for (my capabilities, tools and accesses) is about a tenth of them, which the Map carries, while their whole weight kept Max from opening on common windows and made a start they alone crowded read as Low; the manuals are development detail I read where I touch my body (BIBLE P1).
@@ -67,4 +67,4 @@ Explain rejected or retired approaches here only when no file owns the reason. R
 - **Not a resident Pattern Register or host-written execution reflections as a privileged learning organ**, because a lesson is a change in what I understand, keep in view or can do, put where it acts; such notes are ordinary knowledge.
 - **Not connectors that filter events themselves**, because filtering by the connector replaces my judgment; connectors report observed provider facts (`event.facts`, CREATING_SKILLS) and the mind decides (§12).
 - **Not a forecast of my next start before I tell**, because I judge a telling by what later foci recognize in it, not by a start's size, and a start fit that sets a whole account beside pages' first sentences shows a loss that talks me out of good tellings; a telling is withdrawn as easily as made, and its receipt and `memory_read(story=true)` show what it did.
-- **Separate directory of decision records.** Each fork should find the reason beside the rule it changes.
+- **Not a separate directory of decision records**, because each fork reads the reason beside the rule it changes.
