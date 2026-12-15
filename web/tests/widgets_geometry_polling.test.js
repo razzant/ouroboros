@@ -959,6 +959,41 @@ test('real content that changes under a held frame takes the hold off, and a hol
     assert.equal(capped.overflowState().html.value, '');
 });
 
+for (const [extra, endBetween] of [[3, true], [2, false]]) {
+    test(`a placed box finishes easing ${endBetween ? 'between echoes' : 'before the last confirmation'}`, () => {
+        const ease = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
+        let bottom = 240 - 2 * extra;
+        let running = endBetween ? [ease] : [];
+        const frame = resizeHarness({ ...boardPage, initialHeight: 100, innerHeight: 100,
+            placed: [{ top: () => bottom - 20, height: 20 }], animations: () => running });
+        bottom += extra;
+        frame.frame(240 - 2 * extra);
+        frame.flushFrame();
+        assert.equal(frame.messages.at(-1).echoed, extra);
+        bottom = 240;
+        running = endBetween ? [] : [ease];
+        frame.frame(240 - extra);
+        running = [];
+        frame.documentListeners.get('transitionend')();
+        frame.flushFrame();
+        settleBoard(frame, 0);
+        assert.equal(frame.messages.at(-1).height, bottom);
+        assert.equal(frame.messages.at(-1).held, undefined);
+        assert.equal(frame.overflowState().html.value, 'hidden');
+    });
+}
+
+test('a fade over before the first confirmation gives a follower no extra step', () => {
+    let running = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }];
+    const frame = resizeHarness({ ...boardFollower, innerHeight: 320, animations: () => running });
+    frame.frame(336);
+    running = [];
+    frame.flushFrame();
+    settleBoard(frame, 0);
+    assert.deepEqual(frame.messages.map(row => row.height), [336, 352, 352]);
+    assert.equal(frame.messages.at(-1).held, 16);
+});
+
 test('a stop made while an animation runs stands until nothing moves, then looks once more and stays', () => {
     const fade = { playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } };
     let running = [fade];
@@ -1672,13 +1707,14 @@ test('a growth left at any step, visit after visit, goes on and stops where it w
         const list = (height) => ({ ...boardList, initialHeight: height - 16 });
         // One visit of `steps` steps (what the frame said reaches the host; the frame gets the height the host gives
         // it; its next animation frame), then Widgets left: the most the frame was given, and whether it scrolled.
-        const visit = async (board, page, steps) => {
+        const visit = async (board, page, steps, beforeStep = () => {}) => {
             const card = await mountCard(tab, render, { board, page });
             const { harness, exchange } = card;
             let most = card.applied();
             try {
                 const step = [exchange, () => harness.frame(card.applied()), () => harness.flushFrame()];
                 for (let at = 0; at < steps; at += 1) {
+                    beforeStep(at);
                     step[at % 3]();
                     most = Math.max(most, card.applied());
                 }
@@ -1699,6 +1735,16 @@ test('a growth left at any step, visit after visit, goes on and stops where it w
         const kept = (board) => [board.memory?.natural ?? null, board.memory?.held ?? null];
         const seen = {};
         const wanted = {};
+        // Leave after the host accepts the last look but before the child sees its new height.
+        for (const steps of [7, 18]) {
+            const board = cardBoard(render);
+            let running = [{ playState: 'running', effect: { getTiming: () => ({ iterations: 1 }) } }];
+            const fading = { ...boardFollower, animations: () => running };
+            const first = await visit(board, fading, steps, at => { if (at === 4) running = []; });
+            const back = await visit(board, boardFollower, 18);
+            assert.deepEqual([first.most, back.most, ...kept(board), back.scrolls], [368, 368, 368, 16, true],
+                `the single step after a fade survives leaving after ${steps} steps`);
+        }
         const grower = { ...boardPage, rootOf: (inner) => Math.ceil(inner * 1.1) };
         // calc(100vh + 160px) under its own 799 px max-height: 480, 640, then 799, an extra a pixel short of 160 px.
         const capped = { ...boardPage, rootOf: (inner) => Math.min(inner + 160, 799) };

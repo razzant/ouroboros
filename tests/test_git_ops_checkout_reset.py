@@ -18,6 +18,7 @@ import pytest
 import supervisor.git_ops as git_ops
 
 from tests._git_ops_recovery_shared import _git
+from tests._workspace_git import git_repository
 
 _REAL_RUN = subprocess.run
 
@@ -39,8 +40,8 @@ def _git_only(fake):
 def test_checkout_and_reset_retries_an_old_index_lock_without_removing_it(monkeypatch, tmp_path):
     """The lock's age proves no owner gone: the retry waits for its holder (here, released
     after one refusal) and the file stays theirs (real holders: tests/test_git_lock_owners.py)."""
+    tmp_path = git_repository(tmp_path / "repo")
     git_dir = tmp_path / ".git"
-    git_dir.mkdir()
     lock_path = git_dir / "index.lock"
     lock_path.write_text("lock", encoding="utf-8")
     stale_ts = time.time() - 60
@@ -56,10 +57,13 @@ def test_checkout_and_reset_retries_an_old_index_lock_without_removing_it(monkey
     monkeypatch.setattr(git_ops, "update_state", lambda mutator, **_kw: mutator(saved_state) or saved_state)
 
     calls = {"checkout": 0}
+    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: {
+        ("git", "rev-parse", "HEAD"): (0, "abc123", ""),
+        ("git", "rev-parse", "--verify", "ouroboros"): (0, "abc123", ""),
+        ("git", "rev-parse", "--path-format=absolute", "--git-path", "index"): (0, str(git_dir / "index"), ""),
+    }[tuple(cmd)])
 
     def fake_run(cmd, cwd=None, capture_output=False, text=False, check=False, env=None):
-        if cmd == ["git", "rev-parse", "--path-format=absolute", "--git-path", "index"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=str(git_dir / "index"), stderr="")
         if cmd[:3] == ["git", "rev-parse", "--verify"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:2] == ["git", "checkout"]:
@@ -94,8 +98,7 @@ def test_checkout_and_reset_retries_an_old_index_lock_without_removing_it(monkey
     (git_ops.FETCH_TIMEOUT_RC, "git fetch origin exceeded 117s and was terminated"),
 ])
 def test_checkout_and_reset_continues_when_fetch_fails(monkeypatch, tmp_path, fetch_rc, fetch_error):
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
@@ -141,8 +144,7 @@ def test_checkout_and_reset_continues_when_fetch_fails(monkeypatch, tmp_path, fe
     assert events[0]["continuing_local_reset"] is True
 
 def test_checkout_and_reset_blocks_when_rescue_snapshot_fails(monkeypatch, tmp_path):
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
@@ -188,8 +190,7 @@ def test_checkout_and_reset_blocks_when_rescue_snapshot_fails(monkeypatch, tmp_p
     assert events[-1]["incomplete_reason"] == "snapshot_error"
 
 def test_checkout_and_reset_blocks_when_untracked_rescue_is_truncated(monkeypatch, tmp_path):
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
@@ -238,8 +239,7 @@ def test_checkout_and_reset_blocks_when_untracked_rescue_is_truncated(monkeypatc
     assert events[-1]["incomplete_detail"] == "untracked rescue copy was truncated"
 
 def test_checkout_and_reset_preserves_local_head_on_managed_restart(monkeypatch, tmp_path):
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
@@ -282,7 +282,7 @@ def test_checkout_and_reset_preserves_local_head_on_managed_restart(monkeypatch,
             return subprocess.CompletedProcess(cmd, 0, stdout="local-sha\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
 
     ok, message = git_ops.checkout_and_reset("ouroboros", reason="restart", unsynced_policy="ignore")
 
@@ -295,8 +295,7 @@ def test_checkout_and_reset_preserves_local_head_on_managed_restart(monkeypatch,
     assert saved_state["current_sha"] == "local-sha"
 
 def test_checkout_and_reset_cleans_untracked_after_managed_restart_rescue(monkeypatch, tmp_path):
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
@@ -349,7 +348,7 @@ def test_checkout_and_reset_cleans_untracked_after_managed_restart_rescue(monkey
             return subprocess.CompletedProcess(cmd, 0, stdout="local-sha\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
 
     ok, message = git_ops.checkout_and_reset(
         "ouroboros",
@@ -363,10 +362,10 @@ def test_checkout_and_reset_cleans_untracked_after_managed_restart_rescue(monkey
     assert calls.index(["git", "clean", "-fd"]) < calls.index(["git", "checkout", "ouroboros"])
 
 def test_checkout_and_reset_does_not_rescue_for_only_managed_ahead_commits(monkeypatch, tmp_path):
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(
         git_ops,
         "_read_managed_repo_meta",
@@ -402,7 +401,7 @@ def test_checkout_and_reset_does_not_rescue_for_only_managed_ahead_commits(monke
             return subprocess.CompletedProcess(cmd, 0, stdout="local-sha\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
 
     ok, message = git_ops.checkout_and_reset(
         "ouroboros",
@@ -416,8 +415,7 @@ def test_checkout_and_reset_does_not_rescue_for_only_managed_ahead_commits(monke
 def test_checkout_and_reset_blocks_when_status_read_is_unreadable(monkeypatch, tmp_path):
     """A `git status` failure must not read as a clean tree: the admission gate treats
     it the same as a genuinely dirty tree, even though dirty_lines itself is empty."""
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
@@ -487,8 +485,8 @@ def test_checkout_and_reset_blocks_clean_merge_in_linked_worktree(monkeypatch, t
 def test_checkout_and_reset_blocks_on_unreadable_merge_head(monkeypatch, tmp_path):
     """MERGE_HEAD present but not a resolvable SHA must force the block branch too,
     not just a clean git-status read."""
+    tmp_path = git_repository(tmp_path / "repo")
     git_dir = tmp_path / ".git"
-    git_dir.mkdir()
     (git_dir / "MERGE_HEAD").write_text("not-a-sha\n", encoding="utf-8")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
@@ -527,8 +525,8 @@ def test_checkout_and_reset_blocks_on_unreadable_merge_head(monkeypatch, tmp_pat
 def test_checkout_and_reset_blocks_on_merge_in_progress(monkeypatch, tmp_path):
     """A resolvable MERGE_HEAD (an actual in-progress merge) was never consulted by
     this admission gate before; it must now force the block branch."""
+    tmp_path = git_repository(tmp_path / "repo")
     git_dir = tmp_path / ".git"
-    git_dir.mkdir()
     (git_dir / "MERGE_HEAD").write_text("a" * 40 + "\n", encoding="utf-8")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
@@ -567,8 +565,7 @@ def test_checkout_and_reset_blocks_on_merge_in_progress(monkeypatch, tmp_path):
 def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path):
     import supervisor.update_merge as update_merge
 
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")  # the checkout's own data root (#4696)
@@ -625,7 +622,7 @@ def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path
             return subprocess.CompletedProcess(cmd, 0, stdout="remote-sha\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
 
     ok, message = git_ops.checkout_and_reset(
         "ouroboros",
@@ -642,8 +639,7 @@ def test_checkout_and_reset_applies_explicit_update_intent(monkeypatch, tmp_path
 def test_checkout_and_reset_preserves_ahead_head_before_update_intent(monkeypatch, tmp_path):
     import supervisor.update_merge as update_merge
 
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
@@ -695,7 +691,7 @@ def test_checkout_and_reset_preserves_ahead_head_before_update_intent(monkeypatc
             return subprocess.CompletedProcess(cmd, 0, stdout="remote-sha\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
 
     ok, message = git_ops.checkout_and_reset(
         "ouroboros",
@@ -710,10 +706,10 @@ def test_checkout_and_reset_preserves_ahead_head_before_update_intent(monkeypatc
 def test_checkout_and_reset_blocks_when_update_ahead_check_fails(monkeypatch, tmp_path):
     import supervisor.update_merge as update_merge
 
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
 
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(
         git_ops,
         "_read_managed_repo_meta",
@@ -750,7 +746,7 @@ def test_checkout_and_reset_blocks_when_update_ahead_check_fails(monkeypatch, tm
         checkout_calls.append(cmd)  # every tree step would run here: the refusal precedes them all
         raise AssertionError(cmd)
 
-    monkeypatch.setattr(git_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(git_ops.subprocess, "run", _git_only(fake_run))
 
     outcome = git_ops.checkout_and_reset(
         "ouroboros",
@@ -770,7 +766,7 @@ def test_checkout_and_reset_invalid_update_intent_never_falls_back_to_branch_tip
 ):
     import supervisor.update_merge as update_merge
 
-    (tmp_path / ".git").mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(
@@ -802,9 +798,9 @@ def test_checkout_and_reset_invalid_update_intent_never_falls_back_to_branch_tip
     monkeypatch.setattr(
         git_ops.subprocess,
         "run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
+        _git_only(lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("invalid intent must not touch the checkout")
-        ),
+        )),
     )
 
     ok, message = git_ops.checkout_and_reset(
@@ -822,7 +818,7 @@ def test_checkout_and_reset_rejects_orphan_or_mismatched_update_intent(
 ):
     import supervisor.update_merge as update_merge
 
-    (tmp_path / ".git").mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(
@@ -853,9 +849,9 @@ def test_checkout_and_reset_rejects_orphan_or_mismatched_update_intent(
     monkeypatch.setattr(
         git_ops.subprocess,
         "run",
-        lambda *_a, **_k: (_ for _ in ()).throw(
+        _git_only(lambda *_a, **_k: (_ for _ in ()).throw(
             AssertionError("orphan intent must not touch the checkout")
-        ),
+        )),
     )
 
     for tx in (
@@ -872,7 +868,7 @@ def test_checkout_and_reset_rejects_orphan_or_mismatched_update_intent(
 def test_checkout_and_reset_rejects_target_without_constitution(monkeypatch, tmp_path):
     import supervisor.update_merge as update_merge
 
-    (tmp_path / ".git").mkdir()
+    tmp_path = git_repository(tmp_path / "repo")
     monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed": True})

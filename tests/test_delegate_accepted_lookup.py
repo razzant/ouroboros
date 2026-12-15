@@ -149,9 +149,9 @@ def test_accepted_lookup_keeps_the_original_named_note_receipt_after_an_edit(tmp
     assert engine.lookups[0][2] == engine.creates[0][2] and original in engine.lookups[0][2]["instructions"]
 
 
-@pytest.mark.parametrize("selected", [True, False], ids=["selected", "lineage"])
+@pytest.mark.parametrize("selection", ["selected", "lineage", "empty"])
 def test_an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_copies_could_be(
-        tmp_path, monkeypatch, selected):
+        tmp_path, monkeypatch, selection):
     """A found start answers with what this invocation recorded: its selected copies, from the invocation row (the
     binding this read makes carries no request row), and "no record" of automatic lineage only for a folderless
     read-only start that selected nothing, the one start that could have received such copies."""
@@ -170,7 +170,8 @@ def test_an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_c
     drive.mkdir(parents=True, exist_ok=True)
     (drive / "one.md").write_text("known", encoding="utf-8")
     engine.lose = 1
-    chosen = {"input_files": [{"root": "task_drive", "path": "one.md"}]} if selected else {}
+    chosen = {} if selection == "lineage" else {
+        "input_files": [{"root": "task_drive", "path": "one.md"}] if selection == "selected" else []}
     lost = json.loads(delegate._delegate_start(ctx, "Read it.", max_seconds=120, **chosen).text)
     token = lost.get("pending_invocation_id")
     assert token, json.dumps(lost)
@@ -178,12 +179,82 @@ def test_an_accepted_retry_names_its_recorded_selection_and_lineage_only_where_c
     c._CUSTODY.clear()  # the worker that held the reply is gone
     answer = _start(registry, retry_of=token)
     assert answer["recovered_without_start"] and len(engine.creates) == len(engine.lookups) == 1, answer
-    if selected:
+    assert ("input_files" in answer) is (selection != "lineage") and answer.get("input_files") == recorded, answer
+    if selection == "selected":
         assert [(row["path"], row["size"]) for row in recorded] == [("one.md", 5)], recorded
         assert "inputs: 1 file, 5 bytes, prepared before the first send" in answer["note"], answer["note"]
         assert "automatic lineage" not in answer["note"], "a nonempty selection replaces lineage copies"
     else:
-        assert recorded is None and "inputs: automatic lineage, no record" in answer["note"], answer["note"]
+        assert recorded == ([] if selection == "empty" else None)
+        assert "inputs: automatic lineage, no record" in answer["note"], answer["note"]
+    paths = engine.paths[:]
+    again = _start(registry, retry_of=token)
+    assert (again["status"], again["reason"], again["run_id"]) == (
+        "refused", "invocation_already_started", answer["run_id"]), again
+    assert ("input_files" in again) is (selection != "lineage") and again.get("input_files") == recorded, again
+    assert engine.paths == paths, "the already-bound retry does not contact the engine"
+
+
+@pytest.mark.parametrize("binding", ["retry", "sweep"])
+def test_an_accepted_retry_returns_the_staged_range_it_actually_sent(tmp_path, monkeypatch, binding):
+    """After restaging, recover the original product rows whether the retry or the sweep binds the run."""
+    import subprocess
+    from pathlib import Path
+
+    from ouroboros.tools import delegate
+
+    registry, engine = _delegating(tmp_path, monkeypatch)
+    repo = tmp_path / "fixture"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+                                        *args], cwd=repo).strip().decode("ascii")
+
+    git("init", "-q")
+    selected = repo / "note.txt"
+    selected.write_bytes(b"before\n")
+    git("add", "--", selected.name)
+    base = git("commit-tree", git("write-tree"), "-m", "Synthetic base")
+    selected.write_bytes(b"first staging \xff\n")  # a text diff with a lossless UTF-8 companion
+    git("add", "--", selected.name)
+    engine.lose = 1
+    lost = json.loads(delegate._delegate_start(registry._ctx, "Read it.", max_seconds=120, input_files=[{
+        "git_range": {"repository": repo.name, "base": base, "head": "[staged]"}}]).text)
+    token = lost.get("pending_invocation_id")
+    assert token, lost
+    recorded = c.invocation_record(tmp_path, token)["input_files"]
+    assert {row["path"] for row in recorded} == {"range.json", "range.patch", "range.patch.txt"}, recorded
+    frozen = recorded[0]["git_range"]
+    assert frozen["kinds"] == {"base": "commit", "head": "staged_index"}
+    home = Path(recorded[0]["retained"]).parents[4]
+    before = {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+    patch = next(Path(row["retained"]) for row in recorded if row["path"] == "range.patch")
+    assert b"first staging \xff\n" in before[patch]
+
+    selected.write_bytes(b"second staging\n")
+    git("add", "--", selected.name)
+    assert git("write-tree") != frozen["head"]
+    c._CUSTODY.clear()
+    if binding == "sweep":
+        from tests._delegated_transport_shared import _delegate_registry
+
+        outcome, = _sweep(tmp_path, engine, live={registry._ctx.task_id}, replay=lambda: False)
+        assert outcome["action"] == "accepted_start_bound", outcome
+        paths = engine.paths[:]
+        outsider = _start(_delegate_registry(tmp_path, monkeypatch, task_id="other"), retry_of=token)
+        assert outsider["reason"] == "invocation_not_owned" and "input_files" not in outsider, outsider
+        monkeypatch.setattr(delegate, "start_inputs", lambda *_a, **_kw: pytest.fail("retried selection preparation"))
+    answer = _start(registry, retry_of=token)
+    if binding == "sweep":
+        assert (answer["status"], answer["reason"], answer["run_id"]) == (
+            "refused", "invocation_already_started", outcome["run_id"]), answer
+        assert engine.paths == paths, "neither retry looks up or sends again"
+    else:
+        assert answer["status"] == "started" and answer["recovered_without_start"], answer
+    assert answer["input_files"] == recorded
+    assert len(engine.creates) == len(engine.lookups) == 1 and engine.lookups[0][2] == engine.creates[0][2]
+    assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == before
 
 
 @pytest.mark.parametrize("case", ["drive_untraversable", "moved_to_folderless", "moved_to_folder"])

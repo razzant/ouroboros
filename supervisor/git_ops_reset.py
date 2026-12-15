@@ -389,6 +389,8 @@ def checkout_and_reset(branch: str, reason: str = "unspecified",
         return UnappliedCheckout(False, refusal)
     if _go()._update_checkout.colab_checkout_kind(_go().current_repo_dir()) == "foreign":
         return UnappliedCheckout(False, _go()._update_checkout.FOREIGN_COLAB_CHECKOUT)
+    if refusal := _go()._update_checkout.boot_checkout_refusal(_go().current_repo_dir()):
+        return UnappliedCheckout(False, refusal)
     receipt = _bootstrap_receipt()
     if reason == "bootstrap" and receipt and receipt.get("branch") == branch:
         if receipt == _bootstrap_snapshot():

@@ -909,7 +909,7 @@ _DELEGATION_LEAD_WORDS = {
                           "integrate_subagent_patch", "integrate_delegated_patch",
                           "Omit input_sources: share room context or inherit declared", "blind starts only",
                           "Shared session start or Continue can carry eligible linked sources' full words",
-                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files",
+                          "access='readonly'", "prefix write", "continue_from", "subagent_id", "input_files", "[staged]",
                           "first session start", "message any task in-tree", "interim reports", "when to stop"],
     "delegate_start": ["knowledge_notes", "knowledge_read", "whole", "declared", "reselect",
                        "retry_of without selectors", "look up or replay the saved request and receipt",
@@ -919,7 +919,8 @@ _DELEGATION_LEAD_WORDS = {
                        "continue_from", "subagent_id", "Subscription is requested",
                        "skill_payload", "may not see owner sessions", "attempts a start before the first round",
                        "read its receipt",
-                       "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours"],
+                       "fallback may bill", "zero, billed, estimated, undisclosed", "host verification receipts are yours",
+                       "[staged]"],
 }
 
 

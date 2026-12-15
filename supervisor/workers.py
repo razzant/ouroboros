@@ -393,15 +393,14 @@ def repo_writer_admission_closed() -> str:
 
 def repo_writer_task_allowed(task: Dict[str, Any]) -> bool:
     """Only the tx-authorized resolver may dispatch while the gate is closed."""
-    if not repo_writer_admission_closed():
-        return True
+    metadata = task.get("metadata")
+    if not isinstance(metadata, dict) or "managed_update" not in metadata:
+        return not repo_writer_admission_closed()
+    # A restored resolver needs its original transaction even if a foreign/missing checkout has no active marker.
     try:
         from supervisor.update_merge import authorized_assisted_task
 
-        return bool(authorized_assisted_task(
-            str(task.get("id") or ""),
-            task.get("metadata") if isinstance(task.get("metadata"), dict) else None,
-        ))
+        return bool(authorized_assisted_task(str(task.get("id") or ""), metadata))
     except Exception:
         return False
 

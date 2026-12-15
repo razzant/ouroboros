@@ -263,9 +263,11 @@ def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path
     the switch; a pass that ended lets the switch run. No pass starts after the census either way."""
     import server
     from ouroboros import server_control, store_switch
+    from tests._workspace_git import git_repository
 
     root = tmp_path / "data"
     root.mkdir()
+    repo = git_repository(tmp_path / "repo")  # checkout proof precedes the quiescence check
     grace = [None]
     monkeypatch.setattr("ouroboros.owned_shutdown.stop_deadline", lambda: grace[0])
     monkeypatch.setattr(server, "DATA_DIR", root)
@@ -311,7 +313,7 @@ def test_the_restart_census_takes_the_last_pass_before_the_store_switch(tmp_path
                             lambda *_: lambda intent: (switches.append(intent) or True, "switched"))
         store_switch.record_switch_intent(root, target_sha="example-target", target_ref="example", reason="test",
                                           door="ui_rollback")
-        outcome = store_switch.switch_at_restart(root, root, cleanup)
+        outcome = store_switch.switch_at_restart(root, repo, cleanup)
         if stands:
             assert (outcome["status"], outcome["reason"]) == ("refused", "quiescence_unconfirmed")
             assert outcome["blockers"] == ["display_pass_alive"] and switches == []

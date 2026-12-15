@@ -374,21 +374,22 @@ def _restart_or_update_refusal(q: Any, task: Any, result_root: pathlib.Path, tas
     if owner_restart_in_progress(q.DRIVE_ROOT):
         return {"ok": False, "error": "restart_no_resume", "action": "wait_or_cancel"}
     reason = str(getattr(q, "repo_writer_admission_closed", workers.repo_writer_admission_closed)() or "")
-    if not reason or (isinstance(task, dict) and getattr(
+    if (not reason and not (isinstance(task, dict) and isinstance(meta := task.get("metadata"), dict)
+                            and "managed_update" in meta)) or (isinstance(task, dict) and getattr(
             q, "repo_writer_task_allowed", workers.repo_writer_task_allowed)(task)):
         return None
     chat_id = task.get("chat_id") if isinstance(task, dict) else None
     try:  # the typed refusal stands even when the owner notice cannot be sent
         if chat_id is None:
             chat_id = (load_task_result(result_root, task_id, strict=False) or {}).get("chat_id")
-        if chat_id is not None:
+        if reason and chat_id is not None:
             from ouroboros.task_finalization import host_operation_reply_kwargs
             getattr(q, "send_with_budget", workers.send_with_budget)(
                 int(chat_id), "🔒 An update is in progress; press Resume after the restart.",
                 **host_operation_reply_kwargs(None, "", ""), role="system", system_type="managed_update_notice")
     except Exception:
         log.warning("update-admission Resume notice for %s was not sent", task_id, exc_info=True)
-    return {"ok": False, "error": "update_in_progress", "reason": reason, "action": "resume_after_restart"}
+    return {"ok": False, "error": "update_in_progress", "reason": reason, "action": "resume_after_restart"} if reason else {"ok": False, "error": "selection_authority_unavailable"}
 
 
 def panic_resume_refusal(q, task, expected, selected_by):

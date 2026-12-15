@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import subprocess
 import threading
 import time
@@ -57,7 +58,11 @@ def _build_managed_repo(monkeypatch, tmp_path, *, channel="development", initial
     from ouroboros import config, deployment_policy, llm, update_qualification
     from ouroboros.gateway import control, update_progress
     from supervisor import update_merge
+    from tests._workspace_git import _git_environment
 
+    clean_env = _git_environment()
+    for key in (set(os.environ) - set(clean_env)) | {"OUROBOROS_GIT"}:
+        monkeypatch.delenv(key, raising=False)
     for key in ("GIT_AUTHOR", "GIT_COMMITTER"):
         monkeypatch.setenv(f"{key}_NAME", "Update test")
         monkeypatch.setenv(f"{key}_EMAIL", "update@test.invalid")
@@ -508,8 +513,11 @@ def test_probe_does_not_start_while_a_check_runs(monkeypatch, managed):
         return real_compute(fetch=fetch)
 
     monkeypatch.setattr(git_ops, "compute_managed_update_status", spy_boot_compute)
-    server_boot.run_boot_update_check(True, lambda _msg: None)
+    assert git_ops.current_repo_dir() == managed.local
+    notices = []
+    server_boot.run_boot_update_check(True, notices.append)
     assert probe_answers == ["press"]
+    assert notices == [{"type": "update_status_ready", "available": False, "check_ok": True}]
 
 
 def test_probe_drops_when_manual_check_started_meanwhile_even_if_state_write_failed(monkeypatch, managed):

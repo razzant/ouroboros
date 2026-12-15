@@ -379,3 +379,107 @@ def test_update_recovery_uses_preloaded_policy_after_real_git_conflict(package_r
         assert out == {"resident": True, "task": "probe"}
     else:
         assert out == {"resident": False, "syntax_error": "update_merge_policy.py"}
+
+
+@pytest.mark.parametrize("boot", ["legacy-order", "assisted-warm", "view-job-entry"])
+def test_fix_map_import_after_live_merge_reaches_resolvers_first_request(package_repo, monkeypatch, boot):
+    """Synthetic old import ordering vs today's warm-up and memory-job entry; not a replay of 7.9.0."""
+    names = ("ouroboros/memory_view.py", "ouroboros/memory_view_account.py")
+    sources = {name: (package_repo / name).read_text(encoding="utf-8") for name in names}
+    for name, body in sources.items():
+        assert "fix_map" in body
+        (package_repo / name).write_text(body.replace("fix_map", "legacy_fix_map"), encoding="utf-8")
+    _git(package_repo, "init", "-q", "-b", "ouroboros")
+    for key, value in (("user.email", "test@example.invalid"), ("user.name", "Fixture"), ("commit.gpgsign", "false")):
+        _git(package_repo, "config", key, value)
+    (package_repo / ".git/info/exclude").write_text("*\n", encoding="utf-8")  # only the changed modules are tracked
+    conflict = package_repo / "conflict.txt"
+    conflict.write_text("base\n", encoding="utf-8")
+    _git(package_repo, "add", "-f", *names, conflict.name)
+    _git(package_repo, "commit", "-qm", "old coherent code")
+    _git(package_repo, "checkout", "-qb", "official")
+    for name, body in sources.items():
+        (package_repo / name).write_text(body, encoding="utf-8")
+    conflict.write_text("official\n", encoding="utf-8")
+    _git(package_repo, "commit", "-qam", "new coherent code")
+    target = _git(package_repo, "rev-parse", "HEAD").stdout.strip()
+    _git(package_repo, "checkout", "-q", "ouroboros")
+    conflict.write_text("our version\n", encoding="utf-8")
+    _git(package_repo, "commit", "-qam", "local conflict")
+    base = _git(package_repo, "rev-parse", "HEAD").stdout.strip()
+    for name in ("BIBLE.md", "README.md", "pyproject.toml", "prompts/SYSTEM.md", "docs/ARCHITECTURE.md"):
+        dst = package_repo / name
+        dst.parent.mkdir(exist_ok=True)
+        shutil.copyfile(REPO_ROOT / name, dst)
+    drive = package_repo.parent / "isolated-data"
+    for directory in ("memory", "logs", "state"):
+        (drive / directory).mkdir(parents=True, exist_ok=True)
+    (drive / "memory/identity.md").write_text("A test resolver\n", encoding="utf-8")
+    (drive / "memory/scratchpad.md").write_text("The local choice remains ours\n", encoding="utf-8")
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(drive))
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(drive / "settings.json"))
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+
+    result = _run_package_code(package_repo, f"""
+        import json, os, pathlib, subprocess, sys, time
+        from types import SimpleNamespace
+        from ouroboros import memory_view_account as account
+        repo, drive = pathlib.Path({str(package_repo)!r}), pathlib.Path({str(drive)!r})
+        boot = {boot!r}
+        assert pathlib.Path(account.__file__).parent == repo / 'ouroboros'
+        assert hasattr(account, 'legacy_fix_map') and not hasattr(account, 'fix_map')
+        assert 'ouroboros.memory_view' not in sys.modules, 'unintended early import masks the negative control'
+        if boot == 'assisted-warm':
+            from supervisor import worker_process
+            worker_process._bind_worker_repo_root(str(repo), str(drive))
+            assert 'ouroboros.memory_view' not in sys.modules
+            ready = worker_process._warm_own_code(1, {base!r})
+            assert ready.get('preload') and 'ouroboros.memory_view' not in ready['preload_failed'], ready
+        if boot != 'legacy-order':
+            from ouroboros import memory_view_job as view_job
+            view_job.JOBS_SINCE = time.time()
+            def unexpected_job(*args, **kwargs):
+                raise AssertionError('changed import graph must keep this view in the worker')
+            view_job._from_job = unexpected_job
+        resident = 'ouroboros.memory_view' in sys.modules
+        merged = subprocess.run(['git', '-c', 'rerere.enabled=false', 'merge', '--no-commit', '--no-ff', 'official'],
+                                cwd=repo, capture_output=True, text=True)
+        assert merged.returncode == 1 and '<<<<<<<' in (repo / 'conflict.txt').read_text(), merged.stderr
+        assert 'def fix_map(' in (repo / 'ouroboros/memory_view_account.py').read_text()
+        if boot != 'legacy-order':  # no sleep or dependency on filesystem timestamp resolution
+            mtime = view_job.JOBS_SINCE + 2
+            os.utime(account.__file__, (mtime, mtime))
+        from supervisor import update_merge, update_merge_policy
+        tx = {{'task_id': {RESOLVER_ID!r}, 'phase': 'assisted_resolution', 'pre_update_sha': {base!r},
+              'pre_update_branch': 'ouroboros', 'target_sha': {target!r}, 'local_snapshot': {base!r},
+              'conflict_paths': ['conflict.txt']}}
+        update_merge.write_update_tx(tx)
+        meta = {{'managed_update': {{'authority_fingerprint': update_merge.assisted_authority_fingerprint(tx)}}}}
+        assert update_merge.authorized_assisted_task(tx['task_id'], meta)
+        task = {{'id': tx['task_id'], 'type': 'task', 'text': update_merge_policy.assisted_objective(tx), 'metadata': meta}}
+        observed = {{'resident': resident}}
+        try:
+            from ouroboros.capability_evidence import CapabilityEvidence
+            from ouroboros.context import build_llm_messages
+            from ouroboros.memory import Memory
+            env = SimpleNamespace(repo_dir=repo, drive_root=drive, repo_path=lambda p: repo / p,
+                                  drive_path=lambda p: drive / p)
+            def route(*_args, **_kwargs):
+                return {{'provider': 'test', 'model': 'synthetic'}}, CapabilityEvidence(800_000, 'confirmed', 'metadata', 'fixture')
+            messages, hints = build_llm_messages(env, Memory(drive, repo_dir=repo), task, route_resolver=route)
+        except ImportError as exc:
+            observed['missing_fix_map'] = exc.name == 'ouroboros.memory_view_account' and "'fix_map'" in str(exc)
+        else:
+            from ouroboros import memory_view
+            assert memory_view.legacy_fix_map is account.legacy_fix_map
+            assert not hints.get('authority_source_unavailable'), hints
+            rows = (drive / 'logs/events.jsonl').read_text().splitlines()
+            view = next(item['view_job'] for row in rows if (item := json.loads(row)).get('type') == 'context_memory_view')
+            observed['captured_in_worker'] = 'changed on disk' in view['captured_here']
+            observed['request'] = any(row['role'] == 'system' for row in messages) and 'conflict.txt' in json.dumps(messages)
+        print(json.dumps(observed))
+    """)
+    if boot == "legacy-order":
+        assert result == {"resident": False, "missing_fix_map": True}
+    else:
+        assert result == {"resident": True, "captured_in_worker": True, "request": True}

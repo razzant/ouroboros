@@ -76,6 +76,37 @@ def _git_output(cwd, *args):
     ).stdout.strip()
 
 
+@pytest.mark.parametrize("redirected", [False, True])
+def test_managed_boot_leaves_an_unverified_checkout_and_its_enclosing_repo_alone(tmp_path, monkeypatch, redirected):
+    from tests._workspace_git import _git_environment
+
+    clean_env = _git_environment()
+    for name in set(os.environ) - set(clean_env):
+        monkeypatch.delenv(name)
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
+        monkeypatch.setenv(name, clean_env[name])
+    outer = tmp_path / "outer"
+    checkout = outer / "app"
+    (checkout / ".git").mkdir(parents=True)
+    (checkout / "server.py").write_text("# existing body\n", encoding="utf-8")
+    _run(["git", "init", "-q"], cwd=outer)
+    _run(["git", "config", "user.name", "Parent author"], cwd=outer)
+    if redirected:
+        _run(["git", "init", "-q"], cwd=checkout)
+        monkeypatch.setenv("GIT_DIR", str(outer / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(checkout))
+    config = outer / ".git/config"
+    before = config.read_bytes()
+    ctx = _make_context(tmp_path / "bundle", checkout)
+    monkeypatch.setattr(bootstrap_module, "load_bundle_manifest", lambda _ctx: {
+        "managed_remote_name": "managed", "managed_remote_url": "unused.invalid"})
+
+    assert bootstrap_module.ensure_managed_repo(ctx) == "git-unverified"
+    assert config.read_bytes() == before and not (ctx.data_dir / "archive").exists()
+    assert (checkout / "server.py").read_text(encoding="utf-8") == "# existing body\n"
+    assert not (checkout / ".git/ouroboros-managed.json").exists()
+
+
 def _make_bundle_source(tmp_path):
     src = tmp_path / "src"
     src.mkdir()
