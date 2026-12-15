@@ -14,7 +14,7 @@ from ouroboros import observability as obs
 from ouroboros import working_checkpoint as wc
 from ouroboros.observability import _json_bytes
 from ouroboros.request_wire_contract import physical_candidate_bytes
-from ouroboros.shared_values import SharedValueMissing, token_digests
+from ouroboros.shared_values import SharedValueMissing, expand_order, token_digests
 from ouroboros.task_results import write_task_result
 from ouroboros.working_checkpoint_encoding import _list_working_parts
 from tests._budget_pause_exact_helpers import _loop_ctx
@@ -74,6 +74,48 @@ def _lose_part(root, digest, task_id="pause-task"):
     name = obs.call_body_name(digest, "json")
     (root / "observability" / "blobs" / f"{name}.gz").unlink(missing_ok=True)
     delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
+
+
+def _loose_part(root, digest, task_id="pause-task", *, keep_row=False):
+    """The part moves from its row in the task's call container to a loose file (``keep_row``: a loose copy beside
+    the row), so a read of it reaches the reader of one part, ``evidence_packs.blob_bytes``."""
+    from ouroboros import task_source_store as tss
+
+    ref = {"sha256": digest, "kind": "json", "encoding": "gzip"}
+    obs.write_blob_bytes(root, obs.container_blob_bytes(root, ref, task_id=task_id))
+    if not keep_row:
+        delete_source(root, task_id, obs.call_body_name(digest, "json"),
+                      container_path=tss.call_container_path(root, task_id))
+
+
+def _damage_row(root, digest, task_id="pause-task", *, damage="digest"):
+    """Replace one part's span; a foreign row is valid under its own hash, but not the requested one."""
+    import contextlib
+    import zlib
+
+    from ouroboros import task_source_store as tss
+
+    container, name = tss.call_container_path(root, task_id), obs.call_body_name(digest, "json")
+    bad = b"!" + obs.container_blob_bytes(root, {"sha256": digest, "kind": "json", "encoding": "gzip"},
+                                          task_id=task_id)[1:]
+    bad = b'{"foreign":true}' if damage == "foreign" else bad
+    sha, payload = hashlib.sha256(bad).hexdigest(), "not a BLOB" if damage == "text" else zlib.compress(bad, 1)
+    with tss._container_lock(container):
+        conn = tss._connect(container, create=False, drive_root=root)
+        with contextlib.closing(conn), tss._rollback_on_error(conn):
+            conn.execute("INSERT OR IGNORE INTO piece(sha256, raw_size, codec, payload) VALUES (?, ?, 'zlib', ?)",
+                         (sha, len(bad), payload))
+            conn.execute("DELETE FROM span WHERE rel_path = ?", (name,))
+            conn.execute("INSERT INTO span(rel_path, seq, piece_sha) VALUES (?, 0, ?)", (name, sha))
+            if damage == "foreign":
+                conn.execute("UPDATE source SET sha256 = ?, size = ? WHERE rel_path = ?", (sha, len(bad), name))
+    if damage == "foreign":
+        assert sha != digest and tss.get_source_bytes(root, task_id, name, container_path=container) == bad
+
+
+def _read_alone(patch):
+    """The reader every body before #4507 ran: each position's part alone (``evidence_packs.blob_bytes``)."""
+    patch.setattr(obs, "container_parts", lambda _root, _task, digests, **_kw: ({}, len(digests)))
 
 
 @pytest.fixture(autouse=True)
@@ -410,7 +452,8 @@ def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed
 
 
 def test_a_part_that_cannot_be_located_now_is_never_missing_and_each_read_names_the_task(tmp_path, monkeypatch):
-    """Each part read names the checkpoint's task, the packs reader's cost hint. A part whose bytes cannot be
+    """A part read alone (its row gone from the call container) names the checkpoint's task, the packs reader's
+    cost hint. A part whose bytes cannot be
     located now (``EvidenceUnavailable``: the packs catalog cannot answer) is no missing part: the read raises
     it, never ``SharedValueMissing`` (kept for a part nothing holds, the test above), the rolling file stays,
     and the same state reads once the part can be located."""
@@ -418,6 +461,7 @@ def test_a_part_that_cannot_be_located_now_is_never_missing_and_each_read_names_
     write_task_result(tmp_path, "pause-task", "running")
     assert wc.save_round(limit_ctx, "candidate") is True
     data, part = _file(tmp_path).read_bytes(), _manifest(tmp_path)["shared_parts"][0]
+    _loose_part(tmp_path, part["sha256"])
     real, tasks = packs.blob_bytes, []
 
     def unlocatable(root, ref, **kwargs):
@@ -444,6 +488,7 @@ def test_either_unavailable_reason_keeps_the_exact_digest_and_a_missing_part_doe
     write_task_result(tmp_path, "pause-task", "running")
     assert wc.save_round(limit_ctx, "post_batch") is True
     data, part = _file(tmp_path).read_bytes(), _manifest(tmp_path)["shared_parts"][0]
+    _loose_part(tmp_path, part["sha256"])  # read alone, where the index is asked
     real = packs.blob_bytes
 
     def unlocatable(root, ref, **kwargs):
@@ -473,6 +518,7 @@ def test_recovery_classifies_the_source_before_publishing(tmp_path, monkeypatch,
     _, limit = _state_fixture(tmp_path, rounds=1)
     write_task_result(tmp_path, "pause-task", "running")
     assert wc.save_round(limit, "post_batch")
+    _loose_part(tmp_path, _manifest(tmp_path)["shared_parts"][0]["sha256"])  # read alone: the failing reader's
     raw = _file(tmp_path).read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
 
@@ -494,6 +540,187 @@ def test_recovery_classifies_the_source_before_publishing(tmp_path, monkeypatch,
         with pytest.raises(FileNotFoundError):
             wc.prepare_recovery(tmp_path, "pause-task", from_attempt=1, cause="restart", retain_unavailable=True)
     assert _file(tmp_path).read_bytes() == raw
+
+
+def test_parts_come_from_the_call_container_a_bounded_group_at_a_time(tmp_path, monkeypatch):
+    """#4507: reading each position's part alone cost a cold open of the call container (after two file misses), so
+    a boot over thousands of parts took minutes. One open now reads up to 256 positions, repeats included; the state
+    is the one the reader of one part gives, each repeated element its own object."""
+    from ouroboros import task_source_store as tss
+
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=60)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    order = list(expand_order(json.loads(_file(tmp_path).read_bytes())["state"]))
+    groups = -(-len(order) // 256)
+    assert groups > 1 and len(set(order)) < len(order)
+    container, connect, opened = tss.call_container_path(tmp_path, "pause-task"), tss._connect, []
+    monkeypatch.setattr(tss, "_connect", lambda *a, **k: opened.append(pathlib.Path(a[0])) or connect(*a, **k))
+    alone, read_alone = packs.blob_bytes, []
+    monkeypatch.setattr(packs, "blob_bytes", lambda *a, **k: read_alone.append(a[1]["sha256"]) or alone(*a, **k))
+    data, state = wc.read_working(tmp_path, "pause-task", 1)
+    assert opened.count(container) == groups and not read_alone and state["messages"] == limit_ctx.messages
+    seen = state["context_observations"]["_last_context_observation"]["messages"]
+    assert seen == state["messages"] and not any(a is b for a, b in zip(seen, state["messages"]))
+    with monkeypatch.context() as patch:
+        _read_alone(patch)
+        assert wc.read_working(tmp_path, "pause-task", 1) == (data, state)
+    assert read_alone == order and opened.count(container) == groups + len(order), "the cost this replaced"
+    # The group read itself: verified bytes by digest, an absent row as None, a byte bound past the first part.
+    first, second = order[0], next(digest for digest in order if digest != order[0])
+    raw = {d: obs.container_blob_bytes(tmp_path, {"sha256": d, "kind": "json", "encoding": "gzip"},
+                                       task_id="pause-task") for d in (first, second)}
+    assert obs.container_parts(tmp_path, "pause-task", [first, first, second]) == (raw, 3)
+    total = len(raw[first]) + len(raw[second])
+    assert obs.container_parts(tmp_path, "pause-task", [first, first, second], limit=total) == (raw, 3)
+    assert obs.container_parts(tmp_path, "pause-task", [first, first, second], limit=total - 1) == ({first: raw[first]}, 2)
+    assert obs.container_parts(tmp_path, "pause-task", [first, first, second], limit=1) == ({first: raw[first]}, 2)
+    assert obs.container_parts(tmp_path, "pause-task", ["0" * 64, first]) == ({"0" * 64: None, first: raw[first]}, 2)
+    assert obs.container_parts(tmp_path, "llm", [first]) == ({}, 1), "a taskless scope has no call container"
+
+
+@pytest.mark.parametrize("case, damage", [("loose", None), ("beside_loose", "digest"), ("then_missing", "digest"),
+                                          ("missing", None), ("beside_loose", "text"), ("then_missing", "text"),
+                                          ("missing", "text"), ("beside_loose", "foreign")])
+def test_a_part_the_group_leaves_unanswered_is_read_alone_with_the_same_outcome(tmp_path, monkeypatch, case, damage):
+    """A part without its row, or whose row fails verification, is read alone at its own position: a loose copy
+    answers it, and a failure is the one the reader of one part raises there, before any later part's."""
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    sizes = {part["sha256"]: part["size"] for part in _manifest(tmp_path)["shared_parts"]}
+    small = [d for d in dict.fromkeys(expand_order(json.loads(_file(tmp_path).read_bytes())["state"]))
+             if sizes[d] < 1000]
+    early, late = small[0], small[-1]
+    expected = wc.read_working(tmp_path, "pause-task", 1)
+    if case == "missing":
+        _lose_part(tmp_path, early)
+    elif case == "loose":
+        _loose_part(tmp_path, early)
+    elif case == "beside_loose":
+        _loose_part(tmp_path, early, keep_row=True)
+    else:
+        _lose_part(tmp_path, late)
+    if damage:
+        _damage_row(tmp_path, late if case == "missing" else early, damage=damage)
+
+    def outcome():
+        packs._READERS.clear()
+        try:
+            return wc.read_working(tmp_path, "pause-task", 1)
+        except Exception as exc:
+            return type(exc).__name__, str(exc)
+
+    grouped = outcome()
+    with monkeypatch.context() as patch:
+        _read_alone(patch)
+        assert outcome() == grouped
+    if case in ("loose", "beside_loose"):
+        assert grouped == expected
+    else:
+        assert early in grouped[1] and late not in grouped[1], grouped
+
+
+def test_a_busy_call_container_never_delays_a_part_its_loose_copy_holds(tmp_path):
+    """The group read never waits: while another thread holds the container, each part is read alone, here from
+    its loose copy, before that thread lets go."""
+    import threading
+
+    from ouroboros import task_source_store as tss
+
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    expected = wc.read_working(tmp_path, "pause-task", 1)
+    for part in _manifest(tmp_path)["shared_parts"]:
+        _loose_part(tmp_path, part["sha256"], keep_row=True)
+    held, release, waited = threading.Event(), threading.Event(), []
+
+    def holder():
+        with tss._db_lock(tss.call_container_path(tmp_path, "pause-task")):
+            held.set()
+            waited.append(release.wait(10))
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert held.wait(10)
+    try:
+        assert wc.read_working(tmp_path, "pause-task", 1) == expected
+    finally:
+        release.set()
+        thread.join(10)
+    assert waited == [True], "the read finished while the container was held"
+
+
+@pytest.mark.parametrize("reaping", [False, True])
+def test_byte_limited_groups_resume_at_the_unread_position(tmp_path, monkeypatch, reaping):
+    from contextlib import nullcontext
+
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    expected = wc.read_working(tmp_path, "pause-task", 1)
+    order = list(expand_order(json.loads(_file(tmp_path).read_bytes())["state"]))
+    batch, reads = obs.container_parts, []
+
+    def small_window(root, task_id, digests):
+        found, covered = batch(root, task_id, digests, limit=1)
+        reads.append((list(digests), covered))
+        return found, covered
+
+    monkeypatch.setattr(obs, "container_parts", small_window)
+    monkeypatch.setattr(packs, "blob_bytes", lambda *_a, **_k: pytest.fail("unexpected per-part fallback"))
+    with wc.defer_packed_parts() if reaping else nullcontext():
+        assert wc.read_working(tmp_path, "pause-task", 1) == expected
+    assert sum(covered < len(digests) for digests, covered in reads) >= 2
+    assert [d for digests, covered in reads for d in digests[:covered]] == order
+
+
+@pytest.mark.parametrize("sqlite_refusal", [False, True])
+def test_under_an_admission_every_part_is_read_alone_and_a_refusal_stands(tmp_path, monkeypatch, sqlite_refusal):
+    """Arbitrary admission sees each file before open; a refusal stands even when SQLite holds the bytes."""
+    import sqlite3
+
+    _ctx, limit_ctx = _state_fixture(tmp_path, rounds=2)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    first = next(expand_order(json.loads(_file(tmp_path).read_bytes())["state"]))
+    monkeypatch.setattr(obs, "container_parts", lambda *_a, **_k: pytest.fail("a group read under an admission"))
+    refused = tmp_path / "observability" / "blobs" / f"{obs.call_body_name(first, 'json')}.gz"
+    error = sqlite3.OperationalError("database is locked") if sqlite_refusal else BlockingIOError("may not open")
+
+    def admit(path):
+        if pathlib.Path(path) == refused:
+            raise error
+
+    token = wc._ARCHIVE_ADMISSION.set(admit)
+    try:
+        with pytest.raises(type(error)) as raised:
+            wc.read_working(tmp_path, "pause-task", 1)
+        assert raised.value is error
+    finally:
+        wc._ARCHIVE_ADMISSION.reset(token)
+
+
+def test_a_boot_freezes_a_saved_attempt_opening_its_call_container_once_per_group(tmp_path, monkeypatch):
+    """#4507 on the real path: a stop that keeps saved work, then the next boot (``restore_pending_from_snapshot``),
+    freezes the exact state with one call-container open per 256 positions across stop and boot."""
+    from ouroboros import task_source_store as tss
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._worker_recovery_helpers import _pool_events
+    from tests.test_restart_saved_work import _stop_and_boot
+
+    queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    _pool_events(workers, monkeypatch)
+    write_task_result(tmp_path, "saved-root", "running", chat_id=0, root_task_id="saved-root")
+    _ctx, limit = _state_fixture(tmp_path, task_id="saved-root", rounds=60)
+    assert wc.save_round(limit, "pre_effect") is True
+    workers.RUNNING["saved-root"] = {"task": {"id": "saved-root", "type": "task", "chat_id": 0, "_attempt": 1,
+                                              "root_task_id": "saved-root"}, "worker_id": 0, "attempt": 1}
+    order = list(expand_order(json.loads(_file(tmp_path, "saved-root").read_bytes())["state"]))
+    assert order
+    container, connect, opened = tss.call_container_path(tmp_path, "saved-root"), tss._connect, []
+    monkeypatch.setattr(tss, "_connect", lambda *a, **k: opened.append(pathlib.Path(a[0])) or connect(*a, **k))
+    _stop_and_boot(queue, workers)
+    [row] = workers.PENDING
+    assert opened.count(container) == -(-len(order) // 256)
+    consumer, _limit = _loop_ctx(tmp_path, "saved-root", attempt=2)
+    assert wc.load_recovery(consumer, row["_working_recovery"])["messages"] == limit.messages
 
 
 def test_a_pausing_seed_and_a_park_source_are_completed_from_the_expanded_state(tmp_path):
@@ -554,7 +781,7 @@ def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(t
     from ouroboros import store
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
-    ctx, limit_ctx = _state_fixture(tmp_path, task_id="settled", rounds=3)
+    ctx, limit_ctx = _state_fixture(tmp_path, task_id="settled", rounds=4)
     assert wc.save_round(limit_ctx, "post_batch") is True
     ctx2, limit2 = _state_fixture(tmp_path, task_id="live", rounds=3)
     assert wc.save_round(limit2, "post_batch") is True
@@ -570,10 +797,13 @@ def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(t
     (_path, sidecar), = packs.list_sidecars(tmp_path, names=set(packs._task_sidecar_names(tmp_path, "settled")))
     members = {m["sha256"] for m in sidecar["members"]}
     assert settled_parts <= members
+    assert settled_parts - live_parts, "the extra round must be read from the pack"
     for digest in settled_parts - live_parts:
         assert not (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").exists()
     assert wc.read_working(tmp_path, "live", 1)[1]["messages"] == limit2.messages, "the live checkpoint reads: loose or packed parts"
     assert wc.read_working(tmp_path, "settled", 1)[1]["messages"] == limit_ctx.messages
+    with wc.defer_packed_parts(), pytest.raises(BlockingIOError, match="awaits archive recovery"):
+        wc.read_working(tmp_path, "settled", 1)
 
 
 def _fold_workload(root, monkeypatch, *, large=False):
