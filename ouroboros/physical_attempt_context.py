@@ -79,13 +79,15 @@ class PhysicalAttemptContext:
     # Claudexor the answer's row it rests on, ``llm_substitution.sought_continuation``), set where the request is built:
     # a private witness like ``dispatch_account``, no key or URL in clear, never serialized.
     recipient: InitVar[str] = ""
+    repeat_reply_cap: InitVar[int] = 0  # the timed-out send's physical cap, applied after composing on the logical ask
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
                       first_contact_plan: Optional[Tuple[str, bool]], window_boundary_tokens: Optional[int],
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
-                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str) -> None:
+                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str,
+                      repeat_reply_cap: int) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -111,6 +113,8 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "planned_api_surface", planned_api_surface)
         if recipient:
             object.__setattr__(self, "recipient", recipient)
+        if type(repeat_reply_cap) is int and repeat_reply_cap > 0:
+            object.__setattr__(self, "repeat_reply_cap", repeat_reply_cap)
 
 
 def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str,

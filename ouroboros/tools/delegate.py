@@ -93,7 +93,7 @@ from ouroboros.delegate_interactions import (  # noqa: F401 - the interactive-qu
 )
 from ouroboros.deadline_utils import deadline_expired
 from ouroboros.delegate_directory import (
-    blocked_geometry_refusal, directory_execution_refusal, git_directory_options_refusal, in_place_refusal,
+    blocked_geometry_refusal, directory_execution_refusal, git_start_geometry_refusal, in_place_refusal,
     in_place_start, is_in_place_run, prepare_directory_execution, snapshot_checkout, started_receipt)
 from ouroboros.delegate_accepted import APART, apart_note, custody_lead, ended_note, held_apart, recorded_end
 from ouroboros.delegate_registration_policy import confirm_registration, minted_root, resolve_for_start, retire_unstarted
@@ -459,7 +459,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
             payload_auth = None
             if refusal := _presence_delegate_read_refusal(ctx):
                 return refusal
-    if refusal := (blocked_geometry_refusal(ctx, authority, selector_root, directory_strategy, scope_paths)
+    if refusal := (blocked_geometry_refusal(ctx, authority, selector_root, directory_strategy, scope_paths, mode=mode, continuing=bool(continuation_token), workspace=workspace)
                    or in_place_refusal(authority, selector_root, workspace, mode, directory_strategy, scope_paths)):
         return refusal
     ceiling_authority = authority
@@ -484,53 +484,54 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
     try:
         if refusal := _start_route_refusal(ctx, gateway, route, authority, retry_token, beside):
             return refusal
-        snapshot = None
+        snapshot, snap_error = None, None
         if not recovering:
+            preparation, run_binding = (ceiling_authority if authority.mode == "plan" else authority), ""
             if payload_auth is not None:
                 record_auth = payload_auth
             else:
-                record_auth, root_error = _mutation_authority(ctx, ceiling_authority if authority.mode == "plan" else authority)
+                record_auth, root_error = _mutation_authority(ctx, preparation)
                 if root_error:
                     return root_error
             invocation_id = custody.new_invocation_id()
             root = record_auth["target_root"]
             if continuation_token:  # gated from durable custody, before any snapshot exists
-                continuation, refusal = start_binding(
+                continuation, binding_error = start_binding(
                     ctx, drive, continuation_token, gateway=gateway, actor=actor, route=route, authority=authority,
                     target_root=str(record_auth.get("target_root") or ""), invocation_id=invocation_id, text=text,
                     coordination_context=_coordination_context, carrier=continue_carrier, source_binding=actor_facts,
                     canonical_work_order_fingerprint=str(_canonical_work_order_fingerprint or ""), requested_mode=mode,
                     override_plan_readiness=override_plan_readiness, plan_answers=_plan_answers)
-                if refusal:
+                if refusal := binding_error or (continuation.snapshot and git_start_geometry_refusal(
+                        ctx, root, directory_strategy, scope_paths, git_workspace=True)):
                     return refusal
             start_prompt, assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows if continuation_token else None)
             instructions = _host_instructions(
                 authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
-            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")), scope_paths=scope_paths)
+            inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")), scope_paths=scope_paths if directory_strategy != "direct" else None)
             if refusal:
                 return refusal
             readonly_root, root, instructions = inputs.scope_root, inputs.scope_root or root, instructions + inputs.instruction
-            preparation, run_binding = (ceiling_authority if authority.mode == "plan" else authority), ""
             if preparation.access in SESSION_ACCESS_PROFILES or continuation.snapshot:
                 target_root = record_auth["target_root"]
                 authority_source = record_auth["source"]
                 if workspace == "in_place":
                     snapshot, snap_error, resource_ref, run_binding, service = in_place_start(continuation.snapshot, target_root, in_place_scratch(ctx, gateway, route, authority, invocation_id, target_root))
                 elif continuation.snapshot:
-                    snapshot, snap_error = continuation.snapshot, None
+                    snapshot = continuation.snapshot
                 elif authority_source == "skill_payload":
                     snapshot, snap_error = _provision_payload_snapshot(
                         ctx, drive, record_auth, invocation_id)
-                elif not (checkout := snapshot_checkout(ctx, target_root, preparation)):
+                elif (readonly_root and authority.investigation and continuation.folder is None
+                      or not (checkout := snapshot_checkout(ctx, target_root, preparation))):
                     try:
                         authority, directory_options, resource_ref = prepare_directory_execution(
                             ctx, gateway, target_root, authority, directory_strategy, scope_paths, inputs)
                     except ValueError as exc:
-                        return directory_execution_refusal(exc)
-                    snapshot, snap_error = None, ""
+                        return directory_execution_refusal(exc, ctx=ctx)
                 else:
-                    if error := git_directory_options_refusal(checkout, directory_strategy, scope_paths):
-                        return _fail("delegate_start", "directory_execution_unavailable", error, definitely_unrun=True)
+                    if refusal := git_start_geometry_refusal(ctx, checkout, directory_strategy, scope_paths):
+                        return refusal
                     snapshot, snap_error = _provision_snapshot(ctx, drive, checkout, invocation_id, start=target_root)
                 if snap_error:
                     _settle_refused_provision(ctx, gateway, snap_error, invocation_id, history_facts)
@@ -588,7 +589,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                 prompt = start_prompt
             request_body = _start_request(ctx, route, authority, scope_root, prompt,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
-                                          **({"directory_options": directory_options} if directory_options else {}))
+                                          directory_options=directory_options)
             request_body, processing_info = _processing_start_request({**request_body, **documents.request, **host_sources}, actor, gateway, route)
             if not continuation.facts:
                 prepare_start_prompt(ctx, request_body, gateway, selection=memory, bindings=linked_sources)
@@ -1299,28 +1300,26 @@ def get_tools() -> List[ToolEntry]:
             "name": "delegate_start",
             "description": (
                 (
-                    'Start and supervise a configured agent-session. schedule_subagent runs API actors or adds a nanny '
-                    'with its own view. Each round sends your whole view (size in round facts). Subscription is requested; '
-                    'expired auth, paid routes or fallback may bill. Read terminal cost in delegate_wait (zero, billed, '
-                    'estimated, undisclosed). Time, quota and a worker slot count. Root/route cannot widen authority; '
-                    'access only lowers native rights. In engine-scoped state a run may not see owner sessions '
-                    'and is no courier to them. Read-only runs only read and answer; omit folder options. '
-                    f'input_files pins a git_range; each end accepts {STAGED_INDEX}. Git writers never commit; '
-                    "use a PRIVATE SNAPSHOT unless workspace='in_place' (your write root). Folders: "
-                    'directory_strategy=direct (default; edits land there, no full rollback) or copy with scope_paths. '
-                    'Inspect delegate_wait.workspace_capture (full manifest and bytes). Only integrate_delegated_patch '
-                    'applies copies; reject there too. Only a top-level task can edit one existing user-managed skill '
-                    "(root='skill_payload', bucket, skill_name) in a private snapshot. Apply changes the live payload "
-                    'and stales review. New skills need a manifest first. Seeded native: system repo; markerless native: '
-                    'external. knowledge_notes sends whole notes by knowledge_read address, even declared. A scheduled '
-                    "child's first start defaults to its selection. Continue or replace: reselect or send none; [] does "
-                    'not erase history. Unknown start: retry_of without selectors; look up or replay the saved request '
-                    'and receipt. Direct starts need subagent_id. For fresh configured work the host attempts a start '
-                    'before the first round; read its receipt. Restores follow the continuation receipt. New prompt, new '
-                    'run. Empty-prompt replacement needs verified terminal settlement or typed proof no run exists. '
-                    'Continue via continue_from. Returns run_id for delegate_wait/delegate_cancel. Verify output; host '
-                    'verification receipts are yours. Route refused? Pick a configured alternative, wait, narrow or '
-                    'report blocked. No extra Claudexor review panel (ordinary default is none on 3.9.8+; '
+                    'Start and supervise a configured agent session. schedule_subagent runs API actors or adds a nanny '
+                    'with its own view. Rounds send your whole view (size in round facts). Subscription is requested; '
+                    'expired auth, paid routes or fallback may bill. delegate_wait: terminal cost (zero, billed, estimated, '
+                    'undisclosed). Time, quota, slots count. Root/route cannot widen authority; access only lowers native rights. '
+                    'In engine-scoped state a run may not see owner sessions and is no courier to them. Read-only: '
+                    "read and answer; omit folder options. Git writers never commit; PRIVATE SNAPSHOT unless workspace='in_place' "
+                    '(your write root). Folder writers: directory_strategy=direct (default; edits land there, no full rollback) '
+                    'or copy with nonempty scope_paths. No folder: scope_paths names staged paths or fresh outputs; copy source '
+                    f'files with input_files (pins git_range; {STAGED_INDEX} at either end). Read delegate_wait.workspace_capture '
+                    '(full manifest/bytes). Only integrate_delegated_patch applies copies; reject there too. '
+                    "Only a top-level task can edit one existing user-managed skill (root='skill_payload', bucket, skill_name) in a private snapshot. "
+                    'Apply updates live payload and stales review. New skills need a manifest. Seeded native: system repo; '
+                    'markerless: external. knowledge_notes sends whole notes by knowledge_read address, even declared. Scheduled '
+                    'first start defaults to saved notes. Continue/replace: reselect or send none; [] does not erase history. '
+                    'Unknown start: retry_of without selectors; look up or replay the saved request and receipt. Direct starts '
+                    'need subagent_id. New assignment: the host attempts a start before the first round; read its receipt. '
+                    'Restores follow the continuation receipt. New prompt, new run. Empty-prompt replacement needs verified terminal settlement '
+                    'or typed proof no run exists. Continue: continue_from. run_id: delegate_wait/delegate_cancel. Verify output; '
+                    'host verification receipts are yours. Route refused? Pick a configured alternative, wait, narrow or report blocked. '
+                    'No extra Claudexor review panel (ordinary default is none on 3.9.8+; '
                     'older/recovered runs may retain review; receipt names engine_version). Engine review, execution, '
                     'integration and Ouroboros review differ.'
                 )
@@ -1336,8 +1335,8 @@ def get_tools() -> List[ToolEntry]:
                     "new start or Continue can carry eligible linked sources' whole rows since their recorded link "
                     "positions, including other people's words as context; the input can grow and repeat. Only a fresh "
                     "ASK start checks a matching catalog text limit and refuses with ranges rather than cutting rows. "
-                    "Otherwise the engine can refuse the complete input. The run starts in my write root; "
-                    "a path named here does not move it: for another repository, schedule a child whose workspace is that repository. "
+                    "Otherwise the engine can refuse the complete input. The host binds the working directory; "
+                    "a path here cannot move it. For another repository, schedule a child there. "
                     "Direct retry_of: omit or pass '' to replay the recorded request; other text must equal "
                     "the original call's. Configured-session retry/replacement: optional advisory coordination "
                     "only, never sent with retry_of; the host supplies the canonical work order."},
@@ -1346,8 +1345,8 @@ def get_tools() -> List[ToolEntry]:
                     "Omit for the configured snapshot and retry_of."},
                 **computer_request_parameters(),
                 "mode": {"type": "string", "enum": ["ask", "plan", "agent"], "description":
-                    "Omit for access-derived execution. ask/plan are read-only. Plan artifacts return questions to the starter; "
-                    "continue_from with mode=plan clarifies, mode=agent implements the frozen plan within its recorded ceiling."},
+                    "Omit to follow access except on fresh assigned starts or when continuing Plan or assigned readonly Agent. "
+                    "Ask/Plan are readonly. Plans return questions; clarify with plan, implement with explicit agent within the ceiling."},
                 "override_plan_readiness": {"type": "boolean", "description":
                     "Explicitly implement despite open or unverified plan questions; only with continue_from and mode=agent. Recorded before send."},
                 "access": {"type": "string", "enum": list(SESSION_ACCESS_LOWERING), "description":
@@ -1374,14 +1373,11 @@ def get_tools() -> List[ToolEntry]:
                     "nothing there yourself: its edits land at once, nothing is captured for apply or reject, undo is "
                     "through git, and two in-place writers in one folder mix their edits."},
                 "directory_strategy": {"type": "string", "enum": ["direct", "copy"], "description":
-                    "Ordinary folders: direct (default) edits the selected folder; copy prepares scope_paths separately "
-                    "for explicit application. Choose by task/owner preference. Read-only callers omit this and "
-                    "scope_paths; direct without scope equals omission."},
+                    "Folder writers: direct (default; scope optional) edits source without full rollback; copy needs nonempty scope_paths. "
+                    "Investigations only copy. Omit geometry for read-only, Ask or Plan."},
                 "scope_paths": {"type": "array", "items": {"type": "string"}, "description":
-                    "Relative copy inputs or direct-work capture paths, including future outputs; ['.'] selects the "
-                    "whole folder. Copy requires nonempty scope. "
-                    "Unselected large inputs stay at source. Direct work without selected/observed paths cannot "
-                    "claim a complete changed-file list."},
+                    "Relative inputs or capture paths; future outputs allowed. ['.'] selects all; so do omission and [] for investigations. "
+                    "Without nonempty input_files, a folderless copy can include eligible lineage. Direct capture needs a footprint to claim completeness."},
                 "max_seconds": {"type": "integer", "description":
                     "Optional wall-clock ceiling, narrowed by the task deadline and remaining finite execution time; "
                     "omit for no extra ceiling. Reaching it can interrupt useful work; inspect without ending the "

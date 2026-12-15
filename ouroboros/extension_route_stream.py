@@ -379,11 +379,7 @@ class RouteStreamResponse(Response):
                         try:
                             proc.wait(timeout=EXTENSION_CHILD_CLEANUP_GRACE_SEC)
                         except Exception:
-                            from ouroboros.tools.shell import _kill_process_group
-                            _kill_process_group(proc)
-                            killed_by_host = True
-                            with contextlib.suppress(Exception):
-                                proc.wait(timeout=EXTENSION_CHILD_CLEANUP_GRACE_SEC)
+                            killed_by_host = child.stop()
                         read_thread.join(EXTENSION_CHILD_CLEANUP_GRACE_SEC)
                         err_thread.join(EXTENSION_CHILD_CLEANUP_GRACE_SEC)
                     try:

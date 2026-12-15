@@ -623,8 +623,7 @@ WITHHELD_REPEAT = "it held rows of a linked conversation this work may not show 
 
 
 def exact_repeat_grant(asked: Any, sent: Any, attempt_id: Any) -> Dict[str, Any]:
-    """What a repeat granted over my Max ask must match: ``asked``, its admitted candidate's digest, and the recipient
-    of ``sent`` where that is the timed-out attempt's own capture (else none, which matches nothing). {} without an ask."""
+    """A repeat over my Max ask binds the admitted digest and its timed-out attempt's recipient."""
     own = sent if attempt_id and getattr(sent, "attempt_id", None) == attempt_id else None
     return {"max_ask": asked, "recipient": _recipient_digest(own)} if asked else {}
 
@@ -779,7 +778,7 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
     provider = target.get("provider")
     surface = target.get("api_surface")
     chat = surface in (None, "", "chat_completions", "chat.completions")
-    if chat and provider in {"local", "deepseek", "minimax", "zai", "cloudru", "gigachat", "openai-compatible"}:
+    if chat and provider in {"local", "deepseek", "minimax", "zai", "aimlapi", "cloudru", "gigachat", "openai-compatible"}:
         # These host adapters offer ordinary service without a native preference field.
         return ("standard",)
     if provider_reported_cost_only(target):
@@ -797,7 +796,8 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
 
 
 def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
-    """A compatible endpoint does not share the public provider's tariff or prompt cache."""
+    """A compatible endpoint does not share the public provider's tariff or prompt cache. AI/ML API has no tariff here:
+    only an amount its reply reports prices it, so its error body with zero counts is no free rejection (07)."""
     provider = target.get("provider")
     if provider == "openrouter":
         return not is_public_openrouter_api(target.get("base_url"))
@@ -805,7 +805,7 @@ def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
         "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
     }.get(provider)
-    return provider == "openai-compatible" or (
+    return provider in ("openai-compatible", "aimlapi") or (
         public_base is not None and str(target.get("base_url") or "").rstrip("/") != public_base)
 
 

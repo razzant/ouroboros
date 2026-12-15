@@ -257,8 +257,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     }
     // A fallback with no tier of its own keeps its caller's (model_slots.task_processing_preference): Main's or a lead's.
     const mainTier = () => (mainRow() ? tierOf(mainRow()) : modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]).main) || '';
-    const tieredProcessing = (row) => tierPriced(heldOption(row, 'processing_preference'))
-        || (row.slot.slot === 'fallback' && !row.processing_preference && tierPriced(mainTier()));
+    const roleTier = (row, held = heldOption(row, 'processing_preference')) => held || (row.slot.slot === 'fallback' ? mainTier() : '');
     // What a row's route says of each tier where it is bound (processing_choice.js `routeTiers`); null for a local
     // role or one without a model. A key's row is told by the general catalog. A subscription row's accounts are told
     // by the read of its own source and account alone, and only while that read is this moment's: it answered, it is
@@ -355,7 +354,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
 
     function detailsHtml(row) {
         if (!showContext) return '';
-        const effectiveTier = heldOption(row, 'processing_preference') || (row.slot.slot === 'fallback' ? mainTier() : '');
+        const effectiveTier = roleTier(row);
         return `<details class="model-role-details ui-disclosure"><summary><span>${only ? 'More: processing, context window, max output' : 'Context &amp; processing'} · <span data-processing-summary>${escapeHtml(processingIntentLabel(row.processing_preference, effectiveTier))}</span></span></summary>
             <label class="ui-field" data-processing-field>Processing ${processingSelectHtml(`data-model-role-processing aria-label="${escapeHtml(row.slot.label)} processing" aria-describedby="${escapeHtml(inputIdFor(row))}-processing-note"`, tierOf(row), { inheritedLabel: inheritedProcessingLabel(row), choices: tierOptions(row) })}</label>
             <div class="ui-field-help">Uses the same model and reasoning effort. An explicit native service choice takes precedence.</div>
@@ -509,20 +508,19 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (account.innerHTML !== accountOptions) account.innerHTML = accountOptions;
             const modelInput = node.querySelector('[data-model-role-model]');
             modelInput?.setAttribute('placeholder', modelPlaceholder(row));
+            const heldTier = heldOption(row, 'processing_preference');  // its own or kept old tier, else along ROLE_FOLLOWS
+            const effectiveTier = roleTier(row, heldTier);
             updateModelChooser(modelInput, catalogModelOptions(itemsFor(row).map(item =>
-                catalogRouteModelOption(withoutPrice(item, { tiered: tieredProcessing(row), media: row.slot.slot === 'vision' })))),
-            local ? [] : catalogPrograms(catalogs.get(catalogKey(row)), {source: sourceId(row), profile: row.account, sources: descriptors()}));
+                catalogRouteModelOption(withoutPrice(item, { tiered: tierPriced(effectiveTier), media: row.slot.slot === 'vision' })))),
+            local ? [] : catalogPrograms(rowCatalog, {source: sourceId(row), profile: row.account, sources: descriptors()}));
             if (showContext) node.querySelector('[data-model-context-note]').textContent = modelContextNote(row.windowPreview);
             routeNoteInto(node.querySelector('[data-model-route-note]'), row.windowPreview);  // what its server showed of its template
-            const heldTier = heldOption(row, 'processing_preference');  // its own or kept old tier, else along ROLE_FOLLOWS
-            const effectiveTier = heldTier || (row.slot.slot === 'fallback' ? mainTier() : '');
             if (showContext) {
                 const tiers = rowTiers(row);
                 const select = node.querySelector('[data-model-role-processing]');
                 const field = node.querySelector('[data-processing-field]');
-                const inherited = [effectiveTier];
                 const focused = select === getDoc()?.activeElement;
-                const hidden = Boolean(only && redundantStandard(tierOf(row), inherited, tiers || undefined));
+                const hidden = Boolean(only && redundantStandard(tierOf(row), [effectiveTier], tiers || undefined));
                 if (hidden && focused) field.closest('details')?.querySelector('summary')?.focus();
                 field.hidden = hidden;
                 // a kept old tier reads as the Models-wide tier it was; the select shows it as the tier a Save keeps
@@ -548,38 +546,43 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const choosing = !local && Boolean(choiceNote(row)) && keyNote(row) === choiceNote(row);
             status.classList.toggle('ui-status', choosing);
             if (choosing) status.dataset.tone = 'warn'; else delete status.dataset.tone;
-            const catalogPrice = local || remoteNote(row) || keyNote(row) || note || !row.model || sourceId(row) || tieredProcessing(row) ? ''
-                : modelPriceWords(withoutPrice(currentItem(row), { media: row.slot.slot === 'vision' }), { unit: true });
-            const price = showContext && catalogPrice && !effectiveTier && effectiveSource(row).split('@')[0] === 'openrouter'
-                ? fmt('Catalog rate · {price}', { price: catalogPrice }) : catalogPrice;
+            const accessNote = remoteNote(row) || keyNote(row);
+            const ownRoute = !local && !accessNote && Boolean(row.model);  // the line is about the model's own route
+            const routed = ownRoute && !note;
+            const subscription = sourceId(row), provider = effectiveSource(row), kind = provider.split('@')[0];
+            const listedPrice = routed && !subscription && !tierPriced(effectiveTier);
+            // Without a listed rate, a ready key's replies can still state a price (`pricing.price_source`: `reported`).
+            let price = ownRoute && !subscription && (listedPrice || apiProviders.some(({ id }) => id === provider))
+                ? modelPriceWords(listedPrice ? withoutPrice(currentItem(row), { media: row.slot.slot === 'vision' }) : null,
+                    { unit: true, kind }) : '';
+            if (showContext && listedPrice && price && !effectiveTier && kind === 'openrouter') price = fmt('Catalog rate · {price}', { price });
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
-            const routed = !local && !remoteNote(row) && !keyNote(row) && !note && Boolean(row.model);  // the line is about the model's own route
             // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
             const listed = local ? (catalogs.get('provider_id=local')?.items ?? catalog.items).find(item => item.use_local) : currentItem(row);
             // A retained suggestion cannot stand in for a subscription preview whose account moved.
             const previewAccount = row.windowPreview?.window_route?.options?.account_fingerprint;
             const catalogWindow = accountRead === undefined || (previewAccount && previewAccount === listed?.account_fingerprint)
                 ? listed?.max_context_window || listed?.context_window : 0;
-            const size = !hold && (local || (routed && !(sourceId(row) && unlisted))) ? windowWords(row.windowPreview?.window?.tokens || catalogWindow) : '';
+            const size = !hold && (local || (routed && !(subscription && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
+                || catalogWindow) : '';
             const sized = size && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
             const inheritedSize = windowWords(row.windowPreview?.window?.tokens ?? (!hasAccount(row) && context.window));
-            const inheritFacts = sameLaneInherit && (local || (!remoteNote(row) && !keyNote(row) && !note))
+            const inheritFacts = sameLaneInherit && (local || (!accessNote && !note))
                 ? [tierNamed(heldTier) ? tierWord(heldTier) : '',
                    inheritedSize && inheritedSize !== size ? fmt('{window} window', { window: inheritedSize }) : ''].filter(Boolean) : [];
             const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
             const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
             const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows, connections) ? 'Choose a model or remove this fallback.'
                 : local ? localLine
-                : remoteNote(row) || keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : inheritLine)
-                    : sourceId(row) ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
+                : accessNote || (note && price ? `${translateString(note)} ${price}` : note) || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : inheritLine)
+                    : subscription ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
                         : 'Uses your subscription. No API key required.') : price || PRICE_UNKNOWN);
             // The model's window beside how it is paid, in the model list's words (DESIGN "Onboarding density"): the
             // window this route is sized with when the server knows one, else the one its catalog publishes; an
             // unknown window is omitted. Where it comes from stays in the fold below.
-            const modelFacts = !sized ? plain : routed && !sourceId(row) ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
-                : local && inheritFacts.length ? `${translateString(plain)} · ${sized}.`
-                : `${translateString(plain)} ${sized}.`;
+            const modelFacts = !sized ? plain : routed && !subscription ? `${price || translateString(PRICE_UNKNOWN)} · ${sized}`
+                : `${translateString(plain)}${local && inheritFacts.length ? ' · ' : ' '}${sized}.`;
             status.textContent = (translateString(sourceIssue.trim()) + ' ' + modelFacts).trim();
             // A price or a window is composed through the translation seam: the overlay leaves such a line alone.
             if (price || sized || inheritFacts.length) status.dataset.i18nFmt = 'model price'; else delete status.dataset.i18nFmt;
@@ -687,7 +690,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             // A read begun before a write of its route landed says the number before it: read again, adopting nothing.
             if (responseLanded.get(data.response_ceiling?.route_fp || data.response_limit.route_fp) >= begun) { again = true; return; }
             row.windowPreview = data;
-            updateCatalogViews();  // the role line says this window
+            updateCatalogViews();  // both the role line and its Details say this window
             node.querySelector('[data-window-clear]').hidden = !data.window_ack;
             let evidence = data.response_limit;
             // The owner's saved number, apart from the effective maximum (smaller metadata may govern the send).
@@ -731,7 +734,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const hint = foreign ? 'Route changed. The number shown was typed for the previous route; edit it to apply it here. '
                 : moved ? 'Route changed. Check the new maximum before applying. '
                 : write && !exact ? 'Check this route before applying. ' : '';
-            const fact = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} Context window is separate.${provider === 'claudexor' ? ' Planning allowance only; the native engine controls its response.' : ''}`;
+            const advice = provider === 'claudexor' ? 'Planning allowance only; the native engine controls its response.'
+                : 'Stay within the server’s output limit.' + (row.slot.slot === 'main' && provider !== 'local'
+                    ? ' Going above the automatic reply cap requires a known context window with room after input.' : '');
+            const fact = `${evidence.max_output_tokens && !evidence.stale ? `${words(evidence.max_output_tokens)} · ${source}` : 'Auto: max output tokens unknown'}.${kept}${server} ${advice}`;
             responseSaved.set(field, { value: shown, fp, fact });
             note.textContent = hint + fact;
         } catch (error) {

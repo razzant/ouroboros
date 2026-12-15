@@ -21,7 +21,7 @@ from ouroboros import headless, store, task_custody, task_results, task_store
 from ouroboros.store import StoreBusy
 from supervisor import queue, queue_transitions, workers
 from supervisor.task_ownership import TaskOwnershipRead
-from tests.test_child_drive_settlement import TASK, _capture
+from tests._child_drive_fixtures import TASK, _capture
 
 PROBE = queue_transitions.task_settlement_liveness
 
@@ -116,6 +116,57 @@ def test_the_probe_answers_false_only_for_proven_absence(env):
     assert PROBE(TASK) is False
     queue.PENDING.append({"id": TASK})
     assert PROBE(TASK) is True
+
+
+@pytest.mark.parametrize("members", [1, 16, 100])
+def test_moving_a_family_reuses_only_signed_unchanged_compact_rows(env, monkeypatch, members):
+    from collections import Counter
+    from pathlib import Path
+
+    from ouroboros import drive_use
+
+    monkeypatch.setattr(queue, "owns_live_queue", lambda base: Path(base).resolve() == env.resolve())
+    lead, drives = env / "task_drives" / "lead", {}
+    lead.mkdir(parents=True)
+    task_results.write_task_result(env, "lead", "completed")
+    task_results.write_task_result(env, "unrelated", "completed")
+    for index in range(members):
+        child = f"member-{index}"
+        drives[child] = lead.parent / child
+        drives[child].mkdir()
+        task_results.write_task_result(env, child, "completed", parent_task_id="lead", root_task_id="lead")
+    reads = Counter()
+    load = task_results.load_task_result
+
+    def count(base, task, **kwargs):
+        if kwargs.get("signed"):
+            reads[task] += 1
+        return load(base, task, **kwargs)
+
+    monkeypatch.setattr(drive_use, "load_task_result", count)
+    monkeypatch.setattr(task_results, "load_task_result", count)  # the real supervisor's full-body reader
+    probe = drive_use.DriveUse(env, PROBE, before_publish=True)
+
+    @contextlib.contextmanager
+    def lead_returns():
+        with queue.task_settlement_interlock() as allowed:
+            queue.PENDING.append({"id": "lead"})  # a new owner with unchanged durable signatures
+            try:
+                yield allowed
+            finally:
+                queue.PENDING.clear()
+
+    first = drives["member-0"]
+    refused = task_custody.settle_child_drive(env, "member-0", first, live=PROBE, use=probe, guard=lead_returns)
+    assert refused["reason"] == drive_use.RELATED_ACTIVE and first.is_dir()
+    for child, path in drives.items():
+        assert task_custody.settle_child_drive(env, child, path, live=PROBE, guard=queue.task_settlement_interlock,
+                                              use=probe)["status"] == "removed"
+    assert reads["lead"] == 1 and "unrelated" not in reads and sum(reads.values()) <= 5 * (members + 1) + 1
+    before = reads["member-0"]
+    task_results.write_task_result(env, "member-0", "completed", artifact_status="pending")
+    assert probe.for_move().observe(lead, ["lead"]).reason == drive_use.RELATED_ACTIVE
+    assert reads["lead"] == 1 and reads["member-0"] == before + 1
 
 
 @pytest.mark.parametrize("returns", [False, True], ids=["neighbor-only", "owner-returns"])

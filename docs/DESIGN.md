@@ -3164,16 +3164,16 @@ those ids; hidden rows keep their choice. Sizes not counted are said so, never a
 is stopped, and either way the list and every choice stay. A copy whose loss lies in a
 folder not counted yet waits for that count. Copies not verified saved, saved groups and the
 mind's stored-file proposals each have one compact, deliberately opened row,
-unchecked, with loss confirmation; a proposal shows every file, its
-role and loss, and what stays. **Kept** names concrete causes, each item accessible on request.
+unchecked, with loss confirmation; a proposal shows every file, its role and loss, and what
+stays. Its files, row, choice and confirmation label file size and on-disk size apart; zero
+is a reading, a missing one leaves the total unknown, and shared space is said to stay in
+use. **Kept** names concrete causes, each item accessible on request.
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
-plan offers Check again. Results put problems first and keep every item reachable.
-**Folders** lists every measured place in two columns (one on phones), each opening
-to its reason, removers and parts; a place nothing removes, such as model calls, names
-no remover. Not learned is said as such, never as done; unfinished work says it is in
-progress. Free disk space is
-secondary, with its own reading date: a count never promises free space. An
-environment goes whole.
+plan offers Check again. Say what is unknown, underway or done. After Stop, show
+unconfirmed exit beside observed removals. Results lead with problems; every item is reachable.
+**Folders**: two columns (one on phones). Each measured place opens to its
+reason, removers if any and parts. Model calls have no remover. Free disk space is
+secondary, dated separately: a count never promises free space. An environment goes whole.
 `Folders of deleted projects`: a read-only fold under the groups, no key, share,
 headline or action. Folders sit under their place or outside the total; one row
 per shared folder, nested folders join their parent. Keep five answers: not counted
@@ -3259,7 +3259,7 @@ Models and Agents edit assignments; connections widen choices. Wizard proposals 
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
 figure, except under Vision, whose calls send images; there, as under any API role without a price it pays, the
-line says `Price unknown`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
+line says `Price unknown`, and an AI/ML API role with its key, listed or not, on any tier and after a catalog's read note, `Counted when AI/ML API reports a price`. The line also says the model's window in the list's words (`$4 in / $20 out per 1M
 tokens · 1M window`): the one its route is sized with, else the catalog's, else none. Under a local route a line of its own says, dated, what its server showed of its chat template (the ordinary request refused and rebuilt; a template without tools, as its server states it, as Ouroboros measured it or by a tool call and its result refused: conversation only) and the one step that removes it on that kind of server (`route_notes`; no model names). In setup the catalog is the draft's own (a key typed
 there lists and prices its models before any save); its limits step says Dashboard › Costs' one line:
 `Not counted: …`, then `Partly counted: …` with each group's condition. Nothing forecasts a call's tokens or cost. The account is a property of that role: Auto
@@ -4210,15 +4210,15 @@ The shared disclosure caret (`.ui-caret` and `details.ui-disclosure`) uses Fluen
 
 ### Touch and containment
 
-Under a coarse pointer every target is at least 44 px
-(`--touch-target-min`); a control whose look is smaller keeps its look and gains
-the invisible hit area of the one `.ui-hit-area` recipe in `web/ui.css`, which a
-link inside a sentence takes too so the sentence keeps its lines. A chevron is an
-element (the Reviews door's), so a control's `::after` stays the recipe's; a row
-that wraps on a phone (a question's recovery, an account's actions) and a strip of
-chips that scrolls gives its controls the minimum as their own height, so no
-reach covers a neighbour or is clipped (audit №4, owner 2026-10-28T22:09Z); so do a
-disclosure's summary and a field. One exception, the folded composer row's last step before Model is cut ("Composer
+Under a coarse pointer every target is at least 44 px (`--touch-target-min`).
+Smaller controls and inline links use the invisible `.ui-hit-area` in `web/ui.css`
+so their look and line breaks stay the same. A chevron (as on the Reviews door)
+is an element, leaving `::after` for the hit area. In rows that wrap on a phone
+(a question's recovery, an account's actions), scrolling chip strips and wrapping
+filter strips, controls take the minimum height themselves so no reach covers a
+neighbour or is clipped (audit №4, owner 2026-10-28T22:09Z). So do disclosure
+summaries and fields. Filter chips are also at least that wide.
+One exception, the folded composer row's last step before Model is cut ("Composer
 owner controls"). In a capsule's open levels on a narrow phone a value
 keeps only its drawn height. Touch actions need no hover: hold a Project row for its menu. Lifting after a hold or swipe
 activates nothing under the finger; the next tap acts immediately.

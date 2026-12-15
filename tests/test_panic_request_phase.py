@@ -166,7 +166,7 @@ def test_request_failures_are_receipts_not_clean_stops(monkeypatch):
 def test_windows_job_refusal_still_requests_exact_handle_without_taskkill(monkeypatch):
     calls = []
     monkeypatch.setattr(platform, "IS_WINDOWS", True)
-    monkeypatch.setattr(platform, "terminate_job", lambda _: "Job termination unconfirmed")
+    monkeypatch.setattr(platform, "terminate_job", lambda _job, _code: "Job termination unconfirmed")
     monkeypatch.setitem(sys.modules, "_winapi", SimpleNamespace(
         TerminateProcess=lambda handle, code: calls.append((handle, code))))
     proc = SimpleNamespace(pid=123, _handle=987)

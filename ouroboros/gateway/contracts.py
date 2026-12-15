@@ -763,7 +763,7 @@ class ActiveChatActivity(ActiveDirectTurn):  # global root census (kind also pre
     owner_wait: NotRequired[Dict[str, Any]]  # the waited quiz_id and its wait facts, independent of a Project pointer; carries its quiz state and optional wait_ended_at
     required_question: NotRequired[Dict[str, Any]]  # read-only pointer to the current required Project quiz.
     required_question_unavailable: NotRequired[bool]  # a recorded owner-question wait whose detail could not be read: possibly blocked, never "no question".
-    project_admission_hold: NotRequired[Dict[str, Any]]  # accepted unstarted work waiting for original Project authority.
+    project_admission_hold: NotRequired[Dict[str, Any]]  # accepted unstarted work waiting for Project authority or its folder.
     pause_cause: NotRequired[str]  # budget | owner | restart | sleep | authority | unknown; display only
     finishing_reviews: NotRequired[bool]  # review work an owner Pause lets finish runs on; display only, no count
     late_work: NotRequired[Dict[str, Any]]  # answered root whose late work remains: title, answered_at; display only

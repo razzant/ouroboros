@@ -114,8 +114,10 @@ def _complete(world, **fields):
     return headless.copy_child_task_result(world.data, world.task)
 
 
-def _settle(world):
-    return task_custody.settle_child_drive(world.data, CHILD, world.drive, live=lambda _task: False)
+def _settle(world, *, parent_finished=True, **kwargs):
+    if parent_finished and load_task_result(world.data, PARENT)["status"] == "running":
+        write_task_result(world.data, PARENT, "completed")
+    return task_custody.settle_child_drive(world.data, CHILD, world.drive, live=lambda _task: False, **kwargs)
 
 
 def _retry_and_settle(world):
@@ -168,6 +170,7 @@ def test_a_child_local_run_reaches_the_parent_and_outlives_the_drive(world, plac
     assert _problem(world)["problem_count"] == 0
 
     shown = _child_result_sha256(load_effective_task_result(world.data, CHILD))
+    assert _settle(world, parent_finished=False)["reason"] == "related_work_active" and world.drive.is_dir()
     settled = _retry_and_settle(world)
     assert settled["status"] == "removed", settled
     assert not world.drive.exists()
@@ -687,8 +690,7 @@ def test_a_generation_closed_in_the_settlement_arms_no_gap_and_keeps_the_drive(w
     write_task_result(world.data, CHILD, "cancelled", result="Cancelled.", child_drive_root=str(world.drive), **LINEAGE)
     with monkeypatch.context() as held:
         state = _copy_then_close(held)
-        settled = task_custody.settle_child_drive(world.data, CHILD, world.drive, live=lambda _task: False,
-                                                  stop=lambda: state["closed"])
+        settled = _settle(world, stop=lambda: state["closed"])
     assert (settled["status"], settled["reason"]) == ("retained", "generation_closed")
     assert "child_ref_promotion" not in load_task_result(world.data, CHILD)
     assert world.drive.is_dir() and not (world.canonical / ROOT_FAMILY).exists()

@@ -567,8 +567,8 @@ def test_require_settled_preserves_the_interruption_and_its_tree_measurement(tmp
     monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(lambda _proc: None))
     monkeypatch.setattr(platform_layer, "kill_process_tree", killed.append)
 
-    def retire(proc):
-        assert proc is child and proc.returncode == 1
+    def retire(proc, *, deadline):
+        assert proc is child and proc.returncode == 1 and deadline is not None
         return tree_ended
 
     monkeypatch.setattr(shell_process, "retire_tracked", retire)
@@ -607,10 +607,10 @@ def test_only_opted_in_job_stop_uses_the_reserved_exit(tmp_path, monkeypatch, ex
     if has_job:
         child._ouroboros_job = job
 
-    def terminate(handle, *code):
+    def terminate(handle, code):
         assert handle is job
         ended.append(code)
-        child.returncode = code[0] if code else 1
+        child.returncode = code
         return ""
 
     def unexpected(*_args, **_kwargs):
@@ -618,13 +618,14 @@ def test_only_opted_in_job_stop_uses_the_reserved_exit(tmp_path, monkeypatch, ex
 
     monkeypatch.setattr(shell_process, "tracked_start", lambda: nullcontext(lambda _proc: None))
     monkeypatch.setattr(shell_process, "contained_popen", lambda *_a, **_kw: child)
-    monkeypatch.setattr(shell_process, "retire_tracked", lambda proc: proc is child and child.returncode is not None)
+    monkeypatch.setattr(shell_process, "retire_tracked",
+                        lambda proc, *, deadline: proc is child and child.returncode is not None)
     monkeypatch.setattr(shell_process, "job_has_running_member", lambda _job: None)
-    monkeypatch.setattr(shell_process, "_kill_process_group", unexpected)
-    monkeypatch.setattr(platform_layer, "kill_process_tree", unexpected)
-    monkeypatch.setattr(platform_layer, "IS_WINDOWS", has_job)
     for module in (shell_process, platform_layer):
-        monkeypatch.setattr(module, "terminate_job", terminate)
+        monkeypatch.setattr(module, "IS_WINDOWS", has_job)
+        monkeypatch.setattr(module, "kill_process_tree", unexpected)
+    monkeypatch.setattr(platform_layer, "terminate_job", terminate)
+    monkeypatch.setattr(platform_layer, "kill_pid_tree", unexpected)
 
     def run():
         return git_ops._run_git_process_bounded(["fixture"], timeout=30, cwd=tmp_path,
@@ -633,9 +634,9 @@ def test_only_opted_in_job_stop_uses_the_reserved_exit(tmp_path, monkeypatch, ex
     if exit_kind == "stop" and stop_code is not None:
         with pytest.raises(subprocess.SubprocessError, match=f"rc {expected}") as stopped:
             run()
-        assert stopped.value.tree_ended is True and ended == [(expected,)]
+        assert stopped.value.tree_ended is True and ended == [expected]
     else:
-        assert run()[0] == expected and ended == ([()] if has_job else [])
+        assert run()[0] == expected and ended == ([1] if has_job else [])
 
 
 @pytest.mark.parametrize("created", [False, True])

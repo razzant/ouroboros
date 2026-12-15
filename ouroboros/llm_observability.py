@@ -30,6 +30,14 @@ from ouroboros.physical_attempt_context import attempt_fact
 NO_NEW_ANSWER = object()
 
 
+def short_error_text(value: Any, limit: int = 220) -> str:
+    """Redact and bound the public summary of a failed or empty Main call."""
+    text = " ".join(sanitize_tool_result_for_log(str(value or "")).split()).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
 def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any, ...],
                         phase: str, activity: Any = None, capture: Any = None, *,
                         processing_last: Any = NO_NEW_ANSWER) -> None:

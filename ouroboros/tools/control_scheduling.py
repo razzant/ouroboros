@@ -63,6 +63,7 @@ from ouroboros.tools.control_subagent_spec import (
     SCHEDULE_REFUSAL,
     _validated_schedule_fields,
     one_refusal,
+    readonly_placement_refusal,
     schedule_subagent_param_names,
 )
 from ouroboros.tool_access import canonical_data_root, folderless_scratch_dir
@@ -880,12 +881,10 @@ def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], worksp
     return inherited or ({"kind": "system_repo"} if (parent_workspace or {}).get("source") == "system_repo" else {})
 
 
-def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, str]:
-    """``(text, reason)`` naming every requested field the selected row cannot take, else ``("", "")``. These depend
-    on the route, so they are named together once it is selected, never before (``_shape_problems``); one reads as it
-    always did, under its own code."""
+def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any], access: str | None) -> tuple[str, str]:
+    """Report all incompatibilities known only after row selection; a single problem keeps its own code."""
     if route.get("kind") == "agent_session":
-        return "", ""
+        return (readonly_placement_refusal(fields, "access='readonly'") if access == "readonly" else ""), ""
     found = [(code, problem) for wanted, code, problem in (
         (fields.get("delegated_mode"), "delegated_mode_unsupported",
          "mode requires an agent_session row; API children keep their ordinary task execution."),
@@ -906,7 +905,7 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, 
 def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
     """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
     route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
-    route_refusal, route_reason = _route_refusal(fields, route)
+    route_refusal, route_reason = _route_refusal(fields, route, configured_subagent.get("access"))
     if route_refusal:
         return route, configured_subagent, route_refusal, route_reason
     if "route_options" in fields:

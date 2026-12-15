@@ -270,7 +270,7 @@ def _wait_edge(page, end):
 
 
 def _two_kept_warnings(page):
-    # Two actual Resume results; only their server answers are supplied. The transient "Resuming" toasts expire.
+    # Two actual Resume results; only their server answers are supplied.
     page.evaluate("""async () => {
         const { resumeTaskAction } = await import('/static/modules/task_control_menu.js');
         for (const id of ['gap-a', 'gap-b']) {
@@ -281,8 +281,11 @@ def _two_kept_warnings(page):
     }""")
     page.wait_for_function("""() => {
         const toasts = [...document.querySelectorAll('#toast-stack .toast')];
+        // Read each "Resuming" in turn. Below a long warning its time waits until it shows whole.
+        toasts.find(el => el.classList.contains('toast-info'))?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
         return toasts.length === 2 && toasts.every(el => el.classList.contains('toast-warn'));
     }""", timeout=15_000)
+    _scroll(page, 0)
     rest(page)
 
 
@@ -467,8 +470,16 @@ def test_a_timed_hurry_refusal_fades_only_where_its_words_are_cut(toast_ui, tmp_
         _assert_edges(cut, BELOW)
         assert cut['role'] == 'region' and cut['toasts'][0]['words']['bottom'] > cut['bottom'], cut
         assert _shown(cut['toasts'][0]['close'], cut), cut
+        # The refusal has no time running while cut. Give the same notice room to be read before it expires.
+        page.set_viewport_size({'width': 2560, 'height': 1440})
+        rest(page)
+        facts['whole'] = whole = _read(page)
+        _assert_edges(whole, CLEAR)
+        assert _shown(whole['toasts'][0]['words'], whole), whole
         toast.wait_for(state='detached', timeout=8000)
-        assert not page.locator(STACK).get_attribute('role'), 'expiry releases the scroll region'
+        page.set_viewport_size(dict(zip(('width', 'height'), PHONE)))
+        settle(page)
+        assert not page.locator(STACK).get_attribute('role'), 'no scroll region remains after expiry'
         page.evaluate("""async () => (await import('/static/modules/toast.js')).showToast('Saved.', 'ok') && true""")
         rest(page)
         facts['short'] = short = _read(page)

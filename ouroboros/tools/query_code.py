@@ -280,7 +280,9 @@ def _query_code(
         return _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ERROR",
             text=f"⚠️ QUERY_CODE_ERROR: WorkDomainUnsettled: {exc}{partial}",
-            meta={"backend_settled": False, "process_not_started": False}))
+            meta={"backend_settled": getattr(observed, "backend_settled", None) is True,
+                  "cli_settled": getattr(observed, "cli_settled", None) is True,
+                  "process_not_started": False, "operation_outcome": "unknown"}))
 
 
 @completed_local_read

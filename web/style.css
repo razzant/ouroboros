@@ -8041,6 +8041,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .storage-decision-label { display:grid; min-width:0; color:var(--text-primary); font-size:var(--type-body); line-height:var(--line-body); font-weight:500; overflow-wrap:anywhere; }
 .storage-decision-label > .storage-meta { margin:0; font-weight:400; }
 .storage-decision-size { color:var(--text-primary); font-size:var(--type-body); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.storage-decision-row > .btn { grid-column:3; }
 @container dashboard (max-width:560px) {
  .storage-cleanup.has-door { display:block; }
  .storage-folders, .storage-cleanup-figures { grid-template-columns:minmax(0,1fr); }
@@ -8907,8 +8908,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
 .skills-category-strip { display: flex; flex-wrap: wrap; gap: 2px var(--space-1); min-width: 0; }
 /* On a phone the filters and the categories are one line that scrolls sideways ([data-scroll-x]: the drawer's swipe
    leaves it to the strip), never a lone chip wrapped onto a second row. As Logs' rail, it runs to the page's edges with
-   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges); under a
-   finger its chips take the touch minimum as their own height, since the strip clips a reach. */
+   the column's inset inside and fades on each side that still hides chips (scroll_fade.js sets the edges). */
 html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -8920,8 +8920,37 @@ html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) {
 }
 html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip)::-webkit-scrollbar { display: none; }
 @media (pointer: coarse) {
-    html[data-layout="stack"] :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
+    /* The scrolling strip clips reach, and the wrapping strip has neighbours above and below (DESIGN "Touch and containment"). */
+    :is(.skills-filter-strip, .skills-category-strip) { --control-h: var(--touch-target-min); }
+    /* A short room can scroll the search and filters together even without keyboard-open. Move some of the existing
+       air inside the scroll box so it does not clip focus rings at ordinary height. */
+    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"] {
+        flex-shrink: 1;
+        min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
+        margin-block: var(--space-1) var(--space-2);
+        padding-block: var(--space-1);
+        overflow: hidden auto;
+    }
+    /* Give the search and the results room for one touch row each. If even those rows don't both fit,
+       the containing view scrolls as needed; the results still keep their own scroller and end gap. */
+    html[data-layout="docked"] .extensions-views:has(> .skills-search-chrome[data-chrome-pane="installed"]:not([hidden])) {
+        overflow-y: auto;
+    }
+    html[data-layout="docked"] .skills-search-chrome[data-chrome-pane="installed"]:not([hidden]) ~ .skills-scroll {
+        min-height: calc(var(--touch-target-min) + 2 * var(--space-1));
+        padding-bottom: 0;
+    }
+    html[data-layout="docked"] #skills-pane-installed { padding-bottom: var(--space-5); }
 }
+/* With the keyboard up, keep Installed's filters on a single sideways strip. Browse's categories already scroll
+   with the results. */
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+}
+html[data-layout="docked"][data-pointer="coarse"] body.keyboard-open .skills-filter-strip::-webkit-scrollbar { display: none; }
 .skills-filter-strip { flex-basis: 100%; }
 html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var(--page-header-padding-x)); }
 .skills-category-strip { margin-bottom: var(--space-3); }
@@ -9181,6 +9210,13 @@ dialog .confirm-dialog.is-simple {
     margin: 0;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
+}
+
+/* A list whose values are long (the paths of files that go, confirm_dialog.js `stacked`): each label stands over its
+   value, which takes the dialog's whole measure at every width. */
+.confirm-dialog-detail-list.is-stacked .confirm-dialog-detail-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
 }
 
 /* Widgets page. Masonry (web/modules/masonry.js) measures and packs the cards

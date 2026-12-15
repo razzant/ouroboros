@@ -61,7 +61,7 @@ def test_crash_after_enqueue_without_receipt_recovers_same_unstarted_claim(q, mo
     held = _capacity_refusal(q, monkeypatch)
     original = occurrence._write_receipt
 
-    def crash(*_args):
+    def crash(*_args, **_kwargs):
         assert [task["id"] for task in q.pending] == [held["task_id"]]
         assert occurrence.record_dispatch_possible(q.pending[0]) is False
         assert occurrence.restore_allowed(q.pending[0]) is False
@@ -209,7 +209,7 @@ if stage == "claim":
         queue.check_scheduled_tasks()
         assert next(iter(_rows(q).values()))["hold"]["reason"] == "workspace_unusable"
     else:
-        def crash(*_a):
+        def crash(*_a, **_kw):
             assert len(workers.PENDING) == 1
             assert occurrence.record_dispatch_possible(workers.PENDING[0]) is False
             assert occurrence.restore_allowed(workers.PENDING[0]) is False

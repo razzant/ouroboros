@@ -297,6 +297,57 @@ def test_response_limits_r3_preserves_main_ceiling_on_soft_order_and_clamps_stri
     assert limit.proven_output_tokens(target, {"quantizations": ["fp8"], "ignore": ["baidu"], "allow_fallbacks": False}) == 131_072
 
 
+@pytest.mark.parametrize(("acked", "routing", "main", "counted"), [
+    (393_216, {"only": ["tenstorrent/fp8"], "allow_fallbacks": False}, 393_211, 393_211),  # sole pinned endpoint
+    (393_216, {"only": ["small/fp8"], "allow_fallbacks": True}, 32_768, 32_768),  # fallback stays inside only
+    # Large has 262,144 total: 229,376 after slack, 228,352 after another 1,024 input tokens.
+    (393_216, {"only": ["small/fp8", "large/fp8"], "allow_fallbacks": False}, 229_376, 228_352),
+    (393_216, {"only": ["small/fp8"], "allow_fallbacks": False}, 32_768, 32_768),  # even below the reserve
+    (393_216, {"order": ["small/fp8"]}, 393_211, 393_211),  # soft order may skip Small
+    (393_216, {}, 393_211, 393_211),
+    (100_000, {"only": ["small/fp8"], "allow_fallbacks": False}, 100_000, 100_000),  # within the ceiling: as it was
+])
+def test_the_owners_route_wide_maximum_meets_a_hard_pin_at_its_highest_endpoint(tmp_path, monkeypatch, acked, routing,
+                                                                                 main, counted):
+    """R3 uses the highest eligible zero-input offer; Main's wire also charges the input. Helpers keep the owner cap."""
+    from ouroboros.capability_evidence import utc_now_iso
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.llm_attempt import recipient_scope
+    from ouroboros.llm_helper_window import wire_reply_ceiling
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+    from ouroboros.response_limits import ResponseLimit
+    from ouroboros.tools.control_route_options import _active_reply_ceiling_check
+
+    cat = {"tenstorrent/fp8": _ep("tenstorrent/fp8", "Tenstorrent", max_completion_tokens=393_211, context_length=1_048_576),
+           "small/fp8": _ep("small/fp8", "Small", max_completion_tokens=32_768),
+           "large/fp8": _ep("large/fp8", "Large", max_completion_tokens=262_144)}
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", lambda *a, **kw: cat)
+    at = utc_now_iso()
+    limit = ResponseLimit(acked, "asserted", "owner_ack", at)
+    monkeypatch.setattr("ouroboros.response_limits.resolve_response_limit", lambda *a, **kw: limit)
+    target = {"provider": "openrouter", "model": "deepseek/deepseek-v4", "api_key": "fixture"}
+    scope = recipient_scope(target)
+    reserve = MAIN_REPLY_RESERVE_TOKENS
+    total = WindowLimit(1_048_576, "total", "provider_metadata", at)
+    context = PhysicalAttemptContext("owner_max", "max", "fresh_route_usage", scope, "exec:round:1", None,
+        total.tokens, False, False, measurement_density=1.0, window_observation_fp=scope,
+        window_record=WindowRecord(scope, total=total, reserve=reserve))
+
+    assert wire_reply_ceiling(524_288, limit, target, routing, context) == main
+    assert wire_reply_ceiling(524_288, limit, target, routing, context, input_counts=lambda: (1_024, 1_024)) == counted
+    assert wire_reply_ceiling(reserve, limit, target, routing, context) == min(main, reserve)
+    assert wire_reply_ceiling(524_288, limit, target, routing, None) == acked  # a helper's ceiling is unchanged
+    lowered = _active_reply_ceiling_check("openrouter::deepseek/deepseek-v4", target, baseline_routing={},
+                                          proposed_routing=routing, drive_root=tmp_path, is_main_focus=True)
+    baseline = min(acked, 393_211)
+    if main == baseline:
+        assert lowered is None
+    else:
+        assert lowered.partition(":")[0] == "would_lower_reply_ceiling"
+        assert f"from {baseline:,} to {main:,} tokens" in lowered
+
+
 def test_control_plane_switch_model_and_schedule_subagent_route_options(tmp_path, monkeypatch):
     from ouroboros import route_choice
     from ouroboros.llm_routing import openrouter_chat_routing
@@ -378,6 +429,115 @@ def test_control_plane_switch_model_and_schedule_subagent_route_options(tmp_path
         {"ignore": ["baidu"]}, route_spec={"kind": "agent_session", "target_id": "codex"}, ctx=ctx,
     )
     assert "no_serving_choice_on_lane" in err
+
+
+@pytest.fixture
+def raised_switch(tmp_path, monkeypatch):
+    from ouroboros.capability_evidence import utc_now_iso
+    from ouroboros.response_limits import ResponseLimit
+
+    model = "openrouter::vendor/long-chat"
+    catalog = {}
+
+    def cached(_model, *, allow_live_fetch):
+        assert not allow_live_fetch
+        return catalog, "cached"
+
+    def extra_read(*_a, **_kw):
+        pytest.fail("switch_model must reuse its endpoint catalog")
+
+    monkeypatch.setattr("ouroboros.pricing.read_openrouter_endpoint_catalog", cached)
+    monkeypatch.setattr("ouroboros.pricing._read_endpoint_catalog", extra_read)
+    monkeypatch.setattr("ouroboros.response_limits.resolve_response_limit",
+                        lambda *a, **kw: ResponseLimit(393_216, "asserted", "owner_ack", utc_now_iso()))
+    monkeypatch.setattr("ouroboros.llm_routing.resolve_target", lambda m: {
+        "provider": "openrouter", "model": m.split("::")[-1], "base_url": "https://openrouter.ai/api/v1",
+        "provider_routing": {"require_parameters": True},
+    })
+    monkeypatch.setattr("ouroboros.llm.LLMClient.available_models", lambda self: [model])
+    monkeypatch.setattr("ouroboros.tools.control_models.cyber_pro", lambda ctx: False)
+    ctx = SimpleNamespace(drive_root=tmp_path, task_id="long-chat", active_model=model, active_use_local=False,
+                          active_model_override=None, active_role_override=None, task_metadata={"type": "chat"},
+                          primary_route={"model": model, "use_local": False, "role": "main"})
+    return ctx, catalog
+
+
+@pytest.mark.parametrize(("supports_reasoning", "lowered"), [(False, False), (True, True), (None, True)],
+                         ids=["excluded-by-chat-fields", "real-loss", "unknown-kept"])
+def test_switch_reply_proof_uses_ordinary_chat_parameters(raised_switch, supports_reasoning, lowered):
+    from ouroboros.serving_preferences import work_route_state
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, catalog = raised_switch
+    for tag, limit in (("smaller", 131_072), ("larger", 393_216)):
+        catalog[tag] = _ep(tag, tag, max_completion_tokens=limit, context_length=1_048_576)
+    catalog["smaller"].source["supported_parameters"] = ["max_tokens", "reasoning"]
+    if supports_reasoning is not None:
+        catalog["larger"].source["supported_parameters"] = ["max_tokens"] + (["reasoning"] if supports_reasoning else [])
+
+    options = {"only": ["smaller"]}
+    result = _switch_model(ctx, route_options=options)
+    choice = work_route_state(ctx).choice(ctx.active_model)
+    if lowered:
+        assert "would_lower_reply_ceiling" in result and "393,216" in result and "131,072" in result
+        assert choice is None
+    else:
+        assert result.startswith("OK (route_options):") and choice.options == options
+
+
+@pytest.mark.parametrize("only,lowered", [("wider", False), ("narrower", True)], ids=["no-false-loss", "real-loss"])
+def test_switch_reply_proof_uses_zero_input_reply_room(raised_switch, only, lowered):
+    from ouroboros.serving_preferences import work_route_state
+    from ouroboros.tools.control_runtime import _switch_model
+
+    ctx, catalog = raised_switch
+    catalog["narrower"] = _ep("narrower", "Narrower", max_completion_tokens=262_144, context_length=262_144)
+    catalog["wider"] = _ep("wider", "Wider", max_completion_tokens=240_000, context_length=1_048_576)
+    options = {"only": [only]}
+    result = _switch_model(ctx, route_options=options)
+    choice = work_route_state(ctx).choice(ctx.active_model)
+    if lowered:
+        assert "would_lower_reply_ceiling" in result and "240,000" in result and "229,376" in result
+        assert choice is None
+    else:
+        assert result.startswith("OK (route_options):") and choice.options == options
+
+
+@pytest.mark.parametrize(("primary", "tier", "lowered", "separate"), [
+    ("return", "standard", False, False), ("wait", "standard", False, False),
+    ("return", "fast", True, False), ("", "standard", True, False), ("return", "standard", False, True),
+], ids=["return-standard", "wait-standard", "return-fast-real-loss", "options-only-acting-fast", "pending-return"])
+def test_switch_reply_proof_uses_the_returned_primary_tier(raised_switch, tmp_path, monkeypatch,
+                                                          primary, tier, lowered, separate):
+    from ouroboros.serving_preferences import work_route_state
+    from ouroboros.tools.control_runtime import _switch_model
+    from tests._shared import saved_settings
+
+    ctx, catalog = raised_switch
+    model = ctx.primary_route["model"]
+    ctx.active_model = "openrouter::vendor/fallback"
+    ctx.context_fit_plan = SimpleNamespace(model_role="fallback:0")
+    saved_settings(monkeypatch, tmp_path, OUROBOROS_MODEL=model, OUROBOROS_MODEL_FALLBACKS=ctx.active_model,
+                   OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": tier, "fallback": ["fast"]})
+    for tag, limit in (("standard", 131_072), ("fast", 262_144)):
+        catalog[tag] = _ep(tag, tag, max_completion_tokens=limit, context_length=1_048_576)
+        catalog[tag].source["processing"] = tag
+
+    options = {"only": ["standard"]}
+    if separate:  # A previous tool in this batch changed the next route, not the still-current context fit.
+        assert _switch_model(ctx, primary=primary).startswith("OK: switching to primary route")
+        assert ctx.context_fit_plan.model_role == "fallback:0"
+    result = _switch_model(ctx, primary="" if separate else primary, route_options=options)
+    choice = work_route_state(ctx).choice(model if primary else ctx.active_model)
+    if lowered:
+        assert "would_lower_reply_ceiling" in result and "262,144" in result and "131,072" in result
+        assert choice is None and ctx.active_model_override is None and ctx.active_role_override is None
+    else:
+        prefix = "OK (route_options):" if separate else "OK: switching to primary route"
+        assert result.startswith(prefix) and choice.options == options
+        assert (ctx.active_model_override, ctx.active_role_override, ctx.route_wait_on_primary) == (
+            model, "main", primary == "wait",
+        )
 
 
 def test_awareness_prefix_tariff_errors_usage_index_cost_period_and_consciousness_fork5a(tmp_path, monkeypatch):

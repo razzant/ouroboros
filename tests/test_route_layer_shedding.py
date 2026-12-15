@@ -417,11 +417,13 @@ def test_signature_repair_runs_before_shedding_and_dropped_work_attributes_stand
     # 1. Stale reasoning-signature 400 repairs signature FIRST without shedding or blaming standing!
     target = _openrouter_target(route_key, "api:openrouter@or-anth#rev1")
     routing = llm_routing.openrouter_chat_routing(target, [], drive_root=isolated_root)
-    monkeypatch.setattr(
-        client, "_openrouter_signature_retry_kwargs",
-        lambda t, cand, err: ({**cand, "_sig_stripped": True} if not cand.get("_sig_stripped") else None),
-    )
     seen_calls = []
+
+    def repair_signature(_target, candidate, _error, sent):
+        assert sent == seen_calls[-1]
+        return {**candidate, "_sig_stripped": True} if not candidate.get("_sig_stripped") else None
+
+    monkeypatch.setattr(client, "_openrouter_signature_retry_kwargs", repair_signature)
 
     def create_sig(**kwargs):
         seen_calls.append(kwargs)

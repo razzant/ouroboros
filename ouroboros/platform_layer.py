@@ -722,10 +722,10 @@ def _win32_unlock(fd: int) -> None:
 
 # Process management.
 
-def request_process_tree_kill(proc, *, job_handle=None) -> dict:
+def request_process_tree_kill(proc, *, job_handle=None, exit_code: int = 1) -> dict:
     """Issue native termination now; never wait, scan descendants or touch disk. Accept a live owner Popen or
-    a previously custody-validated OS target; the receipt proves a request only. A Job/group (a tracked Windows
-    child's own Job too) covers its members; escaped descendants and a process-only Windows request need settlement."""
+    custody-validated target. Windows uses ``exit_code`` for the Job or held root HANDLE; the receipt proves
+    only a request to the named scope, not its exit."""
     pinned = isinstance(proc, dict)
     pid = int(proc["pid"] if pinned else proc.pid)
     result = {"pid": pid, "requested": False, "scope": "process"}
@@ -740,12 +740,12 @@ def request_process_tree_kill(proc, *, job_handle=None) -> dict:
             if (job_handle := job_handle if pinned or job_handle is not None
                     else vars(proc).get("_ouroboros_job")) is not None:  # a tracked child's own Job
                 result["scope"] = "job"
-                if not (problem := terminate_job(job_handle)):
+                if not (problem := terminate_job(job_handle, exit_code)):
                     return {**result, "requested": True}
                 result.update(scope="process", error=problem)  # still request the known root
             import _winapi
             handle = proc["handle"] if pinned else getattr(proc, "_handle", None)
-            _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, 1)
+            _winapi.TerminateProcess(handle if handle is not None else proc._popen._handle, exit_code)
         elif pinned:
             if IS_MACOS:
                 proc["handle"].close()
@@ -768,15 +768,14 @@ def request_process_tree_kill(proc, *, job_handle=None) -> dict:
 
 def kill_process_tree(proc: subprocess.Popen, *, exclude_pids: "set[int] | None" = None) -> None:
     """Capture then kill; retain caller-selected branches (selective PIDs on Windows)."""
-    if "_ouroboros_group_held" in vars(proc):
-        if not exclude_pids:
-            retained_child_group(proc, kill=True)
-        return  # an absent/unknown witness never falls back to a numeric PID/group
-    job = vars(proc).get("_ouroboros_job") if IS_WINDOWS and not exclude_pids else None
-    if not exclude_pids and IS_WINDOWS and (job is not None or vars(proc).get("_ouroboros_containment_attempted")):
+    held = vars(proc)
+    if "_ouroboros_group_held" in held:
+        if not exclude_pids and proc.pid > 0:
+            retained_child_group(proc, kill=True)  # an absent/unknown witness never falls back to a numeric PID/group
+    elif IS_WINDOWS and not exclude_pids and (held.get("_ouroboros_job") is not None
+                                             or held.get("_ouroboros_containment_attempted")):
         request_process_tree_kill(proc)  # Job failure falls back only to the owned process HANDLE
-        return
-    if job is None or terminate_job(job):  # a tracked child's own Job ends its tree whatever the parent chain
+    else:
         kill_pid_tree(proc.pid, exclude_pids=exclude_pids, include_process_group=True)
 
 
@@ -825,12 +824,10 @@ def process_group_is_alive(pgid: int) -> bool:
     try:
         os.killpg(int(pgid), 0)
         return True
-    except PermissionError:
-        return True
     except (ProcessLookupError, ValueError):
         return False
     except OSError:
-        return True  # a failed group read is not a measured empty group
+        return True  # denial or another read failure does not prove the group empty
 
 
 def current_process_group_id() -> int:
@@ -921,18 +918,21 @@ def process_command(pid: int) -> str:
 
 
 def force_kill_pid(pid: int) -> None:
-    """Force-kill a single process by PID."""
+    """Force-kill a single process by positive PID; ignore nonpositive targets."""
+    if pid <= 0:
+        return
     if IS_WINDOWS:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=10)
     else:
-        with contextlib.suppress(OSError):
-            os.kill(pid, getattr(signal, "SIGKILL", 9))  # spelled portably: a test may drive this branch on Windows
+        signal_pid(pid, getattr(signal, "SIGKILL", 9))  # spelled portably: a test may drive this branch on Windows
 
 
 def kill_pid_tree(pid: int, exclude_pids: "set[int] | None" = None, *,
                   include_process_group: bool = False) -> None:
-    """Caller selects retained subtrees; PID callers kill selectively, Popen also uses unspared groups."""
+    """Ignore nonpositive roots; PID callers kill selectively, Popen also uses unspared groups."""
+    if pid <= 0:
+        return
     if IS_WINDOWS and not exclude_pids:
         with contextlib.suppress(Exception):
             _hidden_run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=10)

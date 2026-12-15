@@ -160,6 +160,7 @@ SCENARIOS = {
     # The first «Multibrain» step on the two-install stand (two_isolated_servers).
     "S45": ("two installations of one owner: introduction at both owner doors, a letter refused until the six digits are confirmed on each side, A's delegate_to_ouroboros letter becomes one link-key-authored root on B under its ceiling, B's ask_sender question wakes A asleep in delegate_wait and delegate_answer's answer wakes the same root, B's result returns into A's work; B never starts work on A, B's pause refuses A's next letter before any work and B's revocation makes A's key link_unknown", LANE_MOCK),
     "S46": ("two installations of one owner exchange standalone messages: B, which may not start work on A, writes A a note; with A's consciousness Off the note is saved in the link's room as heard, with no model call and no task there; with it On the next note starts one focus turn whose reply returns to B once, never as the owner's words, and each sender's room shows its words delivered only from the receiver's typed answer", LANE_MOCK),
+    "S47": ("Linux terminal: discover the running installation, join the caller's Project, steer a held turn and render its progress, detach before the answer, then reopen saved history and recall the answer in a new turn", LANE_MOCK),
 }
 
 MOCK_SLUG = "openai-compatible::mock-model"

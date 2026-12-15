@@ -117,6 +117,51 @@ def test_a_malformed_line_stays_one_unreadable_event_the_cursor_passes():
     assert delegate_activity._event_item(1, None)["label"] == "unreadable event line"
 
 
+@pytest.mark.parametrize("restart", [False, True], ids=["same-process", "new-process"])
+@pytest.mark.parametrize("opaque", ["malformed", "foreign-run"])
+def test_a_refused_publish_replays_good_events_and_the_exact_unreadable_sse_id(tmp_path, monkeypatch, restart, opaque):
+    from ouroboros import artifacts
+    from ouroboros.delegate_custody import custody_root
+    from supervisor.event_observation import activity_spans
+    from tests.test_delegated_activity import _body, _server_bus, _worker
+
+    before, after = _harness(2, "message", text="before"), _harness(7, "message", text="after")
+    if opaque == "foreign-run":
+        value = {**_harness(4, "message", text="not this run's speech"), "run_id": "run-other"}
+        data = f"data: {_line(value)}\n\n"
+    else:
+        value = None
+        forged = _line(_harness(5, "message", text="not a separate event"))
+        data = f"data: {{broken\ndata: {forged}\n\n"
+    wire = _wire([before], end=False) + "id: 4\nevent: harness.event\n" + data + _wire([after])
+    read = _read(wire, size=3)
+    assert [(event.seq, event.value) for event in read.events] == [(2, before), (4, value), (7, after)]
+    bus, body = _server_bus(monkeypatch), _body(tmp_path)
+    def refuse(_event):
+        raise BrokenPipeError("progress was not published")
+
+    with monkeypatch.context() as m:
+        m.setattr(bus, "put", refuse)
+        assert delegate_progress.emit_stream(body, "run-1", read, after_seq=0) is False
+    assert bus.qsize() == 0
+    if restart:
+        delegate_activity.reset_process_memo()
+
+    worker = _worker(tmp_path, bus, monkeypatch)
+    delegate_progress.emit_retained(worker, "run-1")
+    records = [entry[0]["progress_meta"]["delegated_activity"] for entry in bus.drain(10)]
+    assert [activity_spans(record) for record in records] == [[(2, 2)], [(4, 4)], [(7, 7)]]
+    assert [part["text"] for record in records for part in record["parts"]] == ["before", "after"]
+    assert [part["actor"] for record in records for part in record["parts"]] == ["claude/a01", "claude/a01"]
+    assert records[1]["gaps"] == [{"after_seq": 2, "through_seq": 3, "reason": "not_served"},
+                                  {"after_seq": 3, "through_seq": 4, "reason": "unreadable"}]
+    assert records[2]["gaps"] == [{"after_seq": 4, "through_seq": 6, "reason": "not_served"}]
+    assert [artifacts.read_actor_source_bytes(custody_root(worker), "child", record["source"]["ref"])
+            for record in records] == [(event.data + "\n").encode() for event in read.events]
+    delegate_progress.emit_retained(worker, "run-1")
+    assert bus.qsize() == 0
+
+
 @pytest.mark.parametrize(("tail", "closed", "size", "text"), [
     pytest.param("", False, 1, _forged("\u2028"), id='-False-1-before\u2028event: end\u2028\u2028id: 999\u2028data: {"seq": 999}\u2028: note\u2028after 🙂'),
     ("\n", False, None, "plain words 🙂"),

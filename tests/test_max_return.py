@@ -1436,6 +1436,25 @@ def test_preparation_counts_the_request_as_this_conversation_sends_it():
     assert "known window" in _room_short(measured(1, 1, None), WORK)
 
 
+
+@pytest.mark.parametrize(("estimated", "raised", "short"), [
+    (600_000, 262_144, False),  # the owner's larger reply is held where the send holds it: Max keeps its work's room
+    (600_000, 131_072, False),  # the ceiling's own reply, as before
+    (800_000, 262_144, True),  # what even the ceiling's reply does not leave stays short
+])
+def test_an_owners_larger_reply_never_costs_a_max_its_works_room(estimated, raised, short):
+    """#4392: a 1,048,576 total, 600,000 of input and the work's 262,144 leave a raised 262,144 too little room, so the
+    reply of a Max I ask back is held where that room ends (``context_budget.max_return_reply``) and Max is taken."""
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.loop_routes import _room_short
+
+    total = WindowLimit(1_048_576, "total", "provider_metadata", "2026-12-15T00:00:00+00:00")
+    record = WindowRecord("route-a", total=total, reserve=cb.MAIN_REPLY_RESERVE_TOKENS)
+    measured = SimpleNamespace(measurement=SimpleNamespace(
+        window_record=record, response_reserve_tokens=cb.MAIN_REPLY_RESERVE_TOKENS, raised_reply_tokens=raised,
+        estimated_input_tokens=estimated))
+    assert bool(_room_short(measured, 262_144)) is short
+
 def test_the_send_seam_counts_the_request_as_it_goes_and_no_size_refused_before_bounds_it(monkeypatch):
     """The send seam of a Max this call prepared admits its final candidate by that candidate alone, with the work's
     room beside the whole reply reserve (``llm_attempt.main_context_fit_refusal`` at the start line). A size this route

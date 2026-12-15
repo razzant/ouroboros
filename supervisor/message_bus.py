@@ -20,13 +20,14 @@ from ouroboros import dialogue_store
 from ouroboros.dialogue_provenance import declared_author
 from ouroboros.store import StoreError, acquisition_budget
 from ouroboros._usage_wait import ACQUISITION_SLICE_SEC
+from supervisor.event_observation import direct_activity_follows_placement
 from supervisor.state import load_state
 from supervisor.message_origin import message_origin, stamp_message_origin
 from supervisor.message_ingress import (  # noqa: F401 - the named ingress's public names stay importable here
     _INGRESS_LOCK, accept_chat, accept_local_message, accepted_chat_message, log_chat, record_inbound_message,
     recover_pending_dispatches)
 from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
-from ouroboros.projects_registry import RoomResolver, stamp_project_thread
+from ouroboros.projects_registry import RoomResolver, project_chat_for_task, stamp_project_thread
 from ouroboros.tools.core import (
     LinkActionsValidationError,
     QuizValidationError,
@@ -456,6 +457,12 @@ class LocalChatBridge:
         message_ts = ts or utc_now_iso()
         transport = {} if local_only else self.chat_transport(chat_id)
         meta = dict(progress_meta or {})
+        if is_progress and meta.get("delegated_activity") and not local_only and not is_a2a_chat_id(chat_id):
+            from ouroboros.chat_references import delegated_activity_transport
+
+            routed = delegated_activity_transport(
+                DATA_DIR, str(task_id or ""), transport, meta, role=role, system_type=system_type)
+            local_only, transport = routed is None, routed or {}
         if local_only:
             meta.pop("transport", None)
         msg = {
@@ -1313,7 +1320,9 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         from ouroboros.chat_references import (
             answer_reference, live_transport, program_turn, projection_fields, visible_source_reply)
         route_known = bool(task_id and DATA_DIR)
-        if task_id and DATA_DIR and system_type not in ROOM_FIXED_ROW_TYPES and meta.get("_is_direct_chat") is not True:
+        direct = meta.get("_is_direct_chat") is True
+        follows_placement = direct_activity_follows_placement(chat_id, meta, is_progress)
+        if route_known and system_type not in ROOM_FIXED_ROW_TYPES and (not direct or follows_placement):
             # The one room rule (A4) at the one send seam: a task-addressed host row
             # lands in its task's Project room on the durable row, the WebSocket frame
             # and every transport alike, whichever producer addressed it. A child row
@@ -1326,9 +1335,13 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
 
             try:
                 with acquisition_budget(ACQUISITION_SLICE_SEC):  # bounded: a busy store never holds a send its full wait
-                    rooms = RoomResolver(DATA_DIR, current=True)
-                    chat_id = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id")) or chat_id
-                    lineage = {} if meta.get("parent_task_id") else rooms.lineage(task_id)
+                    if follows_placement:  # direct is the carrier, not the room after a move; no lineage walk
+                        chat_id = project_chat_for_task(DATA_DIR, task_id, strict=True) or chat_id
+                        lineage = {}
+                    else:
+                        rooms = RoomResolver(DATA_DIR, current=True)
+                        chat_id = rooms(task_id, meta.get("parent_task_id"), meta.get("root_task_id")) or chat_id
+                        lineage = {} if meta.get("parent_task_id") else rooms.lineage(task_id)
                 for key in ("parent_task_id", "root_task_id", "delegation_role"):
                     if lineage.get(key) and not meta.get(key):
                         meta[key] = lineage[key]
@@ -1340,6 +1353,8 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 log.debug("progress frame of %s withheld: its room cannot be read now", task_id, exc_info=True)
                 return {"chat_id": 0, "withheld": "task_room_unreadable"}
             except Exception:
+                if is_progress and meta.get("delegated_activity"):
+                    return {"chat_id": 0, "withheld": "task_room_unreadable"}
                 route_known = False
                 log.debug("room rule failed for %s; the producer's address stands", task_id, exc_info=True)
 
@@ -1348,7 +1363,6 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             answer_reference(DATA_DIR, meta, task_id, is_progress=is_progress, chat_id=chat_id, display_row=display)
             if system_type == "project_completion_summary" and meta.get("reply_to"):
                 meta["reply_to"] = visible_source_reply(DATA_DIR, None, chat_id, reply=meta["reply_to"], display_row=display)
-        progress_meta = meta
         if is_progress and DATA_DIR:
             progress_record = {
                 "ts": msg_ts,
@@ -1362,7 +1376,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 "role": str(role or "") or "assistant",
                 "system_type": str(system_type or ""),
             }
-            progress_record.update({k: v for k, v in (progress_meta or {}).items() if k != "convertible_to_project"})
+            progress_record.update({k: v for k, v in meta.items() if k != "convertible_to_project"})
             writer = dialogue_store.append if require_write else dialogue_store.append_quietly
             if writer(DATA_DIR, "progress", progress_record, idempotent=require_write) is not None:
                 from ouroboros.task_activity_facts import record_narration
@@ -1374,7 +1388,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             portal = chat_id == 1 and system_type in ("project_started", "project_handoff") and bool(
                 task_id and meta.get("project_id"))
             feed = (_text.strip() not in ("", "\u200b") and not portal
-                    and not is_conversation_card_content(progress_meta, system_type))  # a Stop's receipt counts
+                    and not is_conversation_card_content(meta, system_type))  # a Stop's receipt counts
             stored = log_chat(
                 # S3 (Q4): a typed SYSTEM row persists as direction="system", the
                 # role history replay already maps to a system rendering — so the
@@ -1388,7 +1402,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 source=str(meta.get("source") or ""),
                 task_id=task_id, reply_attempt=reply_attempt, task_attempt=answer_attempt,
                 record_type=system_type,
-                message_meta={k: v for k, v in progress_meta.items() if k != "convertible_to_project"} if progress_meta else progress_meta,
+                message_meta={k: v for k, v in meta.items() if k != "convertible_to_project"} if meta else meta,
                 require_write=require_write,
                 ensure_record_boundary=ensure_record_boundary,
                 feed=feed,
@@ -1406,22 +1420,21 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         if meta.get("project_id") and meta.get("convertible_to_project"): meta["convertible_to_project"] = False
         if _text.strip() in ("", "\u200b"):
             return {"chat_id": chat_id}
-        local_only = local_only or not meta.get("reply_to_relay") and program_turn(
-            DATA_DIR, task_id, live_only=is_progress and role == "system",
-            root_task_id=meta.get("root_task_id") if meta.get("delegation_role") == "subagent" else "")
-        if not local_only and "transport" not in meta and (carried := live_transport(
-                DATA_DIR, meta, lambda: get_bridge().chat_transport(chat_id), task_id,
-                role=role, system_type=system_type, is_progress=is_progress)):
-            meta["transport"] = carried  # live only, after the rows are written: a room's binding stays its own
-        # Budget footers belong in dashboard/status flows, not every chat reply.
-        full = _text
+        if not local_only and not (is_progress and meta.get("delegated_activity")):
+            local_only = not meta.get("reply_to_relay") and program_turn(
+                DATA_DIR, task_id, live_only=is_progress and role == "system",
+                root_task_id=meta.get("root_task_id") if meta.get("delegation_role") == "subagent" else "")
+            if not local_only and "transport" not in meta and (carried := live_transport(
+                    DATA_DIR, meta, lambda: get_bridge().chat_transport(chat_id), task_id,
+                    role=role, system_type=system_type, is_progress=is_progress)):
+                meta["transport"] = carried  # live only, after the rows are written: a room's binding stays its own
         if meta.get("notice"):  # its line goes to readers only: the rows above were written without it; the send
             from ouroboros.host_notice import view  # alone offers a phrase the translation memory lacks
 
             meta.update(view({**meta, "text": _text, "role": role, "system_type": system_type}, drive_root=DATA_DIR,
                              record_misses=True))
 
-        transport = dict(ts=msg_ts, is_progress=is_progress, task_id=task_id, progress_meta=progress_meta)
+        transport = dict(ts=msg_ts, is_progress=is_progress, task_id=task_id, progress_meta=meta)
         if replay_delivery_id:
             from supervisor.terminal_delivery import record_replay_dispatch
 
@@ -1430,9 +1443,9 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         try:
             local = {**({"local_only": True} if local_only else {}), **({"task_attempt": answer_attempt} if answer_attempt is not None else {})}
             if fmt == "markdown":
-                receipt = _send_markdown(chat_id, full, **transport, role=role, system_type=system_type, **local)
+                receipt = _send_markdown(chat_id, _text, **transport, role=role, system_type=system_type, **local)
             else:
-                receipt = get_bridge().send_message(chat_id, full, **transport, role=role, system_type=system_type, **local)
+                receipt = get_bridge().send_message(chat_id, _text, **transport, role=role, system_type=system_type, **local)
             if meta.get("delivery_id"):
                 ok, err = receipt
                 if not ok:

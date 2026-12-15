@@ -141,6 +141,20 @@ def test_context_mode_template_and_child_env_carry_false_tombstone(tmp_path):
     assert legacy_child_env["OUROBOROS_CONTEXT_MODE_AUTO_LOW"] == "false"
 
 
+def test_rendered_settings_blank_the_template_connection_rows(tmp_path):
+    base = tmp_path / "operator-settings.json"
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    row = {"kind": "openai", "name": "work", "api_key": "FAKE-template-row-key"}
+    base.write_text(json.dumps({"OUROBOROS_CONNECTIONS": [row], "OPENROUTER_API_KEY": "FAKE-template-flat-key"}),
+                    encoding="utf-8")
+    rendered = run_clb.render_run_settings(base, run_dir, solve_model="openai/gpt-5.5", evolution=False,
+                                           total_budget=1.0)
+    assert rendered["OUROBOROS_CONNECTIONS"] == rendered["OPENROUTER_API_KEY"] == ""
+    written = (run_dir / "_run_settings.json").read_text(encoding="utf-8")
+    assert "FAKE-template-row-key" not in written and "FAKE-template-flat-key" not in written
+
+
 def test_help_exits_zero():
     buf = io.StringIO()
     with pytest.raises(SystemExit) as exc, contextlib.redirect_stdout(buf):

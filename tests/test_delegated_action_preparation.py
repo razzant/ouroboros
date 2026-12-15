@@ -11,6 +11,7 @@ paused and failed preparations change nothing, and a pending ledger completes la
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import threading
 
@@ -198,6 +199,38 @@ def test_a_prepared_capture_without_changes_closes_itself_in_one_call(tmp_path, 
         assert out.startswith("OK:") and "no_changes" in out and INSPECT not in out, out
         assert current.run(root, rid).patch_disposed == custody.NO_CHANGES
         assert find_execution_snapshot(handle.snapshot_id) is None and not pathlib.Path(handle.path).exists()
+    finally:
+        custody._CUSTODY.clear()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="literal backslash is a POSIX filename")
+def test_apply_shows_a_fresh_recovery_only_file_before_releasing_the_copy(tmp_path, monkeypatch):
+    from ouroboros.subagent_worktrees import _update_record, find_execution_snapshot
+    from ouroboros.workspace_patch_rules import unapplied_file_rows
+
+    target, ctx, root, rid, handle = _finished_unsettled(tmp_path, monkeypatch, state="cancelled", edit=False)
+    name, contents = r"a\b", b"separately kept\x00"
+    copy = pathlib.Path(handle.path)
+    # This is the older file-output capture, not the modern Git B..C patch.
+    _update_record(copy, lambda row: {**row, "file_baseline": {}}, op="test")
+    (copy / name).write_bytes(contents)
+    try:
+        shown = _shown(_integrate_delegated_patch(ctx, rid, "apply", "first look"))
+        assert shown["status"] == "ready_no_changes" and shown["has_unapplied_file_outputs"]
+        assert not shown.get("head_moved") and not shown["patch_artifact"] and shown["manifest_read"]
+        manifest = pathlib.Path(shown["manifest_artifact"])
+        saved = json.loads(manifest.read_text(encoding="utf-8"))
+        assert not saved.get("result_commit") and not saved["file_output_changes"]
+        [row] = unapplied_file_rows(saved)
+        retained = manifest.parent / row["unapplied_postimage"]["name"]
+        assert row["path"] == name and retained.read_bytes() == contents
+        assert not current.run(root, rid).patch_disposed and not _rows(root, custody.PATCH_APPLY_STARTED, rid)
+        assert find_execution_snapshot(handle.snapshot_id) and (copy / name).read_bytes() == contents
+
+        decided = _integrate_delegated_patch(ctx, rid, "apply", "inspected the recovery file")
+        assert decided.startswith("OK:") and retained.name in decided and INSPECT not in decided
+        assert current.run(root, rid).patch_disposed == "applied" and retained.read_bytes() == contents
+        assert not (target / name).exists() and not (target / "a").exists()
     finally:
         custody._CUSTODY.clear()
 

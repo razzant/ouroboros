@@ -207,7 +207,7 @@ def test_a_work_domain_deadline_without_a_confirmed_end_reaches_query_code_with_
         assert observed.stdout == b"PARTIAL SOURCE" and observed.stderr == b"PARTIAL DIAGNOSTIC"
         assert isinstance(raised[0].__cause__, subprocess.TimeoutExpired)
         answer = result.text
-        assert "timed out without the container confirming" in answer, answer
+        assert "container process group" in answer and "unconfirmed" in answer, answer
         assert "exit_code=unknown" in answer and "PARTIAL SOURCE" in answer and "PARTIAL DIAGNOSTIC" in answer, answer
         assert result.status == "error" and result.meta.get("backend_settled") is False, result
         # The registry's invocation drive owns these records, not fake_docker's standalone data root.
@@ -400,10 +400,14 @@ def test_an_unconfirmed_work_domain_end_reaches_its_consumer_and_keeps_its_recor
     with pytest.raises(work_domain.WorkDomainUnsettled) as wrote:
         work_domain.write_text(repo / "b.txt", "two\n")
     assert (repo / "b.txt").read_text() == "two\n" and wrote.value.process_not_started is False
+    before_git = set(docker.records())
     with pytest.raises(work_domain.WorkDomainUnsettled) as ran:
-        work_domain.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True, text=True)
-    assert "b.txt" in ran.value.result.stdout
-    assert docker.records()  # kept for Panic and shutdown to settle
+        work_domain.run(["git", "status", "--porcelain"], cwd=str(repo), capture_output=True,
+                        text=True, encoding="utf-16-le", errors="strict")
+    observed = ran.value.result
+    assert ran.value.process_not_started is False and observed.backend_settled is False
+    assert observed.stdout == b"?? b.txt\n"  # odd byte count: strict UTF-16LE decoding would raise
+    assert set(docker.records()) > before_git  # the Git launch remains recorded too
 
 
 def test_a_foreground_command_keeps_custody_of_its_group_until_every_member_ended(env, monkeypatch):

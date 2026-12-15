@@ -346,6 +346,7 @@ def _openrouter_catalog_view(
 ) -> Dict[str, Any]:
     """Advertised OpenRouter endpoint facts + conditional cold/warm cost arithmetic (never a host rank)."""
     from ouroboros.openrouter_routing import admitted_endpoints, catalog_quantization_summary
+    from ouroboros.openrouter_serving_fit import ORDINARY_CHAT_PARAMETERS
     from ouroboros.pricing import PartialEndpointCatalog, pricing_at_prompt, read_openrouter_endpoint_catalog
 
     catalog, observed_at = read_openrouter_endpoint_catalog(
@@ -354,11 +355,8 @@ def _openrouter_catalog_view(
     partial = isinstance(catalog, PartialEndpointCatalog)
     rows = catalog.rows if partial else (catalog if isinstance(catalog, Mapping) else {})
     duplicates = list(catalog.duplicates) if partial else []
-    # Every OpenRouter Chat send carries its reasoning object and a reply bound (``llm_openai_compatible``); a send's
-    # own tools, format, temperature, input and reply size are unknown here, so ``admitted_now`` is a projection.
-    sent = frozenset({"reasoning", "max_tokens"})
     admitted = admitted_endpoints(catalog, effective_routing, processing_mode=processing_mode, model=route_model,
-                                  parameters=sent) if not partial and rows else None
+                                  parameters=ORDINARY_CHAT_PARAMETERS) if not partial and rows else None
     admitted_tags = set(admitted.keys()) if isinstance(admitted, Mapping) else None
 
     endpoints_out: List[Dict[str, Any]] = []
@@ -427,7 +425,7 @@ def _openrouter_catalog_view(
             "note": "Deterministic catalog arithmetic only (advertised rates != observed billing).",
         },
         "admission_assumptions": {
-            "sent_fields": sorted(sent),
+            "sent_fields": sorted(ORDINARY_CHAT_PARAMETERS),
             "note": ("admitted_now projects a send carrying only these fields: a real send's tools, response format, "
                      "temperature, input and reply size can narrow its pool, and a mind layer may yield for that "
                      "send, so no endpoint here is promised admission."),

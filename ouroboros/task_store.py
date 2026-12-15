@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import store, store_task_cards
@@ -112,16 +113,23 @@ def signature(root: Any, task_id: str, *, txn: Optional[Txn] = None) -> Optional
         return signature(root, task_id, txn=txn)
 
 
-def signatures(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[int, Any]]:
+def signatures(root: Any, task_ids: Iterable[str], *, tree_ids: Iterable[str] = (),
+               txn: Optional[Txn] = None) -> Dict[str, Tuple[int, Any]]:
     """Each stored task's ``signature`` in ONE read, typed columns only: what a memo over many rows compares.
-    An id the store does not hold is absent."""
+    An id the store does not hold is absent. For a tree proof include new indexed
+    root or parent edges to the known closure; the first new edge suffices."""
     ids = sorted({str(task_id) for task_id in task_ids if str(task_id or "").strip()})
     if not ids:
         return {}
-    with open_store(root, write=False) as txn:
-        captured = capture(txn.conn, "SELECT task_id, write_seq, updated_at FROM tasks WHERE task_id IN "
-                           "(SELECT value FROM json_each(?))", (json.dumps(ids),),
-                           ("task_id", "write_seq", "updated_at"))
+    trees, args = sorted(set(tree_ids)), (json.dumps(ids),)
+    select = "SELECT task_id, write_seq, updated_at FROM tasks WHERE "
+    sql = select + "task_id IN (SELECT value FROM json_each(?))"
+    if trees:
+        sql += (" UNION " + select + "root_task_id IN (SELECT value FROM json_each(?))"
+                " UNION " + select + "parent_task_id IN (SELECT value FROM json_each(?))")
+        args += (json.dumps(trees), args[0])
+    with open_store(root, write=False) if txn is None else nullcontext(txn) as reader:
+        captured = capture(reader.conn, sql, args, ("task_id", "write_seq", "updated_at"))
     return {str(task_id): (seq, updated) for task_id, seq, updated in captured.tuples()}
 
 
@@ -732,6 +740,26 @@ def task_drive_status(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[str
     return {str(task_id): (str(status or ""), str(drive or "")) for task_id, status, drive in captured.tuples()}
 
 
+def process_scope_outcomes(root: Any, task_ids: Iterable[str]) -> tuple[int, list[dict]]:
+    """Addressed scope outcomes and their store revision, without loading answers.
+
+    The canonical store may never adopt this row (e.g. cancellation). Absence is
+    legal; a damaged stored body or outcome is not evidence that the scope ended.
+    """
+    with open_store(root, write=False) as txn:
+        revision = txn.revision()
+        raw = capture(txn.conn,
+                      "SELECT '' || CASE WHEN json_valid(b.body) THEN CASE WHEN json_extract(b.body, '$.task_id')=t.task_id "
+                      "AND json_type(b.body, '$.status')='text' THEN CASE COALESCE(json_type(b.body, '$.process_scope'), 'null') "
+                      "WHEN 'object' THEN json_extract(b.body, '$.process_scope') WHEN 'null' THEN '{}' END "
+                      "END END AS outcome FROM tasks t LEFT JOIN task_bodies b USING (task_id) "
+                      "WHERE t.task_id IN (SELECT value FROM json_each(?))", (json.dumps(sorted(task_ids)),), ("outcome",))
+    rows = [json.loads(text) for (text,) in raw.tuples()]
+    if any(not isinstance(row, dict) for row in rows):
+        raise ValueError("invalid process scope outcome")
+    return revision, rows
+
+
 def collection_flags(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[Optional[bool], Optional[bool]]]:
     """Each stored task's derived ``(review_collection_pending, plan_collection_pending)`` in ONE read, no body
     decoded: what ``obligations.review_collection_pending`` and ``plan_record.collection_pending`` answered for its
@@ -813,6 +841,50 @@ _TREE_SQL = ",".join(f"t.{name}" for name in _TREE_ROW)
 _LINKS = ("parent_task_id", "retry_task_id", "superseded_by")
 
 
+class UnderivedTreeRows(NamedTuple):
+    stamps: dict
+    rows: dict
+    faults: dict
+    roots: dict
+
+
+_UNDERIVED_TREE = "FROM tasks AS t INDEXED BY tasks_underived_root WHERE t.root_task_id IS NULL"
+
+
+def underived_tree_rows(root: Any, known: Optional[UnderivedTreeRows] = None) -> UnderivedTreeRows:
+    """One off-lock legacy lookup per drive pass; refresh only changed source rows for a move.
+
+    The old writers left NULL roots even for live children. Read those bodies once,
+    not once per possible root, and retain only lineage facts and their revisions.
+    """
+    columns = (*_TREE_ROW, "write_seq", "updated_at")
+    with open_store(root, write=False) as txn:
+        records = capture(txn.conn, f"SELECT {_TREE_SQL},t.write_seq,t.updated_at {_UNDERIVED_TREE}", (), columns).rows()
+        stamps = {row["task_id"]: (row["write_seq"], row["updated_at"]) for row in records}
+        if known is not None and stamps == known.stamps:
+            return known
+        changed = [row for row in records if known is None or known.stamps.get(row["task_id"]) != stamps[row["task_id"]]]
+        ids = [row["task_id"] for row in changed]
+        pages = [page for _ids, page in _pages(txn, ids, _BODY_PAGE, ("task_id", "body", "body_hex"))]
+    _, rows, faults = _validated("", {}, _with_bodies(changed, pages))
+    if known is not None:
+        rows.update({tid: known.rows[tid] for tid in stamps.keys() - rows.keys()})
+        faults.update({tid: fault for tid, fault in known.faults.items() if tid in stamps and
+                       stamps[tid] == known.stamps[tid]})
+    roots: dict = {}
+    for tid, row in rows.items():
+        if row["root_task_id"] is not None:
+            roots.setdefault(row["root_task_id"], {})[tid] = row
+    return UnderivedTreeRows(stamps, rows, faults, roots)
+
+
+def underived_tree_unchanged(txn: Txn, known: UnderivedTreeRows) -> bool:
+    """Move barrier: a narrow index read, no legacy bodies or history replay under Q."""
+    rows = txn.conn.execute(f"SELECT t.task_id,t.write_seq,t.updated_at {_UNDERIVED_TREE} LIMIT ?",
+                            (len(known.stamps) + 1,))
+    return {tid: (seq, updated) for tid, seq, updated in rows} == known.stamps
+
+
 def _validated(tree_id: str, selected: Dict[str, dict], captured: list) -> Tuple[dict, dict, dict]:
     """``(members, rows, faults)`` once each CAPTURED body is validated as its own row's object:
     ``rows`` hold the root each captured row may be read with (``None``: unknown)."""
@@ -869,7 +941,8 @@ def _keyed(captured: Captured) -> Dict[str, dict]:
 
 
 def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
-               queue_rows: Iterable[dict] = (), linked: Iterable[str] = ()) -> TreeCensus:
+               queue_rows: Iterable[dict] = (), linked: Iterable[str] = (),
+               underived: Optional[UnderivedTreeRows] = None) -> TreeCensus:
     """Typed membership; a row whose root rests on its own record is validated alone.
 
     The indexed root column selects the tree. An underived (NULL) root, and this tree's
@@ -884,18 +957,23 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
     Descendant selection closes over the indexed parent chain, including bridges present only in
     the queue snapshot; a row reached so is a member by ancestry, and a damaged one stays named
     (linked) beside it. Durable rows win over queue rows. The caller still applies its own
-    depth/ancestry rule to this selected superset.
+    depth/ancestry rule to this selected superset. Drive settlement can supply its pass's
+    ``underived`` selection and rechecks that witness before moving. Damaged rows tied to
+    neither the indexed tree nor its links do not hold an unrelated drive.
     """
     from ouroboros.store_hot_facts import VERSION
 
     tree_id = str(tree_id)
     with open_store(root, write=False) as txn:
         flagged = int(txn.meta("schema_version") or VERSION) >= VERSION  # control_valid exists
-        where = "t.root_task_id IS NULL" + (" OR (t.root_task_id=? AND t.control_valid=0)" if flagged else "")
-        params = (tree_id,) if flagged else ()
+        conditions, params = ([] if underived is not None else ["t.root_task_id IS NULL"]), ()
+        if flagged:
+            conditions.append("(t.root_task_id=? AND t.control_valid=0)")
+            params = (tree_id,)
         # The rows first, then their bodies by pages of ids: every underived body of an install still deriving
         # them, in one aggregate, could pass SQLite's string limit.
-        records = capture(txn.conn, f"SELECT {_TREE_SQL} FROM tasks AS t WHERE {where}", params, _TREE_ROW).rows()
+        where = " OR ".join(conditions)
+        records = capture(txn.conn, f"SELECT {_TREE_SQL} FROM tasks AS t WHERE {where}", params, _TREE_ROW).rows() if where else []
         ids = [record["task_id"] for record in records]
         bodies = [page for _ids, page in _pages(txn, ids, _BODY_PAGE, ("task_id", "body", "body_hex"))]
         selected = capture(txn.conn, f"SELECT {_TREE_SQL} FROM tasks AS t WHERE t.root_task_id=?", (tree_id,),
@@ -903,10 +981,17 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
         handoffs = capture(txn.conn,  # a damaged handoff ties nothing
                            "SELECT task_id FROM task_handoffs WHERE task_id IN (SELECT value FROM json_each(?)) AND "
                            "CASE WHEN json_valid(facts) THEN json_extract(facts, '$.root_task_id') END=?",
-                           (json.dumps(ids), tree_id), ("task_id",))
+                           (json.dumps([*ids, *(underived.faults if underived is not None else ())]), tree_id), ("task_id",))
         if descendants:  # the closure's anchors are these rows: decoded inside this one snapshot
             ties = {*map(str, linked), *(row[0] for row in handoffs.tuples())}
             members, rows, faults = _validated(tree_id, _keyed(selected), _with_bodies(records, bodies))
+            if underived is not None:
+                from collections import ChainMap
+
+                ties.update(faults)  # this statement selected flagged rows by the very root they claimed
+                members = {**underived.roots.get(tree_id, {}), **members}
+                rows = ChainMap(rows, underived.rows)
+                faults = {**underived.faults, **faults}
             queued = {}
             for row in queue_rows:
                 tid = str(row.get("task_id") or row.get("id") or "")
@@ -936,7 +1021,10 @@ def tree_facts(root: Any, tree_id: str, *, descendants: bool = False,
                 new = reached - anchors - members.keys()
                 members.update({tid: row for tid, row in queued.items() if tid in reached and tid not in members})
                 if not new:
-                    return TreeCensus(members, _tied(tree_id, members, rows, faults, ties))
+                    unresolved = _tied(tree_id, members, rows, faults, ties)
+                    if underived is not None:
+                        unresolved = {tid: fact for tid, fact in unresolved.items() if fact["linked"]}
+                    return TreeCensus(members, unresolved)
                 anchors.update(reached)
     ties = {*map(str, linked), *(row[0] for row in handoffs.tuples())}
     members, rows, faults = _validated(tree_id, _keyed(selected), _with_bodies(records, bodies))

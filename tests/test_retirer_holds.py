@@ -122,7 +122,8 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
     server_maintenance._run_drive_custody_pass()
     row = maintenance_jobs.job(data, "drive_settlement")
     assert [(hold["class"], hold["example"]) for hold in row["holds"]] == [("store_busy", "busy"), ("task_result_unreadable", "torn")]
-    assert (data / "task_drives" / "busy").is_dir() and not row["rest"]["direct"], "a busy read leaves the layout no rest"
+    assert (data / "task_drives" / "busy").is_dir()
+    assert row["rest"]["direct"] == {"waiting": ["busy", "torn"]}, "retry both drives without a resting basis"
     busy.clear()  # the contention passed
     server_maintenance._run_drive_custody_pass()
     row = maintenance_jobs.job(data, "drive_settlement")

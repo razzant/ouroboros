@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from ouroboros.context_anchor import (
     ANCHOR_ESTIMATOR_VERSION,
     INPUT_ANCHOR_KEY,
@@ -349,7 +351,7 @@ def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
     # R1: wallet unknown, no superseded rows yet -> all steady zeros/unknowns & clock start/exec gloss shown once.
     r1, s1 = _build_context_facts(ctx, money={}, now=1_700_000_060.0)
     assert r1.startswith("[CONTEXT_FACTS] round 1 (no round limit) | ")
-    assert "reply reservation 65,536" in r1 and " | window " in r1 and "window evidence" not in r1
+    assert "planned reply cap 65,536 | " in r1 and " | window " in r1 and "window evidence" not in r1
     assert "own notes in view 0" in r1 and "own cost unknown" in r1 and "observed tool results 0 (0 errored)" in r1
     assert "shared wallet unknown (not observed)" in r1 and "since start " in r1
     assert "(quota waits and pauses excluded)" in r1 and "no execution limit" in r1
@@ -365,7 +367,7 @@ def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
     r2, s2 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 12.5, "limit_usd": 50.0}},
                                   focus_fact=authored_focus, now=1_700_000_120.0)
     assert r2.startswith("[CONTEXT_FACTS] round 2 | ")
-    assert "reply reservation" not in r2 and "own notes in view" not in r2 and "own cost unknown" not in r2
+    assert "planned reply cap" not in r2 and "own notes in view" not in r2 and "own cost unknown" not in r2
     assert "observed tool results" not in r2 and "no execution limit" not in r2 and "since start " not in r2
     assert "window evidence: largest accepted input 118,000" in r2
     assert "superseded host rows 1 ~" in r2 and "(leave at a rebuild that starts before them)" in r2
@@ -396,7 +398,8 @@ def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
     # Reset via sleep notice restores full baseline & glosses.
     ctx.messages = [{"role": "user", "content": "[SYSTEM NOTICE]\nYou slept for a while."}]
     again, _ = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0}}, now=1_700_000_300.0)
-    assert "reply reservation 65,536" in again and " | window " in again and "(quota waits and pauses excluded)" in again
+    assert "planned reply cap 65,536 | " in again and " | window " in again
+    assert "(quota waits and pauses excluded)" in again
     assert "(unreserved; shared with other tasks)" in again
 
     # Legacy header without structured metadata: window evidence never overwrites window.
@@ -405,6 +408,36 @@ def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
     carried_legacy, _, _ = facts_delta_baseline([legacy])
     assert carried_legacy["window"] == "window 1,000,000"
     assert carried_legacy["window_evidence"] == "largest accepted input 900,000"
+
+
+@pytest.mark.parametrize("reply_fact", [
+    "reply reservation 65,536",
+    "reply reservation 65,536 (reply floor 8,192)",
+    "reply reservation 524,288 (planned maximum; fit reserve 65,536)",
+    "planned reply cap 65,536",
+    "planned reply cap 524,288 (fit reserve 65,536)",
+])
+def test_unstructured_reply_facts_stay_separate_from_the_model_segment(reply_fact):
+    from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row, facts_delta_baseline
+
+    model = "model m (chosen with | a literal bar)"
+    row = bound_host_row("ouroboros_context_facts", f"[CONTEXT_FACTS] round 1 | {model} | {reply_fact}")
+    assert FACTS_DELTA_KEY not in row
+    carried, _, _ = facts_delta_baseline([row])
+    assert carried == {"model": model, "reserve": reply_fact}
+
+
+@pytest.mark.parametrize("label", ["reply floor", "fit reserve"])
+def test_unstructured_over_target_reserve_is_not_the_delta_cue(label):
+    from ouroboros.context_budget import bound_host_row, facts_delta_baseline, over_target_cue
+
+    cue = over_target_cue(input_only=False, compact_callable=True)
+    header = "[CONTEXT_FACTS] round 1 | over target 10,000"
+    suffix = f" ({label} 8,192)"
+    first = bound_host_row("ouroboros_context_facts", f"{header} ({cue}){suffix}")
+    follow = bound_host_row("ouroboros_context_facts", f"{header}{suffix}")
+    assert facts_delta_baseline([follow]) == ({}, True, "")
+    assert facts_delta_baseline([first, follow]) == ({}, True, cue)
 
 
 def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_scoped_rebuild_and_tool_less():

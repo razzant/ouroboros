@@ -253,7 +253,9 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
     from ouroboros import projects_registry
 
     assert state.init_state().quality == "current"
-    projects_registry.create_project(root, "example", name="Example")
+    old_room = projects_registry.create_project(root, "example", name="Example")
+    saved_room = projects_registry.update_project(root, "example", pinned=True)
+    assert saved_room["pinned"] is True
     _write(root / "memory/identity.md", b"invented previous memory")
     note = root / "projects/example/knowledge/note.md"
     _write(note, b"invented project note")
@@ -292,6 +294,10 @@ def test_a_completed_cleanup_repeat_finishes_only_publication(root, monkeypatch,
         assert registry.registry_path(root).stat().st_ino == prior.st_ino
     assert (root / receipt_data["projects_set_aside"] / "example/knowledge/note.md").read_bytes() == (
         b"invented project note")
+    new_room = projects_registry.create_project(root, "example", name="Example")
+    assert new_room["chat_id"] == old_room["chat_id"]
+    assert new_room["routing_incarnation"] != old_room["routing_incarnation"]
+    assert projects_registry.get_project(root, "example", strict=True)["pinned"] is False
 
 
 def _hand_off(root):

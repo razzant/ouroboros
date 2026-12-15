@@ -35,6 +35,7 @@ _PRICE_ONLY = {
     "ouroboros.context_source_view.fresh_room_rows",
     "ouroboros.context_review_menu.bounded_review_menu",
     "ouroboros.mermaid_repair._shown",  # reads its done words by their key
+    "ouroboros.plan_intention_ledger.producer_answer",  # rebuilds the saved reply's address from its receipt
     "ouroboros.section_floor.predicted_section",
     "ouroboros.tool_result_delivery._standin_source_ref",
     "ouroboros.tools.process_facts.check_output_views",
@@ -67,7 +68,7 @@ _SINKS = {_WRITE, _STREAM, _ADDRESS}
 _CALLS = _RELAYS | _SINKS
 _WORDS = re.compile(r"\b(?:" + "|".join(sorted({key.rsplit(".", 1)[1] for key in _CALLS | {_SESSION_CALL}})) + r")\b")
 _VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.mermaid_repair._source",
-                  "ouroboros.review_ledger.new_record_id"}
+                  "ouroboros.plan_intention_ledger._producer_source_id", "ouroboros.review_ledger.new_record_id"}
 _COPY_ONLY = {
     "ouroboros.owner_mailbox.promote_owner_attachments",
     "ouroboros.review_source_closure.promote_source_payload",
@@ -746,9 +747,6 @@ UNROWED_SOURCE_KINDS = frozenset().union(
             "consciousness_transitions.export_for_older_body consciousness_wake.bind_wake_observation",
         "working-a*-s*-*.json": "working_checkpoint.prepare_recovery",
         "working-notes-*-*.json": "main_context_authority.publish_working_notes",
-    }),
-    _debt("delegated_activity", {
-        "*-*-*-*.jsonl": "delegate_activity._persist",
     }),
     _debt("tool_results", {
         "*-tool-*-*-*.*": _NATIVE + "_execute_inspection_call",

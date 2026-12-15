@@ -477,6 +477,8 @@ def _compress_piece(raw: bytes) -> Tuple[str, bytes]:
 
 
 def _decompress_piece(codec: str, payload: bytes, expected_sha: str, *, max_raw_bytes: int = MAX_CHUNK_BYTES) -> bytes:
+    if not isinstance(payload, bytes):  # SQLite affinity does not enforce BLOB storage.
+        raise ValueError(f"piece failed sha256 verification (non-BLOB payload): {expected_sha}")
     limit = max(0, int(max_raw_bytes))
     if codec == "zlib":
         try:

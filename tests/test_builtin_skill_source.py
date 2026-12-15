@@ -415,6 +415,8 @@ def test_bundled_telegram_reseed_delivers_the_current_version(env):
     ("telegram", "25cb4131511df8eded3d9762e23173ce9dcb8853", "1.4.18"),
     # The last seed before #5312 still needs the new routing notice code.
     ("telegram", "b39cae7705f79305efc0ceb1419a8f7d61a8c21b", "1.6.7"),
+    # The last payload before ordering recovered progress in the existing helper card.
+    ("telegram", "abcb7e8f848d3de8a82d41058f7e3f37df827e22", "1.6.9"),
 ])
 def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, old_version):
     """Full preceding payload from history: the re-seed delivers the bundled bytes,

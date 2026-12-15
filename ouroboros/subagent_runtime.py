@@ -31,7 +31,8 @@ from ouroboros.configured_subagents import (
     resolve_roster_selector,
     roster_handles,
 )
-from ouroboros.delegate_shared import delegate_payload
+from ouroboros.delegate_evidence import record_start_blocked
+from ouroboros.delegate_shared import AGENT_FAULT_CODE, _fail, delegate_payload
 from ouroboros.route_spec import ROUTE_KIND_API_MODEL, RouteSpec, model_named_effort, route_spec_dict, session_location
 from ouroboros.runtime_mode_policy import effort_range_binds
 from ouroboros.settings_integrity import SETTINGS_ENV_LOCK, TaskSettingsSnapshot, live_effort_range, runtime_setting
@@ -1120,7 +1121,6 @@ def prepare_delegate_start_actor(
     """Resolve the exact actor/start fence; ``continuing`` names the run a continuation takes over."""
 
     from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_shared import _fail
     from ouroboros.delegate_start_claims import computer_start_facts as _computer_start_facts
     selection = dict(_EXACT_START_SELECTION.get() or {})
     selected_snapshot = selection.get("snapshot")
@@ -1217,8 +1217,6 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
                 "exact_start_pending": False,
             })
     if isinstance(bootstrap, dict) and bool(bootstrap.get("zero_run_receipt_recorded")):
-        from ouroboros.delegate_shared import _fail
-
         return _fail(
             "delegate_start", "zero_run_already_recorded",
             "This actor already recorded a terminal delegation_zero_run decision; "
@@ -1231,8 +1229,6 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         and isinstance(bootstrap, dict)
         and str(bootstrap.get("zero_run_evidence_status") or "") == "unknown"
     ):
-        from ouroboros.delegate_shared import _fail
-
         return _fail(
             "delegate_start", "zero_run_evidence_unavailable",
             "The host cannot prove whether this actor already recorded a terminal "
@@ -1253,12 +1249,13 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
     coordination_context = str(options.pop("_coordination_context", "") or "")
     work_order_source_request = options.pop("work_order_source_request", None)
     access = options.pop("access", None)
+    assigned_work_order = isinstance(bootstrap, dict) and compiled_work_order and not selected_id
     try:
         # An admitted actor's bound physical leaf and custody retries finish its
         # existing work. An explicit selector is a new admission, even in a child.
-        if not retry_token and not (isinstance(bootstrap, dict) and compiled_work_order and not selected_id):
+        if not retry_token and not assigned_work_order:
             _require_room_subagents()
-        if str(options.get("retry_of") or "").strip() and (
+        if retry_token and (
             selected_id or selected_snapshot is not None or access is not None
             or options.get("mode") is not None or options.get("override_plan_readiness") is not None
             or any(options.get(key) is not None for key in (
@@ -1273,7 +1270,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             raise SubagentSelectionError(
                 "subagent_selector_conflict", "A captured snapshot does not take a new subagent_id or computer."
             )
-        if not str(options.get("retry_of") or "").strip() and not selected_id and selected_snapshot is None:
+        if not retry_token and not selected_id and selected_snapshot is None:
             raise SubagentSelectionError(
                 "subagent_selection_required",
                 "A fresh delegated start requires subagent_id; only retry_of replays without it.",
@@ -1300,16 +1297,18 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         if selected_snapshot is not None:
             from ouroboros.delegate_plan import inherited_mode
 
-            prior_mode = inherited_mode(ctx, options["continue_from"]) if options.get("continue_from") else None
-            if options.get("mode") is None:
-                options["mode"] = prior_mode
-            plan_turn = prior_mode == "plan"
-            if access is None and not plan_turn and str(options.get("continue_from") or "").strip():
-                # Omitted access keeps the continued run's own; only a chosen widening is refused.
+            continuing = str(options.get("continue_from") or "").strip()
+            prior_mode = inherited_mode(ctx, continuing, keep_readonly_agent=assigned_work_order) if continuing else None
+            # A readiness override requires explicit mode=agent; only a fresh start defaults to the assignment's mode.
+            if options.get("mode") is None and options.get("override_plan_readiness") is None:
+                options["mode"] = bootstrap.get("delegated_mode") if assigned_work_order and not continuing else prior_mode
+            if access is None and continuing and prior_mode != "plan":
                 from ouroboros.delegate_continuation import inherited_access
 
-                access = inherited_access(ctx, options["continue_from"])
+                access = inherited_access(ctx, continuing)  # keep the predecessor's lowering, not the assignment's mode
             selected_snapshot = validate_subagent_snapshot(selected_snapshot, access=access)
+            if assigned_work_order:
+                _bind_assigned_geometry(ctx, options, bootstrap, selected_snapshot.get("access", "workspace_write"))
         effort_choice = _leaf_effort_choice(ctx, selected_snapshot, effort_request, effort_choice, retry_token)
         from ouroboros.delegate_documents import DocumentSelectionError, selection_options, task_inputs
 
@@ -1338,8 +1337,7 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         named_feedback, named_selection = [], ("", None)
         try:  # invalid/denied selection must not reach startup; a retry has only the original envelope
             if not retry_token:
-                admitted = (selected is None and compiled_work_order and not selected_id
-                            and isinstance(bootstrap, dict) and not options.get("continue_from"))
+                admitted = selected is None and assigned_work_order and not options.get("continue_from")
                 if admitted:
                     selected = (getattr(ctx, "task_metadata", None) or {}).get(NAMED_NOTES)
                     if selected is not None and not initial:
@@ -1356,11 +1354,6 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
             status = "invalid" if exc.code == "knowledge_notes_invalid" else "unresolved"
             raise SubagentSelectionError(exc.code, exc.detail, {"knowledge_notes": status}) from exc
     except SubagentSelectionError as exc:
-        from ouroboros.delegate_shared import _fail
-
-        # New explicit-file refusals are definite; preserve other selectors' existing startup handling.
-        from ouroboros.delegate_evidence import record_start_blocked
-
         record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), exc.code)
         facts = {**exc.facts, **({"definitely_unrun": True} if {"input_files", "knowledge_notes"} & set(exc.facts)
                                  else {})}
@@ -1413,11 +1406,35 @@ def exact_start(ctx: Any, prompt: str, spec: Optional[dict[str, Any]] = None) ->
         return _replace_tool_result(
             result, text=json.dumps(payload, ensure_ascii=False, indent=2))
     except SubagentSelectionError as exc:
-        from ouroboros.delegate_shared import _fail
-
         return _fail("delegate_start", exc.code, exc.detail)
     finally:
         _EXACT_START_SELECTION.reset(token)
+
+
+def _bind_assigned_geometry(ctx: Any, options: dict, bootstrap: dict, access: str) -> None:
+    """An assigned writer keeps its placement; evidence-only starts keep caller options, not writer defaults."""
+    from ouroboros.delegate_directory import conflicts_with_assigned_placement, default_shaped_directory_options
+    from ouroboros.tools.delegate import _derive_authority
+
+    folder = ("directory_strategy", "scope_paths")
+    geometry = {key: bootstrap[key] for key in (*folder, "workspace") if bootstrap.get(key) is not None}
+    if not geometry:
+        return
+    shape = _derive_authority(ctx, access) if options.get("mode") in (None, "agent") else None
+    if shape is None or shape.investigation or shape.access == "readonly":
+        # Only the host bootstrap passes saved options as arguments; model calls own every option they pass.
+        if options.get("_initial_bootstrap") and default_shaped_directory_options(*(geometry.get(key) for key in folder)):
+            for key in folder:
+                options.pop(key, None)
+        return
+    conflicts = [key for key, assigned in geometry.items() if options.get(key) is not None
+                 and conflicts_with_assigned_placement(key, options[key], assigned)]
+    if conflicts:
+        reason = "workspace_in_place_unavailable" if conflicts == ["workspace"] else "directory_execution_unavailable"
+        raise SubagentSelectionError(
+            reason, f"To keep the assigned writer placement, omit conflicting options: {', '.join(conflicts)}.",
+            {"definitely_unrun": True, "host_code": AGENT_FAULT_CODE})
+    options.update({key: assigned for key, assigned in geometry.items() if options.get(key) is None})
 
 
 def _leaf_effort_choice(ctx: Any, snapshot: Any, request: Any, choice: Any, retry_token: str) -> dict[str, Any]:
@@ -1500,25 +1517,10 @@ def _mark_actor_physical_start(ctx: Any, result: "ToolResult") -> None:
 def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = None, **params: Any) -> "ToolResult":
     # Only the private bootstrap and an omitted selector use the scheduled row.
     bootstrap = getattr(ctx, "_configured_actor_bootstrap", None)
-    retry_of = str(params.get("retry_of") or "").strip()
-    from ouroboros.delegate_shared import _fail
-
-    def _blocked(reason: str) -> None:
-        # A pre-custody refusal is still a durable ATTEMPT fact: without the
-        # START_BLOCKED row, the evidence read "delegate_start never called"
-        # over a call the registry provably saw (D5 evidence collapse). One
-        # emitter for the whole refusal class, not per-branch.
-        from ouroboros.delegate_evidence import record_start_blocked
-
-        record_start_blocked(ctx, str(getattr(ctx, "task_id", "") or ""), reason)
-
-    if retry_of:
-        return exact_start(ctx, prompt, {**params, "_resolved_binding": _resolved_binding})
-    if str(params.get("subagent_id") or "").strip():
-        return exact_start(ctx, prompt, {**params, "_resolved_binding": _resolved_binding})
-    if isinstance(bootstrap, dict) and not retry_of:
+    if isinstance(bootstrap, dict) and not any(str(params.get(key) or "").strip() for key in ("retry_of", "subagent_id")):
+        task_id = str(getattr(ctx, "task_id", "") or "")  # pre-custody refusals are still durable attempts
         if any(str(params.get(key) or "").strip() for key in ("root", "bucket", "skill_name")):
-            _blocked("configured_actor_resource_mismatch")
+            record_start_blocked(ctx, task_id, "configured_actor_resource_mismatch")
             return _fail("delegate_start", "configured_actor_resource_mismatch",
                          "An omitted selector keeps the assigned resource; choose an explicit row for a new request.")
         if not prompt and not params.get("_initial_bootstrap"):
@@ -1527,13 +1529,13 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
 
             obligations = unsettled_start_ids(custody.custody_root(ctx), str(ctx.task_id))
             if obligations["open_run_ids"] or obligations["pending_invocation_ids"]:
-                _blocked("replacement_requires_settlement")
+                record_start_blocked(ctx, task_id, "replacement_requires_settlement")
                 return _fail("delegate_start", "replacement_requires_settlement",
                              "An empty-prompt replacement needs verified settlement; use retry_of for an unresolved start, "
                              "or choose subagent_id and a new prompt for independent work.", **obligations)
         canonical_work_order = str(bootstrap.get("canonical_work_order") or "")
         if not canonical_work_order:
-            _blocked("configured_work_order_unavailable")
+            record_start_blocked(ctx, task_id, "configured_work_order_unavailable")
             return _fail(
                 "delegate_start", "configured_work_order_unavailable",
                 "The canonical work order is unavailable; do not start a physical leaf "
@@ -1543,11 +1545,8 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
                 host_fallback=False,
             )
         bound = dict(params)
-        bound.pop("subagent_id", None)
-        if "mode" not in bound and bootstrap.get("delegated_mode"):
-            bound["mode"] = bootstrap["delegated_mode"]
-        if not bootstrap.get("physical_started") and not bootstrap.get("initial_invocation_id") \
-                and bound.get("attachment_paths") is None:
+        first = not (bootstrap.get("physical_started") or bootstrap.get("initial_invocation_id"))
+        if first and bound.get("attachment_paths") is None:
             # The parent's documents belong to this work order's first physical start, whoever makes
             # it: after a host attempt refused unrun, or in a restored episode that started nothing.
             # The saved choice and new-import intent come along unless this call names its own.
@@ -1556,8 +1555,7 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
             saved = first_start_selection(bootstrap)
             bound.update(saved if bound.get("attachment_import") is None else
                          {key: value for key, value in saved.items() if key == "attachment_paths"})
-        if not bootstrap.get("physical_started") and not bootstrap.get("initial_invocation_id") \
-                and bound.get("input_files") is None and bootstrap.get("prepared_input_files"):
+        if first and bound.get("input_files") is None and bootstrap.get("prepared_input_files"):
             # The parent's schedule-time copies, verified by the work order's first start unless it selects its own.
             bound["_prepared_inputs"] = list(bootstrap["prepared_input_files"])
         bound.update({
@@ -1567,8 +1565,6 @@ def delegate_start_entry(ctx: Any, prompt: str = "", _resolved_binding: Any = No
             "_coordination_context": str(prompt or ""),
             # The dispatch's effort decision reaches the first physical start unchanged.
             "effort_fact": dict(bootstrap.get("effort_fact") or {}),
-            **{key: bootstrap[key] for key in ("directory_strategy", "scope_paths", "workspace")
-               if key in bootstrap},
         })
         if _resolved_binding is not None:
             bound["_resolved_binding"] = _resolved_binding

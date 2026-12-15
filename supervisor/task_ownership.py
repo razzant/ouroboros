@@ -24,9 +24,20 @@ _SETTLEMENT_READS = threading.local()
 _PREPARED_READS_MAX = 64
 
 
+def settlement_control_fields(row):
+    """Ownership's non-lineage fields, beside status and retry pointers in an addressed drive proof."""
+    from ouroboros.review_operation import OPERATIONS_FIELD
+
+    fields = {key: row[key] for key in ("owner_pause", "execution_owner", OPERATIONS_FIELD) if key in row}
+    if isinstance(pause := row.get("budget_pause"), dict):  # queue_kept needs no saved working state
+        fields["budget_pause"] = {key: pause[key] for key in ("state", "source_ref") if key in pause}
+    return fields
+
+
 class TaskOwnershipRead:
-    def __init__(self, root):
+    def __init__(self, root, *, signed_result=None):
         self.root = pathlib.Path(root)
+        self.signed_result = signed_result
         self.rows = {}
         self.stamps = {}
         self.errors = {}
@@ -56,7 +67,8 @@ class TaskOwnershipRead:
         if queue._queue_lock._is_owned():
             raise RuntimeError('prepare durable ownership before taking the queue lock')
         try:
-            row, stamp = load_task_result(self.root, task_id, strict=True, signed=True)
+            row, stamp = (self.signed_result(task_id) if self.signed_result is not None else
+                          load_task_result(self.root, task_id, strict=True, signed=True))
             self.rows[task_id] = row or {}
             if stamp is None:
                 from ouroboros.owner_pause import read_fence

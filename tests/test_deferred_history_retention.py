@@ -350,9 +350,16 @@ def test_shared_drive_is_kept_while_a_successor_is_live_or_unknown(tmp_path, gua
     probe = {"live": lambda task: True if task == successor else False,
              "liveness_unknown": lambda task: None if task == successor else False}.get(guard, lambda _task: False)
 
-    report = headless.prune_headless_task_drives(parent, retention_days=1, now=4_000_000_000, live=probe)
+    rest = {}
+    report = headless.prune_headless_task_drives(parent, retention_days=1, now=4_000_000_000, live=probe, rest=rest)
 
     assert not report["pruned"] and child.exists(), report
     reason = {"live": "task_live", "liveness_unknown": "liveness_unknown"}.get(guard, "drive_occupant_unknown")
-    assert {"task_id": "shared-owner", "reason": reason} in report["custody_pending"], report
+    held = {"task_id": "shared-owner", "reason": reason}
+    assert report["skipped"] == [held] and not report["errors"], report
+    if guard == "unknown_occupant":
+        assert report["custody_pending"] == [held], report
+    else:
+        # Selection holds the physical drive for another look before spending a settlement attempt.
+        assert report["cursor"] == "" and rest["waiting"] == ["shared-owner"], (report, rest)
     assert load_task_result(child, successor)["result"] == "successor answer"

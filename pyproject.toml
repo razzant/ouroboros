@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ouroboros"
-version = "7.13.4a0"
+version = "7.14.1a0"
 description = "Self-creating AI agent with constitution, background consciousness, and persistent identity"
 readme = "README.md"
 license = {text = "MIT"}
@@ -53,7 +53,9 @@ dependencies = [
     "Pillow>=13.0.0; python_version >= '3.11'",
     "pypdf>=7.4.0",
     "uvicorn[standard]",
-    "websockets",
+    "websockets>=15.0.1",  # The terminal's asyncio client explicitly disables proxies and redirects.
+    # The editable composer of ``ouroboros interactive``, imported only by that mode.
+    "prompt_toolkit>=3.0.50",
     "pytest>=7.0",
     # Runtime, not test-only: the hermetic commit gate's parallel pass hard-blocks
     # with PREFLIGHT_PLUGIN_MISSING rather than degrading to serial, so a wheel /

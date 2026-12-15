@@ -27,42 +27,28 @@ does not make the actual token path inaccessible.
 
 ## 2. The actor
 
-A delegated mutating child uses the shape from
-`subagents.delegated_run_shape`: `mode: agent`, captured `access: full` or
-`workspace_write`, `execution.isolation: live`, with the delegated marker. For Git and skill
-payload work, `tools/delegate.py` provisions a private execution snapshot
-before dispatch; a Git one is a linked `git worktree` at a commit git makes from
-the target's current files (`subagent_worktrees.snapshot_commit`, shared by writer,
-investigation and task copies, so shallow and partial clones work and a
-target edit during provisioning cannot reach or refuse the copy). `live` means
-that Claudexor works in that supplied execution root; it does not mean direct
-edits to the authoritative target. The host captures the result as a commit,
-can release the checkout after capture and named-evidence retention; native disposition
-defers cleanup to custody GC. The existing integration path applies the result. The exception is the
-starter's explicit `workspace: in_place` (Git writers only; owner 25.10): the
-supplied root is the starter's own write root, edits land as the run makes them,
-nothing is captured, applied or rejected, undo is through Git, the receipt and
-`resource_ref` record the choice, and two in-place writers in one folder mix.
-Ordinary folders use the separate supported direct/copy work-product shape in
-`delegate_directory.py`.
+A write-capable `/v2/runs` start sends `agent`, `full` or `workspace_write` access, and
+`execution.delegated: true` (`subagents.delegated_run_shape`). Git and skill payloads use `live` in the supplied
+snapshot. Git uses a linked worktree at a commit of the target files (`subagent_worktrees.snapshot_commit`, also
+for investigations and task copies): shallow/partial clones work, and concurrent target edits do not affect it.
+A result commit awaits explicit integration; release retains named evidence, with native disposition leaving
+cleanup to custody GC. `workspace: in_place` (Git writers only) uses the starter's write root: edits land
+immediately, writers mix, undo uses Git, and no capture is owed. The receipt and `resource_ref` record it.
+Ordinary folder writers default to `direct` (`live`), identical to explicit `direct` without a scope.
+`copy` uses `envelope` and needs nonempty scope (`.` for all).
 
-`delegate_start(continue_from=...)` reuses an undisposed private snapshot with
-the same root, baseline and binding. A released checkout is restored at handover
-(captured files, HEAD at the baseline); only the successor's cumulative patch
-is owed. For ordinary Git, a disposed patch means a fresh snapshot. For skill
-payloads, omit the selector or assert the recorded bucket/name; a writer needs
-the original snapshot and live baseline. Start fresh explicitly after disposition
-or drift. The admission floors are unchanged:
-omitted access keeps the run's narrower profile; explicit access never widens it.
-A writable-to-readonly continuation replaces inherited execution with the ordinary
-nondelegated envelope, no workspace override, and an empty auxiliary-roots list where
-negotiated. Its current read scope stays; the old writer's undisposed patch stays separate.
-The sole widening exception is an explicit
-plan implementation by its recorded starter, within the original and still-current ceiling
-(`delegate_plan.py`); missing legacy ceilings confer no permission. Plan answers/clarifications
-stay read-only on their thread. Git/payload plans preserve a private copy for implementation;
-plain-folder plans can implement in place under ordinary mutability admission. Selected
-folder copies need a fresh executor: the plan thread cannot retarget its workspace.
+An ordinary `continue_from` reuses an undisposed snapshot's root, baseline and binding. A released checkout
+is restored at handover (captured files, HEAD at baseline); only the successor owes the cumulative patch. A disposed
+Git patch means a fresh snapshot. Payload writers need the original snapshot and live baseline: omit the selector
+or name the recorded bucket/name, and start fresh explicitly after disposition or drift. Omitted access keeps the
+narrower profile; explicit access cannot widen it. Lowering to readonly preserves read scope and separates the prior
+patch, replacing live execution with the nondelegated envelope (no workspace override or negotiated auxiliary roots).
+Only explicit plan implementation by its recorded starter can widen access under the original and still-current
+ceiling (`delegate_plan.py`); legacy plans without one confer nothing.
+Plan answers and clarifications stay read-only. `/v2/threads/:id/turns` uses the workspace bound at thread creation;
+the turn can carry folder geometry, not `execution.delegated` or a workspace override (`review_thread_continuity`).
+Git/payload plans keep their private snapshot; ordinary folders can implement in place under write admission.
+A different workspace, including a new scoped copy, needs a fresh executor.
 
 The harness can execute model-generated commands under the operator's OS
 identity. It is not assumed hostile, but the host cannot review each command
@@ -146,21 +132,19 @@ inventory, are named on the start receipt and disclosed as an untracked residual
 result cannot hold (a Git repository or a submodule the run checked out inside its copy, a
 folder Git cannot open) is named, and the writer's checkout stays until apply or reject.
 
-A child or reviewer without write authority but with configured
-`workspace_write`/`full` access is an evidence-only investigation: the same
-delegated `agent`/`live` shape in a private copy (the same linked Git worktree, or
-the engine's directory copy), recorded with `authority_source: investigation`;
-its capture is retained whole as evidence, never integrated, and the copy goes once
-it is saved. The Git copy shares the source repository's refs, stash, hooks and
-configuration (the former independent clone failed on shallow and partial
-sources). A Git-subdirectory starting folder copies the enclosing worktree and
-starts in the matching folder;
-a folderless Project's engine copy (a second, engine-made one) is made from this invocation's staged
-inputs (`delegate_readonly_inputs`, `resource_ref.source_root`), never from the
-live scratch; a scope narrower than that folder still takes its explicit selection (`inputs.json`, `inputs/selected`)
-and leaves out, saying so, the automatic copies. Nothing applies such a copy: each file it creates or changes, on this
-computer's engine or a remote one, becomes a task file before the engine's copy is discarded, under a name bound to its
-bytes (`<stem>-<12 hex>` and its suffix, longer where a file has it there) that no write to the task's files
+A non-acting write-capable session is an evidence-only investigation (`authority_source: investigation`).
+Git-subdirectory investigations start in the matching folder of the linked worktree; refs, stash, hooks and config
+are shared because independent clones failed on shallow and partial sources. A directory investigation only supports
+`copy` (`envelope`); omitted or empty scope selects the entire prepared folder. Save the full capture
+as evidence, then discard the copy without applying it.
+Folderless scopes select staged paths (`resource_ref.source_root`), `.` for all. Before staging,
+`folderless_scope_refusal` rejects other selectors naming existing entries or unverifiable paths in this task's
+scratch, not parent or artifact roots. New outputs may have existing parents. Syntax checks remain separate.
+Nonempty `input_files` replaces lineage; narrow scopes keep `inputs/selected` and its `inputs.json` map (without
+source layout), but may omit automatic copies or their map. A whole copy without a nonempty selection sends
+eligible lineage under `inputs/task_drive/<n>/` and `inputs/artifact_store/<n>/` with layout intact.
+On either engine each new or changed file becomes a task file before discard, with a byte-bound name
+(`<stem>-<12 hex>` and its suffix, longer where a file has it there) that no write to the task's files
 (`artifact_store`, in any mode) or copy-back changes (`returned_file_block`: a changed version takes a name of its own;
 another writer's file is never taken for the result, whatever its bytes), its row's `read` naming those exact bytes for
 any reader (`delegate_folder_results.publish_results`; a clone where the volume makes one, else a verified stream
@@ -196,24 +180,24 @@ unreadable or unavailable file (including a slot a Free moved without settling),
 `artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
 (`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
 could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
-raw I/O errors may report only their cause. Failed staging removes the invocation folder when it can still
-verify ownership. Denied or released entries and admitted `task_drive` sockets are left out.
+raw I/O errors may report only their cause. Denied or released entries and admitted `task_drive` sockets are left out.
+Failed staging removes the invocation folder when it can still verify ownership.
+
 On POSIX, streaming into fresh staging and capture files can leave zero blocks unallocated on sparse-capable
 filesystems. This includes folder captures streamed from a local or remote engine, named evidence, residual file
 staging, local preimages of mapped work files, and the loose file fallback for a verified capture when the public
 source container is damaged.
 Size and SHA-256 cover every logical byte, and the evidence scanner reads the original stream.
 Other platforms write the same bytes with the portable stream.
-A folder no private copy serves (a data-drive subfolder, an
-ignored starting folder) refuses typed, naming `access='readonly'`. A read-only child
-(an explicit `readonly` lowering, Observe, or a Presence ceiling without a
-delegated write grant) defaults to `mode: ask`, `access: readonly`. Explicit
-`mode: plan` is also read-only; omitted mode preserves access-derived execution. Its parent-selected starting folder is the session project
-root, not a read boundary; omitting it preserves inherited/folderless behavior. Read-only workers and
-reviewer sessions are told so and read task-authorized sources within the parent's read authority
-(`READONLY_SOURCE_SCOPE`); a frozen review stays on its snapshot.
-The host reads effective access back for both shapes;
-the delegated HOME/boundary checks below apply only to marker-carrying runs.
+
+A folder no private copy serves (data-drive subfolder or ignored folder) refuses and names `access='readonly'`.
+Fresh direct starts derive omitted mode from effective access: `ask` for readonly (explicit, Observe or a
+Presence ceiling without a write grant), `agent` otherwise. Fresh assigned starts use their assigned mode if
+set. Follow-ups without a mode retain Plan or, for an assigned session, a readonly Agent; otherwise access
+decides. Ask/Plan are readonly. The parent-selected folder is the session project root, not a read boundary;
+omission keeps inherited/folderless behavior. Read-only workers and reviewers read within the parent's authority
+(`READONLY_SOURCE_SCOPE`); frozen reviews stay on their snapshots. The host reads effective access back;
+delegated HOME/boundary checks below apply only to marker-carrying runs.
 
 ## 2a. Stable project identity and persistent registration
 
@@ -460,20 +444,17 @@ symlink under a Presence ceiling, or a path outside a reader's narrowed read pol
 size or count limit beyond the capture timeout. One range reads one repository and stages into one session
 directory; multi-root is not offered.
 
-Every refusal precedes queueing or the request row and sends nothing. `delegate_start`
-(`start_inputs`, each `definitely_unrun`) names four: `input_files_invalid`, a selection of
-the wrong shape; `input_files_readonly_only`, a nonempty selection on a start that can write;
-`input_files_unavailable`, with one row per selector (per product once a range is copied or verified), when an entry is denied, missing, not a
-regular file, on an unsupported root, changed while copied or not copied; and
-`readonly_inputs_unavailable`, when the host cannot stage (scratch, retained folder, a plan
-thread that names no folder). Its check before the daemon answers the first and third for
-ordinary files and defers Git comparison to retention. `schedule_subagent` reports the wrong
-shape or an acting `write_surface` (`input_files_readonly_only`) as `TOOL_ARG_ERROR`, and an
-entry or staging failure alike as `input_files_unavailable`. Each Git capture of a range is
-bounded by a read timeout; a failed capture refuses its entry. A staged tree write failure
-reports the stage, not Git's diagnostics for paths outside the selection. An expired tool wait is none
-of these: preparation may still finish as a late start result, so inspect that start before
-requesting another.
+Input refusals send nothing and precede queueing or the request row. For `delegate_start` they are all
+`definitely_unrun` (`start_inputs`): `input_files_invalid` (wrong shape), `input_files_readonly_only`
+(nonempty selection on a writing start), `input_files_unavailable` (denied, missing, non-regular, unsupported
+root, changed during copy or not copied; one row per selector, then per Git-range product) and
+`readonly_inputs_unavailable` (cannot stage scratch or retained folder, or the plan thread names no folder).
+The pre-daemon check catches invalid or unavailable ordinary inputs; Git comparison waits for retention.
+The early folderless check (§2) returns `directory_execution_unavailable`. `schedule_subagent` reports wrong
+shape or `input_files_readonly_only` for an acting `write_surface` as `TOOL_ARG_ERROR`, and entry or staging
+failure as `input_files_unavailable`. A read timeout bounds each Git capture; failure refuses its entry. A staged
+tree write failure reports the stage, not Git diagnostics for paths outside the selection. An expired wait is
+different: check for the late start result before requesting another.
 
 The selecting task's artifact store retains verified bytes under
 `source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/inputs/selected/<sha256[:16]>/<name>`
@@ -496,8 +477,8 @@ A folderless session restages and verifies the files inside its scope (`carrier:
 A bound folder keeps its scope/cwd and gets verified absolute paths (`outside_scope_path`);
 the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing
-folderless thread root. Continuations use only their own selection; their prompt
-restates the map, even on an otherwise empty turn. A selection, unseen owner words
+folderless thread root. Continuations use their own selection; their prompt restates
+its map or narrow-scope warning, even on an otherwise empty turn. A selection, unseen owner words
 or promotion also restates typed access. `retry_of` takes no new selection and
 keeps the original body and paths. The started result and `invocation_already_started`
 return the starter's recorded `input_files`, including `[]`, without rebuilding it.
@@ -520,6 +501,39 @@ keep exact wording for recovery. Start instructions name effective copies. The
 first start verifies the originals unless replaced (including `[]`); later starts
 select their own. `resource_intent` keeps its contract: `explicit_resource` for a chosen workspace_root,
 `explicit_none` for folderless. The nanny's rights differ from the leaf's.
+
+### Keep a child output for the root and Continue
+
+1. Ask a native child that can run commands to declare a named output, such as
+   `outputs=["handoff.json"]` on `run_command` in its authorized workspace. The
+   host registers it in the child's `artifact_store`. A read-only child can
+   return small text in its answer for the parent to save. Treat a file left
+   only in `task_drive` or the child's disposable working folder as scratch.
+   Dashboard → Storage → Free and ordinary drive settlement reclaim that
+   folder once the child is finished and nothing live holds it; this handoff
+   does not say when that happens.
+2. Use `get_task_result(task_id=<child>, include_authority=True)` to find the
+   saved file's path and SHA-256. Copy-back or settlement puts the child's
+   saved file under `<data root>/task_results/artifacts/<child>/`. A parent whose
+   `runtime_data` reaches that path can open it using `read_file` with
+   `root="runtime_data"` and the saved path. The parent's `artifact_store`
+   selects its own files. Save the input
+   the root will need in the root's own `artifact_store` and check the copy's
+   hash. `write_file` and `read_file` are text tools. For binary data or exact
+   line endings, use an authorized byte copy and check the hash, or have the
+   owner download the child artifact and attach it to the work.
+3. Keep the filename, SHA-256 and canonical path in the root's saved notes or
+   result. The canonical copy is under `<data root>/task_results/artifacts/<root>/`.
+   For a split execution drive, confirm copy-back before relying on that address.
+   An owner **Continue** can use `read_file` with `root="artifact_store"` and
+   that absolute path for text in its immediate predecessor's store. Carry the
+   needed file into the new root's own store if another Continue will need it.
+   The address grants no write access or general access to other tasks' stores.
+
+Ordinary drive retirement leaves the canonical artifact files in place. An
+eligible heavy file can still be proposed for explicit owner release in
+**Storage → Free → Heavy files of finished work**. Keep a file out of that
+selection while the work still needs its bytes.
 
 ## 4. Compatibility floors and applied evidence
 
@@ -692,11 +706,13 @@ quota-derived team limit. Each deliberate prompt gets a fresh immutable invocati
 `retry_of` reuses the unresolved invocation's original body and binding. Existing
 runs and undisposed patches remain custody obligations, not start refusals.
 
-The initial leaf-first bootstrap alone uses the saved assignment and row. Its
-identity is persisted under the actor decision lock before transport, so restarting
-cannot bootstrap a second leaf. Omitted selectors retain the assigned-row behavior;
-an explicit later selector and prompt describe independent work. Empty-prompt
-replacement requires verified settlement. Agents and Settings placements need no extra question.
+Only the initial bootstrap auto-starts the saved assignment and row. Its identity persists under the actor
+decision lock before transport, so restart cannot bootstrap another leaf. With no new selector, `exact_start`
+binds assigned writer placement (even an empty footprint), rejecting conflicts by engine path. Read-only and
+investigation turns inherit no writer placement. Ask, Plan and readonly reject real writer options at scheduling;
+on a non-acting session a scheduled `direct` without scope is omission. A continuation follows its predecessor,
+not the initial mode. A new selector and prompt start independent work; empty-prompt replacement needs verified
+settlement. Agents and Settings placements need no extra question.
 For a fresh job on another computer, `computer` opens a Run once card bound to that job and trusted engine.
 Repeat the same call with `computer_confirmation` from the card. The choice is used at most once; an
 unconfirmed admission is not a new start instruction. A session on a different engine is a separate job.

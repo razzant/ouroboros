@@ -1529,6 +1529,7 @@ def test_a_technical_pause_is_said_in_the_hosts_words_only():
 
 def test_a_project_holds_labels_are_told_apart_by_their_text(monkeypatch):
     from ouroboros import project_admission as admission
+    from ouroboros.project_placement import PROJECT_FOLDER_WAIT_LABEL
 
     labels = set()
     for unscoped in (True, False):
@@ -1538,7 +1539,8 @@ def test_a_project_holds_labels_are_told_apart_by_their_text(monkeypatch):
                                  admission.ASSIGNMENT_UNPROVEN)}
         labels.add(admission.project_hold_fact({"_project_admission_restore_hold": {"reason": "deadline"},
                                                 "_terminalization_retry": {"status": "failed"}})["label"])
-    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"]) and len(labels) == 5
+    assert len(labels) == 5 and PROJECT_FOLDER_WAIT_LABEL not in labels
+    assert labels | {PROJECT_FOLDER_WAIT_LABEL} == set(ws._SHARED_CODE_TEXTS["project_admission"])
 
 
 @pytest.mark.parametrize("kind,raw,marked", [("presence", {}, True), ("managed_task", {"_presence_turn": True}, True),

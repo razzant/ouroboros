@@ -245,10 +245,13 @@ def test_concurrent_handoff_does_not_get_replaced_by_a_historical_gap(legacy, mo
     assert previous.read_bytes() == earlier
 
 
-def _adopt_with_lone_patch(root, folder, base, attempt=1):
+def _adopt_with_lone_patch(root, folder, base, attempt=1, *, handoff=None):
     child = headless.prepare_task_drive(root, TID, "empty")
     assert child is not None
     parent = {"parent_task_id": "boot-parent", "root_task_id": "boot-parent", "delegation_role": "subagent"}
+    write_task_result(root, parent["parent_task_id"], "completed")
+    if handoff:
+        obligations.drive_started(root, {"id": TID, "drive_root": str(child), "_phase_generation": handoff})
     lifecycle = {"artifact_status": "finalizing", "child_status": "completed"} if attempt != 1 else {}
     write_task_result(root, TID, "completed", **parent, **lifecycle)
     write_task_result(child, TID, "completed", result="replica answer", workspace_root=str(folder),
@@ -263,9 +266,36 @@ def _adopt_with_lone_patch(root, folder, base, attempt=1):
     return child, patch
 
 
-def _retire_adopted_drive(root, child):
+def _finish_history_transfer(root, child):
     promotion = headless.retry_child_task_refs(root, child, TID)["child_ref_promotion"]
     assert promotion["status"] == "complete" and not promotion["pending_refs"], promotion
+    assert load_task_result(root, TID)["artifact_status"] == "finalizing"
+
+
+def _retire_adopted_drive(root, child):
+    # Reproduce the layout an earlier version left before the first workspace save.
+    # Current cleanup keeps this drive, as the live-source case below verifies.
+    _finish_history_transfer(root, child)
+    release_store_handles(child.parent)
+    child.parent.rename(root.parent / "retired-before-upgrade")
+    assert not child.exists()
+
+
+def test_a_current_handoff_finishes_capture_before_its_adopted_drive_retires(legacy, monkeypatch):
+    from ouroboros.workspace_file_outputs import _directory_direct_artifacts
+
+    root, folder, base = legacy
+    child, patch = _adopt_with_lone_patch(root, folder, base, handoff="current")
+    patch.unlink()  # no earlier output in this case
+    _finish_history_transfer(root, child)
+    held = task_custody.settle_child_drive(root, TID, child, live=lambda _: False)
+    assert (held["status"], held["reason"]) == ("retained", "post_work_open"), held
+    assert child.is_dir()
+    monkeypatch.setattr(headless, "_directory_direct_artifacts", _directory_direct_artifacts)
+    report = recover_terminal_task_files(root, set())
+    assert report["recovered"] == [TID] and not report["unresolved"], report
+    assert load_task_result(root, TID)["artifact_status"] == "ready"
+    assert TID not in obligations.members(root, "pending_drives")
     retired = task_custody.settle_child_drive(root, TID, child, live=lambda _: False)
     assert retired["status"] == "removed" and not child.exists(), retired
 

@@ -53,31 +53,45 @@ def _setup(tmp_path, monkeypatch, *, direct=False, access="workspace_write"):
     return SimpleNamespace(q=q, state=state, workers=workers, ctx=ctx, limit=limit, task=task, runtime=runtime)
 
 
-def _park(env, tmp_path, monkeypatch, *, direct=False, selected=None):
+def _park(env, tmp_path, monkeypatch, *, direct=False, selected=None, run_until_park=None):
     from ouroboros import budget_pause as bp, model_sleep, sleep_custody as sc
     from supervisor.events_budget import install_exact_budget_pause
 
-    chosen = model_sleep.selectors(env.ctx, **({"runs": ["run-one"]} if selected is None else selected))
-    model_sleep.request_sleep(env.ctx, chosen, "cold")
+    if run_until_park is None:
+        chosen = model_sleep.selectors(env.ctx, **({"runs": ["run-one"]} if selected is None else selected))
+        armed = model_sleep.request_sleep(env.ctx, chosen, "cold")
+        assert armed["reason"] == "sleep_armed", armed
+
+        def run_until_park():
+            bp.enter_cold_sleep(env.limit)
+
     observed_before_release = []
 
-    def host_tick(_ctx):
+    def host_tick(ctx):
+        assert ctx is env.ctx
         sc.reconcile(env.q, direct=[env.task] if direct else (), runtime=env.runtime)
         row = bp.budget_pause_row(tmp_path, "sleeper")
         if row.get("external_custody", {}).get("state") == "accepted":
             observed_before_release.append(row)
         return ""
 
-    monkeypatch.setattr(bp, "_hold_control_reason", host_tick)
-    with pytest.raises(bp.BudgetPauseRequested) as raised:
-        bp.enter_cold_sleep(env.limit)
-    row = raised.value.pause
-    assert observed_before_release and sc.accepted_receipt("sleeper", row)
-    assert "settlement" not in row
-    sup = _supervisor_ctx(tmp_path, env.workers, env.q, [], [])
-    install_exact_budget_pause(sup, "sleeper", bp.exact_pause_marker(row)["checkpoint"],
-                               evt=bp.pause_event(env.task, row))
-    bp.end_dispatch_fence("sleeper")
+    with monkeypatch.context() as transfer:
+        transfer.setattr(bp, "_hold_control_reason", host_tick)
+        try:
+            with pytest.raises(bp.BudgetPauseRequested) as raised:
+                run_until_park()
+            row = raised.value.pause
+            assert observed_before_release and sc.accepted_receipt("sleeper", row)
+            assert observed_before_release[-1]["external_custody"] == row["external_custody"]
+            assert "settlement" not in row
+            sup = _supervisor_ctx(tmp_path, env.workers, env.q, [], [])
+            event = bp.pause_event(env.task, row)
+            if not direct:
+                # The worker puts its slot id on the returned event, not on the task packet.
+                event["worker_id"] = env.workers.RUNNING["sleeper"]["worker_id"]
+            install_exact_budget_pause(sup, "sleeper", bp.exact_pause_marker(row)["checkpoint"], evt=event)
+        finally:
+            bp.end_dispatch_fence("sleeper")
     return bp.budget_pause_row(tmp_path, "sleeper")
 
 
@@ -166,6 +180,267 @@ def test_exact_cold_transfer_park_wake_and_same_author_restore(tmp_path, monkeyp
     assert bp.budget_pause_row(tmp_path, "sleeper")["grant"]["consumed_at"]
     assert "body retained your exact external runs" in messages[-1]["content"]
     assert not current.run(tmp_path, "run-one").settled, "return never invents collection or stop"
+
+
+@pytest.mark.parametrize(("door", "recovery"), [
+    ("wake", "live"), ("explicit", "live"), ("wake", "restore"), ("explicit", "restore"), ("explicit", "damaged"),
+])
+def test_moved_cold_api_work_returns_on_its_retained_folder(tmp_path, monkeypatch, door, recovery):
+    """A Project-scoped API task has no task-to-room binding until conversion; keep its already-retained lane."""
+    import asyncio
+    from pathlib import Path
+
+    from ouroboros import budget_pause as bp, delegate_custody as custody, sleep_custody as sc
+    from ouroboros.gateway.projects import api_project_from_task
+    from ouroboros.gateway.tasks import api_tasks_create
+    from ouroboros.owner_mailbox import write_owner_message
+    from ouroboros.project_lease import lane_holders
+    from ouroboros.project_placement import pending_placement
+    from ouroboros.projects_registry import _registry_path, create_project, project_binding_for_task
+    from ouroboros.queue_observation import load_queue_document
+    from ouroboros.task_results import load_task_result
+    from ouroboros.tools.control_task_results import await_messages_entry
+    from supervisor import workspace_preparation
+    from supervisor.sleep_wake import wake_ready_sleepers
+    from tests._budget_pause_exact_helpers import _idle_worker
+    from tests.test_project_lease_ui_conversion import _request
+
+    root, old, new, repo = (tmp_path / name for name in ("data", "old", "new", "body"))
+    for folder in (root, old, new, repo):
+        folder.mkdir()
+    q, state, workers = _install_queue(root, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", root)
+    monkeypatch.setattr("ouroboros.config.SETTINGS_PATH", root / "settings.json")
+    monkeypatch.setenv("OUROBOROS_SETTINGS_PATH", str(root / "settings.json"))
+    monkeypatch.setattr(workers, "REPO_DIR", repo)
+    monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
+    if recovery == "live":
+        monkeypatch.setattr(q, "persist_queue_snapshot", lambda **_k: True)
+    monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda _event: None))
+    old_room = create_project(root, "project", working_dir=str(old))
+    new_room = create_project(root, "new-room", working_dir=str(new))
+    inbox = []
+    _idle_worker(workers, inbox)
+    worker = workers.WORKERS[0]
+    request = _request(root, {"task_id": "sleeper", "description": "keep the bound run", "project_id": old_room["id"],
+                              "workspace_root": str(old), "memory_mode": "empty"})
+    request.app.state.repo_dir = repo
+    created = asyncio.run(api_tasks_create(request))
+    assert created.status_code == 200, created.body
+    assert project_binding_for_task(root, "sleeper") is None
+    workers.assign_tasks()
+    [first] = inbox
+    inbox.clear()
+    assert first["project_id"] == old_room["id"] and first["workspace_root"] == str(old)
+    assert custody.emit(root, custody.STARTED, {"run_id": "run-one", "invocation_id": "invoke-one",
+        "task_id": "sleeper", "root_task_id": "sleeper", "route": "route", "source": "delegate_start",
+        "access": "workspace_write"})
+    runtime = Runtime()
+    monkeypatch.setattr(sc, "_runtime", lambda address: runtime if Path(address) == root else None)
+    ctx, limit = _loop_ctx(root, "sleeper")
+    ctx.drive_root, ctx.project_id = Path(first["drive_root"]), first["project_id"]
+    ctx.workspace_root, ctx.workspace_mode = old, first["workspace_mode"]
+    limit.messages = [{"role": "user", "content": "keep the bound run"}]
+    limit.tool_schemas = [{"type": "function", "function": await_messages_entry().schema}]
+    limit.accumulated_usage, limit.llm_trace = {}, {"tool_calls": []}
+    env = SimpleNamespace(q=q, workers=workers, ctx=ctx, limit=limit, task=first, runtime=runtime)
+    _fast_hold(monkeypatch, bp)
+    pause = _park(env, root, monkeypatch)
+    assert worker.busy_task_id is None
+    [parked] = q.PENDING
+    receipt = sc.carrier_receipt(parked)
+    assert receipt == pause["external_custody"] and receipt["retains_project_lane"]
+
+    moved = asyncio.run(api_project_from_task(_request(root, {"task_id": "sleeper", "id": new_room["id"]})))
+    assert moved.status_code == 200, moved.body
+    assert project_binding_for_task(root, "sleeper")["project_id"] == new_room["id"]
+    assert sc.carrier_receipt(parked) == receipt
+    assert not sc.carrier_receipt({**parked, "project_id": new_room["id"]})
+    assert not sc.carrier_receipt({**parked, "id": "peer"})
+    if recovery != "live":
+        registry = _registry_path(root)
+        original = registry.read_bytes()
+        before = load_task_result(root, "sleeper", strict=True)["status"]
+        assert q.publish_queue_snapshot(reason="test_before_registry_unreadable") is True
+        registry.write_text("{torn", encoding="utf-8")
+        q.PENDING.clear()
+        q.restore_pending_from_snapshot()  # the refused enqueue retains the row without counting it as admitted
+        [parked] = q.PENDING
+        assert parked["id"] == "sleeper"
+        assert parked["_project_admission_restore_hold"]["reason"] == "project_routing_fence_lookup_failed"
+        assert sc.carrier_receipt(parked) == receipt
+        for key in ("project_id", "workspace_root", "workspace_mode", "_project_admission"):
+            assert parked[key] == first[key]
+        assert q.publish_queue_snapshot(reason="test_project_hold_round_trip") is True
+        [entry] = load_queue_document(root)["pending"]
+        image = entry["task"]
+        assert image["id"] == "sleeper" and image.get("_budget_pause_resume") is None
+        assert image["_project_admission_restore_hold"] == parked["_project_admission_restore_hold"]
+        assert image["_budget_pause"]["external_custody"] == receipt
+        workers.assign_tasks()
+        assert not inbox and parked.get("_terminalization_retry") is None
+        registry.write_bytes(original)
+        workers.assign_tasks()
+        assert not inbox and parked["_project_admission_restore_hold"] and parked.get("_terminalization_retry") is None
+        assert load_task_result(root, "sleeper", strict=True)["status"] == before
+    peer_request = _request(root, {"task_id": "peer", "description": "other tree", "project_id": old_room["id"],
+                                   "workspace_root": str(old), "memory_mode": "empty"})
+    peer_request.app.state.repo_dir = repo
+    peer_created = asyncio.run(api_tasks_create(peer_request))
+    assert peer_created.status_code == 200 and load_task_result(root, "peer", strict=True)["status"] == "scheduled"
+
+    if door == "wake":
+        assert ctx.drive_root != root  # empty-memory work reads its own mailbox, not the payer's store
+        assert write_owner_message(ctx.drive_root, "wake", "sleeper", msg_id="after-placement")
+
+    def resume():
+        if door == "wake":
+            outcomes = wake_ready_sleepers(q, only="sleeper")
+            assert len(outcomes) == 1, outcomes
+            [outcome] = outcomes
+            assert outcome["ready"]["reason"] == "owner_text", outcome
+            return outcome
+        return q.resume_budget_paused_task("sleeper")
+
+    controls = _resume_transport(monkeypatch)
+    runtime.active = False
+    denied = resume()
+    assert denied["error"] == "external_runs_unsettled" and parked.get("_budget_pause_resume") is None, denied
+    denied_pause = bp.budget_pause_row(root, "sleeper")
+    assert denied_pause["state"] == "paused" and not denied_pause.get("grant")
+    assert sc.accepted_receipt("sleeper", denied_pause) == receipt  # missing live proof does not discard custody
+    workers.assign_tasks()
+    assert not inbox and not workers.RUNNING and worker.busy_task_id is None
+    runtime.active = True
+    assert resume()["ok"] and not controls
+    # Advance the actual managed assignment lane through its late final check immediately before put.
+    jobs = []
+    generation = SimpleNamespace(launches_closed=lambda: False, closed=lambda: False,
+                                 wait_store=lambda fn, **_: fn(), submit=lambda fn, _lane: jobs.append(fn) or True)
+    monkeypatch.setattr(workspace_preparation, "current_generation", lambda: generation)
+    if recovery == "damaged":
+        # Isolate an unreadable carrier copy, not a failed grant: its independently verified receipt still stands.
+        with monkeypatch.context() as damage:
+            marker = parked["_budget_pause_resume"]["pause"]
+            damage.delitem(marker, "external_custody")
+            durable = bp.budget_pause_row(root, "sleeper")
+            assert durable["state"] == "resume_granted" and sc.accepted_receipt("sleeper", durable) == receipt
+            assert not sc.carrier_receipt(parked)
+            workers.assign_tasks()
+            assert not inbox and not jobs and not workers.RUNNING and worker.busy_task_id is None
+            assert parked["_project_admission_restore_hold"] and parked.get("_terminalization_retry") is None
+            assert (parked["project_id"], parked["workspace_root"]) == (old_room["id"], str(old))
+            assert {row["id"] for row in q.PENDING} == {"sleeper", "peer"}
+            assert lane_holders(workers.RUNNING.values(), q.PENDING)[("folder", str(old))] == {"sleeper"}
+            assert sc.accepted_owner_ids(q) == {"sleeper"}
+            assert not sc.carrier_keeps_custody({**parked, "id": "peer"})
+            runtime.calls.clear()
+            assert sc.reconcile(q, runtime=runtime) == {"sleeper"}
+            assert runtime.calls == [([["run-one", "invoke-one"]], "sleeper")]
+
+    workers.assign_tasks()
+    if recovery != "live":
+        assert parked.get("_project_admission_restore_hold") is None and parked.get("_terminalization_retry") is None
+    assert not inbox
+    [launch] = jobs
+    launch()
+    [packet] = inbox
+    assert (packet["id"], packet["_attempt"], packet["project_id"], packet["chat_id"]) == (
+        "sleeper", first["_attempt"], old_room["id"], old_room["chat_id"])
+    for key in ("workspace_root", "workspace_mode", "task_contract", "_project_admission"):
+        assert packet[key] == first[key]
+    assert packet["_phase_generation"] == workers.RUNNING["sleeper"]["phase_generation"]
+    assert packet["_phase_generation"] and "_launch_claim" not in packet
+    handoff = packet["_budget_pause_resume"]
+    assert handoff["authority"] == ("sleep_readiness" if door == "wake" else "explicit_resume")
+    assert handoff["pause"]["external_custody"] == receipt
+    assert handoff["external_runs"]["body_custody"] == {
+        "active": True, "binding": receipt["binding"], "runs": receipt["runs"]}
+    assert pending_placement(root, packet)["project_id"] == new_room["id"]
+    assert not packet.get("placement_applied_at")
+    assert lane_holders(workers.RUNNING.values(), q.PENDING)[("folder", str(old), "acting")] == {"sleeper"}
+    assert {row["id"] for row in q.PENDING} == {"peer"}
+
+    if door == "explicit":  # no readiness mail to wake the second park immediately
+        second = _repark_after_explicit_return(env, root, monkeypatch, packet, repo, old, new_room["id"])
+        assert second["state"] == "paused" and second["project_id"] == old_room["id"]
+        assert second["pause_id"] != pause["pause_id"] and second["pause_generation"] == pause["pause_generation"] + 1
+        assert second["source_ref"]["sha256"] != pause["source_ref"]["sha256"]
+        returned = next(row for row in q.PENDING if row["id"] == "sleeper")
+        assert returned["workspace_root"] == str(old) and "_budget_pause_resume" not in returned
+        second_receipt = sc.carrier_receipt(returned)
+        assert second_receipt == second["external_custody"] and second_receipt["retains_project_lane"]
+        assert second_receipt["runs"] == receipt["runs"] == [["run-one", "invoke-one"]]
+        assert not sc.accepted_receipt("sleeper", {**second, "external_custody": receipt})
+        assert not sc.carrier_receipt({**returned, "project_id": new_room["id"]})
+        assert not sc.carrier_receipt({**returned, "id": "peer"})
+        assert not workers.RUNNING and worker.busy_task_id is None
+        holders = lane_holders(workers.RUNNING.values(), q.PENDING)
+        assert {key: trees for key, trees in holders.items() if key[0] == "folder"} == {
+            ("folder", str(old)): {"sleeper"}}
+        assert not controls
+
+
+def _repark_after_explicit_return(env, root, monkeypatch, packet, repo, old, room_id):
+    """A scripted model receives the restored input and chooses cold sleep via the real tool loop."""
+    from pathlib import Path
+    from queue import Queue
+
+    from ouroboros import budget_pause as bp, loop, owner_wait
+    from ouroboros.agent import OuroborosAgent, _settle_start_origin
+    from ouroboros.artifacts import read_actor_source_bytes
+    from supervisor.events_budget import fold_consumed_resume
+    from tests.test_placement_pinned_resources import _started
+
+    def no_warm_park(*_args):
+        pytest.fail("the worker's continuation owner must not be called for a cold park")
+
+    # _started builds the context but does not attach the worker's continuation owner.
+    with monkeypatch.context() as worker:
+        worker.setattr(OuroborosAgent, "owner_wait_callback", staticmethod(no_warm_park), raising=False)
+        actor, fresh = _started(repo, Path(packet["drive_root"]), packet, monkeypatch)
+    assert actor.tools._ctx is fresh and fresh.owner_wait_callback is no_warm_park
+    assert fresh.project_id == room_id and fresh.workspace_root == old.resolve()
+    handoff = packet["_budget_pause_resume"]
+    assert fresh.budget_pause_resume == handoff and Path(fresh.budget_drive_root) == root
+    fresh.task_started_at = _settle_start_origin(dict(packet))
+
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a: (None, "max"))
+    monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *_a, **kw: (None, kw["start_mode"]))
+    returned = False
+
+    def resumed_model(call):
+        nonlocal returned
+        assert not returned, (call.accumulated_usage.get("exact_pause_unavailable"), call.messages[-5:])
+        assert call.tools._ctx is fresh and fresh.budget_pause_resume is None
+        consumed = bp.budget_pause_row(root, "sleeper")
+        assert consumed["state"] == "resumed" and consumed["grant"]["consumed_at"]
+        assert consumed["grant"]["grant_id"] == handoff["grant_id"]
+        assert fold_consumed_resume(env.workers.RUNNING["sleeper"], root)
+        text = [m.get("content") for m in call.messages]
+        assert "keep the bound run" in text and any("body retained your exact external runs" in str(m) for m in text)
+        returned = True
+        reply = {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "sleep-again", "type": "function", "function": {
+                "name": "await_messages", "arguments": '{"mode":"cold","runs":["run-one"]}'}}]}
+        return reply, 0.0, call.active_context_mode
+
+    monkeypatch.setattr(loop, "_call_round_model", resumed_model)
+    # Fail rather than making a network call if any other rail reaches the model client.
+    llm = SimpleNamespace(default_model=lambda: "m")
+
+    def run_until_park():
+        loop.run_llm_loop([], actor.tools, llm, fresh.drive_root / "logs", lambda *_a, **_k: None, Queue(),
+                          task_type="task", task_id="sleeper", budget_remaining_usd=5.0, drive_root=fresh.drive_root)
+
+    env.ctx, env.task = fresh, packet
+    row = _park(env, root, monkeypatch, run_until_park=run_until_park)
+    assert returned
+    source = json.loads(read_actor_source_bytes(root, "sleeper", row["source_ref"]))
+    [result] = [m for m in source["messages"] if m.get("tool_call_id") == "sleep-again"]
+    armed = json.loads(result["content"])
+    assert (armed["reason"], armed["sleep_id"]) == ("sleep_armed", row["sleep"]["sleep_id"])
+    return row
 
 
 @pytest.mark.parametrize("case", ["warm_with_writer", "warm_independent_only", "money"])

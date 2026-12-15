@@ -369,10 +369,10 @@ def directory_copy_binding_instruction(authority_root: str, binding_sha256: str 
     return (
         "\n\nDELEGATED DIRECTORY COPY BINDING (separate typed host fact; the canonical "
         f"work order remains byte-identical; sha256={digest}): the engine will create a private "
-        "execution copy for this run. Use only the engine-provided working "
-        "directory/cwd for your work product; the selected authority folder "
-        f"{authority} is a read-only source reference. Do not write to that "
-        "authority folder directly. " + disposable_state_instruction(
+        "execution copy for this run. Use only the engine-provided working directory/cwd for your work product; "
+        + (f"{authority} is the original task folder, not the copy's source: scope_paths selects from staged inputs. "
+           if results else f"the selected authority folder {authority} is a read-only source reference. ")
+        + "Do not write to that authority folder directly. " + disposable_state_instruction(
             "", investigation=investigation, remote=bool(getattr(gateway, "stages_workspace", False)), results=results)
     )
 
