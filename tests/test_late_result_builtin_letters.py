@@ -134,7 +134,9 @@ def test_the_shipped_send_row_is_reviewed_speech_with_its_words_and_address_and_
     rows = {row["name"]: row for row in manifest.raw_extra["tools"]}
     assert rows["desktop_agent_send"] == {"name": "desktop_agent_send", "effect": "message",
                                           "target": ["program", "session_id"], "text": "message",
-                                          "late_result": True}
+                                          "late_result": True, "touches": [{
+                                              "conversation": "cursor_send_now_for", "effect": "write",
+                                              "match": "exact"}]}  # the running turn a letter sent now interrupts
     assert {name: row["effect"] for name, row in rows.items()} == {
         "desktop_agents_list": "read", "desktop_agent_read": "read", "desktop_agent_send": "message",
         "desktop_agent_connect": "write"}
@@ -730,3 +732,32 @@ def test_the_send_is_declared_speech_so_an_unread_verdict_holds_it_in_every_mode
                                               ext_tool=change)
         assert allowed and note.startswith("⚠️ SAFETY_NOTE: let through without a Safety reading (its check failed: "
                                            "RuntimeError")
+
+
+def test_a_letter_that_interrupts_a_cursor_turn_is_another_decision_than_the_same_letter_sent_plainly(
+        supervisor, monkeypatch, tmp_path):
+    """The same words to the same chat may go as an ordinary letter and still not interrupt it. The shipped row's
+    group names the turn a letter sent now interrupts (``cursor_send_now_for``) as an exact ``write`` address, so my
+    human's card for such a send holds that line beside the words' recipients and a card for the ordinary letter does
+    not answer for it; the words are spoken to the same recipients either way. Omitted, it reaches nothing."""
+    from ouroboros.safety_records import card_group
+
+    h = supervisor
+    monkeypatch.setattr(tool_effects, "effect_of", REAL_EFFECT_OF)
+    monkeypatch.setattr(place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
+    _install(tmp_path)
+    tool = _published(monkeypatch, tmp_path)
+    plain = {**LETTER, "program": "cursor"}
+    now = {**plain, "cursor_send_now_for": "t-run"}
+    effect = tool_effects.effect_of(SEND, ext_tool=tool, args=now)
+    assert (effect.effect, effect.problem) == ("message", "")
+    assert effect.touches == (tool_effects.TouchGroup("cursor_send_now_for", "write", match="exact"),)
+    for unset in (plain, {**plain, "cursor_send_now_for": None}, {**plain, "cursor_send_now_for": ""}):
+        assert tool_effects.touched_addresses(effect, unset) == ((), "")
+    assert tool_effects.touched_addresses(effect, now) == ((tool_effects.TouchAddress(
+        "write", "t-run", argument="cursor_send_now_for", match="exact"),), "")
+    words, ordinary, exact, speech = h.module._exit_subject(h.ctx, SEND, plain, effect, ext_tool=tool)
+    interrupting = h.module._exit_subject(h.ctx, SEND, now, effect, ext_tool=tool)
+    line = card_group("write", "t-run", "", "", SKILL)
+    assert (words, exact) == (plain["message"], False) and speech and line not in ordinary
+    assert interrupting == (words, [*ordinary, line], False, speech)
