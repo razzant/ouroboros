@@ -1102,9 +1102,9 @@ def _retain_wave_sources(drive_root: Any, task_id: str, record_id: str, rows: Li
         _retain_seat_text(drive_root, task_id, record_id, seat)
 
 
-def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict) -> None:
+def _retain_seat_text(drive_root: Any, task_id: str, record_id: str, seat: dict, *, retain=True) -> None:
     """Pending notes remain historical evidence; only terminal answers/failures are current sources."""
-    if seat.get("raw_text"):
+    if retain and seat.get("raw_text"):
         pending = seat_open(seat)
         role = "pending" if pending else "response" if seat.get("status") in ANSWERED_STATUSES else "failure"
         seat.setdefault("historical_source_refs" if pending else "source_refs", []).append(retain_text_source(
@@ -1453,14 +1453,14 @@ def open_additional_seats(record: Optional[Dict[str, Any]]) -> bool:
     return (bool(record) and record.get("state") == STATE_SETTLED and not record.get("dispatch_refusal")
             and any(map(seat_open, rows)) and not any(seat_open(r) for r in counted_roster(rows, "") if not r.get("additional")))
 
-def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[str, Any]], *,
+def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[str, Any]], *, writer=None,
                           accept: Optional[Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], bool]] = None) -> Optional[Dict[str, Any]]:
     """Settle a pending record from collected answers (``review_pause``), or close an open additional adviser on a
     settled mixed record with matching nonempty operation/wave identity (keeping counted answers, verdict, both
     questions, author decision and settled state). ``None`` when absent; unchanged records return as they are."""
     from ouroboros.reviewer_slot_config import collected_slot_execution
     by_slot = {str(raw.get("slot_id") or ""): raw for raw in raws if isinstance(raw, dict)}
-    def _mutate(prior: Dict[str, Any]) -> Dict[str, Any]:
+    def _mutate(prior: Dict[str, Any], *, retain=True) -> Dict[str, Any]:
         settled_mixed = open_additional_seats(prior)
         if prior.get("state") != STATE_PENDING and not settled_mixed:
             raise RecordUnchanged()
@@ -1487,7 +1487,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
                     _apply_execution(seat, collected_slot_execution(seat, raw, surface=str(prior.get("surface") or ""), record_id=record_id), "")
                     applied.append({**raw, "answers": seat["answers"]} if out.get("answers") and not raw.get("answers") else raw)
                     closed_verdicts[sid] = row_verdict(seat)
-                    _retain_seat_text(drive_root, task_id, record_id, seat)
+                    _retain_seat_text(drive_root, task_id, record_id, seat, retain=retain)
                     seat.update(_settled_sources(row, seat))
             seat.pop("raw_text", None)
             rows.append(seat)
@@ -1504,7 +1504,7 @@ def settle_from_collected(drive_root: Any, record_id: str, raws: Iterable[Dict[s
             verdict.update({key: _merge_evidence(before.get(key) or [], found[key]) for key in HEAVY_VERDICT_FIELDS}, **{key: list(before.get(key) or []) for key in ("degraded_reasons", "wave_failures")})
         return {**prior, "rows": rows, "verdict": verdict, "state": STATE_SETTLED if settled_mixed or not still_open else STATE_PENDING,
                 "cost": record_cost(rows), "panel": {**dict(prior.get("panel") or {}), "not_reached": panel_not_reached(rows, lost_is_terminal=not still_open)}}
-    return revise_record(drive_root, record_id, _mutate)
+    return writer(_mutate) if writer is not None else revise_record(drive_root, record_id, _mutate)
 
 
 def mark_provenance_unknown(record: ReviewLedgerRecord) -> ReviewLedgerRecord:

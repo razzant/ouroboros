@@ -779,27 +779,38 @@ def _write(drive: Any, record: Any, *, rejoin: bool = False) -> Tuple[Dict[str, 
     and custody facts are the settling wave's, and so is what its checkout retention kept, pending or settled (the writer
     alone decides whether its checkout survives). An unwritten record is answered as merged (else from memory) and says
     so; a rejoin that never read its record knows no whole bill."""
-    prepared = None  # The payload computed under the lock, kept if its write fails.
     def settle(prior: Dict[str, Any]) -> Dict[str, Any]:
-        nonlocal prepared
         fresh = record.to_dict()
         if not rejoin and int(prior.get("revision") or 0) == 0:  # its own reservation, still untouched
-            prepared = fresh
-        else:
-            merged = settle_pending_payload(prior, fresh)
-            # The collector may leave empty retention; this writer owns the checkout it kept.
-            merged["subject"] = {**dict(merged.get("subject") or {}), **{
-                key: fresh["subject"][key] for key in ("retained_checkout", "retention") if key in fresh.get("subject", {})}}
-            prepared = merged
+            return fresh
+        merged = settle_pending_payload(prior, fresh)
+        # The collector may leave empty retention; this writer owns the checkout it kept.
+        merged["subject"] = {**dict(merged.get("subject") or {}), **{
+            key: fresh["subject"][key] for key in ("retained_checkout", "retention") if key in fresh.get("subject", {})}}
+        return merged
+
+    return _write_outcome(drive, record.record_id, settle, lambda _: record.to_dict(), rejoin=rejoin, first=record)
+
+
+def _write_outcome(drive, record_id, merge, fallback, *, rejoin, first=None):
+    """Keep the locked merge if the write fails. A collector can only revise its original record."""
+    entered, prepared = False, None
+
+    def settle(prior):
+        nonlocal entered, prepared
+        entered = True
+        prepared = merge(prior)
         return prepared
 
     try:
-        revised = revise_record(drive, record.record_id, settle)
-        return (write_record(drive, record) if revised is None else revised), True
+        revised = revise_record(drive, record_id, settle)
+        if revised is None and first is None:
+            raise OSError("the original review record disappeared during collection")
+        return (write_record(drive, first) if revised is None else revised), True
     except (OSError, ValueError) as exc:
         log.warning("review_change ledger record was not written", exc_info=True)
-        payload = prepared if prepared is not None else record.to_dict() if hasattr(record, "to_dict") else dict(record)
-        if rejoin and prepared is None:  # the purchase's earlier operations were never read: its whole bill is unknown
+        payload = prepared if prepared is not None else fallback(entered)
+        if rejoin and prepared is None:  # no current ledger read proves the whole bill
             payload["cost"] = {**dict(payload.get("cost") or {}), "unknown": True}
         verdict = dict(payload.get("verdict") or {})
         payload["verdict"] = {**verdict, "degraded_reasons": [*(verdict.get("degraded_reasons") or []), f"review_ledger_unwritten: {exc}"]}

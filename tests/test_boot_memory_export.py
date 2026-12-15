@@ -20,7 +20,7 @@ def _boot_case(tmp_path, monkeypatch, *, history):
     write_task_result(root, tid, "completed", result="Own answer", **fields)
     child = headless.prepare_task_drive(root, tid, "empty")
     memory = child / "memory" / "scratchpad.md"
-    memory.write_text("Only on the execution drive.\n", encoding="utf-8")
+    memory.write_bytes(b"Only on the execution drive.\r\nKeep both lines.\n")
 
     def no_capture(*_args, **_kwargs):
         pytest.fail("neither boot branch nor retirement may capture the workspace again")
@@ -100,7 +100,9 @@ def test_failed_boot_export_keeps_source_until_a_canonical_copy_survives(tmp_pat
     (export,) = [item for item in after["artifacts"] if item["kind"] == "memory_export"]
     assert export["status"] == "ready" and export["immutable"]
     written = json.loads(Path(export["path"]).read_bytes())
-    assert written["task_id"] == tid and written["files"] == {"scratchpad.md": original.decode()}
+    # Retention above is byte-exact. The JSON export carries UTF-8 text with universal newlines.
+    assert written["task_id"] == tid
+    assert written["files"] == {"scratchpad.md": original.decode("utf-8").replace("\r\n", "\n")}
     assert not (manifest.parent / "captures").exists()
     if history:
         with pytest.raises(FileNotFoundError):

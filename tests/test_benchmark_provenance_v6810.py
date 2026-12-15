@@ -95,6 +95,9 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "missing_resume_reason": (False, "gateway/tasks.py: a Resume that accepts an unknown delegated start risk without a written reason is refused with HTTP 400 before the task resumes; no execution is truncated"),
     "resume_outcome_unknown": (False, "gateway/tasks.py: HTTP 503 reports an indeterminate outcome of the Resume request; not a terminal reason proving a task attempt was cut short"),
     "input_source_selection_unsupported": (False, "HTTP 400 before root-task admission; no execution was truncated"),
+    "retired_capture_source_unproven": (
+        False, "startup_task_files.py keeps recovery pending for an already settled task whose old capture cannot be verified",
+    ),
     "task_source_invalid": (False, "gateway/task_archive.py: source selector basename differs from the requested artifact; HTTP 400, not a task terminal or trial truncation"),
     "artifact_archive_empty": (False, "gateway/task_archive.py: no eligible recorded directory member; HTTP refusal, not a task terminal"),
     "artifact_archive_invalid": (False, "gateway/task_archive.py: invalid selector; HTTP refusal, not a task terminal"),

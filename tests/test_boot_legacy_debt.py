@@ -11,6 +11,7 @@ from ouroboros.startup_task_files import recover_terminal_task_files
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.task_status import effective_task_result
 from ouroboros.utils import atomic_write_json
+from tests._store_shared import release_store_handles
 from tests._task_file_http import task_file_client
 from tests._workspace_git import commit, git_repository
 
@@ -367,6 +368,7 @@ def test_lone_patch_does_not_settle_an_unproven_lost_source(legacy, monkeypatch,
         retained = task_custody.settle_child_drive(root, TID, child, live=lambda _: False)
         assert (retained["status"], retained["reason"]) == ("retained", "child_refs_pending"), retained
         assert child.is_dir()
+        release_store_handles(child)
         child.rename(root.parent / "unexpectedly-displaced-data")  # not a retirement; only the locator is now absent
         assert not child.exists()
     elif case == "unreadable":

@@ -2391,7 +2391,9 @@ def test_the_commit_round_identity_sets_advisers_alone_apart_and_lets_them_colle
     assert counted == key({"seats": 1, "additional": ["t2"]}) == key({"seats": 2, "additional": []})
     assert key(alone) not in {counted, key({"seats": 0, "additional": ["t3"], "additional_seats": 1})}
     assert key(alone).startswith("commit_review:"), "the custody layer keys commit cycles by this prefix"
-    open_counted, open_alone = (SimpleNamespace(review_retry_key=k, review_contract_fingerprint="") for k in (counted, key(alone)))
+    open_counted, open_alone = (
+        SimpleNamespace(review_retry_key=k, review_contract_fingerprint="", pre_review_fingerprint="fp")
+        for k in (counted, key(alone)))
     for panel, peers, found in ((alone, [open_counted], open_counted), (alone, [open_alone], open_alone),
                                 (None, [open_alone], None), (None, [open_counted], open_counted)):
         ctx._commit_review_panel, ctx._review_open_peers = panel, peers
