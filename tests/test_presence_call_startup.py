@@ -615,7 +615,7 @@ def test_preparation_failure_is_retained_and_closes_the_call(call_world, monkeyp
 
         code, phrase = expected_private[phase]
         request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(drive_root=call_world.root)),
-                           "path_params": {"task_id": task_id}})
+                           "query_string": b"", "path_params": {"task_id": task_id}})
         detail = _task_get_response(request)
         assert detail.status_code == 200, detail.body
         owner = json.loads(detail.body)
