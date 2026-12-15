@@ -13,6 +13,7 @@ from ouroboros.startup_task_files import recover_terminal_task_files
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.task_status import effective_task_result
 from ouroboros.utils import atomic_write_json
+from tests._store_shared import release_store_handles
 from tests._workspace_git import git, git_repository
 
 
@@ -241,6 +242,7 @@ def test_retired_adopted_drive_recovers_only_its_own_first_capture(capture_case,
         **facts, "task_attempt": 0 if case == "foreign-attempt" else 1})
     headless.adopt_child_drive(root, child, TID)
     if case != "unreadable":
+        release_store_handles(child)
         shutil.rmtree(child)
     else:
         load = headless.load_task_result
