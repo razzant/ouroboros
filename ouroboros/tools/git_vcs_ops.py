@@ -797,15 +797,15 @@ def _apply_restore(top, folder, head, changes, plan) -> str:
                         plan.held[path] = "the selected working entry remains after cleanup"
                 _prune_emptied(top, names, folder)
     except Exception as exc:
-        code = "RESTORE_PARTIAL" if completed else "RESTORE_ERROR"
         done = "\n".join(f"  {phase}: {', '.join(map(path_for_prose, paths))}" for phase, paths in completed)
-        stopped = stage
         if batch:
             state = "not started" if getattr(exc, "process_not_started", False) else "effect unconfirmed"
-            stopped += f" ({state}): {', '.join(map(path_for_prose, batch))}"
-        return (f"⚠️ {code}: {_sanitize_git_error(str(exc))}\n"
-                f"Git batches that returned success:\n{done or '  none'}\nStopped at {stopped}.\n"
-                "No subsequent Git batches started. Inspect both staged and working changes before retrying.")
+            stage += f" ({state}): {', '.join(map(path_for_prose, batch))}"
+        report = (f"{_sanitize_git_error(str(exc))}\nGit batches that returned success:\n{done or '  none'}\nStopped at {stage}.\n"
+                  "No subsequent Git batches started. Inspect both staged and working changes before retrying.")
+        if completed:
+            return f"⚠️ RESTORE_PARTIAL: {report}"
+        return f"⚠️ RESTORE_ERROR: {report}"
     return ""
 
 

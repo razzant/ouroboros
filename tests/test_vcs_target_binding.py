@@ -291,14 +291,16 @@ def test_pro_case_rename_keeps_working_constitution_until_checkout(tmp_path, mon
         return restore_git(top, args, **kwargs)
 
     monkeypatch.setattr(git_vcs_ops, "_restore_git", fail_before_checkout)
-    result = registry.execute("vcs_restore", {
+    outcome = registry.execute_result("vcs_restore", {
         "root": "system_repo", "paths": ["BIBLE.md", "bible.md"], "confirm": True,
     })
+    result = outcome.text
 
     if insensitive:
         code, completed, phase = "RESTORE_PARTIAL", "index removal: bible.md", "later checkout"
     else:
         code, completed, phase = "RESTORE_ERROR", "none", "early checkout"
+    assert (outcome.status, outcome.code) == ("error", "TOOL_ERROR" if insensitive else "LEGACY_TOOL_ERROR")
     assert f"{code}: fixture failure before checkout" in result and "to HEAD." not in result, result
     assert (f"Git batches that returned success:\n  {completed}\n"
             f"Stopped at {phase} (effect unconfirmed): BIBLE.md.") in result, result
