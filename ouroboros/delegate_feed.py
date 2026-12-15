@@ -10,9 +10,10 @@ one made for a run:
   turn), is followed: one journal read at a time (``gateways.claudexor_run_events``; the compact wait
   carries no speech) on the run's own transport and thread, so a quiet run's held read delays no other
   run's words. Each read lasts one observation beat from the run's cursor; its events become one typed
-  record, published as the wait published it (``delegate_progress.emit_stream``) and committed only once
-  the frame was handed over. A new body resumes at the last retained range (re-read once: a reader keeps
-  each seq once). After the body records the run's terminal the follow drains the journal to its end. An
+  record, or consecutive records where skipped seqs would need more gap names than one record carries
+  (``delegate_activity._frames``), each published as the wait published it (``delegate_progress.emit_stream``)
+  and committed only once its frame was handed over. A new body resumes at the last retained range (re-read once: a
+  reader keeps each seq once). After the body records the run's terminal the follow drains the journal to its end. An
   engine without the stream, or a journal the engine refused for good (``journal_refused``: what it served is
   shown first, it is never read again), keeps the window view: each detail the body reads gives the record of
   its new timeline rows (``delegate_progress.emit``).
@@ -315,8 +316,7 @@ class Feed:
 
         if journal_refused(entry):
             return _ENDED
-        handed: list = []
-        ctx = _context(self.root, entry, target, handed)
+        ctx = _context(self.root, entry, target, [])
         try:
             if not transport:  # the run's own engine and transport: a held read never waits for another's
                 transport.append(run_gateway(entry, runtime._gateway))
@@ -329,9 +329,13 @@ class Feed:
             while transport:
                 transport.pop().close()  # the next beat opens a fresh transport, as the observation pass does
             return None
-        delegate_progress.emit_stream(ctx, entry.run_id, read, after_seq=cursor.seq)
+        handed = delegate_progress.emit_stream(ctx, entry.run_id, read, after_seq=cursor.seq)
         if read.events and not handed:
-            return None  # not handed over (the bus is away): the same range is read again
+            # not all handed over (the bus is away, a frame failed): read again after the last one committed, never
+            # ended past it; a journal refused for good ends at the next beat, its unhanded frame left to the replay
+            memo = delegate_activity._memo(entry.task_id, entry.run_id)
+            cursor.seq = max(cursor.seq, int(memo.shown_through or 0))
+            return None
         cursor.seq = max(cursor.seq, read.through_seq)
         return _ENDED if read.ended or journal_refused(entry) else bool(read.events)
 

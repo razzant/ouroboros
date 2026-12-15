@@ -1149,13 +1149,13 @@ def _bound(before: Optional[int]) -> int:
 
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
-               max_bytes: Optional[int] = None) -> List[Row]:
+               max_bytes: Optional[int] = None, existing_only: bool = False) -> List[Row]:
     """The union of the ``(column, value)`` keys' rows in ``[lower, before)``, newest first, at
     most ``limit`` rows: the candidate rows of a room or a task tree. One statement per column reads
     at most ``limit`` coordinates through its index; only the union's winning rows fetch bodies in
     that snapshot (with ``max_bytes``, only those up to the one whose stored lengths reach it,
     ``within_bytes``); JSON decoding follows release. ``("chat_id", None)`` probes NULL chats."""
-    with transaction(root, write=False) as conn:
+    with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
                         max_bytes=max_bytes)
     return _probed(*probed)
@@ -1437,10 +1437,10 @@ def _gaps(conn: sqlite3.Connection, stream: str, lower: int, upper: int) -> int:
 
 
 
-def stream_end(root: Any, stream: str) -> int:
+def stream_end(root: Any, stream: str, *, existing_only: bool = False) -> int:
     """The stream's next coordinate: a page's frozen upper bound, and the one change counter a
     reader compares instead of a file's stat."""
-    with transaction(root, write=False) as conn:
+    with transaction(root, write=False, existing_only=existing_only) as conn:
         record = conn.execute("SELECT next_seq FROM streams WHERE stream=?", (stream,)).fetchone()
     return 0 if record is None else int(record["next_seq"])
 
@@ -1476,22 +1476,22 @@ def counts(root: Any) -> Dict[str, int]:
         return {record["stream"]: record["n"] for record in conn.execute("SELECT stream, count(*) AS n FROM dialogue GROUP BY stream")}
 
 
-def iter_probes(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, lower: int = 0,
-                upper: Optional[int] = None, batch: int = 200, newest_first: bool = False) -> Iterator[Row]:
+def iter_probes(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, lower: int = 0, upper: Optional[int] = None,
+                batch: int = 200, newest_first: bool = False, existing_only: bool = False) -> Iterator[Row]:
     """Added by Q1b: iterate an addressed union in a frozen range, in short transactions.
 
-    Each page reads only the indexed keys, deduplicates overlapping probes and advances
-    by coordinate. A caller may stop early without holding a connection or a read lock.
+    Each page reads only the indexed keys, deduplicates overlapping probes and advances by coordinate; a caller
+    may stop early, holding no connection or read lock. ``existing_only`` never cuts a store over (``transaction``).
     """
     if batch < 1:
         raise ValueError("a dialogue probe batch must be positive")
     keys = tuple(keys)
     if not keys:
         return
-    upper = stream_end(root, stream) if upper is None else int(upper)
+    upper = stream_end(root, stream, existing_only=existing_only) if upper is None else int(upper)
     while lower < upper:
         rows = probe_rows(root, stream, keys, lower=lower, before=upper,
-                          limit=batch, newest_first=newest_first)
+                          limit=batch, newest_first=newest_first, existing_only=existing_only)
         yield from rows
         if len(rows) < batch:
             return
