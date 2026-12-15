@@ -900,11 +900,13 @@ test('the description section keeps one compact action and a quiet Rewrite outsi
     assert.match(SOURCE, /id="btn-update-primary" hidden><\/button><button type="button" class="btn btn-default" id="btn-update-check" hidden>Check again<\/button>/);
     assert.match(SOURCE, /checkBtn\.hidden = action\?\.id !== 'update' \|\| Boolean\(action\.disabled\);/);
     assert.match(SOURCE, /checkBtn\.addEventListener\('click', \(\) => \{ if \(!checkBtn\.disabled && !checkBtn\.hidden\) checkChannel\(\); \}\);/);
-    assert.doesNotMatch(fn('describeUpdate'), /updateCheck|fetchRemote: true/);
+    const fetchingCheck = /\b(?:updateCheck|checkChannel)\b|\bfetchRemote\s*:\s*true\b/;
+    assert.doesNotMatch(fn('describeUpdate'), fetchingCheck);
     assert.match(fn('checkChannel'), /loadStatus\(\{ fetchRemote: true, preservePhase: true \}\)/);
     assert.doesNotMatch(fn('checkChannel'), /updateDescri/);
     assert.match(fn('requestDescription'), /apiClient\.updateDescription\(choice\.mode, choice\.key\)/);
-    assert.doesNotMatch(fn('requestDescription'), /fetchRemote: true|updateDescribeLatest/);
+    assert.doesNotMatch(fn('requestDescription'), fetchingCheck);
+    assert.doesNotMatch(fn('requestDescription'), /\bupdateDescribe(?:Latest|Offer)\b/);
     assert.match(card, /<details class="ui-disclosure updates-letter-details"/);
 });
 
