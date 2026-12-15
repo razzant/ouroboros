@@ -955,14 +955,14 @@ class OuroborosAgent:
     ) -> Callable[[str], Any]:
         """Keep a task's progress address stable after its worker turn ends. ``record_only`` is the originating
         task's own fact (``schedule_report_run``): an older schedule's held report is its record, never narration."""
-        def emit_task_progress(text: str, **kwargs: Any) -> None:
+        def emit_task_progress(text: str, **kwargs: Any) -> Optional[bool]:
             if record_only and kwargs.get("narration"):
-                return
+                return None
             # A producer can attach per-row facts; the callback's frozen task provenance still wins after this worker changes tasks.
             meta = dict(kwargs.pop("_progress_meta_override", None) or {})
             meta.update(progress_meta or {})
-            self._emit_progress(text, _task_id_override=task_id, _chat_id_override=chat_id, _progress_meta_override=meta,
-                                _task_attempt_override=task_attempt, **kwargs)
+            return self._emit_progress(text, _task_id_override=task_id, _chat_id_override=chat_id,
+                                       _progress_meta_override=meta, _task_attempt_override=task_attempt, **kwargs)
 
         return emit_task_progress
 

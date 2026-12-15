@@ -19,7 +19,7 @@
 // An engine-keyed utterance (`speech.key` within its run and actor) is one utterance
 // in any record: once its complete text exists in the card, its first visible part
 // shows it and every other part folds; until then its draft pieces, seq-projected and
-// never joined across unread or unshown events or by window rows, show joined at the first one,
+// never joined across unread or unshown events or by window rows, show in proven seq groups,
 // each keeping its preview note and source. An abandoned draft is marked; the typed final
 // answer is its own disclosure. Equal words are never compared to decide identity.
 //
@@ -98,6 +98,19 @@ function firstFree(list, lo, hi) {
     return seq <= hi ? seq : null;
 }
 
+// Report what remains unaccounted for without enumerating a gap's seqs.
+function remainingSpans(list, lo, hi) {
+    const remaining = [];
+    for (const [a, b] of list) {
+        if (b < lo) continue;
+        if (a > hi) break;
+        if (lo < a) remaining.push([lo, a - 1]);
+        lo = b + 1;
+    }
+    if (lo <= hi) remaining.push([lo, hi]);
+    return remaining;
+}
+
 // The producer's reasons for events inside a read range that did not reach it whole
 // (ouroboros/delegate_activity.py::_holes).
 const NOT_READ_WHOLE = new Set(['not_served', 'unreadable', 'not_read']);
@@ -123,13 +136,14 @@ function projectPart(part, claimed) {
     if (!Number.isInteger(part.seq)) return { part, text: part.text };
     const fragments = [[part.seq, 0], ...(Array.isArray(part.cuts) ? part.cuts : [])];
     const last = Number.isInteger(part.last_seq) ? part.last_seq : part.seq;
-    if (!has(claimed, part.seq)) {
-        const repeats = fragments.slice(1).some(([seq]) => has(claimed, seq)) || has(claimed, last);
-        return repeats ? { part, text: part.text, repeats } : { part, text: part.text };
+    const fresh = fragments.findIndex(([seq]) => !has(claimed, seq));
+    if (fresh >= 0) {
+        const [start, offset] = fragments[fresh];
+        const repeats = fragments.slice(fresh + 1).some(([seq]) => has(claimed, seq)) || has(claimed, last);
+        // Python's cuts count Unicode code points, not JavaScript's UTF-16 code units.
+        return { part, ...(fresh ? { text: Array.from(part.text).slice(offset).join(''), continued: true, start }
+            : { text: part.text }), ...(repeats ? { repeats } : {}) };
     }
-    const fresh = fragments.find(([seq]) => !has(claimed, seq));
-    // Python's cuts count Unicode code points, not JavaScript's UTF-16 code units.
-    if (fresh) return { part, text: Array.from(part.text).slice(fresh[1]).join(''), continued: true, start: fresh[0] };
     if (has(claimed, last)) return null;
     // The unseen fragments lie past what this record's preview or cut budget can locate.
     return part.cuts_truncated ? { part, text: part.text, repeats: true } : { part, text: '', beyondPreview: true };
@@ -146,18 +160,39 @@ function speechScope(activity, part) {
     return typeof key === 'string' && key ? scopeOf(activity, part.actor, key) : null;
 }
 
-/** What the card's records, in timeline order, say about each keyed utterance: its complete
- * part (the first exact one, else a window's; re-reads repeat it), whether the engine abandoned it, and its draft pieces
- * grouped where they join. A piece is a part's seq projection against the records before it,
- * as its row would show it, so an overlapping re-read adds only unseen fragments. A piece
- * joins only after the group's last seq, across events the records so far read whole and
- * whose pieces of the utterance a preview kept (`speech_omitted`, `leftOut`): words are never
- * joined across words not read or not shown, nor behind words that came after them. A
- * window part has no seq and joins nothing. */
+const pieceStart = (piece) => piece.start ?? piece.part.seq;
+const pieceEnd = (piece) => piece.part.last_seq ?? piece.part.seq;
+const wholePiece = (piece) => !piece.repeats && !piece.beyondPreview && !piece.part.truncated && !piece.part.cuts_truncated;
+
+/** A terminal read can supply both sides of an already delivered live fragment. Order by
+ * journal seq before testing adjacency, not by row delivery. Join only whole pieces, over
+ * read events with no omitted speech of this key (or speech of unknown key). */
+function draftGroups(pieces, read, unshown, unproven) {
+    const groups = [];
+    let through = -1, previousWhole = false;
+    for (const piece of pieces.sort((a, b) => pieceStart(a) - pieceStart(b))) {
+        const group = groups.at(-1), previous = group?.at(-1);
+        const start = pieceStart(piece), end = pieceEnd(piece);
+        const whole = wholePiece(piece) && covers(read, start, end);
+        if (previousWhole && whole && pieceEnd(previous) === through && through < start
+            && covers(read, through + 1, start - 1) && !overlapCount(unshown, through + 1, start - 1)
+            && !overlapCount(unproven, through + 1, start - 1)) {
+            group.push(piece);
+        } else {
+            groups.push([piece]);
+        }
+        through = Math.max(through, end);
+        previousWhole = whole;
+    }
+    return groups;
+}
+
+/** Claim fragments in the same order as their timeline rows. Assemble the keyed draft
+ * separately in journal order; a bounded window has no seq and joins nothing. */
 function speechIndex(activities) {
     const utterances = new Map();
     const of = (scope) => utterances.get(scope)
-        || utterances.set(scope, { complete: null, abandoned: false, groups: [] }).get(scope);
+        || utterances.set(scope, { complete: null, abandoned: false, pieces: [], groups: [] }).get(scope);
     const claimed = new Map();
     const unshown = new Map();
     const unproven = new Map();
@@ -176,22 +211,17 @@ function speechIndex(activities) {
                 continue;
             }
             const piece = isExact(activity) && Number.isInteger(part.seq) && projectPart(part, claimed.get(run) || []);
-            if (!piece) continue;
-            const group = utterance.groups.at(-1);
-            const last = group ? group.at(-1).part.last_seq ?? group.at(-1).part.seq : null;
-            const start = piece.start ?? part.seq;
-            const between = (list) => overlapCount(list || [], last + 1, start - 1);
-            if (last !== null && start > last && covers(claimRead(claimed.get(run) || [], activity), last + 1, start - 1)
-                && !between(unshown.get(scope)) && !between(unproven.get(run))) {
-                group.push({ ...piece, from: activity });
-            } else {
-                utterance.groups.push([{ ...piece, from: activity }]);
-            }
+            if (piece) utterance.pieces.push({ ...piece, from: activity });
         }
         for (const mark of Array.isArray(activity.speech_abandoned) ? activity.speech_abandoned : []) {
             if (typeof mark?.key === 'string' && mark.key) of(scopeOf(activity, mark.actor, mark.key)).abandoned = true;
         }
         if (isExact(activity)) claimed.set(run, claimRead(claimed.get(run) || [], activity));
+    }
+    for (const [scope, utterance] of utterances) {
+        if (!utterance.pieces.length || utterance.complete) continue;
+        const run = utterance.pieces[0].from.run_id;
+        utterance.groups = draftGroups(utterance.pieces, claimed.get(run) || [], unshown.get(scope) || [], unproven.get(run) || []);
     }
     return { utterances, owners: new Set(), spoke: new Set() };
 }
@@ -211,10 +241,10 @@ function leftOut(activity, unshown, unproven) {
     }
 }
 
-/** A group's pieces as one text; a cut preview's omission note ends its own paragraph. */
+/** The producer's exact words, including their whitespace. */
 function joinedPieces(pieces) {
     if (pieces.length === 1) return pieces[0];
-    return { part: pieces[0].part, text: pieces.map((piece) => piece.text + (piece.part.truncated ? '\n\n' : '')).join(''), pieces };
+    return { part: pieces[0].part, text: pieces.map((piece) => piece.text).join(''), pieces };
 }
 
 /** One part under its utterance, in timeline order. A keyed utterance with a complete text
@@ -232,7 +262,7 @@ function speak(activity, part, shown, speech) {
         speech.spoke.add(voice);
         const { part: complete, activity: from } = utterance.complete;
         return { part: complete, text: complete.text, from, updated: complete.updated === true,
-            sources: [...utterance.groups.flat().map((piece) => piece.from), from] };
+            sources: [...utterance.pieces.map((piece) => piece.from), from] };
     }
     const group = utterance?.groups.find((pieces) => pieces.some((piece) => piece.part === part));
     const view = group ? group[0].part === part && joinedPieces(group) : shown;
@@ -268,22 +298,31 @@ function isSuperseded(activity, coverage) {
 
 /** One record against the card: `claimed`, what earlier rows showed; `observed`, every exact range read, which
  * supersedes a provisional window and answers its "not shown" lines; `coverage`, the events read whole, which alone
- * answers a hole's own line. */
-function project(activity, claimed, observed, coverage, speech = speechIndex([activity])) {
+ * answers whether a hole was read whole. `unreadableSeen` also includes unreadable lines already reported as such;
+ * they can suppress duplicate reports, but never certify a read. */
+function project(activity, claimed, observed, coverage, speech = speechIndex([activity]), unreadableSeen = coverage) {
     const exact = isExact(activity);
     const superseded = isSuperseded(activity, observed);
+    const gaps = [];
+    let accounted = claimed;
+    for (const gap of superseded ? [] : activity.gaps || []) {
+        const lo = Number(gap.after_seq) + 1, hi = Number(gap.through_seq);
+        if (exact && gap.reason === 'unreadable') {
+            for (const [a, b] of unreadableSeen) accounted = claim(accounted, Math.max(lo, a), Math.min(hi, b));
+            for (const [a, b] of remainingSpans(unreadableSeen, lo, hi)) gaps.push({ ...gap, after_seq: a - 1, through_seq: b });
+        } else if (!covers(NOT_READ_WHOLE.has(gap.reason) ? coverage : observed, lo, hi)) {
+            gaps.push(gap);
+        }
+    }
     const parts = superseded ? [] : partsOf(activity)
-        .map((part) => speak(activity, part, exact ? projectPart(part, claimed) : { part, text: part.text }, speech))
+        .map((part) => speak(activity, part, exact ? projectPart(part, accounted) : { part, text: part.text }, speech))
         .filter(Boolean);
-    const gaps = (activity.gaps || []).filter((gap) => !covers(NOT_READ_WHOLE.has(gap.reason) ? coverage : observed,
-        Number(gap.after_seq) + 1, Number(gap.through_seq)));
-    const technical = projectTechnical(activity, claimed);
+    const technical = superseded ? null : projectTechnical(activity, accounted);
     const omitted = Object.entries(activity.omitted || {}).filter(([, n]) => n);
     // An overlap proves only those earlier events were shown. A bounded reread
     // can omit a new tail, whose warning and source must remain visible.
     const fullyShown = exact && covers(claimed, Number(activity.after_seq) + 1, activity.source.read_through);
-    const view = { activity, parts, technical: superseded ? null : technical,
-        gaps: superseded ? [] : gaps, omitted, superseded, fullyShown };
+    const view = { activity, parts, technical, gaps, omitted, superseded, fullyShown };
     view.empty = !view.parts.length && !view.technical && !view.gaps.length && !superseded
         && !(omitted.length && !fullyShown) && !activity.source?.rows_omitted;
     view.silent = !view.empty && !view.parts.length && !view.gaps.length && !superseded && !omitted.length
@@ -295,7 +334,7 @@ function absorb(head, view) {
     const first = head.technical;
     const stretch = head.stretch || (head.stretch = { members: [head.activity], count: first.count, since: first.since,
         labels: new Map(first.labels), otherKinds: first.otherKinds, recent: [...first.recent],
-        recentOmitted: first.recentOmitted, inexact: first.partial || Boolean(first.inexact) });
+        recentOmitted: first.recentOmitted });
     const next = view.technical;
     stretch.members.push(view.activity);
     stretch.count += next.count;
@@ -303,7 +342,15 @@ function absorb(head, view) {
     stretch.otherKinds = Math.max(stretch.otherKinds, next.otherKinds);
     stretch.recentOmitted += next.recentOmitted + Math.max(0, stretch.recent.length + next.recent.length - RECENT_TECHNICAL);
     stretch.recent = [...stretch.recent, ...next.recent].slice(-RECENT_TECHNICAL);
-    stretch.inexact = stretch.inexact || next.partial || Boolean(next.inexact);
+}
+
+// An older backfill opens its own row. Never replace newer recent detail with older
+// detail or claim a single stretch across a hole or an unsequenced preview.
+function followsTechnical(head, view) {
+    const previous = head.stretch?.members.at(-1) || head.activity;
+    const after = previous.source?.read_through;
+    return !head.technical.partial && !view.technical.partial && head.technical.since !== null
+        && Number.isInteger(after) && view.technical.since === after + 1;
 }
 
 // What decides a row's markup for one fixed record: its identity-bearing shape, not its text.
@@ -311,16 +358,17 @@ function absorb(head, view) {
 // pieces, named here, so a same-length correction or a new piece still re-renders the row.
 function signature(view) {
     const technical = view.stretch || view.technical;
-    const origin = (from, part) => (from ? [from.after_seq, from.source?.read_through ?? from.through_seq, part.last_seq ?? null] : null);
+    const origin = (from) => from ? [from.after_seq, from.source?.read_through ?? from.through_seq,
+        from.source?.events, from.source?.ref?.path] : null;
     return JSON.stringify([view.hidden, view.silent, view.superseded, view.fullyShown,
         typeof view.journalRetryable === 'boolean' ? view.journalRetryable : null,
         view.parts.map((shown) => [shown.part.seq ?? null, shown.text.length, Boolean(shown.continued || shown.repeats || shown.beyondPreview),
-            origin(shown.from, shown.part), Boolean(shown.updated), Boolean(shown.abandoned), shown.answer ? shown.answer.folded : null,
-            (shown.pieces || []).map((piece) => [origin(piece.from, piece.part), piece.text.length,
+            origin(shown.from), Boolean(shown.updated), Boolean(shown.abandoned), shown.answer ? shown.answer.folded : null,
+            (shown.pieces || []).map((piece) => [origin(piece.from), pieceStart(piece), pieceEnd(piece), piece.text.length,
                 Boolean(piece.repeats || piece.beyondPreview || piece.part.truncated)]),
-            (shown.sources || []).map((source) => source.after_seq)]),
+            (shown.sources || []).map(origin)]),
         technical && [technical.count, technical.since ?? null, technical.recent.length, Boolean(technical.partial || technical.inexact),
-            [...(technical.labels || [])], view.stretch?.members.length || 1],
+            [...(technical.labels || [])], view.stretch?.members.map(origin)],
         view.gaps.map((gap) => [gap.after_seq, gap.through_seq])]);
 }
 
@@ -355,22 +403,29 @@ export function reconcileDelegatedItems(record) {
             journalRetryability.set(activity.run_id, true);
         }
     }
-    const claimed = new Map();
+    const claimed = new Map(), unreadable = new Map();
     const views = [];
     let stretch = null;
     for (const item of record?.items || []) {
         const activity = item.activity;
         if (!activity) { stretch = null; continue; }
         const run = activity.run_id;
-        const view = project(activity, claimed.get(run) || [], observed.get(run) || [], coverage.get(run) || [], speech);
+        const read = coverage.get(run) || [];
+        let seen = unreadable.get(run) || read;
+        const view = project(activity, claimed.get(run) || [], observed.get(run) || [], read, speech, seen);
         view.journalRetryable = journalRetryability.get(run);
-        if (isExact(activity)) claimed.set(run, claimRead(claimed.get(run) || [], activity));
+        if (isExact(activity)) {
+            claimed.set(run, claimRead(claimed.get(run) || [], activity));
+            for (const gap of view.gaps) if (gap.reason === 'unreadable') seen = claim(seen, gap.after_seq + 1, gap.through_seq);
+            unreadable.set(run, seen);
+        }
         view.hidden = view.empty;
-        if (view.silent && stretch?.run === run && (stretch.view.stretch?.members.length || 1) < STRETCH_MEMBERS) {
-            absorb(stretch.view, view);
+        if (view.silent && stretch?.activity.run_id === run && followsTechnical(stretch, view)
+            && (stretch.stretch?.members.length || 1) < STRETCH_MEMBERS) {
+            absorb(stretch, view);
             view.hidden = true;
         } else if (!view.hidden) {
-            stretch = view.silent ? { run, view } : null;
+            stretch = view.silent ? view : null;
         }
         views.push([item, view]);
     }
@@ -399,7 +454,7 @@ function countsLine(technical, seq = true) {
     const kinds = labels.map(([label, n]) => `${label} ×${n}`);
     if (technical.otherKinds) kinds.push(`+${technical.otherKinds} other kinds`);
     const head = `${count} technical event${count === 1 ? '' : 's'}${seq && technical.since ? ` since seq ${technical.since}` : ''}`;
-    const note = technical.partial ? ` (${technical.of - count} of this observation's shown above; kinds cover all ${technical.of})`
+    const note = technical.partial ? ` (${technical.of - count} of this observation's shown elsewhere; kinds cover all ${technical.of})`
         : technical.inexact ? ' (may include events counted above)' : '';
     return [head + note, ...kinds].join(' · ');
 }
@@ -437,17 +492,12 @@ function whoOf(view) {
     return actors.length ? actors.map(actorLabel).join(', ') : 'executor';
 }
 
-function sourceLink(activity, label, title = '') {
+function sourceLink(activity, label) {
     const ref = activity.source?.ref;
     const url = taskSourceDownloadUrl(activity.task_id, ref);
     if (!url) return '';
     const name = String(ref.path).split('/').at(-1);
-    return `<a class="chat-delegated-source" href="${escapeHtmlAttr(url)}" download="${escapeHtmlAttr(name)}"${title ? ` title="${escapeHtmlAttr(title)}"` : ''}>${escapeHtml(label)}</a>`;
-}
-
-function sourceFacts(activity) {
-    const source = activity.source || {};
-    return `${source.events || 0} events · ${Number(source.ref?.size || 0)} bytes (JSONL)`;
+    return `<a class="chat-delegated-source" href="${escapeHtmlAttr(url)}" download="${escapeHtmlAttr(name)}">${escapeHtml(label)}</a>`;
 }
 
 // Where an original this row cannot link stands: on the run's journal, unless the engine refused that journal.
@@ -459,7 +509,14 @@ function unlinked(activity, onJournal, forGood, thisTime, journalRetryable) {
     return refused === false ? forGood : refused === true ? thisTime : onJournal;
 }
 
-function sourceHtml(activity, { compact = false, journalRetryable } = {}) {
+function sourceRange(activity) {
+    const source = activity.source || {};
+    const range = spanText(activity.after_seq, source.read_through ?? activity.through_seq);
+    return Number.isSafeInteger(source.events) && source.events >= 0
+        ? `${range} (${source.events} ${source.events === 1 ? 'event' : 'events'})` : range;
+}
+
+function sourceHtml(activity, { compact = false, journalRetryable, slices = [activity] } = {}) {
     const source = activity.source || {};
     const range = spanText(activity.after_seq, source.read_through ?? activity.through_seq);
     if (source.kind === 'timeline_window') {
@@ -468,8 +525,9 @@ function sourceHtml(activity, { compact = false, journalRetryable } = {}) {
             journalRetryable);
         return escapeHtml(`Bounded timeline window of run ${activity.run_id} (${source.reason || 'exact event stream unavailable'}); ${originals}.`);
     }
-    const link = compact ? sourceLink(activity, range, sourceFacts(activity))
-        : sourceLink(activity, `Full source · ${range} · ${sourceFacts(activity)}`);
+    // The ranges and counts describe observations. Several slices can open the same retained file.
+    const ranges = [...new Set(slices.map(sourceRange))].join(', ');
+    const link = sourceLink(activity, `${ranges} · Download original (${source.ref?.size} bytes)`);
     if (link) return link;
     const lost = unlinked(activity, "originals stay on the run's journal", 'originals can no longer be read',
         "the engine could not read the run's journal", journalRetryable);
@@ -477,6 +535,18 @@ function sourceHtml(activity, { compact = false, journalRetryable } = {}) {
         ? ` (retention failed; ${lost})`
         : typeof journalRetryable === 'boolean' ? ` (${lost})` : '';
     return escapeHtml(`${compact ? range : `Source: run ${activity.run_id} ${range}`}${availability}`);
+}
+
+function sourcesHtml(sources, journalRetryable) {
+    const originals = new Map();
+    for (const activity of sources) {
+        const key = taskSourceDownloadUrl(activity.task_id, activity.source?.ref) || activity;
+        if (!originals.has(key)) originals.set(key, []);
+        originals.get(key).push(activity);
+    }
+    const compact = originals.size > 1;
+    const lines = [...originals.values()].map((slices) => sourceHtml(slices[0], { compact, slices, journalRetryable }));
+    return `${compact ? 'Full sources: ' : ''}${lines.join(' · ')}`;
 }
 
 /** Headline of one projected row. */
@@ -495,8 +565,7 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
     const actor = ({ part }) => (named ? `<span class="chat-delegated-actor">${escapeHtml(actorLabel(part.actor))}</span>` : '');
     const full = sourceLink(activity, 'open the full source');
     // A truncated preview already ends in the shared omission note (length included);
-    // the row adds where the whole text is, one click away: each joined draft piece names its
-    // own record. A complete text replacing its streamed draft says so when they differ; the
+    // the row adds where the whole text is, one click away. A complete text replacing its streamed draft says so when they differ; the
     // row's source holds the draft.
     const notes = (shown) => {
         const draft = sourceLink(activity, 'the full source');
@@ -571,9 +640,7 @@ export function delegatedActivityBodyHtml(view, { expanded = false } = {}) {
         // replaced) keep those records' sources one click away, though their own rows folded.
         const sources = [...new Set([...members, ...view.parts.flatMap((shown) => [...(shown.sources || []),
             ...(shown.pieces || []).map((piece) => piece.from)])])];
-        html.push(`<div class="chat-delegated-note chat-delegated-sources">${sources.length > 1
-            ? `Full sources: ${sources.map((member) => sourceHtml(member, { compact: true, journalRetryable: view.journalRetryable })).join(' · ')}`
-            : sourceHtml(activity, { journalRetryable: view.journalRetryable })}</div>`);
+        html.push(`<div class="chat-delegated-note chat-delegated-sources">${sourcesHtml(sources, view.journalRetryable)}</div>`);
     }
     return html.join('');
 }
