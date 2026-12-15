@@ -36,7 +36,7 @@ def _progress_rows(root):
     return dialogue_test.log_rows(root / "logs/progress.jsonl")
 
 
-def _world(root):
+def _world(root, *, direct_chat=1):
     """A converted root with a cancelled child, a root bound to A with a child bound to B, a
     room-born root, and a Main direct task that carries a project_id."""
     a, b, native = (pr.create_project(root, pid, name=pid) for pid in ("room-a", "room-b", "room-native"))
@@ -51,7 +51,7 @@ def _world(root):
                       root_task_id="root-1", chat_id=1)
     write_task_result(root, "born-1", "running", root_task_id="born-1", chat_id=native["chat_id"],
                       project_id=native["id"])
-    write_task_result(root, "direct-1", "running", root_task_id="direct-1", chat_id=1, _is_direct_chat=True,
+    write_task_result(root, "direct-1", "running", root_task_id="direct-1", chat_id=direct_chat, _is_direct_chat=True,
                       project_id=native["id"])
     return {"a": a["chat_id"], "b": b["chat_id"], "native": native["chat_id"]}
 
@@ -102,6 +102,158 @@ def test_a_main_direct_task_with_a_project_id_stays_main(tmp_path, monkeypatch):
     assert pr.project_chat_for_task_tree(tmp_path, "direct-1") == 0, "project_id is a copy, never the room"
     assert _membership(tmp_path, 1)(1, {"task_id": "direct-1"}) is True
     assert _membership(tmp_path, rooms["native"])(1, {"task_id": "direct-1"}) is False
+
+
+def _direct_activity(task, kind, seq):
+    exact = kind == "run_events"
+    return {"v": 1, "task_id": task, "run_id": "run-1", "after_seq": seq - 1, "through_seq": seq,
+            "source": {"kind": kind, **({"read_through": seq, "events": 1} if exact else
+                                       {"reason": "stream_not_listed", "rows": 1})}, "gaps": [],
+            "parts": [{"kind": "message", "text": f"Step {seq}", **({"seq": seq} if exact else {})}]}
+
+
+@pytest.mark.parametrize("chat_id", [1, 42], ids=["web", "owner_telegram"])
+@pytest.mark.parametrize("kind", ["run_events", "timeline_window"])
+def test_direct_delegated_progress_follows_a_binding_written_after_first_delivery(tmp_path, monkeypatch, kind, chat_id):
+    from functools import partial
+
+    from ouroboros import server_liveness
+    from ouroboros.agent import OuroborosAgent
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.event_bus import CHAT_OUTBOUND
+    from supervisor import log_addressing, message_bus, queue
+    from supervisor.event_observation import ObservedEventQueue
+
+    task = "direct-1"
+    rooms = _world(tmp_path, direct_chat=chat_id)  # room-native's project_id is a copy, not a binding
+    live, published, bus = [], [], ObservedEventQueue()
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = live.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
+    monkeypatch.setattr(message_bus, "publish_event", lambda topic, event: published.append((topic, event)))
+    # The bridge checks admission in supervisor.queue.RUNNING, not just in the handler's context.
+    turn = {"id": task, "type": "task", "chat_id": chat_id, "root_task_id": task, "project_id": "room-native",
+            "_is_direct_chat": True, "_execution_owner": {"kind": "direct", "lane": "conversation"}}
+    reply_transport = {"kind": "telegram", "host_address": "reply", "conversation_id": str(chat_id), "bot_id": "17"}
+    if chat_id != 1:
+        turn["metadata"] = {"exact_reply_transport": {**reply_transport, "exact_reply": {"message_id": 2}}}
+    running = {task: {"task": turn}}
+    monkeypatch.setattr(queue, "RUNNING", running)
+    monkeypatch.setattr(log_addressing, "_TASK_ENDPOINTS", {})
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 10)
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING=running, EVENT_Q=bus, send_with_budget=message_bus.send_with_budget,
+                          append_jsonl=lambda *_: pytest.fail("delivery raised"))
+    agent = SimpleNamespace(_event_queue=log_addressing.task_event_queue(bus, turn))
+    agent._emit_progress = partial(OuroborosAgent._emit_progress, agent)
+    emit = OuroborosAgent._bind_task_progress(agent, task, chat_id, {"project_id": "room-native"})
+    records = []
+
+    def progress(seq):
+        record = _direct_activity(task, kind, seq)
+        assert emit(f"Step {seq}", delegated_activity=record)
+        records.append(record)
+
+    counts = _count_store_work(monkeypatch)
+    real_origin, origin_reads = message_bus.stamp_message_origin, []
+
+    def observe_origin(*args, **kwargs):
+        before = counts["open_store"]
+        real_origin(*args, **kwargs)
+        origin_reads.append(counts["open_store"] - before)
+
+    monkeypatch.setattr(message_bus, "stamp_message_origin", observe_origin)
+
+    def drain(expected_origin_reads):
+        before = counts.copy()
+        offset = len(origin_reads)
+        server_liveness.drain_worker_events(bus, ctx, [0, {}, 0, None], on_restart=lambda *_: pytest.fail("no restart"))
+        assert origin_reads[offset:] == expected_origin_reads, "only the cold unbound outbound label needs lineage"
+        assert counts["open_store"] - before["open_store"] == sum(expected_origin_reads), "no lookup to route the direct frame"
+        assert counts["load_effective_task_result"] == before["load_effective_task_result"]
+        assert counts["bindings"] == before.get("bindings", 0) + 1, "one current binding snapshot for the whole pass"
+        assert bus.qsize() == 0
+
+    progress(1)
+    drain([1])
+    assert [row["chat_id"] for row in _progress_rows(tmp_path)] == [chat_id]
+    progress(2)  # already queued with the original address when the owner converts the live turn
+    pr.bind_task_to_project(tmp_path, task, "room-a", origin={"absent": "mid_task_no_origin"})
+    progress(3)  # the same endpoint still carries the original chat
+    drain([0, 0])
+    stored = _progress_rows(tmp_path)
+    frames = [row for row in live if row.get("type") == "chat"]
+    assert [topic for topic, _ in published] == [CHAT_OUTBOUND] * 3
+    outbound = [row for _, row in published]
+    addresses = [format_address(row_address(row)) for row in stored]
+    assert len(set(addresses)) == 3 and all(addresses), "each frame has its own durable row"
+    for rows in (stored, frames, outbound):
+        assert [row["chat_id"] for row in rows] == [chat_id, rooms["a"], rooms["a"]]
+        assert [row["delegated_activity"] for row in rows] == records
+        assert [(row["role"], row["system_type"], row["task_id"]) for row in rows] == [("system", "host_progress", task)] * 3
+        assert all(row["_is_direct_chat"] is True for row in rows), "the carrier flag survives placement"
+    assert [row["row_address"] for row in frames] == [row["row_address"] for row in outbound] == addresses
+    assert [bool(row.get("project_thread")) for row in frames] == [False, True, True]
+    if chat_id != 1:
+        assert [row["transport"] for row in outbound] == [reply_transport] * 3, "exact Reply transport, without its anchor"
+
+
+@pytest.mark.parametrize("recover", [True, False], ids=["one_retry", "no_fallback_when_busy"])
+@pytest.mark.parametrize("kind", ["run_events", "timeline_window"])
+def test_direct_telegram_activity_warms_the_same_strict_binding_the_sender_reads(tmp_path, monkeypatch, recover, kind):
+    from ouroboros import server_liveness, store, store_bindings
+    from supervisor.event_observation import ObservedEventQueue
+
+    chat_id, task = 42, "direct-1"
+    rooms = _world(tmp_path, direct_chat=chat_id)
+    pr.bind_task_to_project(tmp_path, task, "room-a", origin={"absent": "system"})
+    sender, sent = _bus(monkeypatch, tmp_path)
+    bus = ObservedEventQueue()
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, EVENT_Q=bus, send_with_budget=sender.send_with_budget,
+                          append_jsonl=lambda *_: pytest.fail("delivery raised"))
+    current, waits = store_bindings._current, []
+
+    def read_binding(*args):
+        waits.append(store.bounded_wait(1))
+        if len(waits) == 1 or not recover:
+            raise store.StoreBusy("database is locked", reason="contention")
+        return current(*args)
+
+    monkeypatch.setattr(store_bindings, "_current", read_binding)
+    monkeypatch.setattr(server_liveness, "SUPERVISOR_EVENT_BATCH_MAX_SEC", 10)
+    for seq in (1, 2):
+        bus.put({"type": "send_message", "is_progress": True, "_is_direct_chat": True, "chat_id": chat_id,
+                 "task_id": task, "text": f"Step {seq}", "progress_meta": {"delegated_activity": _direct_activity(task, kind, seq)}})
+    with store.acquisition_budget(0.125):
+        server_liveness.drain_worker_events(bus, ctx, [0, {}, 0, None], on_restart=lambda *_: pytest.fail("no restart"))
+    assert bus.qsize() == 0 and waits == ([0, 0.125] if recover else [0, 0.125, 0]), "only one wait per pass"
+    assert bus.delivered_activity(task, "run-1") == ([(1, 2)] if recover and kind == "run_events" else [])
+    expected_rooms = [rooms["a"]] * 2 if recover else []
+    assert [row["chat_id"] for row in _progress_rows(tmp_path)] == [call[0][0] for call in sent] == expected_rooms
+
+
+@pytest.mark.parametrize("chat_id, system_type", [
+    (42, "main_notice"), (0, "host_progress"), (-42, "host_progress"), (1 << 40, "host_progress"),
+], ids=["fixed", "hidden", "a2a", "place_range"])
+def test_carried_direct_activity_does_not_warm_or_apply_a_binding_outside_its_route(tmp_path, monkeypatch, chat_id, system_type):
+    from ouroboros import server_liveness
+    from supervisor.event_observation import ObservedEventQueue
+
+    task = "direct-1"
+    _world(tmp_path, direct_chat=chat_id)
+    pr.bind_task_to_project(tmp_path, task, "room-a", origin={"absent": "system"})
+    sender, sent = _bus(monkeypatch, tmp_path)
+    bus = ObservedEventQueue()
+    ctx = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={}, EVENT_Q=bus, send_with_budget=sender.send_with_budget,
+                          append_jsonl=lambda *_: pytest.fail("delivery raised"))
+    counts = _count_store_work(monkeypatch)
+    bus.put({"type": "send_message", "is_progress": True, "_is_direct_chat": True, "chat_id": chat_id,
+             "task_id": task, "text": "Step 1", "system_type": system_type,
+             "progress_meta": {"delegated_activity": _direct_activity(task, "run_events", 1)}})
+    server_liveness.drain_worker_events(bus, ctx, [0, {}, 0, None], on_restart=lambda *_: pytest.fail("no restart"))
+    assert counts == {"open_store": 0, "load_effective_task_result": 0}, "no warm-up or line-of-descent lookup"
+    assert _progress_rows(tmp_path)[-1]["chat_id"] == sent[-1][0][0] == chat_id
 
 
 def test_a_fixed_row_type_keeps_its_producers_address_and_borrows_no_lineage(subtests, tmp_path, monkeypatch):

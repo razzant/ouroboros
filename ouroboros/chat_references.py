@@ -15,7 +15,7 @@ from typing import Any, Dict, Mapping
 from ouroboros.chat_chain import format_address, parse_address, resolve_row, row_address
 from ouroboros.chat_uploads import delivery_failures, web_attachment_caption
 from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
-from ouroboros.store import StoreBusy, StoreError, StoreMigrating
+from ouroboros.store import StoreBusy, StoreError, StoreMigrating, acquisition_budget
 
 TELEGRAM_SOURCE = "skill:telegram"  # the bundled owner bridge's authenticated ingress identity
 # The host's mark on a proven Telegram address (``proven_address``), never an ingress's: a room's binding drops it
@@ -1052,9 +1052,7 @@ def with_turn_address(metadata, row: dict) -> dict:
 
 
 def _turn_task(root, task_id: str, *, live_only: bool = False) -> dict:
-    """The live task, or for durable delivery its stored result, including its host-owned lineage. ``live_only``
-    also reads a turn parked in the queue (a budget pause, a sleep): its saved task keeps who opened it."""
-    from ouroboros.task_status import load_effective_task_result
+    """The live task (including a parked or inline turn for ``live_only``), or its effective result."""
     from supervisor import queue
 
     with queue._queue_lock:
@@ -1069,12 +1067,18 @@ def _turn_task(root, task_id: str, *, live_only: bool = False) -> dict:
         from supervisor.workers import direct_chat_turn
 
         return direct_chat_turn(task_id) or {}
+    from ouroboros.task_status import load_effective_task_result
+
     return load_effective_task_result(root, task_id, materialize_artifacts=False) or {}
 
 
 def _turn_metadata(task: dict) -> dict:
     meta = task.get("metadata")
     return meta if isinstance(meta, dict) else {}
+
+
+def _subagent_root(task: dict) -> str:
+    return str(task.get("root_task_id") or task.get("parent_task_id") or "") if task.get("delegation_role") == "subagent" else ""
 
 
 def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: bool = False, live_only: bool = False) -> dict:
@@ -1084,18 +1088,15 @@ def turn_reply_transport(root, task_id: str, *, anchor: bool = True, strict: boo
     (``TURN_ADDRESS``), so no read of the source row is needed; his late answer to a question there, the bot and
     chat that answer came from (``late_answer_surface``). A helper inherits its root's surface without the root's
     anchor. ``{}`` for every other turn: the room's binding, as before.
-    Ordinary host progress relies on live lineage only, not a full saved result (``live_only``).
-    A record that cannot be read answers ``{}`` too, or raises for ``strict``."""
+    Ordinary host progress checks only live provenance (``live_only``). Unreadable answers ``{}``, or raises for ``strict``."""
     if not root or not task_id:
         return {}
     try:
         task = _turn_task(root, task_id, live_only=live_only)
         address = reply_transport_from_metadata(root, _turn_metadata(task), anchor=anchor)
-        if not address and task.get("delegation_role") == "subagent":
-            root_id = str(task.get("root_task_id") or task.get("parent_task_id") or "")
-            if root_id and root_id != task_id:
-                parent = _turn_task(root, root_id, live_only=live_only)
-                address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False)
+        if not address and (root_id := _subagent_root(task)) and root_id != task_id:
+            parent = _turn_task(root, root_id, live_only=live_only)
+            address = reply_transport_from_metadata(root, _turn_metadata(parent), anchor=False)
         return address
     except (OSError, ValueError, TypeError, StoreError):
         if strict:
@@ -1139,19 +1140,15 @@ def late_answer_surface(root, late) -> dict:
 def program_turn(root, task_id: str, *, live_only: bool = False, root_task_id: str = "") -> bool:
     """Whether a program's words (an agent's note, a ``/late_result`` report) opened ``task_id``'s turn, or its root's
     for a helper: nobody on a connector asked it, so what it says, shows or asks stays in the app. Its senders publish
-    no event at all (an empty address would not hold one back: a connector may mirror every event it hears). A record
-    that cannot be read proves none; ``live_only`` as in ``turn_reply_transport``. ``root_task_id``: a helper's root
-    as the host stamped it on the helper's row, read when the helper itself is not found (its scheduled card is
-    written while it still waits to start), so that card stays where the rest of its root's turn does."""
+    no event (a connector may mirror even an empty address). A host lifecycle card can name a helper's root before
+    that helper has a record. An unreadable record proves no program turn here."""
     if not root or not task_id:
         return False
     try:
         task = _turn_task(root, task_id, live_only=live_only)
-        root_id = str(task.get("root_task_id") or task.get("parent_task_id") or "")
-        if task.get("delegation_role") == "subagent" and root_id not in ("", task_id):
+        root_id = _subagent_root(task) if task else str(root_task_id or "")
+        if root_id and root_id != task_id:
             task = _turn_task(root, root_id, live_only=live_only)
-        elif not task and str(root_task_id or "") not in ("", task_id):
-            task = _turn_task(root, str(root_task_id), live_only=live_only)
         return bool(task.get("admission_author"))
     except (OSError, ValueError, TypeError, StoreError):
         return False
@@ -1168,8 +1165,8 @@ def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_
     """The send seam's quote and address for one answer of ``task_id`` (``meta``, set only where absent): it quotes
     the owner message that began its turn (``origin_reply``, best effort), and answers where that turn's own address
     says (``turn_reply_transport``), its own row read or not. A row naming another source keeps the quote it names and
-    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``); progress is
-    ``live_transport``'s."""
+    the room's binding; a host receipt names its address itself (``host_operation_reply_kwargs``). Progress gets
+    its address separately, without an anchor."""
     if is_progress:
         return
     explicit = "reply_to" in meta
@@ -1183,44 +1180,84 @@ def answer_reference(root, meta: dict, task_id: str, *, is_progress: bool, chat_
         meta["logical_room_chat_id"] = 1  # physical owner turn, independent of a coincident Project number
 
 
-def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: str, *, role: str, system_type: str,
-                   is_progress: bool) -> dict:
-    """What a row's live frame carries, after its rows are written (never stored): a helper's card or notice, its
-    root's address (``helper_card_address``), which alone needs the room's binding read. With a binding, add the address
-    beside it (``telegram_root``, which only the bundled bridge reads), so another connector bound there keeps the row;
-    an exact Reply's turn's progress, where its answer goes but without the anchor, so Silent mode replaces it as
-    before; ``{}`` for any other row."""
-    address = helper_card_address(root, meta, role=role, system_type=system_type, is_progress=is_progress)
-    if address:
-        bound = room_binding()
-        return {**bound, "telegram_root": address} if bound else address
-    # An ordinary host status has a room even without a live turn. Unlike a helper card or
-    # a turn's own speech, it need not reload completed work to reconstruct a Telegram route.
-    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
-
-
-def helper_card_address(root, meta: dict, *, role: str, system_type: str, is_progress: bool) -> dict:
-    """``telegram_root_address`` of the root for a helper's card (``subagent_event``) or a separate row about
-    the helper (its host notice: ``terminal_incident`` or a card row; its typed message), so the phone gets
-    them in a room without its own Telegram binding. Ordinary narration and a helper's final report get none."""
+def _helper_card(meta: dict, role: str, system_type: str, *, is_progress: bool) -> bool:
+    """A helper's lifecycle card or typed notice, not its ordinary narration or final report."""
     child = meta.get("delegation_role") == "subagent"
     notice = child and (role == "system" and (bool(meta.get("card_row")) or system_type == "terminal_incident")
                         or (not is_progress and role != "system" and bool(system_type)))
-    if not (meta.get("subagent_event") or notice):
-        return {}
-    root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
-    return turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id)
+    return bool(meta.get("subagent_event") or notice)
 
 
-def telegram_root_address(root, root_task_id: str) -> dict:
+def _mirror_helper(bound: dict, address: dict) -> dict:
+    """Keep the room binding beside the helper card's parallel route to its root's phone: ``telegram_root``
+    is read only by the bundled bridge, so another connector bound to the room still gets the row."""
+    return {**bound, "telegram_root": address} if bound else address
+
+
+def live_transport(root, meta: dict, room_binding: Callable[[], dict], task_id: str, *, role: str, system_type: str,
+                   is_progress: bool) -> dict:
+    """What a row's live frame carries, after its rows are written (never stored): a helper's card or notice
+    and its root's address, which alone needs the room's binding read. With a binding, the address rides
+    beside it (``telegram_root``, read only by the bundled bridge, so another connector bound there keeps
+    the row); an exact Reply's turn's progress gets where its answer goes but without the anchor, so Silent
+    mode replaces it as before; ``{}`` for any other row. An ordinary host status has a room even without a
+    live turn and never reloads completed work to reconstruct a Telegram route."""
+    if _helper_card(meta, role, system_type, is_progress=is_progress):
+        root_id = str(meta.get("root_task_id") or meta.get("parent_task_id") or "")
+        if address := turn_reply_transport(root, root_id, anchor=False) or telegram_root_address(root, root_id):
+            return _mirror_helper(room_binding(), address)
+    return turn_reply_transport(root, task_id, anchor=False, live_only=role == "system") if is_progress and task_id else {}
+
+
+def delegated_activity_transport(root, task_id: str, bound: dict, meta: dict, *, role: str, system_type: str) -> dict | None:
+    """Resolve only delegated activity, even after Stop. Unknown, incomplete or program-opened stays app-only.
+
+    A live admission row is complete for the opener field. A saved result must attest the opener's owner ingress
+    or explicitly non-direct origin: a first cancellation row may lack both. Use its own lineage and Reply route,
+    never the frame's hint naming another tree."""
+    from ouroboros.dialogue_provenance import run_origin
+    from ouroboros.task_results import load_task_result
+
+    if not root or not task_id:
+        return None
+    try:
+        with acquisition_budget(0):
+            live = _turn_task(root, task_id, live_only=True)
+            task = live or load_task_result(root, task_id, strict=True) or {}
+            root_id = _subagent_root(task)
+            if root_id and root_id != task_id:
+                live = _turn_task(root, root_id, live_only=True)
+                opener = live or load_task_result(root, root_id, strict=True) or {}
+            else:
+                opener = task
+            if (not opener or opener.get("delegation_role") == "subagent" or opener.get("admission_author")
+                    or task.get("admission_author") or (not live and opener.get("_is_direct_chat") is not False
+                                                       and not run_origin(opener)["owner_ingress"])):
+                return None
+            if "transport" in meta:
+                return bound  # the bridge applies that explicit address, once the turn is shown to have an audience
+            card = _helper_card(meta, role, system_type, is_progress=True)
+            address = (reply_transport_from_metadata(root, _turn_metadata(task), anchor=False)
+                       if not card and task is not opener else {})
+            address = address or reply_transport_from_metadata(root, _turn_metadata(opener), anchor=False)
+            if card:
+                address = address or telegram_root_address(root, root_id or task_id, record=opener)
+            return _mirror_helper(bound, address) if card and address else address or bound
+    except (OSError, ValueError, TypeError, StoreError):
+        return None
+
+
+def telegram_root_address(root, root_task_id: str, *, record: dict | None = None) -> dict:
     """Where the bundled bridge accepted the owner message that began ``root_task_id``: its ``proven_address``,
-    marked ``root``, never that message's anchor; ``{}`` when it came another way or proves no bot and chat."""
+    marked ``root``, never that message's anchor; ``{}`` when it came another way or proves no bot and chat.
+    If the caller already read that turn's record, use its reference without reopening task storage."""
     if not root or not root_task_id:
         return {}
     from ouroboros.project_dialogue import resolve_owner_message_source
 
     try:
-        ref = _origin_ref(root, root_task_id)
+        ref = _origin_ref(root, root_task_id) if record is None else (
+            record.get("origin_message_ref") or _turn_metadata(record).get("origin_message_ref"))
         row = resolve_owner_message_source(root, ref) if ref else None
     except (OSError, ValueError, TypeError, StoreError):
         return {}

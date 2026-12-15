@@ -224,7 +224,7 @@ test('a keyed draft streamed across polls is one utterance where it began, live,
     const finished = live(done).card;
     assert.deepEqual(visible(finished), expected, 'its complete text takes the same place');
     assert.match(delegatedActivityBodyHtml(delegatedLineView(finished.items[0]), { expanded: true }),
-        /Full sources: <a [^>]*>seq 1–3<\/a> · <a [^>]*>seq 4–7<\/a> · <a [^>]*>seq 8–9<\/a> · <a [^>]*>seq 10–10<\/a>/,
+        /Full sources: <a [^>]*>seq 1–3 [^<]+<\/a> · <a [^>]*>seq 4–7 [^<]+<\/a> · <a [^>]*>seq 8–9 [^<]+<\/a> · <a [^>]*>seq 10–10 [^<]+<\/a>/,
         'the draft\'s and the complete text\'s records stay one click away though their rows folded');
 });
 
@@ -248,6 +248,27 @@ test('a re-read before the complete adds only its unseen fragments to the uttera
     assert.deepEqual(visible(replay(records, [1, 0])), [[['Chec'], 0]]);
 });
 
+test('terminal backfill joins both sides of already carried speech in journal order', () => {
+    const middle = activity(2, 3, [draft(3, 3, ' not')]);
+    const first = activity(0, 2, [draft(1, 2, 'I would', K1, { cuts: [[2, 2]] })]);
+    const last = activity(3, 4, [draft(4, 4, ' merge.')]);
+    first.source.ref = last.source.ref = activity(0, 4, []).source.ref;
+    const records = [middle, first, last];
+    const { card, updates } = live(records);
+    assert.equal(updates.at(-1).timelineUpdate, 'render', 'the folded suffix updates the earlier mounted row');
+    const expected = [[['I would not merge.'], 0]];
+    assert.deepEqual(visible(card), expected);
+    for (const order of [[2, 0, 1], [1, 2, 0]]) assert.deepEqual(visible(replay(records, order)), expected);
+    const joined = delegatedActivityBodyHtml(delegatedLineView(card.items[1]), { expanded: true });
+    assert.equal(joined.match(/class="chat-delegated-source"/g).length, 2, 'one link per downloadable original');
+    assert.match(joined, /seq 1–2 \(2 events\), seq 4–4 \(1 event\) · Download original/);
+    assert.match(joined, /seq 3–3 \(1 event\) · Download original/);
+    assert.deepEqual(visible(live([first, last]).card), [[['I would'], 0], [[' merge.'], 0]],
+        'without the middle there is no permission to assert either joined sentence');
+    const finished = live([...records, activity(4, 5, [complete(5, 5, 'The merge can wait.', K1, { updated: true })])]).card;
+    assert.deepEqual(visible(finished), [[['The merge can wait. [updated]'], 0]], 'the complete part still supersedes all fragments');
+});
+
 test('pieces are never joined across events no record read, nor by a window row that has no seq', () => {
     const first = activity(0, 3, [draft(2, 3, 'Both duplic')]);
     const unread = { ...first, gaps: [{ after_seq: 3, through_seq: 5, reason: 'read_bound:time' }] };
@@ -268,10 +289,9 @@ test('a draft is never joined across an event its record names as not read whole
     for (const order of [[0, 1], [1, 0]]) assert.deepEqual(visible(replay(across, order)), [[['the'], 0], [[' cat'], 1]]);
     const one = [activity(0, 4, [draft(1, 1, 'the'), draft(3, 3, ' cat')], hole)];
     assert.deepEqual(visible(live(one).card), [[['the', ' cat'], 1]], 'in one record too: two pieces');
-    // A later read that serves the lost event covers it: its gap line goes, and its words keep their own row
-    // rather than joining behind words that came after them.
+    // A later read that serves the lost event covers it: its gap line goes and the fragment takes its seq place.
     const filled = live([...across, activity(1, 2, [draft(2, 2, ' big')])]).card;
-    assert.deepEqual(visible(filled), [[['the'], 0], [[' cat'], 1], [[' big'], 0]]);
+    assert.deepEqual(visible(filled), [[['the big cat'], 0], [[], 1]]);
     assert.doesNotMatch(delegatedActivityBodyHtml(delegatedLineView(filled.items[1])), /Not read whole/);
 });
 
@@ -312,7 +332,7 @@ test('an exact re-read naming a hole still supersedes the window it replaces, wh
     assert.match(delegatedActivityBodyHtml(delegatedLineView(card.items[2])), /Not read whole: seq 5–5 \(unreadable\)/,
         'the hole keeps its own line');
     assert.match(delegatedActivityBodyHtml(delegatedLineView(card.items[0]), { expanded: true }),
-        /Full sources: <a [^>]*run-1-1-3-[^>]*>seq 1–3<\/a> · <a [^>]*run-1-4-7-[^>]*>seq 4–7<\/a>/, 'the retained sources stay reachable');
+        /Full sources: <a [^>]*run-1-1-3-[^>]*>seq 1–3 [^<]+<\/a> · <a [^>]*run-1-4-7-[^>]*>seq 4–7 [^<]+<\/a>/, 'the retained sources stay reachable');
     // An exact read that reached only part of the window's range leaves the window up, but its complete text is the one shown.
     const partial = activity(3, 5, [complete(4, 5, PARAGRAPH)], { gaps: [{ after_seq: 5, through_seq: 7, reason: 'read_bound:time' }] });
     const early = live([records[0], window, partial]).card;
@@ -354,21 +374,25 @@ test('a record that cannot say which speech it left out joins nothing across its
     const reread = activity(0, 3, [draft(1, 3, `${'A'.repeat(20)}\n⚠️ OMISSION NOTE: truncated at 6000 chars; original length 9000`,
         K1, { truncated: true, chars: 9000, cuts: [] })]);
     const card = live([first, reread, activity(3, 4, [draft(4, 4, 'cat')])]).card;
-    assert.deepEqual(words(card), [['the'], ['cat']]);
+    assert.deepEqual(words(card), [['the'], [''], ['cat']], 'the empty tail preview keeps its own omission line');
     assert.match(delegatedActivityBodyHtml(delegatedLineView(card.items[1])), /Continues beyond the preview shown above \(up to seq 3\)/);
 });
 
-test('a joined utterance keeps each piece\'s preview bound and every source reachable from its row', () => {
+test('a cut draft cannot absorb the next piece; both original sources stay reachable', () => {
     const cut = `${'A'.repeat(20)}\n⚠️ OMISSION NOTE: truncated at 6000 chars; original length 9000`;
     const records = [activity(0, 2, [draft(1, 2, cut, K1, { truncated: true, chars: 9000 })]), activity(2, 4, [draft(3, 4, 'tail.')])];
     const card = live(records).card;
-    assert.equal(card.items[1].delegatedView.hidden, true, 'the second row held only words of the draft');
+    assert.equal(card.items[1].delegatedView.hidden, false, 'nothing proves the text is contiguous');
     const html = delegatedActivityBodyHtml(delegatedLineView(card.items[0]));
-    assert.ok(html.indexOf('OMISSION NOTE') < html.indexOf('tail.'), html);
+    assert.match(html, /OMISSION NOTE/);
+    assert.doesNotMatch(html, /tail\./);
     assert.match(html, /Read it whole: <a class="chat-delegated-source" href="[^"]*run-1-1-2-[^"]+"/, 'the cut piece names its own source');
-    const expanded = delegatedActivityBodyHtml(delegatedLineView(card.items[0]), { expanded: true });
-    assert.match(expanded, /Full sources: <a [^>]*run-1-1-2-[^>]*>seq 1–2<\/a> · <a [^>]*run-1-3-4-[^>]*>seq 3–4<\/a>/,
-        'the folded row\'s source stays one click away');
+    const tail = delegatedActivityBodyHtml(delegatedLineView(card.items[1]), { expanded: true });
+    assert.match(tail, /tail\./);
+    assert.match(tail, /<a [^>]*run-1-3-4-[^>]*>seq 3–4 [^<]+<\/a>/, 'the next piece names its own source');
+    const identityCut = activity(0, 2, [draft(1, 2, 'First words', K1, { cuts: [], cuts_truncated: true })]);
+    assert.deepEqual(visible(live([identityCut, records[1]]).card), [[['First words'], 0], [['tail.'], 0]],
+        'the preview may be whole, but the missing identity detail does not earn a join');
 });
 
 test('the Answer label translates through the host strings', async () => {

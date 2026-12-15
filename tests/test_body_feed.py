@@ -435,7 +435,7 @@ def test_a_refusal_with_nothing_new_publishes_the_shown_ranges_availability_once
 
     started(world.root, "run-s", "task-s")
     _asleep(world, "task-s")
-    monkeypatch.setattr(delegate_activity, "_persist", lambda *_a: {})
+    monkeypatch.setattr(delegate_activity, "_persist", lambda *_a, **_kw: {})
     journal = Journal({"run-s": [_frames([_speech("run-s", 1, "earlier words " * 200)]),
                                  _engine_refusal("run_expired_by_retention", False)]})
     factory = _engine(journal)
@@ -478,6 +478,55 @@ def test_a_run_on_a_work_engine_is_followed_through_that_engine(world, monkeypat
     assert "from the work engine" in world.bus.frames()[0]["text"] and transport == made
     for gateway in transport:
         gateway.close()
+
+
+@pytest.mark.parametrize("fails", ["second_put", "first_record"])
+def test_a_read_cut_into_frames_resumes_after_the_last_frame_handed_and_never_ends_past_it(world, monkeypatch, fails):
+    """One read of an ended journal whose skipped seqs cut it into several frames (``delegate_activity._frames``), the
+    bus refusing the second, or the first frame failing before it was made: the beat neither ends the run nor moves
+    past the last frame handed over. The next beat reads again from there and hands the rest over once, then the run
+    ends. A read that brings nothing is quiet, not unhanded."""
+    from ouroboros import execution_domain
+
+    _asleep(world, "task-w")
+    entry = type("Bound", (), {"run_id": "run-w", "task_id": "task-w", "engine_ref": {}})()
+    served = [_speech("run-w", seq, f"Step {seq}.") for seq in range(2, 201, 2)]  # each skipped seq a hole
+    handed = 80 if fails == "second_put" else 0
+    journal = Journal({"run-w": ["", _frames(served, end=True),
+                                 _frames([e for e in served if e[0] > handed], end=True)]})
+    journal.release.set()  # the first read ends with nothing
+    monkeypatch.setattr(execution_domain, "run_gateway", lambda *_a, **_k: _engine(journal)())
+    real, puts, record, made = world.bus.put, [], delegate_activity._record, []
+
+    def put(event):
+        puts.append(event)
+        if fails == "second_put" and len(puts) == 2:
+            raise BrokenPipeError("the bus went away")
+        real(event)
+
+    def first_record(*args, **kwargs):  # nothing staged, nothing handed: the reader fails before its first frame
+        made.append(1)
+        if len(made) == 1:
+            raise OSError("the record could not be made")
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(world.bus, "put", put)
+    if fails == "first_record":
+        monkeypatch.setattr(delegate_activity, "_record", first_record)
+    feed = delegate_feed.Feed(world.root)
+    feed.live = {"task-w": {"chat_id": 7, "meta": {}, "attempt": 1, "direct": False}}
+    runtime, cursor, transport = type("Runtime", (), {"_gateway": None})(), delegate_feed._Cursor(), []
+    try:
+        assert feed._beat(runtime, entry, feed.live["task-w"], cursor, transport) is False and cursor.seq == 0
+        assert feed._beat(runtime, entry, feed.live["task-w"], cursor, transport) is None
+        assert cursor.seq == handed and len(world.bus.frames()) == handed // 80, "only through the frame handed over"
+        assert feed._beat(runtime, entry, feed.live["task-w"], cursor, transport) is delegate_feed._ENDED
+    finally:
+        for gateway in transport:
+            gateway.close()
+    assert [opened for _run, opened in journal.opens] == [0, 0, handed] and cursor.seq == 200
+    assert [part["seq"] for frame in world.bus.frames() for part in frame["progress_meta"]["delegated_activity"][
+        "parts"]] == list(range(2, 201, 2)), "every served seq shown once, in order"
 
 
 def test_the_body_records_an_async_questions_whole_set_fact_for_its_parent(world):

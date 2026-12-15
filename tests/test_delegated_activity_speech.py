@@ -320,8 +320,11 @@ def test_a_draft_with_a_fragment_that_never_passed_here_is_not_proven_either_way
                     _stream(5, ["Next", " block."], K2, complete="Next block, revised."),
                     _stream(8, ["Last", " one."], K3, complete="Last one, revised.")], **{lose: [2]})
     gateway, ctx = _gateway(daemon), _ctx(tmp_path, [])
-    lost, = _read(ctx, daemon, gateway, 1, 4)
-    part, = lost["parts"]
+    records = _read(ctx, daemon, gateway, 1, 4)
+    speech = [(record, part) for record in records for part in record["parts"]]
+    assert [(part["speech"]["op"], part["text"]) for _, part in speech] == (
+        [("fragment", "the"), ("complete", "the big cat")] if lose == "unreadable" else [("complete", "the big cat")])
+    lost, part = speech[-1]
     assert part["text"] == "the big cat" and not {"updated", "carried"} & part.keys(), \
         "an exact range that lost an event proves no draft whole: unknown, never a difference or an equality"
     assert _speech_lines(lost) == ["claude · a01: the big cat"], "its words stay whole for text readers"
@@ -346,8 +349,11 @@ def test_words_are_never_joined_across_an_event_this_reader_did_not_get_whole(tm
     assert [part["text"] for record in records for part in record["parts"]] == ["the", " cat"], \
         "the words on either side stay apart, never 'the cat'"
     reason = "not_served" if lose == "missing" else "unreadable"
-    assert records[-1]["gaps"] == [{"after_seq": 1, "through_seq": 2, "reason": reason}], "the record names what it lost"
-    assert f"not read whole: seq 2–2 ({reason})" in delegate_activity.progress_text(records[-1])
+    [(record, gap)] = [(record, gap) for record in records for gap in record.get("gaps", [])]
+    assert gap == {"after_seq": 1, "through_seq": 2, "reason": reason}, "the record names what it lost"
+    if lose == "unreadable":
+        assert (record["after_seq"], record["through_seq"], record["parts"]) == (1, 2, [])
+    assert f"not read whole: seq 2–2 ({reason})" in delegate_activity.progress_text(record)
     assert all(delegated_activity_meta(record, task_id="child") == record for record in records)
 
 
@@ -387,9 +393,9 @@ LATER_KEYS = [*_stream(7, ["Last", " one."], K3, complete="Last one, revised."),
 
 @pytest.mark.parametrize("coverage", ["missing", "unreadable", "window"])
 def test_no_key_of_a_record_without_exact_coverage_is_proven_either_way(tmp_path, coverage):
-    """Every comparison needs the gap-free exact range, not only the record's first key: an earlier block of the
-    same actor proves nothing about a later block whose fragment never passed here whole, or that a bounded window
-    shows. Its complete text still shows whole, and a later exact read proves its keys again."""
+    """An earlier key proves nothing about a block whose fragments cross a gap or appear only in a window.
+    A split at an unreadable event preserves exact neighbors: the complete text beyond it is whole without
+    proving its own draft, and establishes a boundary for the next key."""
     from ouroboros.gateways import claudexor_run_events
 
     lossy = coverage in ("missing", "unreadable")
@@ -397,20 +403,29 @@ def test_no_key_of_a_record_without_exact_coverage_is_proven_either_way(tmp_path
               else Daemon([TWO_KEYS, LATER_KEYS], stream=False))
     gateway, ctx = _gateway(daemon), _ctx(tmp_path, [])
     daemon.revealed = 1
-    first, = _records(ctx, gateway, 6, rows=[] if lossy else TWO_KEY_ROWS)
-    assert first["source"]["kind"] == ("run_events" if lossy else "timeline_window")
-    assert [(p["speech"], p["text"]) for p in first["parts"]] == [
-        ({"key": K1, "op": "complete"}, "Checking the file."), ({"key": K2, "op": "complete"}, "Next block.")]
-    assert not any({"updated", "carried"} & part.keys() for part in first["parts"]), \
-        "neither key's draft passed here whole: unknown, never a difference"
-    assert _speech_lines(first)[-1] == "claude · a01: Next block.", "its words stay whole for text readers"
+    records = _records(ctx, gateway, 6, rows=[] if lossy else TWO_KEY_ROWS)
+    assert {record["source"]["kind"] for record in records} == {"run_events" if lossy else "timeline_window"}
+    parts = [p for record in records for p in record["parts"]]
+    expected = [(K1, "complete", "Checking the file."), (K2, "complete", "Next block.")]
+    if coverage == "unreadable":
+        expected.insert(1, (K2, "fragment", "Next"))
+    assert [(p["speech"]["key"], p["speech"]["op"], p["text"]) for p in parts] == expected
+    assert not any({"updated", "carried"} & part.keys() for part in parts), \
+        "K2's incomplete draft cannot be compared; neither key is falsely marked revised or already carried"
+    gaps = [gap for record in records for gap in record.get("gaps", [])]
+    assert gaps == ([{"after_seq": 4, "through_seq": 5, "reason": "not_served" if coverage == "missing" else "unreadable"}]
+                    if lossy else [])
+    assert [line for record in records for line in _speech_lines(record)][-1] == "claude · a01: Next block.", \
+        "its complete words stay whole for text readers"
     if coverage == "window":
         daemon.stream = True
         claudexor_run_events._SUPPORT.clear()
     later, = _read(ctx, daemon, gateway, 2, 12, after=6)
     third, fourth = later["parts"]
-    assert "updated" not in third, \
-        "after a record that moved the cursor without exact coverage, a block's beginning is unknown again"
+    if coverage == "unreadable":
+        assert third["updated"] is True, "the exact K2 completion after the gap anchors K3's draft"
+    else:
+        assert "updated" not in third, "without an exact record after the gap, K3's beginning remains unknown"
     assert fourth["updated"] is True, "a later block begun behind one seen whole is proven again"
 
 
@@ -575,7 +590,10 @@ def _waited(tmp_path, monkeypatch, daemon):
 
 
 def _delivered(tmp_path, monkeypatch, frames):
-    """The same frames through supervisor delivery: live broadcast, bus, stored progress and history."""
+    """The same frames through supervisor delivery: live broadcast, bus, stored progress and history, while the child
+    and its root run."""
+    from supervisor import queue as task_queue
+
     (tmp_path / "logs").mkdir(exist_ok=True)
     (tmp_path / "logs" / "chat.jsonl").touch()
     live, outbound = [], []
@@ -591,6 +609,7 @@ def _delivered(tmp_path, monkeypatch, frames):
     delivery = SimpleNamespace(DRIVE_ROOT=tmp_path, RUNNING={"child": {"task": task}},
                                send_with_budget=message_bus.send_with_budget,
                                append_jsonl=lambda *_: pytest.fail("delivery raised"))
+    monkeypatch.setattr(task_queue, "RUNNING", {**delivery.RUNNING, "root": {"task": {"id": "root"}}})
     for frame in frames:
         events_chat_delivery._handle_send_message(frame, delivery)
     stored = dialogue_test.log_rows(tmp_path / "logs" / "progress.jsonl")
