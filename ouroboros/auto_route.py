@@ -11,7 +11,8 @@ no other. A model judges the request (P5); nothing here matches words, counts th
     (``metadata.lead == {"source": "main"}``). A model chosen for the chat, a room or the work is a pin; work that
     carries another lead, a continuation, a retry, a card answer, a place or a call is never judged.
   - What the evaluator reads: a fixed instruction, two host facts (an earlier message or a file exists and is not
-    shown) and this request's own typed words with credentials masked. No history, memory, card or attachment.
+    shown) and this request's own typed words with credentials masked. No history, memory, card or attachment, nor
+    the file names a web upload adds to its text; a request with no typed words is unjudged and asks nobody.
   - Transport: the raw model operation alone (``LLMClient.chat`` with no tools), where this host owns every byte of
     the request; a metered evaluator is the same call on its route's own API, refused here while its key cannot send.
     An Agent Run brings its own system prompt, tools, files and vendor memory, so it is never a substitute: a source
@@ -200,9 +201,12 @@ def _metadata(task: Mapping) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
-def request_words(task: Mapping) -> str:
-    """The words of a new unpinned Main request, else "". Only the door's own record of what was typed counts: the
-    composed task text can also hold a quoted reply, a card or an attachment manifest."""
+def request_words(task: Mapping) -> str | None:
+    """The typed words of a new unpinned Main request, "" where it has none (a file alone, a host placeholder), None for
+    any other work. Only the door's own record of what was typed counts: the composed task text can also hold a quoted
+    reply, a card or an attachment manifest, and the web composer's generated ``[Attached file: …]`` tail is removed
+    exactly as history does (``chat_uploads.web_attachment_caption``), never by likeness."""
+    from ouroboros.chat_uploads import web_attachment_caption
     from ouroboros.extension_late_result import restricted_return
     from ouroboros.owner_wait import fresh_input
     from ouroboros.route_choice import LEAD_KEY, lead_snapshot
@@ -212,15 +216,19 @@ def request_words(task: Mapping) -> str:
     if (execution_kind(task) != "direct" or not task.get("_is_direct_chat") or str(task.get("chat_id")) != "1"
             or str(task.get("type") or "task") != "task" or not fresh_input(dict(task))
             or metadata.get("work_kind") != "owner" or is_live_call(task) or restricted_return(task)):
-        return ""
+        return None
     if lead_snapshot(metadata.get(LEAD_KEY)) != {"source": "main"} or task.get("owner_model"):
-        return ""
+        return None
     if any(task.get(key) or metadata.get(key) for key in (
             "project_id", "model", "model_role", "parent_task_id", "delegation_role", "presence",
             "late_answer", "card_press", "ui_control")):
-        return ""
+        return None
     words = task.get("origin_message_text")
-    return words if isinstance(words, str) and words.strip() else ""
+    words = words if isinstance(words, str) else ""
+    snapshot = metadata.get("origin_message_snapshot")
+    if isinstance(snapshot, dict) and snapshot.get("attachments"):
+        words = web_attachment_caption({"text": words, "source": snapshot.get("source"), "attachments": snapshot["attachments"]})
+    return words if words.strip() else ""
 
 
 def offered_efforts(choice: Mapping) -> Tuple[str, ...]:
@@ -536,12 +544,14 @@ def choose_lead(agent: Any, task: dict) -> None:
     try:
         _return_lead(agent, task)
         choice = auto_route_setting()
-        words = request_words(task) if choice else ""
-        if not words:
+        words = request_words(task) if choice else None
+        if words is None:
             return
         row = {"ts": utc_now_iso(), "type": "auto_route", "task_id": str(task.get("id") or ""),
                "evaluator": choice["evaluator"], "verdict": "", "model": "", "proposed_effort": "", "effort": "", "cause": ""}
         row["model"] = _hold_unjudged(agent.env.drive_root, task, choice).get("model", "")
+        if not words:  # a file or a placeholder alone: nothing to judge, and still no paid answer
+            raise AutoUnavailable("no_typed_words")
         lead_account(choice)  # a pin this choice cannot keep costs no judgment
         row["verdict"], row["proposed_effort"] = _evaluate(agent.llm, task, words, choice, agent.env.drive_root)
         account = lead_account(choice)  # as pinned now: the owner may have pinned one meanwhile

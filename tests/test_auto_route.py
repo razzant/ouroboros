@@ -218,6 +218,27 @@ def test_the_evaluator_is_sent_this_requests_words_alone_with_no_tools(turn):
     assert (call["scope"].task_id, call["scope"].category) == ("turn", "auto_route")
 
 
+UPLOAD = {"origin_message_snapshot": {"source": "web", "attachments": [{"name": "quarterly-report.pdf", "upload": "u1"}]}}
+TAIL = "[Attached file: quarterly-report.pdf]"
+
+
+def test_a_web_uploads_file_names_never_reach_the_evaluator(turn):
+    """The composer writes each file's name under the typed words; history strips that exact tail, so does Auto."""
+    done = turn(request(origin_message_text=f"{WORDS}\n\n{TAIL}", metadata=UPLOAD))
+    [call] = done.llm.calls
+    assert "quarterly-report" not in json.dumps(call["messages"]) and WORDS in call["messages"][1]["content"]
+    assert "files or images that are not shown: yes" in call["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("main,lead", [(ASTRA, HELD), (PRICED, {"source": "auto", "model": ASTRA, "use_local": False})])
+@pytest.mark.parametrize("words", [TAIL, ""])  # the composer's tail alone; a host placeholder the door left no words for
+def test_a_file_without_typed_words_asks_nobody_and_opens_no_paid_answer(turn, main, lead, words):
+    save_owner({"OUROBOROS_MODEL": main})
+    done = turn(request(origin_message_text=words, metadata=UPLOAD))
+    assert not done.llm.calls and done.lead == done.stored["metadata"]["lead"] == lead
+    assert done.rows[0]["cause"] == "no_typed_words"
+
+
 def test_masking_that_cannot_finish_sends_nothing(turn, monkeypatch):
     from ouroboros.secret_masking import MaskingFailed
 
