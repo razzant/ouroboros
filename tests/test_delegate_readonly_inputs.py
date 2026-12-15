@@ -160,6 +160,38 @@ def test_input_copy_failure_is_typed_unrun_without_pending_engine_custody(tmp_pa
     assert _completion_verdict(record, {}) == "No start sent: input files not prepared; nothing was spent."
 
 
+@pytest.mark.parametrize("replaced", [False, True], ids=["owned-folder", "replaced-folder"])
+def test_interrupted_lineage_staging_cleans_only_its_own_folder(tmp_path, monkeypatch, replaced):
+    from ouroboros.delegate_readonly_inputs import CONTAINER, prepare_readonly_inputs
+    from ouroboros.task_custody import PublicationClosed, publication_fence
+    from ouroboros.tool_access import folderless_scratch_dir
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata.update(resource_intent={"kind": "explicit_none"}, parent_task_id="parent")
+    parent = tmp_path / "data/task_drives/parent"
+    parent.mkdir(parents=True)
+    for name in ("first.txt", "second.txt"):
+        (parent / name).write_text(name, encoding="utf-8")
+    root = folderless_scratch_dir(ctx, create=False) / CONTAINER / "cancelled"
+
+    def cancelled():
+        if not any(root.rglob("*.txt")):
+            return False
+        if replaced:
+            root.rename(root.with_name("moved"))
+            root.mkdir()
+            (root / "other.txt").write_bytes(b"other owner")
+        return True
+
+    with publication_fence(cancelled), pytest.raises(PublicationClosed):
+        prepare_readonly_inputs(ctx, root.name)
+    if replaced:
+        assert (root / "other.txt").read_bytes() == b"other owner"
+    else:
+        assert not root.exists()
+    assert (parent / "first.txt").read_text(encoding="utf-8") == "first.txt"
+
+
 @pytest.mark.parametrize("refused", ["invocation_folder", "task_scratch"])
 def test_a_folderless_readers_working_folder_that_cannot_be_made_says_no_start_was_sent(tmp_path, monkeypatch, refused):
     """A configured read-only helper in a folderless Project works in its own folder under its task's scratch. When

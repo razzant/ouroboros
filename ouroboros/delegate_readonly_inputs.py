@@ -27,16 +27,20 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import pathlib
 import sqlite3
 import stat
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from typing import Any, Dict, List, NamedTuple, Optional
 
 from ouroboros.delegate_git_range import FIELDS, ROOTS, STAGED_INDEX, range_span, reader_root, validated_range
+from ouroboros.force_remove import force_rmtree
+
+log = logging.getLogger(__name__)
 
 CONTAINER = "delegated_readonly_inputs"
 SELECTED_DIR = "inputs/selected"
@@ -498,7 +502,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
     address before it is published. Any failure refuses the whole selection."""
     from ouroboros import task_source_store as tss
-    from ouroboros.artifact_storage import temporary_sibling
+    from ouroboros.artifact_storage import temporary_sibling, unlink_owned_temp
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
 
     def identity(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -509,7 +513,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     for index, row in enumerate(rows):
         base = identity(row)
         name = row["path"] if "git_range" in row else pathlib.PurePath(row["source"]).name
-        staging = None
+        staging, owned = None, None
         try:
             recorded = {"sha256": row["sha256"], "size": row["size"]} if row.get("local") else {}
             expected = _agreed_input_identity(row.get("_expected", {}), recorded,
@@ -524,6 +528,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                 if row.get("_contained"):  # a capture only its task's container holds: its verified rows, staged
                     staging.parent.mkdir(parents=True, exist_ok=True)
                     with staging.open("xb") as sink:
+                        owned = os.fstat(sink.fileno())
                         for chunk in tss.iter_source_chunks(*row["_contained"][0]):
                             sink.write(chunk)
                     measured = stream_artifact_file(staging, expected=expected)
@@ -531,18 +536,19 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                     # a work file's bytes: the streamed confined intake, never a service open
                     staging.parent.mkdir(parents=True, exist_ok=True)
                     with staging.open("xb") as sink:
+                        owned = os.fstat(sink.fileno())
                         measured = work_domain.measure(origin, sink)
                     if any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
                            for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
                 else:
                     measured = copy_artifact_file(origin, staging, expected=expected)
+                    owned = staging.lstat()
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional
                 if receiving is not None:
                     _admit_copy_address(receiving, local)
                 local.parent.mkdir(parents=True, exist_ok=True)
                 if local.exists() or local.is_symlink():  # a repeated selection's same bytes stay; others refuse
-                    staging.unlink()
                     try:
                         if local.is_symlink():
                             raise OSError("a link")
@@ -551,15 +557,19 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                         raise OSError(f"{local} already holds other bytes; nothing was overwritten") from None
                 else:
                     staging.replace(local)
+                    owned = None
         except (OSError, ValueError, sqlite3.Error) as exc:  # sqlite3.Error: a selected capture's container
-            if staging is not None:  # a failed copy leaves no staged bytes
-                staging.unlink(missing_ok=True)
             status = ("changed" if isinstance(exc, ArtifactIdentityError) else
                       "denied" if isinstance(exc, PermissionError) else "copy_failed")
+            earlier = [{key: value for key, value in row.items() if key not in ("local", "retained")}
+                       for row in receipt]
             raise InputSelectionError("input_files_unavailable", (
                 "A selected input could not be prepared unchanged, so nothing was started; earlier rows were copied "
-                "but are not delivered."), [*receipt, {**base, "status": status, "detail": str(exc)}, *(
+                "but are not delivered."), [*earlier, {**base, "status": status, "detail": str(exc)}, *(
                     {**identity(later), "status": "not_attempted"} for later in rows[index + 1:])]) from exc
+        finally:
+            if staging is not None:
+                unlink_owned_temp(staging, owned)
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})
     return receipt
@@ -601,10 +611,30 @@ def _retain_selection(ctx, entries, folder, receiving=None):
                    if any("git_range" in entry for entry in entries) else None)
         rows = resolve_selection(ctx, entries, receiving, range_dir=staging)
         root = _retained_root(ctx, folder)
-        root.mkdir(parents=True, exist_ok=False)
-        receipt = copy_selection(rows, root, receiving=receiving)
-        _write_manifest(root, [], receipt)
-        return receipt
+        with _staging_root(root):
+            receipt = copy_selection(rows, root, receiving=receiving)
+            _write_manifest(root, [], receipt)
+            return receipt
+
+
+@contextmanager
+def _staging_root(root: pathlib.Path, *, working_folder: bool = False):
+    """An unfinished invocation owns only the folder it just created, never a prior selection."""
+    _folder_step(root.mkdir, parents=True, exist_ok=False, own=working_folder)
+    created = root.lstat()
+    try:
+        yield
+    except BaseException:
+        try:
+            if created.st_ino and os.path.samestat(created, root.lstat()):
+                force_rmtree(root)
+                if os.path.lexists(root):
+                    log.warning("Incomplete delegated input staging remains at %s", root)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.warning("Could not remove incomplete delegated input staging at %s", root, exc_info=True)
+        raise
 
 
 def start_inputs(ctx: Any, authority: Any, invocation_id: str, input_files: Any, prepared: Any,
@@ -721,13 +751,13 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
         note = _selection_note(manifest, outside, inside_scope=False)
         return ReadonlyInputs(scope, "\n" + note, outside, note, named)
     root = container / invocation_id
-    _folder_step(root.mkdir, parents=True, exist_ok=False)
-    lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
-    receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
-    _write_manifest(root, lineage, receipt)
-    if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:  # the scope the engine reads
-        receipt = [{**row, "local": str(delivered / pathlib.Path(row["local"]).relative_to(root))} for row in receipt]
-        root = delivered
+    with _staging_root(root, working_folder=True):
+        lineage = [] if rows else _lineage_copies(ctx, root)  # a nonempty selection is the whole set
+        receipt = [{**row, "carrier": "scope"} for row in copy_selection(rows, root)]
+        _write_manifest(root, lineage, receipt)
+        if (delivered := _work_delivery(ctx, invocation_id, root, receipt, root)) is not None:
+            receipt = [{**row, "local": str(delivered / pathlib.Path(row["local"]).relative_to(root))} for row in receipt]
+            root = delivered
     note = _selection_note(root / "inputs.json", receipt, inside_scope=True, scope=root) if receipt else ""
     return ReadonlyInputs(str(root), (
         "\nREADONLY INPUTS: This invocation has its own scratch scope, not a workspace grant. "

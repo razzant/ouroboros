@@ -30,8 +30,10 @@ from ouroboros.temp_sweep import atomic_temp_path as temporary_sibling, is_atomi
 from ouroboros.utils import file_identity
 
 _FICLONE = 0x40049409  # _IOW(0x94, 9, int), <linux/fs.h>
+_COPY_CHUNK = 1 << 20
 FLOOR_BYTES = 64 * 1024  # under it a file gains little and costs one rewrite (decmpfs blocks, FSEvents)
 _BLOCK = 4096  # one allocation block: the least a compression must save
+_ZERO_BLOCK = bytes(_BLOCK)
 # What one lstat decides for good about a file as it stands: a paced pass neither reads nor counts these.
 STAT_SKIPS = ("not_regular", "dataless", "small", "linked", "compressed_already")
 # What is decided without reading the file (that lstat, or one more question to the volume): a paced pass
@@ -105,21 +107,29 @@ def _ficlone(source: pathlib.Path, destination: pathlib.Path) -> bool:
         reader = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return False
+    owned, cloned = None, False
     try:
         if not stat.S_ISREG(os.fstat(reader).st_mode):
             return False
         with open(destination, "xb") as writer:
-            try:
-                fcntl.ioctl(writer.fileno(), _FICLONE, reader)
-                return True
-            except OSError:
-                pass
+            owned = os.fstat(writer.fileno())
+            fcntl.ioctl(writer.fileno(), _FICLONE, reader)
+        cloned = True
+        return True
     except OSError:
         return False
     finally:
         os.close(reader)
-    destination.unlink(missing_ok=True)  # the empty file of a refused clone
-    return False
+        if not cloned:
+            unlink_owned_temp(destination, owned)
+
+
+def unlink_owned_temp(path: pathlib.Path, owned: Optional[os.stat_result]) -> None:
+    """Discard a temporary only while its name still identifies the file this attempt created."""
+    if owned is not None and owned.st_ino:
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(path.lstat(), owned):
+                path.unlink()
 
 
 def compression_sibling(path: pathlib.Path) -> pathlib.Path:
@@ -338,7 +348,34 @@ class ArtifactIdentityError(OSError):
         self.source_path, self.source_stamp = source_path, source_stamp
 
 
-def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -> Dict[str, Any]:
+def _write_sparse_chunk(sink, chunk: bytes) -> bool:
+    """Write a chunk to a new file, skipping runs of zero blocks. True ends in a hole."""
+    if _ZERO_BLOCK not in chunk and chunk != _ZERO_BLOCK[:len(chunk)]:
+        sink.write(chunk)
+        return False
+    if chunk.count(b"\0") == len(chunk):
+        sink.seek(len(chunk), os.SEEK_CUR)
+        return True
+
+    view = memoryview(chunk)
+    data_at = written_to = 0
+    for offset in range(0, len(chunk), _BLOCK):
+        end = min(offset + _BLOCK, len(chunk))
+        if chunk.startswith(_ZERO_BLOCK[:end - offset], offset):
+            if data_at < offset:
+                if data_at > written_to:
+                    sink.seek(data_at - written_to, os.SEEK_CUR)
+                sink.write(view[data_at:offset])
+                written_to = offset
+            data_at = end
+    if data_at > written_to:
+        sink.seek(data_at - written_to, os.SEEK_CUR)
+    if data_at < len(chunk):
+        sink.write(view[data_at:])
+    return data_at == len(chunk)
+
+
+def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None, _sparse: bool = False) -> Dict[str, Any]:
     """Hash/copy regular bytes in bounded chunks; prove descriptor/path stability
     through EOF and ``expected`` identity before publication. Missing/changing bytes
     fail. Borrowed binary regular handles (completed spools included) read from zero,
@@ -359,13 +396,18 @@ def stream_artifact_file(path: Any, sink: Any = None, *, expected: Any = None) -
         if not isinstance(handle.read(0), bytes):
             raise OSError("artifact source must be a binary file")
         handle.seek(0)
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            if sink is not None:
+        trailing_hole = False
+        for chunk in iter(lambda: handle.read(_COPY_CHUNK), b""):
+            if _sparse:
+                trailing_hole = _write_sparse_chunk(sink, chunk)
+            elif sink is not None:
                 sink.write(chunk)
             digest.update(chunk)
             size += len(chunk)
             if size > before.st_size:
                 raise OSError(f"artifact source size changed during read: {path}")
+        if trailing_hole:
+            sink.truncate(size)  # a seek through a trailing hole does not extend the file
         if (file_identity(before) != file_identity(os.fstat(handle.fileno()))
                 or (source_path is not None and file_identity(before) != file_identity(source_path.stat()))):
             raise OSError(f"artifact source changed during read: {path}")
@@ -388,7 +430,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     """Publish a verified file copy atomically; preserve any prior bytes on failure. Inside a
     ``task_custody.publication_fence`` a closed generation starts no copy. A block-sharing clone
     (``artifact_storage``) is taken where the filesystem gives one, its own bytes verified; else streamed
-    in bounded chunks. ``clone=False`` always streams (a file a later compression must find unshared). An
+    in bounded chunks, skipping zero blocks on POSIX while hashing their logical zeros. ``clone=False``
+    always streams (a file a later compression must find unshared). An
     int ``mode`` stands in for ``shutil.copystat``: these permission bits and the copy's own times, never the
     source's; a clone keeps only harmless flags and extended attributes (compression included), as
     ``clone_or_copy2``'s does, since an immutable or append-only source is never cloned. ``exclusive`` gives the copy
@@ -404,9 +447,11 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
     temporary = temporary_sibling(destination)  # the atomic signature the temp sweep reaps after a hard kill
     from ouroboros.store import is_sqlite_file, is_wal_index  # a store file streams: a clone opens and closes it
 
+    owned = None
     try:
         if (clone and source_path is not None and not is_sqlite_file(source_path) and not is_wal_index(source_path)
                 and clone_file(source_path, temporary)):
+            owned = temporary.lstat()
             try:
                 measured = stream_artifact_file(temporary, expected=expected)
             except ArtifactIdentityError:
@@ -415,7 +460,8 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
                 raise
         else:
             with temporary.open("xb") as sink:
-                measured = stream_artifact_file(source, sink, expected=expected)
+                owned = os.fstat(sink.fileno())
+                measured = stream_artifact_file(source, sink, expected=expected, _sparse=os.name == "posix")
         if mode is not None:
             os.chmod(temporary, mode)  # a clone carries the source's mode; the clone seam set its own times
         elif source_path is not None:
@@ -424,4 +470,4 @@ def copy_artifact_file(source: Any, destination: pathlib.Path, *, expected: Any 
             temporary.replace(destination)
         return measured
     finally:
-        temporary.unlink(missing_ok=True)
+        unlink_owned_temp(temporary, owned)

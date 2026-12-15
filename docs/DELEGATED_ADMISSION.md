@@ -189,13 +189,16 @@ still refuses remotely (`remote_directory_unsupported`). Folderless readonly and
 investigation starts stage every permitted lineage file unless a nonempty
 `input_files` selection replaces them (3b), a scheduled origin's whole `task_drive`/`artifact_store` included
 (`tool_access_reads.scheduled_origin`), bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
-taken at one instant, else a full copy by bounded stream. An uncompressed record in `record_compression.in_scope` where
+taken at one instant, else a bounded stream. On POSIX the stream skips zero blocks in the new file
+so a sparse-capable destination leaves them unallocated. Size and SHA-256 cover every logical byte.
+Other platforms write the same bytes with the portable stream. An uncompressed record in `record_compression.in_scope` where
 compression is supported, a store file and an immutable or append-only source always stream. One
 unreadable or unavailable file (including a slot a Free moved without settling), a nonregular entry such as an
 `artifact_store` socket, a Free crossing the walk, or an unreadable schedule receipt refuses the start
 (`readonly_inputs_unavailable`). A `task_drive` entry must resolve to the path the walk found: a rewritten name
 could mistake a file for a socket. The walk's `InputUnavailable` errors suggest a nonempty `input_files` selection;
-raw I/O errors may report only their cause. Denied or released entries and admitted `task_drive` sockets are left out.
+raw I/O errors may report only their cause. Failed staging removes the invocation folder when it can still
+verify ownership. Denied or released entries and admitted `task_drive` sockets are left out.
 A folder no private copy serves (a data-drive subfolder, an
 ignored starting folder) refuses typed, naming `access='readonly'`. A read-only child
 (an explicit `readonly` lowering, Observe, or a Presence ceiling without a
@@ -469,7 +472,9 @@ requesting another.
 
 The selecting task's artifact store retains verified bytes under
 `source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/inputs/selected/<sha256[:16]>/<name>`
-with an `inputs.json` source map. A schedule receipt gives the caller its absolute
+with an `inputs.json` source map. Ordinary local file copies use the same verified stream as automatic
+lineage staging. A failed retention attempt removes its incomplete folder when it can still verify ownership.
+A schedule receipt gives the caller its absolute
 `read_file` address, subject to ordinary read policy. A colliding occupied address refuses. Long paths
 can still fail on Windows. Source handles survive drive retirement, stay out of
 deliverables and automatic lineage walks, and can themselves be selected explicitly.

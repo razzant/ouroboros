@@ -95,6 +95,45 @@ def _expected(ctx):
     return [drive / "a" / "same.txt", drive / "отчёт.bin", ctx.repo_dir / "src" / "same.txt"]
 
 
+@pytest.mark.parametrize("has_data", [True, False], ids=["mixed-extents", "all-hole"])
+def test_folderless_selected_input_keeps_holes_when_clone_is_unavailable(tmp_path, monkeypatch, has_data):
+    from ouroboros import artifact_storage
+
+    if os.name != "posix":
+        pytest.skip("POSIX sparse fallback")
+    ctx, engine = _ctx(tmp_path, monkeypatch, folderless=True)
+    source = _drive(ctx) / "sparse.bin"
+    source.parent.mkdir(parents=True)
+    size = 4 << 20
+    with source.open("wb") as handle:
+        if has_data:
+            for offset in (1 << 16, (1 << 18) + 11, (2 << 20) + 11):
+                handle.seek(offset)
+                handle.write(b"fictional input")
+        handle.truncate(size)
+    if source.stat().st_blocks * 512 >= size // 8:
+        pytest.skip("this filesystem does not expose sparse allocation")
+    expected = hashlib.sha256(source.read_bytes()).hexdigest()
+    clone_attempts = []
+    monkeypatch.setattr(artifact_storage, "clone_file", lambda src, dst: clone_attempts.append(src) or False)
+
+    result = _start(ctx, input_files=[{"root": "task_drive", "path": source.name}])
+    assert result["status"] == "started", result
+    [row] = result["input_files"]
+    retained, local = (pathlib.Path(row[key]) for key in ("retained", "local"))
+    assert clone_attempts == [source, retained]
+    assert local.is_relative_to(engine.requests[0]["scope"]["root"])
+    assert (row["size"], row["sha256"]) == (size, expected)
+    for copied in (retained, local):
+        assert copied.stat().st_size == size
+        assert copied.stat().st_blocks * 512 < size // 8
+        assert hashlib.sha256(copied.read_bytes()).hexdigest() == expected
+    assert not source.samefile(retained) and not retained.samefile(local)
+    with source.open("r+b") as handle:
+        handle.write(b"changed")
+    assert hashlib.sha256(local.read_bytes()).hexdigest() == expected
+
+
 def test_repository_start_keeps_its_root_and_names_verified_copies_outside_it(tmp_path, monkeypatch):
     ctx, engine = _ctx(tmp_path, monkeypatch)
     selection = _sources(ctx)
@@ -395,6 +434,9 @@ def test_a_copy_failure_is_never_prepared(tmp_path, monkeypatch, failure):
 
     ctx, engine = _ctx(tmp_path, monkeypatch)
     selection = _sources(ctx)
+    older = _retained_home(ctx) / "older" / "kept.txt"
+    older.parent.mkdir(parents=True)
+    older.write_bytes(b"prior selection")
     real = artifacts.copy_artifact_file
     calls = []
 
@@ -408,10 +450,13 @@ def test_a_copy_failure_is_never_prepared(tmp_path, monkeypatch, failure):
     result = _start(ctx, input_files=selection)
     assert result["reason"] == "input_files_unavailable" and result["definitely_unrun"] is True, result
     assert [row["status"] for row in result["input_files"]] == ["prepared", "copy_failed", "not_attempted"]
+    assert all("local" not in row and "retained" not in row for row in result["input_files"])
     assert result["input_files"][1]["detail"] == str(failure)
     assert result["host_code"] == "TOOL_REPORTED_FAILURE", result
     assert "receipt" not in result and "receipt:" not in json.dumps(result), "a refusal is its own answer"
     assert engine.requests == [] and not custody.pending_invocations(ctx.drive_root)
+    assert list(_retained_home(ctx).iterdir()) == [older.parent]
+    assert older.read_bytes() == b"prior selection"
 
 
 @pytest.mark.parametrize("reason", ["attachment_path_unknown", "attachment_manifest_unavailable"])

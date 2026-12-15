@@ -208,6 +208,49 @@ def test_identity_verification_is_unchanged_on_the_clone_path(tmp_path):
     assert measured == _measured(destination)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX sparse fallback")
+def test_sparse_stream_refuses_a_source_changed_during_copy(tmp_path, monkeypatch):
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    with source.open("wb") as handle:
+        handle.truncate(2 << 20)
+    expected = _measured(source)
+    destination.write_bytes(b"previous result")
+    write_chunk = artifact_storage._write_sparse_chunk
+
+    def changed(sink, chunk):
+        trailing = write_chunk(sink, chunk)
+        with source.open("r+b") as handle:
+            handle.truncate(1 << 20)
+        return trailing
+
+    monkeypatch.setattr(artifact_storage, "_write_sparse_chunk", changed)
+    with pytest.raises(OSError, match="source changed"):
+        artifacts.copy_artifact_file(source, destination, expected=expected, clone=False)
+    assert destination.read_bytes() == b"previous result"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["destination", "source"]
+
+
+def test_verified_stream_can_write_hole_bytes_to_a_sink_without_seek(tmp_path):
+    source = tmp_path / "source"
+    with source.open("wb") as handle:
+        handle.write(b"first")
+        handle.truncate(8192)
+    chunks = []
+    sink = SimpleNamespace(write=chunks.append)
+    assert artifacts.stream_artifact_file(source, sink) == _measured(source)
+    assert b"".join(chunks) == source.read_bytes()
+
+
+def test_copy_leaves_an_occupied_temporary_name_untouched(tmp_path, monkeypatch):
+    source, destination, temp = (tmp_path / name for name in ("source", "destination", "occupied"))
+    source.write_bytes(b"input")
+    temp.write_bytes(b"other writer")
+    monkeypatch.setattr(artifact_storage, "temporary_sibling", lambda _: temp)
+    with pytest.raises(FileExistsError):
+        artifacts.copy_artifact_file(source, destination)
+    assert temp.read_bytes() == b"other writer" and not destination.exists()
+
+
 @pytest.mark.parametrize("kind", ["directory", "fifo"])
 def test_a_source_that_is_not_a_regular_file_is_refused_before_any_clone(tmp_path, monkeypatch, kind):
     """A directory would be cloned whole (and its temporary could not be unlinked), a writerless FIFO's
