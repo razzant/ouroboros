@@ -327,19 +327,22 @@ def map_backend_path(executor: ExecutorRef, path_text: str) -> pathlib.Path:
     return map_backend_path_lexical(executor, path_text).resolve(strict=False)
 
 
-def map_backend_path_lexical(executor: ExecutorRef, path_text: str) -> pathlib.Path:
+def map_backend_path_lexical(executor: ExecutorRef, path_text: str, *, posix_names: bool = False) -> pathlib.Path:
     """Map a backend path without resolving descendant symlinks.
 
     Policy callers need the lexical spelling to detect a path that originated
     under a configured output root before canonicalization can move it into a
     different allowed root.  Execution and ordinary path consumers continue to
-    use ``map_backend_path`` and receive the resolved host path.
+    use ``map_backend_path`` and receive the resolved host path. Use ``posix_names``
+    for a path already emitted by a POSIX work process, where backslash is a name byte.
     """
-    normalized = str(path_text or "").replace("\\", "/").rstrip("/")
+    normalized = str(path_text or "")
+    normalized = (normalized if posix_names else normalized.replace("\\", "/")).rstrip("/")
     if not normalized.startswith("/"):
         raise BackendPathNoMatch(f"backend path is not absolute: {path_text}")
     for mapping in sorted(executor.mappings, key=lambda item: len(item.backend_path.rstrip("/")), reverse=True):
-        base = str(mapping.backend_path or "").replace("\\", "/").rstrip("/")
+        base = str(mapping.backend_path or "")
+        base = (base if posix_names else base.replace("\\", "/")).rstrip("/")
         if not base:
             continue
         if normalized != base and not normalized.startswith(base + "/"):

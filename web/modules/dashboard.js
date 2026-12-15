@@ -211,8 +211,11 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     let updateReading = null;
     let updateInstall = null;
     const sameAnswer = (a, b) => (a?.key ?? a?.text) === (b?.key ?? b?.text) && a?.owner === b?.owner
-        && a?.checkedAt === b?.checkedAt && sameHead(a?.head, b?.head) && a?.channel === b?.channel && a?.state === b?.state
-        && a?.localRestart === b?.localRestart && sameDashboardInstall(a?.install, b?.install);
+        && a?.ticket === b?.ticket && a?.checkedAt === b?.checkedAt && sameHead(a?.head, b?.head) && a?.channel === b?.channel && a?.state === b?.state
+        && a?.checkoutUnverified === b?.checkoutUnverified && a?.localRestart === b?.localRestart
+        && sameDashboardInstall(a?.install, b?.install);
+    const olderCheckoutReading = (held, answer) => (held?.checkoutUnverified || answer.checkoutUnverified)
+        && held?.ticket > answer.ticket;
     // A reading that names no channel, or only says a read is under way or did not arrive, is not the channel's.
     const passing = (reading) => !reading.channel || ['loading', 'checking', 'status_unavailable'].includes(reading.state);
     // Whether the channel's reading the row holds outranks an arriving one, which then changes nothing: an older check
@@ -222,6 +225,7 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
     // "unknown" when its git status failed). Another channel's reading is that channel's.
     function readingOutranks(held, answer) {
         if (!held || (held.channel && answer.channel && held.channel !== answer.channel)) return false;
+        if (answer.checkoutUnverified) return false; // a refusal has no stamped check to order
         if (!sameHead(held.head, answer.head)) return answer.ticket > 0 && held.ticket > answer.ticket;
         if (newerStamp(held.checkedAt, answer.checkedAt)) return true;
         if (passing(held)) return false;
@@ -229,11 +233,13 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             || (!held.checkedAt && !answer.checkedAt && held.state === 'check_failed' && ['unchecked', 'unknown'].includes(answer.state));
     }
     function takeUpdate(answer, byHeader = false) {
+        if (olderCheckoutReading(updateReading, answer)) return;
         if (answer.install && !installOutranks(updateInstall?.install, answer.install)) updateInstall = answer;
         const left = !byHeader && answer.channel && headerUpdate?.channel && answer.channel !== headerUpdate.channel;
         // An unlabelled header snapshot is an accepted selection change, not a panel read of the last channel.
         if (byHeader && updateReading?.channel && updateReading.channel !== answer.channel) updateReading = null;
-        if (left || answer.localRestart || answer.install?.show || readingOutranks(updateReading, answer)) return;
+        if (left || answer.localRestart || readingOutranks(updateReading, answer)) return;
+        if (answer.install?.show && !(answer.checkoutUnverified || updateReading?.checkoutUnverified)) return;
         updateReading = answer;
     }
 
@@ -285,7 +291,9 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
             // Open: on screen in this pane, or under Settings' list, whose row then says this same answer (live_pages.js).
             const open = (paneShown && state.dashboardActiveSubtab === tab) || livePageShown(tab) === 'settings';
             const answer = tab === 'costs' ? (own && open ? { ...own, owner: fallback?.owner } : fallback)
-                : tab === 'updates' ? ((open || own?.localRestart) && own)
+                : tab === 'updates' ? (updateReading?.checkoutUnverified && !(own?.ticket >= updateReading.ticket) && updateReading)
+                    || ((open || own?.localRestart) && own)
+                    || (updateReading?.checkoutUnverified && updateReading)
                     || (updateInstall?.install.show && updateInstall) || updateReading || fallback : own || fallback;
             const words = row.querySelector('[data-dashboard-answer]');
             const said = answer?.say ? answer.say(words) : answer?.text;
@@ -416,10 +424,11 @@ export function initDashboard({ state, ws, layers = null, openSettings = null, s
         // `ticket` orders the header's read among the page's (installOutranks); `checkFailed`: its check of this channel
         // failed, answered or not, so the row no longer says "not checked" (updateVerdict).
         noteUpdateStatus(status, { ticket = 0, checkFailed = false } = {}) {
-            updateFromHeader = status;
             let answer;
             try { if (status) answer = updateReadingForDashboard(status, updateVerdict(status, '', '', checkFailed), '', ticket); } catch { return; }
-            if (!answer || sameAnswer(headerUpdate, answer)) return;
+            if (!answer || olderCheckoutReading(headerUpdate, answer) || olderCheckoutReading(updateReading, answer)
+                || sameAnswer(headerUpdate, answer)) return;
+            updateFromHeader = status;
             headerUpdate = answer;
             takeUpdate(answer, true);
             if (state.activePage === 'dashboard') paintAnswers();

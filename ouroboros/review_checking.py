@@ -899,9 +899,53 @@ def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:
     home = seat_dir(data_root, task_id, operation_id)
     try:
         marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
-        return json.loads((_capture_directory(home, marker) / "summary.json").read_text(encoding="utf-8"))
+        return _capture_summary(home, marker)
     except (OSError, ValueError, CheckingAreaUnavailable):
         return {}
+
+
+def _capture_summary(home: pathlib.Path, marker: Mapping[str, Any]) -> dict:
+    return json.loads((_capture_directory(home, marker) / "summary.json").read_text(encoding="utf-8"))
+
+
+def read_one_shot_capture(data_root: Any, task_id: str, operation_id: str, *, execution_root: str,
+                          source: Mapping, reported: Mapping, legacy_run_id: str = "") -> tuple[dict, str]:
+    """Match a one-shot copy and its reported capture to the operation's current capture generation.
+
+    Accepts the host-side path from the recorded execution, not a path nominated by the reviewer.
+    No capture, materialization or release: even after cleanup the marker and summary are the witnesses.
+    """
+    home = seat_dir(data_root, task_id, operation_id)
+    try:
+        marker = json.loads((home / "checking.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, "checking_copy_unrecorded"
+    if not isinstance(marker, dict):
+        raise ValueError("checking marker is not an object")
+    if (marker.get("task_id"), marker.get("operation_id")) != (task_id, operation_id) or any(
+        marker.get(key) for key in ("thread_seat", "held_home", "materializing")
+    ):
+        return {}, "checking_copy_foreign"
+    area = unindexed(home, "area", marker.get("area"))
+    if str(area) != execution_root or marker.get("area") != execution_root:
+        return {}, "checking_copy_foreign"
+    if str(marker.get("legacy_run_id") or "") != legacy_run_id:
+        return {}, "checking_capture_for_another_run"
+    if not source or marker.get("source") != source:
+        return {}, "checking_source_differs"
+    try:
+        saved = _capture_summary(home, marker)
+    except FileNotFoundError:
+        return {}, "checking_capture_unproven"
+    if not isinstance(saved, dict):
+        raise ValueError("checking capture summary is not an object")
+    status = saved.get("status")
+    if status not in _RECEIPTED or any(
+        reported.get(key) != saved.get(key) for key in ("status", "source", "evidence_dir")
+    ) or saved.get("source") != source:
+        return {}, "checking_capture_unproven"
+    gaps = saved.get("gaps")
+    return {"status": status, "gap_count": len(gaps) if isinstance(gaps, list) else None}, ""
 
 
 CHECKING_REVIEWER_INSTRUCTIONS = (

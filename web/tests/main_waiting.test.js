@@ -3,10 +3,13 @@
 // and one amber pill in the composer row reaches whichever of them is off screen.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ElementStub, installDom, nextFrame, restoreDom } from './chat_dom_fixture.js';
+import { ElementStub, installDom, nextFrame, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
+import { createChatInstance } from '../modules/chat.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
+import { createModelWaitController } from '../modules/model_wait.js';
 import { createTaskResumeButton, resumeEligible, taskControlBusy } from '../modules/task_control_menu.js';
+import { bindWorkPortal } from '../modules/work_portal.js';
 import { resumeAttemptWords } from '../modules/work_status.js';
 
 const turn = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -21,11 +24,15 @@ const action = (id, patch = {}) => ({ task_id: id, activity_id: id, project_id: 
     attention_reason: 'budget', model_waits: {}, ...patch });
 const census = ({ questions = [], actions = [], complete = true } = {}) => ({ current_questions: questions,
     current_questions_complete: complete, main_attention: actions, main_attention_complete: complete });
+const wait = (id, patch = {}) => ({ wait_id: id, revision: 1, task_attempt: 1, state: 'waiting', reason: 'auth',
+    role: 'main', model: 'openai::primary-test', refusal_code: 'api_key_auth', requires_owner_action: true, ...patch });
+const access = (id, waits) => action(id, { phase: 'working', pause_cause: undefined, can_resume: false,
+    attention_reason: 'model_access', model_waits: waits });
 
 // The lookups main_waiting.js makes, answered the browser's way: descendants by class and data
 // attributes (`.chat-quiz-card[data-task-id="t"][data-quiz-id="q"]`) and `closest('.chat-bubble')`.
 function browserQueries(t) {
-    const { querySelector, closest } = ElementStub.prototype;
+    const { querySelector, querySelectorAll, closest } = ElementStub.prototype;
     const parse = selector => selector.match(/^\.([\w-]+)((?:\[data-[\w-]+="[^"]*"\])*)$/);
     const matches = (node, [, name, attrs]) => node.classList.contains(name)
         && [...attrs.matchAll(/\[data-([\w-]+)="([^"]*)"\]/g)].every(([, key, value]) =>
@@ -46,7 +53,13 @@ function browserQueries(t) {
         for (let node = this; node; node = node.parentElement) if (matches(node, parsed)) return node;
         return null;
     };
-    t.after(() => Object.assign(ElementStub.prototype, { querySelector, closest }));
+    // The wait editor disables all of its form controls with a list of tag selectors.
+    ElementStub.prototype.querySelectorAll = function(selector) {
+        if (!/^[a-z][\w-]*(?:\s*,\s*[a-z][\w-]*)+$/i.test(selector)) return querySelectorAll.call(this, selector);
+        const tags = new Set(selector.split(',').map(tag => tag.trim().toUpperCase()));
+        return querySelectorAll.call(this, '*').filter(node => tags.has(node.tagName));
+    };
+    t.after(() => Object.assign(ElementStub.prototype, { querySelector, querySelectorAll, closest }));
 }
 
 // Main as a browser lays it out: the feed spans 0..600 under a floating header that ends at 60
@@ -680,6 +693,1340 @@ test('an action without a Resume of its own lands on its message', async t => {
     assert.equal(message.getBoundingClientRect().top, 72);
     assert.equal(document.activeElement, message, 'no explicit Resume: the message is the focus target');
     assert.equal(message.tabIndex, -1);
+});
+
+// A direct Main turn's wait is hosted by its own task card (chat.js, DESIGN "Subscription waits inside task cards"); the
+// census names the same wait in `main_attention` too. One wait identity is one editor: no System copy of it, and the pill
+// reaches the card's own row. A task's other waits, its Resume and every other task keep their System message.
+test('a late native card takes over the same wait before another census; the pill and independent actions stay usable', async t => {
+    // The card in the feed and its one wait row, as model_wait.js keeps it (`shownAt`, focusable for a landing).
+    const onCard = new Map();
+    const asked = [];
+    let main;
+    const cardRow = (taskId, waitId, ts, portal = false) => {
+        const card = document.createElement('div');
+        card.className = 'chat-live-card';
+        if (portal) card.dataset.portal = '1';  // a work portal's pointer card (work_portal.js), not the wait's host
+        stampNodeTimestamp(card, ts);
+        const row = document.createElement('div');
+        row.className = 'model-wait-row';
+        row.dataset.waitId = waitId;
+        row.tabIndex = -1;
+        card.append(row);
+        main.feed.append(card);
+        card.getBoundingClientRect = () => box(main.feed.children.indexOf(card) * ROW - main.feed.scrollTop, 200);
+        row.getBoundingClientRect = () => card.getBoundingClientRect();
+        onCard.set(`${taskId}:${waitId}`, row);
+        return row;
+    };
+    const cardWaits = {
+        shownAt: (id, waitId) => { asked.push([id, waitId]); return onCard.get(`${id}:${waitId}`) || null; },
+        matchesAt: (id, row) => onCard.has(`${id}:${row.wait_id}`) && row.task_attempt === 1 && row.revision === 1,
+    };
+    main = mainPage(t, { cardWaits: () => cardWaits });
+    main.filler('2020-01-01T08:00:00Z');
+    cardRow('split', 'w-card', '2020-01-01T09:30:00Z');
+    cardRow('other', 'w-other', '2020-01-01T09:45:00Z', true);
+    main.waiting.snapshot(census({ actions: [access('direct', { 'w-direct': wait('w-direct') }),
+        access('split', { 'w-card': wait('w-card'), 'w-own': wait('w-own', { role: 'light' }) }),
+        access('other', { 'w-other': wait('w-other', { refusal_code: 'api_key_billing' }) }),
+        action('paused')] }));
+    assert.ok(asked.some(([id, waitId]) => id === 'direct' && waitId === 'w-direct'), 'hosting is read for the exact wait');
+    assert.ok(!asked.some(([id]) => id === 'paused'), 'a task without waits is never handed to a card');
+    const first = main.actionNode('direct'), stamp = first.dataset.ts;
+    assert.ok(first.querySelector('[data-wait-retry]'), 'the first snapshot has supplied its usable System editor');
+    const paused = main.actionNode('paused');
+    const resume = find(paused, node => node.dataset.resumeRun === '1');
+    const direct = cardRow('direct', 'w-direct', '2020-01-01T09:00:00Z');
+    main.waiting.refresh('direct');
+    assert.equal(first.isConnected, false, 'no second census is necessary to take the shadow editor out');
+    assert.equal(main.actionNode('direct'), null);
+    assert.equal(direct.hidden, false);
+    assert.deepEqual([main.actionNode('paused'), resume.disabled], [paused, false]);
+    const waitRows = id => {
+        const rows = [];
+        const walk = node => { if (node.dataset?.waitId) rows.push(node.dataset.waitId); node.children.forEach(walk); };
+        walk(main.actionNode(id));
+        return rows;
+    };
+    assert.deepEqual(waitRows('split'), ['w-own'], 'a task\'s wait its card hosts leaves its message; its other wait stays');
+    assert.deepEqual(waitRows('other'), ['w-other'], 'a work its portal points at keeps its System message and its editor');
+    assert.ok(main.actionNode('paused'), 'a healthy neighbour keeps its message');
+    main.scrollTo(0);
+    assert.equal(main.shown().text, '4 actions', 'the card\'s wait still counts: each waiting task once');
+    const landed = [];
+    for (let i = 0; i < 4; i += 1) {
+        await main.press();
+        landed.push(direct.getBoundingClientRect().top === 72 ? 'card' : 'elsewhere');
+        if (landed.at(-1) === 'card') assert.equal(document.activeElement, direct, 'keyboard focus lands on the wait row itself');
+    }
+    assert.equal(landed.filter(where => where === 'card').length, 1, 'the pill reaches the card\'s own wait, once a round');
+    // A later read whose wait the card no longer hosts brings its System message back: never lost.
+    onCard.delete('direct:w-direct');
+    main.waiting.snapshot(census({ actions: [access('direct', { 'w-direct': wait('w-direct') })] }));
+    assert.deepEqual(waitRows('direct'), ['w-direct']);
+    assert.equal(main.actionNode('direct').dataset.ts, stamp, 'fallback keeps the original place in history');
+    // And a message whose wait its card comes to host leaves on that read: one editor again.
+    onCard.set('direct:w-direct', direct);
+    main.waiting.snapshot(census({ actions: [access('direct', { 'w-direct': wait('w-direct') })] }));
+    assert.equal(main.actionNode('direct'), null);
+    // A Resume or a passed deadline is the message's own door: the card's wait does not take it away.
+    main.waiting.snapshot(census({ actions: [access('direct', { 'w-direct': wait('w-direct') }),
+        { ...access('split', { 'w-card': wait('w-card') }), can_resume: true }] }));
+    assert.equal(main.actionNode('direct'), null);
+    assert.ok(main.actionNode('split'), 'a work that also offers Resume keeps its System message');
+    main.waiting.snapshot(census({ actions: [{ ...access('direct', { 'w-direct': wait('w-direct') }), deadline_expired: true }] }));
+    assert.ok(main.actionNode('direct'), 'a passed deadline keeps its System message and its Close');
+    main.waiting.snapshot(census({ actions: [access('direct', { 'w-direct': wait('w-direct') })] }));
+    assert.equal(main.actionNode('direct'), null);
+    // A partial read keeps the card's target while its card shows it; a complete one without it lets it go.
+    main.scrollTo(0);
+    main.waiting.snapshot(census({ complete: false }));
+    assert.equal(main.shown()?.text, '1 action');
+    assert.equal(direct.inert, true, 'the retained native target does not retain its grant');
+    main.waiting.snapshot(census());
+    assert.equal(main.shown(), null);
+    assert.equal(direct.inert, true, 'retirement does not grant the old native editor either');
+});
+
+test('the attention pill surfaces a hidden Team member before measuring and focusing its exact wait', async t => {
+    const opened = [];
+    let visible = false, native;
+    const main = mainPage(t, { cardWaits: () => ({ shownAt: () => native, matchesAt: () => true }),
+        surface: node => { opened.push(node); visible = true; return node; } });
+    main.filler('2020-01-01T08:00:00Z');
+    main.filler('2020-01-01T09:00:00Z');
+    const team = document.createElement('div');
+    team.className = 'chat-subagents';
+    team.getBoundingClientRect = () => visible ? box(ROW - main.feed.scrollTop, 120) : box(0, 0);
+    const child = document.createElement('div');
+    child.className = 'chat-live-card subagent';
+    child.dataset.mapPlace = 'off';
+    child.getBoundingClientRect = team.getBoundingClientRect;
+    native = document.createElement('div');
+    native.tabIndex = -1;
+    native.getBoundingClientRect = child.getBoundingClientRect;
+    child.append(native);
+    team.append(child);
+    main.feed.children.at(-1).append(team);
+    main.waiting.snapshot(census({ actions: [access('hidden-member', { w: wait('w') })] }));
+    assert.equal(main.shown().text, '1 action');
+    assert.equal(main.shown().down, true, 'the hidden member belongs to the parent below the composer');
+    main.scrollTo(2 * ROW - 72);
+    nextFrame();
+    assert.equal(main.shown().down, false, 'the same parent is now above the reading area');
+    assert.deepEqual(opened, [], 'measuring the scroll direction does not select a Team member');
+    assert.equal(main.actionNode('hidden-member'), null, 'the member owns the one editor');
+    await main.press();
+    assert.deepEqual(opened, [native]);
+    assert.equal(native.getBoundingClientRect().top, 72, 'scroll to the surfaced geometry, not the zero box');
+    assert.equal(document.activeElement, native);
+});
+
+test('a late card leaves the System draft and its pending choice intact through reconnect and rebuild', async t => {
+    nestWaitRows(t);
+    let native, settle;
+    const sent = [];
+    const row = wait('edited');
+    const body = census({ actions: [access('direct', { edited: row })] });
+    const main = mainPage(t, { cardWaits: () => native, fetchImpl: async (url, init) => {
+        if (url === '/api/decisions') {
+            const post = JSON.parse(init.body);
+            sent.push(post);
+            const { request_id, revision, action } = post;
+            return new Promise(resolve => { settle = () => resolve({ ok: true, status: 202,
+                json: async () => ({ ok: true, wait: { ...row, pending_action: { request_id, revision, action } } }) }); });
+        }
+        const value = url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] };
+        return { ok: true, json: async () => value };
+    } });
+    main.waiting.snapshot(body);
+    const message = main.actionNode('direct');
+    message.querySelector('[data-wait-change]').click();
+    await turn();
+    const field = message.querySelector('[data-model-role-model]');
+    const save = message.querySelector('[data-wait-persist]');
+    assert.ok(field, 'the model picker opened');
+    field.value = 'my-draft';
+    save.checked = true;
+    field.focus();
+
+    const newCard = () => {
+        const root = document.createElement('div'), timelineEl = document.createElement('div');
+        root.append(timelineEl);
+        return { root, timelineEl, phaseEl: document.createElement('span') };
+    };
+    let card = newCard();
+    native = createModelWaitController({ getRecord: id => id === 'direct' ? card : null,
+        onChange: id => main.waiting.refresh(id) });
+    t.after(() => native.destroy());
+    main.feed.append(card.root);
+    native.observe('direct', { model_waits: { edited: row } });
+    const duplicate = native.shownAt('direct', 'edited');
+    assert.deepEqual([duplicate.hidden, duplicate.inert, document.activeElement], [true, true, field]);
+    assert.equal(message.querySelector('[data-model-role-model]'), field);
+    duplicate.querySelector('[data-wait-retry]').click();
+    assert.equal(sent.length, 0, 'the hidden duplicate cannot send a Retry');
+    const retry = message.querySelector('[data-wait-retry]');
+    assert.equal(retry.closest('.model-wait-row').hidden, false, 'the System wait still shows its Retry');
+    main.waiting.setConnected(false);
+    retry.click();
+    assert.equal(sent.length, 0, 'the disconnected System editor cannot send before a request is pending');
+    main.waiting.setConnected(true);
+    main.waiting.snapshot(body);
+    retry.click();
+    await turn();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].decision_id, 'model_wait:direct:edited');
+    assert.equal(retry.disabled, true, 'the POST disables Retry before the socket drops');
+
+    main.waiting.setConnected(false);
+    card.root.remove();
+    native.resetViews();
+    card = newCard();
+    native.refresh('direct'); // history paints the recreated card before it mounts
+    main.feed.append(card.root);
+    await Promise.resolve();
+    assert.equal(native.shownAt('direct', 'edited'), duplicate, 'the native controller reuses its keyed view');
+    assert.equal(duplicate.hidden, true, 'the rebuilt card does not expose another editor');
+    assert.equal(main.actionNode('direct'), message);
+    const systemWaits = message.querySelector('.model-waits');
+    assert.equal(systemWaits.inert, true);
+    main.waiting.setConnected(true);
+    assert.equal(systemWaits.inert, true, 'socket open alone does not grant the System controls');
+    main.waiting.snapshot(body);
+    assert.equal(systemWaits.inert, false);
+    assert.equal(message.querySelector('[data-wait-retry]'), retry, 'the confirmed census kept the same control');
+    assert.equal(retry.disabled, true, 'the request is still in flight');
+    retry.click();
+    duplicate.querySelector('[data-wait-retry]').click();
+    assert.equal(sent.length, 1, 'neither surface can send again during the original POST');
+    settle();
+    await turn();
+    main.waiting.snapshot(body); // same revision, without the server's pending receipt
+    assert.equal(retry.disabled, true, 'server acceptance remains pending until the task applies it');
+    retry.click();
+    assert.equal(message.querySelector('[data-model-role-model]'), field);
+    assert.deepEqual([field.value, save.checked, sent.length], ['my-draft', true, 1]);
+    native.observe('direct', { model_waits: { edited: { ...row, revision: 2, state: 'resolved' } } });
+    assert.equal(main.actionNode('direct'), null, 'a newer native settlement withdraws the old System editor');
+    assert.equal(native.shownAt('direct', 'edited'), null);
+});
+
+// ElementStub normally flattens top-level markup. These tests exercise real wait controls: a
+// browser hides only the auto-continue label, and the model editor is inside the picker.
+function nestWaitRows(t, picker = false) {
+    const proto = ElementStub.prototype;
+    const html = Object.getOwnPropertyDescriptor(proto, 'innerHTML');
+    Object.defineProperty(proto, 'innerHTML', { ...html, set(value) {
+        if (!this.classList.contains('model-wait-row') && !(picker && this.classList.contains('model-role-editor'))) {
+            return html.set.call(this, value);
+        }
+        // The existing fixture already parses descendants inside a top-level figure.
+        html.set.call(this, `<figure>${value}</figure>`);
+        const wrapper = this.firstElementChild;
+        const children = [...wrapper.children];
+        wrapper.remove();
+        this.append(...children);
+    } });
+    t.after(() => Object.defineProperty(proto, 'innerHTML', html));
+}
+
+for (const before of ['idle', 'draft', 'sending']) {
+    test(`conversion of a waiting Main card exposes one editor (${before})`, async t => {
+        nestWaitRows(t);
+        const id = 'turn', row = wait('access');
+        const body = project => census({ actions: [{ ...access(id, { access: row }),
+            chat_id: project ? 12 : 1, project_id: project ? 'build' : '', kind: 'direct_chat', cancelable: false }] });
+        const posts = [];
+        let native, accept;
+        const main = mainPage(t, { cardWaits: () => native, fetchImpl: async (url, init) => {
+            if (url === '/api/decisions') {
+                const post = JSON.parse(init.body);
+                posts.push(post);
+                return new Promise(resolve => { accept = () => resolve({ ok: true, status: 202, json: async () => ({
+                    ok: true, wait: { ...row, pending_action: { request_id: post.request_id, revision: row.revision, action: 'retry' } },
+                }) }); });
+            }
+            const value = url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] };
+            return { ok: true, json: async () => value };
+        } });
+        const card = { groupId: id, root: document.createElement('div'), timelineEl: document.createElement('div') };
+        card.root.className = 'chat-live-card';
+        card.root.dataset.taskId = id;
+        card.root.append(card.timelineEl);
+        main.feed.append(card.root);
+        native = createModelWaitController({ getRecord: () => card, onChange: main.waiting.refresh });
+        t.after(() => native.destroy());
+        native.observe(id, { model_waits: { access: row } });
+        const original = native.shownAt(id, row.wait_id);
+        const usable = () => main.feed.querySelectorAll('[data-wait-id="access"]').filter(node => !node.hidden && !node.inert);
+        main.waiting.snapshot(body(false));
+        assert.deepEqual(usable(), [original]);
+
+        let draft;
+        if (before === 'draft') {
+            original.querySelector('[data-wait-change]').click();
+            await turn();
+            draft = original.querySelector('[data-model-role-model]');
+            draft.value = 'unsaved-choice';
+            draft.focus();
+        } else if (before === 'sending') {
+            original.querySelector('[data-wait-retry]').click();
+            await turn();
+            assert.equal(posts.length, 1, 'the native card started a POST before conversion');
+        }
+        assert.equal(bindWorkPortal(card, { id: 'build', name: 'Build' }), true);
+        main.waiting.snapshot(body(true));
+        const visible = before === 'idle' ? main.actionNode(id)?.querySelector('[data-wait-id="access"]') : original;
+        assert.ok(visible, 'the wait does not disappear into the portal');
+        assert.deepEqual(usable(), [visible]);
+        if (before !== 'idle') assert.equal(main.actionNode(id), null, 'no competing System editor while this one is in use');
+        if (draft) {
+            assert.equal(document.activeElement, draft);
+            assert.equal(draft.value, 'unsaved-choice');
+        }
+        if (before === 'idle') {
+            assert.equal(original.hidden && original.inert, true);
+            original.querySelector('[data-wait-retry]').click();
+            assert.deepEqual(posts, [], 'the old portal editor cannot send');
+        }
+
+        const retry = visible.querySelector('[data-wait-retry]');
+        retry.click();
+        await turn();
+        main.waiting.snapshot(body(true));
+        assert.deepEqual(usable(), [visible]);
+        retry.click();
+        assert.equal(posts.length, 1, 'a repaint during the POST adds no decision and no second door');
+        assert.equal(posts[0].decision_id, 'model_wait:turn:access');
+        accept();
+        await turn();
+
+        main.waiting.snapshot(census());
+        main.scrollTo(20 * ROW);
+        main.rest();
+        assert.deepEqual(usable(), [], 'retiring the action never reactivates the old portal editor');
+        assert.equal(main.actionNode(id), null);
+    });
+}
+
+function portalWaitPage(t, fetchImpl, chatId = 1) {
+    browserQueries(t);
+    nestWaitRows(t, true);
+    const env = installDom(fetchImpl), previousCss = globalThis.CSS;
+    globalThis.CSS = { escape: value => String(value) };
+    document.body = env.mount;
+    const handlers = new Map();
+    let online = true;
+    const instance = createChatInstance({ chatId, projectId: chatId === 1 ? '' : 'build', idPrefix: 'chat', mountEl: env.mount, updateUnreadBadge() {},
+        ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => online },
+        state: { activePage: 'chat', projectChatIds: new Set([12]), unreadCount: 0 },
+        stateSnapshots: { gate: async () => null },
+    });
+    t.after(() => { instance.destroy(); restoreDom(env.prior); globalThis.CSS = previousCss; });
+    return { instance, feed: document.byId.get('chat-messages'), handlers,
+        disconnect() { online = false; handlers.get('close')(); },
+        reconnect() { online = true; handlers.get('open')(); } };
+}
+
+const liveWaitFrame = (chat, id, chatId, rows) => chat({ task_id: id, chat_id: chatId, role: 'system',
+    system_type: 'task_model_wait', model_waits: rows, ts: '2020-01-01T09:00:00Z' });
+
+test('a first and a replacement Main API wait stay inert until that exact wait id is named by attention', async t => {
+    const id = 'card-first', first = wait('first'), light = wait('light', { role: 'light' });
+    const second = wait('second', { revision: 3, refusal_code: 'api_key_billing' }), posts = [];
+    let reply = first;
+    const { instance, feed, handlers, disconnect, reconnect } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') posts.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({ ok: true, wait: reply }) };
+    });
+    const show = (rows, complete = true) => instance.hydrateStateSnapshot({ supervisor_ready: true,
+        ...census({ complete, actions: [access(id, rows)] }) });
+    const chat = handlers.get('chat');
+    chat({ task_id: id, chat_id: 1, _is_direct_chat: true, role: 'assistant', is_progress: true, content: 'Before the refusal.' });
+    liveWaitFrame(chat, id, 1, { first, light });
+    const card = walkCard(feed, id);
+    const row = key => card.querySelector(`[data-wait-id="${key}"]`);
+    const press = key => row(key).querySelector('[data-wait-retry]').click();
+    assert.equal(row('first').inert, true, 'the first live frame does not grant an action');
+    press('first');
+    show({ light }, false);
+    assert.equal(row('first').inert, true);
+    assert.equal(row('light').inert, false, 'the body still vouches for its named wait');
+    instance.hydrateStateSnapshot(null);
+    press('first');
+    assert.deepEqual(posts, []);
+
+    show({ first, light });
+    assert.equal(row('first').inert, false);
+    press('first');
+    await turn();
+    assert.deepEqual(posts.map(post => post.decision_id), [`model_wait:${id}:first`]);
+    reply = second;
+    liveWaitFrame(chat, id, 1, { first: { ...first, revision: 2, state: 'resolved' }, second });
+    assert.equal(row('first'), null);
+    assert.equal(row('second').inert, true, 'the server creates a new identity after Retry');
+    show({ first, light }, false);
+    press('second');
+    disconnect();
+    show({ second, light });
+    press('second');
+    reconnect();
+    press('second');
+    assert.deepEqual(posts.map(post => post.decision_id), [`model_wait:${id}:first`]);
+    show({ second, light });
+    assert.equal(row('second').inert, false);
+    press('second');
+    await turn();
+    assert.deepEqual(posts.map(({ decision_id, revision, action }) => [decision_id, revision, action]), [
+        [`model_wait:${id}:first`, 1, 'retry'], [`model_wait:${id}:second`, 3, 'retry'],
+    ]);
+});
+
+test('a Project API wait takes authority from its census in preparing and thinking, never a gap or outage', async t => {
+    const id = 'project-native', waitRow = wait('api', { revision: 2 }), posts = [];
+    const { instance, feed, handlers, disconnect, reconnect } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') posts.push(JSON.parse(init.body));
+        return { ok: true, json: async () => url === '/api/decisions' ? { ok: true, wait: waitRow }
+            : url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] } };
+    }, 12);
+    const activity = { activity_id: id, kind: 'direct_chat', chat_id: 12, project_id: 'build', phase: 'preparing',
+        task_attempt: 1, model_waits: { api: waitRow } };
+    const show = (rows, complete = true) => instance.hydrateStateSnapshot({ supervisor_ready: true,
+        active_chat_activities_complete: complete, active_chat_activities: rows });
+    liveWaitFrame(handlers.get('chat'), id, 12, { api: waitRow });
+    const original = walkCard(feed, id).querySelector('[data-wait-id="api"]');
+    const retry = original.querySelector('[data-wait-retry]');
+    show([{ ...activity, chat_id: 13 }]);
+    assert.equal(original.inert, true, 'another Project cannot vouch even for the same ids');
+    retry.click();
+    show([{ ...activity, carrier: 'awaiting' }]);
+    assert.equal(original.inert, true, 'a lane with no carrier cannot vouch for an old wait');
+    retry.click();
+    show([activity]);  // No main_attention at all; an inline actor has no lane carrier field.
+    assert.equal(original.inert, false);
+    original.querySelector('[data-wait-change]').click();
+    await turn();
+    const input = original.querySelector('[data-model-role-model]');
+    input.value = 'project-only-draft';
+    for (const fn of input.listeners.get('input')) fn({ target: input });
+    input.focus();
+    const apply = original.querySelector('[data-wait-apply]');
+    const proveHeld = () => {
+        assert.equal(original.inert, true);
+        retry.click(); apply.click();
+        assert.deepEqual(posts, []);
+        assert.equal(original.querySelector('[data-model-role-model]'), input);
+        assert.equal(input.value, 'project-only-draft');
+    };
+    show([], false);
+    proveHeld();
+    for (const phase of ['queued', 'budget_pausing', 'budget_paused', 'unknown']) {
+        show([{ ...activity, phase }]);
+        proveHeld();
+    }
+    show([{ ...activity, phase: 'thinking' }]);
+    assert.equal(original.inert, false);
+    disconnect();
+    show([activity]); // HTTP may finish while the socket is closed.
+    proveHeld();
+    reconnect();
+    proveHeld();
+    show([{ ...activity, model_waits: { api: { ...waitRow, revision: 1 } } }]);
+    proveHeld();
+    show([activity]);
+    assert.equal(original.inert, false);
+    apply.click();
+    await turn();
+    assert.deepEqual(posts.map(({ decision_id, revision, action }) => [decision_id, revision, action]),
+        [[`model_wait:${id}:api`, 2, 'switch']]);
+    assert.match(posts[0].model, /project-only-draft$/);
+});
+
+test('a Project helper requires its named member wait and discards a task detail from before the gap', async t => {
+    const id = 'helper', row = wait('api', { revision: 2 }), pending = [], posts = [];
+    const main = mainPage(t);
+    nestWaitRows(t);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    main.feed.append(root);
+    const controller = createModelWaitController({ chatId: 12,
+        getRecord: () => ({ root, timelineEl, isSubagent: true }),
+        readDetail: taskId => new Promise(resolve => pending.push({ taskId, resolve })),
+        send: async body => { posts.push(body); return { ok: true, wait: row }; },
+    });
+    t.after(() => controller.destroy());
+    const named = { confirmed: true, queue_attempt: row.task_attempt,
+        turn: [{ kind: 'action', task_id: id, code: 'model_access', wait_id: row.wait_id }] };
+    const show = member => controller.roomSnapshot({ supervisor_ready: true, active_chat_activities: [],
+        works: [{ room: '12', members: { states: { [id]: member } } }] }, true);
+    controller.observe(id, { model_waits: { api: row } });
+    const node = controller.shownAt(id, 'api'), retry = node.querySelector('[data-wait-retry]');
+    show(named);
+    show(named);
+    assert.deepEqual(pending.map(item => item.taskId), [id]);
+    assert.equal(node.inert, true, 'the room reports a wait id, not a usable revision');
+    show({ ...named, turn: [] });
+    show(named);
+    pending[0].resolve({ model_waits: { api: row } });
+    await turn();
+    assert.equal(node.inert, true, 'the pre-gap task detail is no longer current');
+    retry.click();
+    assert.deepEqual(posts, []);
+    pending[1].resolve({ model_waits: { api: row } });
+    await turn();
+    assert.equal(node.inert, false);
+    retry.click();
+    await turn();
+    assert.deepEqual(posts.map(({ decision_id, revision }) => [decision_id, revision]), [[`model_wait:${id}:api`, 2]]);
+});
+
+test('a Main wait converted before its first attention row is hidden on the idle portal', async t => {
+    const id = 'moving-unconfirmed', row = wait('api'), posts = [];
+    const { instance, feed, handlers } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') posts.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({ ok: true, wait: row }) };
+    });
+    const chat = handlers.get('chat');
+    chat({ task_id: id, chat_id: 1, _is_direct_chat: true, role: 'assistant', is_progress: true, content: 'Starting.' });
+    liveWaitFrame(chat, id, 1, { api: row });
+    const card = walkCard(feed, id), original = card.querySelector('[data-wait-id="api"]');
+    assert.deepEqual([original.hidden, original.inert], [false, true]);
+    chat({ task_id: id, chat_id: 1, role: 'system', system_type: 'project_started',
+        project_id: 'build', project_name: 'Build', content: 'Moved into Build', ts: '2020-01-01T10:00:00Z' });
+    assert.deepEqual([card.dataset.portal, original.hidden, original.inert], ['1', true, true]);
+    original.querySelector('[data-wait-retry]').click();
+    assert.deepEqual(posts, []);
+    instance.hydrateStateSnapshot({ supervisor_ready: true, ...census({ actions: [{ ...access(id, { api: row }), chat_id: 12 }] }) });
+    const system = feed.querySelector('[data-owner-action]').querySelector('[data-wait-id="api"]');
+    assert.deepEqual(feed.querySelectorAll('[data-wait-id="api"]').filter(node => !node.hidden && !node.inert), [system]);
+    system.querySelector('[data-wait-retry]').click();
+    await turn();
+    assert.deepEqual(posts.map(post => post.decision_id), [`model_wait:${id}:api`]);
+});
+
+test('native Main withholds Retry and Switch through an attention gap and reconnect, then reuses its draft and pending receipt', async t => {
+    const id = 'direct-access', first = wait('primary', { availability_observation: 'unavailable' });
+    const light = wait('light', { role: 'light' });
+    const posts = [], json = (body, status = 200) => ({ ok: true, status, json: async () => body });
+    let current = first;
+    const { instance, feed, handlers, disconnect, reconnect } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') {
+            const post = JSON.parse(init.body);
+            posts.push(post);
+            const { request_id, action, revision } = post;
+            return json({ ok: true, wait: { ...current, pending_action: { request_id, action, revision } } }, 202);
+        }
+        return json(url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] });
+    });
+    const show = (offered, complete = true) => {
+        const activity = { activity_id: id, chat_id: 1, project_id: '', kind: 'direct_chat', task_attempt: 1,
+            phase: 'working', model_waits: offered };
+        instance.hydrateStateSnapshot({ ...census({ complete, actions: [{ ...access(id, offered), ...activity }] }),
+            supervisor_ready: true, active_chat_activities_complete: complete, active_chat_activities: [activity] });
+    };
+    const chat = handlers.get('chat');
+    chat({ task_id: id, chat_id: 1, _is_direct_chat: true, role: 'assistant', is_progress: true,
+        content: 'Reading this work.', ts: '2026-10-08T10:00:00Z' });
+    show({ primary: first, light });
+    const card = walkCard(feed, id);
+    const original = card.querySelector('[data-wait-id="primary"]');
+    const independent = card.querySelector('[data-wait-id="light"]');
+    assert.ok(original && independent && !original.inert && !independent.inert);
+    assert.equal(feed.querySelector('[data-owner-action]'), null, 'the native card, not System, owns both waits');
+    original.querySelector('[data-wait-change]').click();
+    await turn();
+    const input = original.querySelector('[data-model-role-model]');
+    input.value = 'replacement-test';
+    for (const fn of input.listeners.get('input')) fn({ target: input });
+    const retry = original.querySelector('[data-wait-retry]'), apply = original.querySelector('[data-wait-apply]');
+    const save = original.querySelector('[data-wait-persist]');
+    save.checked = true;
+    assert.equal(apply.disabled, false, 'Switch has a valid editor before the gap');
+    const noPost = async () => {
+        // ElementStub dispatches these clicks even under inert; the real submission path must send neither.
+        retry.click();
+        apply.click();
+        await turn();
+        assert.deepEqual(posts, []);
+        assert.deepEqual([original.inert, original.hidden, original.querySelector('[data-model-role-model]'), input.value, save.checked],
+            [true, false, input, 'replacement-test', true]);
+    };
+    show({ light }, false);  // same task is present, but this exact wait is not vouched for
+    assert.ok(!independent.inert && !independent.querySelector('[data-wait-retry]').disabled);
+    await noPost();
+    show({ primary: first, light }, false);
+    assert.equal(original.inert, false, 'a positive addressed row is usable even while another read is incomplete');
+    current = { ...first, revision: 2, refusal_code: 'api_key_billing' };
+    chat({ task_id: id, chat_id: 1, role: 'system', system_type: 'task_model_wait', model_waits: { primary: current },
+        ts: '2026-10-08T10:01:00Z' }); // the mounted row updates in place without a new attention read
+    await noPost();
+    assert.ok(!independent.inert);
+    show({ primary: first, light });
+    await noPost();
+    show({ primary: current, light });
+    assert.equal(original.inert, false, 'the current revision restores this editor');
+
+    disconnect();
+    await noPost();
+    show({ primary: current, light });
+    await noPost();
+    reconnect();
+    await noPost();
+    show({ primary: current, light });
+    assert.equal(original.inert, false);
+    apply.click();
+    await turn();
+    assert.deepEqual(posts.map(({ decision_id, revision, action, persist_role }) => [decision_id, revision, action, persist_role]),
+        [[`model_wait:${id}:primary`, 2, 'switch', true]], 'fresh evidence restores the same real control');
+    assert.match(posts[0].model, /replacement-test$/);
+
+    instance.hydrateStateSnapshot(null);
+    show({ primary: current, light }); // the same revision without the newly accepted request
+    retry.click();
+    apply.click();
+    assert.deepEqual([original.inert, retry.disabled, apply.disabled, posts.length], [false, true, true, 1]);
+    assert.match(original.querySelector('[data-wait-notice]').textContent, /Request accepted/);
+    assert.equal(original.querySelector('[data-model-role-model]'), input);
+});
+
+async function nativeConfirmation(t, { lateWinner }) {
+    const id = 'needs-confirmation', row = wait('primary');
+    const body = census({ actions: [access(id, { primary: row })] });
+    const winner = { request_id: 'accepted-in-other-tab', revision: row.revision, action: 'retry' };
+    const claimed = census({ actions: [access(id, { primary: { ...row, pending_action: winner } })] });
+    const posts = [];
+    let native, answer;
+    const main = mainPage(t, { cardWaits: () => native });
+    nestWaitRows(t, true);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    main.feed.append(root);
+    native = createModelWaitController({ getRecord: () => ({ root, timelineEl }), onChange: main.waiting.refresh,
+        read: async url => url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] },
+        confirm: () => new Promise(resolve => { answer = resolve; }),
+        send: async sent => {
+            posts.push(sent);
+            if (sent.action === 'switch' && !sent.recipient_confirmation) throw Object.assign(new Error('Confirm the recipients'), {
+                body: { reason_code: 'remote_recipient_unconfirmed', recipients: { fingerprint: 'test' } },
+            });
+            return { ok: true, wait: row };
+        },
+    });
+    t.after(() => native.destroy());
+    native.observe(id, { model_waits: { primary: row } });
+    main.waiting.snapshot(body);
+    const original = native.shownAt(id, 'primary');
+    original.querySelector('[data-wait-change]').click();
+    await turn();
+    const apply = original.querySelector('[data-wait-apply]'), repeat = original.querySelector('[data-wait-repeat]');
+    const field = original.querySelector('[data-model-role-model]'), save = original.querySelector('[data-wait-persist]');
+    field.value = 'replacement-draft';
+    for (const fn of field.listeners.get('input')) fn({ target: field });
+    save.checked = true;
+    apply.click();
+    await turn();
+    assert.equal(posts.length, 1, 'the first request asked for confirmation while the wait was current');
+    assert.equal(typeof answer, 'function');
+    main.waiting.setConnected(false);
+    answer({ fingerprint: 'test' });
+    await turn();
+    assert.equal(posts.length, 1, 'the already-open dialog cannot dispatch a second request while unconfirmed');
+    const notice = original.querySelector('[data-wait-notice]');
+    assert.match(notice.textContent, /Status unavailable$/);
+    assert.equal(repeat.hidden, true, 'the unsent Switch is not a retryable POST');
+
+    main.waiting.setConnected(true);
+    assert.match(notice.textContent, /Status unavailable$/, 'reconnect alone does not confirm the wait');
+    if (!lateWinner) {
+        main.waiting.snapshot(body);
+        assert.equal(notice.textContent, 'Your choice was not sent.', 'the same row can regain proof without a new claim');
+        apply.click();
+        await turn();
+        assert.equal(posts.length, 2, 'the current editor opens a new confirmation');
+    }
+    main.waiting.snapshot(claimed);
+    assert.equal(original.inert, false, 'the same live row and revision now have a different claim');
+    if (!lateWinner) answer({ fingerprint: 'test' });
+    await turn();
+    const previews = lateWinner ? 1 : 2;
+    assert.equal(posts.length, previews, 'learning the accepted Retry does not submit or reopen the old Switch');
+    assert.equal(notice.textContent, 'Your choice was not sent. Earlier accepted request: Try again. '
+        + 'Waiting for the task to apply it. Retry resends the earlier request.');
+    assert.deepEqual([original.querySelector('[data-model-role-model]'), field.value, save.checked], [field, 'replacement-draft', true]);
+    assert.deepEqual([repeat.hidden, repeat.disabled], [false, false]);
+    repeat.click();
+    await turn();
+    assert.deepEqual(posts.slice(previews), [{ ...winner, decision_id: `model_wait:${id}:primary` }]);
+    assert.equal(repeat.hidden, true);
+    native.observe(id, { model_waits: { primary: { ...row, revision: 2, applied_request_id: winner.request_id,
+        pending_action: { request_id: 'next-claim', revision: 2, action: 'retry' } } } });
+    assert.equal(notice.textContent, 'Request accepted; waiting for the task to apply it.',
+        'a new claim does not inherit the choice withheld for the retired request');
+}
+
+test('a withheld native Main wait does not POST a remote confirmation that was already open', t => {
+    return nativeConfirmation(t, { lateWinner: false });
+});
+
+test('native Main keeps the unsent Switch when the first recovered census shows the accepted Retry', t => {
+    return nativeConfirmation(t, { lateWinner: true });
+});
+
+test('Main gives its mounted helper the exact choice another tab accepted without any activity row or worker frame', async t => {
+    const id = 'main-helper', posts = [];
+    const row = wait('primary', { revision: 4, model_wait_owner_id: 'helper-owner', role: 'subagent:Helper' });
+    const claim = { request_id: 'other-tab', revision: row.revision, action: 'retry' };
+    const pending = { ...row, pending_action: claim };
+    let native;
+    const main = mainPage(t, { cardWaits: () => native });
+    nestWaitRows(t, true);
+    const root = document.createElement('div'), timelineEl = document.createElement('div');
+    root.className = 'chat-live-card subagent';
+    root.append(timelineEl);
+    main.feed.append(root);
+    native = createModelWaitController({ chatId: 1, getRecord: () => ({ root, timelineEl, isSubagent: true }),
+        onChange: main.waiting.refresh,
+        read: async url => url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] },
+        send: async body => { posts.push(body); return { ok: true, wait: pending }; },
+    });
+    t.after(() => native.destroy());
+    const show = (said, complete = true) => main.waiting.snapshot({ supervisor_ready: true,
+        active_chat_activities: [], active_chat_activities_complete: true,
+        ...census({ complete, actions: said ? [Object.assign(access(id, { primary: said }), {
+            chat_id: 1, project_id: '', parent_task_id: 'main-root', task_attempt: 1,
+        })] : [] }) });
+    native.observe(id, { model_waits: { primary: row } });
+    const original = native.shownAt(id, 'primary');
+    const retry = original.querySelector('[data-wait-retry]'), repeat = original.querySelector('[data-wait-repeat]');
+    show({ ...pending, model_wait_owner_id: 'different-owner' });
+    assert.deepEqual([original.inert, repeat.hidden], [true, true], 'the same id and revision are not the same owner');
+    retry.click();
+    assert.deepEqual(posts, []);
+    show(row);
+    assert.deepEqual([original.inert, retry.disabled, repeat.hidden], [false, false, true]);
+    original.querySelector('[data-wait-change]').click();
+    await turn();
+    const field = original.querySelector('[data-model-role-model]'), save = original.querySelector('[data-wait-persist]');
+    field.value = 'unsent-helper-draft';
+    save.checked = true;
+    field.focus();
+
+    show(pending); // the gateway recorded the claim but could not deliver mail; revision did not change
+    assert.equal(main.actionNode(id), null, 'Main keeps just the helper’s editor, not a System shadow');
+    assert.equal(original.querySelector('[data-model-role-model]'), field);
+    assert.deepEqual([field.value, save.checked, document.activeElement], ['unsent-helper-draft', true, original]);
+    assert.deepEqual([original.inert, retry.disabled, repeat.hidden], [false, true, false]);
+    assert.match(original.querySelector('[data-wait-notice]').textContent, /Request accepted/);
+    retry.click();
+    show(null, false);
+    assert.equal(original.inert, true, 'a partial read without this row withholds the chosen request too');
+    repeat.click();
+    main.waiting.setConnected(false);
+    show(pending);
+    assert.equal(original.inert, true);
+    main.waiting.setConnected(true);
+    repeat.click();
+    assert.deepEqual(posts, [], 'neither a missing row nor a reconnect can replay the accepted request');
+    show(row); // a stale same-revision read does not undo the accepted request
+    assert.deepEqual([original.inert, retry.disabled, repeat.hidden], [false, true, false]);
+    repeat.click();
+    await turn();
+    assert.deepEqual(posts, [{ ...claim, decision_id: `model_wait:${id}:primary` }]);
+    native.observe(id, { model_waits: { primary: { ...row, revision: 5, state: 'resolved',
+        requires_owner_action: false, applied_request_id: claim.request_id } } });
+    show(pending);
+    assert.deepEqual([original.isConnected, main.actionNode(id)], [false, null], 'a stale offer does not reopen the wait');
+});
+
+const reviewWait = (id, patch = {}) => wait(id, { refusal_code: undefined, role: 'reviewer:one',
+    model: 'claudexor::codex=exact-model', model_wait_owner_id: 'review-owner',
+    review_operation: { owner_id: 'review-owner', retry_key: 'wave', slot_id: 'one' }, ...patch });
+
+for (const exit of ['pause', 'finish', 'converted-finish', 'converted-finish with a competing tab',
+    'converted-finish with a Retry seen before the addressed read', 'converted-finish with a Retry found by the addressed read',
+    'converted-finish with a Retry recovered after a null GET', 'converted-finish with a Retry recovered after a failed GET']) {
+    test(`the mounted Main review editor survives ${exit} only on an exact live operation read`, async t => {
+        let native, confirmSwitch;
+        const id = 'review-author', converted = exit.startsWith('converted-finish');
+        const competing = exit === 'converted-finish with a competing tab';
+        const beforeRead = exit.includes('Retry seen before'), lateWinner = exit.includes('Retry recovered after');
+        const failedRead = exit.endsWith('failed GET'), unsent = beforeRead || lateWinner || exit.includes('Retry found by');
+        const lostRetryReply = 'The Retry reply was lost';
+        let project = { chat_id: 1, project_id: '' };
+        const hostReads = [], posts = [];
+        const json = value => ({ ok: true, json: async () => value });
+        const main = mainPage(t, { cardWaits: () => native, fetchImpl: (url, init) => {
+            hostReads.push({ url, init });
+            return new Promise((resolve, reject) => Object.assign(hostReads.at(-1), { answer: body => resolve(json(body)), reject }));
+        } });
+        nestWaitRows(t, true);
+        const card = { groupId: id, root: document.createElement('div'), timelineEl: document.createElement('div'),
+            footEndEl: document.createElement('div') };
+        card.root.className = 'chat-live-card';
+        card.root.dataset.taskId = id;
+        card.root.append(card.timelineEl, card.footEndEl);
+        main.feed.append(card.root);
+        const review = reviewWait('review', { revision: 7 });
+        const winner = { request_id: 'other-tab', revision: review.revision, action: unsent ? 'retry' : 'switch',
+            ...(unsent ? {} : { model: 'openai::other-draft', credential_profile_id: '', use_local: false, persist_role: true }) };
+        const claimed = unsent ? { ...review, pending_action: winner } : { ...review, saved_request_id: winner.request_id,
+            pending_action: { ...winner, recipient: { engine: 'host-owned' } } };
+        const author = wait('author');
+        const show = (rows, complete = true) => main.waiting.snapshot({ supervisor_ready: true,
+            ...census({ complete, actions: rows ? [{ ...access(id, rows), ...project, cancelable: false, task_attempt: 1 }] : [] }) });
+        const proof = (row = review) => ({ review_wait: { task_id: id, ...project, wait: row } });
+        native = createModelWaitController({ chatId: 1, getRecord: () => card, onChange: main.waiting.refresh,
+            read: async url => url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] },
+            confirm: () => new Promise(resolve => { confirmSwitch = resolve; }),
+            send: async body => {
+                posts.push(body);
+                if (!converted) return { ok: true, wait: { ...review, state: 'resolved', revision: 8 } };
+                if (unsent) {
+                    if (posts.length === 1) throw Object.assign(new Error('Confirm the recipients'), { status: 409,
+                        body: { reason_code: 'remote_recipient_unconfirmed', recipients: { fingerprint: 'test' } } });
+                    if (failedRead && posts.length === 2) throw new Error(lostRetryReply);
+                    return { ok: true, duplicate: true, applied: false, wait: claimed };
+                }
+                if (competing) {
+                    if (posts.length === 1) throw Object.assign(new Error('Another request was accepted first'), { status: 409,
+                        body: { reason_code: 'model_wait_action_pending', applied: false, saved: false, wait: claimed } });
+                    return { ok: true, duplicate: true, applied: false, saved: true, wait: claimed };
+                }
+                const { request_id, revision, action } = body;
+                // A live operation can accept this revision before applying it. No Main
+                // frame will bring the application after conversion (its address is 12).
+                return { ok: true, state: 'waiting', applied: false, saved: true,
+                    wait: { ...review, saved_request_id: request_id, pending_action: { request_id, revision, action } } };
+            },
+        });
+        t.after(() => native.destroy());
+        native.observe(id, { model_waits: { author, review } });
+        show({ author, review });
+        const original = native.shownAt(id, 'review'), authorView = native.shownAt(id, 'author');
+        assert.equal(original.inert, false);
+        original.querySelector('[data-wait-change]').click();
+        await turn();
+        const field = original.querySelector('[data-model-role-model]'), save = original.querySelector('[data-wait-persist]');
+        field.value = 'replacement-draft';
+        for (const fn of field.listeners.get('input')) fn({ target: field });
+        save.checked = true;
+        field.focus();
+        if (converted) {
+            assert.equal(bindWorkPortal(card, { id: 'build', name: 'Build' }), true);
+            main.waiting.holdPortal(card);
+            project = { chat_id: 12, project_id: 'build' };
+            show({ author, review });
+            assert.equal(original.inert, false, 'the converted editor still has its own exact offer');
+        }
+        if (exit !== 'pause') {
+            card.finished = true;
+            native.finish(id);
+        }
+
+        const retry = original.querySelector('[data-wait-retry]');
+        show(null, false);
+        retry.click();
+        assert.deepEqual([original.inert, hostReads.length, posts.length], [true, 0, 0]);
+        show(null);
+        show(null);
+        assert.deepEqual(hostReads.map(read => read.url), [`/api/tasks/${id}?review_wait=review`], 'same census reads nothing twice');
+        if (exit === 'pause') assert.equal(authorView.inert, true, 'the author’s suspended API wait stays unavailable');
+        else assert.equal(authorView.isConnected, false, 'the author’s wait ends with the author');
+        hostReads[0].reject(new Error('The first GET was lost'));
+        await turn();
+        assert.deepEqual([original.inert, field.value, save.checked, posts.length], [true, 'replacement-draft', true, 0]);
+        show(null); // exact same complete census, no revision/room/socket change
+        assert.deepEqual(hostReads.map(read => read.url), Array(2).fill(`/api/tasks/${id}?review_wait=review`));
+        hostReads[1].answer(proof());
+        await turn();
+        assert.deepEqual([original.inert, original.querySelector('[data-model-role-model]'), field.value, save.checked],
+            [false, field, 'replacement-draft', true]);
+        show(null, false);
+        show(null);
+        const disconnectedRead = hostReads.at(-1);
+        main.waiting.setConnected(false);
+        disconnectedRead.answer(proof()); // this read belongs to the closed socket
+        await turn();
+        assert.equal(original.inert, true);
+        main.waiting.setConnected(true);
+        retry.click();
+        show(null);
+        hostReads.at(-1).answer(proof({ ...review, review_operation: { ...review.review_operation, slot_id: 'other' } }));
+        await turn();
+        retry.click();
+        assert.deepEqual([original.inert, posts.length], [true, 0], 'a positive response about a different seat grants nothing');
+
+        const recheck = async (gap = false) => {
+            if (gap) show(null, false);
+            const before = hostReads.length;
+            show(null);
+            assert.equal(hostReads.length, before + 1);
+            hostReads.at(-1).answer(proof());
+            await turn();
+            assert.deepEqual([original.inert, original.hidden, main.actionNode(id)], [false, false, null]);
+            assert.deepEqual([original.querySelector('[data-model-role-model]'), field.value, save.checked], [field, 'replacement-draft', true]);
+        };
+        await recheck(true);
+        const apply = original.querySelector('[data-wait-apply]');
+        const notice = original.querySelector('[data-wait-notice]');
+        apply.click();
+        hostReads.at(-1).answer({ review_wait: null }); // controller closed or lost proof before the POST
+        await turn();
+        assert.deepEqual([original.inert, posts.length], [true, 0], 'an earlier read cannot authorize a POST after revocation');
+        const statusGap = converted ? 'Review status is unconfirmed. Check it in the project.' : 'Status unavailable';
+        assert.ok(notice.textContent.endsWith(statusGap));
+        await recheck();
+        if (!lateWinner) assert.equal(notice.textContent, 'Your choice was not sent.',
+            'proof of the same unclaimed revision removes only the status warning');
+        apply.click();
+        hostReads.at(-1).answer(proof());
+        await turn();
+        assert.deepEqual(posts.map(({ decision_id, revision, action }) => [decision_id, revision, action]),
+            [[`model_wait:${id}:review`, 7, 'switch']], 'only the exact living review receives the switch');
+        if (!converted) {
+            assert.equal(original.isConnected, false, 'the resolved review never reopens');
+            return;
+        }
+        assert.ok(card.root.contains(card.portalRefEl) && !original.contains(card.portalRefEl));
+        assert.equal(card.portalRefEl.dataset.intent, 'open-project');
+        if (unsent) {
+            assert.equal(typeof confirmSwitch, 'function');
+            assert.equal(posts[0].recipient_confirmation, undefined, 'the first POST only opened the confirmation');
+            const before = hostReads.length;
+            confirmSwitch({ fingerprint: 'test' });
+            if (beforeRead) native.observe(id, { model_waits: { review: claimed } });
+            await turn();
+            assert.deepEqual([hostReads.length, posts.length], [before + 1, 1]);
+            const repeat = original.querySelector('[data-wait-repeat]');
+            if (lateWinner) {
+                if (failedRead) hostReads.at(-1).reject(new Error('The confirmation GET was lost'));
+                else hostReads.at(-1).answer({ review_wait: null });
+                await turn();
+                assert.deepEqual([original.inert, repeat.hidden, posts.length], [true, true, 1]);
+                assert.ok(notice.textContent.endsWith(statusGap));
+                show(null);
+                assert.equal(hostReads.length, before + 2, 'one more addressed read on the next complete census');
+            }
+            hostReads.at(-1).answer(proof(beforeRead ? review : claimed)); // stale equal revision cannot erase a known claim
+            await turn();
+            assert.deepEqual([original.inert, posts.length], [false, 1], 'a positive read sees the earlier claim, not authority to replace it');
+            const lead = 'Your choice was not sent. Earlier accepted request: Try again. Check its outcome in the project.';
+            assert.equal(notice.textContent, `${lead} Retry resends the earlier request.`);
+            assert.deepEqual([original.querySelector('[data-model-role-model]'), field.value, save.checked], [field, 'replacement-draft', true]);
+            assert.deepEqual([repeat.hidden, repeat.disabled], [false, false]);
+            const beforeRetry = hostReads.length;
+            repeat.click();
+            assert.deepEqual([hostReads.length, posts.length], [beforeRetry + 1, 1]);
+            hostReads.at(-1).answer(proof(claimed));
+            await turn();
+            const exact = { ...winner, decision_id: `model_wait:${id}:review` };
+            assert.deepEqual(posts.slice(1), [exact]);
+            if (failedRead) {
+                const retryFailed = `${lead} Retry resends the earlier request. ${lostRetryReply}`;
+                assert.equal(notice.textContent, retryFailed);
+                repeat.click();
+                hostReads.at(-1).answer({ review_wait: null });
+                await turn();
+                assert.deepEqual([original.inert, posts.length], [true, 2]);
+                assert.equal(notice.textContent, `Your choice was not sent. Earlier accepted request: Try again. ${lostRetryReply} ${statusGap}`);
+                show(null);
+                hostReads.at(-1).answer(proof(claimed));
+                await turn();
+                assert.deepEqual([original.inert, posts.length, notice.textContent], [false, 2, retryFailed],
+                    're-proving the same claim clears the status warning without erasing the actual delivery error or sending again');
+                repeat.click();
+                hostReads.at(-1).answer(proof(claimed));
+                await turn();
+                assert.deepEqual(posts.slice(1), [exact, exact]);
+            }
+            assert.equal(notice.textContent, lead);
+            assert.equal(repeat.hidden, true);
+            return;
+        }
+        if (competing) {
+            assert.match(notice.textContent, /^Your choice was not accepted\. Earlier accepted request: Settings saved\./);
+            assert.match(notice.textContent, /Check its outcome in the project/);
+            assert.doesNotMatch(notice.textContent, /waiting for the task to apply/i);
+            const repeat = original.querySelector('[data-wait-repeat]');
+            const afterClaim = hostReads.length;
+            show(null);
+            assert.equal(hostReads.length, afterClaim + 1, 'another claim invalidates proof at the same revision');
+            hostReads.at(-1).answer(proof(claimed));
+            await turn();
+            assert.deepEqual([original.inert, repeat.hidden, main.actionNode(id)], [false, false, null]);
+            assert.deepEqual([original.querySelector('[data-model-role-model]'), field.value, save.checked],
+                [field, 'replacement-draft', true]);
+            repeat.click();
+            assert.equal(hostReads.length, afterClaim + 2, 'Retry checks the addressed review before POST');
+            assert.equal(posts.length, 1);
+            hostReads.at(-1).answer(proof(claimed));
+            await turn();
+            assert.deepEqual(posts.slice(1), [{ ...winner, decision_id: `model_wait:${id}:review` }]);
+            assert.match(notice.textContent, /^Your choice was not accepted\. Earlier accepted request: Settings saved\./);
+            assert.match(notice.textContent, /Check its outcome in the project/);
+            assert.equal(repeat.hidden, true);
+            return;
+        }
+        assert.equal(notice.textContent, 'Settings saved. Request accepted. Check its outcome in the project.');
+        const accepted = hostReads.length;
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+            show(null);
+            assert.equal(hostReads.length, accepted + attempt, 'acceptance invalidates even the same-revision proof');
+            hostReads.at(-1).answer({ review_wait: null }); // already resolved in its Project, or not observable
+            await turn();
+        }
+        show(null);
+        retry.click();
+        assert.deepEqual([original.isConnected, original.inert, hostReads.length, posts.length],
+            [true, true, accepted + 2, 1], 'null is no closure, no grant, and no reason to keep reading or post again');
+        assert.match(notice.textContent, /Check its outcome in the project/);
+    });
+}
+
+for (const arrival of ['after Retry', 'after Retry into automatic quota', 'after author exit', 'from a closed operation', 'on an idle portal']) {
+    test(`a new Main review wait ${arrival} needs proof for its own id without a new System door`, async t => {
+        const id = 'late-review', replaced = arrival.startsWith('after Retry'), converted = arrival === 'on an idle portal';
+        const quiet = arrival === 'after Retry into automatic quota';
+        const first = reviewWait('first', { revision: 4, access_reason: 'auth' });
+        const second = reviewWait('second', quiet ? { reason: 'quota', access_reason: 'quota', source: 'codex',
+            auto_continue: true, requires_owner_action: false } : replaced ? { access_reason: 'auth' }
+            : { reason: 'connection_unavailable', model: 'openrouter::test/model', connection: 'openrouter',
+                availability_observation: 'unavailable' });
+        const reads = [], posts = [];
+        let native;
+        const main = mainPage(t, { cardWaits: () => native, fetchImpl: (url, init) => new Promise(resolve => {
+            reads.push({ url, signal: init.signal, answer: review_wait => resolve({ ok: true, json: async () => ({ review_wait }) }) });
+        }) });
+        nestWaitRows(t, true);
+        const card = { groupId: id, root: document.createElement('div'), timelineEl: document.createElement('div') };
+        card.root.className = 'chat-live-card';
+        card.root.dataset.taskId = id;
+        card.root.append(card.timelineEl);
+        main.feed.append(card.root);
+        native = createModelWaitController({ chatId: 1, getRecord: () => card, onChange: main.waiting.refresh,
+            send: async post => {
+                posts.push(post);
+                const row = post.decision_id.endsWith(':first') ? first : second;
+                const { request_id, revision, action } = post;
+                return { ok: true, wait: { ...row, pending_action: { request_id, revision, action } } };
+            },
+        });
+        t.after(() => native.destroy());
+        const frame = row => native.observe(id, { type: 'task_model_wait', ...row });
+        const address = row => `/api/tasks/${id}?review_wait=${row.wait_id}`;
+        const room = converted ? { chat_id: 12, project_id: 'build' } : { chat_id: 1, project_id: '' };
+        const prove = row => reads.at(-1).answer({ task_id: id, ...room, wait: row });
+        const show = (row = null) => main.waiting.snapshot({ supervisor_ready: true, task_bindings: { [id]: room },
+            ...census({ actions: row ? [{ ...access(id, { [row.wait_id]: row }), ...room }] : [] }) });
+
+        if (replaced) {
+            frame(first);
+            const editor = native.shownAt(id, first.wait_id);
+            assert.equal(editor.inert, true);
+            show(first); // the ordinary offer works with no addressed read while the author is live
+            assert.deepEqual([editor.inert, reads.length], [false, 0]);
+        }
+        if (converted) assert.equal(bindWorkPortal(card, { id: 'build', name: 'Build' }), true);
+        card.finished = true;
+        native.finish(id);
+        show();
+        if (replaced) {
+            assert.deepEqual(reads.map(read => read.url), [address(first)]);
+            prove(first);
+            await turn();
+            native.shownAt(id, first.wait_id).querySelector('[data-wait-retry]').click();
+            prove(first);
+            await turn();
+            assert.deepEqual(posts.map(post => post.decision_id), [`model_wait:${id}:first`]);
+            frame({ ...first, revision: 5, state: 'resolved', requires_owner_action: false,
+                resolution: 'retry_requested', applied_request_id: posts[0].request_id });
+        }
+
+        frame(second); // first late wait, or a new refusal from the same review slot after Retry
+        const editor = native.shownAt(id, second.wait_id), retry = editor.querySelector('[data-wait-retry]');
+        const automatic = editor.querySelector('[data-wait-auto]');
+        assert.deepEqual([editor.inert, editor.hidden, native.shownAt(id, first.wait_id)], [true, converted, null]);
+        if (quiet) assert.deepEqual([editor.dataset.owner, editor.querySelector('[data-wait-reason]').dataset.tone,
+            automatic.checked, automatic.parentElement.hidden], ['0', 'neutral', true, false]);
+        retry.click();
+        assert.equal(posts.length, replaced ? 1 : 0);
+        show();
+        assert.equal(main.actionNode(id), null);
+        if (converted) {
+            assert.deepEqual([reads.length, posts.length, editor.hidden, editor.inert], [0, 0, true, true]);
+            return;
+        }
+        assert.equal(reads.at(-1).url, address(second));
+        if (arrival === 'from a closed operation') {
+            // The wait can still be recorded as waiting when the live controller is gone.
+            for (let i = 0; i < 2; i++) {
+                assert.equal(reads.length, i + 1);
+                reads.at(-1).answer(null);
+                await turn();
+                retry.click();
+                assert.deepEqual([editor.inert, posts.length], [true, 0]);
+                show();
+            }
+            show();
+            assert.equal(reads.length, 2, 'an unproven retained row does not poll forever');
+            return;
+        }
+        if (replaced) {
+            const disconnectedRead = reads.at(-1);
+            main.waiting.setConnected(false);
+            assert.equal(disconnectedRead.signal.aborted, true);
+            prove(second);
+            await turn();
+            retry.click();
+            if (quiet) for (const change of automatic.listeners.get('change')) change({ target: { checked: false } });
+            assert.deepEqual([editor.inert, posts.length], [true, 1]);
+            main.waiting.setConnected(true);
+            assert.equal(editor.inert, true, 'reconnect alone is not evidence about the editor');
+            show();
+            assert.notEqual(reads.at(-1), disconnectedRead);
+        }
+        if (quiet) {
+            prove({ ...second, requires_owner_action: true });
+            await turn();
+            retry.click();
+            assert.deepEqual([editor.inert, posts.length], [true, 1], 'a proof that changes the owner fact is not exact');
+            show();
+        }
+        prove(second);
+        await turn();
+        assert.equal(editor.inert, false);
+        const before = reads.length;
+        retry.click();
+        assert.equal(reads.length, before + 1);
+        assert.equal(reads.at(-1).url, address(second));
+        assert.equal(posts.length, replaced ? 1 : 0, 'the decision waits for its own pre-POST check');
+        prove(second);
+        await turn();
+        assert.deepEqual(posts.map(({ decision_id, revision }) => [decision_id, revision]), [
+            ...(replaced ? [[`model_wait:${id}:first`, 4]] : []), [`model_wait:${id}:second`, 1],
+        ]);
+    });
+}
+
+test('a live subscription review in its Project retains its ordinary wait actions', async t => {
+    const id = 'project-review', row = reviewWait('review', { access_reason: 'auth' }), posts = [];
+    const { instance, feed, handlers } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') posts.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({ ok: true, wait: row }) };
+    }, 12);
+    const model_waits = { review: row };
+    liveWaitFrame(handlers.get('chat'), id, 12, model_waits);
+    instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
+        active_chat_activities: [{ activity_id: id, kind: 'direct_chat', chat_id: 12,
+            project_id: 'build', phase: 'working', task_attempt: row.task_attempt, model_waits }] });
+    const editor = walkCard(feed, id).querySelector('[data-wait-id="review"]');
+    assert.ok(editor && !editor.hidden && !editor.inert);
+    editor.querySelector('[data-wait-retry]').click();
+    await turn();
+    assert.deepEqual(posts.map(({ decision_id, action }) => [decision_id, action]), [[`model_wait:${id}:review`, 'retry']]);
+});
+
+test('a converted portal observes the other tab’s accepted Retry, settles the old wait and gives the new wait one door', async t => {
+    const id = 'moving-turn', row = wait('first', { revision: 4, availability_observation: 'unavailable' });
+    const next = wait('second', { revision: 6 });
+    const json = (body, status = 200) => ({ ok: true, status, json: async () => body });
+    const posts = [];
+    const { instance, feed, handlers } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') {
+            const post = JSON.parse(init.body);
+            posts.push(post);
+            const { request_id, revision, action } = post;
+            return json({ ok: true, wait: { ...next, pending_action: { request_id, revision, action } } }, 202);
+        }
+        return json(url === '/api/settings' ? { _meta: { connections: [] } } : { items: [], errors: [], model_sources: [] });
+    });
+    const show = (model_waits, offered, { moved = true, complete = true } = {}) => {
+        const project = { id: 'build', name: 'Build', chat_id: 12 };
+        const binding = moved ? { project_id: project.id, chat_id: project.chat_id } : { project_id: '', chat_id: 1 };
+        const activity = { ...binding, activity_id: id, kind: 'direct_chat', task_attempt: 1, phase: 'working', model_waits };
+        const actions = offered ? [{ ...access(id, offered), ...activity, model_waits: offered, cancelable: false }] : [];
+        instance.hydrateStateSnapshot({ ...census({ actions, complete }), supervisor_ready: true,
+            active_chat_activities_complete: complete, active_chat_activities: model_waits ? [activity] : [],
+            ...(moved ? { task_bindings: { [id]: binding }, projects: [project] } : {}),
+        });
+    };
+    const usable = () => feed.querySelectorAll('[data-wait-id]').filter(node => !node.hidden && !node.inert);
+    handlers.get('chat')({ task_id: id, chat_id: 1, _is_direct_chat: true, role: 'assistant',
+        is_progress: true, content: 'Reading this work.', ts: '2026-10-08T10:00:00Z' });
+    show({ first: row }, { first: row }, { moved: false });
+    const card = walkCard(feed, id), [original] = usable();
+    assert.ok(card.contains(original));
+    original.querySelector('[data-wait-change]').click();
+    await turn();
+    const input = original.querySelector('[data-model-role-model]');
+    input.value = 'my-unsubmitted-model';
+    input.focus();
+
+    const retry = original.querySelector('[data-wait-retry]');
+    handlers.get('chat')({ task_id: id, chat_id: 1, role: 'system', system_type: 'project_started',
+        project_id: 'build', project_name: 'Build', content: 'Moved into Build', ts: '2026-10-08T10:01:00Z' });
+    retry.click();
+    assert.deepEqual([card.dataset.portal, original.hidden, original.inert, posts.length], ['1', false, true, 0],
+        'binding alone keeps the draft but cannot use the former Main grant');
+    show({ first: row }, { first: row });
+    assert.deepEqual([card.dataset.portal, usable(), input.value], ['1', [original], 'my-unsubmitted-model']);
+    assert.equal(retry.disabled, false);
+    const pending = { ...row, pending_action: { request_id: 'other-tab-request', revision: row.revision, action: 'retry' } };
+    show({ first: pending }, { first: pending });  // 202 claims this revision; publishing application comes later
+    assert.equal(retry.disabled, true, 'the retained editor, not a shadow, has the actual request receipt');
+    assert.match(original.querySelector('[data-wait-notice]').textContent, /Request accepted/);
+    show(null, null, { complete: false });
+    assert.equal(original.isConnected, true, 'absence in a partial census is not application');
+    assert.equal(original.inert, true);
+    show({ first: row }, { first: row });  // a read from before the claim cannot clear a same-revision receipt
+    assert.equal(retry.disabled, true);
+    assert.equal(input.value, 'my-unsubmitted-model');
+    retry.click();
+    assert.deepEqual(posts, []);
+
+    const applied = { ...row, revision: 5, state: 'resolved', requires_owner_action: false,
+        resolution: 'retry_requested', applied_request_id: pending.pending_action.request_id };
+    show({ first: applied }, null); // the still-live work names the settlement, attention no longer lists it
+    assert.equal(original.isConnected, false);
+    assert.equal(card.dataset.modelWaiting, '0', 'the portal no longer says that the work waits on the applied choice');
+    assert.notEqual(card.querySelector('[data-live-phase]').textContent, 'Waiting for access');
+    show({ first: applied, second: next }, { second: next });
+    assert.deepEqual(usable().map(node => node.dataset.waitId), ['second']);
+    assert.equal(card.querySelector('[data-wait-id]'), null, 'the new refusal belongs to the System door');
+    const followup = usable()[0].querySelector('[data-wait-retry]');
+    followup.click();
+    await turn();
+    followup.click();
+    assert.deepEqual(posts.map(({ decision_id, revision }) => [decision_id, revision]), [[`model_wait:${id}:second`, 6]]);
+});
+
+test('a converted quota wait keeps its engaged editor through auto-continue without giving idle or unconfirmed controls', async t => {
+    const id = 'quota-draft', idle = 'quota-idle', posts = [];
+    const { instance, feed, handlers, disconnect } = portalWaitPage(t, async (url, init) => {
+        if (url === '/api/decisions') posts.push(JSON.parse(init.body));
+        return { ok: true, json: async () => url === '/api/settings' ? { _meta: { connections: [] } }
+            : { items: [], errors: [], model_sources: [] } };
+    });
+    const project = { id: 'build', name: 'Build', chat_id: 12 };
+    const quota = wait('quota', { reason: 'quota', model: 'claudexor::codex=gpt-test', refusal_code: undefined,
+        credential_harness: 'codex', auto_continue: true, requires_owner_action: false });
+    const show = (row, { moved = true, complete = true } = {}) => {
+        const binding = moved ? { project_id: project.id, chat_id: project.chat_id } : { project_id: '', chat_id: 1 };
+        const activities = [id, idle].map(taskId => ({ ...binding, activity_id: taskId, kind: 'direct_chat', task_attempt: 1,
+            phase: 'working', model_waits: { quota: taskId === id ? row : quota } }));
+        const actions = row.requires_owner_action ? [{ ...access(id, {}), ...activities[0], cancelable: false }] : [];
+        instance.hydrateStateSnapshot({ ...census({ actions, complete }), supervisor_ready: true,
+            active_chat_activities_complete: complete, active_chat_activities: activities,
+            ...(moved ? { projects: [project], task_bindings: { [id]: binding, [idle]: binding } } : {}),
+        });
+    };
+    const chat = handlers.get('chat');
+    for (const taskId of [id, idle]) chat({ task_id: taskId, chat_id: 1, _is_direct_chat: true, role: 'assistant',
+        is_progress: true, content: 'Reading this work.', ts: '2026-10-08T10:00:00Z' });
+    show(quota, { moved: false });
+    const [original, untouched] = [id, idle].map(taskId => walkCard(feed, taskId).querySelector('[data-wait-id]'));
+    assert.ok(original && untouched && !original.hidden && !untouched.hidden);
+    original.querySelector('[data-wait-change]').click();
+    await turn();
+    const input = original.querySelector('[data-model-role-model]');
+    input.value = 'unsubmitted-model';
+    input.focus();
+    original.getBoundingClientRect = () => box(1000, 20);  // off-screen: it would show in the pill if counted
+    const pill = instance.page.querySelector('.chat-question-nav');
+    const usable = () => feed.querySelectorAll('[data-wait-id]').filter(node => !node.hidden && !node.inert);
+    const retry = original.querySelector('[data-wait-retry]');
+
+    for (const taskId of [id, idle]) chat({ task_id: taskId, chat_id: 1, role: 'system', system_type: 'project_started',
+        project_id: project.id, project_name: project.name, content: 'Moved into Build', ts: '2026-10-08T10:01:00Z' });
+    assert.equal(walkCard(feed, id).dataset.portal, '1');
+    assert.deepEqual([original.hidden, original.inert, untouched.hidden, untouched.inert], [false, true, true, true],
+        'binding alone keeps the draft but does not grant the old Main controls');
+    retry.click();
+    show(quota, { complete: false });
+    assert.deepEqual(usable(), [], 'an incomplete activity census does not vouch, even with a matching row');
+    retry.click();
+    untouched.querySelector('[data-wait-retry]').click();
+    show(quota);
+    assert.deepEqual([usable(), pill.hidden], [[original], true]);
+
+    const manual = { ...quota, revision: 2, auto_continue: false, requires_owner_action: true };
+    show(manual);
+    assert.deepEqual([usable(), pill.hidden, pill.querySelector('.chat-question-nav-count').textContent], [[original], false, '1']);
+    const automatic = { ...quota, revision: 3 };
+    show(automatic);
+    assert.deepEqual([usable(), pill.hidden, original.querySelector('[data-model-role-model]'), input.value],
+        [[original], true, input, 'unsubmitted-model'], 'removing attention neither hides the draft nor gives it a second door');
+
+    show(manual);  // a complete but older read is not evidence for revision 3
+    assert.deepEqual([original.hidden, original.inert, pill.hidden], [false, true, true]);
+    retry.click();
+    show(automatic);
+    assert.deepEqual(usable(), [original]);
+    disconnect();
+    assert.deepEqual([original.hidden, original.inert, pill.hidden], [false, true, true]);
+    retry.click();
+    show(automatic);
+    retry.click();
+    assert.deepEqual([usable(), posts], [[], []], 'neither retained nor idle actions send without current proof');
+});
+
+test('a direct Project wait mirror takes only the exact Stop of the confirmed current episode in the same census', async t => {
+    const previous = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+    t.after(() => { globalThis.IntersectionObserver = previous; });
+    const posts = [];
+    const main = mainPage(t, { fetchImpl: async (url, init) => {
+        posts.push([url, JSON.parse(init.body)]); return { ok: true, json: async () => ({ ok: true }) };
+    } });
+    const mirror = { ...access('direct', { w: wait('w') }), kind: 'direct_chat', chat_id: 12, task_attempt: 1, cancelable: false };
+    const stop = { action: 'stop', target: 'direct', scope: 'cascade' };
+    const member = { confirmed: true, task_attempt: 0, queue_attempt: 1 };
+    const members = (change = {}) => ({ states: { direct: { ...member, ...change } } });
+    const work = { confirmed: true, room: 12, episode: { task_id: 'direct', live: true },
+        members: members(),
+        controls: [stop, { action: 'stop_earlier', target: 'old', scope: 'cascade' }, { action: 'pause', target: 'direct' }] };
+    const snapshot = (patch = {}, row = {}, ready = true) => main.waiting.snapshot({ supervisor_ready: ready,
+        ...census({ actions: [{ ...mirror, ...row }] }), works: [{ ...work, ...patch }] });
+    const button = () => find(main.actionNode('direct'), node => node.tagName === 'BUTTON' && node.textContent === 'Stop…');
+    for (const patch of [{ controls: [] }, { controls: [{ ...stop, target: 'old' }] }, { controls: [{ ...stop, scope: 'single' }] },
+        { confirmed: false }, { room: 13 }, { members: members({ confirmed: false }) },
+        { episode: { task_id: 'newer', live: true } }, { episode: { task_id: 'direct', live: false } },
+        { members: members({ queue_attempt: 2, task_attempt: 1 }) },
+        { members: members({ queue_attempt: undefined, task_attempt: 1 }) },
+        { members: members({ queue_attempt: '1' }) }]) {
+        snapshot(patch);
+        assert.equal(button(), null, JSON.stringify(patch));
+    }
+    snapshot({}, { task_attempt: undefined });
+    assert.equal(button(), null, 'no queue ordinal on the attention row');
+    snapshot({}, { activity_id: 'another' });
+    assert.equal(button(), null, 'the row cannot confer another activity’s Stop');
+    snapshot({}, {}, false);
+    assert.equal(button(), null, 'a supervisor that is not ready grants no mirrored Stop');
+    snapshot();
+    const open = () => {
+        button().click();
+        const menu = main.env.mount.querySelector('.task-control-menu');
+        const items = menu.querySelectorAll('[data-task-control]');
+        assert.deepEqual(items.map(item => item.dataset.taskControl), ['stop_now']);
+        return items[0];
+    };
+    const stale = open();
+    snapshot({ controls: [] });
+    stale.listeners.get('click')[0]({ stopPropagation() {} });
+    assert.deepEqual(posts, [], 'a withdrawn Stop sends nothing even from the open menu');
+    snapshot();
+    const older = open();
+    snapshot({ members: members({ queue_attempt: 2, task_attempt: 2 }) }, { task_attempt: 2, model_waits: { w: wait('w2', { task_attempt: 2 }) } });
+    older.listeners.get('click')[0]({ stopPropagation() {} });
+    assert.deepEqual(posts, [], 'an open menu does not follow the task to its new attempt');
+    open().listeners.get('click')[0]({ stopPropagation() {} });
+    await turn();
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0][0], '/api/tasks/direct/cancel');
+    assert.equal(posts[0][1].cascade, true);
 });
 
 test('a Resume press that settles after the connection dropped leaves its door withdrawn: the pill lands on the message, sends nothing', async t => {

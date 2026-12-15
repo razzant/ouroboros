@@ -159,7 +159,6 @@ def test_load_settings_clamps_legacy_invalid_runtime_mode(tmp_path, monkeypatch)
     an invalid runtime mode must be clamped at load time so /api/settings
     (GET) and the onboarding bootstrap cannot echo stale invalid values.
     """
-    import importlib
     import json
 
     import ouroboros.config as cfg
@@ -177,14 +176,10 @@ def test_load_settings_clamps_legacy_invalid_runtime_mode(tmp_path, monkeypatch)
     monkeypatch.delenv("OUROBOROS_RUNTIME_MODE", raising=False)
     monkeypatch.delenv("OUROBOROS_SKILLS_REPO_PATH", raising=False)
 
-    try:
-        cfg_reloaded = importlib.reload(cfg)
-        loaded = cfg_reloaded.load_settings()
-        assert loaded["OUROBOROS_RUNTIME_MODE"] == "advanced"
-        assert loaded["OUROBOROS_SKILLS_REPO_PATH"] == ""
-    finally:
-        os.environ.pop("OUROBOROS_SETTINGS_PATH", None)
-        importlib.reload(cfg)
+    monkeypatch.setattr(cfg, "SETTINGS_PATH", settings_path)
+    loaded = cfg.load_settings()
+    assert loaded["OUROBOROS_RUNTIME_MODE"] == "advanced"
+    assert loaded["OUROBOROS_SKILLS_REPO_PATH"] == ""
 
 
 # ===========================================================================

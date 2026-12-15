@@ -1256,15 +1256,16 @@ class UpdateTransactionState(TypedDict, total=False):
     attempt_id: str
     restart_required: bool
     local_work_recovery: bool
+    assisted_recovery_held: bool  # Recovery could not verify this transaction's continuation.
     pre_restart_smoke: Literal["pending", "passed"]
 
 
 class UpdateStatusResponse(TypedDict, total=False):
     """``GET /api/update/status`` (no network) and ``POST /api/update/check`` (fetches first, records range
     facts but never prose, and broadcasts ``update_progress_changed``). ``running_sha`` is the commit the
-    running core started from; ``current_sha`` is the checkout's. ``check_ok`` is null on status.
-    ``ahead``/``behind`` count commits (history); ``local_changes`` says whether the checkout holds
-    content of its own, omitted when no comparison was attempted: ``present`` is a tree delta since
+    running core started from; ``current_sha`` is the checkout's. Passive ``check_ok`` is null, or false
+    without an offer on ``git_checkout_unverified``. ``ahead``/``behind`` count commits (history);
+    ``local_changes`` describes the checkout's content, omitted without comparison: ``present`` is a tree delta since
     the shared base, not authorship or upstream equivalence, and never replaces the apply merge plan."""
 
     running_sha: Required[str]

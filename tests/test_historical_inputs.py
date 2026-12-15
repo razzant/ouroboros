@@ -13,10 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.artifacts import read_actor_source_bytes
-from tests import test_main_authored_context as context_fixtures
-from tests.test_main_authored_context import call
-
-main_loop = context_fixtures.main_loop
+from tests._main_loop import call, main_loop as main_loop
 
 
 def _numbered(source):

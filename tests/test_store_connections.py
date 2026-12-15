@@ -343,7 +343,10 @@ def test_an_idle_close_does_not_stop_an_unrelated_lease_or_look_drained(tmp_path
     try:
         assert closing.wait(10)
         neighbor.start()
-        assert finished.wait(10)
+        # Finish the neighbor's thread-exit close before eviction opens the same file.
+        # On Windows those two SQLite operations can contend independently of the pool guard.
+        neighbor.join(10)
+        assert not neighbor.is_alive() and finished.is_set()
     finally:
         release.set()
         retiring.join(20)
@@ -853,6 +856,67 @@ def test_an_explicit_wal_selection_never_waits_past_its_budget(tmp_path, monkeyp
         writer.close()
         reader.execute("ROLLBACK")
         reader.close()
+
+
+@pytest.mark.parametrize("case", [
+    "transient", "persistent", "other_io", "untyped", "later", "expired", "no_wait",
+    "woke_late", "name", "create", "handoff", "journal_change", "other_platform",
+])
+def test_windows_cold_truncate_reopens_once_before_any_transaction(tmp_path, monkeypatch, case):
+    """#5216: a killed writer can leave the next Windows open unable to truncate during recovery."""
+    path = tmp_path / "store.sqlite"
+    sqlite3.connect(path).close()
+    now, grants, closed, sleeps = [100.0], [], [], []
+
+    def sleep(seconds):
+        assert closed and len(closed) == len(grants)
+        assert 0 < seconds <= 0.25 - (now[0] - 100.0)
+        sleeps.append(seconds)
+        now[0] += 0.25 if case == "woke_late" else seconds
+
+    clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(store_connections, "time", clock)
+    monkeypatch.setattr(store, "sys", types.SimpleNamespace(platform="linux" if case == "other_platform" else "win32"))
+
+    class Probe(store._StoreConnection):
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA synchronous = FULL":
+                assert len(closed) == len(grants)
+                grants.append(super().execute("PRAGMA busy_timeout").fetchone()[0])
+                now[0] += 0.25 if case == "expired" else 0.125
+            target = "PRAGMA journal_mode" if case == "later" else "PRAGMA synchronous = FULL"
+            if sql == target and (len(grants) == 1 or case == "persistent"):
+                error = sqlite3.OperationalError("disk I/O error")
+                if case != "untyped":
+                    error.sqlite_errorname = "SQLITE_IOERR_WRITE" if case == "other_io" else "SQLITE_IOERR_TRUNCATE"
+                raise error
+            return super().execute(sql, *args, **kwargs)
+
+        def close(self):
+            super().close()
+            closed.append(self)
+
+    monkeypatch.setattr(store, "_StoreConnection", Probe)
+    tier = store.TIER_NAME if case == "name" else store.TIER_ENFORCED
+    mode = {"handoff": "", "journal_change": "WAL"}.get(case)
+    wait = 0.0 if case == "no_wait" else 0.25
+    if case == "transient":
+        with contextlib.closing(store.connect(path, tier, wait_sec=wait)) as conn:
+            assert conn is not closed[0]
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+            assert not conn.in_transaction
+    else:
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O error") as failure:
+            store.connect(path, tier, wait_sec=wait, create=case == "create", journal_mode=mode)
+        assert failure.value.rollback_confirmed
+    if case in ("transient", "persistent"):
+        assert len(sleeps) == 1
+        assert grants == [250, int((100.25 - (100.125 + sleeps[0])) * 1000)]
+    else:
+        assert len(sleeps) == int(case == "woke_late")
+        assert grants == [0 if case in ("name", "no_wait") else 250]
+    assert len(closed) == len(grants)
 
 
 def test_wal_retry_uses_time_left_after_open_configuration(tmp_path, monkeypatch):

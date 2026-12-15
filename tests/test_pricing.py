@@ -833,8 +833,7 @@ def test_cloudru_requires_explicit_fx_rate(monkeypatch):
 
 
 def test_a_relocated_builtin_cloudru_base_fills_no_public_catalog(monkeypatch):
-    """#5062: the one ``cloudru`` catalog every connection reads is the public endpoint's; a built-in connection moved
-    to another base prices only by what it reports, so it never fills that catalog (no request at all)."""
+    """A relocated built-in connection prices only by what it reports; no request to a catalog."""
     monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "secret")
     monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
     monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_BASE_URL", "https://private.invalid/v1")
@@ -847,6 +846,7 @@ def test_cloudru_catalog_uses_exact_model_and_explicit_fx(monkeypatch):
     monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "secret")
     monkeypatch.setenv("OUROBOROS_RUB_USD_RATE", "100")
     response = MagicMock()
+    response.status_code = 200
     response.raise_for_status.return_value = None
     response.json.return_value = {"data": [{
         "id": "vendor/new-model",
@@ -1609,10 +1609,14 @@ def test_zero_tariff_without_a_complete_fresh_catalog_is_unknown(monkeypatch):
     pricing._pricing_retry_after[key] = time.time() + 30
     assert zero_tariff("vendor/partial", provider="openrouter", processing_mode="ordinary") is None
     assert zero_tariff("vendor/never-read", provider="openrouter", processing_mode="ordinary") is None
-    pricing._cached_pricing["cloudru"] = {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}
-    pricing._pricing_fetched_at["cloudru"] = time.time()
+    from ouroboros.llm_pricing import cloudru_catalog
+
+    monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+    cloudru = cloudru_catalog().cache_key
+    monkeypatch.setitem(pricing._cached_pricing, cloudru, {"cloudru/free": (0.0, 0.0, 0.0, 0.0)})
+    monkeypatch.setitem(pricing._pricing_fetched_at, cloudru, time.time())
     assert zero_tariff("cloudru::free", provider="cloudru") is True
-    pricing._pricing_fetched_at["cloudru"] = time.time() - pricing._pricing_ttl_sec() - 1
+    pricing._pricing_fetched_at[cloudru] = time.time() - pricing._pricing_ttl_sec() - 1
     assert zero_tariff("cloudru::free", provider="cloudru") is None
     assert get_pricing(provider="cloudru", allow_live_fetch=False) == {"cloudru/free": (0.0, 0.0, 0.0, 0.0)}
     assert zero_tariff("some-model", provider="local") is True

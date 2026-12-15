@@ -650,29 +650,34 @@ def test_saved_wait_cursors_do_not_prove_receipt_of_a_settled_presence_outcome(t
         assert ended_left_review(dict(duty["left_review"])) != "collected"
 
 
-@pytest.mark.parametrize("index", ["unreadable", "absent"])
+@pytest.mark.parametrize("index", ["unreadable", "legacy_row", "absent"])
 def test_a_presence_review_settled_with_its_record_unreadable_owes_its_mark(tmp_path, monkeypatch, index):
     """Presence speech departs at once, so a settled review whose record cannot be read now has no reader in the
     turn: it owes its mark as unread feedback (``left="unread"``), which a saved whole receipt retires as before. A
-    delivery that learned of no such record owes nothing here."""
+    delivery that learned of no such record owes nothing here. The duty names the custody key its one index read
+    holds: a row's ``retry_key`` beside its purchase id, or the wave id of an older row, which was that key."""
     from ouroboros.review_pause import retire_unread_review
 
     for sub in ("logs", "locks", "state"):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="speech-turn")
-    told = []
+    told, reads = [], []
 
     def settled(ctx, _sha, rows=None, refusal=False):
-        ctx._result_review_unread = "rl-unread" if index == "unreadable" else ""
+        assert rows is not None, "the lookup reads the rows the duty is owed from"
+        ctx._result_review_unread = "" if index == "absent" else "rl-unread"
         return None
+    row = ({"record_id": "rl-unread", "review_wave_id": "rl-unread", "retry_key": "round-unread"} if index == "unreadable"
+           else {"record_id": "rl-unread", "review_wave_id": "round-unread"})
     monkeypatch.setattr(review_result, "_reserve_refused", lambda *_a, **_k: False)
     monkeypatch.setattr("ouroboros.tools.review_change.run_review_change", lambda *_a, **_k: {"state": "settled"})
     monkeypatch.setattr(review_result, "settled_result_record", settled)
-    monkeypatch.setattr(review_result, "_result_rows", lambda _ctx: [
-        {"record_id": "rl-unread", "review_wave_id": "round-unread", "verdict": {"aggregate": "FAIL"}, "subject": {}}])
+    monkeypatch.setattr(review_result, "_result_rows", lambda _ctx: reads.append(1) or [
+        {**row, "verdict": {"aggregate": "FAIL"}, "subject": {}}])
     monkeypatch.setattr(review_result, "_unread_review", lambda *a, **k: told.append(a[4]) or False)
     subject = SimpleNamespace(diff_sha="d" * 64, tree_sha="t" * 64)
     assert review_result._presence_result_review(ctx, "spoken", {}, subject, None, owed=True) is False
+    assert len(reads) == 1, "one index read, so a rotation cannot move the known row away from the duty"
     if index == "absent":
         assert unread_duties(tmp_path) == [] and told == []
         return

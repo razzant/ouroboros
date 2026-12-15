@@ -219,9 +219,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/tools/git_vcs_ops.py": ("ouroboros/tools/git.py", "_git", frozenset({
         "_acquire_git_lock", "_authorized_managed_update_resolver",
         "_current_runtime_mode", "_release_git_lock", "_run_git_network_cmd",
-        "binding_targets_system_repo",
-        "is_protected_runtime_path", "normalize_repo_path", "protected_paths_in",
-        "run_cmd",
+        "binding_targets_system_repo", "protected_paths_in", "run_cmd",
     })),
     "supervisor/git_ops_remotes.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "REPO_DIR", "_configure_credential_helper",
@@ -257,7 +255,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "supervisor/git_ops_updates.py": ("supervisor/git_ops.py", "_go", frozenset({
         "BRANCH_DEV", "FETCH_TIMEOUT_RC", "MANAGED_REPO_META_NAME", "OFFICIAL_UPDATE_REMOTE_URL", "UPDATE_INTENT_MARKER_NAME",
         "_collect_repo_sync_state",
-        "_compute_ref_ahead_count", "_create_rescue_snapshot",
+        "_compute_ref_ahead_count", "_create_rescue_snapshot", "_run_git_process_bounded", "host_git_env",
+        "_ensure_git_identity", "_ensure_repo_gitignore", "BRANCH_STABLE", "rescue_git_capture",
         "_has_remote", "_list_remotes", "_managed_remote_name",
         "_managed_update_target", "_read_managed_repo_meta",
         "_rescue_untracked_incomplete", "_resolve_managed_update_target", "_update_source",

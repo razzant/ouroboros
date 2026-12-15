@@ -9,15 +9,19 @@ parameters it sends) yields for it, never the owner's layers, while every planne
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
+import json
+import queue
 from types import SimpleNamespace
 
 import pytest
 
 from ouroboros.pricing import PartialEndpointCatalog, PricingSchedule
-from tests._openrouter_wire import completion, rows, run_driver
+from tests._openrouter_wire import _socket_wire, completion, rows, run_driver
 from tests._openrouter_wire import isolated as isolated
+from tests._shared import saved_settings
 
 ROUTE = "openrouter::z-ai/glm-5.3"
 
@@ -164,6 +168,171 @@ def test_work_route_options_survive_x_y_x_checkpoint_legacy_and_copies():
 
     names = [f.name for f in dataclasses.fields(ToolContext)]
     assert names[-1] == "work_route_options" and not {"active_route_options", "active_route_options_route"} & set(names)
+
+
+@pytest.fixture
+def wait_card_posts(isolated, monkeypatch):
+    """An ordinary lead's card and SDK over a synthetic peer with short prompts and no backoff delays."""
+    import httpx
+
+    from ouroboros import config, loop, loop_llm_call, model_wait, provider_connections, response_limits, route_choice, task_pacing
+    from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.gateway import task_model_wait as card
+    from ouroboros.llm import LLMClient
+    from ouroboros.observability import read_call_payload
+    from ouroboros.serving_preferences import set_work_route_choice
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.tools.registry import ToolRegistry
+    from supervisor import queue as supervisor_queue
+    from tests._context_fit_fixtures import _plan
+
+    root, task_id = isolated, "attr-task"
+    alpha, beta = "vendor/alpha", "vendor/beta"
+
+    def run(*, named, switch, starts_at_alpha, transient=None, route_options=False):
+        prefix = "openrouter@work" if named else "openrouter"
+        a, b = f"{prefix}::{alpha}", f"{prefix}::{beta}"
+        initial, replacement = (a, b) if starts_at_alpha else (b, a)
+        key = "fixture-named" if named else "fixture-default"
+        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
+        monkeypatch.setattr(config, "DATA_DIR", root)
+        for name in ("OPENROUTER_API_KEY", "OUROBOROS_CONNECTIONS", "OUROBOROS_OR_PROVIDER",
+                     "OUROBOROS_PROCESSING_PREFERENCE", "OUROBOROS_SETTINGS_SHA256", "OUROBOROS_TRANSIENT_RETRY_MAX"):
+            monkeypatch.delenv(name, raising=False)
+        path = saved_settings(
+            monkeypatch, root, OUROBOROS_MODEL=initial, OUROBOROS_MODEL_FALLBACKS="", USE_LOCAL_MAIN=False,
+            OPENROUTER_API_KEY="fixture-default", TOTAL_BUDGET=100,
+            OUROBOROS_CONNECTIONS=[{"kind": "openrouter", "name": "work", "api_key": "fixture-named"}],
+            OUROBOROS_MODEL_PROCESSING_PREFERENCES={"main": "fast"},
+        )
+        document = json.loads(path.read_text(encoding="utf-8"))
+        revisions = provider_connections.plan_connection_revisions(None, {}, document)
+        path.write_bytes(config.serialize_settings(document).encode("utf-8"))
+        provider_connections.record_connection_revisions(document, revisions["after"])
+        revision = provider_connections.live_connection_account(a)
+        assert revision.startswith(f"api:{prefix}#")
+
+        posts, presses = [], []
+        statuses = iter((401, transient, 200) if transient else (401, 200))
+
+        def provider(request):
+            if request.method != "POST":  # no vendor metadata is required to send these synthetic routes
+                return httpx.Response(404)
+            assert (request.url.host, request.url.path, request.headers["authorization"]) == (
+                "openrouter.ai", "/api/v1/chat/completions", f"Bearer {key}")
+            body = json.loads(request.content)
+            posts.append((body["model"], (body.get("provider") or {}).get("only"), body.get("service_tier"),
+                          body.get("max_tokens", body.get("max_completion_tokens"))))
+            status = next(statuses)
+            if status in (401, "raised"):
+                code = 401 if status == 401 else 500
+                return httpx.Response(code, json={"error": {"message": "Fixture refusal", "code": code}})
+            reply = completion(model=body["model"])
+            if status == "returned":
+                reply["choices"][0]["message"]["content"] = ""
+            return httpx.Response(200, json=reply)
+
+        watch = route_choice.wait_watch_change
+
+        def choose(waiter, state, **watch_options):
+            if presses:
+                return watch(waiter, state, **watch_options)
+            waiting, = (row for row in waiter.read_rows().values() if row["state"] == "waiting")
+            status, answer = asyncio.run(card.answer_model_wait_decision(root, {
+                "request_id": "wire-choice", "decision_id": f"model_wait:{task_id}:{waiting['wait_id']}",
+                "revision": waiting["revision"], "action": "switch" if switch else "retry",
+                **({"model": replacement, "use_local": False, "credential_profile_id": ""} if switch else {}),
+            }))
+            presses.append((len(posts), waiting["role"], waiting.get("refusal_code"), waiting["model"], status, answer))
+            assert status == 202, answer  # stop this wait if the decision was rejected
+            return watch(waiter, state, **watch_options)
+
+        def nonstream(model, **options):
+            return {**wire_options(model, **options), "stream": False}
+
+        def fit_plan(plan, *_a, model, model_role=None, **_k):
+            if plan is None:
+                return None, "max"
+            # Seed only the route evidence; the round still measures the prepared messages and validates the wire.
+            total = WindowLimit(plan.window_tokens, "total", "provider_metadata")
+            output = WindowLimit(131_072, "output", "provider_metadata") if model == a else None
+            evidence = WindowRecord(model, total=total, output=output, declared=(total,))
+            return dataclasses.replace(plan, model=model, model_role=model_role or plan.model_role,
+                                       route_fp=model, window_record=evidence), "max"
+
+        wire_options = task_pacing.main_loop_wire_options
+        _socket_wire(monkeypatch, provider)
+        monkeypatch.setattr(task_pacing, "main_loop_wire_options", nonstream)
+        monkeypatch.setattr(loop_llm_call, "main_loop_wire_options", nonstream)
+        monkeypatch.setattr(loop_llm_call, "_sleep_within_deadline", lambda *_a, **_k: True)
+        monkeypatch.setattr(loop, "_server_web_allowed_by_task", lambda _ctx: False)
+        monkeypatch.setattr(loop, "_rebind_context_fit_plan", fit_plan)
+        if transient:
+            # Either route can carry a larger send if asked. Only alpha has the proof in its logical fit to ask.
+            monkeypatch.setattr(response_limits, "response_limit_for_target", lambda *_a, **_k:
+                                response_limits.ResponseLimit(131_072, "confirmed", "owner_ack"))
+        monkeypatch.setattr(route_choice, "wait_watch_change", choose)
+        task = {"id": task_id, "_attempt": 1, "drive_root": str(root)}
+        monkeypatch.setattr(card, "_live_task", lambda _id: task)
+        monkeypatch.setattr(supervisor_queue, "_task_drive_for_task", lambda *_: root)
+        # The loop reads this carrier from the work record before its first send, not just from admission memory.
+        metadata = {"lead": {"source": "room", "model": initial, "use_local": False},
+                    "processing": {"source": "room", "tier": "ultrafast", "route": [a, False, ""],
+                                   "connection": revision}}
+        write_task_result(root, task_id, "running", metadata=metadata)
+        tools = ToolRegistry(repo_dir=root, drive_root=root)
+        tools._ctx.task_metadata = metadata
+        if transient:
+            # The fit plan's role takes precedence over metadata.lead in dispatch.
+            tools._ctx.context_fit_plan, _ = fit_plan(dataclasses.replace(_plan(preferred="max"), provider="openrouter"),
+                                                      model=initial, model_role="lead")
+        route_choice.bind_task_route(tools._ctx, tools._ctx.task_metadata, presence=False)
+        if route_options:
+            for route, only in ((a, "wafer/us"), (b, "baidu/fp8")):
+                set_work_route_choice(tools._ctx, route, {"only": [only]}, by="owner_words",
+                                      basis={"source": "chat", "quoted": f"Use only {only} on {route}"})
+
+        with model_wait.task_model_wait_scope(task=task, drive_root=root, event_queue=None,
+                                              worker_slot_held=False, owner_control=lambda: "") as waiter:
+            waiter.tool_context = tools._ctx
+            tools._ctx.model_wait_context = waiter
+            text, usage, _ = loop.run_llm_loop(
+                messages=[{"role": "user", "content": "Answer this task."}], tools=tools, llm=LLMClient(),
+                drive_logs=root / "logs", emit_progress=lambda *_a, **_k: None, incoming_messages=queue.Queue(),
+                task_id=task_id, drive_root=root)
+        # A fixture assertion inside the retry loop can itself be retried. Check the observation from outside it.
+        assert len(presses) == 1, (presses, posts)
+        assert presses[0][:-1] == (1, "lead", "api_key_auth", initial, 202), presses
+        resolved, = load_task_result(root, task_id, strict=True)["model_waits"].values()
+        assert (resolved.get("applied_request_id"), resolved.get("resolution")) == (
+            "wire-choice", "model_switched" if switch else "retry_requested"), (resolved, posts)
+        assert text == "done"
+        if transient:
+            sent = usage["llm_call_refs"][-1]
+            _, request, _ = read_call_payload(root, task_id=task_id, call_id=f"{sent['llm_call_id']}_request")
+            assert (request["model"], request["max_tokens"]) == (replacement, posts[-1][3])
+        return posts
+
+    return run
+
+
+@pytest.mark.parametrize(("named", "switch"), [(False, True), (True, True), (True, False)],
+                         ids=["default-switch", "named-switch", "named-retry"])
+def test_wait_card_applies_the_work_route_on_the_first_replacement_post(wait_card_posts, named, switch):
+    posts = wait_card_posts(named=named, switch=switch, starts_at_alpha=False, route_options=True)
+    assert [(model, only) for model, only, _tier, _reply in posts] == [
+        ("vendor/beta", ["baidu/fp8"]), ("vendor/alpha", ["wafer/us"]) if switch else ("vendor/beta", ["baidu/fp8"]),
+    ]
+
+
+@pytest.mark.parametrize("transient", ["raised", "returned"])
+@pytest.mark.parametrize("starts_at_alpha", [True, False], ids=["away-from-confirmed", "towards-confirmed"])
+def test_switch_keeps_the_replacement_tier_on_inline_retry(wait_card_posts, starts_at_alpha, transient):
+    posts = wait_card_posts(named=True, switch=True, starts_at_alpha=starts_at_alpha, transient=transient,
+                            route_options=True)
+    a = ("vendor/alpha", ["wafer/us"], "ultrafast", 131_072)
+    b = ("vendor/beta", ["baidu/fp8"], None, 65_536)  # lead's ordinary default, not Main's Fast
+    assert posts == ([a, b, b] if starts_at_alpha else [b, a, a])
 
 
 # --- A switch saves options only on its own applied outcome --------------------------------------------------

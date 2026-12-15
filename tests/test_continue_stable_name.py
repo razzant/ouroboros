@@ -488,10 +488,13 @@ def test_late_coined_name_reopens_over_its_terminal_publication(env, monkeypatch
     from pathlib import Path
 
     from ouroboros import dialogue_store
+    from ouroboros.gateway.completion_gist import short_gist
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.preflight_node import resolve_node
+    from ouroboros.project_completion_facts import remember_terminal
     from ouroboros.project_dialogue import append_terminal_task_projection
     from ouroboros.project_naming import late_input_names
+    from ouroboros.projects_registry import bind_task_to_project
     from tests._dialogue import healthy_main_fixture, rows
     from tests._store_shared import delete_result, seed_result
 
@@ -514,19 +517,23 @@ def test_late_coined_name_reopens_over_its_terminal_publication(env, monkeypatch
     [named] = _late_namer(env, monkeypatch, tid, finish, "Ready!")
     assert name == initial and named["model_coined"] is True
     [published] = [row for row in rows(root) if row.get("summary_kind") == "terminal_root_projection"]
+    # Use the stored publication, independent of the page's live, same-attempt overlay.
+    frozen = short_gist(remember_terminal({}, published))["historical_terminal"]
+    assert "convertible_to_project" not in published and "convertible_to_project" not in frozen
+    assert (frozen["suggested_name"], frozen["named_by_summary"]) == (initial, initial == "Ready!")
+
+    def history(chat_id=1):
+        response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": str(chat_id)})))
+        assert response.status_code == 200
+        return json.loads(response.body)["messages"]
 
     def reload():
-        response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": "1"})))
-        assert response.status_code == 200
-        page = json.loads(response.body)["messages"]
+        page = history()
         return page, next(row for row in page if row.get("summary_kind") == "terminal_root_projection")
 
     page, receipt = reload()
-    # Only the matching attempt gets the live conversion offer. The publication never stores it.
-    frozen = dict(receipt["historical_terminal"])
-    assert frozen.pop("convertible_to_project") is True
-    assert "convertible_to_project" not in published
-    assert (frozen["suggested_name"], frozen["named_by_summary"]) == (initial, initial == "Ready!")
+    assert receipt["convertible_to_project"] is True
+    assert receipt["historical_terminal"] == {**frozen, "convertible_to_project": True}
     [progress] = [row for row in page if row["is_progress"]]
     assert page.index(progress) < page.index(receipt) and progress["named_by_summary"] is False
     # This calls the page-level reducer, not the single-row overlay in isolation.
@@ -537,21 +544,34 @@ def test_late_coined_name_reopens_over_its_terminal_publication(env, monkeypatch
         let text = ''; for await (const chunk of process.stdin) text += chunk;
         const { detail } = replayedTerminalRecords(JSON.parse(text), new Map(), new Map()).get('late-report');
         console.log(JSON.stringify([detail.suggested_name, detail.title, detail.named_by_summary,
-            detail.wake_line, detail.rounds, detail.terminal_time]));
+            detail.wake_line, detail.rounds, detail.terminal_time, detail.convertible_to_project]));
         """], input=json.dumps(page), text=True, capture_output=True, timeout=15,
         cwd=Path(__file__).resolve().parents[1], check=True)
-    assert json.loads(reduced.stdout) == ["Ready!", "", False, line, 4, frozen["terminal_time"]]
+    assert json.loads(reduced.stdout) == ["Ready!", "", False, line, 4, frozen["terminal_time"], True]
 
     saved = load_task_result(root, tid)
     seed_result(root, tid, {**saved, "task_attempt": 2, "suggested_name": "New attempt", "title": "New attempt",
                             "model_coined_name": None, "wake_summary": "Second result."})
     _, older = reload()
     assert older["historical_terminal"] == frozen and older["suggested_name"] == initial
+    assert "convertible_to_project" not in older
     assert older["current_outcome"]["task_attempt"] == 2
     delete_result(root, tid)
-    response = asyncio.run(make_chat_history_endpoint(root)(SimpleNamespace(query_params={"chat_id": "1"})))
-    assert response.status_code == 200
-    assert any(row.get("historical_terminal") == frozen for row in json.loads(response.body)["messages"])
+    # Without the result the frozen terminal rides the matching progress row; replay suppresses the duplicate.
+    [pruned] = [row for row in history() if row.get("task_id") == tid
+                and row.get("task_attempt") == 1 and "historical_terminal" in row]
+    assert pruned["is_progress"] and pruned["history_id"] == progress["history_id"]
+    assert pruned["historical_terminal"] == frozen and "convertible_to_project" not in pruned
+
+    # Return the fixture to attempt 1 and bind it: the same publication is now a Project summary, not a Main replay row.
+    seed_result(root, tid, saved)
+    _, unbound = reload()
+    assert unbound["convertible_to_project"] is True
+    project = create_project(root, "late-report-project", name="Late report")
+    bind_task_to_project(root, tid, project["id"], origin={"absent": "system"})
+    assert unbound["history_id"] == receipt["history_id"]
+    [bound] = [row for row in history(project["chat_id"]) if row.get("history_id") == unbound["history_id"]]
+    assert bound["task_attempt"] == unbound["task_attempt"] == 1 and bound["convertible_to_project"] is False
     assert [row for row in rows(root) if row.get("summary_kind") == "terminal_root_projection"] == [published]
 
 

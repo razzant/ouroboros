@@ -472,7 +472,7 @@ def served_wait(row: Any, roles: Optional[frozenset] = None) -> Any:
     one from before it (history, a carried or restored wait) never offers the switch the decision door refuses."""
     if not isinstance(row, dict):
         return row
-    served = {key: value for key, value in row.items() if key != "managed"}
+    served = {key: value for key, value in row.items() if key != "managed" and not key.startswith("_")}
     return {**served, "managed": True} if row.get("role") in (managed_model_roles() if roles is None else roles) else served
 
 

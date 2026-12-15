@@ -43,6 +43,10 @@ def _legacy_payload(state):
         if not hasattr(attempt, "author_disposition"):
             attempt.author_disposition = {}
     data = asdict(state)
+    # An unstamped attempt has no digest key on disk, as on older bodies.
+    for row in data["attempts"]:
+        if row["compacted_non_send_sha256"] == "":
+            del row["compacted_non_send_sha256"]
     # What the retired obligation layer stored is saved under its own keys, as stored.
     data.update(data.pop("retired_review_rows"))
     # Displaced stale markers are stored only when present: one scope keeps the legacy shape.
@@ -244,13 +248,14 @@ def test_only_explicit_unchanged_results_skip_a_save_and_keep_return_contract(tm
     assert writes == [_path(tmp_path)]  # arbitrary false/None still keeps the old save behavior
 
 
-@pytest.mark.parametrize("legacy", ["missing_field"])
+@pytest.mark.parametrize("legacy", ["missing_field", "missing_field_with_digest"])
 def test_false_changed_fact_still_persists_load_and_preparation_changes(tmp_path, monkeypatch, legacy):
     state = store.AdvisoryReviewState(attempts=[_attempt()])
     store.save_state(tmp_path, state)
     raw = json.loads(_path(tmp_path).read_text(encoding="utf-8"))
-    if legacy == "missing_field":
-        del raw["attempts"][0]["author_disposition"]
+    del raw["attempts"][0]["author_disposition"]
+    if legacy == "missing_field_with_digest":
+        raw["attempts"][0].update(paid=True, raw_stripped=True, compacted_non_send_sha256="a" * 64)
     _path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
     monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T09:00:00+00:00")
     expected = _legacy_payload(store._load_state_unlocked(tmp_path, strict_attempt_authority=True))
@@ -259,6 +264,8 @@ def test_false_changed_fact_still_persists_load_and_preparation_changes(tmp_path
     store.update_state(tmp_path, lambda _: store.ReviewStateMutation(False, changed=False))
 
     assert _payload(tmp_path) == expected and writes == [_path(tmp_path)]
+    if legacy == "missing_field_with_digest":
+        assert _payload(tmp_path)["attempts"][0]["compacted_non_send_sha256"] == "a" * 64
     store.update_state(tmp_path, lambda _: store.ReviewStateMutation(False, changed=False))
     assert writes == [_path(tmp_path)]  # once normalized, the identical transaction skips
 

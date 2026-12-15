@@ -55,17 +55,31 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import json
 import logging
 import os
 import pathlib
-import shutil
 import subprocess
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from ouroboros.tools import review_binary_context as _rbc
 from ouroboros.tools.review_binary_context import StagedDiffUnavailable
-from ouroboros.unindexed import unindexed
+from ouroboros.tools.review_checkout import (
+    CHECKOUT_MARKER,
+    CheckoutPreparationUnconfirmed,
+    _checkout_domain,
+    _checkout_marker,
+    _discard_checkout,
+    _linked_checkout,
+    _materialize_checkout,
+    _preparation_left,
+    _preparation_reason,
+    _presence,
+    _retained_checkout_proof,
+    _write_marker,
+    checkout_path,
+)
 
 # The staged capture stays resolvable through its owning module at call time:
 # ``review_binary_context.capture_staged_diff`` is a documented patch seam.
@@ -81,13 +95,13 @@ _HARDENED_DIFF_FLAGS = (
 )
 
 
-def _git_run(repo_dir, args: List[str]) -> subprocess.CompletedProcess:
+def _git_run(repo_dir, args: List[str], *, timeout=300) -> subprocess.CompletedProcess:
     """Git in ``repo_dir`` without GIT_DIFF_OPTS, through the work domain when the folder is its; raises as it does."""
     from ouroboros import work_domain
     from ouroboros.git_observation import host_git_env
     env = host_git_env({k: v for k, v in os.environ.items() if k != "GIT_DIFF_OPTS"})
     return work_domain.run(["git", *args], cwd=str(repo_dir),
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, env=env)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=env)
 
 
 def _git_bytes(repo_dir, args: List[str]) -> Tuple[int, bytes, str]:
@@ -102,19 +116,20 @@ def _git_bytes(repo_dir, args: List[str]) -> Tuple[int, bytes, str]:
     )
 
 
-def _decode_diff(raw: bytes) -> str:
+def _decode_diff(raw: bytes, *, staged: bool = False) -> str:
     """Strict-then-disclosed decoding, exactly like ``capture_staged_diff``."""
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         rendered = raw.decode("utf-8", "backslashreplace")
         return (
-            f"{rendered}\n\n*(diff contained non-UTF-8 bytes; they are "
+            f"{rendered}\n\n*({'staged ' if staged else ''}diff contained non-UTF-8 bytes; they are "
             "rendered above as backslash escapes)*\n"
         )
 
 
-def _tree_delta_diff(repo_dir, m0_tree: str, staged_tree: str, unified: int, paths: Sequence[str] = ()) -> str:
+def _tree_delta_diff(repo_dir, m0_tree: str, staged_tree: str, unified: int, paths: Sequence[str] = (),
+                     *, staged: bool = False) -> str:
     """The hardened resolution delta between the two pinned trees (``paths``: only those)."""
     rc, raw, err = _git_bytes(repo_dir, [
         "diff", *_HARDENED_DIFF_FLAGS, f"--unified={int(unified)}",
@@ -124,7 +139,7 @@ def _tree_delta_diff(repo_dir, m0_tree: str, staged_tree: str, unified: int, pat
         raise StagedDiffUnavailable(
             f"resolution delta capture failed (rc {rc}): {err or 'no detail'}"
         )
-    return _decode_diff(raw)
+    return _decode_diff(raw, staged=staged)
 
 
 def name_status_rows(raw: bytes) -> Tuple[Tuple[str, str, str], ...]:
@@ -145,12 +160,17 @@ def name_status_rows(raw: bytes) -> Tuple[Tuple[str, str, str], ...]:
     return tuple(rows)
 
 
-def _tree_delta_name_status(repo_dir, m0_tree: str, staged_tree: str) -> Tuple[Tuple[str, str], ...]:
-    """(status, path) rows of the resolution delta (rename target path for R rows)."""
+def tree_delta_changes(repo_dir, m0_tree: str, staged_tree: str) -> Tuple[Tuple[str, str, str], ...]:
+    """Name-status of the pinned delta, including both names of moves and copies."""
     rc, raw, err = _git_bytes(repo_dir, ["diff", "--name-status", "-z", "--ignore-submodules=none", m0_tree, staged_tree])
     if rc != 0:
         raise StagedDiffUnavailable(f"resolution delta name-status failed (rc {rc}): {err or 'no detail'}")
-    return tuple((status, path) for status, path, _source in name_status_rows(raw))
+    return name_status_rows(raw)
+
+
+def _tree_delta_name_status(repo_dir, m0_tree: str, staged_tree: str) -> Tuple[Tuple[str, str], ...]:
+    """Review names of a pinned delta: the destination only for a rename or copy."""
+    return tuple((status, path) for status, path, _source in tree_delta_changes(repo_dir, m0_tree, staged_tree))
 
 
 def subject_changes(repo_dir) -> Tuple[Tuple[str, str, str], ...]:
@@ -160,12 +180,12 @@ def subject_changes(repo_dir) -> Tuple[Tuple[str, str, str], ...]:
     return name_status_rows(raw) if rc == 0 else ()
 
 
-def _full_candidate_path_count(repo_dir, staged_tree: str) -> Optional[int]:
+def _full_candidate_path_count(repo_dir, staged_tree: str, head: str = "HEAD") -> Optional[int]:
     """Paths the full candidate changes vs the local pre-update HEAD (the count a
     whole-tree review would have had to cover). ``None`` when git itself failed:
     a failed count must render as "n/a", never masquerade as a real 0."""
     rc, raw, _err = _git_bytes(
-        repo_dir, ["diff", "--name-only", "-z", "--ignore-submodules=none", "HEAD", staged_tree]
+        repo_dir, ["diff", "--name-only", "-z", "--ignore-submodules=none", head, staged_tree]
     )
     if rc != 0:
         return None
@@ -223,6 +243,7 @@ class ManagedReviewSubject:
     # the candidate must stay surface-correct: on the advisory surface the
     # full candidate is the WORKTREE, not the staged index.
     surface: str = "gate"
+    fallback_base: str = ""       # local HEAD pinned when M0 is unavailable
     # Per-subject cache of re-rendered bodies keyed by width (C5 tail): the
     # -U0 fit rung re-renders per consumer, and both trees are pinned on this
     # subject, so a width's body is immutable for its lifetime. The subject
@@ -345,7 +366,7 @@ class ManagedReviewSubject:
         elif width in self._render_cache:
             body = self._render_cache[width]
         else:
-            base = "HEAD" if self.fallback_full_diff else self.m0_tree
+            base = self.m0_tree or self.fallback_base
             body = _tree_delta_diff(self.repo_dir, base, self.staged_tree, width)
             self._render_cache[width] = body
         return f"{self.header()}\n\n{body}"
@@ -365,7 +386,7 @@ def managed_material(bodies: tuple) -> list:
 
 
 def managed_review_subject(
-    ctx: Any, repo_dir, surface: str = "gate"
+    ctx: Any, repo_dir, surface: str = "gate", *, head: str = "", tree: str = ""
 ) -> Optional[ManagedReviewSubject]:
     """Build the resolution-delta subject for the AUTHORIZED managed resolver.
 
@@ -455,7 +476,7 @@ def managed_review_subject(
         )
 
     if surface == "gate":
-        staged_tree = _real_index_tree(repo_dir)
+        staged_tree = tree or _real_index_tree(repo_dir)
         # Defense-in-depth: the commit gate asserts (typed failure) that every
         # tree a gate subject carried equals the binding fingerprint's tree_sha
         # — the reviewed subject is provably the tree that commits.
@@ -476,6 +497,10 @@ def managed_review_subject(
                 f"managed candidate tree S could not be serialized: {tree_error}"
             )
     m0_tree = "" if tx_error else str(tx.get("m0_tree") or "")
+    try:
+        head = head or _rev_parse(repo_dir, "HEAD^{commit}")
+    except ValueError as exc:
+        raise StagedDiffUnavailable(f"could not pin the managed review's local parent: {exc}") from exc
     m0_missing_reason = tx_error or str(tx.get("m0_missing_reason") or "")
     # Per-attempt memo (C5): the gate S serialization is cheap, but the M0→S
     # diff/name-status/counting below rebuild identically for every consumer
@@ -486,7 +511,7 @@ def managed_review_subject(
     # The M0-MISSING fallback is deliberately NOT memoized: its identity
     # includes the volatile failure reason (tx_unreadable vs tx_missing vs a
     # recorded m0_missing_reason), which the tree-based key cannot see.
-    memo_key = (str(repo_dir), m0_tree, staged_tree, surface, 3)
+    memo_key = (str(repo_dir), head, m0_tree, staged_tree, surface, 3)
     memo = getattr(ctx, "_managed_review_subject_memo", None)
     if m0_tree and isinstance(memo, dict):
         cached = memo.get(memo_key)
@@ -509,8 +534,8 @@ def managed_review_subject(
         # The path set covers exactly what the diff and the commit contain —
         # never just the conflict anchors (which would narrow packs, touched
         # context and the syntax preflight while the diff shows everything).
-        diff = _tree_delta_diff(repo_dir, "HEAD", staged_tree, 3)
-        name_status = _tree_delta_name_status(repo_dir, "HEAD", staged_tree)
+        diff = _tree_delta_diff(repo_dir, head, staged_tree, 3)
+        name_status = _tree_delta_name_status(repo_dir, head, staged_tree)
         fallback = True
     subject = ManagedReviewSubject(
         repo_dir=str(repo_dir),
@@ -522,9 +547,10 @@ def managed_review_subject(
         conflict_paths=tuple(sorted(anchors)),
         diff=diff,
         name_status=name_status,
-        full_candidate_paths=_full_candidate_path_count(repo_dir, staged_tree),
+        full_candidate_paths=_full_candidate_path_count(repo_dir, staged_tree, head),
         resolution_paths=len(name_status),
         fallback_full_diff=fallback,
+        fallback_base=head if fallback else "",
         surface=surface,
     )
     if not m0_tree:
@@ -688,12 +714,12 @@ ROOT_KIND_SYSTEM, ROOT_KIND_WORKSPACE = "system_repo", "active_workspace"
 ROOT_KINDS = (ROOT_KIND_SYSTEM, ROOT_KIND_WORKSPACE)
 # Isolated checkouts live under the install's data root (never a foreign repo,
 # never the process temp dir): ``state/review_checkouts/<token>/repo.noindex`` (``unindexed``: one made
-# as ``repo`` keeps it), beside it the marker naming the task whose round it serves
-# (``review_checking_prune`` retires what no review reads).
+# as ``repo`` keeps it), beside it the marker naming the task whose round it serves (``review_checkout`` owns
+# that marker, the materialization and the removal; ``review_checking_prune`` retires what no review reads).
 CHECKOUT_SUBDIR = "review_checkouts"
-CHECKOUT_MARKER = "checkout.json"
 # A gitlink stays visible where ``submodule.<name>.ignore=all`` would hide it from a plain diff (#5180).
 _BINARY_PATCH_FLAGS = ("--binary", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
+_GATE_PATCH_FLAGS = ("--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--no-color")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -741,6 +767,8 @@ class FrozenSubject:
     # An index/worktree read against an EXPLICIT base is an ordinary tree delta,
     # never the gate's subject (``is_gate_subject``).
     at_head: bool = True
+    bound_gate: bool = False  # this capture verified the commit call's pre-fingerprint
+    path_sources: Tuple[Tuple[str, str], ...] = ()  # destination → source, beside the ordinary packet's names
 
     @functools.cached_property
     def review_words(self):
@@ -756,10 +784,7 @@ class FrozenSubject:
 
     @property
     def is_system_index(self) -> bool:
-        """The installed body's own staged index — the commit gate's subject. The
-        wave reads it through the gate's own capture (``managed_review_subject`` /
-        ``capture_staged_diff`` on the reading root), byte-identical to today, so
-        the gate's tree assertion and per-attempt memo see exactly what they did."""
+        """The installed body's staged index against HEAD, the gate's own subject."""
         return self.spec.kind == SUBJECT_KIND_INDEX and self.spec.root_kind == ROOT_KIND_SYSTEM and self.at_head
 
     # Duck-typed twins of the managed subject's pinned-tree fields, so the
@@ -774,14 +799,10 @@ class FrozenSubject:
         return self.parent_sha
 
     def render_prompt_diff(self, unified: int = 3) -> str:
-        """Re-render THIS subject's pinned trees at another context width (the
-        -U0 fit rung), never a fresh capture of whatever the root holds now. Only
-        the gate's own subject keeps the gate's live capture of its reading root."""
+        """Render another context width from these same pinned trees."""
         if self.managed is not None:
             return self.managed.render_prompt_diff(unified=unified)
-        if self.is_system_index:
-            return _rbc.capture_staged_diff(pathlib.Path(self.review_root), unified=unified)
-        return _tree_delta_diff(self.spec.root, self.parent_sha, self.tree_sha, unified)
+        return _tree_delta_diff(self.spec.root, self.parent_sha, self.tree_sha, unified, staged=self.is_system_index)
 
     def record_subject(self) -> Dict[str, Any]:
         """The review ledger record's ``subject`` block: the subject's identities and the
@@ -799,13 +820,23 @@ def _rev_parse(root, rev: str) -> str:
     return sha
 
 
-def _patch(root, *refs: str) -> Tuple[bytes, str]:
-    """The binary patch between two tree-ish (or ``--cached``) and its identity:
-    sha256 of the patch bytes decoded as UTF-8, stripped."""
-    rc, raw, err = _git_bytes(root, ["diff", *_BINARY_PATCH_FLAGS, *refs])
+class StagedReviewBindingMismatch(StagedDiffUnavailable):
+    """No delivery can claim to review the commit gate's bound material."""
+
+
+def _patch(root, *refs: str, expected_sha: str = "", gate: bool = False) -> Tuple[bytes, str]:
+    """New gate patches bind full object IDs and one prefix pair. A historical
+    restore may verify its exact legacy representation; a changed or unknown
+    rendering is not permission to restore different bytes."""
+    rc, raw, err = _git_bytes(root, ["diff", *_BINARY_PATCH_FLAGS, *(_GATE_PATCH_FLAGS if gate else ()), *refs])
     if rc != 0:
         raise StagedDiffUnavailable(f"binary patch capture failed (rc {rc}): {err or 'no detail'}")
-    return raw, hashlib.sha256(raw.decode("utf-8", "replace").strip().encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(raw.decode("utf-8", "replace").strip().encode("utf-8")).hexdigest()
+    if expected_sha and expected_sha != digest:
+        if not gate:  # retained legacy ranges keep their representation; newly bound gates use the canonical one
+            return _patch(root, *refs, expected_sha=expected_sha, gate=True)
+        raise StagedReviewBindingMismatch("the recorded parent and tree no longer give the reviewed diff")
+    return raw, digest
 
 
 def staged_patch(root) -> Tuple[bytes, str]:
@@ -813,7 +844,7 @@ def staged_patch(root) -> Tuple[bytes, str]:
     gate's binding (``diff_sha256``) and a system ``index`` subject's ``diff_sha``,
     so one subject has one identity. Bytes, never locale text: a text-mode capture
     translates CRLF and decodes in the platform code page (cp1252 on Windows)."""
-    return _patch(root, "--cached")
+    return _patch(root, "--cached", gate=True)
 
 
 def _tree_parent(root, spec: ReviewSubjectSpec) -> Tuple[str, bool]:
@@ -867,14 +898,14 @@ def _normalized_spec(ctx: Any, spec: ReviewSubjectSpec) -> ReviewSubjectSpec:
                                governance_root=str(pathlib.Path(governance).resolve(strict=False)))
 
 
-def freeze_subject(ctx: Any, spec: ReviewSubjectSpec, *, checkout: str = "") -> FrozenSubject:
+def freeze_subject(ctx: Any, spec: ReviewSubjectSpec, *, checkout: str = "",
+                   staged_binding: Optional[Mapping[str, Any]] = None) -> FrozenSubject:
     """Pin the subject once: prompt diff, binary-patch identity, tree and parent.
 
     The gate's subject (``is_gate_subject``: the system repo's ``index`` against
-    HEAD) goes through the gate's own path (the authorized resolver's
-    ``managed_review_subject(surface="gate")``, else ``capture_staged_diff``), so
-    the bytes equal today's commit gate. Every other ``index`` is the delta between
-    its parent and the root's real index tree; ``worktree`` serializes the live
+    HEAD) binds the same staged bytes; an authorized resolver's displayed diff
+    instead uses ``managed_review_subject(surface="gate")``. Every index delta uses
+    pinned trees; ``worktree`` serializes the live
     tree through a private index (the advisory snapshot) and reads parent→snapshot.
     ``base..head`` is frozen only through ``isolated_checkout``: its reviewers read
     the head tree, never the live root."""
@@ -882,28 +913,30 @@ def freeze_subject(ctx: Any, spec: ReviewSubjectSpec, *, checkout: str = "") -> 
     if spec.kind == SUBJECT_KIND_RANGE and not checkout:
         raise ValueError("a base..head subject is frozen through isolated_checkout(): its reviewers "
                          "read the head tree in an isolated checkout, never the live root")
-    return _frozen(ctx, spec, checkout)
+    return _frozen(ctx, spec, checkout, staged_binding)
 
 
-def _frozen(ctx: Any, spec: ReviewSubjectSpec, checkout: str) -> FrozenSubject:
+def _frozen(ctx: Any, spec: ReviewSubjectSpec, checkout: str,
+            staged_binding: Optional[Mapping[str, Any]] = None) -> FrozenSubject:
     """``freeze_subject`` over a normalized spec; ``isolated_checkout`` freezes here
     FIRST, since the checkout's path derives from the subject's identity."""
+    if staged_binding is not None and not is_gate_subject(spec):
+        raise ValueError("a commit binding belongs to the system index against HEAD")
     root, managed, at_head = spec.root, None, True
     if spec.kind == SUBJECT_KIND_INDEX:
         parent_sha, at_head = _tree_parent(root, spec)
-        if is_gate_subject(spec):
-            managed = managed_review_subject(ctx, pathlib.Path(root), surface="gate")
-            tree_sha = managed.staged_tree if managed is not None else _real_index_tree(root)
-            diff_text = (managed.render_prompt_diff() if managed is not None
-                         else _rbc.capture_staged_diff(pathlib.Path(root)))
-            patch, diff_sha = staged_patch(root)
-            name_status = (managed.name_status if managed is not None
-                           else _tree_delta_name_status(root, parent_sha, tree_sha))
-        else:
-            tree_sha = _real_index_tree(root)
-            diff_text = _tree_delta_diff(root, parent_sha, tree_sha, 3)
-            patch, diff_sha = _patch(root, parent_sha, tree_sha)
-            name_status = _tree_delta_name_status(root, parent_sha, tree_sha)
+        tree_sha = _real_index_tree(root)
+        if staged_binding is not None and (parent_sha, tree_sha) != (
+                staged_binding["parents"][0], staged_binding["tree_sha"]):
+            raise StagedReviewBindingMismatch(
+                f"observed tree {tree_sha[:12]} on {parent_sha[:12]} instead of the bound candidate")
+        gate = is_gate_subject(spec)
+        patch, diff_sha = _patch(root, parent_sha, tree_sha, gate=gate,
+                                 expected_sha=staged_binding["diff_sha256"] if staged_binding is not None else "")
+        if gate:
+            managed = managed_review_subject(ctx, pathlib.Path(root), surface="gate", head=parent_sha, tree=tree_sha)
+        diff_text = (managed.render_prompt_diff() if managed is not None else
+                     _tree_delta_diff(root, parent_sha, tree_sha, 3, staged=gate))
         spec = dataclasses.replace(spec, base=parent_sha)
     elif spec.kind == SUBJECT_KIND_WORKTREE:
         from supervisor.update_candidate import worktree_snapshot_tree
@@ -915,224 +948,82 @@ def _frozen(ctx: Any, spec: ReviewSubjectSpec, checkout: str) -> FrozenSubject:
         spec = dataclasses.replace(spec, base=parent_sha)
         diff_text = _tree_delta_diff(root, parent_sha, tree_sha, 3)
         patch, diff_sha = _patch(root, parent_sha, tree_sha)
-        name_status = _tree_delta_name_status(root, parent_sha, tree_sha)
     else:
         parent_sha, head_sha = _resolve_range(root, spec.base, spec.head)
         spec = dataclasses.replace(spec, base=parent_sha, head=head_sha)
         tree_sha = _rev_parse(root, f"{head_sha}^{{tree}}")
         diff_text = _tree_delta_diff(root, parent_sha, head_sha, 3)
         patch, diff_sha = _patch(root, parent_sha, head_sha)
-        name_status = _tree_delta_name_status(root, parent_sha, head_sha)
+    changes = tree_delta_changes(root, parent_sha, tree_sha) if managed is None else ()
+    name_status = managed.name_status if managed is not None else tuple((s, p) for s, p, _ in changes)
     return FrozenSubject(spec=spec, diff_text=diff_text, diff_sha=diff_sha, tree_sha=tree_sha, parent_sha=parent_sha,
-                         checkout=str(checkout or ""), name_status=tuple(name_status), patch=patch, managed=managed,
-                         at_head=at_head)
-
-
-class CheckoutPreparationUnconfirmed(StagedDiffUnavailable):
-    """The isolated checkout was not prepared and what is at its path is kept as it is, unread: a preparation's
-    end no wave confirmed, or a checkout Git would not unregister. No reviewer reads it; the message says what
-    this process observed there."""
-
-
-def _registration(root: str, checkout: pathlib.Path) -> str:
-    """How Git in ``root`` lists ``checkout`` now (with its lock reason); ``unknown`` when the list is unreadable."""
-    from ouroboros.worktree_removal import listed_worktree
-
-    detail = ""
-
-    def git(args, _timeout):
-        nonlocal detail
-        rc, out, detail = _git_bytes(root, args)
-        return rc, os.fsdecode(out), detail
-
-    state, _path, lock = listed_worktree(pathlib.Path(root), checkout, git=git)
-    if state == "unknown":
-        return f"unknown (worktree list failed: {detail or 'no detail'})"
-    return f"registered, locked ({lock or 'no reason'})" if state == "registered" and lock != "" else state
-
-
-def _left_facts(root: str, checkout: pathlib.Path) -> str:
-    """What this process observed at a checkout it leaves as it is, each fact ``unknown`` when unread."""
-    def seen(path: pathlib.Path) -> str:
-        try:
-            return "present" if os.path.lexists(path) else "absent"
-        except (OSError, ValueError) as exc:
-            return f"unknown ({type(exc).__name__})"
-    git, registration = seen(checkout / ".git"), _registration(root, checkout)
-    if seen(checkout.parent) == "absent":
-        later = ("the retirement pass goes by folders and finds none here, so a registration stays until Git removes it: "
-                 "the next wave of this round asks Git to, and a locked one waits for its holder to unlock it")
-    elif git == "absent":
-        later = ("the retirement pass keeps it while it has no .git, since Git then shows nothing that could prove its "
-                 "writer ended" if _preparation_left(checkout.parent) else
-                 "with no .git the retirement pass deletes only the folder, after the task ended and is not live; a "
-                 "registration Git still lists stays")
-    elif _materialization_left(checkout.parent):
-        later = ("the retirement pass keeps it while its checkout.json records file materialization whose end no wave "
-                 "confirmed, whatever Git lists now")
-    elif registration.startswith("registered, locked"):
-        later = ("the retirement pass never releases a lock: after the task ended and is not live it asks Git, which "
-                 "refuses while the lock is there, so it stays until its holder unlocks it")
-    else:
-        later = "the retirement pass removes it only after the task ended and is not live, once Git unregisters it"
-    return (f"kept as it is at {checkout} (folder {seen(checkout)}, .git {git}, "
-            f"Git registration {registration}); no reviewer read it. While it is kept, this round's "
-            "subject is not reviewed from a checkout in this task (a commit gate reads the live index synchronously "
-            f"instead); {later}")
-
-
-def _never_started(exc: BaseException) -> bool:
-    """The exception itself proves no process started (``work_domain.WorkDomainRefused``). Any other, a plain
-    ``OSError`` included, leaves the command's end unknown."""
-    return getattr(exc, "process_not_started", None) is True
-
-
-def _discard_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path, *, task_id: str = "") -> str:
-    """Remove this round's own copy: ``""`` once it is gone, else why it stays with its ``checkout.json``.
-
-    The folder goes only after Git's ``worktree remove`` is known to have ended and Git lists no registration; a
-    refused removal (a lock: never released here), one Git still lists or cannot list keeps everything. An end nobody
-    confirmed keeps it whatever the list says then, and ``checkout.json`` records it as unfinished, so no wave reads a
-    copy that may be half removed or starts a second removal over the first (``_preparation_left``)."""
-    import json
-
-    from ouroboros.utils import atomic_write_json, utc_now_iso
-
-    why = ""
-    try:
-        removed = _git_run(root, ["worktree", "remove", "--force", str(checkout)])
-        if removed.returncode != 0:
-            why = (removed.stderr or b"").decode("utf-8", "replace").strip() or "no detail"
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        why = repr(exc)
-        if not _never_started(exc):
-            if checkout_root.is_dir():
-                marker = {"task_id": str(task_id or ""), "created_at": utc_now_iso(), "schema_version": 1}
-                with contextlib.suppress(OSError, ValueError, TypeError):
-                    if (checkout_root / CHECKOUT_MARKER).exists():
-                        marker = dict(json.loads((checkout_root / CHECKOUT_MARKER).read_text(encoding="utf-8")))
-                    atomic_write_json(checkout_root / CHECKOUT_MARKER, {
-                        **marker, "preparing": True, "removal_unconfirmed": utc_now_iso()})
-            return f"worktree remove failed ({why}); its end is not confirmed"
-    registration = _registration(root, checkout)
-    if registration != "not listed":
-        return f"worktree remove failed ({why or f'Git still answers {registration}'})"
-    shutil.rmtree(checkout_root, ignore_errors=True)
-    return "Git unregistered it, but its folder could not be deleted" if os.path.lexists(checkout_root) else ""
-
-
-def _preparation_left(checkout_root: pathlib.Path) -> str:
-    """Why the folder at ``checkout_root`` is no checkout a recorded preparation finished, else ``""``: its
-    ``checkout.json`` still says ``preparing`` (written before ``worktree add``, cleared once the tree matched, and
-    written again by a removal whose end is not confirmed), or is there and cannot be read. A folder without one (a
-    checkout made before the marker, or a preparation stopped before writing it, which starts no Git) is judged by
-    its tree and Git's registration instead."""
-    import json
-
-    try:
-        marker = json.loads((checkout_root / CHECKOUT_MARKER).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return ""
-    except (OSError, ValueError) as exc:
-        return f"its checkout.json is unreadable ({type(exc).__name__})"
-    if not isinstance(marker, dict):
-        return "its checkout.json is unreadable"
-    if marker.get("removal_unconfirmed"):
-        return f"its checkout.json records a removal at {marker['removal_unconfirmed']} whose end no wave confirmed"
-    if marker.get("preparing"):
-        return (f"its checkout.json records a preparation begun at {marker.get('created_at') or 'an unrecorded time'} "
-                "whose end no wave confirmed")
-    return ""
-
-
-def _materialization_left(checkout_root: pathlib.Path) -> str:
-    """Why the checkout's file-writing phase (``worktree add`` and, split from it, ``reset``) has no confirmed end,
-    else ``""``. Unlike ``preparing``, this clears once those writers returned: a later interrupted ``apply`` leaves
-    ``preparing`` but no ``materializing``, so retirement may still end the copy through Git once its task is over."""
-    import json
-
-    try:
-        marker = json.loads((checkout_root / CHECKOUT_MARKER).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return ""
-    except (OSError, ValueError):
-        return "its checkout.json is unreadable"
-    if not isinstance(marker, dict):
-        return "its checkout.json is unreadable"
-    if marker.get("materializing"):
-        return "its checkout.json records file materialization whose end no wave confirmed"
-    return ""
+                         checkout=str(checkout or ""), name_status=name_status, patch=patch, managed=managed,
+                         at_head=at_head, bound_gate=staged_binding is not None,
+                         path_sources=tuple((path, source) for _, path, source in changes if source))
 
 
 @contextlib.contextmanager
 def isolated_checkout(ctx: Any, spec: ReviewSubjectSpec, *,
                       retain: Optional[Callable[[], Mapping[str, Any]]] = None,
-                      token: Optional[Callable[[FrozenSubject], str]] = None) -> Iterator[FrozenSubject]:
-    """A detached worktree at the subject's parent with its patch applied to the
-    index, under the install's data root (``state/review_checkouts/<token>/repo.noindex``);
-    the yielded subject reads there, so edits in the primary worktree during the
-    run cannot change what the reviewers see. The checkout's ``write-tree`` must
-    equal the frozen ``tree_sha`` or the subject is refused.
+                      token: Optional[Callable[[FrozenSubject], str]] = None,
+                      staged_binding: Optional[Mapping[str, Any]] = None,
+                      retained_checkout: Optional[pathlib.Path] = None,
+                      frozen_subject: Optional[FrozenSubject] = None) -> Iterator[Optional[FrozenSubject]]:
+    """Detach at the parent, populate from the pinned tree, and verify its index before yielding.
 
-    ``token(frozen)`` names the checkout from the frozen subject's identity (the
-    operation's ``checkout_token``: one path per task and round), else the name is random.
-    A checkout already at that path with the frozen tree — one an earlier wave's
-    open custody retained — is read as it is, never rebuilt; any other content
-    there is replaced.
-
-    Removed on exit (``_discard_checkout``) unless ``retain()`` names open custody then (a reviewer seat
-    whose answer is still owed, an open preflight run): a checkout a paid worker
-    may still read is kept for reconciliation, and the caller records the fact.
-    An unreadable custody answer is disclosed as unknown and keeps the checkout, and
-    so does a wave that fails while reading a checkout an earlier wave retained:
-    its custody was never established, so the earlier owner's claim stands. A kept
-    or crash-left checkout carries ``checkout.json`` (its task), by which the custody
-    pass retires it after observing released custody (``review_checking_prune``).
-
-    Reuse and retirement share no per-token lock. A rejoin beginning after the
-    retirement custody check can lose a checkout it just reused; published custody
-    guards and rebuilding after completed retirement do not close this race.
-
-    A preparation whose end is not confirmed may still have a Git process writing
-    there: one of its Git steps (``worktree add``, ``git apply``, ``write-tree``) timed
-    out or raised without proof that it never started, its work-domain group was not
-    confirmed ended, or the preparation was interrupted. ``checkout.json`` says ``preparing``
-    from before ``worktree add`` until the tree matched, so such a folder and its
-    registration stay as they are, and a later wave at that path (or a restore) neither
-    reads, removes nor rebuilds it while that marker, or a marker it cannot read, is
-    there; it raises ``CheckoutPreparationUnconfirmed`` with what it observed. A folder
-    without a marker is judged as a finished one: read in place at the frozen tree, else
-    replaced, and so is a registration Git keeps for a folder removed outside it. A
-    replacement Git will not unregister (a ``worktree lock``) or whose registration it
-    cannot read raises the same. A confirmed refusal (a step that returned an error or
-    provably never started, another tree) removes what it made where it is refused, a
-    restore's included, so the same call can prepare again; what Git will not unregister
-    then stays ``preparing`` with both reasons. A finished checkout whose removal on exit
-    Git refuses stays as it was, for a rerun or the retirement pass; one whose removal has
-    no confirmed end is left like an unfinished preparation. What the retirement pass does
-    with a left one is ``_left_facts``'s answer (``review_checking_prune``).
+    ``token(frozen)`` is the round's name (else random). A matching finished copy can be reused, including
+    a markerless legacy copy. An unavailable marker or unconfirmed writer keeps its folder and registration;
+    confirmed refusals remove only what they own, leaving another holder's lock and the failure visible.
+    Remove on exit only if ``retain`` found no open or unknown custody; an interrupted reuse keeps its old claim.
+    A collector names its recorded root and binding: no source is rebuilt and no unproved copy is removed.
+    A caller that froze its subject for lookup supplies those same bytes for preparation.
+    The retirement pass reads those same holds. Reuse and retirement still share no per-token lock.
     """
+    from ouroboros.review_wave import producers_reading
     from ouroboros.tool_access_paths import canonical_data_root
 
     spec = _normalized_spec(ctx, spec)
-    identity = _frozen(ctx, spec, "")
-    name = str(token(identity) if token is not None else uuid.uuid4().hex[:12])
-    checkout_root = canonical_data_root(ctx) / "state" / CHECKOUT_SUBDIR / name
-    checkout = unindexed(checkout_root, "repo")
-    frozen = dataclasses.replace(identity, checkout=str(checkout))
+    frozen = None
+    if retained_checkout is not None:
+        checkout, checkout_root = retained_checkout, retained_checkout.parent
+    else:
+        identity = frozen_subject if frozen_subject is not None else _frozen(ctx, spec, "", staged_binding)
+        name = str(token(identity) if token is not None else uuid.uuid4().hex[:12])
+        checkout_root = canonical_data_root(ctx) / "state" / CHECKOUT_SUBDIR / name
+        checkout = checkout_path(checkout_root)
+        frozen = dataclasses.replace(identity, checkout=str(checkout))
     prepared = reused = failed = False
     unconfirmed = ""
     try:
-        reused = _retained_checkout_at(checkout, frozen.tree_sha)
+        task = str(getattr(ctx, "task_id", "") or "")
+        if retained_checkout is not None:
+            binding = staged_binding or {}
+            with contextlib.suppress(OSError, ValueError, RuntimeError):  # a gap lets collection proceed, not removal
+                marker = _checkout_marker(checkout_root) or {}
+                prepared = reused = (not marker or marker.get("task_id") == task) and bool(_retained_checkout_proof(
+                    checkout, {"root": spec.root, "tree_sha": binding.get("tree_sha") or "",
+                               "base": (binding.get("parents") or [""])[0]}, marker))
+            yield None
+            return
+        try:
+            _checkout_domain(spec.root, checkout)
+        except ValueError as exc:
+            raise CheckoutPreparationUnconfirmed(f"isolated checkout domain unavailable: {exc}") from exc
+        try:
+            reused = bool(_retained_checkout_proof(checkout, {"root": spec.root, "base": frozen.parent_sha,
+                          "tree_sha": frozen.tree_sha}, _checkout_marker(checkout_root) or {}))
+        except (OSError, ValueError, RuntimeError) as exc:
+            if staged_binding is not None and not _preparation_left(checkout_root) and _linked_checkout(checkout):
+                raise CheckoutPreparationUnconfirmed(f"the retained review checkout cannot be read: {exc}") from exc
+            if producers_reading(task, str(checkout)):
+                raise CheckoutPreparationUnconfirmed("a review still reads this checkout; it was not replaced") from exc
         if not reused:
             try:
-                _materialize_checkout(spec.root, checkout_root, checkout, frozen,
-                                      task_id=str(getattr(ctx, "task_id", "") or ""))
-            except CheckoutPreparationUnconfirmed as exc:
-                unconfirmed = str(exc)
-                raise
-            except StagedDiffUnavailable:
-                raise  # a confirmed refusal, which removed what it made
+                _materialize_checkout(spec.root, checkout_root, checkout, frozen, task_id=task)
+            except StagedDiffUnavailable as exc:
+                if isinstance(exc, CheckoutPreparationUnconfirmed):
+                    unconfirmed = str(exc)
+                raise  # a confirmed refusal has already removed what it made
             except BaseException as exc:
                 unconfirmed = f"the preparation was interrupted ({type(exc).__name__}) before its end was confirmed"
                 raise
@@ -1157,7 +1048,7 @@ def round_checkout_repo(ctx: Any, retry_key: str, task_id: str) -> pathlib.Path:
     """Where ``isolated_checkout`` keeps the checkout of this task's round, retained or not."""
     from ouroboros.tool_access_paths import canonical_data_root
 
-    return unindexed(canonical_data_root(ctx) / "state" / CHECKOUT_SUBDIR / checkout_token(retry_key, task_id=task_id), "repo")
+    return checkout_path(canonical_data_root(ctx) / "state" / CHECKOUT_SUBDIR / checkout_token(retry_key, task_id=task_id))
 
 
 def round_checkout_ready(ctx: Any, retry_key: str, task_id: str) -> bool:
@@ -1165,131 +1056,32 @@ def round_checkout_ready(ctx: Any, retry_key: str, task_id: str) -> bool:
     finished one, or one made before ``checkout.json``. A left preparation was never a reviewer's source (its wave
     read the live index), and a marker that cannot be read leaves that unknown, so neither isolates the round."""
     checkout = round_checkout_repo(ctx, retry_key, task_id)
-    return checkout.is_dir() and not _preparation_left(checkout.parent)
+    with contextlib.suppress(OSError, ValueError):
+        _checkout_domain(str(ctx.repo_dir), checkout)
+        return not _preparation_left(checkout.parent) and _linked_checkout(checkout)
+    return False
 
 
 @contextlib.contextmanager
 def gate_reading_checkout(ctx: Any, *, retry_key: str, receptive: bool,
-                          retain: Callable[[], Mapping[str, Any]]) -> Iterator[Optional[FrozenSubject]]:
+                          retain: Callable[[], Mapping[str, Any]],
+                          staged_binding: Optional[Mapping[str, Any]] = None,
+                          retained_checkout: Optional[pathlib.Path] = None) -> Iterator[Optional[FrozenSubject]]:
     """The commit gate's subject frozen in this round's isolated checkout when its author
     may leave the wave (``review_pause.receptive_author``): every retrieving seat, native
     and read-only included, then reads immutable bytes through the gate's own capture.
-    A rejoin reads the checkout its wave retained (``round_checkout_ready``), receptive or
-    not, so the attempt keys stay exact; otherwise ``None`` keeps the live gate read of a
-    synchronous author, beside a left preparation too, which stays as it is.
+    A paid rejoin may release its exact retained root, but its seats get only the recorded assignment.
+    Without a ready or requested isolated copy, ``None`` leaves the fresh gate synchronous.
     A setup failure raises before any seat reads; the caller discloses it."""
     task_id = str(getattr(ctx, "task_id", "") or "")
     token = checkout_token(retry_key, task_id=task_id)
-    if not receptive and not round_checkout_ready(ctx, retry_key, task_id):
+    if retained_checkout is None and not receptive and not round_checkout_ready(ctx, retry_key, task_id):
         yield None
         return
     spec = ReviewSubjectSpec(root_kind=ROOT_KIND_SYSTEM, root=str(ctx.repo_dir), kind=SUBJECT_KIND_INDEX, layer="body")
-    with isolated_checkout(ctx, spec, retain=retain, token=lambda _identity: token) as frozen:
+    with isolated_checkout(ctx, spec, retain=retain, token=lambda _identity: token,
+                           staged_binding=staged_binding, retained_checkout=retained_checkout) as frozen:
         yield frozen
-
-
-def _retained_checkout_at(checkout: pathlib.Path, tree_sha: str) -> bool:
-    """A checkout at this path whose index IS the frozen tree: what an earlier wave
-    of the same round left for its open custody, and what its rerun reads. A preparation
-    whose end no wave confirmed is never one, whatever its index says now."""
-    if not checkout.is_dir() or _preparation_left(checkout.parent):
-        return False
-    try:
-        return _real_index_tree(checkout) == tree_sha
-    except Exception:
-        return False
-
-
-def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: pathlib.Path,
-                          frozen: FrozenSubject, *, task_id: str = "") -> None:
-    """Make the frozen subject's checkout at its path; the shared body of ``isolated_checkout`` and a restore, whose
-    docstring says what each refusal leaves."""
-    from ouroboros import work_domain
-    from ouroboros.utils import atomic_write_json, utc_now_iso
-
-    def refused(reason: str, *, made: bool = True) -> StagedDiffUnavailable:
-        """The answer to a known end: this preparation's own folder is removed, or kept with why it could not be.
-        ``made=False``: no Git started, so the marker and the empty folder just made go, but only while no worktree
-        folder is there and Git lists no registration; otherwise both stay, still ``preparing``, with why."""
-        if not made:
-            try:
-                os.lstat(checkout)
-                folder = "present"
-            except FileNotFoundError:
-                folder = "absent"
-            except OSError as exc:
-                folder = f"unknown ({type(exc).__name__})"
-            if folder == "absent" and (registration := _registration(root, checkout)) == "not listed":
-                with contextlib.suppress(OSError):
-                    (checkout_root / CHECKOUT_MARKER).unlink(missing_ok=True)
-                    checkout_root.rmdir()
-                return StagedDiffUnavailable(reason)
-            seen = f"Git answers {registration}" if folder == "absent" else f"the worktree folder is {folder}"
-            return CheckoutPreparationUnconfirmed(
-                f"{reason}; its preparation is kept because {seen}; " + _left_facts(root, checkout))
-        if kept := _discard_checkout(root, checkout_root, checkout, task_id=task_id):
-            return CheckoutPreparationUnconfirmed(f"{reason}; {kept}; " + _left_facts(root, checkout))
-        return StagedDiffUnavailable(reason)
-
-    def step(failure: str, run: Callable[[], subprocess.CompletedProcess], *, first: bool = False) -> bytes:
-        try:
-            ended = run()
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            if _never_started(exc):
-                raise refused(f"{failure}: {exc!r}", made=not first) from exc
-            raise CheckoutPreparationUnconfirmed(  # a Git child may still write there
-                f"{failure}: {exc!r}; its end is not confirmed, so it is " + _left_facts(root, checkout)) from exc
-        if ended.returncode != 0:
-            with contextlib.suppress(OSError):  # its writer returned: a refused removal must not keep ``materializing``
-                atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True})
-            raise refused(f"{failure}: " + ((ended.stderr or b"").decode("utf-8", "replace").strip() or "no detail"))
-        return ended.stdout or b""
-
-    present = checkout_root.exists()
-    if present and (left := _preparation_left(checkout_root)):  # its writer may still run: nothing is removed or read
-        raise CheckoutPreparationUnconfirmed(
-            f"isolated checkout was not prepared: an earlier preparation at this path is left because {left}; "
-            + _left_facts(root, checkout))
-    # Stale content under the round's name, or a registration Git keeps for a folder removed outside it (which
-    # ``worktree add`` refuses): replaced, never read, once Git confirms the registration gone.
-    if (present or _registration(root, checkout).startswith("registered")) and (
-            kept := _discard_checkout(root, checkout_root, checkout, task_id=task_id)):
-        raise CheckoutPreparationUnconfirmed(
-            f"isolated checkout could not be replaced: {kept}; " + _left_facts(root, checkout))
-    marker = {"task_id": str(task_id or ""), "created_at": utc_now_iso(), "schema_version": 1}
-    try:  # first, so a crash below leaves the owner and the unfinished preparation a later wave and retirement read
-        checkout_root.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True, "materializing": True})
-    except OSError as exc:
-        raise refused(f"isolated checkout could not be created: checkout.json not written ({exc!r})", made=False) from exc
-    # Git locks a new worktree ``initializing`` while ``add`` runs and a killed add leaves that lock for good (#5070):
-    # register without files, then write them unlocked. Across work domains one add still does both, so the
-    # repository's filters never run on the other side.
-    split = work_domain.is_work(root) == work_domain.is_work(checkout)
-    step("isolated checkout could not be created", lambda: _git_run(
-        root, ["worktree", "add", "--detach", *(["--no-checkout"] if split else []), str(checkout), frozen.parent_sha]),
-        first=True)
-    if split:
-        step("isolated checkout files could not be written",
-             lambda: _git_run(checkout, ["reset", "--hard", "--quiet", "--no-recurse-submodules"]))
-    try:  # the file-writing writers returned; a later apply may still leave ``preparing`` without ``materializing``
-        atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True})
-    except OSError as exc:
-        raise refused(f"isolated checkout could not record materialization end ({exc!r})") from exc
-    if frozen.patch.strip():
-        # Capture and apply stay byte-paired (bytes in, bytes out): a text
-        # round trip could normalize line endings the patch describes.
-        step("patch did not apply to the isolated checkout", lambda: subprocess.run(
-            ["git", "apply", "--index", "--whitespace=nowarn", "--binary"], cwd=str(checkout),
-            input=frozen.patch, capture_output=True, timeout=300))
-    applied_tree = step("isolated checkout tree could not be written",
-                        lambda: _git_run(checkout, ["write-tree"])).decode("ascii", "replace").strip()
-    if applied_tree != frozen.tree_sha:
-        raise refused(f"isolated checkout tree {applied_tree[:12]} is not the frozen subject tree {frozen.tree_sha[:12]}")
-    try:  # the preparation ended with the frozen tree: from here a rerun may read or replace it
-        atomic_write_json(checkout_root / CHECKOUT_MARKER, marker)
-    except OSError as exc:
-        raise refused(f"isolated checkout could not be marked prepared ({exc!r})") from exc
 
 
 _DRIVE_POINTER = r"\.review-drive/([A-Za-z0-9_.-]+)/([0-9a-f]{64})\.txt"
@@ -1313,6 +1105,8 @@ def require_live_index_reader(subject: Dict[str, Any], body: Dict[str, Any]) -> 
     the base, staged tree and tracked working files; it does not freeze the folder. No claim about
     ignored/untracked files or edits made externally after this check. Raises ValueError on drift or a gap.
     """
+    from ouroboros.work_domain import settle
+
     read = readonly_scope_root(body)
     if not read or subject.get("kind") != SUBJECT_KIND_INDEX:
         return  # writable checking copies and non-index subjects keep their own custody
@@ -1320,8 +1114,8 @@ def require_live_index_reader(subject: Dict[str, Any], body: Dict[str, Any]) -> 
     try:
         if not (pathlib.Path(root).is_absolute() and pathlib.Path(read).is_absolute()):
             raise ValueError("the original index reader's root is not recorded")
-        if pathlib.Path(root).resolve() != pathlib.Path(read).resolve():
-            return  # the reader of a review checkout uses released_subject and the recorded restore mapping
+        if settle(root, identical=True) != settle(read, identical=True):
+            raise ValueError("the recorded live reader does not name the reviewed repository")
         args = ["--no-optional-locks", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"]
         if not (base and tree and _rev_parse(read, "HEAD^{commit}") == base
                 and _git_bytes(read, [*args, "--cached", tree, "--"])[0] == 0):
@@ -1332,6 +1126,16 @@ def require_live_index_reader(subject: Dict[str, Any], body: Dict[str, Any]) -> 
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"the recorded live reader cannot be continued now ({exc}); read the saved review "
                          "or review the current files as a new subject") from exc
+
+
+def is_wave_checkout(data_root: Any, root: str) -> bool:
+    """A recorded root in the wave-checkout layout, even if Git removed its folder. Not a seat area or view."""
+    from ouroboros.unindexed import SUFFIX
+    from ouroboros.work_domain import settle
+
+    checkout = pathlib.Path(root)
+    return (checkout.name in {"repo", "repo" + SUFFIX}
+            and settle(checkout.parent.parent) == settle(pathlib.Path(data_root) / "state" / CHECKOUT_SUBDIR))
 
 
 def _source_ref(data_root: Any, task_id: str, digest: str, recorded: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -1363,38 +1167,91 @@ def _source_ref(data_root: Any, task_id: str, digest: str, recorded: Dict[str, D
     return {}
 
 
+def _require_checkout_replacement(data_root, checkout, marker, record):
+    """An absent copy needs no reader to be evicted. A damaged existing copy needs positive replacement authority."""
+    from ouroboros.owner_keep import is_kept
+    from ouroboros.review_continuation import checkout_reader_before_handoff
+    from ouroboros.review_ledger import seat_open
+    from ouroboros.review_wave import producers_reading
+
+    owner = str(marker.get("task_id") or "")
+    if owner and is_kept(data_root, owner):
+        raise ValueError(f"the reviewed checkout belongs to kept task {owner}")
+    if _presence(checkout) == "absent":
+        return  # _materialize_checkout still checks the exact registration and its writer
+    if not owner or not record or (record.get("subject") or {}).get("checkout") != str(checkout) or not record.get("rows"):
+        raise ValueError("the damaged checkout's ownership and readers could not be verified")
+    preparing = set()
+    for row in record["rows"]:
+        if seat_open(row) or row.get("late_result_pending") or row.get("operation_state") == "custody_lost":
+            proof = checkout_reader_before_handoff(data_root, record, row, str(checkout))
+            if not proof:
+                raise ValueError("a recorded review reader may still hold this checkout")
+            if proof == "unsent":  # a carried operation may already have registered as a local preparer
+                preparing.add(row["operation_id"])
+    for task in {owner, str(record.get("task_id") or "")} - {""}:
+        local = producers_reading(task, str(checkout)).get("producers_reading") or []
+        if set(local) - preparing:
+            raise ValueError("a live review reader still holds this checkout")
+
+
+def _continuation_checkout_marker(checkout_root: pathlib.Path) -> Optional[dict]:
+    try:
+        return _checkout_marker(checkout_root)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"the reviewed checkout could not be materialized again: its checkout.json is unreadable ({exc})"
+        ) from exc
+
+
 def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocation: Dict[str, Any],
                      owner: str) -> Dict[str, Any]:
-    """What a released read-only checkout held, from records only, never today's index or worktree (#2796): the
-    subject its review record names (recorded parent and tree; their patch must give the recorded diff) and the exact
+    """What a read-only checkout held, never today's live index or worktree (#2796): the
+    recorded parent and tree, with either the exact diff or positive proof of the retained historical index, and the exact
     ref of every ``.review-drive`` view the seat's original request names, transitively (a paged turn names the paged
     brief, which names the paged diff and evidence). An author's frame is optional: mapped from its frozen store copy
     while that copy is held, left out otherwise. The mapping rides the successor's START row
     (``review_continuation.RESTORE_KEY``), so every send of it, a crash replay included, restores from these refs alone
     (``restore_released_subject``).
     ``owner``: the task deciding the continuation. Raises ``ValueError``."""
-    import json
-    import pathlib
     import re
 
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import validate_task_id
-    subject, checkout = record.get("subject") or {}, pathlib.Path(root)
+    subject = record.get("subject") or {}
     repo, parent, tree = (str(subject.get(key) or "") for key in ("root", "base", "tree_sha"))
-    home = (pathlib.Path(data_root) / "state" / CHECKOUT_SUBDIR).resolve(strict=False)
-    if not (repo and parent and tree) or checkout.parent.parent.resolve(strict=False) != home or (
-            subject.get("checkout") and str(subject["checkout"]) != root):
+    request = invocation.get("request") or {}
+    if not (repo and parent and tree) or not is_wave_checkout(data_root, root) or (
+            subject.get("checkout") and str(subject["checkout"]) != root) or readonly_scope_root(request) != root:
         raise ValueError("its review record does not name the checkout this seat read")
+    checkout = pathlib.Path(root)
+    _checkout_domain(repo, checkout)
+    marker = _continuation_checkout_marker(checkout.parent) or {}
+    if left := _preparation_reason(checkout.parent, marker, settled_owner=str(marker.get("task_id") or "")):
+        raise ValueError(left)
+    diff_sha = str(subject.get("diff_sha") or "")
+    proof = []
     try:
-        _patch_bytes, diff_sha = _patch(repo, parent, tree)
+        _patch_bytes, diff_sha = _patch(repo, parent, tree, expected_sha=diff_sha)
+    except StagedReviewBindingMismatch as exc:
+        if ((subject.get("root_kind"), subject.get("kind"), subject.get("checkout")) != (ROOT_KIND_SYSTEM, SUBJECT_KIND_INDEX, root)
+                or not record.get("task_id") or invocation.get("task_id") != record["task_id"]
+                or record.get("surface") != "commit_gate" and (record.get("fingerprints") or {}).get("binding") != diff_sha):
+            raise ValueError(str(exc)) from exc
+        # Old staged diffs depended on Git's c/i prefixes and abbreviation. The original invocation and ledger
+        # agree on the reading root; re-use only the observed checkout, never a new rendering or live files.
+        proof = _retained_checkout_proof(checkout, subject, marker)
     except Exception as exc:
         raise ValueError(f"the reviewed parent and tree are not readable in {repo} ({exc})") from exc
-    if subject.get("diff_sha") and diff_sha != subject["diff_sha"]:
-        raise ValueError("the recorded parent and tree no longer give the reviewed diff")
+    else:
+        try:
+            _retained_checkout_proof(checkout, subject, marker)
+        except (OSError, ValueError, RuntimeError):
+            _require_checkout_replacement(data_root, checkout, marker, record)
     turns = ((invocation.get("work_order_source_request") or {}).get("turn_sources") or {}).values()
     recorded = {str(ref.get("sha256") or ""): ref for ref in turns if isinstance(ref, dict)}
     sources: Dict[str, Dict[str, Any]] = {}
-    pending = [json.dumps(invocation.get("request") or {}, ensure_ascii=False)]
+    pending = [json.dumps(request, ensure_ascii=False)]
     while pending:
         text = pending.pop()
         for task, digest in re.findall(_DRIVE_POINTER, text):
@@ -1414,12 +1271,15 @@ def released_subject(data_root: Any, record: Dict[str, Any], root: str, invocati
                 ref = {}
             if ref:
                 sources[f".review-drive/{task}/frames/{digest}.{extension}"] = {**ref, "task_id": task}
-    return {"root": root, "owner_task": str(owner or record.get("task_id") or ""),
+    return {"root": root, "owner_task": str(owner or record.get("task_id") or ""), "record_id": record.get("record_id"),
             "subject": {"root": repo, "base": parent, "tree_sha": tree, "diff_sha": diff_sha},
+            **({"retained_index": proof} if proof else {}),
             "sources": [{"relative": relative, **ref} for relative, ref in sorted(sources.items())]}
 
 
-def restore_released_subject(data_root: Any, mapping: Dict[str, Any]) -> bool:
+def restore_released_subject(data_root: Any, mapping: Dict[str, Any], *, record_task: str = "",
+                             handoff: Optional[Callable[[], None]] = None,
+                             hold: Optional[contextlib.ExitStack] = None) -> bool:
     """Put back at ``mapping["root"]`` exactly what it recorded (``released_subject``): the frozen subject through the
     isolated checkout's own materialization (``write-tree`` equals the recorded tree), then every recorded view, read
     by its exact ref (an author's frame whose frozen copy cannot be read now is left out: it is optional). Under
@@ -1428,60 +1288,100 @@ def restore_released_subject(data_root: Any, mapping: Dict[str, Any]) -> bool:
     judged the old checkout re-reads that marker under its gate and keeps it
     (``review_checking_prune._remove_unless_kept``). Every call takes those locks and rewrites that marker (``used_at``),
     an intact checkout included: a pass that judged it before this send re-reads a changed marker and keeps it; an intact
-    tree another seat reads is never rebuilt. Returns whether it put back a tree or a view; raises ``ValueError``."""
-    import contextlib
-    import json
+    tree another seat reads is never rebuilt. The original review's task also serializes successors when the marker
+    is absent. A caller can transfer the held locks to its local launch admission (``hold``), so no peer can judge
+    it unsent between restoration and handoff. Neither lock owner waits on transport. Returns whether it put back
+    a tree or a view; raises ``ValueError``."""
     import re
 
+    from ouroboros import work_domain
     from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.owner_keep import is_kept
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_ledger import load_record
     from ouroboros.task_custody import task_custody_lock
-    from ouroboros.utils import atomic_write_json, utc_now_iso, write_bytes_atomic
+    from ouroboros.utils import utc_now_iso, write_bytes_atomic
 
     checkout, subject = pathlib.Path(str(mapping.get("root") or "")), mapping.get("subject") or {}
     owner, views = str(mapping.get("owner_task") or ""), list(mapping.get("sources") or [])
 
-    def marked() -> str:
-        try:
-            return str(json.loads((checkout.parent / CHECKOUT_MARKER).read_text(encoding="utf-8")).get("task_id") or "")
-        except (OSError, ValueError, AttributeError):
-            return ""
+    def reowned() -> None:
+        _write_marker(checkout.parent / CHECKOUT_MARKER,
+                      {**(judged or {}), "task_id": owner, "used_at": utc_now_iso(), "schema_version": 1})
 
-    def intact() -> bool:
-        return _retained_checkout_at(checkout, str(subject.get("tree_sha") or "")) and all(
-            (checkout / view["relative"]).is_file() and hashlib.sha256((checkout / view["relative"]).read_bytes()).hexdigest()
-            == view["sha256"] for view in views)
+    def read_view(path: pathlib.Path) -> bytes | None:
+        try:
+            return work_domain.read_bytes(path, strict=True) if work else path.read_bytes()
+        except FileNotFoundError:
+            return None
+
     wrote = False
     try:
+        work = _checkout_domain(str(subject.get("root") or ""), checkout)
         with contextlib.ExitStack() as held:
-            for task in sorted({marked(), owner} - {""}):
+            judged = _continuation_checkout_marker(checkout.parent)
+            previous = str((judged or {}).get("task_id") or "")
+            owners = {previous, owner, record_task} - {""}
+            for task in sorted(owners):
                 if not held.enter_context(task_custody_lock(data_root, task, timeout_sec=30.0)):
                     raise ValueError(f"task {task}'s custody lock stayed busy (a checkout pass may be removing it)")
-            if intact():  # the tree another seat may read stays; re-owned and marked used under the locks
-                atomic_write_json(checkout.parent / CHECKOUT_MARKER, {"task_id": owner, "created_at": utc_now_iso(),
-                                                                       "used_at": utc_now_iso(), "schema_version": 1})
-                return False
-            if not _retained_checkout_at(checkout, str(subject["tree_sha"])):
-                patch, diff_sha = _patch(str(subject["root"]), str(subject["base"]), str(subject["tree_sha"]))
-                if diff_sha != subject.get("diff_sha"):
-                    raise ValueError("the recorded parent and tree no longer give the reviewed diff")
-                frozen = FrozenSubject(spec=ReviewSubjectSpec(root_kind="", root=str(subject["root"]), kind=""), diff_text="",
-                                       diff_sha=diff_sha, tree_sha=str(subject["tree_sha"]), parent_sha=str(subject["base"]),
-                                       checkout=str(checkout), patch=patch)
-                _materialize_checkout(frozen.spec.root, checkout.parent, checkout, frozen, task_id=owner)
-            else:  # the tree is there, a view is not: the marker is re-owned as above
-                atomic_write_json(checkout.parent / CHECKOUT_MARKER, {"task_id": owner, "created_at": utc_now_iso(),
-                                                                       "used_at": utc_now_iso(), "schema_version": 1})
-            for view in views:
-                try:
-                    target, raw = checkout / view["relative"], read_actor_source_bytes(data_root, view["task_id"], view)
-                except (OSError, ValueError):
-                    if re.fullmatch(_FRAME_POINTER, view["relative"]):
-                        continue  # a frame whose frozen copy cannot be read now is left out, never the subject's refusal
-                    raise
-                if not target.is_file() or target.read_bytes() != raw:
-                    write_bytes_atomic(target, raw)
-            wrote = True
-    except ValueError:
+            current = _continuation_checkout_marker(checkout.parent)
+            current_owner = str((current or {}).get("task_id") or "")
+            changed = current != judged
+            if changed and current is not None and current_owner not in owners:
+                raise ValueError("the reviewed checkout changed before its custody could be acquired")
+            judged = current
+            if left := _preparation_reason(checkout.parent, current or {}, settled_owner=current_owner):
+                raise ValueError(f"the reviewed checkout could not be materialized again: {left}")
+            try:
+                proof = _retained_checkout_proof(checkout, subject, current or {})
+            except (OSError, ValueError, RuntimeError):
+                if "retained_index" in mapping:
+                    raise  # the original diff cannot be reproduced; this exact registered copy is indispensable
+                proof = []
+            if "retained_index" in mapping and proof != mapping["retained_index"]:
+                raise ValueError("the retained index checkout changed since its continuation start was bound")
+            kept = bool(current_owner and current_owner != owner and is_kept(data_root, current_owner))
+            if proof and all((raw := read_view(checkout / view["relative"])) is not None and
+                                hashlib.sha256(raw).hexdigest() == view["sha256"] for view in views):
+                if not kept:  # a successor may read an intact kept checkout without taking it away from its owner
+                    reowned()
+            else:
+                if kept:
+                    raise ValueError(f"the reviewed checkout belongs to kept task {current_owner}")
+                if not proof:
+                    if changed and _presence(checkout) != "absent":
+                        raise ValueError("the reviewed checkout changed before its custody could be acquired")
+                    record = load_record(data_root, mapping["record_id"]) if mapping.get("record_id") else None
+                    _require_checkout_replacement(data_root, checkout, current or {}, record)
+                    patch, diff_sha = _patch(str(subject["root"]), str(subject["base"]), str(subject["tree_sha"]),
+                                             expected_sha=subject.get("diff_sha", ""))
+                    if diff_sha != subject.get("diff_sha"):
+                        raise ValueError("the recorded parent and tree no longer give the reviewed diff")
+                    frozen = FrozenSubject(spec=ReviewSubjectSpec(root_kind="", root=str(subject["root"]), kind=""),
+                                           diff_text="", diff_sha=diff_sha, tree_sha=str(subject["tree_sha"]),
+                                           parent_sha=str(subject["base"]), checkout=str(checkout), patch=patch)
+                    _materialize_checkout(frozen.spec.root, checkout.parent, checkout, frozen, task_id=owner, prior_owner=current_owner)
+                else:  # the tree is there, a view is not: the marker is re-owned as above
+                    reowned()
+                for view in views:
+                    try:
+                        target, raw = checkout / view["relative"], read_actor_source_bytes(data_root, view["task_id"], view)
+                    except (OSError, ValueError):
+                        if re.fullmatch(_FRAME_POINTER, view["relative"]):
+                            continue  # a frame whose frozen copy cannot be read now is left out, never the subject's refusal
+                        raise
+                    if read_view(target) != raw:
+                        if work:
+                            work_domain.write_file(target, raw)
+                        else:
+                            write_bytes_atomic(target, raw)
+                wrote = True
+            if handoff is not None:
+                handoff()
+            if hold is not None:
+                hold.enter_context(held.pop_all())
+    except (ValueError, ReviewRouteUnavailable):
         raise
     except Exception as exc:
         raise ValueError(f"the reviewed checkout could not be materialized again ({type(exc).__name__}: {exc})") from exc
@@ -1549,7 +1449,30 @@ def review_reuse_key(frozen: FrozenSubject, *, layer: str, assigned: Any, enforc
                             round_sha=round_sha)
 
 
-def reuse_or_none(drive_root: Any, key: str, *, questions: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+def same_index_subject(frozen: FrozenSubject, subject: Mapping[str, Any]) -> bool:
+    """Git's spelling of a diff can change while its exact parent and index do not."""
+    return tuple(subject.get(k) or "" for k in ("root_kind", "kind", "base", "head", "tree_sha")) == (
+        frozen.spec.root_kind, frozen.spec.kind, frozen.parent_sha, frozen.spec.head, frozen.tree_sha)
+
+
+def legacy_index_reuse(frozen: Any, reuse_key_of: Callable):
+    """Use only the saved diff digest of this same system index to test an old reuse key."""
+    if not getattr(frozen, "is_system_index", False):
+        return None
+
+    def key_of(row):
+        subject = row.get("subject") or {}
+        diff = str(subject.get("diff_sha") or "")
+        if (row.get("surface") == frozen.spec.surface and diff and diff != frozen.diff_sha
+                and same_index_subject(frozen, subject)):
+            return reuse_key_of(dataclasses.replace(frozen, diff_sha=diff))
+        return ""
+
+    return key_of
+
+
+def reuse_or_none(drive_root: Any, key: str, *, questions: Sequence[str] = (), legacy_key=None,
+                  owner_task: str = "") -> Optional[Dict[str, Any]]:
     """The settled, dispatched record this reuse key already has — returned instead
     of a wave (``reused=True``, $0) — or ``None`` when the wave must run. The record
     must have been asked exactly these author ``questions``: a new question is not
@@ -1557,7 +1480,7 @@ def reuse_or_none(drive_root: Any, key: str, *, questions: Sequence[str] = ()) -
     from ouroboros.review_ledger import find_reusable
 
     lookup: Dict[str, Any] = {}
-    record = find_reusable(drive_root, key, lookup=lookup)
+    record = find_reusable(drive_root, key, lookup=lookup, legacy_key=legacy_key, owner_task=owner_task)
     if record is None:
         return None
     asked = [str(item) for item in ((record.get("brief") or {}).get("author_questions") or [])]

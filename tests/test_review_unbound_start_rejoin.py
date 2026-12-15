@@ -106,13 +106,13 @@ def _leave(a):
     return _payload(first["result"])["review_reference"]
 
 
-def _reissue(a, reference):
+def _reissue(a, reference, **arguments):
     again = {}
 
     def collect():
         from ouroboros.tools.review_change import _handle_review_change
         with _parent(a):
-            again["result"] = _handle_review_change(a.ctx, review_reference=reference)
+            again["result"] = _handle_review_change(a.ctx, review_reference=reference, **arguments)
     return _produce(a, collect), again
 
 
@@ -135,6 +135,9 @@ def test_a_lost_start_reply_stays_owed_until_its_living_author_binds_the_accepte
     assert seat["operation_state"] != "custody_lost"
     assert not any(AUTHOR_ENDED in str(row.get("reported_cause") or "") for row in record["rows"])
     assert notice["text"].startswith("[Review custody]") and "review_reference" in notice["text"], notice["text"]
+    # #3418: the free read is read=true; the bare reference may send the start its seat carried, as it does below.
+    assert "read=true" in notice["text"] and "may first send a start" in notice["text"], notice["text"]
+    assert "no second dispatch" not in notice["text"], notice["text"]
 
     engine.daemon_down.clear()
     _read_mail(a)
@@ -147,6 +150,203 @@ def test_a_lost_start_reply_stays_owed_until_its_living_author_binds_the_accepte
     bound = custody.invocation_record(a.data, token)
     assert (bound["state"], bound["run_id"]) == ("started", engine.runs[token][1]), "the original run is bound"
     assert SESSION_ANSWER in str(_session_row(a).get("raw_text") or ""), "the original run's late answer collects"
+    # #3418: that POST may have begun the paid run, so the collection's own price stays unknown, never a known $0.
+    assert collected["cost"] == {"usd": 0.0, "unknown": True}, collected
+
+
+@pytest.mark.parametrize("paid, read, write_error", [
+    (False, False, False), (False, True, False), (True, False, False),
+    pytest.param(False, False, True, id="paid-write-failed"),
+])
+def test_a_collection_that_sends_a_carried_start_pays_its_own_row_once_before_that_post(
+        lost_reply, monkeypatch, paid, read, write_error):
+    """#3418: collection can be first to send a carried start. It stamps the original reservation
+    before the same-key POST; a failed stamp forbids that POST. A read sends nothing and an already
+    paid reservation needs no second stamp."""
+    from ouroboros import review_state
+
+    a, engine = lost_reply
+    reference = _leave(a)
+    a.reviewer.release()
+    a.release.set()
+    until(lambda: _notices(a, "change"))
+    token, before = _session_row(a)["pending_invocation_id"], len(load_state(a.data).attempts)
+    original = load_state(a.data).attempts[-1]
+    assert original.review_record_id == reference["record_id"] and original.paid
+    if not paid:
+        def unpaid(state):
+            state.attempts[-1].paid = False
+        review_state.update_state(a.data, unpaid)
+    failed_writes = []
+    if write_error:
+        def refuse(root, **coordinates):
+            failed_writes.append((root, coordinates))
+            raise OSError("injected paid stamp write failure")
+        monkeypatch.setattr(review_state, "mark_review_attempt_paid", refuse)
+    start, paid_at_post = engine.start_run, []
+
+    def observed(gateway, request, *, idempotency_key=""):
+        paid_at_post.append(load_state(a.data).attempts[-1].paid)
+        return start(gateway, request, idempotency_key=idempotency_key)
+    engine.start_run = observed
+    engine.daemon_down.clear()
+    _read_mail(a)
+    collector, again = _reissue(a, reference, **({"read": True} if read else {}))
+    _join(collector)
+    assert _payload(again["result"])["record_id"] == original.review_record_id
+    posts = not (read or write_error)
+    assert token and [key for key, _body in engine.posts] == [token] * (2 if posts else 1), again["result"]
+    assert paid_at_post == ([True] if posts else []), "the row is paid before the collection's own POST"
+    if write_error:
+        assert failed_writes == [(a.data, dict(repo_key=original.repo_key, tool_name=original.tool_name,
+            task_id=original.task_id, attempt=original.attempt, review_retry_key=original.review_retry_key))]
+    attempts = load_state(a.data).attempts
+    assert len(attempts) == before and attempts[-1].review_record_id == original.review_record_id
+    assert attempts[-1].paid is (paid or posts), "only a successful stamp can mark the original reservation paid"
+
+
+@pytest.mark.parametrize("session_wave", ["adviser"], indirect=True)
+def test_a_settled_change_recovers_an_advisers_lost_ack_without_reposting(lost_reply, monkeypatch):
+    from ouroboros import claudexor_daemon
+    from ouroboros.tools import review_change
+
+    a, engine = lost_reply
+    monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)
+    monkeypatch.setattr(review_change, "get_runtime_mode", lambda: "cyber_pro")
+    ask = {"root": "system_repo", "subject": "index", "goal": "Raise the value.", "scope": "change.py only",
+           "reviewers": ["first", "second"], "reason": "Hear a second view outside the vote."}
+    a.reviewer.release()
+    a.release.set()
+    with _parent(a):
+        first = _payload(review_change._handle_review_change(a.ctx, **ask))
+    until(lambda: not review_custody._ACTIVE)
+    ref = first["review_reference"]
+    before, adviser = _seat(a, ref)
+    token = _session_row(a)["pending_invocation_id"]
+    original = custody.invocation_record(a.data, token)
+    assert before["state"] == "settled" and before["verdict"]["aggregate"] == "PASS", before
+    panel, quorum = before["panel"], before["verdict"]["quorum"]
+    assert (panel["assigned"], panel["additional"], panel["seats"], panel["additional_seats"]) == (["first"], ["second"], 1, 1)
+    assert (quorum["assigned"], quorum["responded"]) == (1, 1)
+    assert adviser["additional"] and adviser["operation_state"] == "in_flight" and original["state"] == "pending"
+    assert [key for key, _ in engine.posts] == [token]
+
+    probes = []
+
+    def lookup(_gateway, request, *, idempotency_key):
+        assert idempotency_key == token and request == original["request"]
+        probes.append(idempotency_key)
+        return {"status": "not_found", "storeId": "store-a"} if len(probes) == 1 else {
+            "status": "found", "storeId": "store-a", "handle": {
+                "jobId": "job-one", "runId": engine.runs[token][1], "state": "succeeded"}}
+
+    monkeypatch.setattr(FakeGateway, "operations", lambda self: [{"method": "POST", "path": "/v2/runs/lookup"}], raising=False)
+    monkeypatch.setattr(FakeGateway, "lookup_run", lookup, raising=False)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
+    with _parent(a):
+        miss = _payload(review_change._handle_review_change(a.ctx, **ask))
+        assert miss["record_id"] == before["record_id"] and miss.get("collection_gap"), miss
+        assert custody.invocation_record(a.data, token)["state"] == "pending" and len(engine.posts) == 1
+        found = _payload(review_change._handle_review_change(a.ctx, review_reference=ref, read=True))
+    record, settled = _seat(a, ref)
+    assert (found["record_id"], found["aggregate"], settled["status"], settled["operation_id"]) == (
+        before["record_id"], "PASS", "responded", adviser["operation_id"]), found
+    assert record["rows"][0] == before["rows"][0] and record["verdict"]["quorum"] == before["verdict"]["quorum"]
+    assert custody.invocation_record(a.data, token)["run_id"] == engine.runs[token][1]
+    assert probes == [token, token] and len(engine.posts) == 1
+    assert [row.review_record_id for row in load_state(a.data).attempts if row.paid] == [before["record_id"]]
+
+
+@pytest.mark.parametrize("surface", ["change", "commit"])
+def test_a_damaged_checkout_only_looks_up_the_original_start_even_after_a_miss(lost_reply, monkeypatch, surface):
+    from pathlib import Path
+
+    from ouroboros import claudexor_daemon
+    from tests._review_change_fixtures import returned_reference
+    from tests.test_receptive_commit_review import _commit
+
+    a, engine = lost_reply
+    monkeypatch.setattr(FakeGateway, "store_identity", "store-a", raising=False)
+    if surface == "commit":
+        initial = {}
+        thread = _commit(a, initial)
+        assert a.reviewer.sent["m1"].wait(60) and a.preparing.wait(60)
+        write_owner_message(a.data, "Is the review done?", TASK)
+        _join(thread)
+        reference = returned_reference(initial["result"])
+    else:
+        reference = _leave(a)
+    token = _noticed_and_ended(a, reference, surface)  # the original worker ended, not its author
+    operation_id = _seat(a, reference)[1]["operation_id"]
+    body = custody.invocation_record(a.data, token)["request"]
+    missing = Path(body["scope"]["root"]) / "change.py"
+    missing.unlink()
+    attempts = []
+    visible = False
+
+    def lookup(_gateway, request, *, idempotency_key):
+        assert idempotency_key == token and not missing.exists()
+        assert request == body
+        attempts.append(idempotency_key)
+        if not visible:
+            return {"status": "not_found", "storeId": "store-a"}
+        return {"status": "found", "storeId": "store-a", "handle": {
+            "jobId": "job-one", "runId": engine.runs[token][1], "state": "succeeded"}}
+
+    monkeypatch.setattr(FakeGateway, "operations", lambda self: [{"method": "POST", "path": "/v2/runs/lookup"}], raising=False)
+    monkeypatch.setattr(FakeGateway, "lookup_run", lookup, raising=False)
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
+    def collect():
+        _read_mail(a)
+        if surface == "commit":
+            reply = {}
+            _join(_commit(a, reply, review_reference=reference))
+        else:
+            collecting, reply = _reissue(a, reference)
+            _join(collecting)
+        return reply
+
+    reply = collect()
+    record, seat = _seat(a, reference)
+    assert (record["state"], seat["operation_id"]) == ("pending", operation_id), reply
+    assert seat["operation_state"] in {"in_flight", "pending_dispatch"}, reply  # change may keep the original wait projection
+    assert attempts == [token] and len(engine.posts) == 1 and custody.invocation_record(a.data, token)["state"] == "pending"
+    visible = True
+    reply = collect()
+    record, seat = _seat(a, reference)
+    assert (record["state"], record["verdict"]["aggregate"], seat["status"], seat["operation_id"]) == (
+        "settled", "PASS", "responded", operation_id), reply
+    bound = custody.invocation_record(a.data, token)
+    assert bound["state"] == "started" and bound["run_id"] == engine.runs[token][1] and bound["request"] == body
+    assert attempts == [token, token] and len(engine.posts) == 1 and not missing.exists()
+
+
+def test_an_ended_commit_review_with_a_lost_seat_authorizes_no_replacement_wave(lost_reply):
+    from tests._review_change_fixtures import returned_reference
+    from tests.test_receptive_commit_review import _commit, _git
+
+    a, engine = lost_reply
+    initial = {}
+    thread = _commit(a, initial)
+    assert a.reviewer.sent["m1"].wait(60) and a.preparing.wait(60)
+    write_owner_message(a.data, "I need the review later.", TASK)
+    _join(thread)
+    ref = returned_reference(initial["result"])
+    _noticed_and_ended(a, ref, "commit")
+    write_task_result(a.data, TASK, "completed", chat_id=1)
+    replay_owed_late_reviews(a.data)  # the real final read closes the lifecycle but keeps the lost seat in the outcome
+    kept, seat = _seat(a, ref)
+    [prior] = [row for row in load_state(a.data).attempts if row.paid]
+    assert kept["state"] == "settled" and seat["operation_state"] == "custody_lost", kept
+    assert prior.status != "reviewing" and not prior.late_result_pending
+    engine.daemon_down.clear()  # a fresh send could now succeed if admission lost the distinction
+    head = _git(a.repo, "rev-parse", "HEAD")
+    _read_mail(a)
+    retried = {}
+    _join(_commit(a, retried))  # same-key admission over the retained terminal wave
+    assert "REVIEW_BINDING_BLOCKED" in retried["result"], retried
+    assert len(engine.posts) == 1 and _git(a.repo, "rev-parse", "HEAD") == head
+    assert [row.review_record_id for row in load_state(a.data).attempts if row.paid] == [prior.review_record_id]
 
 
 def test_an_ended_author_settles_the_same_unbound_start_as_unknown_under_that_true_cause(lost_reply):
@@ -497,7 +697,8 @@ def test_a_cold_continuation_lookup_says_only_the_gap_of_a_start_proven_its_own(
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import START_UNBOUND
 
-    start = {"state": "pending", "request": {"prompt": "review"},
+    start = {"state": "pending", "request": {"prompt": "review"}, "task_id": "task-1", "root_task_id": "task-1",
+             "surface": "multi_model_review", "slot_id": "t1", "operation_id": "op-1",
              "work_order_source_request": {"service_gap": "scratch_unavailable: OSError: [Errno 28] /private/seat"}}
     closed = []
 
@@ -505,14 +706,14 @@ def test_a_cold_continuation_lookup_says_only_the_gap_of_a_start_proven_its_own(
         if not owned:
             raise ReviewRouteUnavailable("another operation's start", code="review_recovery_request_mismatch")
 
-    monkeypatch.setattr(review_session_custody, "recover_review_start", lambda *_a: (start, "", None))
+    monkeypatch.setattr(custody, "invocation_record", lambda *_a: start)
     monkeypatch.setattr(review_session_custody, "review_recovery_facts", verify)
     monkeypatch.setattr(execution_domain, "seat_gateway", lambda *_a: (None, SimpleNamespace(close=lambda: closed.append(1))))
     monkeypatch.setattr(delegate_accepted, "recover", lambda *_a: (None, {"reason": "not_found", "lookup": "by key"}))
-    request = SimpleNamespace(task_id="task-1", surface="multi_model_review", session_root=str(tmp_path))
+    request = SimpleNamespace(task_id="task-1", surface="multi_model_review", session_root=str(tmp_path), reconciliation_identity={})
     row = {"operation_id": "op-1", "operation_state": "in_flight",
-           "usage": {"review_source_delivery": {"prompt_cache_ttl": "1h"}}}
-    bound, actor = review_session_custody.lookup_recorded_continuation_start(
+           "pending_invocation_id": "inv-1", "usage": {"review_source_delivery": {"prompt_cache_ttl": "1h"}}}
+    bound, actor = review_session_custody.lookup_recorded_review_start(
         tmp_path, request, SimpleNamespace(slot_id="t1", model="m"), row, "inv-1")
     assert not bound and (actor.operation_state, actor.operation_id) == ("custody_lost", "op-1")
     assert (actor.usage["custody_state"], actor.usage["pending_invocation_id"]) == (START_UNBOUND, "inv-1")

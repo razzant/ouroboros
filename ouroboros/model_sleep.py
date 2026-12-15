@@ -734,7 +734,7 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     # matters only to a root that holds a folder's lane: its cold sleep is the one that releases it,
     # and no queued row of its tree carries that custody to the lane. A helper's (or a folderless
     # root's) sleep releases no lane: a sibling's leftover run is that sibling's.
-    from ouroboros.owner_pause import (tree_member_results, tree_model_requests, current_tool_operation,
+    from ouroboros.owner_pause import (tree_member_results, tree_model_custody, current_tool_operation,
                                        _member_coordinates)
     from ouroboros.delegate_custody_current import tree_task_ids
     from ouroboros.task_status import SETTLED_STATUSES
@@ -752,8 +752,9 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
         blockers.append({"kind": "tree_custody_unreadable", "detail": str(exc)[:200]})
     linked = set(members)
     try:  # the root's open model requests tie their tasks here, as Continue's census reads them
-        linked.update(str(attempt.get("task_id") or "") for attempt in (tree_model_requests(root, tree_id)
-                                                                         if lane else ()))
+        if lane:
+            model_members, _ = tree_model_custody(root, tree_id, include_handoffs=False)
+            linked.update(model_members)
     except Exception as exc:
         links_known = False
         blockers.append({"kind": "attempt_custody_unreadable", "detail": str(exc)[:200]})

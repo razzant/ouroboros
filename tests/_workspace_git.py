@@ -54,6 +54,26 @@ def git_repository(destination: Path, *, unborn: bool = False, identity: bool = 
     return clone(world(key, build), destination)
 
 
+def restart_checkout(root: Path, monkeypatch) -> Path:
+    """One current checkout, data root and restart transaction for this simulated process."""
+    import server
+    from ouroboros import server_restart
+    from supervisor import git_ops
+
+    repo = git_repository(root / "restart-repo", unborn=True)
+    # A blank commit would request an export for an older body before teardown.
+    (repo / "ouroboros").mkdir()
+    for name in ("store_bindings.py", "task_source_store.py"):
+        source = Path(__file__).resolve().parents[1] / "ouroboros" / name
+        (repo / "ouroboros" / name).write_bytes(source.read_bytes())
+    commit(repo)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "DRIVE_ROOT", root)
+    monkeypatch.setattr(server_restart, "DATA_DIR", root)
+    monkeypatch.setattr(server, "_planned_delegate_restart_transaction_id", "")
+    return repo
+
+
 def _subcommand(args):
     """The git subcommand of ``args``: the first word that is no option (``-c``/``-C`` take a value)."""
     words = iter(args)
@@ -116,12 +136,12 @@ def capture_manifest_fields(monkeypatch, *, omit=(), **fields):
     monkeypatch.setattr(workspace_patch_capture, "atomic_write_json", write_manifest)
 
 
-def publish_capture(drive, task):
+def publish_capture(drive, task, *, ending="completed"):
     """Finish the child and read the manifest at the address its finalizer published."""
     from ouroboros.headless import finalize_task_artifacts
     from ouroboros.task_results import write_task_result
 
-    write_task_result(drive, task["id"], "completed", **{k: v for k, v in task.items() if k != "id"})
+    write_task_result(drive, task["id"], ending, **{k: v for k, v in task.items() if k != "id"})
     records = finalize_task_artifacts(drive, task)
     [path] = [Path(row["path"]) for row in records if row["kind"] == "workspace_patch_manifest"]
     return path.parent, json.loads(path.read_bytes())

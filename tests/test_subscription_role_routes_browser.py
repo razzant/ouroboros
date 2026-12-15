@@ -5,6 +5,8 @@ Reviewers are catalog rows marked Reviewer, so every reviewer is edited on its a
 from __future__ import annotations
 
 import json
+import os
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from tests import test_subscription_setup_browser as setup_browser
@@ -75,6 +77,116 @@ def open_models(ui, slot='main'):
     open_settings(page, 'models/role/' + slot)
     page.locator('[data-model-role-model]').wait_for(state='visible')
     return page
+
+
+def test_settings_light_shows_the_smaller_window_without_saving_a_light_override(role_ui, monkeypatch, tmp_path):
+    from playwright.sync_api import expect
+    from ouroboros import capability_evidence as ce
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.llm import LLMClient
+    from ouroboros.response_limits import response_limit_preview
+
+    ui = role_ui
+    model = 'claudexor::codex=gpt-test'
+    ui['settings'].update(OUROBOROS_MODEL=model, OUROBOROS_MODEL_LIGHT='',
+                          OUROBOROS_MODEL_ACCOUNTS={'main': 'personal', 'light': 'work'},
+                          OUROBOROS_MODEL_CONTEXT_WINDOWS={'main': 1_200_000})
+
+    def catalog(source, profile=None, **_kw):
+        profile = profile or 'personal'
+        return {'source': source, 'credentialProfileId': profile, 'accountFingerprint': f'identity-{profile}',
+                'observedAt': ce.utc_now_iso(), 'provenance': 'fixture', 'models': [
+                    {'id': 'gpt-test', 'maxContextWindow': 500_000 if profile == 'work' else 872_000}]}
+
+    def preview(query):
+        def value(key, default=''):
+            return query.get(key, [default])[0]
+        settings = ui['settings']
+        route = _active_main_route(settings, model_override=value('model'), use_local_override=value('local') == 'true')
+        return response_limit_preview(tmp_path, route, account=value('account'), settings=settings, role=value('role'),
+            window=int(value('window')), window_from=value('window_from'), window_account=value('window_account'))
+
+    monkeypatch.setattr(LLMClient, 'claudexor_model_catalog', staticmethod(catalog))
+    ui['backend']['response_preview'] = preview
+    page = open_models(ui, slot='light')
+    row = page.locator('[data-model-role="light"]')
+    row.locator('.model-role-details > summary').click()
+    note = row.locator('[data-model-context-note]')
+    field = row.locator('[data-model-role-context]')
+    expect(note).to_contain_text('Window 500k tokens (from the server)')
+    expect(note).to_contain_text('Main is set to 1.2M; this account has a smaller confirmed window')
+    expect(field).to_have_value('')
+    expect(row.locator('[data-model-role-status]')).to_contain_text('500K window')
+    capture(page, f"settings-light-account-window-{os.environ.get('OUROBOROS_UI_BROWSER_ENGINE', 'chromium')}")
+    setup_browser.capture_window_themes(page, 'settings-light-inherited-window', note)
+
+    field.fill('700000')
+    expect(note).to_contain_text('Window 700k tokens (set in Settings)')
+    setup_browser.capture_window_themes(page, 'settings-light-own-window', note)
+    field.fill('0')
+    expect(note).to_contain_text('Window 500k tokens (from the server)')
+    draft = field.input_value()
+    account = row.locator('[data-model-role-account]')
+    pattern = '**/api/settings?*account=personal&role=light&*'
+    held = []
+    page.route(pattern, lambda route: held.append(route))
+    with page.expect_request(pattern) as pending:
+        account.select_option('personal')
+    query = parse_qs(urlparse(pending.value.url).query)
+    assert (query['model'], query['window_from'], query['window']) == ([model], ['main'], ['1200000'])
+    expect(note).to_have_text('Context limit not known for this route.')
+    expect(row.locator('[data-response-note]')).to_have_text('Reading…')
+    expect(account).to_have_value('personal')
+    expect(field).to_have_value(draft)
+    setup_browser.capture_window_themes(page, 'settings-light-window-reading', row)
+    assert held
+    for response in held:
+        response.fulfill(status=503, json={'error': 'The window preview could not be read.'})
+    expect(row.locator('[data-response-note]')).to_contain_text('The window preview could not be read.')
+    expect(note).to_have_text('Context limit not known for this route.')
+    expect(account).to_have_value('personal')
+    expect(field).to_have_value(draft)
+    setup_browser.capture_window_themes(page, 'settings-light-window-unavailable', row)
+    page.unroute(pattern)
+    account.select_option('work')
+    expect(note).to_contain_text('Window 500k tokens (from the server)')
+    account.select_option('personal')
+    expect(note).to_contain_text('Window 1.2M tokens (inherited from Main)')
+    assert not settings_saves(ui)
+
+
+def test_settings_api_light_uses_main_but_shows_its_own_window(role_ui, tmp_path):
+    from playwright.sync_api import expect
+    from ouroboros.gateway.settings import _active_main_route
+    from ouroboros.response_limits import response_limit_preview
+
+    ui = role_ui
+    api_lane(ui, 'openai')
+    ui['settings'].update(OUROBOROS_MODEL='openai::gpt-api', OUROBOROS_MODEL_LIGHT='',
+                          OUROBOROS_MODEL_CONTEXT_WINDOWS={'main': 1_200_000, 'light': 700_000})
+    ui['fixture']['catalog']['items'].append({'value': 'openai::gpt-api', 'id': 'gpt-api', 'provider_id': 'openai'})
+
+    def preview(query):
+        settings = ui['settings']
+        route = _active_main_route(settings, model_override=query['model'][0], use_local_override=False)
+        return response_limit_preview(tmp_path, route, settings=settings, role=query['role'][0], window=int(query['window'][0]),
+                                      window_from=query.get('window_from', [''])[0])
+
+    ui['backend']['response_preview'] = preview
+    page = open_models(ui, slot='light')
+    row = page.locator('[data-model-role="light"]')
+    expect(row.locator('[data-model-role-source]')).to_have_value('inherit')
+    status = row.locator('[data-model-role-status]')
+    expect(status).to_contain_text('Uses Main')
+    expect(status).to_contain_text('700K window')
+    expect(status).not_to_contain_text('1.2M')
+    row.locator('.model-role-details > summary').click()
+    expect(row.locator('[data-model-role-context]')).to_have_value('700000')
+    note = row.locator('[data-model-context-note]')
+    expect(note).to_contain_text('Window 700k tokens (set in Settings)')
+    expect(note).not_to_contain_text('1.2M')
+    setup_browser.capture_window_themes(page, 'settings-api-light-own-window', row)
+    assert not settings_saves(ui)
 
 
 @pytest.mark.parametrize('stock_public', [False, True])

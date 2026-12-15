@@ -273,7 +273,7 @@ def test_a_clipped_team_ancestor_leaves_room_for_its_path_sign():
                       _kid("m-a", "m-root", "m-root", lead, "running", "Splitting the routes.", _at("22:31")),
                       _kid("m-b", "m-a", "m-root", "Trail lead", "running", "Picking a trail.", _at("22:32")),
                       _kid("m-c", "m-b", "m-root", "Reader", "running", "Reading the route.", _at("22:33"))])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _door(page, "m-root").tap()
         row = page.locator('.task-map[data-map-for="m-root"] .task-map-member[data-member="m-c"]')
         row.wait_for()
@@ -303,7 +303,7 @@ def test_the_team_list_reaches_the_last_helper_and_a_grandchild_and_back(engine,
         page = room["page"]
         frames = _team()
         room["emit"](frames[:5])   # the root and its first four helpers, before a reader sees the larger team
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         press = (lambda target: target.tap()) if coarse else (lambda target: target.click())
         card = page.locator('#chat-messages > .chat-live-card[data-task-id="m-root"]')
         door, roster = _door(page, "m-root"), page.locator('.task-map[data-map-for="m-root"] .task-map-roster')
@@ -527,7 +527,7 @@ def test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_
     with playwright.sync_playwright() as pw, card_room(pw, engine, theme, width, height, coarse=coarse, state=state) as room:
         page = room["page"]
         room["emit"](_read_scene())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         a = page.locator('.chat-live-card[data-task-id="r-a"]')
         pick_on_map(page, "r-a")
@@ -831,7 +831,7 @@ def test_a_gesture_moves_the_fork_in_frames_and_arrivals_above_the_reader_keep_i
     with playwright.sync_playwright() as pw, card_room(pw, engine, "dark", 390, 844, coarse=True, state=state) as room:
         page = room["page"]
         room["emit"](_atlas())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         back = page.locator('.task-map[data-map-for="w-root"] .task-map-head > [data-back]')
         at_rest = f"() => !({AT_REST})('w-root').moving"
@@ -905,7 +905,7 @@ def test_a_members_row_only_picks_and_the_pick_holds_the_reading_place(engine, w
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=coarse, state=state) as room:
         page = room["page"]
         room["emit"](_edge_scene())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         targets = {"k-root": page.locator('.task-map[data-map-for="k-root"] .task-map-hub'), "k-b": _row(page, "k-root", "k-b")}
 
@@ -970,7 +970,7 @@ def test_a_finger_on_a_member_never_answers_for_its_root():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 390, 844, coarse=True, state=state) as room:
         page = room["page"]
         room["emit"](_edge_scene())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         page.evaluate(WATCH)
 
         def finger(target, hold_ms=40, move=None):
@@ -1014,7 +1014,7 @@ def test_the_arrows_only_move_the_keyboard_and_a_pick_takes_it_along_at_once():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 900, state=state) as room:
         page = room["page"]
         room["emit"](_team())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         page.locator('.task-map[data-map-for="m-root"] .task-map-hub').focus()
         page.keyboard.press("ArrowRight")
@@ -1051,7 +1051,7 @@ def test_words_selected_while_the_map_moves_to_a_pick_stay_selected_when_it_land
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](_edge_scene() + KIDS)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         page.evaluate(HOLD_NEXT, ["k-root", "click"])
         _row(page, "k-root", "k-a").click()
@@ -1086,7 +1086,7 @@ def test_a_late_parent_takes_in_the_read_grandchild_and_its_map_keeps_it(detour)
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](LATE)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         assert page.locator('#chat-messages > .chat-live-card[data-task-id="p-lead"]').count() == 1
         pick_on_map(page, "p-g")
@@ -1109,7 +1109,7 @@ def test_a_late_parent_takes_in_the_read_grandchild_and_its_map_keeps_it(detour)
                            model="claude-opus-5-5", status="completed", result="List split."), _done("p-lead", _at("22:31")),
                       _done("p-root", _at("22:32"))])
         state["active_chat_activities"] = []
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         page.wait_for_function("() => document.querySelector('.chat-live-card[data-task-id=\"p-root\"]').dataset.finished === '1'")
         _settle(page)
         facts = _map(page, "p-root")
@@ -1150,7 +1150,7 @@ def test_the_maps_words_follow_the_language_and_a_hidden_change_is_drawn_once_sh
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state, raw=asked) as room:
         page = room["page"]
         room["emit"](WORDS)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state, asked))
+        page.evaluate("giveState", with_work_fields(state, asked))
         _settle(page)
         pick_on_map(page, "l-a")
         _door(page, "l-root").click()
@@ -1231,7 +1231,7 @@ def test_a_depth_ten_member_read_on_a_phone_keeps_its_roots_reading_width(engine
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height, coarse=True, state=state) as room:
         page = room["page"]
         room["emit"](_deep())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         pick_on_map(page, "d-10")
         _plate_is(page, "d-root", "d-10")
@@ -1287,7 +1287,7 @@ def test_every_mark_is_its_cards_and_the_door_closes_its_own_list():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "dark", 1100, 900, state=state) as room:
         page = room["page"]
         room["emit"](_team())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         door = _door(page, "m-root")
         marks = page.evaluate(MARKS, "m-root")
@@ -1331,7 +1331,7 @@ def test_an_arrival_under_the_member_read_keeps_the_fork_and_a_press_opens_its_t
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](_edge_scene())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         page.locator("#chat-scroll-bottom").evaluate("b => b.classList.contains('visible') && b.click()")
         page.wait_for_function(AT_END)
@@ -1448,7 +1448,7 @@ def test_back_to_reading_shows_again_the_line_its_reader_left():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, rows=near, state=state) as room:
         page = room["page"]
         page.locator('#chat-messages > .chat-live-card[data-task-id="r-near"]').wait_for()
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         _to_work(page, room, "r-root", team)  # the team, read around its root: a page of the reader's chain
         lines, seen = _reads_a_line(page), {}
@@ -1464,7 +1464,7 @@ def test_back_to_reading_shows_again_the_line_its_reader_left():
         _to_work(page, room, "r-far", _work_rows("r-far", 30))
         room["emit"]([_done("r-root", _at("23:29"))])
         room["state"].update(_live("r-near", "r-far"))
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"]))
+        page.evaluate("giveState", with_work_fields(room["state"]))
         page.mouse.move(550, 400)
         for _ in range(3):
             page.mouse.wheel(0, 200)
@@ -1508,7 +1508,7 @@ def test_back_to_a_helpers_line_whose_root_moved_to_a_project_lands_on_its_porta
         page, reads = room["page"], []
         page.on("request", lambda r: reads.append(urlparse(r.url).path) if "/api/tasks/" in r.url else None)
         page.locator('#chat-messages > .chat-live-card[data-task-id="r-near"]').wait_for()
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         _to_work(page, room, "r-root", team)
         _reads_a_line(page)
@@ -1520,7 +1520,7 @@ def test_back_to_a_helpers_line_whose_root_moved_to_a_project_lands_on_its_porta
             room["emit"]([_done("r-root", _at("23:29"))])
         room["state"].clear()
         room["state"].update(moved)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(moved))
+        page.evaluate("giveState", with_work_fields(moved))
         if left == "let go":
             page.mouse.move(550, 400)
             for _ in range(3):
@@ -1618,7 +1618,8 @@ BAND_GAP = """id => { const bar = document.querySelector('#page-chat .chat-page-
 def _set_state(page, room, state):
     room["state"].clear()
     room["state"].update(json.loads(json.dumps(state)))
-    page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], room["raw"]))
+    # Like a state read on the page, this snapshot supersedes a pending answer from before the move.
+    page.evaluate("giveState", with_work_fields(room["state"], room["raw"]))
 
 
 def _refused_after_move(page):
@@ -1834,7 +1835,7 @@ def test_a_token_says_what_its_card_says():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](SAYS)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         # While a member of its team is read, the fork's centre is the root's own token, said with its card's facts: after a
         # fallback it names the model that acts, as its card's model fact does; twins their short ids.
@@ -1852,7 +1853,7 @@ def test_a_token_says_what_its_card_says():
         # the line keeps the session's own chip and model.
         page.evaluate(STILL, "s-root")
         state["active_chat_activities"][0]["lead"] = NEXT
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         label = _map(page, "s-root")["nodes"]["s-root"]["label"]
         seen["alone"] = {"token": [m in label for m in ("claude-fable-5.2", "claude-opus-5.5")], **page.evaluate(MODEL_LINE_FACTS, "s-root")}
@@ -1867,7 +1868,7 @@ def test_a_token_says_what_its_card_says():
         page.wait_for_function("() => (" + MAP + ")('s-root').open")
         # Two routes of one source share a short name: the root names the acting one in its card's own word for it.
         state["active_chat_activities"][0]["lead"] = SHARED
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         word = page.evaluate(CARD_MODEL, "s-root")
         seen["shared"] = word in _map(page, "s-root")["nodes"]["s-root"]["label"].split(" — ")[-1].split(" · ")
@@ -1911,7 +1912,7 @@ def test_a_late_parent_keeps_the_keyboard_and_selection_inside_the_cards_it_take
         page = room["page"]
         # The root's card stands in the feed before its coordinator's lineage arrives, or that lineage first brings it.
         room["emit"]((LATE if root_shown else LATE[1:]) + APPENDIX)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         # The reader opens the read grandchild's report, keeps its Details door and selects its line.
         pick_on_map(page, "p-g")
@@ -1952,7 +1953,7 @@ def test_a_late_parent_reads_on_where_its_reader_came_back_to_in_either_map(engi
         # Two maps stand apart: the root's, with the appendix reader, and its coordinator's own, whose lineage is not
         # known yet. The reader picks in one, then in the other.
         room["emit"](LATE + APPENDIX + APPENDIX_LINEAGE)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         for member in (("p-g", "q-lead") if place == "moving" else ("q-lead", "p-g")):
             pick_on_map(page, member)
@@ -1990,7 +1991,7 @@ def test_a_late_parent_keeps_the_team_list_its_reader_came_back_to():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](LATE + APPENDIX + APPENDIX_LINEAGE)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         _door(page, "p-root").click()
         page.wait_for_function("() => (" + MAP + ")('p-root').list")
@@ -2013,7 +2014,7 @@ def test_a_late_parent_keeps_the_focused_centres_member_for_the_next_enter(selec
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](LATE + APPENDIX + APPENDIX_LINEAGE)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         pick_on_map(page, "q-lead")
         _plate_is(page, "p-root", "q-lead")
@@ -2076,7 +2077,7 @@ def test_a_late_parent_carries_the_coordinators_open_team_list_its_words_and_key
                                 ).all_text_contents()
 
         room["emit"](LATE[:2] + crew + (APPENDIX + APPENDIX_LINEAGE if later_pick else []))
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         _door(page, "p-lead").click()
         page.wait_for_function("() => (" + MAP + ")('p-lead').list")
@@ -2160,7 +2161,7 @@ def test_a_late_parent_a_page_read_again_brings_keeps_the_keyboard_and_selection
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"]({"shown": LATE, "new": LATE[1:], "unseen": UNSEEN}[parent])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         if parent != "unseen":
             pick_on_map(page, "p-g")
@@ -2211,7 +2212,7 @@ def test_an_open_team_list_holds_its_settling_tree_and_a_leads_door_is_no_row_of
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](TEAMS + ALL_BUT_B)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         door = _door(page, "d-root")
         # Untouched, its last helper still working: the reader opens the Team list, and that helper ends under it.
@@ -2359,7 +2360,7 @@ def test_the_keyboard_its_reader_takes_elsewhere_while_the_map_moves_stays_there
     with playwright.sync_playwright() as pw, card_room(pw, engine, "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"](_edge_scene() + KIDS)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         details = lambda task: f'.chat-live-card[data-task-id="{task}"] > .chat-live-summary-button [data-live-disclosure]'  # noqa: E731
         row = lambda member: f'.task-map-rows > .task-map-row[data-member="{member}"]'  # noqa: E731
@@ -2719,7 +2720,7 @@ def test_the_roots_face_beside_its_map_says_each_fact_once_and_team_and_back_kee
         page = room["page"]
         press = (lambda target: target.tap()) if coarse else (lambda target: target.click())
         room["emit"](_ferry())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state, _asked("f-root"), **_runs("f-root")))
+        page.evaluate("giveState", with_work_fields(state, _asked("f-root"), **_runs("f-root")))
         page.wait_for_function("() => (" + MAP + ")('f-root')?.open")
         _settle(page)
         card = page.locator('#chat-messages > .chat-live-card[data-task-id="f-root"]')
@@ -2793,7 +2794,7 @@ def test_the_roots_face_beside_its_map_says_each_fact_once_and_team_and_back_kee
         for phases, word in (({"f-b": "budget_pausing", "f-c": "budget_pausing"}, "Pausing…"),
                              ({"f-b": "budget_pausing", "f-c": "budget_paused"}, "Paused")):
             room["state"].update(_ferry_state(*(kid for kid, _ in FERRY_TEAM), phases=phases))
-            page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], _asked("f-root"), **_runs("f-root")))
+            page.evaluate("giveState", with_work_fields(room["state"], _asked("f-root"), **_runs("f-root")))
             page.wait_for_function(CHIP_SAYS, arg=["f-c", word])
             _settle(page)
             tally.append(page.evaluate(TALLY))
@@ -2807,7 +2808,7 @@ def test_the_roots_face_beside_its_map_says_each_fact_once_and_team_and_back_kee
         room["emit"]([frame for kid, role in FERRY_TEAM for frame in (
             _kid(kid, "f-root", "f-root", role, "completed", "Its part is done.", _at("22:49"), model="glm-5.3",
                  status="completed", result="Its part is done."), _done(kid, _at("22:49")))])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], _asked("f-root"), **_runs("f-root")))
+        page.evaluate("giveState", with_work_fields(room["state"], _asked("f-root"), **_runs("f-root")))
         page.wait_for_function("""() => [...document.querySelectorAll('.chat-live-card.subagent')]
             .filter((kid) => kid.dataset.finished === '1').length === 3""")
         _settle(page)
@@ -2818,7 +2819,7 @@ def test_the_roots_face_beside_its_map_says_each_fact_once_and_team_and_back_kee
         room["state"].update({"active_chat_activities": []})
         room["reads"].clear()
         room["emit"]([_done("f-root", _at("22:50"))])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(room["state"], _asked("f-root")))
+        page.evaluate("giveState", with_work_fields(room["state"], _asked("f-root")))
         page.wait_for_function("() => (" + MAP + ")('f-root')?.state === 'fold'")
         _settle(page)
         folded = room["facts"]("f-root")
@@ -2837,7 +2838,7 @@ def test_a_roots_line_keeps_the_servers_helpers_until_its_map_holds_them_all():
     with playwright.sync_playwright() as pw, card_room(pw, "chromium", "light", 1100, 750, state=state) as room:
         page = room["page"]
         room["emit"]([frame for frame in _ferry() if frame[1].get("subagent_task_id") not in later])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         page.wait_for_function("() => (" + MAP + ")('f-root')?.open")
         _settle(page)
         assert "3 subagents" in page.evaluate(FACE, "f-root")["line"], page.evaluate(FACE, "f-root")
@@ -2865,7 +2866,7 @@ def test_a_roots_telemetry_loses_its_runs_with_the_connection_and_counts_the_sam
             return parts[parts.index("1m 0s") + 1:]
 
         room["emit"](_ferry())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state, _asked("f-root"), **_runs("f-root")))
+        page.evaluate("giveState", with_work_fields(state, _asked("f-root"), **_runs("f-root")))
         page.wait_for_function("() => (" + MAP + ")('f-root')?.open")
         assert after_time("working")[:2] == ["2 external runs", "14 tool calls"]
         page.evaluate("() => window.emit('close')")
@@ -2900,7 +2901,7 @@ def test_what_team_opens_under_the_composer_comes_up_and_a_way_back_keeps_its_pl
         page = room["page"]
         page.emulate_media(reduced_motion=motion)
         room["emit"](_ferry(team=LEDGER_TEAM))
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         page.wait_for_function("() => (" + MAP + ")('f-root')?.open")
         _settle(page)
         first = '.task-map[data-map-for="f-root"] .task-map-roster .task-map-member'
@@ -2974,7 +2975,7 @@ def test_a_long_name_model_and_team_keep_the_band_one_row_and_the_list_inside_th
                                                       raw=_asked("h-root"), reads=_runs("h-root")) as room:
         page = room["page"]
         room["emit"](_ferry("h-root", HARBOUR, HARBOUR_CREW))
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state, _asked("h-root"), **_runs("h-root")))
+        page.evaluate("giveState", with_work_fields(state, _asked("h-root"), **_runs("h-root")))
         page.wait_for_function("() => (" + MAP + ")('h-root')?.open")
         _settle(page)
         page.locator('#chat-messages > .chat-live-card[data-task-id="h-root"]').scroll_into_view_if_needed()
@@ -3036,7 +3037,7 @@ def test_a_rows_outcome_says_its_warnings_and_the_door_marks_who_needs_attention
         page = room["page"]
         card = page.locator('#chat-messages > .chat-live-card[data-task-id="w-root"]')
         room["emit"](WARNED)
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         room["emit"]([*_note_end(0, "22:10"), *_note_end(1, "22:11", delegated_runs_unreconciled=["run-x"]),
                       *_note_end(2, "22:12", status="failed")])
@@ -3074,7 +3075,7 @@ def test_a_rows_outcome_says_its_warnings_and_the_door_marks_who_needs_attention
         page.wait_for_function("() => !(" + MAP + ")('w-root').list")
         room["emit"]([*_note_end(3, "22:14"), *_note_end(4, "22:15"), _done("w-root", _at("22:16"))])
         state["active_chat_activities"] = []
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         page.wait_for_function("() => (" + MAP + ")('w-root')?.state === 'fold'")
         _settle(page)
         assert page.evaluate(DOOR_MARK, "w-root") == {"hue": "failed", "title": "1 failed, 4 done",
@@ -3117,7 +3118,7 @@ def test_the_team_list_keeps_its_readers_member_and_keyboard_through_arrivals_en
         page = room["page"]
         page.emulate_media(reduced_motion="reduce")
         room["emit"](_team())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         roster = page.locator('.task-map[data-map-for="m-root"] .task-map-roster')
         _door(page, "m-root").click()
@@ -3251,7 +3252,7 @@ def test_a_filtered_team_hands_off_keyboard_focus_without_scrolling_away_from_it
         page = room["page"]
         page.emulate_media(reduced_motion="reduce")
         room["emit"](_team())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         _door(page, "m-root").click()
         roster = page.locator('.task-map[data-map-for="m-root"] .task-map-roster')
@@ -3286,7 +3287,7 @@ def test_a_leads_team_keeps_a_live_anchor_or_hands_off_to_the_whole_list(start):
         page = room["page"]
         page.emulate_media(reduced_motion="reduce")
         room["emit"](_team())
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         _row(page, "m-root", "h02").click()
         _plate_is(page, "m-root", "h02")
@@ -3334,7 +3335,7 @@ def test_back_to_a_shortened_team_puts_the_keyboard_on_its_visible_back_control(
         page = room["page"]
         page.emulate_media(reduced_motion="reduce")
         room["emit"](TEAMS + [extra])
-        page.evaluate("s => chat.hydrateStateSnapshot(s)", with_work_fields(state))
+        page.evaluate("giveState", with_work_fields(state))
         _settle(page)
         task_map = page.locator('.task-map[data-map-for="d-root"]')
         roster = task_map.locator('.task-map-roster')

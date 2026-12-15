@@ -14,9 +14,7 @@ import json
 from types import SimpleNamespace
 
 from ouroboros.artifacts import read_actor_source_bytes
-from tests import test_main_authored_context as context_fixtures
-
-main_loop = context_fixtures.main_loop
+from tests._main_loop import main_loop as main_loop
 
 
 _OLD = "HISTORICAL-AUDIENCE-EXECUTIVE-74a2"

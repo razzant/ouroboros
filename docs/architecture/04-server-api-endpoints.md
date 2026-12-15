@@ -78,7 +78,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/onboarding/subagents/preview` | |
 | POST | `/api/onboarding/model-catalog` | draft access, unsaved |
 | POST | `/api/onboarding/connection/identity` | |
-| GET | `/api/settings` | effects, tokens (§7); `main_memory_budget=1` (§6.6) |
+| GET | `/api/settings` | effects, tokens (§7); window, Web search and memory previews (CLIENT_CONTRACT §9) |
 | POST | `/api/settings` | origin, conditions, receipt (§7) |
 | POST | `/api/settings/secret` | |
 | GET | `/api/settings/github-origin` | Local code copy and saved choice; HEAD: same status, no body. No GitHub call. |
@@ -182,7 +182,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/providers/test` | |
 | POST | `/api/tasks` | |
 | GET | `/api/tasks` | |
-| GET | `/api/tasks/{task_id}` | |
+| GET | `/api/tasks/{task_id}` | `review_wait=<id>`: addressed live review wait without loading ordinary detail (CLIENT_CONTRACT §7) |
 | GET | `/api/tasks/{task_id}/reviews` | paged; gaps |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | saved detail |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | saved source; no paths |
@@ -211,10 +211,10 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |
 | POST | `/api/reset` | legacy; refuses |
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
-| GET | `/api/git/log` | |
-| POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | off-loop recovery-point promotion under the managed update lock |
-| GET | `/api/update/status` | passive, no network/prose |
+| GET | `/api/git/log` | off-loop Recovery history of the verified checkout (§8) |
+| POST | `/api/git/rollback` | local Restore; index lock then checkout proof before stopping work (§8) |
+| POST | `/api/git/promote` | off-loop promotion of the verified checkout under the update lock (§8) |
+| GET | `/api/update/status` | passive, no network/prose; checkout refusal does not read a feed (§8) |
 | POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |

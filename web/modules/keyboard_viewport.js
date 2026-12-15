@@ -135,16 +135,17 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     // A scroll is read on its frame, still before paint: laid out inside a scroller's scroll event (any scroller's, heard
     // here in capture), the page can lose WebKit's scroll anchoring for that scroller (a box that keeps its own).
     // A scroll is no reader's touch (the feed scrolls itself, and the owner's drag can be what put the keyboard away): it
-    // ends the watch once the room took a restore or the viewport is no keyboard short of the layout one; a short one
-    // stays a close in flight until a touch, which ends it and lets updateVvh take a stale height for the layout one.
-    let postBlurFrame = 0;
+    // ends the watch once the room took a restore or the viewport is no keyboard short of the layout one. When both
+    // heights shrink together they agree even halfway through a close. Look for the same rise that ends a quick refocus.
+    let postBlurFrame = 0, pairedBlurHeight = 0;
     const onPostBlurInput = (event) => {
         if (event?.type !== 'scroll') { watchAfterBlur(false); updateVvh(); return; }
         if (!postBlurFrame) postBlurFrame = requestAnimationFrame(() => {
             postBlurFrame = 0;
             if (!watchingAfterBlur) return;
             const h = viewportHeight();
-            if (updateVvh() || !keyboardShort(window.innerHeight || h, h)) watchAfterBlur(false);
+            const resized = updateVvh();
+            if (pairedBlurHeight ? keyboardShort(h, pairedBlurHeight) : resized || !keyboardShort(window.innerHeight || h, h)) watchAfterBlur(false);
         });
     };
 
@@ -309,8 +310,10 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     function onFocusOut(event) {
         if (!keyboardEditable(event.target) || keyboardEditable(event.relatedTarget)) return;
+        pairedBlurHeight = 0;
         if (keyboardOpen && followsKeyboard() && currentPointer() !== 'fine') {
             const h = viewportHeight();
+            if (isStackLayout() && !keyboardShort(window.innerHeight || h, h)) pairedBlurHeight = h;
             if (h > 0) recentOpen = { h, width: window.innerWidth, mode: hostMode(), at: nowMs() };
         }
         // Defer clearing keyboard-open to frame 1 so tapping Send or "+" lands its click before padding shifts.

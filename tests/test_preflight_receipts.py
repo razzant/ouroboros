@@ -25,22 +25,13 @@ import pytest
 from ouroboros import preflight_receipts as receipts
 from ouroboros import preflight_runner as pr
 from tests._preflight_gate import (  # noqa: F401 -- the gate's shared fixtures, as before
-    GIT_IDENTITY, _ctx, _git, _lay_tiny_repo, _receipt_files, _tiny_repo, gate_env, receipt_python,
+    GIT_IDENTITY, _ctx, _git, _lay_tiny_repo, _receipt_files, _tiny_repo, _usable_node, gate_env, receipt_python,
 )
 from tests._worlds import clone, world
 
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 SECTION = "## Preflight test execution (host fact)"
-
-
-def _usable_node() -> bool:
-    from ouroboros.node_runtime import probe_node_version
-    from ouroboros.preflight_node import NODE_MIN_VERSION, _version_tuple, resolve_node
-
-    node = resolve_node()
-    version = probe_node_version(node) if node else ""
-    return bool(version) and _version_tuple(version) >= NODE_MIN_VERSION
 
 
 def _launch_env(tag: str) -> dict:
@@ -420,7 +411,8 @@ def test_the_standalone_review_entry_pins_its_source_before_the_gate_loads(tmp_p
     out = json.loads(done.stdout.strip().splitlines()[-1])
     assert out["loaded"] is not None and out["baseline"] == out["disk"]
     assert not {"ouroboros.preflight_runner", "ouroboros.commit_admission", "ouroboros.config",
-                "ouroboros.tools.review_change", "scripts.contributor_review_evidence"} & set(out["loaded"])
+                "ouroboros.tools.review_change", "scripts.contributor_review_evidence",
+                "scripts.contributor_session_evidence"} & set(out["loaded"])
 
 
 def test_the_server_seam_pins_the_executing_source_and_a_later_capture_never_replaces_it(monkeypatch):
@@ -500,11 +492,15 @@ def test_a_git_shim_whose_own_file_never_changes_is_identified_by_its_version(
 def stubbed_lanes(monkeypatch):
     """A green lane outcome fixed on purpose: these tests are about the identity a run
     binds and what may be written, not about the lanes themselves."""
+    from ouroboros.preflight_node import candidate_node_tests
+
     calls = []
     monkeypatch.setattr(pr, "_execute_pytest_pass", lambda *args: calls.append(list(args[3])) or (0, "green", ""))
     monkeypatch.setattr(pr, "observed_worker_ids", lambda *_args: {"gw0", "gw1"})
-    monkeypatch.setattr(pr, "run_node_tests",
-                        lambda *_args: calls.append(["node"]) or {"returncode": 0, "error": None, "reap_error": ""})
+    # Green as the real lane reports it: with the files its argv named, which the gate matches to the workload.
+    monkeypatch.setattr(pr, "run_node_tests", lambda worktree, _temp, _timeout, _output, files: calls.append(
+        ["node"]) or {"returncode": 0, "error": None, "reap_error": "",
+                      "ran": candidate_node_tests(worktree) if files is None else list(files)})
     return calls
 
 
@@ -577,6 +573,33 @@ def test_each_bound_input_misses_while_launch_descriptors_and_containment_do_not
         assert (status, len(stubbed_lanes), len(_receipt_files(canonical))) == ("reused", ran, 1)
     else:
         assert (status, len(_receipt_files(canonical))) == ("published", 2) and len(stubbed_lanes) > ran
+
+
+@pytest.mark.parametrize("proved", ["the floor", "another file"])
+def test_a_green_node_lane_that_proved_other_web_tests_than_its_workload_names_mints_nothing(tmp_path, monkeypatch,
+                                                                                            stubbed_lanes, proved):
+    """#5253: an exit 0 stands only for the files the lane proved, and only when they are exactly the ones its
+    workload names: the six floor files in place of every web test, or as many files with one other, block the gate
+    before any Python pass, with no proof and no receipt."""
+    from ouroboros.test_selection import NODE_FLOOR_TESTS
+
+    receipts.capture_executing_source_baseline()
+    repo = _tiny_repo(tmp_path, web=True)
+    floor = sorted(NODE_FLOOR_TESTS)
+    for name in floor:  # untracked, so the candidate carries seven web tests and its full workload names them all
+        (repo / "web" / name).write_text("// a floor file\n", encoding="utf-8")
+    every = sorted([*floor, "tests/tiny.test.js"])
+    ran = floor if proved == "the floor" else [*every[:-1], "tests/zz_other.test.js"]
+    node = _fake_node(tmp_path / "node-bin")
+    monkeypatch.setattr("ouroboros.preflight_node.resolve_node", lambda: node)
+    monkeypatch.setattr(pr, "run_node_tests", lambda *_args: {"returncode": 0, "error": None, "reap_error": "",
+                                                               "ran": ran})
+    ctx = _ctx(repo, tmp_path / "canonical")
+    error = pr.run_hermetic_pytest(repo, ctx=ctx)
+    assert "PREFLIGHT_NODE_SCOPE" in error
+    assert f"proved {len(ran)} web test file(s), not exactly the {len(every)}" in error
+    assert (ctx._preflight_test_proof, ctx._preflight_tests_passed, stubbed_lanes) == (None, False, [])
+    assert _receipt_files(tmp_path / "canonical") == []
 
 
 @pytest.mark.parametrize("case", ["serial_escape", "focused_args", "no_root", "no_baseline"])

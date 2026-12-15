@@ -8,6 +8,7 @@ and image input.
 """
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -291,7 +292,7 @@ def test_benchmark_exports_scrub_the_key_without_granting_it(tmp_path):
     assert _is_secret_env_key("AIMLAPI_API_KEY"), "an inherited key is stripped from the isolated env, never kept"
 
 
-# docs/architecture/07-configuration.md: a reply's first usable standard amount prices it, a zero included; AI/ML
+# docs/architecture/07-configuration.md: a consistent standard bill prices the reply, a zero included; AI/ML
 # API's own ``meta.usage.usd_spent`` counts only where that amount is absent or malformed, in an error body and in an
 # interrupted stream too, whose finish and later frames make one statement. The upstream it names is a separate fact.
 # All frames below are synthetic.
@@ -301,32 +302,74 @@ def _priced_body(usage_cost, meta_usage):
     return body
 
 
-@pytest.mark.parametrize(("amounts", "meta_usage", "cost", "invalid"), [
-    ({"cost": "broken"}, {"usd_spent": 0.0000935}, 0.0000935, False),
-    ({"cost": 0}, None, 0.0, False),
-    ({"cost": 0}, {"usd_spent": 0}, 0.0, False),
-    ({"cost": 0.0000935}, {"usd_spent": 0.0000935}, 0.0000935, False),
-    ({"cost": 0, "total_cost": 0.001}, {"usd_spent": 0.0000935}, 0.0, False),
-    ({"cost": "broken"}, {"usd_spent": "n/a"}, None, True),
-    ({"is_byok": True, "cost": 0.0005}, {"usd_spent": 0}, None, True),
-    ({"is_byok": True, "cost": 0.0005}, {"usd_spent": 0.001}, 0.001, False),
-    ({"is_byok": True, "cost": 0.0005, "cost_details": {"upstream_inference_cost": 0.001}},
-     {"usd_spent": 0.002}, 0.0015, False),
-], ids=["malformed-standard", "standard-zero", "both-zero", "agree", "first-standard-wins", "both-malformed",
-        "below-byok-fee", "fallback-covers-byok-fee", "whole-byok-wins"])
-def test_a_standard_amount_and_the_meta_amount_settle_together(data_root, monkeypatch, amounts, meta_usage,
-                                                                cost, invalid):
-    body = _ordinary_body(meta_usage)
-    body["usage"].update(amounts)
-    target, _seen, send = _route_send(monkeypatch, lambda _request: httpx.Response(200, json=body), stream=False)
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
+@pytest.mark.parametrize(("amounts", "spent", "cost", "invalid", "disputed"), [
+    pytest.param({"cost": "broken"}, 0.0000935, 0.0000935, False, False, id="malformed-standard"),
+    pytest.param({"cost": 0.002, "cost_basis": "byok_gateway_plus_upstream"}, None, 0.002, False, False,
+                 id="wire-cannot-claim-wallet-basis"),
+    pytest.param({"cost": 0}, None, 0.0, False, False, id="standard-zero"),
+    pytest.param({"cost": 0}, 0, 0.0, False, False, id="both-zero"),
+    pytest.param({"cost": 0.0000935}, 0.0000935, 0.0000935, False, False, id="agree"),
+    pytest.param({"cost": 0}, 0.001, 0.0, False, False, id="undisputed-standard-before-meta"),
+    pytest.param({"cost": 0, "total_cost": "bad"}, 0, 0.0, False, False, id="corroborated-zero"),
+    pytest.param({"cost": 0, "total_cost": "bad"}, 0.001, None, True, False, id="uncorroborated-zero"),
+    pytest.param({"cost": 0, "total_cost": 0.001}, 0.0000935, None, True, True, id="contradicted-zero"),
+    pytest.param({"cost": 0.001, "total_cost": 0.005}, 0.001, None, True, True, id="contradicted-positive"),
+    pytest.param({"cost": "broken"}, "n/a", None, True, False, id="both-malformed"),
+    pytest.param({"is_byok": True, "cost": 0.0005}, 0.001, 0.001, False, False, id="fallback-covers-fee"),
+    pytest.param({"is_byok": True, "cost": 0, "cost_details": {"upstream_inference_cost": 0.001}},
+                 0.002, 0.001, False, False, id="zero-fee-whole-byok"),
+    pytest.param({"is_byok": True, "cost": 0.0005, "cost_details": {"upstream_inference_cost": 0.001}},
+                 0.002, 0.0015, False, False, id="whole-byok-wins"),
+    pytest.param({"is_byok": True, "cost": 0, "cost_details": {"upstream_inference_cost": 0.001}, "total_cost": 0.005},
+                 0.001, None, True, True, id="contradicted-byok"),
+])
+def test_a_standard_amount_and_the_meta_amount_settle_together(data_root, monkeypatch, stream, amounts, spent,
+                                                                cost, invalid, disputed):
+    meta = {"usd_spent": spent} if spent is not None else None
+
+    def respond(_request):
+        head, body = _stream_frames(meta) if stream else (None, _ordinary_body(meta))
+        body["usage"].update(amounts)
+        if stream:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=_sse(head, body, "[DONE]").encode())
+        return httpx.Response(200, json=body)
+
+    target, _seen, send = _route_send(monkeypatch, respond, stream=stream)
     received, row = _ledger_row(data_root, send)
     _msg, usage = LLMClient()._normalize_remote_response(
         llm_routing._reply_dict(received, target), target, skip_cost_fetch=True, wire_completion=received)
-    assert usage["cost"] == row["cost_usd"] == cost
-    assert usage["cost_final"] is bool(row["cost_final"]) is (cost is not None)
+    assert row["state"] == ("unresolved" if disputed else "settled")
+    assert usage["cost"] == (row.get("cost_usd") if disputed else row["cost_usd"]) == cost
+    assert usage["cost_final"] is bool(row.get("cost_final")) is (cost is not None)
     assert bool(usage.get("cost_invalid")) is bool(row.get("cost_invalid")) is invalid
-    basis = "byok_gateway_plus_upstream" if "cost_details" in amounts else None
+    basis = "byok_gateway_plus_upstream" if cost is not None and "cost_details" in amounts else None
     assert usage.get("cost_basis") == row.get("cost_basis") == basis
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["ordinary", "stream"])
+@pytest.mark.parametrize("meta_usage", [{"usd_spent": 0}, {"credits_used": 187}], ids=["below-byok-fee", "fee-only"])
+def test_a_partial_wallet_bill_keeps_the_attempt_open(data_root, monkeypatch, stream, meta_usage):
+    """A useful answer can arrive before a bill that covers even the gateway fee."""
+    def respond(_request):
+        head, body = _stream_frames(meta_usage) if stream else (None, _ordinary_body(meta_usage))
+        body["usage"].update(is_byok=True, cost=0.0005)
+        if stream:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  content=_sse(head, body, "[DONE]").encode())
+        return httpx.Response(200, json=body)
+
+    target, _seen, send = _route_send(monkeypatch, respond, stream=stream)
+    received, row = _ledger_row(data_root, send)
+    msg, usage = LLMClient()._normalize_remote_response(
+        llm_routing._reply_dict(received, target), target, skip_cost_fetch=True, wire_completion=received)
+    assert msg["content"] == "ready" and row["state"] == "unresolved"
+    assert usage["cost"] is row.get("cost_usd") is None
+    assert usage["cost_final"] is False and not row.get("cost_final")
+    for facts in (usage, row):
+        assert facts["cost_invalid"] and not facts.get("cost_estimated") and not facts.get("cost_basis")
+        assert facts["provider"] == "aimlapi" and facts["response_provider"] == "opentree"
 
 
 class _CutAfter(httpx.SyncByteStream):
@@ -473,16 +516,36 @@ def test_a_failure_after_the_whole_stream_keeps_its_amount_and_upstream(data_roo
     pytest.param(("text", "zero"), None, True, id="zero-after-text"),
     pytest.param(("paid", "text"), 0.0000935, True, id="paid-before-text"),
     pytest.param(("zero",), 0.0, False, id="zero-without-output"),
+    pytest.param(("zero", "prompt-only"), None, False, id="zero-before-prompt-counter"),
+    pytest.param(("prompt-only", "zero"), None, False, id="zero-after-prompt-counter"),
+    pytest.param(("zero", "total-only"), None, False, id="zero-before-total-counter"),
+    pytest.param(("zero", "cached-only"), None, False, id="zero-before-cached-counter"),
+    pytest.param(("zero", "reasoning-only"), None, False, id="zero-before-reasoning-counter"),
+    pytest.param(("zero", "nested-reasoning"), None, False, id="zero-before-nested-reasoning-counter"),
+    pytest.param(("zero", "provider-tools"), None, False, id="zero-before-provider-tool-counter"),
+    pytest.param(("zero", "audio"), None, False, id="zero-before-audio"),
+    pytest.param(("zero", "image"), None, False, id="zero-before-image"),
+    pytest.param(("zero", "modality"), None, False, id="zero-before-named-modality"),
+    pytest.param(("zero", "total-only", "paid"), 0.0000935, False, id="paid-after-total-counter"),
 ])
 def test_done_without_a_finish_does_not_price_observed_work_at_a_prior_zero(data_root, monkeypatch, frames, cost,
                                                                             work):
     """``[DONE]`` arrives but no choice ever finished, so the assembled body is rejected and no report was the bill.
-    A zero stated before then does not price the text the stream showed; a paid amount does, and a stream that
-    showed no output keeps its stated zero."""
+    A zero stated before work does not price observed text or counters; a paid amount does. Without work evidence,
+    the stream keeps its stated zero."""
     from ouroboros.llm_stream import RejectedProviderStream
 
     head, _last = _stream_frames(None)
     named = {"zero": {"choices": [], **_meta(0)}, "paid": {"choices": [], **_meta(0.0000935)}, "text": head}
+    named.update({name: {"choices": [], "usage": counters} for name, counters in (
+        ("prompt-only", {"prompt_tokens": 19}), ("total-only", {"total_tokens": 19}),
+        ("cached-only", {"cached_tokens": 4}), ("reasoning-only", {"reasoning_tokens": 4}),
+        ("nested-reasoning", {"completion_tokens_details": {"reasoning_tokens": 4}}),
+        ("provider-tools", {"server_tool_use": {"web_search_requests": 1}}),
+        ("audio", {"prompt_tokens_details": {"audio_tokens": 5}}),
+        ("image", {"responseTokensDetails": [{"modality": "IMAGE", "tokenCount": 2}]}),
+        ("modality", {"responseTokensDetails": [{"modality": "VIDEO"}]}),
+    )})
     content = _sse(*(named[name] for name in frames), "[DONE]").encode()
     error, row = _failed_row(data_root, monkeypatch, lambda _request: httpx.Response(
         200, headers={"content-type": "text/event-stream"}, content=content))
@@ -492,6 +555,56 @@ def test_done_without_a_finish_does_not_price_observed_work_at_a_prior_zero(data
     assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final")), bool(row.get("cost_invalid"))) == (
         "unresolved" if cost is None else "settled", cost, cost is not None, False)
     assert row.get("response_provider") == "opentree" and row["provider"] == "aimlapi"
+
+
+@pytest.mark.parametrize("order", ["zero-first", "zero-last", "one-frame"])
+@pytest.mark.parametrize("witness", [
+    {"metadata": {"total_tokens": 19}},
+    {"metadata": {"usage": {"total_tokens": 19}}},
+    {"openrouter_metadata": {"total_tokens": 19}},
+    {"openrouter_metadata": {"usage": {"total_tokens": 19}}},
+], ids=["metadata", "metadata-usage", "openrouter-metadata", "openrouter-metadata-usage"])
+def test_unfinished_zero_with_metadata_counts_is_disputed_in_any_order(data_root, monkeypatch, order, witness):
+    from ouroboros.llm_stream import RejectedProviderStream
+
+    # An actual usage object allows settlement without a price if no dispute is recorded.
+    zero = {"choices": [], "usage": {"prompt_tokens": 0}, **_meta(0)}
+    evidence = {"choices": [], **witness}
+    frames = {"zero-first": (zero, evidence), "zero-last": (evidence, zero), "one-frame": ({**zero, **evidence},)}[order]
+    error, row = _failed_row(data_root, monkeypatch, lambda _request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=_sse(*frames, "[DONE]").encode()))
+    assert type(error) is RejectedProviderStream
+    assert error.stream_usage == {"prompt_tokens": 0}
+    assert row["state"] == "unresolved" and row.get("cost_usd") is None and not row.get("cost_final")
+    assert row.get("provider_token_receipt") == {"prompt_tokens": 0}
+
+
+@pytest.mark.parametrize(("witness", "paid", "cost"), [
+    pytest.param({"usage": {"prompt_tokens": -1}}, False, None, id="negative-token-count"),
+    pytest.param({"metadata": {"usage": {"completion_tokens_details": {"reasoning_tokens": "bad"}}}},
+                 False, None, id="unreadable-nested-count"),
+    pytest.param({"openrouter_metadata": {"server_tool_use": {"web_search_requests": "bad"}}},
+                 False, None, id="unreadable-tool-count"),
+    pytest.param({"metadata": {"usage": {"server_tool_use": ["web_search"]}}},
+                 False, None, id="non-object-tool-usage"),
+    pytest.param({"openrouter_metadata": {"usage": {"total_tokens": 0, "server_tool_use": {"web_search_requests": 0}}}},
+                 False, 0.0, id="explicit-zero-counts"),
+    pytest.param({"usage": {"prompt_tokens": "0", "completion_tokens": 0.0}}, False, 0.0, id="valid-integral-zeros"),
+    pytest.param({"metadata": {"usage": {"total_tokens": 19}}}, True, 0.0000935, id="later-whole-bill"),
+])
+def test_unfinished_zero_preserves_invalid_work_but_not_at_the_expense_of_a_whole_bill(
+    data_root, monkeypatch, witness, paid, cost,
+):
+    from ouroboros.llm_stream import RejectedProviderStream
+
+    frames = [{"choices": [], **_meta(0)}, {"choices": [], **witness}]
+    if paid:
+        frames.append({"choices": [], **_meta(cost)})
+    error, row = _failed_row(data_root, monkeypatch, lambda _request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=_sse(*frames, "[DONE]").encode()))
+    assert type(error) is RejectedProviderStream
+    assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final"))) == (
+        "unresolved" if cost is None else "settled", cost, cost is not None)
 
 
 @pytest.mark.parametrize("ending", ["done", "eof", "socket-error"])
@@ -530,9 +643,10 @@ def test_an_unreadable_amount_before_any_finish_stays_a_fact_of_the_attempt(data
     (0.001, "n/a", 0.001, (0.0005, None), None),
     (0, "n/a", None, (0.0005, None), None),
     (0.002, "n/a", 0.0015, (0.0005, 0.001), None),
+    (0.002, "n/a", 0.001, (0.0, 0.001), None),  # zero gateway fee does not erase a whole earlier wallet bill
 ], ids=["unreadable-repeat", "unreadable-after-zero", "confirmed-standard-zero", "unconfirmed-standard-zero",
         "replaced-zero-beside-malformed-standard", "standard-zeros-beside-later-amount", "later-amount",
-        "zero-after-unreadable", "byok-fee-repeated", "below-byok-fee", "whole-standard-before-finish"])
+        "zero-after-unreadable", "byok-fee-repeated", "below-byok-fee", "whole-standard-before-finish", "zero-fee-whole-bill"])
 def test_a_later_meta_repeat_keeps_a_usable_amount_and_upstream(data_root, monkeypatch, ending, first, repeated, cost,
                                                                 wallet, standard):
     """A frame restating ``meta`` follows the finished one; then the stream ends with ``[DONE]``, by a clean close
@@ -572,13 +686,119 @@ def test_a_later_meta_repeat_keeps_a_usable_amount_and_upstream(data_root, monke
         assert usage["cost_final"] is (cost is not None)
         assert bool(usage.get("cost_invalid")) is (cost is None)
     assert (row["state"], row.get("cost_usd"), bool(row.get("cost_final")), bool(row.get("cost_invalid"))) == (
-        "unresolved" if cost is None and ending == "cut" else "settled", cost, cost is not None, cost is None)
+        "unresolved" if cost is None and (ending == "cut" or wallet is not None) else "settled",
+        cost, cost is not None, cost is None)
     assert row.get("cost_basis") == basis and not row.get("cost_estimated")
     assert row.get("response_provider") == "opentree"
 
 
 def _byok(provider_share):
     return {"usage": {"is_byok": True, "cost": 0.0005, "cost_details": {"upstream_inference_cost": provider_share}}}
+
+
+@pytest.mark.parametrize("ending", ["done", "closed", "close-failed", "cut"])
+@pytest.mark.parametrize(("case", "cost", "basis"), [
+    ("counter-growth", None, None),
+    ("metadata-counter-growth", None, None),
+    ("usage-growth-under-metadata", None, None),
+    ("unchanged-usage-and-metadata", 0.0, None),
+    ("nested-growth-under-direct-metadata", None, None),
+    ("openrouter-growth-after-metadata-disappears", None, None),
+    ("openrouter-repeat-after-metadata-disappears", 0.0, None),
+    ("late-text", None, None),
+    ("stale-corroboration", None, None),
+    ("zero-before-stop", None, None),
+    ("label-only-repeat", 0.0, None),
+    ("unchanged-nested-counter", 0.0, None),
+    ("unchanged-metadata-counter", 0.0, None),
+    ("restated-zero", 0.0, None),
+    ("paid-before-growth", 0.0001, None),
+    ("empty-usage-phase", 0.001, "byok_gateway_plus_upstream"),
+    ("zero-before-partial-wallet", None, None),
+    ("zero-before-complete-wallet", 0.001, "byok_gateway_plus_upstream"),
+    ("counters-without-price", None, None),
+])
+def test_price_evidence_does_not_move_between_frames(data_root, monkeypatch, ending, case, cost, basis):
+    head, stop = _stream_frames({"usd_spent": 0.0001 if case == "paid-before-growth" else 0})
+    late = {"choices": [], "usage": {"completion_tokens": 6}}
+    if case == "late-text":
+        late = {"choices": [{"index": 0, "delta": {"content": " more"}}]}
+    elif case == "stale-corroboration":
+        late["usage"].update(cost=0, total_cost="bad")
+    elif case == "label-only-repeat":
+        late = {"meta": {"provider": "opentree", "usage": {"credits_used": 187}}}
+    elif case == "unchanged-nested-counter":
+        repeated = {"completion_tokens_details": {"reasoning_tokens": 4}}
+        stop["usage"].update(repeated)
+        late = {"usage": repeated}
+    elif case in ("metadata-counter-growth", "unchanged-metadata-counter"):
+        stop["metadata"] = {"usage": {"completion_tokens_details": {"reasoning_tokens": 4}}}
+        later = 5 if case == "metadata-counter-growth" else 4
+        late = {"metadata": {"usage": {"completion_tokens_details": {"reasoning_tokens": later}}}}
+    elif case in ("usage-growth-under-metadata", "unchanged-usage-and-metadata"):
+        stop["metadata"] = {"usage": {"completion_tokens": 7}}
+        if case == "unchanged-usage-and-metadata":
+            late.update(usage=stop["usage"], metadata=stop["metadata"])
+    elif case == "nested-growth-under-direct-metadata":
+        stop["metadata"] = {"completion_tokens": 7, "usage": {"completion_tokens": 4}}
+        late = {"metadata": {"usage": {"completion_tokens": 5}}}
+    elif case in ("openrouter-growth-after-metadata-disappears", "openrouter-repeat-after-metadata-disappears"):
+        grows = case == "openrouter-growth-after-metadata-disappears"
+        stop["metadata"] = {"usage": {"completion_tokens": 7 if grows else 4}}
+        stop["openrouter_metadata"] = {"usage": {"completion_tokens": 5}}
+        late = {"openrouter_metadata": {"usage": {"completion_tokens": 6 if grows else 5}}}
+    elif case == "restated-zero":
+        late.update(_meta(0))
+
+    frames = (head, stop, late)
+    if case in ("zero-before-stop", "empty-usage-phase"):
+        head["usage"] = stop.pop("usage")
+        if case == "zero-before-stop":
+            head["meta"] = stop.pop("meta")
+            frames = (head, stop)
+        else:
+            head["usage"].update(is_byok=True, cost=0, cost_details={"upstream_inference_cost": 0.001})
+            stop.pop("meta")
+            frames = (head, _meta(0.002), stop)  # The finish carries no report at all.
+    elif case in ("zero-before-partial-wallet", "zero-before-complete-wallet", "counters-without-price"):
+        stop["meta"]["usage"] = {}
+        if case != "counters-without-price":
+            head.update(_meta(0))
+            stop["usage"].update(is_byok=True, cost=0)
+            if case == "zero-before-complete-wallet":
+                stop["usage"]["cost_details"] = {"upstream_inference_cost": 0.001}
+        frames = (head, stop)
+
+    content = _sse(*frames, *(["[DONE]"] if ending in ("done", "close-failed") else [])).encode()
+    broken = {"close-failed": _CloseFails, "cut": _CutAfter}.get(ending)
+    invalid = cost is None and case != "counters-without-price"
+
+    def respond(_request):
+        wire = {"stream": broken(content)} if broken else {"content": content}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, **wire)
+
+    if broken:
+        error, row = _failed_row(data_root, monkeypatch, respond)
+        assert isinstance(error, httpx.ReadError)
+        if case in ("empty-usage-phase", "zero-before-stop"):
+            assert error.stream_terminal_usage == []
+        if case == "counters-without-price":
+            # Only [DONE] made the unpriced counters complete before the read or close failed.
+            assert bool(getattr(error, "stream_usage", None)) is (ending == "close-failed")
+    else:
+        target, _seen, send = _route_send(monkeypatch, respond)
+        received, row = _ledger_row(data_root, send)
+        _msg, usage = LLMClient()._normalize_remote_response(
+            llm_routing._reply_dict(received, target), target, skip_cost_fetch=True, wire_completion=received)
+        assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid")), usage.get("cost_basis")) == (
+            cost, cost is not None, invalid, basis)
+    assert (row.get("cost_usd"), bool(row.get("cost_final")), bool(row.get("cost_invalid")), row.get("cost_basis")) == (
+        cost, cost is not None, invalid, basis)
+    if case == "zero-before-partial-wallet" or (case == "counters-without-price" and ending == "cut"):
+        assert row["state"] == "unresolved"
+    elif case in ("zero-before-complete-wallet", "counters-without-price"):
+        assert row["state"] == "settled"
+    assert row["response_provider"] == "opentree"
 
 
 @pytest.mark.parametrize(("early", "finish", "later", "cost"), [
@@ -742,7 +962,9 @@ def test_an_unreadable_amount_in_nested_error_meta_stays_a_fact_of_the_attempt(d
     ({"usd_spent": "n/a"}, {"usd_spent": 0}, 0.0, False),  # the error frame's own explicit zero is, even after work
     ({"usd_spent": 0.0000935}, {"usd_spent": "n/a"}, 0.0000935, False),  # an earlier usable amount is kept
     ({"credits_used": 187}, {"usd_spent": "n/a"}, None, True),
-], ids=["earlier-zero", "terminal-zero", "earlier-amount", "no-amount"])
+    ({"usd_spent": 0}, {"usd_spent": 0.001}, 0.001, False),
+    ({"usd_spent": 0.00005}, {"usd_spent": 0.001}, 0.001, False),
+], ids=["earlier-zero", "terminal-zero", "earlier-amount", "no-amount", "zero-to-paid", "later-larger-amount"])
 def test_an_error_frame_after_an_earlier_meta_report(data_root, monkeypatch, finished, prior, nested, cost, invalid):
     """Text, then a frame with AI/ML API's own meta, with or without the finish, then an error frame whose error object
     states another amount. An unreadable amount is a fact of an attempt that no reported price settled."""
@@ -757,6 +979,21 @@ def test_an_error_frame_after_an_earlier_meta_report(data_root, monkeypatch, fin
     assert (row.get("cost_usd"), bool(row.get("cost_final")), bool(row.get("cost_invalid"))) == (
         cost, cost is not None, invalid)
     assert row["response_provider"] == "nested-upstream"
+
+
+@pytest.mark.parametrize("total", [None, "bad"])
+def test_meta_zero_before_explicit_error_cannot_confirm_the_errors_bare_zero(data_root, monkeypatch, total):
+    from ouroboros.llm_stream import ProviderStreamError
+
+    head, stop = _stream_frames({"usd_spent": 0})
+    failed = {"error": {"message": "upstream failed", "usage": {"cost": 0, "total_cost": total}}}
+    if total is not None:
+        failed["error"].update(_meta("n/a"))
+    error, row = _failed_row(data_root, monkeypatch, lambda _request: httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=_sse(head, stop, failed).encode()))
+    assert isinstance(error, ProviderStreamError)
+    assert row.get("cost_usd") is None and not row.get("cost_final")
+    assert bool(row.get("cost_invalid")) is (total is not None)
 
 
 def test_an_error_frame_with_a_blank_upstream_keeps_the_one_the_stream_named(data_root, monkeypatch):
@@ -809,7 +1046,9 @@ def test_an_error_body_meta_amount_stands_in_for_a_malformed_standard_amount(dat
             "choices": [], "error": {"message": "upstream failed", "code": 502},
             "meta": {"provider": "opentree", "usage": {"usd_spent": spent}},
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": "bad"}}
-    assert response_reported_price(body, body["usage"], provider="aimlapi") == (float(spent), False, "")
+    assert response_reported_price(body, body["usage"], provider="aimlapi") == (float(spent), False, "", False)
+    too_small = {**body["usage"], "is_byok": True, "cost": 0.001}
+    assert response_reported_price({**body, "usage": too_small}, too_small, provider="aimlapi") == (None, True, "", True)
     _recording_client(monkeypatch, lambda _request: httpx.Response(200, json=body))
     target = resolve_target(_SONNET, {"AIMLAPI_API_KEY": _KEY})
     completions = LLMClient._new_remote_client(target).chat.completions
@@ -821,23 +1060,30 @@ def test_an_error_body_meta_amount_stands_in_for_a_malformed_standard_amount(dat
 def test_another_route_never_reads_an_aimlapi_meta_claim():
     """The same nested claim on another route is no amount, no invalid marker and no upstream."""
     from ouroboros._usage_response import (
-        priced_failure_usage,
         reply_upstream,
         response_reported_price,
         usage_from_failure,
     )
+    from ouroboros._usage_settlement import priced_failure_usage
     from ouroboros.llm_stream import ChatAccumulator
 
     body = _priced_body(None, {"usd_spent": 0.5})
     body["usage"].pop("cost")
-    assert response_reported_price(body, body["usage"], provider="deepseek") == (None, False, "")
-    assert response_reported_price(body, body["usage"], provider="aimlapi") == (0.5, False, "")
+    assert response_reported_price(body, body["usage"], provider="deepseek") == (None, False, "", False)
+    assert response_reported_price(body, body["usage"], provider="aimlapi") == (0.5, False, "", False)
     assert reply_upstream(body, "deepseek") is None and reply_upstream(body, "aimlapi") == "opentree"
     # A usable completion can carry a nonfatal error. Its sidecar is not a bill or the serving upstream.
     sidecar = dict(body)
     sidecar["error"] = {"message": "boom", "meta": sidecar.pop("meta")}
     assert response_reported_price(sidecar, sidecar["usage"], provider="aimlapi")[0] is None
     assert reply_upstream(sidecar, "aimlapi") is None
+    paid = {**sidecar, "usage": {**sidecar["usage"], "cost": 0.1}}
+    assert response_reported_price(paid, paid["usage"], provider="aimlapi") == (0.1, False, "", False)
+    assert response_reported_price(None, paid["usage"], provider="aimlapi") == (0.1, False, "", False)
+    assert response_reported_price(None, {}, SimpleNamespace(total_cost_usd=0.3), provider="aimlapi") == (
+        0.3, False, "", False)
+    unreadable = {**sidecar, "error": {"meta": {"usage": {"usd_spent": "bad"}}}}
+    assert response_reported_price(unreadable, unreadable["usage"], provider="aimlapi") == (None, False, "", False)
     failed = {**sidecar, "choices": []}
     assert response_reported_price(failed, failed["usage"], provider="deepseek")[0] is None
     assert response_reported_price(failed, failed["usage"], provider="aimlapi")[0] == 0.5

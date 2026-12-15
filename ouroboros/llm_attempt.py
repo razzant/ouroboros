@@ -226,16 +226,28 @@ def is_size_refusal(failure: Any, *, any_status: bool = False) -> bool:
     return size_refusal(answer, status, typed_values(failure, answer), str(failure)) is not None
 
 
-def body_error_facts(error: Dict[str, Any], transient: bool) -> Dict[str, Any]:
+def body_error_facts(error: Dict[str, Any], transient: bool, *, body: Optional[dict] = None,
+                     target: Optional[dict] = None) -> Dict[str, Any]:
     """An HTTP 200 body's error for the loop: a refusal under the status its integer ``error.code`` names.
 
     Size is recognised on the whole object and before the transient heuristic (``transient``), so a size refusal
     that says "try again" is no outage; ``message`` stays the bounded log projection of the quoted sentence and
     ``answer`` the record the loop stamps (``loop_transport.owner_provider_answer``). A refusal its own code and
-    wording explain (#3858) is no untyped client refusal either: the cited-number step takes no number it cites."""
+    wording explain (#3858) is no untyped client refusal either: the cited-number step takes no number it cites.
+    A full received body can carry both an access error and work. Its access class keeps an explicit primary hold,
+    but is not a pre-work refusal that can grant a wait or show a broken connection."""
     from ouroboros.context_budget import SIZE_REFUSAL_STATUSES
     from ouroboros.size_refusal import cited_size_refusal
+    from ouroboros.qwencloud import is_qwencloud_target
+    from ouroboros.route_health import API_KEY_AUTH, api_key_refusal_reason, provider_content_refusal
+    from ouroboros.transport_custody import returned_refusal_conflicts
+
     answer = provider_answer({"error": error})
+    if provider_content_refusal(answer, answer.status):
+        return {"code": answer.status, "kind": "content_filter"}
+    unproven_access = (api_key_refusal_reason(answer.status, answer.own_codes(), provider=str((target or {}).get("provider") or ""),
+                                             qwencloud=is_qwencloud_target(target), answer=answer)
+                       if answer.walk_complete and returned_refusal_conflicts(last_physical_attempt_capture(), body, answer.status) else "")
     size = size_refusal(answer, answer.status)
     transient = transient and not size
     cited_param = cited_size_refusal(answer)
@@ -254,6 +266,8 @@ def body_error_facts(error: Dict[str, Any], transient: bool) -> Dict[str, Any]:
         code = "invalid_parameter"
     sentence = facts.get("sentence", "")
     return {"code": error.get("code"), "type": error.get("type"), "message": sentence[:300],
+            **({"unproven_access_kind": "auth_error" if unproven_access == API_KEY_AUTH else "quota_exhausted"}
+               if unproven_access else {}),
             **({"request_parameter_code": code} if code else {}),
             **({"refused_output_limit": output_limit_evidence(field, last_physical_attempt_capture())} if field else {}),
             # A cut sentence says so: the owner's quote must not read this prefix as whole.
@@ -497,7 +511,11 @@ def reasoning_strip_retry_allowed(exc: BaseException) -> bool:
         return False
     if is_size_refusal(exc) or _is_provider_policy_refusal(exc):  # the loop's size recovery owns it
         return False
-    return _is_http_status(exc, 400)
+    if not _is_http_status(exc, 400):
+        return False
+    from ouroboros.failure_classification import raised_refusal_conflicts
+
+    return not raised_refusal_conflicts(exc, 400)
 
 
 def effort_request_facts(target: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -737,6 +755,7 @@ def _attempt_request(
         provider=provider,
         connection=attempt_conn,
         connection_revision=conn_rev,
+        connection_profile=str(target.get("profile") or ""),
         prompt_tokens_estimate=max(0, prompt_chars // 4),
         max_completion_tokens=reply_cap,
         source=str(request_source or ""),

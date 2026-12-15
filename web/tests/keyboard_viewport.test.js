@@ -228,6 +228,32 @@ test('a post-blur scroll ends the watch at a settled height and keeps a keyboard
     }
 });
 
+test('a paired keyboard close survives a scroll during a pause and stops reading after restoration', () => {
+    for (const pause of [424, 508, 620, 844]) {
+        const w = world();
+        try {
+            const release = bindKeyboardViewport();
+            w.focus(true);
+            w.win.innerHeight = w.vv.height = 508;
+            w.run(300);
+            assert.equal(read(w).open, true);
+            w.focus(false);
+            w.win.innerHeight = w.vv.height = pause;
+            w.vv.emit('resize');
+            w.run(500);
+            w.doc.emit('scroll');
+            w.frame();
+            assert.equal(read(w).vvh, pause);
+            assert.equal(postBlurReads(w.doc), pause === 844 ? 0 : 3, `scroll at ${pause}`);
+            w.win.innerHeight = w.vv.height = 844;  // no event for the last part of the restore
+            w.doc.emit('touchstart');
+            assert.equal(read(w).vvh, 844);
+            assert.equal(postBlurReads(w.doc), 0);
+            release.dispose();
+        } finally { w.restore(); }
+    }
+});
+
 test('document scroll resets to 0 on stack viewport events while leaving pinch zoom untouched', () => {
     const w = world();
     try {

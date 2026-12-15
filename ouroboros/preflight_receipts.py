@@ -239,14 +239,20 @@ _SCOPE_TYPES = {"base": str, "policy": str, "changed": list, "extra_tests": list
                 "test_reason": str}
 
 
-def _record_problem(document: Any, identity: dict, node_ran: bool) -> str:
+def _node_facts(node_tests) -> dict:
+    """What a selected record states of its Node lane: how many web test files ran and which (a digest, no list)."""
+    return {"count": len(node_tests), "digest": _digest(sorted(node_tests))}
+
+
+def _record_problem(document: Any, identity: dict, node_tests) -> str:
     """Why a receipt record cannot stand for this identity's complete run, or ``""``.
 
     Proportional coherence, not a forgery defence (the file is unsigned): the lanes must
-    be the ones THIS identity's recipe requires — the node lane exactly when the candidate
-    carries web tests, a non-empty parallel lane on two observed workers (or the one the
-    budget admitted), the serial lane — and the record must keep its run's provenance.
-    A selected record also keeps its whole selection scope, and only a selected one does.
+    be the ones THIS identity's recipe requires — the node lane exactly when it requires web
+    tests (``node_tests``, web-relative), a non-empty parallel lane on two observed workers
+    (or the one the budget admitted), the serial lane — and the record must keep its run's
+    provenance. A selected record also keeps its whole selection scope, and only a selected
+    one does; it names the web tests it ran, since its Node lane may be a floor of them.
     """
     if not isinstance(document, dict):
         return "not a JSON object"
@@ -263,8 +269,10 @@ def _record_problem(document: Any, identity: dict, node_ran: bool) -> str:
             type(scope[key]) is kind for key, kind in _SCOPE_TYPES.items()) and not scope["full_tests"]):
         return "the selection scope is incomplete"
     lanes, seconds = document.get("lanes"), document.get("pass_seconds")
-    if not isinstance(lanes, dict) or lanes.get("node") != ("passed" if node_ran else "absent"):
+    if not isinstance(lanes, dict) or lanes.get("node") != ("passed" if node_tests else "absent"):
         return "the node lane does not match the recipe this candidate requires"
+    if schema == SELECTED_SCHEMA and node_tests and lanes.get("node_tests") != _node_facts(node_tests):
+        return "the node lane did not run the web tests this selection requires"
     # The live proof's rule: two observed workers, or the one the memory budget admitted.
     workers, admitted = lanes.get("parallel_workers"), lanes.get("admitted_workers", 2)
     if (type(workers) is not int or type(admitted) is not int or admitted < 1
@@ -289,8 +297,8 @@ class GateReceipt:
     ``empty_lanes`` the lanes that run observed collecting no test.
     """
 
-    def __init__(self, path: Optional[pathlib.Path], identity: dict, reason: str = "", node_ran: bool = False) -> None:
-        self.path, self.identity, self.reason, self.node_ran = path, identity, reason, node_ran
+    def __init__(self, path: Optional[pathlib.Path], identity: dict, reason: str = "", node_tests=()) -> None:
+        self.path, self.identity, self.reason, self.node_tests = path, identity, reason, tuple(node_tests)
         self.status = "declined" if path is None else "unchecked"
         self.origin: dict = {}
         self.counts: dict = {}  # a selected record's selection size, disclosure only
@@ -327,7 +335,7 @@ class GateReceipt:
         if selected:  # a full identity keeps exactly its historical keys, so old receipts still match
             identity.update(schema=SELECTED_SCHEMA, tier="selected", scope=subject.selection.scope())
         receipt = cls(root / "state" / RECEIPTS_DIR / f"{_digest(identity)}.json", identity,
-                      node_ran=bool(subject.workload[4]))
+                      node_tests=subject.workload[4][1] if subject.workload[4] else ())
         if selected:
             record = subject.selection.record()
             receipt.counts = {key: record[key] for key in ("rule", "file_count", "omitted_files")}
@@ -350,7 +358,7 @@ class GateReceipt:
             self.status, self.reason = "unreadable", type(exc).__name__
             log.warning("Preflight receipt %s is unreadable; running the gate", self.path, exc_info=True)
             return False
-        problem = _record_problem(document, self.identity, self.node_ran)
+        problem = _record_problem(document, self.identity, self.node_tests)
         if problem:
             self.status, self.reason = "invalid", problem
             log.warning("Preflight receipt %s is not usable (%s); running the gate", self.path, problem)
@@ -362,10 +370,11 @@ class GateReceipt:
         return True
 
     def publish(self, ctx: Any, temp_root: pathlib.Path, worktree: pathlib.Path, agent_python: str,
-                empty_passes: list, phase: str, timings: list) -> None:
+                empty_passes: list, phase: str, timings: list, node_tests) -> None:
         """Write the receipt after a complete green run whose identity held throughout.
 
-        Called only once every lane is green and containment proven. A source or
+        Called only once every lane is green and containment proven, its Node lane's
+        proved files (``node_tests``) matched to the identity's. A source or
         installation that moved during the run, an empty parallel lane or fewer
         observed workers than the gate requires (two, or the one admitted) decline; a
         write failure is logged. Neither changes the verdict the runner returns.
@@ -390,10 +399,13 @@ class GateReceipt:
                 self.status, self.reason = "declined", reason
                 return
             self.evidence = getattr(ctx, "_preflight_test_evidence", None)
+            # A full record keeps its historical lanes: its Node lane is every web test by construction.
+            selected = self.identity["schema"] == SELECTED_SCHEMA
+            ran = {"node_tests": _node_facts(node_tests)} if selected and node_tests else {}
             atomic_write_json(self.path, {
                 "schema": self.identity["schema"], "identity": self.identity, "result": "passed",
                 "authenticity": "unsigned",
-                "lanes": {"node": "passed" if self.node_ran else "absent", "parallel_workers": workers,
+                "lanes": {"node": "passed" if node_tests else "absent", **ran, "parallel_workers": workers,
                           "admitted_workers": admitted, "serial": "empty" if "serial" in empty_passes else "passed"},
                 "pass_seconds": dict(timings), "phase": phase,
                 "task_id": str(getattr(ctx, "task_id", "") or ""), "created_at": utc_now_iso(),
@@ -454,13 +466,17 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] =
     else its own: a completed run may have minted no proof of the tested subject.
     ``lanes`` are the lanes the proof's run observed running tests, ``empty_lanes``
     those it observed collecting none; an undisclosed outcome names no lane, since
-    the recipe says which lanes were started, not which ran a test. A ``not_run``
+    the recipe says which lanes were started, not which ran a test. The scope is the
+    proof's own: its selection's Python modules and, in ``node_lane``, how many web test
+    files its workload names, the selection's floor or every one (``none``: no web test, no
+    Node lane), whichever evidence stands for the run. A ``not_run``
     keeps the run it is about in ``observed``: the latest run of this process when it
     minted no green proof, or the green run whose proof covers other bytes; then, when
     the commit gate hands its ``staged`` fingerprint, this work's own ``scripts/safe_test.py``
     runs related to the HEAD and tree it binds (``_host_runs``); an unbound one relates none.
     """
     from ouroboros.commit_admission import PreflightTestProof, preflight_test_proof_matches
+    from ouroboros.preflight_inventory import scope_record
 
     binding = staged.get("binding") if isinstance(staged, dict) else None
     staged = ((str(binding["parents"][0]), str(binding["tree_sha"]))
@@ -488,12 +504,17 @@ def execution_exhibit(ctx: Any, *, otherwise: str = "", staged: Optional[dict] =
     receipt = dict(event.get("receipt") or {})
     evidence = ("receipt" if receipt.get("status") == "reused" else "process_proof"
                 if event.get("action") == "reused" else "executed" if event else "undisclosed")
-    recipe = (["node"] if proof.workload[4] else []) + [str(spec[0]) for spec in proof.workload[0]]
+    node = proof.workload[4]
+    recipe = (["node"] if node else []) + [str(spec[0]) for spec in proof.workload[0]]
     empty = event.get("empty_lanes")
     empty = [lane for lane in recipe if lane in empty] if isinstance(empty, list) else None
+    # The scope is the proof's own (its selection; the web test files its workload names), whatever the disclosure says.
+    scope = {**scope_record(proof), **{key: event[key] for key in ("inventory",) if key in event}}
     return {"status": "passed", "authenticity": "unsigned", "evidence": evidence, "tier": proof.tier,
-            **{key: event[key] for key in ("base", "policy", "rule", "files", "reasons", "extra_tests",
-                                           "full_tests", "test_reason", "expected_files", "omitted_files", "inventory") if key in event},
+            **{key: scope[key] for key in ("base", "policy", "rule", "files", "reasons", "extra_tests",
+                                           "full_tests", "test_reason", "expected_files", "omitted_files", "inventory") if key in scope},
+            "node_lane": {"web_test_files": len(node[1]), "scope": "every" if getattr(proof.selection, "node_tests", None)
+                          is None else "floor"} if node else {"web_test_files": 0, "scope": "none"},
             "lanes": [lane for lane in recipe if lane not in empty] if empty is not None else [],
             **({"empty_lanes": empty} if empty else {}),
             "tested": {"head": proof.head, "tree": proof.tree, "index_tree": proof.index_tree},
@@ -1057,7 +1078,9 @@ def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     status and reason, the runs observed (a gap or a preparation finding is no run), each with its source,
     relation, outcome and exit, the counted ones as their counts; a count a record does not hold as a number, or
     observations that are not a list, make ``observed_runs`` ``"unknown"``; ``gaps``, only when there is one, are
-    the tasks' evidence the seats were told could not be listed. ``tests_this_call`` (``observe_commit_tests``'s
+    the tasks' evidence the seats were told could not be listed. A passed gate's ``tier`` and ``node_lane`` (its
+    scope and web test file count) are the frozen ones, ``"unrecorded"`` where an exhibit frozen before them kept
+    none (never ``none`` or every file). ``tests_this_call`` (``observe_commit_tests``'s
     values, or ``"not run in this call"`` for a collected wave) says what this call's tests did, which on a
     replayed or collected wave is not what produced the exhibit."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
@@ -1067,7 +1090,13 @@ def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     runs = [entry for entry in entries if entry.get("outcome") != "unreadable"]
     gaps = [entry for entry in entries if entry.get("outcome") == "unreadable"]
     counts = [entry.get("runs") if entry.get("outcome") == "counted" else 1 for entry in runs]
-    summary = {"status": exhibit.get("status") or "unobserved", **({"gaps": gaps} if gaps else {}),
+    node = exhibit.get("node_lane") if isinstance(exhibit.get("node_lane"), dict) else {}
+    lane = ({"scope": node["scope"], "web_test_files": node["web_test_files"]}
+            if node.get("scope") in ("floor", "every", "none") and type(node.get("web_test_files")) is int
+            else "unrecorded")
+    passed = exhibit.get("status") == "passed"
+    covered = {"tier": str(exhibit.get("tier") or "unrecorded"), "node_lane": lane} if passed else {}
+    summary = {"status": exhibit.get("status") or "unobserved", **covered, **({"gaps": gaps} if gaps else {}),
                "observed_runs": sum(counts) if isinstance(observed, list) and all(
                    type(count) is int for count in counts) else "unknown",
                "observed": [{key: entry[key] for key in ("source", "relation", "outcome", "exit", "supervisor_status",
@@ -1157,10 +1186,21 @@ def execution_section(exhibit: Any, *, compact: bool = False) -> str:
             observed_lanes += f"; lanes {', '.join(empty)} collected no tests, so no test ran there"
         scope = ""
         if exhibit.get("tier") == "selected" and isinstance(exhibit.get("files"), list):
-            scope = (f" over {len(exhibit['files'])} selected test modules ({exhibit.get('omitted_files', 0)} "
+            scope = (f" over {len(exhibit['files'])} selected Python test modules ({exhibit.get('omitted_files', 0)} "
                      f"not run; {exhibit.get('rule', 'floor, direct importers and widening')})")
+        node = exhibit.get("node_lane") if isinstance(exhibit.get("node_lane"), dict) else {}
+        count = node.get("web_test_files") if type(node.get("web_test_files")) is int else None
+        # An exhibit frozen before it kept the Node scope says nothing of it, which is no "none". A floor may hold every
+        # file a small candidate has, so it claims no remainder.
+        node = {"floor": f"Its Node lane covered the selection's floor: {count} web test files.",
+                "every": f"Its Node lane covered every web test file the candidate holds ({count}).",
+                "none": "It had no Node lane: the candidate holds no web test files."}.get(
+            node.get("scope") if count is not None else None, "Which web test files its Node lane covered is not recorded.")
+        tier = exhibit.get("tier")
+        gate = (f"The {tier} hermetic test gate passed" if tier
+                else "The hermetic test gate passed (tier not recorded)")
         text = ("## Preflight test execution (host fact)\n"
-                f"The {exhibit.get('tier', 'full')} hermetic test gate passed{scope}{observed_lanes}.\n"
+                f"{gate}{scope}{observed_lanes}.\n{node}\n"
                 f"Tested checkout: HEAD {tested.get('head')}, tree {tested.get('tree')}, index "
                 f"{tested.get('index_tree')}. Evidence: {how}.\n"
                 "Unsigned host fact, not a verdict: decide yourself which further checks this change needs.")
@@ -1191,7 +1231,7 @@ def execution_section(exhibit: Any, *, compact: bool = False) -> str:
 
 def execution_material() -> list:
     """Review-contract material (``commit_gate.commit_review_contract_fingerprint``): the seat-visible test
-    exhibit over fixed placeholder records in these branches (each evidence kind, lane and tier wording, NOT_RUN with
+    exhibit over fixed placeholder records in these branches (each evidence kind, lane, tier and Node scope wording, NOT_RUN with
     and without observations, each observation kind and outcome, each reading coverage and failure source, masked
     and unmasked diagnosis), in its full and its compact form. The recorded facts are data."""
     tested = {"head": "⟨head⟩", "tree": "⟨tree⟩", "index_tree": "⟨index⟩"}
@@ -1224,8 +1264,10 @@ def execution_material() -> list:
                "receipt_origin": {"⟨key⟩": "⟨value⟩"}, "lanes": lanes, "empty_lanes": ["⟨lane⟩"], "tier": "selected",
                "files": ["⟨file⟩"], "omitted_files": 1, "rule": "⟨rule⟩"}
               for evidence in ("executed", "process_proof", "receipt", "⟨other⟩") for lanes in ([], ["⟨lane⟩"])]
+    passed += [{"status": "passed", "evidence": "executed", "tested": tested, "lanes": ["⟨lane⟩"], "tier": "⟨tier⟩",
+                "node_lane": {"web_test_files": 1, "scope": scope}} for scope in ("floor", "every", "none")]
     return [execution_section(exhibit, compact=compact) for exhibit in (
-        *passed, {"status": "not_run", "reason": "⟨reason⟩"}, {"status": "not_run"},
+        *passed, {"status": "passed", "tested": tested}, {"status": "not_run", "reason": "⟨reason⟩"}, {"status": "not_run"},
         {"status": "not_run", "observed": observed}, {"status": "⟨other⟩", "observed": observed},
         {"status": "not_run", "observed": observed[-4:-2]}, {"status": "not_run", "observed": observed[-2:]},
         *({"status": "⟨other⟩", "author_request": {"skip_tests": skip, "extra_tests": tests, "test_reason": reason,

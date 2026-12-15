@@ -712,18 +712,25 @@ def judge_room_choice(project: Dict[str, Any], choice: Mapping[str, Any]) -> Non
 
 
 def judge_work_switch(role: str, model: str, use_local: bool, *, root: Any, task_id: str, category: str = "",
-                      own: bool = True, task: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, str]]:
+                      own: bool = True, task: Optional[Mapping[str, Any]] = None,
+                      accepted_recipient: Optional[Mapping[str, Any]] = None) -> Optional[Dict[str, str]]:
     """Before this work alone moves ``role`` to ``model`` (a wait card's switch, the work card's model): the
     recipient the owner's answer consented to, with its ``purpose`` (``safety`` for this work's checks, ``work`` for
     the rest of its calls), which the act then carries; ``None`` when nothing new goes there. This work's own
     consents count (``own``) as its next send reads them; the work card's writer keeps what spoke for that very recipient
-    (``kept_consents``). ``own=False`` counts the room's and settings' alone."""
+    (``kept_consents``). ``own=False`` counts the room's and settings' alone. An exact replay can carry its own
+    previously confirmed recipient, but only while it still names the active recipient and the same purpose."""
     engine = _remote_engine(model, use_local)
     known = engines(settings := _saved_settings()) if engine else {}
     found = _reaches(known, model, use_local) if engine else None
     if engine and found is None:
         raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _unavailable(engine))
     purpose = send_purpose(role, in_check=False)
+    consent_purpose = "safety" if purpose == "safety" else "work"
+    if accepted_recipient is not None:
+        if same(complete(accepted_recipient), found) and accepted_recipient.get("purpose") == consent_purpose:
+            return dict(accepted_recipient)
+        raise RecipientsUnconfirmed({"needed": True, "recipients": [], "fingerprint": ""}, _CHANGED)
     meta = task.get("metadata") if isinstance(task, Mapping) and isinstance(task.get("metadata"), Mapping) else {}
     rtid = str((task.get("root_task_id") if isinstance(task, Mapping) else "") or meta.get("root_task_id") or task_id)
     stands = found is None or (bool(purpose) and _consented(found, purpose, settings, known, root, task_id, category,
@@ -733,7 +740,7 @@ def judge_work_switch(role: str, model: str, use_local: bool, *, root: Any, task
                                 "recipient": found}]
     view = _shown(known, sends)
     view["fingerprint"] = _fingerprint(view) if sends else ""
-    return {**found, "purpose": "safety" if scope == "work_safety" else "work"} if _answered(view) else None
+    return {**found, "purpose": consent_purpose} if _answered(view) else None
 
 
 # --- sending -------------------------------------------------------------------------------------------------------

@@ -90,6 +90,11 @@ from ouroboros.utils import utc_now_iso
 from ouroboros.owner_mailbox import _mailbox_path, _MAILBOX_DIR as _OWNER_MAILBOX_DIR
 from ouroboros.question_answers import mail_store_key, mail_stores, settle_quiz_mailbox_receipts
 from ouroboros.store import StoreBusy, StoreError, WalIndexRefused, prepare_store_move, store_path
+from ouroboros.confined_files import lexical_relative, physical_path
+from ouroboros.workspace_capture_result import (
+    capture_reservations, copied_replica_addresses, current_capture_matches, history_matches_bytes, rebuild_artifact_bundle,
+    relocated_capture_rows, restored_store_spellings,
+)
 
 log = logging.getLogger(__name__)
 
@@ -259,8 +264,6 @@ def recorded_execution_drive(row: Dict[str, Any], drive: pathlib.Path, spellings
     A writable task scratch directory is not evidence that it hosts a task store.
     Callers must supply the canonical row, never a row read from that directory.
     """
-    from ouroboros.confined_files import physical_path
-
     target = physical_path(spellings, drive)
     return any(physical_path(spellings, recorded) == target for recorded in child_drive_candidates(row))
 
@@ -275,18 +278,17 @@ def child_layout_owner(parts: tuple[str, ...]) -> str:
 
 
 def own_child_drives(canonical_root: Any, task_id: str, *, store_row: Optional[Dict[str, Any]] = None,
-                     strict: bool = False) -> List[pathlib.Path]:
-    """TASK's physical child layouts, never created; no row widens the layouts.
+                     strict: bool = False, spellings=()) -> List[pathlib.Path]:
+    """Discover the task's existing child drives; never create or widen those layouts.
 
-    ``store_row`` (the HTTP artifact view) keeps only layouts its canonical row
-    records, before any directory IO: there, scratch existence does not authorize
-    a SQLite read. Other callers keep discovering the layouts that exist. ``strict``
-    is for a reader whose only source these layouts are: a layout that could not be opened
-    raises, unknown and never absent, unless its path is missing or is no directory itself.
+    For the HTTP artifact view, filter by the canonical ``store_row`` before opening
+    directories: scratch existence alone does not authorize a SQLite read.
+    Without ``store_row``, discover existing layouts. In strict mode, failure to
+    open a real directory raises rather than treating it as absent.
     """
     from ouroboros.confined_files import confined_directory, real_directory, root_spellings
 
-    spellings = root_spellings(canonical_root)
+    spellings = spellings or (root_spellings(canonical_root) if store_row is None else restored_store_spellings(canonical_root))
     canonical, tid = spellings[0], validate_task_id(task_id)
     drives = (canonical / HEADLESS_TASKS_DIR / tid / "data", canonical / TASK_DRIVES_DIR / tid)
 
@@ -694,21 +696,18 @@ def _conflicting(first: Dict[str, Any], second: Dict[str, Any]) -> bool:
 
 def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[str, Any]],
                         child_rows: Optional[Dict[pathlib.Path, List[Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
-    """The artifact rows a read shows: ``recorded`` canonical rows, own child stores'
-    recorded rows, every own store's registrations (a registration whose file is gone still
-    shows its identity) and unmeasured listings (size from stat, ``measured: False``). One
-    relpath is one row. Its IDENTITY is the highest-ranked claim wherever it was recorded
-    (immutable capture > measured record > listing); two claims that name different bytes
-    are a refusal (``status: failed``, the conflict in ``errors``), never a downgrade to the
-    weaker one. Its LOCATION is the canonical store's copy when one is listed there, else
-    the child's. A helper's returned file is the canonical store's alone: a child's file of
-    its name is another, shown once home beside it. Pure: nothing is hashed, copied or registered."""
+    """Project canonical and own-child records, registrations (even without files), and unmeasured stat listings.
+    Per relpath, identity ranks immutable capture > measured record > listing; conflicts yield ``status: failed``.
+    Canonical returns and history exclude child namesakes; canonical history takes identity precedence.
+    Prefer the canonical listed location, then a child listing, else the identity's recorded path.
+    No hashing, copying or registration.
+    """
     from ouroboros.artifacts import collect_task_artifact_records, merge_artifact_records
-    from ouroboros.confined_files import confined_directory, lexical_relative, read_confined_json, root_spellings
+    from ouroboros.confined_files import confined_directory, read_confined_json
     from ouroboros.delegate_folder_results import RESULT_KIND
 
     stores = task_artifact_stores(canonical_root, task_id)
-    spellings = root_spellings(canonical_root)  # rows record the configured spelling
+    spellings = restored_store_spellings(canonical_root)
     anchor = spellings[0]
     claims: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}  # rel -> [(store index, row)], in reading order
     free: List[Dict[str, Any]] = []
@@ -724,9 +723,12 @@ def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[s
         try:  # read as the walk reads: no SQLite lock drops, and a WAL index is refused unread
             with confined_directory(anchor, (*stores[index].relative_to(anchor).parts, *rel.split("/")[:-1])) as held:
                 held.open_for_read(rel.rsplit("/", 1)[-1])[0].close()
-        except OSError as exc:  # a recorded index, immutable or not, is shared memory no read may serve or verify
-            if isinstance(exc, WalIndexRefused) or exc.errno in {errno.ELOOP, errno.EMLINK, errno.ENOTDIR}:
-                return  # A linked placement is not an own-store row; a missing identity stays visible.
+        except OSError as exc:  # neither a linked placement nor an index can serve bytes
+            if index == 0 and row.get("kind") == "workspace_capture_history":
+                if row.get("status") in (None, "ready"):
+                    row["status"] = "missing" if isinstance(exc, FileNotFoundError) else "unavailable"
+            elif isinstance(exc, WalIndexRefused) or exc.errno in {errno.ELOOP, errno.EMLINK, errno.ENOTDIR}:
+                return
         claims.setdefault(rel, []).append((index, row))
 
     for row in recorded:
@@ -748,9 +750,10 @@ def store_artifact_view(canonical_root: Any, task_id: str, recorded: List[Dict[s
 
     rows: List[Dict[str, Any]] = []
     for rel, placed in claims.items():
-        if any(index == 0 and row.get("kind") == RESULT_KIND for index, row in placed):
+        if any(index == 0 and row.get("kind") in {RESULT_KIND, "workspace_capture_history"} for index, row in placed):
             placed = [(index, row) for index, row in placed if index == 0]
-        identity = max((row for _index, row in placed), key=_identity_rank)
+        identity = max(placed, key=lambda item: (item[0] == 0 and item[1].get("kind") == "workspace_capture_history",
+                                                _identity_rank(item[1])))[1]
         listed = [(index, row) for index, row in placed if row.get("measured") is False]
         location = min(listed, default=(0, identity), key=lambda item: item[0])[1]
         row = {**identity, "path": location["path"], "name": identity.get("name") or location.get("name")}
@@ -843,17 +846,16 @@ def _collision(dest: pathlib.Path, digest: str) -> pathlib.Path:
     return dest.with_name(f"{stem}.{digest[:8]}.{suffix}" if dot and stem else f"{dest.name}.{digest[:8]}")
 
 
-def _obligations(source: pathlib.Path, current: Dict[str, Any], child: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Every recorded deliverable inside the child store SOURCE, by relpath, derived from the
-    canonical row, the child's result and the store's registrations BEFORE the store is
-    looked at; the highest-ranked identity wins, two immutable captures that disagree are a
-    conflict."""
+def _obligations(source: pathlib.Path, current: Dict[str, Any], child: Dict[str, Any], spellings) -> Dict[str, Dict[str, Any]]:
+    """Derive child-store obligations by relpath from registrations and both result rows, not the file listing.
+    Keep the highest-ranked claim; refuse conflicting identities if either is immutable.
+    """
     recorded: Dict[str, Dict[str, Any]] = {}
     registrations = [{**row, "path": str(source / name)} for name, row in _registrations(source).items()] \
         if source.is_dir() else []
     rows = [*registrations, *(child.get("artifacts") or []), *(current.get("artifacts") or [])]
     for row in rows:
-        rel = store_relpath(source, row.get("path")) if isinstance(row, dict) else ""
+        rel = lexical_relative(source, row.get("path"), spellings) if isinstance(row, dict) else ""
         if not rel:
             continue
         if rel.rsplit("/", 1)[-1] in _STORE_BOOKKEEPING:
@@ -889,84 +891,97 @@ def _listed(source: pathlib.Path) -> Dict[str, pathlib.Path]:
 
 
 def _child_store_plan(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, current: Dict[str, Any],
-                      child: Dict[str, Any], staging: pathlib.Path) -> List[Dict[str, Any]]:
+                      child: Dict[str, Any], staging: pathlib.Path, *, spellings=()) -> List[Dict[str, Any]]:
     """Stage uncustodied obligations as ``{rel, row?, staged?, dest_identity}``; no served writes.
     ``row`` is None for unrecorded files. Missing, unreadable or mismatched bytes retain the drive."""
     from ouroboros.artifacts import copy_artifact_file, stream_artifact_file
     from ouroboros.payload_release_state import task_release_state
-
     source, target = drive / _ARTIFACTS_DIR / task_id, canonical / _ARTIFACTS_DIR / task_id
     listed = _listed(source)
-    recorded = _obligations(source, current, child)
+    spellings = spellings or restored_store_spellings(canonical)
+    recorded = _obligations(source, current, child, spellings)
     if target.resolve(strict=False) != target:
         raise _Retained("canonical_store_unsafe")
     releases = task_release_state(current, target)
-    released, pending = releases.released, releases.pending
+    earlier = capture_reservations(target, current, spellings)
+    replica_addresses = copied_replica_addresses(source, target, current, child, spellings)
     plan: List[Dict[str, Any]] = []
+
+    def keep_copy(rel, row, observed):
+        address, history = earlier(rel)
+        if history is not None and not history_matches_bytes(history, observed):
+            return False
+        # Exact history already has its row; only recheck the destination under custody.
+        plan.append({"rel": address or rel, "row": {**row, **observed} if row is not None and history is None else None,
+                     "dest_identity": _identity(target / (address or rel))})
+        return True
+
     for rel in sorted(set(recorded) | set(listed)):
-        row = recorded.get(rel)
-        dest = target.joinpath(*rel.split("/"))
-        if dest.parent.resolve(strict=False) != target.joinpath(*rel.split("/")[:-1]) or dest.is_symlink():
+        row, address = recorded.get(rel), replica_addresses.get(rel, rel)
+        dest = target / address
+        reserved, prior = earlier(address)
+        collision_base = target / reserved if reserved else dest
+        if dest.parent.resolve(strict=False) != dest.parent or dest.is_symlink():
             raise _Retained("canonical_store_unsafe")  # a linked component would redirect the write
         try:
-            address = releases.address(rel)
-            if address in pending:
+            address = releases.address(address)
+            if address in releases.pending:
                 raise _Retained("payload_release_pending")
-            if row is not None and releases.collision(source / rel, dest, row):
+            if row is not None and rel not in replica_addresses and releases.collision(source / rel, dest, row):
                 continue  # the canonical row already carries this identity; preserve its accepted metadata
         except OSError as exc:
             raise _Retained(str(exc)) from exc
-        if address in released:
+        expected = row if rel in replica_addresses or (row or {}).get("immutable") else None
+        if address in releases.released:
             # Receipt-matching bytes keep the row, never republish the file; else the collision path below.
             if (expected := releases.released_source(listed, rel, address, row, dest, plan)) is None:
                 continue
-        elif row is not None and row.get("immutable"):
-            if not (isinstance(row.get("size"), int) and row.get("sha256")):
+        elif expected is not None:
+            if not (isinstance(expected.get("size"), int) and expected.get("sha256")):
                 raise _Retained("artifact_identity_incomplete")
-            if held := releases.held_copy(row, dest):
-                plan.append({"rel": held, "row": row, "dest_identity": _identity(target.joinpath(*held.split("/")))})
+            held = releases.held_copy(expected, collision_base, prior)
+            alias = "" if held or prior or rel in replica_addresses else releases.copied_collision(source / rel, dest, expected)
+            if (held or alias) and keep_copy(held or alias, None if alias else row, expected):
                 continue
-            if rel not in listed:
+        elif rel not in listed:
+            # The canonical copy may supersede a stale child path, not a contradictory child claim.
+            saved = releases.canonical_rows.get(address)
+            if (reserved and not current_capture_matches(prior, saved or {})) or not saved or not saved.get("sha256") or _verified(dest, saved) is None \
+                    or (row and row.get("sha256") and row["sha256"] != saved["sha256"]):
                 raise _Retained("artifact_source_missing")
-            expected = row
+            continue
         else:
-            expected = None
-            if rel not in listed:
-                # A recorded mutable file whose source is gone is held only by a canonical row
-                # recording a digest its canonical copy verifies against AND that no child-side
-                # claim contradicts: anything less is convenient metadata, not preserved proof.
-                canonical_row = releases.canonical_rows.get(rel)
-                if canonical_row is None or not canonical_row.get("sha256") or _verified(dest, canonical_row) is None \
-                        or (row is not None and row.get("sha256") and row["sha256"] != canonical_row["sha256"]):
-                    raise _Retained("artifact_source_missing")
-                continue  # copy-back published it; the stale child-path row is superseded
             try:
                 observed = stream_artifact_file(listed[rel])  # the child's bytes NOW, whatever any record says
+                candidate = _collision(collision_base, observed["sha256"]) if reserved and not current_capture_matches(prior, observed) else collision_base
+                candidate_rel = releases.address(store_relpath(target, candidate))
             except OSError as exc:
                 raise _Retained("child_artifact_store_unreadable") from exc
-            if dest.is_file() and _verified(dest, observed) is not None:  # already published (the usual case)
-                if row is not None:
-                    plan.append({"rel": rel, "row": {**row, **observed}, "dest_identity": _identity(dest)})
+            if (candidate_rel not in releases.positions and _verified(candidate, observed) is not None
+                    and keep_copy(candidate_rel, row, observed)):
                 continue
+        if rel not in listed:
+            raise _Retained("artifact_source_missing")
         staged = staging / str(len(plan))
         staged.parent.mkdir(parents=True, exist_ok=True)
         try:
             measured = copy_artifact_file(listed[rel], staged, expected=expected)
         except OSError as exc:
             raise _Retained("artifact_source_mismatch" if expected is not None else "child_artifact_store_unreadable") from exc
-        if address in released or dest.exists() or dest.is_symlink():  # released name stays absent; conflicts go beside
-            beside = _collision(dest, measured["sha256"])
+        if current_capture_matches(prior, measured) and releases.address(reserved) not in releases.positions:
+            plan.append({"rel": reserved, "row": None, "staged": staged, "dest_identity": None})  # absent current slot only
+            continue
+        if reserved or address in releases.released or os.path.lexists(dest):  # historical absence also owns its name
+            beside = _collision(collision_base, measured["sha256"])
             beside_rel = releases.address(store_relpath(target, beside))
-            if beside_rel in pending:
+            if beside_rel in releases.pending:
                 raise _Retained("payload_release_pending")
             if releases.released_beside(beside_rel, measured, row, beside, staged, plan):
                 continue
-            if beside.exists() or beside.is_symlink():
-                if _verified(beside, measured) is None:
+            if earlier(beside_rel)[0] or os.path.lexists(beside):
+                if _verified(beside, measured) is None or not keep_copy(beside_rel, row, measured):
                     raise _Retained("artifact_identity_conflict")
                 staged.unlink(missing_ok=True)
-                if row is not None:
-                    plan.append({"rel": beside_rel, "row": {**row, **measured}, "dest_identity": _identity(beside)})
                 continue
             dest = beside
         plan.append({"rel": store_relpath(target, dest), "row": {**row, **measured} if row is not None else None,
@@ -1005,27 +1020,21 @@ def _publish(canonical: pathlib.Path, task_id: str, plan: List[Dict[str, Any]]) 
     return rows
 
 
-def _custody_fields(current: Dict[str, Any], source: pathlib.Path, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """CURRENT's artifact rows with every row inside the child store replaced by its canonical
-    publication (lifecycle fields untouched; the bundle re-derives from the rows)."""
+def _custody_fields(current: Dict[str, Any], source: pathlib.Path, rows: List[Dict[str, Any]], spellings=()) -> Dict[str, Any]:
+    """Rebase file custody, not capture authority; the bundle re-derives from the resulting rows."""
     from ouroboros.artifacts import merge_artifact_records
-    from ouroboros.outcomes import artifact_bundle_from_result
 
-    kept = [row for row in current.get("artifacts") or [] if isinstance(row, dict)
-            and not store_relpath(source, row.get("path"))]
-    artifacts = merge_artifact_records(kept, rows)
-    if artifacts == current.get("artifacts") or (not artifacts and not current.get("artifacts")):
-        return {}
-    # Re-derived from the lifecycle status and the rows, never from the superseded bundle's own status.
-    bundle = artifact_bundle_from_result({**current, "artifacts": artifacts, "artifact_bundle": None})
-    return {"artifacts": artifacts, "artifact_bundle": bundle}
+    artifacts = merge_artifact_records(*relocated_capture_rows(current, source, rows, spellings))
+    if artifacts != (current.get("artifacts") or []):
+        return {"artifacts": artifacts, "artifact_bundle": rebuild_artifact_bundle({**current, "artifacts": artifacts})}
+    return {}
 
 
-def _verify_readback(row: Dict[str, Any], source: pathlib.Path, rows: List[Dict[str, Any]]) -> None:
-    listed = {(str(item.get("path")), item.get("sha256")) for item in row.get("artifacts") or [] if isinstance(item, dict)}
-    if any((item["path"], item.get("sha256")) not in listed for item in rows):
+def _verify_readback(row: Dict[str, Any], source: pathlib.Path, rows: List[Dict[str, Any]], spellings) -> None:
+    listed = {(physical_path(spellings, item.get("path")), item.get("sha256")) for item in row.get("artifacts") or [] if isinstance(item, dict)}
+    if any((pathlib.Path(item["path"]), item.get("sha256")) not in listed for item in rows):
         raise _Retained("canonical_listing_missing")
-    if any(store_relpath(source, item.get("path")) for item in row.get("artifacts") or [] if isinstance(item, dict)):
+    if any(lexical_relative(source, item.get("path"), spellings) for item in row.get("artifacts") or [] if isinstance(item, dict)):
         raise _Retained("canonical_listing_references_child")
 
 
@@ -1129,7 +1138,7 @@ def _input_closure(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, c
 
 
 def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str, *, live: LiveProbe,
-                      staging: pathlib.Path, admission_rollback: bool, stop=None,
+                      staging: pathlib.Path, admission_rollback: bool, stop=None, spellings,
                       adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Everything outside the locks: liveness, durable settledness, copy-back, pending refs and
     private staging; nothing served is written. Raises ``_Retained``."""
@@ -1160,7 +1169,7 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
     cancelled = cancellation_blocks_child_result(current)
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
         from ouroboros.workspace_residual import try_adopt_unadopted_drive
-        adopt_res = try_adopt_unadopted_drive(canonical, drive, task_id, stop=stop, budget=adopt_budget)
+        adopt_res = try_adopt_unadopted_drive(spellings[1 if len(spellings) > 1 else 0], drive, task_id, stop=stop, budget=adopt_budget)
         if adopt_res != "adopted":
             raise _Retained("adoption_deferred" if adopt_res == "deferred" else "child_result_unadopted")
         current = load_task_result(canonical, task_id, strict=True) or {}
@@ -1174,7 +1183,7 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("call_inventory_pending")
     if not unread_mail_rows(drive, task_id)[1]:
         raise _Retained("unread_mailbox_unreadable")  # a torn mailbox stages nothing (the closure is Phase A's)
-    plan = _child_store_plan(canonical, drive, task_id, current, child, staging / task_id)
+    plan = _child_store_plan(canonical, drive, task_id, current, child, staging / task_id, spellings=spellings)
     return {"task_id": task_id, "current": current, "plan": plan, "basis": attempt_basis(current), "live": live,
             "revision": custody_revision(current), "call_inventory_mtime_ns": calls}
 
@@ -1195,12 +1204,12 @@ def _receipts_identity(drive: pathlib.Path, task_id: str) -> Optional[tuple]:
 
 
 def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dict[str, Any],
-                     closed: Callable[[], bool]) -> int:
+                     closed: Callable[[], bool], spellings) -> int:
     """Phase A, under the occupant's custody lock: re-check the row, union receipts, carry the
     input closure and raw QA, publish, write once from the row-locked CURRENT and verify the
     re-read row; ``closed()`` is re-asked before each of those effects. Records the revision
     Phase B must still see. Returns files published."""
-    from ouroboros.history_retention import raw_evidence_custodied
+    from ouroboros.history_retention import raw_evidence_custodied, retry_recovery_memory_export
     from ouroboros.outcome_receipt_store import publish_verification_receipt_union
 
     def fence() -> None:
@@ -1239,7 +1248,7 @@ def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dic
     published = _publish(canonical, task_id, prepared["plan"])
 
     def fields_for(row: Dict[str, Any]) -> Dict[str, Any]:
-        return {**_custody_fields(row, source, published), **_mail_fields(row, rows, prepared["inputs"]),
+        return {**_custody_fields(row, source, published, spellings), **_mail_fields(row, rows, prepared["inputs"]),
                 **_owner_mail_fields(row, owner_capture), **prepared["input_fields"]}
 
     settle_quiz_mailbox_receipts(canonical, task_id, drive, lock=True)
@@ -1247,14 +1256,14 @@ def _secure_occupant(canonical: pathlib.Path, drive: pathlib.Path, prepared: Dic
     readback = load_task_result(canonical, task_id, strict=True) or {}
     if attempt_basis(readback) != prepared["basis"]:
         raise _Retained("canonical_changed")
-    _verify_readback(readback, source, published)
+    _verify_readback(readback, source, published, spellings)
     if _owner_mail_fields(readback, owner_capture) or _mail_fields(readback, rows, prepared["inputs"]):
         raise _Retained("unread_mailbox_uncustodied")
     if any(readback.get(key) != value for key, value in prepared["input_fields"].items()):
         raise _Retained("inputs_uncustodied")
     if _pending_refs_under(readback, drive):
         raise _Retained("child_refs_pending")
-    prepared["revision_after"] = custody_revision(readback)
+    prepared["revision_after"] = custody_revision(retry_recovery_memory_export(canonical, drive, readback, spellings))
     return carried + sum(1 for item in prepared["plan"] if item.get("staged") is not None)
 
 
@@ -1302,7 +1311,7 @@ def _require_not_live(task_ids: List[str], live: LiveProbe) -> None:
 # Retentions a later pass would meet again until an input of the settlement changes; the rest
 # (a live or unknown owner, a busy lock, a closed generation, a race, an unreadable row, an
 # I/O error) is attempted again on the next pass.
-TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy",
+TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_closed", "custody_busy", "memory_export_pending",
                                    "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use",
                                    "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable", "copy_records_changed",
                                    "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied",
@@ -1442,7 +1451,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     ``headless_task_drive_prune`` event, not the job row). ``owed``: the pass's one read
     of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
     """
-    canonical = pathlib.Path(canonical_root).resolve(strict=False)
+    spellings = restored_store_spellings(canonical_root)
+    canonical = spellings[0]
     tid = validate_task_id(task_id)
     from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
 
@@ -1476,7 +1486,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             raise _Retained(hold)
         occupants = _occupants(drive, tid)
         prepared = [_prepare_occupant(canonical, drive, occupant, live=live, staging=staging,
-                                      admission_rollback=admission_rollback and occupant == tid, stop=closed,
+                                      admission_rollback=admission_rollback and occupant == tid, stop=closed, spellings=spellings,
                                       adopt_budget=adopt_budget)
                     for occupant in occupants]
         if closed():
@@ -1493,7 +1503,7 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 if not stack.enter_context(task_custody_lock(canonical, item["task_id"])):
                     raise _Retained("custody_busy")
             for item in prepared:
-                outcome["published"] += _secure_occupant(canonical, drive, item, closed)
+                outcome["published"] += _secure_occupant(canonical, drive, item, closed, spellings)
         if hold := "generation_closed" if closed() else source_lending_hold(canonical, drive):
             raise _Retained(hold)  # read again after Phase A's long work: Phase B only compares the copy records with it
         # Phase A may have published custody onto the canonical row. Prepare the

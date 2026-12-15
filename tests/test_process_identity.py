@@ -165,6 +165,39 @@ _SELF_TOKEN = ("import os, sys; from ouroboros.process_identity import process_k
                "print(process_kernel_birth(os.getpid()), flush=True); ")
 
 
+def test_darwin_local_writer_witness_is_scoped_to_the_intent_host_and_boot(monkeypatch):
+    import ctypes
+    import os
+    from types import SimpleNamespace
+
+    from ouroboros import platform_darwin_abi as abi
+
+    machine, birth, volume = bytes(range(1, 17)), (100, 10, False), 17
+
+    def host_uuid(out, wait):
+        assert tuple(wait) == (0, 0)
+        out.raw = machine
+        return 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(abi, "IS_DARWIN", True)
+        patch.setattr(abi, "kernel_birth", lambda pid: birth if pid == 1 else None)
+        patch.setattr(os, "stat", lambda path: SimpleNamespace(st_dev=volume if path == "copy" else 17))
+        patch.setattr(ctypes, "CDLL", lambda _name: SimpleNamespace(gethostuuid=host_uuid))
+        nonce = "0" * 32
+        first = abi.local_boot_witness(nonce, "copy", "common")
+        assert first == abi.local_boot_witness(nonce, "copy", "common")
+        assert all(len(part) == 64 and machine.hex() not in part for part in first)
+        assert first[0] != abi.local_boot_witness("1" * 32, "copy", "common")[0]
+        birth = (200, 20, False)
+        later = abi.local_boot_witness(nonce, "copy", "common")
+        assert later[0] == first[0] and later[1] != first[1]
+        machine = bytes(range(17, 33))
+        assert abi.local_boot_witness(nonce, "copy", "common")[0] != first[0]
+        volume = 18
+        assert abi.local_boot_witness(nonce, "copy", "common") is None
+
+
 @_native
 def test_a_spawned_child_carries_a_stable_kernel_birth_inside_its_spawn_window():
     own = process_kernel_birth(os.getpid())

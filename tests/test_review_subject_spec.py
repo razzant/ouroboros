@@ -93,13 +93,23 @@ def _index_spec(repo, **over):
 # ---------------------------------------------------------------------------
 
 
-def test_system_index_subject_is_the_gate_binding(tmp_path):
+@pytest.mark.parametrize("prefix_change", ["none", "enable", "disable"])
+def test_system_index_subject_is_the_gate_binding(tmp_path, prefix_change):
     from ouroboros.tools.git_review_cycle import _fingerprint_staged_diff
 
     repo = _system_repo(tmp_path)
     ctx = _ctx(repo, tmp_path)
-    frozen = freeze_subject(ctx, _index_spec(repo))
-    binding = _fingerprint_staged_diff(pathlib.Path(repo))["binding"]
+    _git(repo, "config", "diff.mnemonicPrefix", "true" if prefix_change == "disable" else "false")
+    _git(repo, "config", "core.abbrev", "7")
+    before = _fingerprint_staged_diff(repo)
+    binding = before["binding"]
+    if prefix_change != "none":
+        _git(repo, "config", "diff.mnemonicPrefix", "true" if prefix_change == "enable" else "false")
+        _git(repo, "config", "core.abbrev", "13")
+    frozen = freeze_subject(ctx, _index_spec(repo), staged_binding=binding)
+    assert _fingerprint_staged_diff(repo)["fingerprint"] == before["fingerprint"]
+    change = freeze_subject(ctx, _index_spec(repo, surface="change"))
+    assert (change.diff_sha, change.patch) == (frozen.diff_sha, frozen.patch)
 
     assert isinstance(frozen, FrozenSubject) and frozen.is_system_index
     # One subject, one identity: the frozen digest IS the gate's binding digest.
@@ -118,6 +128,59 @@ def test_system_index_subject_is_the_gate_binding(tmp_path):
     # The -U0 fit rung re-renders the same subject, never a different capture.
     assert frozen.render_prompt_diff(unified=0) == capture_staged_diff(pathlib.Path(repo), unified=0)
     assert frozen.staged_tree == frozen.tree_sha and frozen.m0_tree == frozen.parent_sha
+
+
+def test_a_historical_patch_digest_cannot_supply_other_missing_binding_facts(tmp_path):
+    from ouroboros.tools.git_review_cycle import _fingerprint_staged_diff, commit_binding_digest
+    from ouroboros.tools.review_collection import matching_commit_fingerprint
+    from ouroboros.tools.review_subject import _patch
+    from ouroboros.review_state import make_repo_key
+
+    repo = _system_repo(tmp_path)
+    ctx = _ctx(repo, tmp_path)
+    current = _fingerprint_staged_diff(repo)
+    staged = current["binding"]
+    base, tree = staged["parents"][0], staged["tree_sha"]
+    _bytes, old_diff = _patch(repo, "--cached")
+    original = commit_binding_digest({**staged, "diff_sha256": old_diff})
+    attempt = SimpleNamespace(pre_review_fingerprint=original, review_record_id="legacy-gate", task_id=ctx.task_id,
+                              repo_key=make_repo_key(repo))
+    record = {"surface": "commit_gate", "task_id": ctx.task_id, "fingerprints": {"binding": original},
+              "subject": {"root": str(repo), "root_kind": "system_repo", "kind": "index",
+                          "base": base, "tree_sha": tree, "diff_sha": old_diff}}
+    assert old_diff != staged["diff_sha256"] and matching_commit_fingerprint(ctx, current, attempt, record) == original
+    assert matching_commit_fingerprint(ctx, current, attempt, {**record, "surface": "change"}) is None
+    for field, value in {"parents": [base, "2" * 40], "staged_version": "9.1.0", "version_staged": True,
+                         "expected_tag": "v9.1.0", "existing_tag_target": "3" * 40}.items():
+        altered = {**staged, field: value}
+        assert not matching_commit_fingerprint(ctx, {**current, "binding": altered,
+            "fingerprint": commit_binding_digest(altered)}, attempt, record), field
+
+
+def test_restaging_between_tree_and_diff_reads_does_not_change_the_frozen_gate_subject(tmp_path, monkeypatch):
+    from ouroboros.tools import review, review_subject
+
+    repo = _system_repo(tmp_path)
+    ctx = _ctx(repo, tmp_path)
+    staged_bytes = subprocess.check_output(
+        ["git", "-C", str(repo), "cat-file", "blob", ":x.txt"])
+    expected = freeze_subject(ctx, _index_spec(repo))
+    real_tree = review_subject._real_index_tree
+
+    def interleave(root):
+        tree = real_tree(root)
+        _stage(repo, b"another staged candidate\n")
+        return tree
+
+    monkeypatch.setattr(review_subject, "_real_index_tree", interleave)
+    with isolated_checkout(ctx, _index_spec(repo)) as frozen:
+        assert frozen.diff_sha == expected.diff_sha and frozen.patch == expected.patch
+        assert (frozen.name_status, frozen.tree_sha) == (expected.name_status, expected.tree_sha)
+        diff, _, _ = review._capture_triad_staged_diff(ctx, repo, frozen)
+        assert diff == expected.diff_text
+        assert frozen.render_prompt_diff(0) == expected.render_prompt_diff(0)
+        assert _out(repo, "write-tree") != expected.tree_sha
+        assert (pathlib.Path(frozen.checkout) / "x.txt").read_bytes() == staged_bytes
 
 
 def _gate_wave(ctx, monkeypatch, *, subject=None, finding=""):
@@ -188,7 +251,8 @@ def test_the_gate_binding_hashes_the_patch_bytes_the_subject_froze(tmp_path, new
     _git(repo, "add", "-A")
     frozen = freeze_subject(_ctx(repo, tmp_path), _index_spec(repo))
     fingerprint = _fingerprint_staged_diff(pathlib.Path(repo))
-    patch = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"],
+    patch = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv",
+                            "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--no-color"],
                            capture_output=True, check=True).stdout
 
     assert frozen.patch == patch and (b"\r\n" in patch) == (newline == "\r\n")
@@ -256,8 +320,20 @@ def _run_wave(monkeypatch, ctx, subject=None):
 
 
 def test_frozen_system_index_wave_is_byte_identical_to_the_gate(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+
+    from ouroboros.review import diff_pulse
+    from ouroboros.tools.git_review_cycle import _fingerprint_staged_diff, _receptive_wave
+
     repo = _system_repo(tmp_path)
-    today = _run_wave(monkeypatch, _ctx(repo, tmp_path))
+    # The synchronous gate now supplies its own frozen subject, bound to this commit.
+    gate = _ctx(repo, tmp_path, _current_review_retry_key="gate-key")
+    binding = _fingerprint_staged_diff(repo)["binding"]
+    with ExitStack() as wave:
+        bound, warning = _receptive_wave(gate, wave, review_only=True, staged_binding=binding)
+        assert not warning and bound.bound_gate and not bound.checkout
+        today = _run_wave(monkeypatch, gate, subject=bound)
+    assert today["retry_key"] == "gate-key"
     ctx = _ctx(repo, tmp_path)
     frozen = freeze_subject(ctx, _index_spec(repo))
     parametric = _run_wave(monkeypatch, ctx, subject=frozen)
@@ -267,16 +343,24 @@ def test_frozen_system_index_wave_is_byte_identical_to_the_gate(tmp_path, monkey
     for key in ("prompt", "briefs", "parts", "models", "target_repo",
                 "review_err", "coupling_status", "reason", "advisory"):
         assert parametric[key] == today[key], key
-    volatile = {"started_ts", "retry_key", "subject", "layer"}
+    volatile = {"started_ts", "retry_key"}
     assert {k: v for k, v in parametric["structured"].items() if k not in volatile} == \
         {k: v for k, v in today["structured"].items() if k not in volatile}
     assert parametric["structured"]["subject"] == frozen.record_subject() and parametric["structured"]["layer"] == "body"
-    assert "subject" not in today["structured"]
     # Identity (c): the subject's retry key was set on the context BEFORE dispatch.
     assert parametric["retry_key"] == review_retry_key(frozen) == ctx._current_review_retry_key
-    # The gate's own key (set by its free-cycle gate) is kept when present.
-    kept = _ctx(repo, tmp_path, _current_review_retry_key="gate-key")
-    assert _run_wave(monkeypatch, kept, subject=freeze_subject(kept, _index_spec(repo)))["retry_key"] == "gate-key"
+
+    # A caller without a pinned subject has no live-measurement disclaimer.
+    # It differs by exactly that text in the packet and both retrieving briefs.
+    plain = _run_wave(monkeypatch, _ctx(repo, tmp_path))
+    assert "subject" not in plain["structured"]
+    pulse = diff_pulse(repo, staged=True)
+    notice = ("Live checkout size measurement (context only): this section reads the index and HEAD, "
+              "which may differ from the pinned review subject or change during measurement.\n\n")
+    assert pulse
+    for live, pinned in zip([plain["prompt"], *plain["briefs"]], [today["prompt"], *today["briefs"]], strict=True):
+        assert notice not in live and live.count(pulse) == 1
+        assert pinned == live.replace(pulse, notice + pulse)
 
 
 def test_frozen_foreign_base_head_wave_runs_the_core_layer_on_every_delivery(tmp_path, monkeypatch):

@@ -181,6 +181,7 @@ _ADDED_OWNERS = {
     "_legacy_env_processing_preference": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
+    "model_role_option_with_owner": model_slots,
     # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).
     "_authored_role_option": model_slots,
     "_configured_engine": model_slots,
@@ -190,8 +191,15 @@ _ADDED_OWNERS = {
     "acting_model_role": model_slots,
     "task_model_binding": model_slots,
     "route_binding": model_slots,
+    "send_binding_options": model_slots,
+    "SafetySlotWatch": model_slots,
+    "SAFETY_SLOT_WATCH": model_slots,
+    "safety_slot_watch": model_slots,
+    "apply_wait_rebind": model_slots,
     "apply_model_role_override": model_slots,
     "_persisted_role": model_slots,
+    "model_role_local_key": model_slots,
+    "saved_model_role_binding": model_slots,
     "model_role_setting_keys": model_slots,
     # A model as shown, and as a place without a local box saves it.
     "local_lane_label": model_slots,

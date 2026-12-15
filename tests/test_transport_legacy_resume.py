@@ -52,7 +52,7 @@ class _ResumeLedgerLLM(_LedgerLLM):
         return OK_RESPONSE
 
 
-def _wire(root, monkeypatch, *steps):
+def _wire(root, monkeypatch, *steps, http_peer=None):
     import ouroboros.pricing as pricing
     import ouroboros.request_wire_contract as wire
 
@@ -62,7 +62,14 @@ def _wire(root, monkeypatch, *steps):
     monkeypatch.setattr(socket.socket, "connect", no_socket)
     monkeypatch.setattr(socket, "create_connection", no_socket)
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-key")
-    llm = WireLLM(*steps)
+    if http_peer is None:
+        llm = WireLLM(*steps)
+    else:
+        from ouroboros.llm import LLMClient
+        from tests._openrouter_wire import _socket_wire
+
+        _socket_wire(monkeypatch, http_peer)
+        llm = LLMClient(api_key="fixture-key")
     monkeypatch.setattr(llm, "_get_supported_parameters", lambda *_a, **_kw: None)
     monkeypatch.setattr(wire, "canonical_wire_evidence_root", lambda: root)
     monkeypatch.setattr(pricing, "estimate_cost_optional", lambda *_a, **_kw: None)
@@ -76,8 +83,8 @@ def _wire_scope(root):
     return ua.usage_scope(ua.UsageScope(drive_root=root, task_id=WORK, root_task_id=WORK))
 
 
-def _isolated_queue(root, monkeypatch):
-    saved_settings(monkeypatch, root, OUROBOROS_MODEL_FALLBACKS="gpt-4.1", OUROBOROS_TASK_REVIEW_MODE="off")
+def _isolated_queue(root, monkeypatch, *, fallback="gpt-4.1"):
+    saved_settings(monkeypatch, root, OUROBOROS_MODEL_FALLBACKS=fallback, OUROBOROS_TASK_REVIEW_MODE="off")
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(root))
     monkeypatch.setenv("TOTAL_BUDGET", "100")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
@@ -98,7 +105,7 @@ def _mark_parked(root):
     return row
 
 
-def _old_round(root, sticky):
+def _old_round(root, sticky, *, primary_wait=False):
     """An older body's round 4: one dispatched request without an outcome, and its saved repeat record."""
     _running_row(root, WORK)
     old = _LedgerLLM(root, lambda: httpx.ReadError("old response lost"))
@@ -106,7 +113,8 @@ def _old_round(root, sticky):
         old.chat()
     before = _ledger(root)
     assert len(before) == 1 and before[0]["state"] == "unresolved"
-    _, limit = _loop_ctx(root, WORK)
+    ctx, limit = _loop_ctx(root, WORK)
+    ctx.route_wait_on_primary = primary_wait
     limit.messages[:] = [{"role": "user", "content": "continue the work"}]
     limit.budget_tail = "no_tool"
     limit.accumulated_usage.update(execution_id="old-exec", _last_llm_error_kind=sticky,
@@ -114,9 +122,10 @@ def _old_round(root, sticky):
     return limit
 
 
-def _create_old_pause(root, sticky):
+def _create_old_pause(root, sticky, *, primary_wait=False):
     with pytest.raises(budget_pause.BudgetPauseRequested):
-        budget_pause.request_pause(_old_round(root, sticky), rail=budget_pause.RAIL_GLOBAL_EXHAUSTED, scope="global",
+        budget_pause.request_pause(_old_round(root, sticky, primary_wait=primary_wait),
+                                   rail=budget_pause.RAIL_GLOBAL_EXHAUSTED, scope="global",
                                    reason_text="historical budget stop")
     return _mark_parked(root)
 
@@ -270,19 +279,45 @@ def test_usable_resumed_reply_ends_the_fence_for_its_tail_and_next_round(tmp_pat
     assert saved_rounds
 
 
-@pytest.mark.parametrize("status", [402, 429, 503, "empty"])
-def test_resume_has_no_second_wire_send_after_an_unusable_response(tmp_path, monkeypatch, status):
-    queue, workers = _isolated_queue(tmp_path, monkeypatch)
-    row = _create_old_pause(tmp_path, "provider_outcome_unknown")
-    first = (Wire(chunk({}, finish="stop"), b"data: [DONE]\n\n") if status == "empty"
-             else httpx.HTTPStatusError("fixture refusal", request=httpx.Request("POST", "https://fixture.invalid"),
-                                       response=httpx.Response(status)))
-    llm = _wire(tmp_path, monkeypatch, first, ok_wire("duplicate must not be sent"))
+@pytest.mark.parametrize("status, primary_wait, place_work", [
+    (402, False, False), (429, False, False), (503, False, False), ("empty", False, False), (402, True, False),
+    pytest.param(401, True, True, id="place-primary-auth"), pytest.param(402, True, True, id="place-primary-quota"),
+])
+def test_resume_has_no_second_wire_send_after_an_unusable_response(tmp_path, monkeypatch, status, primary_wait, place_work):
+    from ouroboros import model_wait
+
+    queue, workers = _isolated_queue(tmp_path, monkeypatch, fallback="" if place_work else "gpt-4.1")
+    row = _create_old_pause(tmp_path, "provider_outcome_unknown", primary_wait=primary_wait)
+    if place_work:
+        sends = []
+
+        def peer(request):
+            if request.method != "POST":
+                return httpx.Response(404)
+            assert request.url.path.endswith("/chat/completions")
+            sends.append(request)
+            return httpx.Response(status, json={"error": {"code": status, "message": "fixture refusal"}})
+
+        llm = _wire(tmp_path, monkeypatch, http_peer=peer)
+    else:
+        first = (Wire(chunk({}, finish="stop"), b"data: [DONE]\n\n") if status == "empty"
+                 else httpx.HTTPStatusError("fixture refusal", request=httpx.Request("POST", "https://fixture.invalid"),
+                                           response=httpx.Response(status)))
+        llm = _wire(tmp_path, monkeypatch, first, ok_wire("duplicate must not be sent"))
+        sends = llm.sent
     kwargs = _resume_kwargs(tmp_path, queue, workers, row, llm)
-    with _wire_scope(tmp_path):
+    monkeypatch.setattr(model_wait.TaskModelWait, "wait", lambda *_a, **_kw: pytest.fail("Resume allowed only one send"))
+    task = {"id": WORK, "_attempt": 1,
+            **({"metadata": {"presence_binding_authority": {"binding_id": "test-place"}}} if place_work else {})}
+    with (_wire_scope(tmp_path), model_wait.task_model_wait_scope(
+            task=task, drive_root=tmp_path, event_queue=None, worker_slot_held=False, owner_control=lambda: "") as waiter):
+        assert waiter.place_bound is place_work and waiter.waits_allowed
+        waiter.tool_context = kwargs["tools"]._ctx
+        waiter.tool_context.model_wait_context = waiter
         text, usage, trace = run_llm_loop(**kwargs)
+        assert bool(waiter.tool_context.route_wait_on_primary) is primary_wait
     rows = [r for r in _ledger(tmp_path) if r["task_id"] == WORK]
-    assert len(llm.sent) == 1 and len({r["attempt_id"] for r in rows}) == 2
+    assert len(sends) == 1 and len({r["attempt_id"] for r in rows}) == 2
     assert usage["_transport_deaths"] == LEGACY and rows[0]["state"] == "unresolved"
     assert "duplicate must not be sent" not in text and usage["execution_status"] == "infra_failed"
     assert trace["forced_finalization"]["source"] == "provider_outcome_unknown_no_resend"

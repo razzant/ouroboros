@@ -78,7 +78,7 @@ def test_every_paused_root_shares_one_read_of_open_attempts(tmp_path, monkeypatc
     batched, single = [], []
     monkeypatch.setattr(owner_pause, "trees_model_requests",
                         lambda root, ids: batched.append(sorted(ids)) or {str(i): [] for i in ids})
-    monkeypatch.setattr(owner_pause, "tree_model_requests", lambda root, task_id: single.append(task_id) or [])
+    monkeypatch.setattr(owner_pause, "tree_model_custody", lambda root, task_id: single.append(task_id) or (set(), []))
     owners = [{"activity_id": f"paused-{n}", "phase": "budget_paused", "kind": "managed_task"} for n in range(3)]
     owners.append({"activity_id": "running-1", "phase": "running", "kind": "managed_task"})
     wp._project(tmp_path, owners, {}, True, wp._Observations(tmp_path), {})

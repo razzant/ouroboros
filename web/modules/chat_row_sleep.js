@@ -46,7 +46,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     // Without an IntersectionObserver no row is ever known to be far from the view: none sleeps.
     if (!feed || typeof win?.requestAnimationFrame !== 'function' || typeof win.MutationObserver !== 'function'
         || typeof win.IntersectionObserver !== 'function') {
-        return { flush() {}, destroy() {} };
+        return { wake() {}, flush() {}, destroy() {} };
     }
     const doc = feed.ownerDocument;
     const due = new Map();  // row → the frame it may sleep at
@@ -66,11 +66,36 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
         due.set(row, Math.max(due.get(row) || 0, frame + frames));
         if (!ticking) { ticking = true; win.requestAnimationFrame(tick); }
     };
-    const wake = (row, frames = CHANGED_FRAMES) => {
+    const wakeRow = (row, frames = CHANGED_FRAMES) => {
         if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
         queue(row, frames);
     };
-    const wakeAll = () => { for (const row of feed.children) wake(row, ADDED_FRAMES); };
+    const wakeAll = () => { for (const row of feed.children) wakeRow(row, ADDED_FRAMES); };
+
+    // WebKit keeps an offscreen range but exposes no selected text while its row sleeps. Keep the
+    // rows the range crosses awake, including a selection restored when returning to this room.
+    let selected = new Set();
+    const selectionChanged = () => {
+        const selection = doc?.getSelection?.();
+        if (!selected.size && (!selection || selection.isCollapsed)) return;
+        const next = new Set();
+        for (let i = 0; selection && !selection.isCollapsed && i < selection.rangeCount; i++) {
+            const range = selection.getRangeAt(i);
+            if (!range.intersectsNode(feed)) continue;
+            const last = rowOf(range.endContainer);
+            for (let row = rowOf(range.startContainer) || feed.firstElementChild; row; row = row.nextElementSibling) {
+                if (range.intersectsNode(row)) {
+                    next.add(row);
+                    if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
+                }
+                if (row === last) break;
+            }
+        }
+        for (const row of selected) if (!next.has(row) && row.parentElement === feed) queue(row, ADDED_FRAMES);
+        selected = next;
+    };
+    doc?.addEventListener?.('selectionchange', selectionChanged);
+    selectionChanged();
 
     // The rows near the view, which never carry the mark; one that leaves may sleep again. `placed`: the rows the
     // observer has reported since they were put in the feed; the others are neither near nor far.
@@ -100,7 +125,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     };
 
     function sleep(row) {
-        if (!placed.has(row) || near.has(row) || !row.matches?.(ROWS) || row.querySelector?.(WINDOW_SIZED)) return;
+        if (selected.has(row) || !placed.has(row) || near.has(row) || !row.matches?.(ROWS) || row.querySelector?.(WINDOW_SIZED)) return;
         // A picture or a video whose size has not arrived yet (a video's box is 300x150 until its metadata).
         const pictures = [...row.querySelectorAll('img, video')]
             .filter((media) => (media.tagName === 'VIDEO' ? media.readyState === 0 : !media.complete));
@@ -147,7 +172,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
                 continue;
             }
             const row = rowOf(record.target);
-            if (row) wake(row);
+            if (row) wakeRow(row);
         }
     };
     const changes = new win.MutationObserver(settle);
@@ -173,6 +198,13 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     for (const row of feed.children) arrived(row);
 
     return {
+        // A jump can reach a row and pass it before its observer sees it near. Lay out the words
+        // for the caret now and let the row sleep again even if that report never comes.
+        wake(node) {
+            if (destroyed) return;
+            const row = rowOf(node);
+            if (row?.hasAttribute(MARK)) wakeRow(row, ADDED_FRAMES);
+        },
         // The changes written so far wake their rows now, not at the next microtask: a reader's place measured right
         // after a write sees every changed row at its new size.
         flush() { if (!destroyed) settle(changes.takeRecords()); },
@@ -184,6 +216,8 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
             watch.disconnect();
             resized?.disconnect();
             doc?.fonts?.removeEventListener?.('loadingdone', restyle);
+            doc?.removeEventListener?.('selectionchange', selectionChanged);
+            selected.clear();
             due.clear();
         },
     };

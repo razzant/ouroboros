@@ -5,7 +5,7 @@ Metadata adapters publish only fields meaning a maximum; no error-number learnin
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 
@@ -472,15 +472,55 @@ def probe_context_route(drive_root, route: dict, *, task: dict, **options):
 
 def apply_context_role_window(evidence, route: dict, settings: dict):
     """Apply Main fitting's role/route override after the server's own read and any acknowledgement."""
-    from ouroboros.capability_evidence import with_role_window
-    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
-
     target = route.get("_resolved_target") or {}
     window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
+    return resolve_role_window(evidence, model=route["model"], role=route["model_role"], settings=settings,
+                               use_local=bool(route.get("use_local")), window=window, account_pin=route.get("account_pin"))[0]
+
+
+def role_window_declaration(model, role, *, use_local, settings):
+    """The saved size, its authoring role and that role's pin, before any account evidence."""
+    from ouroboros.model_slots import (MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY,
+                                      model_role_option, model_role_option_with_owner)
+
+    window, owner = model_role_option_with_owner(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings,
+                                                 model=model, use_local=use_local)
+    pin = model_role_option(MODEL_ACCOUNTS_KEY, owner, settings=settings, model=model, use_local=use_local) if (
+        window and owner != role) else ""
+    return int(window or 0), owner, pin
+
+
+def resolve_role_window(evidence, *, model, role, use_local, settings=None,
+                        window=None, window_from="", window_account="", account_pin=None):
+    """A role's own number wins. For inheritance, compare the declaring role's pin with the recipient's exact
+    evidence, using an acknowledgement before catalog capacity. A pinned recipient also bounds inheritance from
+    Auto; two Auto roles do not establish different accounts from one read. No sizing choice pins a send.
+    """
+    from ouroboros import capability_evidence as ce
+    from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, ROLE_FOLLOWS, model_role_option
+
     if window is None:
-        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings,
-                                       model=route["model"], use_local=bool(route.get("use_local"))))
-    return with_role_window(evidence, window)
+        window, owner, window_account = role_window_declaration(model, role, use_local=use_local, settings=settings)
+    else:
+        parent = ROLE_FOLLOWS.get(role)
+        if window_from and window_from not in (parent, ROLE_FOLLOWS.get(parent)):
+            raise ValueError("Unknown source role for the inherited window")
+        owner = window_from or role
+        window = int(window or 0)
+    if not window or owner == role:
+        return ce.with_role_window(evidence, window), None
+
+    limited = False
+    if (evidence.provider == "claudexor" and evidence.account_fingerprint and evidence.source_id
+            and (profile := evidence.credential_profile_id) and evidence.window_kind == "total"
+            and ce.is_known(evidence, require_fresh=True) and evidence.window_tokens < window):
+        if account_pin is None and not window_account:
+            account_pin = model_role_option(MODEL_ACCOUNTS_KEY, role, settings=settings, model=model, use_local=use_local)
+        limited = window_account != profile if window_account else account_pin == profile
+    sized = evidence if limited else ce.with_role_window(evidence, window)
+    if not limited:
+        sized.detail = f"Window inherited from {owner}"
+    return sized, {"role": owner, "tokens": window, "limited_by_account": limited}
 
 
 def _dispatch_route(route: dict, *, target: dict | None = None) -> tuple:
@@ -511,7 +551,6 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
                          read: dict | None = None, target: dict | None = None) -> ResponseLimit:
     """The output fact beside a window probe, bound to the endpoint its send reaches: that probe's own catalog read
     answers it (``read``), or is named as failed (``read_failed``), instead of a second read."""
-    from dataclasses import replace
     from ouroboros.utils import utc_now_iso
 
     provider, base_url, api_key = _dispatch_route(route, target=target)
@@ -542,7 +581,8 @@ def probe_response_limit(drive_root, evidence, route: dict, *, read_failed: bool
     return res
 
 
-def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None) -> dict:
+def response_limit_preview(drive_root, route: dict, *, account="", settings=None, role="main", window=None,
+                           window_from="", window_account="") -> dict:
     """Owner projection: stored API evidence and a live local subscription catalog, without writes; ``route_notes``:
     what the route's server showed of its chat template (``local_role_order.route_notes``)."""
     from ouroboros import capability_evidence as ce
@@ -550,7 +590,6 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     from ouroboros.context_view_facts import window_projection
     from ouroboros.context_window import resolve_window, route_observation_scope
     from ouroboros.local_role_order import route_notes
-    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     model = route["model"]
     target = None
@@ -578,22 +617,20 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
     provider, base_url, _key = _dispatch_route(route, target=target)
     options = ce.model_account_options(model, credential_profile_id=account, settings=settings) if provider == "claudexor" else {}
     data = ce._read(drive_root)
-    observed = None
-    if provider == "claudexor":
-        try:
-            bound = ce._claudexor_metadata_evidence(model, base_url, None, options, record=False)
-            if bound.account_fingerprint:
-                options.update(credential_profile_id=bound.credential_profile_id, account_fingerprint=bound.account_fingerprint)
-                observed = {**bound.response_limit, "stale": bool(bound.stale)}
-        except Exception:
-            pass  # Unread account capacity remains unknown, never a fabricated cap.
     window_route = {key: route[key] for key in ("provider", "model", "base_url", "use_local") if key in route}
     window_route.update(provider=provider, options=options)
     if target is not None:
         window_route["base_url"] = target["capability_route"]["base_url"]
-    evidence = ce.probe(drive_root, **window_route, allow_fetch=False, target=target)
-    if observed is not None and evidence.response_limit.get("source") != "owner_ack":
-        evidence.response_limit = observed  # This read's catalog fact, shown without being stored.
+    catalog_window = None
+    if provider == "claudexor":
+        try:
+            bound = ce._claudexor_metadata_evidence(model, window_route.get("base_url", ""), None, options, record=False)
+            if not bound.stale and all((bound.credential_profile_id, bound.account_fingerprint, bound.provenance)):
+                options.update(credential_profile_id=bound.credential_profile_id, account_fingerprint=bound.account_fingerprint)
+                catalog_window = bound
+        except Exception:
+            pass  # No capacity or output fact from a failed/mismatched catalog read.
+    evidence = ce.probe(drive_root, **window_route, allow_fetch=False, target=target, catalog_window=catalog_window)
     response = evidence.response_limit
     ceiling = saved_response_ceiling(drive_root, provider=provider, model=model, base_url=base_url,
                                      options={**options, **{key: getattr(evidence, key) for key in (
@@ -604,10 +641,9 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         owner = response.get("source") in {"owner_ack", "legacy_owner_ceiling"}
         ceiling = {"max_output_tokens": int(response.get("max_output_tokens") or 0) if owner else 0,
                    "source": response.get("source") if owner else "none", "route_fp": response.get("route_fp", "")}
-    window = (int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, role, settings=settings, model=model,
-                                    use_local=bool(route.get("use_local", route["provider"] == "local"))))
-              if window is None else int(window))
-    evidence = ce.with_role_window(evidence, window)
+    evidence, inheritance = resolve_role_window(evidence, model=model, role=role, settings=settings,
+        use_local=bool(route.get("use_local", route["provider"] == "local")),
+        window=window, window_from=window_from, window_account=window_account, account_pin=account)
     reserve = main_output_reserve_tokens(use_local=bool(route.get("use_local")), evidence=evidence)
     if role in {"light", "deep_review"}:
         from ouroboros.consolidator import LIGHT_ANSWER_CEILING_TOKENS
@@ -619,11 +655,12 @@ def response_limit_preview(drive_root, route: dict, *, account="", settings=None
         reserve = ResponseLimit(**response).ceiling(reserve)
     scope = route_observation_scope({**window_route, "use_local": bool(route.get("use_local"))}, settings, target=target)
     record = resolve_window(evidence, reserve, root=drive_root, observation_fp=scope, publish=False,
-                            bound=provider != "claudexor" or bool(account), load=(target or {}).get("requested_load_window"))
+                            load=(target or {}).get("requested_load_window"))
     window_route.pop("use_local", None)
     window_ack = ce.stored_window_ack(data, evidence.route_fp, **window_route)
     return {"route": {**route, "provider": provider, "base_url": base_url, "options": options or None},
             "response_limit": response, "response_ceiling": ceiling, "window": window_projection(record, under_way=role == "main"),
+            "window_inheritance": inheritance,
             "window_route": {**window_route, "route_fp": evidence.route_fp},
             "window_ack": bool(window_ack), "route_notes": route_notes(
                 {**route, "provider": provider, "base_url": window_route.get("base_url", "")},

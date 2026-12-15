@@ -49,6 +49,13 @@ from tests._tariff_guard import _no_unscripted_tariff_reads  # noqa: F401  (auto
 # 1. LLM provider conformance
 # ===========================================================================
 
+@pytest.fixture(autouse=True)
+def _cloudru_tariff_unavailable(monkeypatch):
+    # These scripts only model the generation transport with no known tariff.
+    # The Cloud.ru golden and pricing tests exercise the catalogue GET itself.
+    monkeypatch.setattr("ouroboros.llm.fetch_cloudru_pricing", lambda **_kwargs: {})
+
+
 _MSGS = [
     {"role": "system", "content": "stable policy prefix"},
     {"role": "user", "content": "hello"},

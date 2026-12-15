@@ -18,7 +18,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 
 from types import SimpleNamespace
-from ouroboros.owner_pause import run_operation, OwnerPauseRefused
+from ouroboros.owner_pause import OwnerPauseRefused, run_operation
 
 from ouroboros.config import runtime_setting
 from ouroboros.model_wait import ModelWaitInterrupted, current_model_wait, monotonic_now, operation_wait_scope
@@ -62,7 +62,7 @@ from ouroboros.review_session_custody import (
     checkpoint_pending_invocation, failed_start_seat_evidence, settle_unbound_review_start,
     recover_review_start,
     recorded_review_shape,
-    review_recovery_facts, continuation_send_admitted, rejoin_recorded_review,
+    review_recovery_facts, review_start_submission, rejoin_recorded_review,
     continuation_send_source, refuse_budget_pausing_send, paused_review_launch, prepare_live_review_reader,
     join_recorded_review_continuation, stopped_review_failure, full_session_answer,
 )
@@ -664,6 +664,7 @@ class SessionInvocation:
     answer_binding: Optional[Dict[str, Any]] = None
     first_send_only: bool = False
     review_record_id: str = ""
+    continuation_sends: Optional[Dict[str | tuple[str, str], bool]] = None  # the call's own ledger (review_price)
 
 
 def _complete_review_observation(gateway: Any, run_id: str, detail: Dict[str, Any],
@@ -826,8 +827,6 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
 
             def submit():
                 nonlocal start_attempted
-                continuation_send_admitted(invocation, generation_end, custody_drive,
-                    replay_source=launch_source if recovering and author is None else None)
                 start_attempted = True  # Admission and preparation are not a POST.
                 if use_thread:
                     from ouroboros.review_thread_continuity import start_review_thread_turn
@@ -835,7 +834,8 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                 return gateway.start_run(run_request, idempotency_key=invocation_id, **(
                     {"recovering": True} if recovering and getattr(gateway, "stages_workspace", False) else {}))
             try:
-                handle = run_operation(launch_source, submit)
+                handle = run_operation(launch_source, review_start_submission(invocation, generation_end, custody_drive,
+                    launch_source, submit, request=run_request, replay_source=launch_source if recovering and author is None else None))
             except ClaudexorUnavailable as exc:
                 if (remote_unrun := getattr(gateway, "stages_workspace", False) and start_proven_unrun(exc, recovering=recovering)):
                     raise
@@ -1247,7 +1247,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         self._pending_invocation_checkpoint: Optional[Callable[[str], None]] = None
         # A settled run failure is replayed rather than billed twice.
         self._settled_failure: Optional[BaseException] = None
-        self._first_send_only = False
+        self._first_send_only, self._continuation_sends = False, None
         self._handoff_entered = False
 
     # -- prompt (route-owned; never the api pack) ------------------------------
@@ -1379,6 +1379,7 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
                                  or (self._first_send_only and not self._handoff_entered)),
                 review_record_id=self.assignment.review_record_id,
+                continuation_sends=self._continuation_sends,
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:
@@ -1474,20 +1475,23 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         if text.strip() and self.answer_observer:
             self.answer_observer()
         request, slot = self.assignment.request, self.assignment.slot
-        canonical, method, extraction_usage = canonicalize_session_verdict(
-            text,
-            conformance_passed=self._conformance_passed and not force_extraction,
-            contract=self._output_contract(),
-            llm=self.llm,
-            deadline_at=getattr(request, "deadline_at", "") or "",
-            transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
-            shape=request_output_shape(request),
-            earlier_assistant_output=self._earlier_assistant_output,
-            parts=tuple(contract_parts(request, slot)),
-            severity_policy=(request.policy or {}).get("severity_policy"),
-            ask_answer_framed=self._ask_answer_framed,
-            output_schema=self._sent_output_schema,
-        )
+        from ouroboros.review_price import observe_light_dispatch
+
+        with observe_light_dispatch(self._continuation_sends):
+            canonical, method, extraction_usage = canonicalize_session_verdict(
+                text,
+                conformance_passed=self._conformance_passed and not force_extraction,
+                contract=self._output_contract(),
+                llm=self.llm,
+                deadline_at=getattr(request, "deadline_at", "") or "",
+                transport_timeout_sec=getattr(slot, "transport_timeout_sec", None),
+                shape=request_output_shape(request),
+                earlier_assistant_output=self._earlier_assistant_output,
+                parts=tuple(contract_parts(request, slot)),
+                severity_policy=(request.policy or {}).get("severity_policy"),
+                ask_answer_framed=self._ask_answer_framed,
+                output_schema=self._sent_output_schema,
+            )
         provenance, landed = verdict_disclosure(text, self._earlier_assistant_output, canonical, method,
                                                 extraction_usage, ask_answer_framed=self._ask_answer_framed)
         usage = {**self._session_usage, **({"extraction": extraction_usage} if extraction_usage else {})}

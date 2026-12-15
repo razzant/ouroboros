@@ -319,7 +319,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     the view I hold now draws it (0 none, None unknown; ``memory_floor.story_tokens_held``), which the memory view's
     line names beside the story the child starts with, as the level its intent carries says (``story_floor``);
     ``kept``: the start in my view was kept from before a sleep, so that level is my memory's fit now."""
-    from ouroboros.helper_receipt import REQUESTED
+    from ouroboros.helper_receipt import REQUESTED, inline_path
     from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
 
     write_surface = str(emission.get("write_surface") or "")
@@ -328,8 +328,9 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
     selected = emission.get("input_files")
     facts: Dict[str, Any] = {"inputs": selected, "owner_words": emission.get("owner_task") or {}, "session": session}
     if selected:
-        facts["inputs_map"] = ("artifact_store:source_handles/delegated_readonly_inputs/"
-                               f"scheduled-{(emission.get('task_ids') or [''])[0]}/inputs.json")
+        from ouroboros.delegate_readonly_inputs import retained_input_map
+
+        facts["inputs_map"] = f"read_file(path={json.dumps(str(retained_input_map(selected[0])))})"
     try:
         profile = summarize_subagent_profile(predicted_subagent_profile(write_surface=write_surface), receipt=True)
     except Exception:
@@ -346,7 +347,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
         if requested is not None:
             facts["access_ignored"] = (requested, selected_name)
         if str(emission.get("workspace_root") or "").strip():
-            facts["folder"] = f"workspace_root={emission['workspace_root']}"
+            facts["folder"] = f"workspace_root={inline_path(str(emission['workspace_root']))}"
     else:
         from ouroboros.subagents import delegated_run_shape
 
@@ -365,7 +366,7 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
         # whatever its intent says, so its selection stays outside and no lineage copy is promised.
         folderless = ((emission.get("resource_intent") or {}).get("kind") == "explicit_none"
                       and not emission.get("place_bound"))
-        facts["folder"] = (f"workspace_root={workspace}, one directory" if workspace else
+        facts["folder"] = (f"workspace_root={inline_path(workspace)}, one directory" if workspace else
                            ("none, folderless " + ("selected files" if selected else "task/artifact lineage"))
                            if folderless else "inherited repository/folder")
         facts["folder"] += " (scope or checking copy: known after start)"

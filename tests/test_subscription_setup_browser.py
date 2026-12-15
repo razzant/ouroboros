@@ -361,6 +361,24 @@ def capture(page, name):
         page.screenshot(path=str(target / f"{name}.png"), animations="disabled")
 
 
+def capture_window_themes(page, name, subject=None):
+    if not os.environ.get("OUROBOROS_UI_EVIDENCE_DIR"):
+        return
+    from playwright.sync_api import expect
+
+    engine = os.environ.get("OUROBOROS_UI_BROWSER_ENGINE", "chromium")
+    previous = page.evaluate("() => window.ouroTheme.choice")
+    try:
+        for theme in ("light", "dark"):
+            page.evaluate("theme => window.ouroTheme.set(theme)", theme)
+            expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            if subject is not None:
+                subject.scroll_into_view_if_needed()
+            capture(page, f"{name}-{engine}-{theme}")
+    finally:
+        page.evaluate("theme => window.ouroTheme.set(theme)", previous)
+
+
 def show_fallback(page):
     """Close and leave Main's model list, then bring the Fallback group into view clear of the pinned footer."""
     from playwright.sync_api import expect
@@ -677,6 +695,8 @@ def test_proposal_for_other_roles_keeps_the_mounted_vision_draft(subscription_ui
 
 
 def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subscription_ui, onboarding, tmp_path, monkeypatch):
+    from playwright.sync_api import expect
+
     from ouroboros import capability_evidence as ce
     from ouroboros.llm import LLMClient
     from ouroboros.provider_models import provider_for_model
@@ -692,25 +712,30 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     read = _setup_state(onboarding)
     assert read['modelProcessingPreferences']['light'] == 'fast'
     ui['bootstrap']['initialState'].update({key: read[key] for key in ('modelProcessingPreferences', TIERS_READ_FIELD)})
+    partial_work_catalog = False
     def catalog(source, profile=None, **_kw):
         profile = profile or "personal"
         row = ui["fixture"]["catalog"]["items"][0]
+        maximum = 500000 if profile == "work" else row["max_context_window"]
+        model = {"id": row["id"], "maxOutputTokens": 8192 if profile == "work" else 4096}
+        if not partial_work_catalog or profile != "work":
+            model["maxContextWindow"] = maximum
         return {"source": source, "credentialProfileId": profile, "accountFingerprint": f"identity-{profile}",
-                "observedAt": ce.utc_now_iso(), "provenance": "fixture",
-                "models": [{"id": row["id"], "maxContextWindow": 500000 if profile == "work" else row["max_context_window"],
-                            "maxOutputTokens": 8192 if profile == "work" else 4096}]}
+                "observedAt": ce.utc_now_iso(), "provenance": "fixture", "models": [model]}
     monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(catalog))
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     # Discovery stores windows; each passive preview binds them through a fresh local catalog read.
     for profile in ("personal", "work"):
         ce.probe(tmp_path, provider="claudexor", model="claudexor::codex=gpt-test", base_url="",
                  options={"source_id": "codex", "credential_profile_id": profile})
+    partial_work_catalog = True  # The current read identifies the work account but no longer lists its window.
     before = ce._store_path(tmp_path).read_bytes()
     def preview(query):
         model = query["model"][0]
         return response_limit_preview(tmp_path, {"model": model, "provider": provider_for_model(model), "base_url": "",
             "use_local": query["local"] == ["true"]}, account=query.get("account", [""])[0], settings=ui["settings"],
-            role=query["role"][0], window=int(query["window"][0]))
+            role=query["role"][0], window=int(query["window"][0]),
+            window_from=query.get("window_from", [""])[0], window_account=query.get("window_account", [""])[0])
     ui["backend"]["response_preview"] = preview
     page.goto(ui["url"] + "/onboarding")
     page.wait_for_selector('#quick-start-btn:not([hidden])')
@@ -718,31 +743,63 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     page.wait_for_selector('[data-model-role="main"]')
     main = page.locator('[data-model-role="main"]')
     light = page.locator('[data-model-role="light"]')
+    vision = page.locator('[data-model-role="vision"]')
+    main_note = main.locator('[data-model-context-note]')
+    light_note = light.locator('[data-model-context-note]')
+    light_account = light.locator('[data-model-role-account]')
     main.locator('[data-model-role-account]').select_option('personal')
+    light_account.select_option('personal')
+    main.locator('.model-role-details > summary').click()
+    light.locator('.model-role-details > summary').click()
+    expect(light_note).to_contain_text('Window 872k tokens (from the server)')
     held_preview = []
-    hold_preview = True
     preview_pattern = '**/api/settings?*account=work&role=light&*'
-    def release_preview(route):
-        body = preview(parse_qs(urlparse(route.request.url).query))
-        route.fulfill(content_type='application/json', body=json.dumps(body))
-    page.route(preview_pattern, lambda route: held_preview.append(route) if hold_preview else release_preview(route))
-    light.locator('[data-model-role-account]').select_option('work')
-    main.locator('summary').click()
-    light.locator('summary').click()
-    assert light.locator('[data-model-context-note]').inner_text() == 'Context limit not known for this route.'
-    page.wait_for_function("() => document.querySelector('[data-model-role=light] [data-model-role-account]').value === 'work'")
+    def window_draft(request):
+        query = parse_qs(urlparse(request.url).query, keep_blank_values=True)
+        return tuple(query[key][0] for key in ('model', 'window', 'window_from', 'window_account'))
+    page.route(preview_pattern, lambda route: held_preview.append(route))
+    with page.expect_request(preview_pattern) as explicit:
+        light_account.select_option('work')
+    expect(light_note).to_have_text('Context limit not known for this route.')
+    expect(light.locator('[data-response-note]')).to_have_text('Reading…')
+    expect(light_account).to_have_value('work')
+    assert window_draft(explicit.value) == ('claudexor::codex=gpt-test', '0', '', '')
     assert held_preview
-    hold_preview = False
-    for route in held_preview:
-        release_preview(route)
+    capture_window_themes(page, 'setup-light-window-reading', light)
+    for pending in held_preview:
+        pending.fulfill(status=503, json={'error': 'The window preview could not be read.'})
+    expect(light.locator('[data-response-note]')).to_contain_text('The window preview could not be read.')
+    expect(light_note).to_have_text('Context limit not known for this route.')
+    expect(light_account).to_have_value('work')
+    capture_window_themes(page, 'setup-light-window-unavailable', light)
     page.unroute(preview_pattern)
-    page.wait_for_function("() => document.querySelector('[data-model-role=light] [data-model-context-note]').textContent.includes('Window 500k')")
-    page.wait_for_function("() => document.querySelector('[data-model-role=main] [data-model-context-note]').textContent.includes('Window 872k')")
-    assert '872k' not in light.locator('[data-model-context-note]').inner_text()
-    assert '500k' not in main.locator('[data-model-context-note]').inner_text()
+    light_account.select_option('personal')
+    expect(light_note).to_contain_text('Window 872k tokens (from the server)')
+    light_account.select_option('work')
+    expect(light_note).to_contain_text('Window 500k tokens (from the server)')
+    expect(main_note).to_contain_text('Window 872k tokens (from the server)')
+    assert '872k' not in light_note.inner_text() and '500k' not in main_note.inner_text()
     main.locator('[data-model-role-context]').fill('1000000')
-    page.wait_for_function("() => document.querySelector('[data-model-role=main] [data-model-context-note]').textContent.includes('set in Settings')")
-    page.locator('[data-model-role="vision"] [data-model-role-account]').select_option('work')
+    expect(main_note).to_contain_text('Window 1M tokens (set in Settings)')
+    # The fixture chose Light explicitly. Vision has no model of its own and follows the draft Main on a different pin.
+    with page.expect_request('**/api/settings?*account=work&role=vision&*') as inherited:
+        vision.locator('[data-model-role-account]').select_option('work')
+    assert window_draft(inherited.value) == ('claudexor::codex=gpt-test', '1000000', 'main', 'personal')
+    vision.locator('.model-role-details > summary').click()
+    vision_note = vision.locator('[data-model-context-note]')
+    expect(vision_note).to_contain_text('Window 500k tokens (from the server)')
+    expect(vision_note).to_contain_text('Main is set to 1M; this account has a smaller confirmed window')
+    expect(vision.locator('[data-model-role-context]')).to_have_value('')
+    expect(light_note).to_contain_text('Window 500k tokens (from the server)')
+    expect(light_note).not_to_contain_text('Main is set to')
+    vision_note.evaluate("el => el.scrollIntoView({block: 'center'})")
+    capture(page, 'setup-vision-inherited-window')
+    capture_window_themes(page, 'setup-vision-inherited-window', vision_note)
+    vision_context = vision.locator('[data-model-role-context]')
+    vision_context.fill('700000')
+    expect(vision_note).to_contain_text('Window 700k tokens (set in Settings)')
+    capture_window_themes(page, 'setup-vision-own-window', vision_note)
+    vision_context.fill('0')  # Restore the draft the rest of the original test exercises.
     page.click('[data-model-add]')
     fallback = page.locator('[data-model-role-group="fallback"]')
     fallback.locator('[data-model-role-source]').select_option('subscription:codex')
@@ -789,9 +846,9 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     assert '1,000,000 tokens, set by you' in summary.inner_text()
     safety = summary.locator('.summary-kv').filter(has=page.get_by_text('Safety Supervisor', exact=True))
     assert 'Uses Light · Codex · gpt-test · Account: work · Processing: Fast' in safety.inner_text()
-    vision = summary.locator('.summary-kv').filter(has=page.get_by_text('Vision', exact=True))
-    assert 'Uses Main' in vision.inner_text()
-    assert 'Account: work' in vision.inner_text()
+    vision_summary = summary.locator('.summary-kv').filter(has=page.get_by_text('Vision', exact=True))
+    assert 'Uses Main' in vision_summary.inner_text()
+    assert 'Account: work' in vision_summary.inner_text()
     reviewers = summary.locator('.summary-kv').filter(has=page.get_by_text('Reviewers', exact=True))
     assert 'codex=gpt-test · Computer: This computer · Auto rotation · Effort: high' in reviewers.inner_text()
     capture(page, "summary-manual")
@@ -800,16 +857,17 @@ def test_model_roles_pin_context_fallback_and_manual_draft_survive_preview(subsc
     body = [body for path, body in ui["posts"] if path == '/api/onboarding/complete'][0]
     assert body['OUROBOROS_MODEL'] == 'claudexor::codex=owner-model'
     assert body['OUROBOROS_MODEL_LIGHT'] == 'claudexor::codex=gpt-test'
+    assert body['OUROBOROS_MODEL_VISION'] == ''
     assert body['OUROBOROS_MODEL_ACCOUNTS']['main'] == 'personal'
     assert body['OUROBOROS_MODEL_ACCOUNTS']['light'] == 'work'
     assert body['OUROBOROS_MODEL_ACCOUNTS']['vision'] == 'work'
     assert body['OUROBOROS_MODEL_ACCOUNTS']['fallback'] == ['', 'work']
-    assert body['OUROBOROS_MODEL_CONTEXT_WINDOWS']['main'] == 1000000
-    # No tier was picked: the blanks two added fallbacks pad the map with, moved, are none. Start and every preview send
-    # the read alone, so Start keeps the saved map and Light's Fast, as Summary showed it above.
+    windows = body['OUROBOROS_MODEL_CONTEXT_WINDOWS']
+    assert [windows.get(role, 0) for role in ('main', 'light', 'vision')] == [1000000, 0, 0]
+    # Moving untiered fallback rows and editing windows are not tier choices: Start and preview send only the read.
     assert tiers not in body and body[TIERS_READ_FIELD] == read[TIERS_READ_FIELD]
-    assert all(tiers not in sent and sent[TIERS_READ_FIELD] == read[TIERS_READ_FIELD]
-               for path, sent in ui['posts'] if path == '/api/onboarding/subagents/preview')
+    previews = [sent for path, sent in ui['posts'] if path == '/api/onboarding/subagents/preview']
+    assert previews and all(tiers not in sent and sent[TIERS_READ_FIELD] == read[TIERS_READ_FIELD] for sent in previews)
     assert body['OUROBOROS_MODEL_FALLBACKS'] == 'openai::second, claudexor::codex=first'
     (row,) = body['OUROBOROS_SUBAGENTS']['items']
     assert (row['subagent_id'], row['review_eligible'], row['effort']) == ('codex', True, 'high')
@@ -1779,6 +1837,7 @@ def test_a_late_main_proposal_leaves_a_window_typed_on_the_inherited_light_with_
     respond(held.pop())  # the proposal arrives now, moving Main to another computer's engine
     page.wait_for_function("document.querySelector('[data-model-role=main] [data-model-role-model]').value === 'gpt-remote'")
     capture(page, 'light-window-under-late-main')
+    capture_window_themes(page, 'setup-light-window-under-late-main', window)
     state = "node => ({ value: node.value, same: node === window.typedWindow, focused: document.activeElement === node })"
     assert window.evaluate(state) == {'value': '6553', 'same': True, 'focused': True}, 'the typed text, its field and focus stay'
     expect(source).to_have_value('inherit')

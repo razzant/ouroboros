@@ -23,6 +23,7 @@ from ouroboros.checkpoint_waits import wait_episode
 from ouroboros.chat_annotations import HistoryPageReceipts, owner_row_receipt as _user_annotation
 from ouroboros.chat_uploads import attachment_views
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
+from ouroboros.deployment_policy import managed_model_roles, served_wait
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
 from ouroboros.host_notice import project_notice_display
 from ouroboros.project_registry_recovery import recovery_notice
@@ -1152,9 +1153,7 @@ def _apply_window_quotas(
     from ouroboros.gateway.task_model_wait import history_wait_overlay
 
     order = order or (lambda m: m.get("ts", ""))
-    live = LIVE.get()
-    combined, model_wait_rows, model_wait_truncated = history_wait_overlay(
-        combined, n_progress, roles=None if live is None else live["managed_roles"])
+    combined, model_wait_rows, model_wait_truncated = history_wait_overlay(combined, n_progress)
     # Separate quotas protect conversation from telemetry bursts; recent child
     # lineage survives on top so the client can rebuild its cards. Older lineage
     # survives only under represented/live topology (#496), preventing orphaned
@@ -1544,9 +1543,14 @@ def _render_history_response(
 
     # A visible summary used its source kind for the attempt join. Only a compact receipt carries
     # that kind on the wire: it supplies replay evidence, not a bubble, quota row or fresh verdict.
+    roles = live["managed_roles"] if live is not None else None
     for message in messages:
         message.pop("summary_kind", None)
         show_requested_executor_route(message)
+        if isinstance(waits := message.get("model_waits"), dict):
+            if roles is None:
+                roles = managed_model_roles()
+            message["model_waits"] = {key: served_wait(row, roles) for key, row in waits.items()}
     messages.extend(replay_evidence_rows(messages, replay_evidence))
     reads = result_cache[_READS]
     partial = reads.failed or reads.projection_failed or PROJECTION_FAILED in (chat_gaps | progress_gaps)

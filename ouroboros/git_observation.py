@@ -6,10 +6,13 @@ import codecs
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
+from pathlib import Path
 import re
 from typing import Callable, Dict, Iterable, Iterator, Optional, Sequence, Union
 
 from ouroboros import argv_budget
+from ouroboros.git_selection import read_git_marker
+from ouroboros.platform_layer import IS_WINDOWS
 
 
 _local_objects_only = ContextVar("git_local_objects_only", default=False)
@@ -23,6 +26,29 @@ def local_git_objects(*, enabled: bool = True) -> Iterator[None]:
         yield
     finally:
         _local_objects_only.reset(token)
+
+
+def git_output_line(raw: bytes) -> str:
+    """Remove only Git's final line terminator, never bytes in the reported path."""
+    ending = b"\r\n" if IS_WINDOWS and raw.endswith(b"\r\n") else b"\n"
+    return raw.removesuffix(ending).decode("utf-8", "surrogateescape")
+
+
+def git_reflog_empty(repo: Path, address: str) -> bool:
+    """Whether Git's absolute reflog address is absent or empty in its own domain."""
+    from ouroboros import work_domain
+
+    path = Path(address)
+    if not path.is_absolute():
+        return False
+    in_work = work_domain.is_work(repo)
+    if in_work:
+        path = work_domain.mapped_host_path(address)
+    try:
+        return not work_domain.read_in_work(path, limit=1, timeout_sec=5) if in_work else path.stat().st_size == 0
+    except FileNotFoundError as exc:
+        # A missing executor is not a missing file. The reader names the file only on a settled ENOENT.
+        return not in_work or (exc.filename == str(path) and not getattr(exc, "process_not_started", False))
 
 
 def numstat_paths(output: Union[str, bytes], command: Sequence[str],
@@ -121,6 +147,24 @@ def host_git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     result[f"GIT_CONFIG_KEY_{slot}"] = "diff.autoRefreshIndex"
     result[f"GIT_CONFIG_VALUE_{slot}"] = "false"
     return result
+
+
+def merge_head_record(repo: Path, raw_path: bytes) -> str:
+    """One full object ID, or '' only for a missing MERGE_HEAD at Git's reported path."""
+    if not raw_path.endswith(b"\n"):
+        raise ValueError("Git did not return the MERGE_HEAD path")
+    path = repo / os.fsdecode(raw_path.removesuffix(b"\n").removesuffix(b"\r"))
+    if path.name != "MERGE_HEAD":
+        raise ValueError("Git returned an invalid MERGE_HEAD path")
+    try:
+        value = read_git_marker(path, 128)
+    except FileNotFoundError:
+        if not path.parent.is_dir():
+            raise ValueError("the worktree's Git directory is unavailable")
+        return ""
+    if re.fullmatch(rb"[a-f0-9]{40}(?:[a-f0-9]{24})?", value):
+        return value.decode("ascii")
+    raise ValueError("MERGE_HEAD is not a single valid object ID")
 
 
 def unhide_live_entries(git: Callable[..., bytes], present: Callable[[str], bool]) -> set[str]:

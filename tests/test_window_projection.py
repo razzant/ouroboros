@@ -134,6 +134,44 @@ def test_subscription_preview_binds_stored_windows_to_the_live_catalog(
     assert ce._store_path(tmp_path).read_bytes() == before
 
 
+@pytest.mark.parametrize("age_hours,listed,expected", [(1, 0, 250_000), (25, 0, 1_200_000), (1, 500_000, 500_000)])
+def test_partial_subscription_catalog_keeps_only_a_fresh_exact_window(tmp_path, monkeypatch, age_hours, listed, expected):
+    from datetime import timedelta
+
+    from ouroboros.llm import LLMClient
+    from ouroboros.response_limits import response_limit_preview
+
+    model = "claudexor::fixture-source=model"
+    route = dict(provider="claudexor", model=model, base_url="", use_local=False)
+    options = dict(source_id="fixture-source", credential_profile_id="account-b", account_fingerprint="fingerprint-b")
+    fp = ce.route_fingerprint(provider="claudexor", model=model, options=options)
+    now = ce.utc_now()
+    cached_at = (now - timedelta(hours=age_hours)).isoformat()
+    catalog_at = now.isoformat()
+    ce._store_evidence(tmp_path, "probes", fp, ce.CapabilityEvidence(250_000, "confirmed", "provider_metadata", fp,
+        model=model, provider="claudexor", ts=cached_at, provenance="fixture", **options).to_json())
+    before = ce._store_path(tmp_path).read_bytes()
+    reads = []
+
+    def catalog(source, profile=None, *, requested_model=None):
+        reads.append((source, profile, requested_model))
+        row = {"id": "model", "maxOutputTokens": 4096, **({"contextWindow": listed} if listed else {})}
+        return {"source": source, "credentialProfileId": profile, "accountFingerprint": "fingerprint-b",
+                "observedAt": catalog_at, "provenance": "fixture", "models": [row]}
+
+    monkeypatch.setattr(LLMClient, "claudexor_model_catalog", staticmethod(catalog))
+    monkeypatch.setattr(ce, "_save", lambda *a: pytest.fail("Preview wrote evidence"))
+    preview = response_limit_preview(tmp_path, route, account="account-b", role="light", window=1_200_000,
+                                     window_from="main", window_account="account-a")
+    assert reads == [("fixture-source", "account-b", "model")]
+    assert preview["window"]["tokens"] == expected
+    assert preview["window"]["observed_at"] == (catalog_at if listed else cached_at if age_hours == 1 else "")
+    assert preview["window_inheritance"]["limited_by_account"] is (age_hours == 1)
+    assert preview["response_limit"]["max_output_tokens"] == 4096
+    assert preview["response_limit"]["observed_at"] == catalog_at
+    assert ce._store_path(tmp_path).read_bytes() == before
+
+
 @pytest.mark.parametrize("source,label", [("user_setting", "set in Settings"), ("owner_ack", "owner confirmation"),
                                         ("provider_metadata", "server metadata")])
 def test_shared_window_labels_name_the_source_without_a_reader_perspective(source, label):

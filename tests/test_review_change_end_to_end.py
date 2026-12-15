@@ -107,6 +107,67 @@ def test_review_change_on_the_system_index_is_the_commit_gates_brief(staged_body
     assert shared.git(repo, "rev-parse", "HEAD") == head
 
 
+@pytest.mark.parametrize("case,reason,detail", [
+    ("rename", "preflight", "removes the version carrier(s)"),
+    ("head-moved", "infra_failure", "the reading folder's HEAD is not the pinned review parent"),
+    ("tab-in-name", "preflight", "conftest.py contains test functions"),
+])
+def test_the_public_frozen_index_review_preserves_preflight_evidence(staged_body, tmp_path, monkeypatch, case, reason, detail):
+    """Through review_change, a renamed carrier is removed and a moved HEAD is unavailable evidence."""
+    import os
+
+    repo = Path(staged_body["repo"])
+    shared.git(repo, "config", "diff.renames", "true")
+    readme = repo / "README.md"
+    readme.write_text("[![Version 1.2.3](https://img.shields.io/badge/version-1.2.3-green.svg)]\n"
+                      "## Version History\n| 1.2.3 | today | release |\n", encoding="utf-8")
+    shared.git(repo, "add", "README.md")
+    shared.git(repo, "commit", "-qm", "base with a release carrier")
+    base = shared.git(repo, "rev-parse", "HEAD")
+    if case == "tab-in-name":
+        if os.name == "nt":
+            pytest.skip("Windows does not permit a tab in a filename")
+        added = repo / "fixtures\tarchive" / "conftest.py"
+        added.parent.mkdir()
+        added.write_text("def test_stays_in_a_test_file(): pass\n", encoding="utf-8")
+        shared.git(repo, "add", "-A")
+    else:
+        shared.git(repo, "mv", "README.md", "archived-readme.md")
+        assert shared.git(repo, "diff", "--cached", "--name-status") == "R100\tREADME.md\tarchived-readme.md"
+    tree = shared.git(repo, "write-tree")
+    classify = review_mod._review_preflight
+    observed = []
+
+    def observe(ctx, *args):
+        same_parent = classify(ctx, *args)
+        observed.append((ctx._last_review_block_reason, same_parent))
+        return same_parent
+
+    monkeypatch.setattr(review_mod, "_review_preflight", observe)
+    if case == "head-moved":
+        capture = review_mod._capture_triad_staged_diff
+
+        def move_head(*args, **kwargs):  # after the review froze the previous HEAD and this exact index
+            shared.git(repo, "commit", "-qm", "HEAD advances to the reviewed tree")
+            assert shared.git(repo, "write-tree") == tree
+            return capture(*args, **kwargs)
+
+        monkeypatch.setattr(review_mod, "_capture_triad_staged_diff", move_head)
+    sent = []
+    monkeypatch.setattr(substrate, "run_review_request", shared.golden_substrate(sent))
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "review-drive")
+    result = run_review_change(ctx, root="system_repo", subject="index", goal="Inspect the prepared index.", scope="Fixture delta")
+    assert observed == [(reason, case != "head-moved")] and sent, (observed, result)
+    record = review_ledger.load_record(ctx.drive_root, result["record_id"])
+    assert (record["subject"]["base"], record["subject"]["tree_sha"]) == (base, tree)
+    [finding] = [row for row in record["preflight_execution"]["observed"] if row["source"] == "review_preparation"]
+    expected = "PREFLIGHT_UNAVAILABLE" if case == "head-moved" else "PREFLIGHT_BLOCKED"
+    assert expected in finding["message"] and detail in finding["message"], finding
+    assert finding["continued_under"] == "the author's decision"
+    if case == "rename":
+        assert "in README.md" in finding["message"] and "in archived-readme.md" not in finding["message"]
+
+
 QUESTIONS = ["Does the proposal's constant reach every caller of the helper?", "Which test pins the new value?"]
 PRIOR_OBLIGATION = "ob-prior-round-7"
 
@@ -624,6 +685,270 @@ def _paid_rows(drive: Path, project: Path, *, paid_only: bool = True) -> list:
             if row.paid or not paid_only]
 
 
+def _legacy_system_index_patch(monkeypatch, repo):
+    """Use the old input door's actual Git invocation, not a fabricated digest."""
+    from ouroboros.tools import review_subject
+
+    shared.git(repo, "config", "core.abbrev", "5")
+    shared.git(repo, "config", "diff.mnemonicPrefix", "true")
+    capture = review_subject._patch
+
+    def old_patch(root, *refs, gate=False, expected_sha=""):
+        if gate and len(refs) == 2 and not expected_sha:
+            return capture(root, "--cached")
+        return capture(root, *refs, gate=gate, expected_sha=expected_sha)
+
+    monkeypatch.setattr(review_subject, "_patch", old_patch)
+    patch, digest = capture(repo, "--cached")
+    assert b"diff --git c/" in patch and digest != capture(repo, "--cached", gate=True)[1]
+    return digest
+
+
+def test_a_settled_legacy_system_index_review_is_reused_from_its_archive(staged_body, tmp_path, monkeypatch):
+    repo, drive = Path(staged_body["repo"]), tmp_path / "operation-drive"
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="old-author")
+    ask = dict(root="system_repo", subject="index", goal=GOAL, scope=SCOPE)
+    sends = []
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "unlimited")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+    with monkeypatch.context() as old:
+        legacy_digest = _legacy_system_index_patch(old, repo)
+        first = run_review_change(ctx, **ask)
+    assert (first["state"], first["aggregate"], first["subject"]["diff_sha"]) == ("settled", "PASS", legacy_digest)
+    [paid] = _paid_rows(drive, repo)
+    hot = review_ledger.index_path(drive)
+    hot.replace(hot.with_name("index.20261213T195000.jsonl"))
+    shared.git(repo, "config", "core.abbrev", "14")  # the historical abbreviation cannot be recreated from present settings
+    shared.git(repo, "config", "diff.mnemonicPrefix", "false")
+    reader = ToolContext(repo_dir=repo, drive_root=drive, task_id="new-author")
+    reused = run_review_change(reader, **ask)
+    assert (reused["record_id"], reused["reused"], reused["cost"]["usd"]) == (first["record_id"], True, 0.0)
+    assert reused["subject"] == first["subject"] and len(sends) == 3
+    assert [row.review_retry_key for row in _paid_rows(drive, repo)] == [paid.review_retry_key]
+
+    lost = review_ledger.record_path(drive, first["record_id"])
+    saved = lost.replace(lost.with_suffix(".held"))
+    try:
+        with pytest.raises(ValueError, match="indexed prior review"):
+            run_review_change(reader, **ask)
+        assert len(sends) == 3
+    finally:
+        saved.replace(lost)
+
+    for changed in ({"goal": "A different intent"}, {"reviewers": ["t1"], "reason": "Review only with t1"}):
+        fresh = run_review_change(reader, **{**ask, **changed})
+        assert not fresh["reused"] and fresh["record_id"] != first["record_id"]
+    new_parent = shared.git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "An equal tree on another parent")
+    shared.git(repo, "reset", "--soft", new_parent)
+    fresh = run_review_change(reader, **ask)
+    assert not fresh["reused"] and (fresh["subject"]["base"], fresh["subject"]["tree_sha"]) == (
+        new_parent, first["subject"]["tree_sha"])
+    assert len(sends) > 3 and all(send["retry_key"] != paid.review_retry_key for send in sends[3:])
+
+
+@pytest.mark.parametrize("retry", ["alias", "disabled"])
+def test_a_pending_legacy_system_index_rejoins_the_original_seat_after_restart(staged_body, tmp_path, monkeypatch, retry):
+    from ouroboros import review_pause
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    repo, drive = Path(staged_body["repo"]), tmp_path / "operation-drive"
+    ctx = _receptive_author(ToolContext(repo_dir=repo, drive_root=drive, task_id="author"))
+    catalog = _adviser_pool(monkeypatch)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    sends = []
+    token = "invocation-old-system-index"
+    answer, starts = _pending_then_answering_seat("t2", token)
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
+    ask = dict(root="system_repo", subject="index", goal=GOAL, scope=SCOPE, reviewers=["t2"], reason="An adviser")
+    with monkeypatch.context() as old, review_pause.receptive_author(review_pause.receptive_binding(ctx)):
+        legacy_digest = _legacy_system_index_patch(old, repo)
+        first = run_review_change(ctx, **ask)
+    checkout = Path(first["subject"]["checkout"])
+    assert first["state"] == "pending" and checkout.is_dir() and len(sends) == 1
+    assert first["subject"]["diff_sha"] == legacy_digest and sends[0]["session_root"] == str(checkout)
+    shared.git(repo, "config", "diff.mnemonicPrefix", "false")
+
+    # Same selector spelling and intent, different role: t2 alone vs. the full pool plus t2 on coupling.
+    with monkeypatch.context() as completed:
+        completed.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+        counted = run_review_change(ctx, **{**ask, "reviewers": [], "coupling_only": ["t2"]})
+    assert counted["record_id"] != first["record_id"] and counted["panel"]["seats"] == 2
+    assert sorted(send["slot_id"] for send in sends[1:]) == ["s1", "t1", "t2"]
+    assert not any(send["reconcile_only"] for send in sends[1:])
+    assert review_ledger.load_record(drive, first["record_id"])["state"] == "pending"
+
+    retry_ask = ask
+    if retry == "alias":
+        from ouroboros.configured_subagents import parse_configured_subagents, roster_handles
+        from ouroboros.reviewer_slot_config import _catalog_settings
+
+        handle = roster_handles(parse_configured_subagents(catalog), _catalog_settings(None))["t2"]
+        assert handle != "t2"
+        retry_ask = {**ask, "reviewers": [handle]}
+    else:
+        set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/gpt-5.6-sol", effort="high")))
+    restarted = ToolContext(repo_dir=repo, drive_root=drive, task_id=ctx.task_id)
+    lost = review_ledger.record_path(drive, first["record_id"])
+    saved = lost.replace(lost.with_suffix(".held"))
+    try:
+        with pytest.raises(ValueError, match=r"original selection is unavailable.*review_status\(.*No new review was sent"):
+            run_review_change(restarted, **retry_ask)
+        assert checkout.is_dir() and len(sends) == 4
+    finally:
+        saved.replace(lost)
+    again = run_review_change(restarted, **retry_ask)
+    assert (again["record_id"], again["state"], again["aggregate"]) == (first["record_id"], "settled", "NOT_PERFORMED")
+    assert again["subject"]["diff_sha"] == legacy_digest and again["subject"]["checkout"] == str(checkout)
+    assert len(sends) == 5 and len(starts) == 1 and sends[-1]["reconcile_only"]
+    for field in ("operation_id", "retry_key", "session_root"):
+        assert sends[-1][field] == sends[0][field]
+    assert sends[-1]["retry_state"] == {"pending_invocation_id": token}
+    assert len(_paid_rows(drive, repo)) == 2
+
+
+@pytest.mark.parametrize("spelling", ["current", "legacy"])
+def test_an_open_narrow_index_panel_cannot_answer_an_omitted_pool_with_coupling(staged_body, tmp_path, monkeypatch, spelling):
+    """Counted selections can collide under both the exact and the historical patch key."""
+    from ouroboros import review_pause
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    repo, drive = Path(staged_body["repo"]), tmp_path / "operation-drive"
+    ctx = _receptive_author(ToolContext(repo_dir=repo, drive_root=drive, task_id="author"))
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("t1", "openai/gpt-5.6-sol", effort="high"),
+        pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session", profile_id="pinned", effort="high"),
+        pool_seat("s1", "openai/gpt-5.6-sol", delivery="native", effort="xhigh", marked=False)))
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    sends = []
+    pending, starts = _pending_then_answering_seat("t2", "narrow-operation")
+    narrow = dict(root="system_repo", subject="index", goal=GOAL, scope=SCOPE, reviewers=["t2"])
+    with monkeypatch.context() as seed, review_pause.receptive_author(review_pause.receptive_binding(ctx)):
+        if spelling == "legacy":
+            _legacy_system_index_patch(seed, repo)
+        seed.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+        first = run_review_change(ctx, **narrow)
+    assert first["state"] == "pending" and first["panel"]["assigned"] == ["t2"] and len(starts) == 1
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+    with review_pause.receptive_author(review_pause.receptive_binding(ctx)):
+        full = run_review_change(ctx, **{**narrow, "reviewers": [], "coupling_only": ["s1"]})
+    assert full["record_id"] != first["record_id"] and full["subject"]["checkout"] != first["subject"]["checkout"]
+    assert set(full["panel"]["assigned"]) == {"t1", "t2"} and full["panel"]["additional"] == ["s1"]
+    assert sorted(send["slot_id"] for send in sends[1:]) == ["s1", "t1", "t2"]
+    assert all(not send["reconcile_only"] for send in sends[1:])
+    assert review_ledger.load_record(drive, first["record_id"])["state"] == "pending"
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+    cold = ToolContext(repo_dir=repo, drive_root=drive, task_id=ctx.task_id)
+    assert run_review_change(cold, **narrow)["record_id"] == first["record_id"]
+    assert sends[-1]["operation_id"] == sends[0]["operation_id"] and sends[-1]["retry_key"] == sends[0]["retry_key"]
+    assert sends[-1]["reconcile_only"] and len(starts) == 1 and len(sends) == 5
+
+
+def test_the_exact_open_index_request_precedes_a_historical_counted_match(staged_body, tmp_path, monkeypatch):
+    """Two legitimate old purchases overlap: the exact one must win even if the other one is newer."""
+    from ouroboros.tools import review_subject
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    repo, drive = Path(staged_body["repo"]), tmp_path / "operation-drive"
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="author")
+    _adviser_pool(monkeypatch)
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    sends = []
+    ask = dict(root="system_repo", subject="index", goal=GOAL, scope=SCOPE, reviewers=["t2"])
+    pending, starts = _pending_then_answering_seat("t2", "exact-adviser")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+    exact = run_review_change(ctx, **ask)
+    with monkeypatch.context() as legacy:
+        if hasattr(review_change, "collect_index_round"):
+            legacy.setattr(review_change, "collect_index_round", lambda *_a, **_k: None)  # seed an overlap the old door allowed
+        legacy_digest = _legacy_system_index_patch(legacy, repo)
+        set_review_pool(legacy, pool_roster(
+            pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session", profile_id="pinned", effort="high")))
+        other, _ = _pending_then_answering_seat("t2", "historical-counted")
+        legacy.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=other))
+        historical = run_review_change(ctx, **ask)
+    assert exact["state"] == historical["state"] == "pending" and historical["panel"]["assigned"] == ["t2"]
+    assert historical["subject"]["diff_sha"] == legacy_digest != exact["subject"]["diff_sha"]
+    assert review_subject.staged_patch(repo)[1] == exact["subject"]["diff_sha"] and len(sends) == 2
+    cold = ToolContext(repo_dir=repo, drive_root=drive, task_id=ctx.task_id)
+    assert run_review_change(cold, **ask)["record_id"] == exact["record_id"]
+    assert sends[-1]["reconcile_only"] and sends[-1]["operation_id"] == sends[0]["operation_id"] and len(starts) == 1
+    assert review_ledger.load_record(drive, historical["record_id"])["state"] == "pending" and len(sends) == 3
+
+
+@pytest.mark.parametrize("surface", ["change", "preflight"])
+def test_an_explicit_index_base_does_not_hold_the_implicit_head_request(staged_body, tmp_path, monkeypatch, surface):
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    repo = Path(staged_body["repo"])
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "base-selection", task_id="author")
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("t1", "openai/gpt-5.6-sol", delivery="native"),
+        pool_seat("t2", "openai/gpt-5.6-astra", delivery="native")))
+    sends = []
+
+    def answer_both_questions(_request, slot, actor, **_kwargs):
+        # Both rows retrieve here; the golden t1 packet answer cannot produce a reusable verdict.
+        actor.raw_text = shared.ANSWERS["s1"]
+        actor.usage = {**shared.GOLDEN_USAGE["t1"], "resolved_model": slot.model}
+        return actor
+
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer_both_questions))
+    ask = dict(root="system_repo", subject="index", surface=surface, goal=GOAL, scope=SCOPE, reason="One seat")
+    first = run_review_change(ctx, **ask, base="HEAD", reviewers=["t1"])
+    second = run_review_change(ctx, **ask, reviewers=["t2"])
+    assert first["state"] == second["state"] == "settled" and first["record_id"] != second["record_id"]
+    assert first["aggregate"] == second["aggregate"] == "PASS", (first, second)
+    assert first["subject"]["tree_sha"] == second["subject"]["tree_sha"]
+    again = run_review_change(ctx, **ask, base="HEAD", reviewers=["t1"])
+    assert (again["reused"], again["record_id"], again["aggregate"], again["cost"]["usd"]) == (
+        True, first["record_id"], "PASS", 0.0)
+    assert [send["slot_id"] for send in sends] == ["t1", "t2"]
+    assert [row.review_record_id for row in _paid_rows(ctx.drive_root, repo)] == [first["record_id"], second["record_id"]]
+
+
+def test_a_pending_index_adviser_keeps_its_delivery_after_the_catalog_changes(staged_body, tmp_path, monkeypatch):
+    """A historical adviser role is the original assignment, regardless of today's ability to retrieve."""
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    def catalog(patch, delivery):
+        set_review_pool(patch, pool_roster(
+            pool_seat("t1", "openai/gpt-5.6-sol", effort="high"),
+            pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session", profile_id="pinned", effort="high", marked=False),
+            pool_seat("s1", "openai/gpt-5.6-sol", delivery=delivery, effort="xhigh", marked=False)))
+
+    repo, drive = Path(staged_body["repo"]), tmp_path / "operation-drive"
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="author")
+    catalog(monkeypatch, "native")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")  # there is room to buy a duplicate if lookup fails
+    sends = []
+    pending, starts = _pending_then_answering_seat("t2", "advisers-with-old-delivery")
+    ask = dict(root="system_repo", subject="index", reviewers=["t2", "s1"], goal=GOAL, scope=SCOPE)
+    with monkeypatch.context() as legacy:
+        from ouroboros.tools.review_change_custody import _adviser_key
+
+        _legacy_system_index_patch(legacy, repo)
+        legacy.setattr(review_change, "index_dispatch_key", lambda key, request, panel: _adviser_key(key, panel),
+                       raising=False)
+        legacy.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+        first = run_review_change(ctx, **ask)
+    assert first["state"] == "pending" and len(starts) == 1 and len(sends) == 2
+    review_ledger.revise_record(drive, first["record_id"], lambda row: {
+        **row, "panel": {key: value for key, value in row["panel"].items() if key != "requested_role_ids"}})
+    _forget_reserved_review_selection(drive, first["record_id"])
+    catalog(monkeypatch, "packet")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+    cold = ToolContext(repo_dir=repo, drive_root=drive, task_id=ctx.task_id)
+    collected = run_review_change(cold, **ask)
+    assert collected["record_id"] == first["record_id"] and collected["state"] == "settled"
+    assert [(row["seat_id"], row["parts"], row["operation_id"]) for row in collected["rows"]] == [
+        (row["seat_id"], row["parts"], row["operation_id"]) for row in first["rows"]]
+    assert len(sends) == 3 and sends[-1]["reconcile_only"] and len(_paid_rows(drive, repo)) == 1
+
+
 def test_a_rerun_of_a_pending_round_rejoins_its_operation_and_passes_a_reached_ceiling(tmp_path, monkeypatch):
     """S2-2, in one process. A wave whose delegated seat is still running settles
     ``pending`` and keeps its checkout. The identical request then COLLECTS that
@@ -655,6 +980,9 @@ def test_a_rerun_of_a_pending_round_rejoins_its_operation_and_passes_a_reached_c
     rerun = run_review_change(ctx, **ask)
     assert (rerun["state"], rerun["aggregate"], rerun["reused"]) == ("settled", "PASS", False), rerun
     assert rerun["record_id"] == first["record_id"]
+    # The first call bought the wave; collecting it costs $0, beside the same purchase's whole bill.
+    assert (rerun["cost"], rerun["review_wave_id"]) == ({"usd": 0.0, "unknown": False}, first["review_wave_id"])
+    assert first["cost"]["usd"] == rerun["wave_cost"]["usd"] == 0.0325
     record = review_ledger.load_record(ctx.drive_root, rerun["record_id"])
     assert record["revision"] == 2 and record["dispatch_refusal"] is None
     assert rerun["subject"]["checkout"] == str(checkout)  # the round's path, not a new one
@@ -995,12 +1323,17 @@ def test_commit_gate_interruption_before_first_seat_keeps_frozen_reading_only(st
     assert not any(checkouts.iterdir()), "no seat registered, so the frozen checkout went with the caller"
     assert not any(attempt.paid for attempt in load_state(ctx.drive_root).attempts)
 
-    [row] = load_state(ctx.drive_root).attempts[0].triad_raw_results
+    reserved = load_state(ctx.drive_root).attempts[0]
+    [row] = reserved.triad_raw_results
     assert (row["slot_id"], row["late_result_pending"]) == ("s1", True), "its reserved roster stays recorded"
 
     # Pre-dispatch is not proven by a typed cause, so the same call collects; it never sends again.
     again = git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
-    assert not sends and "no second dispatch" in again
+    assert not sends, again
+    payload = json.JSONDecoder().raw_decode(again, again.index("\n{") + 1)[0]
+    assert payload["review_reference"]["attempt"] == reserved.attempt, payload
+    outcome = payload["review_outcome"]
+    assert (outcome["review_retry_key"], outcome["late_result_pending"]) == (reserved.review_retry_key, True), outcome
     assert not any(attempt.paid for attempt in load_state(ctx.drive_root).attempts)
     assert shared.git(project, "rev-parse", "HEAD") == head
 
@@ -1230,6 +1563,8 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
     times out): it fails before any dispatch, and the checkout the earlier wave
     retained stays, because its reviewer still reads it. The next rerun rejoins the
     exact invocation there. A FIRST wave failing the same way leaves no checkout."""
+    from ouroboros.tools import review_change_custody
+
     ctx, project = _foreign_project(tmp_path, monkeypatch)
     (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
     shared.git(project, "add", "app.py")
@@ -1245,7 +1580,7 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
     assert first["state"] == "pending", first
     checkout = Path(first["subject"]["checkout"])
     with monkeypatch.context() as failing:
-        failing.setattr(review_change, "pending_round_attempt", unreadable)
+        failing.setattr(review_change_custody, "pending_round_attempt", unreadable)
         with pytest.raises(TimeoutError):
             run_review_change(ctx, **ask)
     assert checkout.is_dir() and len(sends) == 3  # nothing dispatched; the reviewer's checkout kept
@@ -1259,7 +1594,7 @@ def test_a_failed_custody_read_keeps_the_retained_checkout_and_the_next_rerun_re
 
     checkouts = Path(ctx.drive_root) / "state" / CHECKOUT_SUBDIR
     with monkeypatch.context() as failing:
-        failing.setattr(review_change, "pending_round_attempt", unreadable)
+        failing.setattr(review_change_custody, "pending_round_attempt", unreadable)
         with pytest.raises(TimeoutError):
             run_review_change(ctx, **{**ask, "goal": "Another brief"})
     assert len(sends) == 4 and not [path for path in checkouts.iterdir()]  # a fresh checkout is not kept
@@ -1423,11 +1758,11 @@ def test_the_commit_gate_judges_a_bound_candidate_by_the_serving_handbook_and_re
     assert shared.git(serving, "status", "--porcelain") == ""
 
 
-def _adviser_pool(monkeypatch) -> None:
+def _adviser_pool(monkeypatch) -> str:
     """The golden rows with ``t2`` left unticked: an enabled adviser, never in the counted pool."""
     from tests.review_pool_rosters import pool_roster, pool_seat
 
-    set_review_pool(monkeypatch, pool_roster(
+    return set_review_pool(monkeypatch, pool_roster(
         pool_seat("t1", "openai/gpt-5.6-sol", effort="high"),
         pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session", profile_id="pinned", effort="high", marked=False),
         pool_seat("s1", "openai/gpt-5.6-sol", delivery="native", effort="xhigh")))
@@ -1552,11 +1887,38 @@ def test_disabled_adviser_rejoin_matches_the_requested_round_when_prefixes_overl
     assert broader["panel"]["additional"] == ["t2", "t3"]
 
     set_review_pool(monkeypatch, pool_roster(pool_seat("t1", "openai/gpt-5.6-sol", effort="high")))
+    # The flat name set is identical to the broader ask; t3's question is not.
+    with pytest.raises(review_change.ReviewChangeArgumentError, match="REVIEWER_UNKNOWN"):
+        run_review_change(ctx, **first_ask, coupling_only=["t3"])
+    assert [send["slot_id"] for send in sends] == ["t2", "t2"]
     collected = run_review_change(ctx, **first_ask)
     assert collected["record_id"] == first["record_id"]
     assert collected["aggregate"] == "NOT_PERFORMED"
     assert sends[-1]["slot_id"] == "t2" and sends[-1]["reconcile_only"] is True
     assert len(starts) == 2
+
+
+def test_an_external_index_rejoins_only_the_original_role_selection(tmp_path, monkeypatch):
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("t1", "openai/gpt-5.6-sol", delivery="native"),
+        pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session")))
+    (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    sends = []
+    pending, starts = _pending_then_answering_seat("t2", "named-before-coupling")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+    ask = dict(subject="index", goal="Bump", scope="app.py")
+    first = run_review_change(ctx, **ask, reviewers=["t2"])
+    assert first["state"] == "pending" and len(starts) == 1
+    with monkeypatch.context() as fresh:
+        fresh.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+        full = run_review_change(ctx, **ask, coupling_only=["t2"])
+    assert full["record_id"] != first["record_id"] and set(full["panel"]["assigned"]) == {"t1", "t2"}
+    assert run_review_change(ctx, **ask, reviewers=["t2"])["record_id"] == first["record_id"]
+    assert len(starts) == 1 and sends[-1]["reconcile_only"] and sends[-1]["operation_id"] == sends[0]["operation_id"]
 
 
 @pytest.mark.parametrize("change", ["untick", "disable"])
@@ -1586,6 +1948,273 @@ def test_unticking_a_reviewer_while_its_counted_round_runs_collects_that_round_n
     assert (again["record_id"], again["state"], again["aggregate"]) == (first["record_id"], "settled", "PASS"), again
     assert len(sends) == 2 and sends[1]["reconcile_only"] is True and sends[1]["retry_key"] == sends[0]["retry_key"]
     assert again["panel"]["seats"] == 1 and again["panel"]["additional"] == []
+
+
+@pytest.mark.parametrize("case", [
+    "recordless-effort", "missing-record-file", "legacy-pool-overlap", "legacy-effort-omitted",
+    "recorded-effort-omitted", "recorded-effort-added", "recorded-exact", "head-alias",
+])
+def test_an_external_index_does_not_buy_a_replacement_for_an_unresolved_round(tmp_path, monkeypatch, case):
+    from ouroboros.tools.preflight_review import _handle_review_status
+    from ouroboros.review_state import update_state
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("t1", "openai/gpt-5.6-sol", delivery="native"),
+        pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session")))
+    (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    sends = []
+    answer, starts = _pending_then_answering_seat("t2", "unanswered-external-start")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    brief = dict(subject="index", goal="Bump", scope="app.py")
+    ask = {**brief, "reviewers": ["t2"]}
+    original = dict(ask)
+    if case == "legacy-pool-overlap":
+        original = {**brief, "coupling_only": ["t2"]}
+    elif case == "head-alias":
+        original["base"] = "HEAD"
+    elif case != "recorded-effort-added":
+        original["reviewer_effort"] = "high"
+    if case in {"recordless-effort", "missing-record-file", "recorded-exact", "recorded-effort-added"}:
+        ask["reviewer_effort"] = "high"
+    first = run_review_change(ctx, **original)
+    assert first["state"] == "pending" and len(starts) == 1
+    first_sends = list(sends)
+    assert {s["slot_id"] for s in first_sends} == ({"t1", "t2"} if case == "legacy-pool-overlap" else {"t2"})
+    [paid] = _paid_rows(ctx.drive_root, project)
+    if case != "head-alias":
+        assert paid.review_record_id == first["record_id"]
+        if case.startswith("legacy-") or case in {"recordless-effort", "missing-record-file"}:
+            def legacy(state):
+                [row] = [item for item in state.attempts if item.paid]
+                row.review_selection = {}
+                row.adviser_selectors = ["t2"]  # the old writer kept this union, not the original roles or effort
+                if case == "recordless-effort":
+                    row.review_record_id = ""
+            update_state(ctx.drive_root, legacy)
+        review_ledger.record_path(review_ledger.ledger_root(ctx), first["record_id"]).unlink()
+    if case not in {"head-alias", "recorded-exact"}:
+        out = review_change._handle_review_change(ctx, **ask)
+        args = {key: getattr(paid, key) for key in ("repo_key", "tool_name", "task_id", "attempt")}
+        call = ", ".join(f"{key}={json.dumps(value)}" for key, value in args.items())
+        assert f"review_status({call}, include_raw=true)" in out, out
+        assert "No new review was sent" in out and sends == first_sends
+        status = json.loads(_handle_review_status(ctx, **args, include_raw=True))
+        assert status["selected_commit_attempt"]["paid"] and status["raw_evidence"]["attempt_number"] == paid.attempt
+        assert "wave_reader" not in status and "review_reference" not in status
+        if case != "recordless-effort":
+            assert status["wave_record"]["record_id"] == paid.review_record_id
+            assert "missing" in status["wave_record"]
+    else:
+        out = run_review_change(ctx, **ask)
+        assert (out["record_id"], out["state"]) == (first["record_id"], "settled"), out
+        assert len(sends) == 2 and sends[-1]["reconcile_only"]
+        assert sends[-1]["operation_id"] == sends[0]["operation_id"]
+    assert len(starts) == 1
+    assert [row.attempt for row in _paid_rows(ctx.drive_root, project)] == [paid.attempt]
+
+
+def _forget_reserved_review_selection(drive, record_id):
+    from ouroboros.review_state import update_state
+
+    def legacy(state):
+        [row] = [item for item in state.attempts if item.review_record_id == record_id]
+        row.review_selection = {}
+
+    update_state(drive, legacy)
+
+
+@pytest.mark.parametrize("source", [
+    "readable", "missing_first", "missing_both", "missing_catalog",
+    "settled_missing_first", "settled_missing_second", "settled_corrupt_second",
+    "archived_missing_first", "archived_missing_second",
+])
+def test_an_open_round_is_not_selected_by_its_old_catalog_handle(tmp_path, monkeypatch, source):
+    from ouroboros.configured_subagents import roster_handles
+    from ouroboros.reviewer_slot_config import _catalog_settings, _parse_catalog
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "3")
+    (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    sends = []
+
+    def catalog(seat):
+        set_review_pool(monkeypatch, pool_roster(pool_seat(seat, "codex=gpt-5.6-sol", kind="agent_session")))
+        settings = _catalog_settings()
+        return roster_handles(_parse_catalog(settings), settings)[seat]
+
+    handle = catalog("s1")
+    ask = dict(subject="index", goal="Bump", scope="app.py", reviewers=[handle])
+    pending, first_starts = _pending_then_answering_seat("s1", "original-s1")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+    first = run_review_change(ctx, **ask)
+    assert first["state"] == "pending" and len(first_starts) == 1
+
+    assert catalog("t2") == handle
+    settled = source.startswith(("settled_", "archived_"))
+    pending, second_starts = _pending_then_answering_seat("t2", "replacement-t2")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot",
+                        shared.golden_physical_seam(sends, answer=None if settled else pending))
+    second = run_review_change(ctx, **ask)
+    assert (second["state"], len(second_starts)) == (("settled", 0) if settled else ("pending", 1)), second
+    assert first["record_id"] != second["record_id"]
+    drive = review_ledger.ledger_root(ctx)
+    assert sends[1]["retry_key"].startswith(sends[0]["retry_key"] + ":selection:")
+    if settled:
+        assert second["aggregate"] == "PASS"
+        if source.startswith("archived_"):
+            hot = review_ledger.index_path(drive)
+            hot.replace(hot.with_name("index.20261215T000000.jsonl"))
+        lost_first = source.endswith("_first")
+        lost = review_ledger.record_path(drive, (first if lost_first else second)["record_id"])
+        if source == "settled_corrupt_second":
+            lost.write_text("{interrupted JSON", encoding="utf-8")
+        else:
+            lost.unlink()
+        reader = ToolContext(repo_dir=ctx.repo_dir, system_repo_dir=ctx.system_repo_dir, drive_root=ctx.drive_root,
+                             workspace_root=project, workspace_mode="external", task_id=ctx.task_id)
+        if lost_first:
+            result = run_review_change(reader, **ask)
+            assert (result["reused"], result["record_id"], result["aggregate"], result["cost"]["usd"]) == (
+                True, second["record_id"], "PASS", 0.0), result
+        else:
+            text = review_change._handle_review_change(reader, **ask)
+            expected = (f"review ledger record {second['record_id']} could not be read"
+                        if source == "settled_corrupt_second"
+                        else f"indexed prior review {second['record_id']} cannot be verified")
+            assert expected in text, text
+            assert "No reviewer was dispatched" in text
+        assert [(send["slot_id"], send["reconcile_only"]) for send in sends] == [("s1", False), ("t2", False)]
+        assert [row.review_record_id for row in _paid_rows(drive, project)] == [first["record_id"], second["record_id"]]
+        return
+    if source != "readable":
+        review_ledger.record_path(drive, first["record_id"]).unlink()
+    if source in {"missing_both", "missing_catalog"}:
+        review_ledger.record_path(drive, second["record_id"]).unlink()
+    if source == "missing_catalog":
+        set_review_pool(monkeypatch, pool_roster())
+        out = review_change._handle_review_change(ctx, **ask)
+        assert "review_status(" in out and "original selection is unavailable" in out
+        assert len(sends) == 2
+    else:
+        collected = run_review_change(ctx, **ask)
+        assert (collected["record_id"], collected["state"]) == (second["record_id"], "settled"), collected
+        assert len(sends) == 3 and sends[-1]["reconcile_only"]
+        assert sends[-1]["operation_id"] == sends[1]["operation_id"]
+    assert [row.review_record_id for row in _paid_rows(drive, project)] == [first["record_id"], second["record_id"]]
+    assert len(first_starts) == len(second_starts) == 1
+
+
+@pytest.mark.parametrize("index_root", ["active_workspace", "system_repo"])
+def test_a_legacy_index_panel_with_a_dropped_seat_proves_neither_match_nor_replacement(
+        staged_body, tmp_path, monkeypatch, index_root):
+    from ouroboros.tools.preflight_review import _handle_review_status
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    if index_root == "system_repo":
+        repo = Path(staged_body["repo"])
+        ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "operation-drive", task_id="legacy-author")
+    else:
+        ctx, repo = _foreign_project(tmp_path, monkeypatch)
+        (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        shared.git(repo, "add", "app.py")
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("t1", "openai/gpt-5.6-sol"),
+        pool_seat("s1", "openai/gpt-5.6-astra", delivery="native"),
+        pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session")))
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "2")
+    sends = []
+    pending, starts = _pending_then_answering_seat("t2", "legacy-fit-withheld")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=pending))
+    ask = dict(root=index_root, subject="index", goal=GOAL, scope=SCOPE, reason="An explicit three-seat panel")
+    selected = ["t1", "s1", "t2"]
+    with monkeypatch.context() as seed:
+        seed.setattr(review_mod, "_fit_triad_prompt", lambda *_a, **_kw: ("", 0, "fixture: the packet does not fit"))
+        if index_root == "system_repo":
+            _legacy_system_index_patch(seed, repo)
+        first = run_review_change(ctx, **ask, reviewers=selected)
+    assert first["state"] == "pending" and {row["seat_id"] for row in first["rows"]} == {"s1", "t2"}
+    assert [row["slot_id"] for row in first["panel"]["withheld_before_dispatch"]] == ["t1"]
+    drive, record_id = review_ledger.ledger_root(ctx), first["record_id"]
+    original = review_ledger.load_record(drive, record_id)
+    assert original["panel"]["reviewers_requested"] == selected
+    # d06e2123 kept the requested literals and composed tally, not canonical role ids or a fit-withheld ledger row.
+    legacy = {key: value for key, value in original["panel"].items()
+              if key not in {"requested_role_ids", "withheld_before_dispatch"}}
+    legacy.update(assigned=selected, seats=len(selected))
+    review_ledger.revise_record(drive, record_id, lambda row: {**row, "panel": legacy})
+    _forget_reserved_review_selection(drive, record_id)
+    [paid] = _paid_rows(drive, repo)
+    for request in (selected, ["s1", "t2"], ["s1", "unknown-historical-name", "t2"]):
+        with pytest.raises(ValueError, match="original selection is unavailable.*No new review was sent"):
+            run_review_change(ctx, **ask, reviewers=request)
+        assert len(starts) == 1 and len(sends) == 2
+        assert [row.attempt for row in _paid_rows(drive, repo)] == [paid.attempt]
+
+    status = json.loads(_handle_review_status(ctx, repo_key=paid.repo_key, tool_name=paid.tool_name,
+                                             task_id=paid.task_id, attempt=paid.attempt))
+    assert status["wave_reader"]["tool"] == "review_change"
+    text = review_change._handle_review_change(ctx, **status["wave_reader"]["arguments"])
+    read = json.loads(text[text.index("{"):])
+    assert read["record_id"] == record_id and read["cost"]["usd"] == 0.0
+    assert not any(not send["reconcile_only"] for send in sends[2:])
+
+    before = len(sends)
+    different = run_review_change(ctx, **ask, reviewers=["s1"])  # cannot include the old panel's proven t2
+    assert different["record_id"] != record_id and [send["slot_id"] for send in sends[before:]] == ["s1"]
+    assert not sends[-1]["reconcile_only"] and len(_paid_rows(drive, repo)) == 2
+
+
+@pytest.mark.parametrize("source", ["reference", "recovered_reservation"])
+def test_a_change_ledger_keeps_a_fit_withheld_seat_outside_the_vote_during_collection(tmp_path, monkeypatch, source):
+    from ouroboros.tools import review
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    set_review_pool(monkeypatch, pool_roster(
+        pool_seat("t1", "openai/gpt-5.6-sol"),
+        pool_seat("s1", "openai/gpt-5.6-astra", delivery="native"),
+        pool_seat("t2", "codex=gpt-5.6-sol", kind="agent_session")))
+    monkeypatch.setattr(review, "_fit_triad_prompt", lambda *_a, **_kw: ("", 0, "fixture: the packet does not fit"))
+    (project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    sends = []
+    answer, starts = _pending_then_answering_seat("t2", "fit-withheld-original-start")
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends, answer=answer))
+    ask = dict(subject="index", goal="Bump", scope="app.py")
+    if source == "recovered_reservation":
+        ask.update(reviewers=["t1", "s1", "t2"], reviewer_effort="high", reason="The three original seats")
+    first = run_review_change(ctx, **ask)
+    assert first["state"] == "pending" and len(starts) == 1, first
+    if source == "reference":
+        text = review_change._handle_review_change(ctx, review_reference=first["review_reference"])
+        out = json.loads(text[text.index("{"):])
+    else:
+        drive = review_ledger.ledger_root(ctx)
+        record_id = first["record_id"]
+        original_key = review_ledger.load_record(drive, record_id)["fingerprints"]["reuse_key"]
+        review_ledger.record_path(drive, record_id).unlink()
+        out = run_review_change(ctx, **ask)
+        for key in ("composition", "chosen_by", "reviewer_effort", "requested_role_ids", "reason"):
+            assert out["panel"][key] == first["panel"][key]
+        assert review_ledger.load_record(drive, record_id)["fingerprints"]["reuse_key"] == original_key
+        third = run_review_change(ctx, **ask)
+        assert (third["reused"], third["record_id"], third["cost"]["usd"]) == (True, record_id, 0.0), third
+    assert (out["record_id"], out["state"], out["aggregate"]) == (first["record_id"], "settled", "PASS"), out
+    for result in (first, out):
+        assert {row["seat_id"] for row in result["rows"]} == {"s1", "t2"}
+        [withheld] = result["panel"]["withheld_before_dispatch"]
+        assert (withheld["slot_id"], withheld["operation_id"], withheld["operation_state"]) == (
+            "t1", "", "not_dispatched")
+        assert (result["panel"]["seats"], result["quorum"]["assigned"]) == (2, 2)
+    assert out["panel_answers"] and len(starts) == 1
+    assert sorted(send["slot_id"] for send in sends if not send["reconcile_only"]) == ["s1", "t2"]
+    assert [row.review_record_id for row in _paid_rows(ctx.drive_root, project)] == [first["record_id"]]
 
 
 def _receptive_author(ctx: ToolContext) -> ToolContext:
@@ -1762,7 +2391,9 @@ def test_the_commit_round_identity_sets_advisers_alone_apart_and_lets_them_colle
     assert counted == key({"seats": 1, "additional": ["t2"]}) == key({"seats": 2, "additional": []})
     assert key(alone) not in {counted, key({"seats": 0, "additional": ["t3"], "additional_seats": 1})}
     assert key(alone).startswith("commit_review:"), "the custody layer keys commit cycles by this prefix"
-    open_counted, open_alone = (SimpleNamespace(review_retry_key=k, review_contract_fingerprint="") for k in (counted, key(alone)))
+    open_counted, open_alone = (
+        SimpleNamespace(review_retry_key=k, review_contract_fingerprint="", pre_review_fingerprint="fp")
+        for k in (counted, key(alone)))
     for panel, peers, found in ((alone, [open_counted], open_counted), (alone, [open_alone], open_alone),
                                 (None, [open_alone], None), (None, [open_counted], open_counted)):
         ctx._commit_review_panel, ctx._review_open_peers = panel, peers

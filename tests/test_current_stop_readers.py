@@ -122,7 +122,7 @@ def _root_ctx(tmp_path):
 
 @pytest.mark.parametrize(("reader", "kind"), [
     ("ouroboros.launch_custody.unsettled_rows", "process_custody_unreadable"),
-    ("ouroboros.owner_pause.tree_model_requests", "attempt_custody_unreadable"),
+    ("ouroboros.owner_pause.tree_model_custody", "attempt_custody_unreadable"),
     ("ouroboros.delegate_custody_current.tree_task_ids", "tree_census_unreadable"),
 ])
 def test_selected_child_waits_for_unattributed_custody(tmp_path, monkeypatch, reader, kind):
@@ -162,7 +162,7 @@ def test_selected_child_can_pass_a_known_sibling_but_not_an_unattributed_launch(
     monkeypatch.setattr(launch_custody, "read_custody", lambda *_a, **_kw: view)
     # The sibling's legacy model attempt names its member, even if its consumer cannot be read.
     attempt = {"state": "unresolved", "task_id": "child-new", "local_answer_consumer_id": ["damaged"]}
-    monkeypatch.setattr("ouroboros.owner_pause.tree_model_requests", lambda *_a: [attempt])
+    monkeypatch.setattr("ouroboros.owner_pause.tree_model_custody", lambda *_a: ({"child-new"}, [attempt]))
     with monkeypatch.context() as partial:
         partial.setattr(launch_custody, "read_custody", lambda *_a, **_kw: view._replace(blind="unattributed launch"))
         assert not _resume("mind", [choice], selected="child-run")["ok"]

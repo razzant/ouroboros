@@ -522,7 +522,8 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
         branch_dev=branch_dev,
         branch_stable=branch_stable,
     )
-    git_ops_module.ensure_repo_present()
+    if refusal := git_ops_module.ensure_repo_present():
+        return False, refusal  # no dependent remote setup, checkout or boot receipt
     from supervisor import git_ops_updates
     colab = git_ops_updates.colab_checkout_kind(REPO_DIR)
     if colab != "foreign" and not (colab and git_ops_updates.colab_update_pending(REPO_DIR)):
@@ -958,7 +959,7 @@ def _boot_managed_update_tasks() -> None:
         # the supervisor thread survived it: the adoption of a tree that does not import is returned, not finalized.
         # An unproven Colab source settles nothing; its status still releases the Updates panel below. A switched
         # adoption refuses the update lock before that check and is judged by its own loaded-tree attestation.
-        if result.get("reason") != "colab_boot_source_mismatch":
+        if result.get("reason") not in {"colab_boot_source_mismatch", "foreign_colab_checkout"}:
             body_adoption.settle_on_boot(DATA_DIR, REPO_DIR, supervisor_ready=supervisor_ready and _bootstrap_ok is True)
         stash_note = str(result.get("stash_note") or "")
         if stash_note:
@@ -982,9 +983,15 @@ def _boot_managed_update_tasks() -> None:
             return
         if result.get("rolled_back") is True and not result.get("rollback_deferred"):
             handoff.resume_inline()  # completed restore, no restart follows
-        if not colab:
-            git_ops.advance_recovery_point(ready and bootstrap_ok and result.get("rolled_back") is not True)
-        server_boot.run_boot_update_check(not (colab and checkout.colab_update_pending(REPO_DIR)), broadcast_ws_sync)
+        if (reason := result.get("reason")) in {"unknown_assisted_state", "colab_boot_source_mismatch",
+                                               "foreign_colab_checkout", "managed update lock unavailable"}:
+            server_boot.publish_boot_update_status({"check_ok": None if reason == "unknown_assisted_state" else False}, broadcast_ws_sync)
+            return
+        refusal = (result.get("msg") or "Git checkout could not be verified") if reason == "git_checkout_unverified" else ""
+        endorse = not colab and ready and bootstrap_ok and result.get("rolled_back") is not True
+        server_boot.run_boot_update_check(not (colab and checkout.colab_update_pending(REPO_DIR)), broadcast_ws_sync,
+                                         checkout_refusal=refusal,
+                                         on_verified=(lambda: git_ops.advance_recovery_point(True)) if endorse else None)
     except Exception:
         log.debug("boot managed-update tasks failed", exc_info=True)
 
@@ -1089,12 +1096,10 @@ from types import SimpleNamespace
 
 @asynccontextmanager
 async def lifespan(app):
-    """Serve first: before the yield only what admits the data root, applies the settings and the
-    served UI and opens the store's import window; everything whose cost depends on the data, the
-    installed extensions or child processes is a named step of the boot coordinator, which runs
-    on its own thread while the socket already answers (``/api/health`` carries the phases)."""
+    """Serve after data admission, UI/settings and import opening. ``/api/health`` reports the boot thread's steps."""
+    from supervisor.update_merge import set_assisted_admission_generation
     global _event_loop, _dialogue_bridge
-    BOOT.reset()
+    BOOT.reset()  # both readiness and resolver authority are generation-local
     _extensions_ready.clear()  # this generation's extensions have not registered yet
     _supervisor_ready.clear()  # readiness is this generation's: its recovery or its supervisor proves it
     display_projections.reopen()  # an earlier lifespan's end closed the display duty: this generation's opens it again
@@ -1128,6 +1133,7 @@ async def lifespan(app):
     if held_reset:
         yield  # keep the owner controls available, with no store, old queue, supervisor or first-run setup
         return
+    set_assisted_admission_generation(serving=True)  # no resolver admission before this generation verifies it
     has_local = needs_local_model_autostart(settings)
 
     from ouroboros.gateway.history_reader import begin_generation
@@ -1334,6 +1340,7 @@ async def lifespan(app):
         except Exception:
             pass
         _shutdown_supervisor_event_bus()
+        set_assisted_admission_generation(serving=False)
 
 
 app = NetworkAuthGate(Starlette(routes=routes, lifespan=lifespan, middleware=TEXT_COMPRESSION), served_ui=served_ui)

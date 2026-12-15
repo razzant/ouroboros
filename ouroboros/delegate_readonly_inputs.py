@@ -8,7 +8,7 @@ engine's project. A plan-thread turn stages nothing: its thread keeps its first
 folder. These copies confer no workspace/write authority. Native and session
 inputs use one access owner.
 
-``input_files`` selects ordinary files or local Git commit ranges. Files pass
+``input_files`` selects ordinary files or local Git ranges. Files pass
 read_file admission; delegate_git_range checks and renders the comparison. Before send or queue, each file's
 exact bytes are retained in the selecting task's canonical artifact store
 (``source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/``, named by
@@ -36,6 +36,8 @@ from contextlib import ExitStack
 from dataclasses import replace
 from typing import Any, Dict, List, NamedTuple, Optional
 
+from ouroboros.delegate_git_range import FIELDS, ROOTS, STAGED_INDEX, range_span, reader_root, validated_range
+
 CONTAINER = "delegated_readonly_inputs"
 SELECTED_DIR = "inputs/selected"
 ADDRESS_HEX = 16  # the content folder is the sha256's first 16 hex (receipts keep all 64): ~48 fewer path characters
@@ -43,13 +45,12 @@ ADDRESS_HEX = 16  # the content folder is the sha256's first 16 hex (receipts ke
 INPUT_FILE_ROOTS = ("active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store",
                     "user_files", "subagent_projects", "deliverables")
 INPUT_FILES_CONTRACT = (
-    "Read-only inputs, every entry mandatory. Select a file {path, root?} from "
-    + ", ".join(INPUT_FILE_ROOTS) + " (skill_payload and others refuse); omitted root is inferred from an absolute "
-    "path, else active_workspace. Or select {git_range:{base,head,root?,repository?,path?}}: two local commits "
-    "in your repository; empty repository/path use the defaults. Complete patch and manifest, never a preview. "
-    "Nonempty input_files replaces folderless lineage; omit, null or [] keeps it. A bound folder or plan thread "
-    "keeps its scope and receives absolute paths subject to native read reach. Preparation is not a read. "
-    "Engine documents use attachment_paths.")
+    "Read-only inputs, every entry mandatory. File {path, root?} from "
+    + ", ".join(INPUT_FILE_ROOTS) + " (skill_payload and others refuse). Omit root to infer from absolute path "
+    "or use active_workspace. {git_range:{base,head,root?,repository?,path?}}: each end is a local commit or "
+    f"{STAGED_INDEX} (snapshot only the index). Empty repository/path use defaults. Full patch and manifest. "
+    "Nonempty selection replaces folderless lineage; omit/null/[] keep it. Bound folders and plan threads keep "
+    "their scope; native read reach governs absolute copies. Preparation is not a read. Documents: attachment_paths.")
 
 
 class InputSelectionError(ValueError):
@@ -89,8 +90,6 @@ def input_files_parameter(scope: str) -> Dict[str, Any]:
     """The ``input_files`` schema delegate_start and schedule_subagent share. The item schema is typed
     for both: a compact custom-tool projection drops the description but keeps this structure, which
     ``selection_entries`` and ``resolve_selection`` enforce again before anything happens."""
-    from ouroboros.delegate_git_range import FIELDS, ROOTS
-
     ordinary = {"type": "object", "required": ["path"], "additionalProperties": False, "properties": {
         "path": {"type": "string"}, "root": {"type": "string", "enum": list(INPUT_FILE_ROOTS)}}}
     git_range = {"type": "object", "required": ["base", "head"], "additionalProperties": False,
@@ -105,8 +104,6 @@ def input_files_parameter(scope: str) -> Dict[str, Any]:
 
 def selection_entries(value: Any) -> Optional[List[Dict[str, Any]]]:
     """Validate the two exclusive selection shapes before either consumer proceeds."""
-    from ouroboros.delegate_git_range import validated_range
-
     if value is None:
         return None
     entries = []
@@ -261,7 +258,6 @@ def selected_read_binding(reader: Any, args: dict, *, exact: Optional[pathlib.Pa
         return {key: value for key, value in bound.items() if key not in _INERT_EMPTY or value != ""}
 
     if historic:
-        from ouroboros.delegate_git_range import ROOTS
         from ouroboros.tool_access import build_resolved_resource_binding
 
         # Historical names stay literal on Git roots unless the grant fixes a path.
@@ -370,7 +366,6 @@ def _admit_file_selection(readers: tuple, row: dict, *, scheduled: bool) -> tupl
     scheduled receiver names it: its own root and the exact address its own admission accepted (``("", "")`` for a
     direct start, whose receiver reads with the caller's roots). A selector's words are the caller's: in a child's
     world the same root name can stand over another base, and an alias (a re-anchored or retry address) its own."""
-    from ouroboros.delegate_git_range import reader_root
     from ouroboros.tool_access import placed_source_handle_digest
 
     caller, reader = readers
@@ -717,7 +712,7 @@ def prepare_readonly_inputs(ctx: Any, invocation_id: str, entries: Optional[List
         outside = [{**row, "carrier": "outside_scope_path"} for row in (rows if entries else copy_selection(rows, None))]
         if not outside:
             return ReadonlyInputs(scope, "\n" if container is None else "", [], "")
-        manifest = pathlib.Path(outside[0]["retained"]).parents[3] / "inputs.json"
+        manifest = retained_input_map(outside[0])
         beside = thread_folder or getattr(ctx, "workspace_root", "") or manifest.parent
         if (delivered := _work_delivery(ctx, invocation_id, None, outside, beside)) is not None:
             outside = [{**row, "local": str(delivered / _selected_rel(row))} for row in outside]  # what the work reads
@@ -802,6 +797,11 @@ def _manifest_row(row, local):
             "local": local, "selected_path": row["path"], "source_sha256": row["sha256"], "source_size": row["size"]}
 
 
+def retained_input_map(row: Dict[str, Any]) -> pathlib.Path:
+    """The manifest beside a retained selection, not a run's scratch copy."""
+    return pathlib.Path(row["retained"]).parents[3] / "inputs.json"
+
+
 def _write_manifest(root: pathlib.Path, lineage: List[Dict[str, Any]], receipt: List[Dict[str, Any]]) -> None:
     from ouroboros.utils import write_bytes_atomic
 
@@ -815,7 +815,7 @@ def selection_label(row):
     (what the parent called it: a link's name, its own root name, a relative path); a direct start's or an older
     record's own words."""
     if spec := row.get("git_range"):
-        return (f"{row.get('read_as') or row['root']}:{row['source']} {spec['base']}..{spec['head']} "
+        return (f"{row.get('read_as') or row['root']}:{row['source']} {range_span(spec)} "
                 f"{json.dumps(spec['path'])} -> {row['path']}")
     selected = f"{row['root']}:{row['path']}"
     if not row.get("read_as"):

@@ -389,7 +389,9 @@ def test_the_check_lives_in_the_restart_teardown_and_the_handoff_performer_is_un
     the bridge goes down, only for a requested restart; ``_perform_supervisor_restart`` keeps its
     handoff unchanged (an on-pin daemon is never consulted there)."""
     import server
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(tmp_path, monkeypatch)
     source = inspect.getsource(server.lifespan)
     kill = source.index("kill_workers(\n                force=True,\n                terminal_status=cleanup_status")
     check = source.index("_stop_owned_daemon_for_new_pin()")
@@ -407,7 +409,7 @@ def test_the_check_lives_in_the_restart_teardown_and_the_handoff_performer_is_un
         load_state=lambda: dict(state), save_state=lambda updated: state.update(updated),
         safe_restart=lambda **_kwargs: (True, "ok"),
         kill_workers=lambda **kwargs: worker_calls.append(kwargs),
-        persist_queue_snapshot=lambda **_kwargs: None, DRIVE_ROOT=tmp_path, REPO_DIR=tmp_path, RUNNING={},
+        persist_queue_snapshot=lambda **_kwargs: None, DRIVE_ROOT=tmp_path, REPO_DIR=repo, RUNNING={},
     )
     def preserve_delegated(root, running, restart_transaction_id="", additional_task_ids=None):
         assert not additional_task_ids  # This fixture has no native owner-wait participants.

@@ -228,6 +228,85 @@ def recorded_invocation_tokens(row: dict) -> set:
         (row.get("recovery_binding") or {}).get("pending_invocation_id")) if value}
 
 
+def non_send_operations(rows, *, reserved=None):
+    """Named terminal non-sends only. ``None`` is a gap, not an empty roster.
+
+    A reserved seat has an operation even when unsent. A fit-withheld seat never
+    had one; callers must also prove it was withheld, not merely operation-less.
+    """
+    from ouroboros.review_ledger import ANSWERED_STATUSES
+
+    named = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        seat = row.get("seat_id") or row.get("slot_id")
+        op, status, usage = str(row.get("operation_id") or ""), row.get("status"), row.get("usage") or {}
+        if (not seat or seat in named or (reserved is not None and bool(op) != reserved)
+                or row.get("operation_state") != "not_dispatched" or status in ANSWERED_STATUSES
+                or status == "pending" or (not op and status != "not_dispatched")
+                or row.get("late_result_pending") or row.get("continuations") or row.get("physical_dispatch_observed")
+                or recorded_invocation_tokens(row) or row.get("delegated_run_id") or usage.get("delegated_run_id")
+                or (row.get("usage_ref") or {}).get("delegated_run_id") or usage.get("stream_incomplete")
+                or usage.get("physical_attempt_state") not in (None, "", "reserved", "released")):
+            return None
+        named[seat] = op
+    return named
+
+
+def compacted_non_send_digest(attempt, operations):
+    """Bind the whole checked roster to this stamped commit attempt, not to its verdict."""
+    import json
+
+    from ouroboros.utils import sha256_text
+
+    if (not operations or not any(operations.values()) or not attempt.paid
+            or attempt.tool_name != "commit_reviewed" or not attempt.review_record_id
+            or not attempt.review_retry_key or not attempt.pre_review_fingerprint):
+        return ""
+    return sha256_text(json.dumps(
+        [attempt.repo_key, attempt.task_id, attempt.attempt, attempt.review_retry_key,
+         attempt.review_record_id, attempt.pre_review_fingerprint, operations],
+        sort_keys=True, separators=(",", ":")))
+
+
+def attempt_non_send_digest(attempt):
+    """Compaction must not filter damaged roster entries into a smaller proof."""
+    triad, scope = attempt.triad_raw_results, attempt.scope_raw_result
+    if not isinstance(triad, list) or not isinstance(scope, dict):
+        return ""
+    extra = scope.get("raw_results", [scope] if scope else [])
+    if not isinstance(extra, list):
+        return ""
+    try:
+        return compacted_non_send_digest(attempt, non_send_operations((*triad, *extra)))
+    except (AttributeError, TypeError, ValueError):
+        return ""  # unreadable proof is absent, not a failure to save unrelated attempts
+
+
+def fit_withheld(row):
+    """A positive decision at packet fit, before the admitted roster is reserved."""
+    return row.get("withheld_before_dispatch") is True and bool(non_send_operations([row], reserved=False))
+
+
+def recorded_withheld_operations(record):
+    """A ledger's withheld proof is separate from, and disjoint with, its admitted seats."""
+    withheld = (record.get("panel") or {}).get("withheld_before_dispatch", [])
+    named = non_send_operations(withheld, reserved=False) if isinstance(withheld, list) else None
+    return named if named is not None and not any(row.get("seat_id") in named for row in record.get("rows") or []) else None
+
+
+def panel_submission_facts(facts):
+    """Keep the request metadata; for a fit drop the admitted rows own the tallies."""
+    panel = dict(facts.get("panel") or {})
+    withheld = [row for row in facts.get("triad_raw") or [] if isinstance(row, dict) and fit_withheld(row)]
+    if withheld:
+        for key in ("seats", "additional_seats", "assigned", "additional"):
+            panel.pop(key, None)
+        panel["withheld_before_dispatch"] = withheld
+    return panel
+
+
 def review_reconciliation_identity(request: Any, slots: list, *, root_task_id: str, contract: Any = "") -> dict:
     """Reuse the caller's material/cycle identity and the exact configured roster."""
     import hashlib

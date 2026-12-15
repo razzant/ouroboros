@@ -1,8 +1,13 @@
-/* FrontierHarness results page: ranking, formatting, brand marks, the leaderboard and the scatter.
-   Data: window.FH (data.js), marks: window.MARKS (marks.js). No network, no dependencies. */
+/* FrontierHarness results page: ranking, formatting, brand marks, the leaderboard, the scatter and the page's start.
+   Data: window.FH (data.js), marks: window.MARKS (marks.js). No network, no dependencies. The data is needed; the
+   marks are not: they load on their own, and until they are in (or if they never come) every harness shows the plain mark. */
 (function () {
-  const FH = window.FH, MARKS = window.MARKS;
+  const FH = window.FH;
+  let MARKS = window.MARKS || {};
   const X = (window.FHX = {});
+  if (!FH) { X.missing = 'data.js'; return; }
+  X.useMarks = () => { MARKS = window.MARKS || {}; }; // marks.js may land after this script
+  const PLAIN = { viewBox: '0 0 24 24', path: 'M12 2 22 12 12 22 2 12Z' }; // the diamond of a harness without a vendor mark
   X.FH = FH;
   X.models = FH.models;
   X.ouro = FH.harnesses[0];
@@ -44,9 +49,9 @@
   /* A mark: a vendor's own mark in its own colours (marks.js; source and license in LICENSE-brand-marks.txt), the
      Ouroboros app icon as a tile, and a plain diamond where no vendor mark is known (never a letter or an invented logo). */
   X.mark = function (key, size, cls) {
-    const m = MARKS[key] || MARKS.generic;
+    const m = MARKS[key] || MARKS.generic || PLAIN;
     cls = cls || '';
-    if (key === 'ouroboros') {
+    if (key === 'ouroboros' && m.body) {
       return `<svg class="mk mk-ouro ${cls}" width="${size}" height="${size}" viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="236" fill="${m.bg}"/><path d="${m.body}" fill="${m.ink}"/><circle cx="${m.eye[0]}" cy="${m.eye[1]}" r="${m.eye[2]}" fill="${m.red}"/></svg>`;
     }
     const k = MARKS[key] ? key : 'generic';
@@ -62,7 +67,7 @@
     }
     return `<path d="${m.path}" fill="${ink}" fill-rule="evenodd"/>`;
   };
-  X.hasBrand = (h) => h.mark !== 'generic';
+  X.hasBrand = (h) => h.mark !== 'generic' && !!MARKS[h.mark];
   X.name = (h) => h.label.replace('DeepSeek Harness: ', 'DeepSeek ');
 
   /* ---------------- leaderboard (HTML rows) ---------------- */
@@ -117,8 +122,8 @@
                       : (v) => pad.l + ((v - x0) / (x1 - x0)) * (W - pad.l - pad.r);
     const fy = (v) => pad.t + (1 - (v - y0) / (y1 - y0)) * (H - pad.t - pad.b);
     const C = dark
-      ? { grid: 'rgba(255,255,255,0.07)', tick: 'rgba(255,255,255,0.52)', dot: 'rgba(255,255,255,0.34)', dotHi: 'rgba(255,255,255,0.62)', disc: '#f4f4f5', discInk: '#0b0b0c', name: 'rgba(255,255,255,0.94)', sub: 'rgba(255,255,255,0.56)', red: '#e0263c', redText: '#ff5a6a', shade: 'rgba(255,255,255,0.035)', axis: 'rgba(255,255,255,0.14)' }
-      : { grid: 'rgba(11,11,12,0.07)', tick: 'rgba(11,11,12,0.5)', dot: 'rgba(11,11,12,0.28)', dotHi: 'rgba(11,11,12,0.5)', disc: '#ffffff', discInk: '#0b0b0c', name: '#0b0b0c', sub: 'rgba(11,11,12,0.58)', red: '#e0263c', redText: '#c3202f', shade: 'rgba(11,11,12,0.035)', axis: 'rgba(11,11,12,0.14)' };
+      ? { grid: 'rgba(255,255,255,0.07)', tick: 'rgba(255,255,255,0.52)', dot: '#5e5e60', dotHi: '#a2a2a4', disc: '#f4f4f5', discInk: '#0b0b0c', name: 'rgba(255,255,255,0.94)', sub: 'rgba(255,255,255,0.56)', red: '#e0263c', redText: '#ff5a6a', shade: 'rgba(255,255,255,0.035)', axis: 'rgba(255,255,255,0.14)' }
+      : { grid: 'rgba(11,11,12,0.07)', tick: 'rgba(11,11,12,0.5)', dot: '#bbbbbc', dotHi: '#858586', disc: '#ffffff', discInk: '#0b0b0c', name: '#0b0b0c', sub: 'rgba(11,11,12,0.58)', red: '#e0263c', redText: '#c3202f', shade: 'rgba(11,11,12,0.035)', axis: 'rgba(11,11,12,0.14)' };
     const F = (wgt, size) => `${wgt} ${size * ui}px Inter, -apple-system, system-ui, sans-serif`;
     let s = '';
     const xt = o.xTicks || (useLog ? niceLogTicks(x0, x1) : niceLinTicks(x0, x1, 6));
@@ -157,10 +162,25 @@
       if (o.labels !== 'few') { ['antigravity-cli', 'copilot-cli'].forEach((id) => labelIds.add(id)); FH.harnesses.filter(X.hasBrand).forEach((h) => labelIds.add(h.id)); }
     }
     const dotR = (o.dotR || 5) * ui, brandR = (o.brandR || 15) * ui, ouroSize = (o.ouroSize || 40) * ui;
-    // points: plain harnesses first, brands next, Ouroboros last (on top)
-    const layer = (p) => (p.h.id === 'ouroboros' ? 3 : frontIds.has(p.h.id) && !X.hasBrand(p.h) ? 2 : X.hasBrand(p.h) ? 1 : 0);
-    const order = pts.slice().sort((a, b) => layer(a) - layer(b));
-    const boxes = []; // occupied rectangles for label placement
+    const W0 = pad.l, W1 = W - pad.r, H0 = pad.t, H1 = H - pad.b;
+    const hit = (b, q) => !(b.x1 < q.x0 || b.x0 > q.x1 || b.y1 < q.y0 || b.y0 > q.y1);
+    const inside = (b) => b.x0 >= W0 - (o.labelSlack == null ? 40 * ui : o.labelSlack) && b.x1 <= W1 + 4 && b.y0 >= H0 - 6 && b.y1 <= H1 + 2;
+    const square = (x, y, r) => ({ x0: x - r, y0: y - r, x1: x + r, y1: y + r });
+    /* A label: its text, its size and the places it may take around a mark of radius r, nearest first. */
+    const label = (p, r) => {
+      const big = p.h.id === 'ouroboros', x = fx(p.s.cost), y = fy(p.s.p);
+      const nameF = big ? F(800, 19) : F(700, 14.5), subF = big ? F(700, 13.5) : F(600, 12.5);
+      const name = X.name(p.h), sub = o.valueLabels === false ? '' : `${X.pct(p.s.p)} · ${X.usd(p.s.cost)}`;
+      const tw = Math.max(X.textWidth(name, nameF), sub ? X.textWidth(sub, subF) : 0), th = (big ? 21 : 16) * ui + (sub ? 16 * ui : 0), gap = 8 * ui;
+      const at = [
+        ['r', x + r + gap, y - th / 2], ['l', x - r - gap - tw, y - th / 2], ['t', x - tw / 2, y - r - gap - th], ['b', x - tw / 2, y + r + gap],
+        ['tr', x + r * 0.6, y - r - th - 2 * ui], ['br', x + r * 0.6, y + r + 2 * ui], ['tl', x - r * 0.6 - tw, y - r - th - 2 * ui], ['bl', x - r * 0.6 - tw, y + r + 2 * ui],
+        ['l', x - r - gap - tw - 22 * ui, y - th / 2 - 18 * ui], ['l', x - r - gap - tw - 22 * ui, y - th / 2 + 18 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 - 22 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 + 22 * ui],
+        ['t', x - tw / 2, y - r - gap - th - 24 * ui], ['b', x - tw / 2, y + r + gap + 24 * ui],
+      ].map(([side, tx, ty]) => ({ side, tx, ty, x0: tx - 3, y0: ty - 2, x1: tx + tw + 3, y1: ty + th + 2 }));
+      return { big, name, sub, nameF, subF, tw, at };
+    };
+    const line = []; // the frontier line as small boxes
     if (o.frontier) {
       front.forEach((p, i) => {
         if (!i) return;
@@ -168,23 +188,44 @@
         const segs = o.frontier === 'steps' ? [[ax, ay, bx, ay], [bx, ay, bx, by]] : [[ax, ay, bx, by]];
         segs.forEach(([x0s, y0s, x1s, y1s]) => {
           const n = Math.max(2, Math.ceil(Math.hypot(x1s - x0s, y1s - y0s) / (5 * ui)));
-          for (let k = 0; k <= n; k++) { const t = k / n, qx = x0s + (x1s - x0s) * t, qy = y0s + (y1s - y0s) * t; boxes.push({ x0: qx - 3 * ui, y0: qy - 3 * ui, x1: qx + 3 * ui, y1: qy + 3 * ui }); }
+          for (let k = 0; k <= n; k++) { const t = k / n; line.push(square(x0s + (x1s - x0s) * t, y0s + (y1s - y0s) * t, 3 * ui)); }
         });
       });
     }
-    order.forEach((p) => {
-      const x = fx(p.s.cost), y = fy(p.s.p);
-      const r = p.h.id === 'ouroboros' ? ouroSize / 2 : X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(p.h.id)) ? brandR : dotR;
-      boxes.push({ x0: x - r - 2, y0: y - r - 2, x1: x + r + 2, y1: y + r + 2 });
+    /* Ouroboros is always named, and its label takes its place before any logo does: clear of the frontier line and of
+       every other harness's point where it can be, clear of the points otherwise, inside the picture at the least. */
+    const me = pts.find((p) => p.h.id === 'ouroboros'), mine = label(me, ouroSize / 2);
+    const tile = square(fx(me.s.cost), fy(me.s.p), ouroSize / 2);
+    const others = pts.filter((p) => p !== me).map((p) => square(fx(p.s.cost), fy(p.s.p), dotR));
+    const named = !labelIds.has('ouroboros') ? null
+      : [(b) => !line.some((q) => hit(b, q)) && !others.some((q) => hit(b, q)), (b) => !others.some((q) => hit(b, q)), () => true]
+        .reduce((got, ok) => got || mine.at.find((b) => inside(b) && ok(b)), null);
+    /* Who keeps a logo. In turn (the two harnesses the page compares Ouroboros with, the frontier, then by pass rate) a
+       logo is drawn only where it reaches neither into the Ouroboros tile or its label, nor onto a logo already placed,
+       nor onto another harness's point; a harness without a logo is a dot. So no mark sits on a logo, and where the
+       harnesses crowd the plot shows dots. Dots are drawn last: one that falls on the Ouroboros tile stays in sight. */
+    const logo = new Set(['ouroboros']), discs = [], kept = named ? [tile, named] : [tile];
+    const reaches = (c, b) => Math.hypot(Math.max(b.x0 - c.x, 0, c.x - b.x1), Math.max(b.y0 - c.y, 0, c.y - b.y1)) < c.r;
+    const turn = (p) => (p.h.id === 'claude-code' || p.h.id === 'codex' ? 0 : frontIds.has(p.h.id) ? 1 : 2);
+    pts.filter((p) => p !== me && X.hasBrand(p.h)).sort((a, b) => turn(a) - turn(b) || b.s.p - a.s.p).forEach((p) => {
+      const c = { x: fx(p.s.cost), y: fy(p.s.p), r: brandR };
+      if (kept.some((b) => reaches(c, b)) || discs.some((q) => Math.hypot(c.x - q.x, c.y - q.y) < c.r + q.r)) return;
+      if (pts.some((q) => q !== p && q !== me && Math.hypot(c.x - fx(q.s.cost), c.y - fy(q.s.p)) < c.r + dotR)) return;
+      discs.push(c); logo.add(p.h.id);
     });
+    const radius = (p) => (p === me ? ouroSize / 2 : logo.has(p.h.id) ? brandR : dotR);
+    const layer = (p) => (p === me ? 1 : logo.has(p.h.id) ? 0 : frontIds.has(p.h.id) || labelIds.has(p.h.id) ? 3 : 2);
+    const order = pts.slice().sort((a, b) => layer(a) - layer(b));
     let pg = '';
     order.forEach((p) => {
       const x = fx(p.s.cost), y = fy(p.s.p), id = p.h.id;
       const tip = `data-id="${id}" data-x="${x.toFixed(1)}" data-y="${y.toFixed(1)}"`;
-      if (id === 'ouroboros') {
+      if (id === 'ouroboros' && !MARKS.ouroboros) {
+        pg += `<g class="pt pt-ouro" ${tip}><circle cx="${x}" cy="${y}" r="${ouroSize / 3}" fill="${C.red}"/></g>`;
+      } else if (id === 'ouroboros') {
         const z = ouroSize;
         pg += `<g class="pt pt-ouro" ${tip}><svg x="${x - z / 2}" y="${y - z / 2}" width="${z}" height="${z}" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="236" fill="${MARKS.ouroboros.bg}"/><path d="${MARKS.ouroboros.body}" fill="${MARKS.ouroboros.ink}"/><circle cx="${MARKS.ouroboros.eye[0]}" cy="${MARKS.ouroboros.eye[1]}" r="${MARKS.ouroboros.eye[2]}" fill="${MARKS.ouroboros.red}"/></svg></g>`;
-      } else if (X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(id))) {
+      } else if (logo.has(id)) {
         const mk = MARKS[p.h.mark], [, , vw, vh] = mk.viewBox.split(' ').map(Number), z = brandR * 1.08;
         pg += `<g class="pt" ${tip}><circle cx="${x}" cy="${y}" r="${brandR}" fill="${C.disc}" ${dark ? '' : `style="filter:drop-shadow(0 1px 2px rgba(28,33,51,.10)) drop-shadow(0 4px 10px rgba(28,33,51,.10))"`}/><svg x="${x - z / 2}" y="${y - z / 2}" width="${z}" height="${z}" viewBox="${mk.viewBox}">${X.markInner(mk, C.discInk)}</svg></g>`;
       } else {
@@ -192,42 +233,27 @@
         pg += `<g class="pt" ${tip}><circle cx="${x}" cy="${y}" r="${hi ? dotR * 1.15 : dotR}" fill="${hi ? C.dotHi : C.dot}" stroke="${dark ? '#0b0b0c' : '#ffffff'}" stroke-width="${2.2 * ui}"/></g>`;
       }
     });
-    // labels, Ouroboros first, then frontier, then brands, then the rest; each tries a few positions
-    const lab = order.filter((p) => labelIds.has(p.h.id)).sort((a, b) => {
-      const w = (p) => (p.h.id === 'ouroboros' ? 0 : frontIds.has(p.h.id) ? 1 : X.hasBrand(p.h) ? 2 : 3);
-      return w(a) - w(b) || b.s.p - a.s.p;
-    });
+    // labels: Ouroboros in its place, then the frontier, then harnesses with a logo, then the rest, each in the first free place
+    const boxes = line.concat(order.map((p) => square(fx(p.s.cost), fy(p.s.p), radius(p) + 2)), named ? [named] : []);
     let lg = '';
-    const W0 = pad.l, W1 = W - pad.r, H0 = pad.t, H1 = H - pad.b;
-    lab.forEach((p) => {
-      const id = p.h.id, x = fx(p.s.cost), y = fy(p.s.p), big = id === 'ouroboros';
-      const r = big ? ouroSize / 2 : X.hasBrand(p.h) && !(o.discsOnlyLabeled && !labelIds.has(id)) ? brandR : dotR;
-      const nameF = big ? F(800, 19) : F(700, 14.5), subF = F(600, 12.5);
-      const name = X.name(p.h);
-      const sub = o.valueLabels === false ? '' : `${X.pct(p.s.p)} · ${X.usd(p.s.cost)}`;
-      const nw = X.textWidth(name, nameF), sw = sub ? X.textWidth(sub, subF) : 0;
-      const tw = Math.max(nw, sw), th = (big ? 21 : 16) * ui + (sub ? 16 * ui : 0);
-      const gap = 8 * ui;
-      const cands = [
-        ['r', x + r + gap, y - th / 2], ['l', x - r - gap - tw, y - th / 2], ['t', x - tw / 2, y - r - gap - th], ['b', x - tw / 2, y + r + gap],
-        ['tr', x + r * 0.6, y - r - th - 2 * ui], ['br', x + r * 0.6, y + r + 2 * ui], ['tl', x - r * 0.6 - tw, y - r - th - 2 * ui], ['bl', x - r * 0.6 - tw, y + r + 2 * ui],
-        ['l', x - r - gap - tw - 22 * ui, y - th / 2 - 18 * ui], ['l', x - r - gap - tw - 22 * ui, y - th / 2 + 18 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 - 22 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 + 22 * ui],
-        ['t', x - tw / 2, y - r - gap - th - 24 * ui], ['b', x - tw / 2, y + r + gap + 24 * ui],
-      ];
-      const fits = (b) => b.x0 >= W0 - (o.labelSlack == null ? 40 * ui : o.labelSlack) && b.x1 <= W1 + 4 && b.y0 >= H0 - 6 && b.y1 <= H1 + 2;
-      const free = (b) => !boxes.some((q) => !(b.x1 < q.x0 || b.x0 > q.x1 || b.y1 < q.y0 || b.y0 > q.y1));
-      let pick = null;
-      for (const c of cands) { const b = { x0: c[1] - 3, y0: c[2] - 2, x1: c[1] + tw + 3, y1: c[2] + th + 2 }; if (fits(b) && free(b)) { pick = c; boxes.push(b); break; } }
-      if (!pick) return; // no room: the point keeps its hover
-      const tx = pick[1], ty = pick[2];
-      const anchorEnd = pick[0] === 'l' || pick[0] === 'tl' || pick[0] === 'bl';
-      const ax = anchorEnd ? tx + tw : pick[0] === 't' || pick[0] === 'b' ? tx + tw / 2 : tx;
-      const anchor = anchorEnd ? 'end' : pick[0] === 't' || pick[0] === 'b' ? 'middle' : 'start';
-      const nameFill = big ? C.redText : C.name;
-      lg += `<text x="${ax}" y="${ty + (big ? 17 : 13) * ui}" text-anchor="${anchor}" fill="${nameFill}" style="font:${nameF}">${X.esc(name)}</text>`;
-      if (sub) lg += `<text x="${ax}" y="${ty + (big ? 17 : 13) * ui + 16 * ui}" text-anchor="${anchor}" fill="${big ? C.name : C.sub}" style="font:${big ? F(700, 13.5) : subF}">${sub}</text>`;
+    const write = (L, b) => {
+      const end = b.side === 'l' || b.side === 'tl' || b.side === 'bl', mid = b.side === 't' || b.side === 'b';
+      const ax = end ? b.tx + L.tw : mid ? b.tx + L.tw / 2 : b.tx, anchor = end ? 'end' : mid ? 'middle' : 'start', y = b.ty + (L.big ? 17 : 13) * ui;
+      const edge = `paint-order="stroke" stroke="${dark ? '#0b0b0c' : '#ffffff'}" stroke-width="${3 * ui}" stroke-linejoin="round"`; // letters stay readable over a line or a dot
+      lg += `<text x="${ax}" y="${y}" text-anchor="${anchor}" fill="${L.big ? C.redText : C.name}" ${edge} style="font:${L.nameF}">${X.esc(L.name)}</text>`;
+      if (L.sub) lg += `<text x="${ax}" y="${y + 16 * ui}" text-anchor="${anchor}" fill="${L.big ? C.name : C.sub}" ${edge} style="font:${L.subF}">${L.sub}</text>`;
+    };
+    /* Where the Ouroboros label found no place clear of the other points, it is drawn under the marks: a point it
+       crosses stays in sight and keeps its tip. */
+    let under = '';
+    if (named) { write(mine, named); if (others.some((q) => hit(named, q))) { under = lg; lg = ''; } }
+    const rank = (p) => (frontIds.has(p.h.id) ? 1 : logo.has(p.h.id) ? 2 : 3);
+    order.filter((p) => p !== me && labelIds.has(p.h.id)).sort((a, b) => rank(a) - rank(b) || b.s.p - a.s.p).forEach((p) => {
+      const L = label(p, radius(p)), b = L.at.find((q) => inside(q) && !boxes.some((x) => hit(q, x)));
+      if (!b) return; // no room: the point keeps its tip
+      boxes.push(b); write(L, b);
     });
-    const svg = `<svg class="scatter" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Pass rate against cost per task for 23 harnesses, ${X.esc(X.modelLabel(m))}">${s}${pg}${lg}</svg>`;
+    const svg = `<svg class="scatter" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Pass rate against cost per task for 23 harnesses, ${X.esc(X.modelLabel(m))}">${s}${under}${pg}${lg}</svg>`;
     return { svg, front, fx, fy };
   };
 
@@ -243,21 +269,48 @@
       });
     }
     const svg = host.querySelector('svg.scatter');
+    const marks = [...svg.querySelectorAll('.pt')];
     const show = (g) => {
-      const h = FH.harnesses.find((x) => x.id === g.dataset.id), st = X.stat(h, m);
-      const rank = X.rows(m).find((r) => r.h.id === h.id).rank;
-      tip.innerHTML = `<b>${X.esc(h.label)}</b><span>#${rank} · ${X.pct(st.p)} pass rate</span><span>${X.usd(st.cost)} per task · ${st.cache.toFixed(1)}% cache</span>`;
       const vb = svg.viewBox.baseVal, sc = svg.getBoundingClientRect().width / vb.width;
-      const x = +g.dataset.x * sc, y = +g.dataset.y * sc;
-      tip.style.left = Math.min(x + 14, svg.getBoundingClientRect().width - 230) + 'px';
-      tip.style.top = Math.max(0, y - 70) + 'px';
+      /* Harnesses that share one spot are named together, best first: the tip never shows one of them for the other. */
+      const here = new Set(marks.filter((q) => Math.hypot(+q.dataset.x - +g.dataset.x, +q.dataset.y - +g.dataset.y) * sc < 3).map((q) => q.dataset.id));
+      tip.innerHTML = X.rows(m).filter((r) => here.has(r.h.id)).map((r) =>
+        `<b>${X.esc(r.h.label)}</b><span>#${r.rank} · ${X.pct(r.s.p)} pass rate</span><span>${X.usd(r.s.cost)} per task · ${r.s.cache.toFixed(1)}% cache</span>`).join('');
+      const x = +g.dataset.x * sc, y = +g.dataset.y * sc, reach = g.getBoundingClientRect().height / 2 + 10;
+      // the tip stands over its point, or under it where there is no room above, and never on it
+      tip.style.left = '0px'; // measured at full width, not squeezed by where the last tip stood
+      tip.style.left = Math.max(0, Math.min(x - tip.offsetWidth / 2, svg.getBoundingClientRect().width - tip.offsetWidth)) + 'px';
+      tip.style.top = (y - reach - tip.offsetHeight >= 0 ? y - reach - tip.offsetHeight : y + reach) + 'px';
       tip.classList.add('on');
     };
-    svg.querySelectorAll('.pt').forEach((g) => {
-      g.addEventListener('pointerenter', () => show(g));
-      g.addEventListener('click', () => show(g));
-      g.addEventListener('pointerleave', () => tip.classList.remove('on'));
+    /* The pointer picks the nearest point: among the marks it is on, or, for a click or a tap that is on none, within
+       reach of one. Hover and click so name the same harness, and a point beside or under a neighbour can still be
+       read. The Ouroboros tile is a square: the pointer is on it up to its corners. */
+    const shape = new Map(marks.map((g) => [g, { r: g.getBoundingClientRect().width / 2, square: g.classList.contains('pt-ouro') && !!g.querySelector('svg') }]));
+    const on = (g, dx, dy, d) => { const m = shape.get(g); return (m.square ? Math.max(Math.abs(dx), Math.abs(dy)) : d) <= m.r + 2; };
+    const pick = (e, within) => {
+      const box = svg.getBoundingClientRect(), k = svg.viewBox.baseVal.width / box.width;
+      const x = (e.clientX - box.left) * k, y = (e.clientY - box.top) * k;
+      let near = null, best = Infinity;
+      marks.forEach((g) => {
+        const dx = (+g.dataset.x - x) / k, dy = (+g.dataset.y - y) / k, d = Math.hypot(dx, dy);
+        if (d < best && within(g, dx, dy, d)) { best = d; near = g; }
+      });
+      return near;
+    };
+    /* over: the mark under the pointer. pinned: the mark a click chose; its tip stays open while the pointer is on that
+       mark or on none, until another mark is entered, the tip is closed by a click elsewhere, or the pointer leaves. */
+    let over = null, pinned = null;
+    svg.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return; // a finger taps
+      const g = pick(e, on), shown = tip.classList.contains('on');
+      if (!shown) pinned = null; // closed by a click elsewhere
+      if (!g) { over = null; if (!pinned) tip.classList.remove('on'); return; }
+      if (g !== pinned) { pinned = null; if (g !== over || !shown) show(g); }
+      over = g;
     });
+    svg.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { over = null; pinned = null; tip.classList.remove('on'); } });
+    svg.addEventListener('click', (e) => { const g = pick(e, on) || pick(e, (q, dx, dy, d) => d <= 30); if (g) { over = g; pinned = g; show(g); } });
   };
 
   /* FLIP: animate rows from their old place to the new one after a re-render */
@@ -320,42 +373,90 @@
   };
 })();
 
-/* Text is measured for label placement, so every Inter weight is loaded before anything is drawn; a font that fails to load
-   leaves the fallback face, never an empty page. */
+/* Text is measured for label placement, so the page draws again once every Inter weight is in. It never waits for them:
+   a font that is slow, blocked or missing leaves the fallback face, not an empty page. */
+const FH_WEIGHTS = ['500', '600', '700', '800', '900'];
 window.FHX.fontsReady = function () {
-  if (!document.fonts || !document.fonts.load) return Promise.resolve();
-  return Promise.all(['500', '600', '700', '800', '900'].map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready).catch(() => {});
+  try {
+    if (!document.fonts || !document.fonts.load) return Promise.resolve();
+    return Promise.all(FH_WEIGHTS.map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready).catch(() => {});
+  } catch (e) { return Promise.resolve(); }
 };
 
-/* A scatter sized to its host: a phone gets a taller frame, larger type and fewer labels. There a label has no room beside
-   the tick column, so none may reach it, and the axis keeps room above the top point for the label that goes over it. */
+/* A scatter sized to its host. At 1240 px, the page's full width, it is the wide picture. Below that it is drawn at the host's own width, so
+   type and marks keep their real size on a phone, a tablet and a narrow window alike; there a label has no room beside
+   the tick column, so none may reach it, and the axis keeps room above the top point for the label that goes over it.
+   Under 560 px the plot names few harnesses and its marks are smaller. */
 window.FHX.fitScatter = function (host, o) {
-  const cw = host.clientWidth || 1200, narrow = cw < 720;
-  const opts = Object.assign({}, o, narrow
-    ? { w: 720, h: 900, ui: 2.1, labels: 'few', ouroSize: 54, brandR: 15, dotR: 5, pad: { l: 150, r: 34, t: 36, b: 124 }, labelSlack: 0, headroom: 3 }
-    : {});
-  return window.FHX.scatter(opts);
+  const cw = host.clientWidth || 1200;
+  if (cw >= 1240) return window.FHX.scatter(o);
+  const phone = cw < 560;
+  return window.FHX.scatter(Object.assign({}, o, {
+    w: cw, h: Math.round(phone ? cw * 1.25 : Math.min(560, Math.max(420, cw * 0.72))), ui: 1,
+    labels: phone ? 'few' : 'auto', ouroSize: phone ? 40 : 44, brandR: phone ? 12 : 14, dotR: 5,
+    pad: { l: 72, r: 16, t: 18, b: 60 }, labelSlack: 0, headroom: phone ? 3 : 2,
+  }));
 };
 window.FHX.onResize = function (fn) {
   let w = window.innerWidth, t = 0;
-  matchMedia('(max-width: 760px)').addEventListener('change', fn); // the board loses its sort header at this width
+  const mq = matchMedia('(max-width: 760px)'); // the board loses its sort header at this width
+  if (mq.addEventListener) mq.addEventListener('change', fn); else if (mq.addListener) mq.addListener(fn);
   window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(() => { if (Math.abs(window.innerWidth - w) > 40) { w = window.innerWidth; fn(); } }, 180); });
 };
 
-/* The five per-model cards: a click opens that model's leaderboard. */
+/* The page's start. It draws with what has arrived and draws again when the fonts land. A part that cannot be drawn
+   keeps its waiting line and says why, so the page is never an empty field without a word. */
 (function () {
-  const X = window.FHX;
-  X.modelCards = function (el, onPick) {
-    el.innerHTML = `<div class="grid5">${X.models.map((mm) => {
-      const m = mm.id, rows = X.rows(m), s = X.standing(m), o = X.ouroRow(m);
-      const pick = [o, rows.find((r) => r.h.id !== 'ouroboros'), rows.find((r) => r.h.id === 'claude-code'), rows.find((r) => r.h.id === 'codex')];
-      const seen = new Set(); const list = pick.filter((r) => r && !seen.has(r.h.id) && seen.add(r.h.id)).sort((a, b) => b.s.p - a.s.p);
-      const lead = s.rank === 1 ? `of 23 · ${X.pts(s.lead)} over ${X.esc(s.best.h.label)}` : `of 23${o.tied ? ' (tied)' : ''} · best: ${X.esc(s.best.h.label)} ${X.pct(s.best.s.p)}`;
-      return `<button type="button" class="mcard" data-m="${m}"><h3>${X.esc(mm.label)}</h3>
-        <div class="big ${s.rank === 1 ? 'win' : ''}">#${s.rank}</div><div class="lead">${lead}</div>
-        <ul class="mrows">${list.map((r) => `<li class="${r.h.id === 'ouroboros' ? 'ou' : ''}"><span class="r">${r.rank}</span>${X.mark(r.h.mark, 16)}<span class="n">${X.esc(X.name(r.h))}</span><span class="v">${r.s.p.toFixed(1)}%</span><span class="b"><i style="width:${X.barWidth(r.s.p, X.DOMAIN)}%"></i></span></li>`).join('')}</ul>
-        <span class="go">All 23 on this model →</span></button>`;
-    }).join('')}</div>`;
-    el.querySelectorAll('.mcard').forEach((c) => c.addEventListener('click', () => onPick(c.dataset.m)));
+  const X = window.FHX, $ = (id) => document.getElementById(id);
+  if (!$('board1')) return;
+  const waiting = {}; ['board1', 'plot2'].forEach((id) => { waiting[id] = $(id).innerHTML; });
+  const fail = (id, why) => {
+    const el = $(id); el.innerHTML = waiting[id];
+    const line = el.querySelector('.late'); if (!line) return;
+    line.classList.add('now');
+    const note = document.createElement('small'); note.textContent = why; line.appendChild(note);
   };
+  const part = (id, fn) => { try { fn(); } catch (e) { fail(id, 'Reason: ' + ((e && e.message) || e)); } };
+  if (X.missing) { Object.keys(waiting).forEach((id) => fail(id, 'Reason: ' + X.missing + ' did not arrive.')); return; }
+
+  const st = { model: 'all', sort: 'p', all: false };
+  const more = $('more1');
+  function verdict(m) {
+    const s = X.standing(m);
+    if (s.rank === 1) return `Ouroboros: <b>#1 of 23</b>, ${X.pts(s.lead)} over ${X.esc(s.best.h.label)}`;
+    return `Ouroboros: <b>${s.text}</b> on ${X.esc(X.modelLabel(m))}`;
+  }
+  function pick(m) { st.model = m; draw(); }
+  function draw() {
+    part('board1', () => {
+      X.renderCaps($('caps1'), st.model, pick, false);
+      $('verdict1').innerHTML = verdict(st.model);
+      X.renderBoard($('board1'), { model: st.model, limit: st.all ? 0 : 10, keep: ['ouroboros', 'claude-code', 'codex'], sort: st.sort, onSort: (k) => { st.sort = k; draw(); } });
+      more.textContent = st.all ? 'Show fewer' : 'Show all 23';
+      more.hidden = false;
+    });
+    part('plot2', () => {
+      X.renderCaps($('caps2'), st.model, pick, false);
+      const host = $('plot2');
+      const sc = X.fitScatter(host, { model: st.model, w: 1240, h: 640, theme: 'dark', frontier: 'steps', shade: true, ui: 1.05, ouroSize: 44 });
+      host.innerHTML = sc.svg;
+      X.bindTips(host, st.model, 'dark');
+      const o = X.ouroRow(st.model), cc = X.rows(st.model).find((r) => r.h.id === 'claude-code');
+      const onFront = sc.front.some((p) => p.h.id === 'ouroboros');
+      $('t3').innerHTML = o.rank === 1 && !o.tied
+        ? 'Highest pass rate.<br><span class="red">On the cost frontier.</span>'
+        : `Pass rate against cost.<br><span class="red">${X.esc(X.modelLabel(st.model))}.</span>`;
+      $('legend2').hidden = false;
+      $('verdict2').innerHTML = onFront
+        ? `Ouroboros is <b>on the frontier</b> · ${X.usd(o.s.cost)} vs Claude Code ${X.usd(cc.s.cost)}`
+        : `${X.usd(o.s.cost)} per task · Claude Code ${X.usd(cc.s.cost)}`;
+    });
+  }
+  X.useMarks();
+  const marks = $('marks'); // the marks load on their own: when they land, the logos replace the plain marks where they stand
+  if (marks && !window.MARKS) marks.addEventListener('load', () => { X.useMarks(); draw(); });
+  more.addEventListener('click', () => { st.all = !st.all; draw(); });
+  draw();
+  X.fontsReady().then(draw); // labels are measured: the plot is laid out again in the real face
+  X.onResize(draw);
 })();

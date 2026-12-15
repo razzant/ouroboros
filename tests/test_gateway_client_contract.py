@@ -346,6 +346,16 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert by_token["GET /api/tasks/{task_id}/events"]["responses"]["200"] == {
         "content_type": "text/event-stream", "schemas": ["TaskEvent"]}
     assert by_token["POST /api/chat/upload"]["request"]["content_type"] == "multipart/form-data"
+    settings_read = by_token["GET /api/settings"]
+    assert {"role", "window", "window_from", "window_account", "websearch_preview"} <= set(settings_read["query"])
+    assert {"ResponseLimitPreview", "WebSearchRoute"} <= set(settings_read["responses"]["200"]["schemas"])
+    assert settings_read["responses"]["400"]["schemas"] == ["ErrorResponse"]
+    preview = document["schemas"]["ResponseLimitPreview"]
+    inherited, absent = preview["properties"]["window_inheritance"]["anyOf"]
+    assert "window_inheritance" in preview["required"] and absent == {"type": "null"}
+    assert inherited["type"] == "object" and inherited["properties"] == {
+        "role": {"type": "string"}, "tokens": {"type": "integer"}, "limited_by_account": {"type": "boolean"}}
+    assert set(inherited["required"]) == set(inherited["properties"])
     assert by_token["POST /api/settings"]["responses"]["503"]["schemas"] == ["SettingsWriteRefusal"]
     assert by_token["GET /api/tasks/{task_id}"]["path_params"] == ["task_id"]
     assert by_token["GET /api/extensions/{skill}/module/{entry:path}"]["path_params"] == ["skill", "entry"]

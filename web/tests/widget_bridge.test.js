@@ -69,8 +69,13 @@ test('a board viewport reaches the size reporter with its fresh fit, and a repor
     deliver({ type: 'ouro-widget-viewport', floor: 0, ceiling: 400 });
     // Not a whole positive number: no fit.
     for (const fit of [-1, 1.5, '2', null]) deliver({ type: 'ouro-widget-viewport', floor: 0, ceiling: 400, frame: 320, fit });
-    assert.deepEqual(heard.slice(0, 2), [{ floor: 0, ceiling: 8192, frame: 320, fit: 3 }, { floor: 0, ceiling: 400, frame: 0, fit: 0 }]);
+    assert.deepEqual(heard.slice(0, 2), [{ floor: 0, ceiling: 8192, frame: 320, fit: 3, shown: false },
+        { floor: 0, ceiling: 400, frame: 0, fit: 0, shown: false }]);
     assert.deepEqual(heard.slice(2).map((viewport) => viewport.fit), [0, 0, 0, 0]);
+    // Shown again: a height of the page's own choosing, and nothing else of its card.
+    for (const shown of [true, 'true']) deliver({ type: 'ouro-widget-viewport', floor: 0, ceiling: 400, shown, held: 16 });
+    assert.deepEqual(heard.slice(6), [{ floor: 0, ceiling: 400, frame: 0, fit: 0, shown: true },
+        { floor: 0, ceiling: 400, frame: 0, fit: 0, shown: false }]);
     window.__ouroWidgetReport({ type: 'ouro-widget-resize', height: 181, fit: 3 });
     assert.deepEqual(posted.filter((message) => message.type === 'ouro-widget-resize'),
         [{ type: 'ouro-widget-resize', height: 181, fit: 3, nonce: 'nonce-1' }]);

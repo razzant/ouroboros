@@ -93,12 +93,14 @@ def _check_name(name: str) -> str:
     return name
 
 
-def members_in(txn: store.Txn, name: str) -> dict[str, dict]:
+def members_in(txn: store.Txn, name: str, *, explicit: dict[str, dict] | None = None,
+               exporting: bool = False) -> dict[str, dict]:
     """One set inside an open transaction: the owner-held rows, plus the members the flag
     and status columns derive with their facts from the typed columns (a held row of a
     flagged task keeps its own facts under the derived ones: the closing receipts of
-    ``delegated_runs`` survive until the backfill acknowledges them)."""
-    rows = dict(txn.set_rows(_check_name(name)))
+    ``delegated_runs`` survive until the backfill acknowledges them). A caller comparing held
+    rows separately can pass its explicit snapshot from this same transaction."""
+    rows = dict(txn.set_rows(_check_name(name)) if explicit is None else explicit)
     if name in store.FLAG_COLUMNS:
         where = f"{store.FLAG_COLUMNS[name]}=1"
     elif name == "nonterminal":
@@ -110,6 +112,8 @@ def members_in(txn: store.Txn, name: str) -> dict[str, dict]:
         return rows
     for record in txn.conn.execute(f"SELECT {','.join(_FACT_COLUMNS)} FROM tasks WHERE {where} ORDER BY task_id"):
         facts = {key: record[key] for key in _FACT_COLUMNS if record[key]}
+        if exporting and name == "pending_drives" and record["task_id"] not in rows:
+            facts["discovery_only"] = True  # the old body still gets the candidate, but not a new handoff on re-import
         rows[record["task_id"]] = {**rows.get(record["task_id"], {}), **facts}
     return rows
 
@@ -212,11 +216,54 @@ def drive_started(root: Any, task: dict) -> None:
     """Pool handoff: publish before the child can write anything or die."""
     tid = str(task.get("id") or task.get("task_id") or "")
     if tid:
-        add(root, "pending_drives", tid, {**result_facts(task), "task_id": tid})
+        # The worker uses drive_root or the pool root, not the intended fork or a copied-back locator.
+        handoff = task.get("_phase_generation")
+        placement = {"execution_drive_root": str(task.get("drive_root") or root), "handoff": handoff} if handoff else {}
+        add(root, "pending_drives", tid, {**result_facts(task), "task_id": tid, **placement})
 
 
-def drive_finished(root: Any, task: dict, row: dict | None = None) -> None:
-    """Retire only after the canonical terminal file receipt is complete."""
+def explicit_capture_debt(debt: dict | None) -> bool:
+    """Only a recorded handoff or first write may supersede a historical fallback."""
+    debt = debt or {}
+    return debt.get("capture_started") is True or bool(debt.get("handoff") and debt.get("execution_drive_root"))
+
+
+def capture_gap_keeps_debt(debt: dict | None) -> bool:
+    """Legacy result facts came from import/export and from real handoffs.
+
+    They cannot authorize a new capture, but a historical gap cannot pay them either.
+    Only positively derived rows (including old directory-discovery rows) retire on a gap.
+    """
+    return debt is not None and (explicit_capture_debt(debt) or not (
+        debt.get("discovery_only") is True or (
+            set(debt) <= {*_FACT_COLUMNS, "drives"} and isinstance(debt.get("drives"), list))))
+
+
+def capture_gap_owes_debt(row: dict, debt: dict | None) -> bool:
+    from ouroboros.headless_status import CAPTURE_GAP_RETIRED_SOURCE
+
+    return (capture_gap_keeps_debt(debt) and row.get("status") in {"completed", "failed"}
+            and row.get("artifact_status") == "missing"
+            and (row.get("workspace_capture_gap") == CAPTURE_GAP_RETIRED_SOURCE
+                 or any(item.get("kind") == "workspace_capture_history" for item in row.get("artifacts") or [])))
+
+
+def drive_capture_started(txn: store.Txn, task_id: str, row: dict) -> bool:
+    """Keep a real capture owed and say whether an earlier write might have left bytes."""
+    from ouroboros.terminal_time import task_attempt_witness
+
+    debt = txn.get_row("pending_drives", task_id)
+    if debt is not None and debt.get("capture_started") is True:
+        return True
+    txn.put_row("pending_drives", task_id, {**(debt if debt is not None else result_facts(row)),
+        "task_id": task_id, "capture_started": True, "capture_attempt": task_attempt_witness(row),
+        **({"capture_only": True} if debt is None else {})})
+    return False
+
+
+def drive_finished(root: Any, task: dict, row: dict | None = None, *, recheck: bool = False,
+                   expected_debt: dict | None = None) -> bool:
+    """Retire a terminal receipt; boot compares the selected explicit debt independently of the task body."""
     from ouroboros.headless import terminal_task_files_ready
     from ouroboros.task_results import load_task_result
     from ouroboros.task_status import SETTLED_STATUSES
@@ -225,11 +272,24 @@ def drive_finished(root: Any, task: dict, row: dict | None = None) -> None:
     try:
         row = row if row is not None else load_task_result(root, tid, strict=True)
     except (OSError, ValueError, StoreError):
-        return  # an unreadable result keeps the drive pending: recovery decides later
+        return False  # an unreadable result keeps the drive pending: recovery decides later
     if row and row.get("status") in SETTLED_STATUSES and terminal_task_files_ready(Path(root), task, row):
         with store.open_store(root, write=True) as txn:
+            debt = txn.get_row("pending_drives", tid)
+            if capture_gap_owes_debt(row, debt):
+                return False  # a historical gap pays neither a separate handoff nor ambiguous old facts
+            if recheck:
+                from ouroboros.headless import _startup_capture_state, _same_startup_capture_owner
+
+                live = txn.load(tid) or {}
+                if (not _same_startup_capture_owner(row, live)
+                        or _startup_capture_state(row) != _startup_capture_state(live)
+                        or debt != expected_debt):
+                    return False
             txn.delete_row("pending_drives", tid)
             txn.conn.execute("UPDATE tasks SET pending_drive=0 WHERE task_id=?", (tid,))
+        return True
+    return False
 
 
 def result_rows(root: Any, name: str, *, exclude=(), ids: Iterable[str] | None = None):

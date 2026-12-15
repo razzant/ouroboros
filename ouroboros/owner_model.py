@@ -369,9 +369,7 @@ def read_current(ctx: Any) -> dict:
 
 
 def waiting_wake(waiter: Any) -> str | None:
-    """A refused call's resource wait can yield to the loop; a sent call never polls this. It yields to a durable owner
-    act on this work's model, and to a move of the role the turn follows (a Settings save of Main, the Remote switch:
-    ``route_choice.following_moved``), which the next round's handover applies."""
+    """A refused call yields to a mailed, durable owner act on this work; Settings moves are passive (``route_choice``)."""
     from pathlib import Path
     from ouroboros.owner_mailbox import KIND_OWNER_MODEL, OwnerMailboxPeek, drain_owner_entries
     from ouroboros.store import StoreBusy, acquisition_budget
@@ -379,8 +377,6 @@ def waiting_wake(waiter: Any) -> str | None:
     ctx = waiter.tool_context
     if ctx is None:
         return None
-    if route_choice.following_moved(ctx):
-        return route_choice.ROUTE_MOVED_WAKE
     seen = set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ())
     root = Path(waiter.drive_root)
     applied = getattr(ctx, "_owner_model_applied_id", None)
@@ -391,15 +387,15 @@ def waiting_wake(waiter: Any) -> str | None:
         status = {}
         entries = drain_owner_entries(root, waiter.task_id, seen, waiter.attempt,
                                       kinds={KIND_OWNER_MODEL}, _read_status=status)
-        if not status.get("complete"):
-            return None
         with acquisition_budget(0):
             control = read_current(ctx).get("owner_model") or {} if entries else {}
     except (OSError, StoreBusy):
         return None  # leave the read owed; contention is not a task control
-    if control.get("request_id") and control["request_id"] != applied:
+    if (request_id := control.get("request_id")) and request_id != applied and any(
+            entry["msg_id"] == f"owner_model:{request_id}" for entry in entries):
         return "owner_model"
-    waiter._owner_model_mail_stamp = stamp
+    if status.get("framed_read"):
+        waiter._owner_model_mail_stamp = stamp
     return None
 
 

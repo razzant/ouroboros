@@ -85,6 +85,8 @@ def stopped_wave(author, fake_route, monkeypatch, request):
     access = "workspace_write" if variant == "writable" else "readonly"
     if variant is True:  # a real quorum can settle even with the session seat stopped
         assignments.append(("third", "m2", api))
+    elif variant == "two-sessions":
+        assignments.append(("third", "fake-review=fake-small", session))
     slot_ids, models, routes = map(list, zip(*assignments))
     additional = [variant == "adviser" and slot == "second" for slot in slot_ids]
     set_review_pool(monkeypatch, pool_roster(*(
@@ -109,6 +111,8 @@ def stopped_wave(author, fake_route, monkeypatch, request):
                  "layer": "core", "brief_texts": {"brief-sha": "Review this candidate."}}, None, False)
     monkeypatch.setattr(review, "_prepare_unified_review", prepared)
     engine = _Engine()
+    if variant == "two-sessions":
+        engine.fates["run-2"] = "stop"
     monkeypatch.setattr(FakeGateway, "start_run", lambda self, request, *, idempotency_key="": engine.start(
         self, request, idempotency_key))
     monkeypatch.setattr(FakeGateway, "get_run", lambda self, run_id, **_kw: engine.detail(self, run_id))
@@ -200,6 +204,9 @@ def test_a_chosen_stopped_seat_continues_once_in_the_same_wave_from_its_original
     assert seat["outcome"]["usage_ref"]["continuity"] == [{"carrier": "native", "cause": "pool_exhausted"}]
     record = load_record(ledger_root(a.ctx), record_id)
     assert record["revision"] > revision and record["cost"] == review_ledger.record_cost(record["rows"])
+    from ouroboros.review_price import retained_bill
+
+    assert continued["cost"] == retained_bill(record, {decision["operation_id"]})  # the successor's own share only
     assert any(ref.get("role") == "failure" for ref in seat.get("historical_source_refs") or [])
     attempt_row = next(row for row in load_state(a.data).attempts[-1].triad_raw_results if row["slot_id"] == "second")
     assert attempt_row["operation_id"] == decision["operation_id"]
@@ -208,6 +215,7 @@ def test_a_chosen_stopped_seat_continues_once_in_the_same_wave_from_its_original
     again = _call(a, review_reference=reference, continue_seats=[
         {"seat_id": "second", "operation_id": stopped["operation_id"]}])
     assert again["continuation"]["continued"][0]["rejoined"] is True
+    assert again["cost"] == {"usd": 0.0, "unknown": False}  # the repeated choice sent, and so bills, nothing
     assert len(a.engine.posts) == 2 and load_record(ledger_root(a.ctx), record_id)["revision"] == record["revision"]
     refused = _call(a, review_reference=reference, continue_seats=[
         {"seat_id": "first", "operation_id": _seat(a, record_id, "first")["operation_id"]}])
@@ -391,17 +399,23 @@ def test_a_successor_is_sent_only_into_the_store_that_admitted_its_stopped_run(s
     assert delegate_custody.replay(a.data)[successor].daemon_store_id == serving  # its own receipt's store
 
 
-@pytest.mark.parametrize("reissue", [False, True], ids=["reference", "identical-round"])
+@pytest.mark.parametrize("reissue,mail,unreadable", [
+    (False, True, False), (True, True, False), (False, False, False), (True, False, False), (True, True, True),
+], ids=["reference", "identical-round", "reference-completed", "identical-round-completed", "unreadable"])
 def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends_that_key_once(
-        stopped_wave, monkeypatch, reissue):
+        stopped_wave, monkeypatch, reissue, mail, unreadable):
     """Real transitions on one synthetic wave: the choice records its successor START never handed off, then the
     deciding task enters a budget pause before the first POST. Nothing is sent and the START is held with its exact key
-    and bytes. After Resume and a process restart a collection sends that same START once; while it is being sent, a
-    competing reader already finds it handed off. A new owner message must return that author while the run is held."""
+    and bytes. After Resume and a process restart a call sends that same START once; while it is being sent, a
+    competing reader already finds it handed off, so no pause could claim it unsent any more. With ``mail`` a new owner
+    message returns that author while the run is held. The successor's price is the sending call's, which handed it off
+    first: known once its run returned, unknown while it may still pay; never the choice's that only recorded it, nor a
+    later read's, which shows the purchase's whole bill at $0."""
     import threading
 
     from ouroboros import budget_pause, review_session_custody
     from ouroboros.owner_mailbox import drain_owner_entries, write_owner_message
+    from ouroboros.review_price import retained_bill
     from ouroboros.task_results import load_task_result
     from tests.test_receptive_commit_review import TASK
 
@@ -415,8 +429,9 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
         return real(*args, **kwargs)
     monkeypatch.setattr(review_session_custody, "prepare_continuation_send", pause_then_prepare)
     monkeypatch.setattr(budget_pause, "dispatch_fenced", lambda task: pausing["on"] and task == a.ctx.task_id)
-    _call(a, review_reference=reference, continue_seats=[
+    chose = _call(a, review_reference=reference, continue_seats=[
         {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert chose["cost"] == {"usd": 0.0, "unknown": False}, "recording and carrying a START hands nothing off"
     decision = _seat(a, record_id)["continuations"][0]
     token = decision["invocation_id"]
     held = delegate_custody.invocation_record(a.data, token)
@@ -444,25 +459,53 @@ def test_a_pause_before_the_first_post_holds_the_selected_start_and_resume_sends
 
     a.engine.start = competing_reader_then_send
     a.engine.detail = delayed_answer
+    if not mail:
+        release.set()  # the resumed run answers while its sending call still waits
+    if unreadable:
+        from ouroboros.tools import review_change
+
+        original_revision = review_change.revise_record
+
+        def unavailable(drive, address, merge):
+            assert address == record_id
+            raise PermissionError("review ledger is unavailable at settlement")
+
+        monkeypatch.setattr(review_change, "revise_record", unavailable)
     thread = _change(a, outcome, **(INDEX_REVIEW if reissue else {"review_reference": reference}))
     try:
-        assert running.wait(30), outcome
-        pointers = load_task_result(a.data, TASK).get("review_operations", {}).values()
-        assert any(p["operations"] == {"second": decision["operation_id"]} for p in pointers)
-        mail = "Can I answer while this reviewer works?"
-        write_owner_message(a.data, mail, TASK)
-        thread.join(10)
-        assert not thread.is_alive(), "the author remained blocked on its own resumed review_change"
-        pending = _review_json(outcome["result"])
-        assert pending["state"] == "pending" and pending["record_id"] == record_id, pending
-        assert [entry["text"] for entry in drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)] == [mail]
+        if mail:
+            assert running.wait(30), outcome
+            pointers = load_task_result(a.data, TASK).get("review_operations", {}).values()
+            assert any(p["operations"] == {"second": decision["operation_id"]} for p in pointers)
+            message = "Can I answer while this reviewer works?"
+            write_owner_message(a.data, message, TASK)
+            thread.join(10)
+            assert not thread.is_alive(), "the author remained blocked on its own resumed review_change"
+            pending = _review_json(outcome["result"])
+            assert pending["state"] == "pending" and pending["record_id"] == record_id, pending
+            assert pending["cost"]["unknown"] is True, "its own run has not returned: what it pays is not known yet"
+            if unreadable:
+                assert pending["durable"] is False and a.ctx._left_review_wait is None
+                assert not pending["continuable_seats"]
+                assert any(reason.startswith("review_ledger_unwritten") for reason in pending["degraded_reasons"])
+                monkeypatch.setattr(review_change, "revise_record", original_revision)
+            assert [entry["text"] for entry in drain_owner_entries(
+                a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)] == [message]
     finally:
         release.set()
+    _join(thread)
+    sent = _review_json(outcome["result"])
     collected = _call(a, review_reference=reference)
     assert collected["state"] == "settled" and SESSION_ANSWER in json.dumps(_seat(a, record_id)), collected
     assert [key for _body, key in a.engine.posts[1:]] == [token] and a.engine.posts[1][0] == held["request"]
     assert during == ["entered"], "handed off before the transport call"
     assert _seat(a, record_id)["continuations"] == [decision]
+    record = load_record(ledger_root(a.ctx), record_id)
+    share = retained_bill(record, {decision["operation_id"]})  # the successor alone, not the stopped run it continues
+    assert share == {"usd": 0.5, "unknown": False} and collected["wave_cost"] == retained_bill(record), collected
+    if not mail:  # the call that handed the START off first, its run returned
+        assert sent["cost"] == share and sent["wave_cost"] == retained_bill(record), sent
+    assert collected["cost"] == {"usd": 0.0, "unknown": False} and len(a.engine.posts) == 2  # a later read sends nothing
 
 
 def _interrupt_before_start(*_args, **_kwargs):
@@ -1047,10 +1090,10 @@ def test_a_continued_read_only_seat_whose_frozen_frame_is_gone_continues_without
     if gone == "before_the_choice":
         frozen.unlink()
     else:
-        def restore(data_root, mapping):  # held when the choice mapped it, unreadable when the checkout is put back
+        def restore(data_root, mapping, **kwargs):  # mapped at the choice, unreadable when the checkout is put back
             mapped.append(relative in [view["relative"] for view in mapping["sources"]])
             frozen.unlink(missing_ok=True)
-            return real(data_root, mapping)
+            return real(data_root, mapping, **kwargs)
         monkeypatch.setattr(review_subject, "restore_released_subject", restore)
     seen = _frame_at_start(a, relative)
     out = _call(a, review_reference=first["review_reference"], continue_seats=[
@@ -1170,6 +1213,137 @@ def _root_at_post(a, named):
         return real(gateway, request, key)
     a.engine.start = start
     return seen
+
+
+def test_a_legacy_system_index_uses_its_intact_checkout_when_its_diff_spelling_is_gone(stopped_wave, monkeypatch):
+    """A real legacy c/i patch can't be rendered today; its original checkout and request still identify the subject.
+
+    An altered work file is refused before the choice. A crash replay of the saved START checks the same checkout
+    and exact paged views before repeating its original transport key and bytes, never the author's current tree.
+    """
+    import hashlib
+    import pathlib
+    from types import SimpleNamespace
+
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_session_custody import prepare_continuation_send
+    from ouroboros.tools import review_subject
+    from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
+    from tests.test_review_change_end_to_end import _legacy_system_index_patch
+
+    a = stopped_wave
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    with monkeypatch.context() as legacy:
+        digest = _legacy_system_index_patch(legacy, a.repo)
+        legacy.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
+        first = _wave(a)
+    reference, record_id = first["review_reference"], first["record_id"]
+    original = a.engine.posts[0][0]
+    checkout = pathlib.Path(original["scope"]["root"])
+    subject = first["subject"]
+    named = _drive_files(json.dumps(original))
+    assert checkout.is_dir() and named and digest == subject["diff_sha"]
+    _git(a.repo, "config", "diff.mnemonicPrefix", "false")
+    _git(a.repo, "config", "core.abbrev", "14")
+    with pytest.raises(review_subject.StagedReviewBindingMismatch):
+        review_subject._patch(a.repo, subject["base"], subject["tree_sha"], expected_sha=digest)
+
+    change = checkout / "change.py"
+    saved = change.read_bytes()
+    marker = checkout.parent / review_subject.CHECKOUT_MARKER
+    before = marker.read_bytes(), _seat(a, record_id)
+    chosen = [{"seat_id": "second", "operation_id": before[1]["operation_id"]}]
+    change.write_bytes(b"not the reviewed file\n")
+    refusal = _call(a, review_reference=reference, continue_seats=chosen)
+    assert (refusal["status"], refusal["reason"]) == ("refused", "subject_unavailable"), refusal
+    assert (marker.read_bytes(), _seat(a, record_id), len(a.engine.posts)) == (*before, 1)
+    change.write_bytes(saved)
+    (a.repo / "change.py").write_bytes(b"today = 99\n")
+    _git(a.repo, "add", "change.py")
+    assert _call(a, review_reference=reference, read=True)["continuable_seats"]
+    assert (marker.read_bytes(), _seat(a, record_id), len(a.engine.posts)) == (*before, 1)
+
+    root, attempt, record = resolve_reference(a.ctx, reference)
+    continue_or_repair(a.ctx, root, attempt, record, chosen)
+    [decision] = _seat(a, record_id)["continuations"]
+    token = decision["invocation_id"]
+    start = delegate_custody.invocation_record(a.data, token)
+    assert start["review_subject_restore"]["subject"]["diff_sha"] == digest and len(a.engine.posts) == 1
+    change.unlink()
+    with pytest.raises(ReviewRouteUnavailable) as refusal:
+        prepare_continuation_send(SimpleNamespace(operation_id=decision["operation_id"]), a.data, start, "")
+    assert refusal.value.code == "review_subject_unavailable" and len(a.engine.posts) == 1
+    assert not change.exists() and delegate_custody.invocation_record(a.data, token)["request"] == start["request"]
+    change.write_bytes(saved)
+    FakeGateway().start_run(start["request"], idempotency_key=token)  # accepted while the author died before binding
+    delegate_custody._CUSTODY.clear()
+    seen = _root_at_post(a, [*named, "change.py"])
+    final = _call(a, review_reference=reference)
+    assert final["state"] == "settled" and SESSION_ANSWER in json.dumps(_seat(a, record_id)), final
+    [post] = seen
+    assert (post["key"], post["root"], post["tree"]) == (token, str(checkout), subject["tree_sha"]), post
+    assert all(post["files"][name] == name.rsplit("/", 1)[1][:-4] for name in named), post
+    assert post["files"]["change.py"] == hashlib.sha256(saved).hexdigest()
+    assert a.engine.posts[-1] == a.engine.posts[-2] and len(_seat(a, record_id)["continuations"]) == 1
+
+
+@pytest.mark.parametrize("case", ["partial-kept-at-choice", "partial-before-start", "partial-before-replay", "intact-kept"])
+def test_a_reproducible_diff_does_not_prove_its_retained_working_files(stopped_wave, monkeypatch, case):
+    """A legacy finished marker and Git index survived a removal, the reviewed file did not.
+
+    Keep changes whether we may rebuild, never whether a complete copy may be read. The replay case deletes
+    the file after a START exists, and observes the recovered request at the fake engine's transport boundary.
+    """
+    import hashlib
+    import pathlib
+
+    from ouroboros import owner_keep
+    from ouroboros.tools import review_subject
+    from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
+
+    a = stopped_wave
+    with monkeypatch.context() as retained:
+        retained.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
+        first = _wave(a)
+    reference, record_id = first["review_reference"], first["record_id"]
+    subject = first["subject"]
+    checkout = pathlib.Path(a.engine.posts[0][0]["scope"]["root"])
+    marker, edit = checkout.parent / review_subject.CHECKOUT_MARKER, checkout / "change.py"
+    prior = edit.read_bytes()
+    marker.write_text(json.dumps({"schema_version": 1, "task_id": a.ctx.task_id, "created_at": "2026-01-01T00:00:00+00:00"}),
+                      encoding="utf-8")
+    assert first["continuable_seats"] and _git(checkout, "write-tree") == subject["tree_sha"] and len(a.engine.posts) == 1
+    review_subject._patch(a.repo, subject["base"], subject["tree_sha"], expected_sha=subject["diff_sha"])
+    if case.endswith("kept") or "kept-at" in case:
+        monkeypatch.setattr(owner_keep, "is_kept", lambda _root, task: task == a.ctx.task_id)
+    choice = [{"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}]
+    if case == "partial-before-replay":
+        root, attempt, record = resolve_reference(a.ctx, reference)
+        continue_or_repair(a.ctx, root, attempt, record, choice)
+        [decision] = _seat(a, record_id)["continuations"]
+        start = delegate_custody.invocation_record(a.data, decision["invocation_id"])
+        assert start["state"] == "pending" and "retained_index" not in start["review_subject_restore"]
+        delegate_custody._CUSTODY.clear()
+    if case != "intact-kept":
+        edit.unlink()
+        assert (checkout / ".git").is_file() and _git(checkout, "write-tree") == subject["tree_sha"]
+
+    if case == "partial-kept-at-choice":
+        assert not _call(a, review_reference=reference, read=True)["continuable_seats"]
+        old = marker.read_bytes(), _seat(a, record_id)
+        refused = _call(a, review_reference=reference, continue_seats=choice)
+        assert (refused["status"], refused["reason"]) == ("refused", "subject_unavailable"), refused
+        assert (marker.read_bytes(), _seat(a, record_id)) == old and not edit.exists() and len(a.engine.posts) == 1
+        return
+
+    seen = _root_at_post(a, ["change.py"])
+    kwargs = {} if case == "partial-before-replay" else {"continue_seats": choice}
+    out = _call(a, review_reference=reference, **kwargs)
+    assert out["state"] == "settled" and SESSION_ANSWER in json.dumps(_seat(a, record_id)), out
+    [post] = seen
+    assert post["tree"] == subject["tree_sha"] and post["files"]["change.py"] == hashlib.sha256(prior).hexdigest(), post
+    if case == "partial-before-replay":
+        assert post["key"] == decision["invocation_id"] and a.engine.posts[-1][0] == start["request"]
 
 
 def test_a_carried_successor_start_replayed_after_a_restart_restores_its_pruned_checkout_before_the_post(
@@ -1300,7 +1474,8 @@ def test_a_pass_that_judged_the_old_checkout_keeps_one_restored_under_the_custod
     import pathlib
     import threading
 
-    from ouroboros.review_checking_prune import _marker_text, _remove_unless_kept
+    from ouroboros.review_checking_prune import _remove_unless_kept
+    from ouroboros.tools.review_checkout import _checkout_marker
     from ouroboros.task_custody import task_custody_lock
     from ouroboros.tools.review_collection import resolve_reference
     from ouroboros.tools.review_subject import released_subject, restore_released_subject
@@ -1315,7 +1490,7 @@ def test_a_pass_that_judged_the_old_checkout_keeps_one_restored_under_the_custod
     entry = pathlib.Path(mapping["root"]).parent
     entry.mkdir(parents=True)  # the old checkout a pass judged: an ended task's marker, nothing of the subject left
     (entry / "checkout.json").write_text(json.dumps({"task_id": "ended-task", "created_at": "x", "schema_version": 1}))
-    judged = _marker_text(entry)
+    judged = _checkout_marker(entry)
     released, done = threading.Event(), {}
 
     def restore():
@@ -1331,7 +1506,7 @@ def test_a_pass_that_judged_the_old_checkout_keeps_one_restored_under_the_custod
     assert done["wrote"] is True and (entry / "repo.noindex").is_dir()
     assert _remove_unless_kept(a.data, entry, ((), {}), judged).endswith("rebuilt_since_judged")
     with task_custody_lock(a.data, "deciding-task", timeout_sec=5):
-        assert _remove_unless_kept(a.data, entry, ((), {}), _marker_text(entry)).endswith("busy")
+        assert _remove_unless_kept(a.data, entry, ((), {}), _checkout_marker(entry)).endswith("busy")
     assert (entry / "repo.noindex").is_dir()
 
 
@@ -1347,7 +1522,6 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     from ouroboros import review_session_custody
     from ouroboros.owner_continue import binding_sha
     from ouroboros.review_checking_prune import (
-        _marker_text,
         _remove_unless_kept,
         _review_rounds,
         prune_review_checkouts,
@@ -1355,7 +1529,7 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     from ouroboros.task_results import write_task_result
     from ouroboros.task_store import patch_document
     from ouroboros.tools import review_subject
-    from ouroboros.tools.review_subject import CHECKOUT_MARKER
+    from ouroboros.tools.review_checkout import CHECKOUT_MARKER, _checkout_marker
 
     a = stopped_wave
     monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
@@ -1368,7 +1542,7 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     named = _drive_files(json.dumps(original))
     predecessor, successor = a.ctx.task_id, "continued-task"
     assert checkout.is_dir() and named and json.loads((checkout.parent / CHECKOUT_MARKER).read_text())["task_id"] == predecessor
-    judged = _marker_text(checkout.parent)  # an already-started pass judged this checkout removable
+    judged = _checkout_marker(checkout.parent)  # an already-started pass judged this checkout removable
     if actor == "same_owner":
         successor = predecessor
         # #4987: the handback now keeps the hand-staged reviewed bytes; this case continues on the author's
@@ -1382,9 +1556,9 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
             "successor_task_id": successor, "binding": binding, "binding_sha256": binding_sha(binding), "state": "admitted"}})
     removals, real_prepare = [], review_session_custody.prepare_continuation_send
 
-    def removal_then_send(invocation, data_root, record, run_id):
+    def removal_then_send(invocation, data_root, record, run_id, **kwargs):
         removals.append(_remove_unless_kept(a.data, checkout.parent, _review_rounds(a.data), judged))
-        return real_prepare(invocation, data_root, record, run_id)
+        return real_prepare(invocation, data_root, record, run_id, **kwargs)
     monkeypatch.setattr(review_session_custody, "prepare_continuation_send", removal_then_send)  # the recovered seat's one send step
     seen = _root_at_post(a, named)
     a.ctx.task_id = successor
@@ -1400,24 +1574,46 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     assert prune_review_checkouts(a.data, set(), retention_days=0)["checkouts_removed"] >= 1 and not checkout.exists()
 
 
-def test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view(stopped_wave, monkeypatch):
-    """The exact gate reuses the original reader; its START mapping restores the checkout and the paged
-    ``.review-drive`` views the original start named before the successor POST."""
+@pytest.mark.parametrize("restaged", [False, True], ids=["released", "retained-and-restaged"])
+def test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view(stopped_wave, monkeypatch, restaged):
+    """Continue the original staged gate and read its paged views. Its retained tree must stay intact even if the
+    live index changes after the continuation is armed; the released one is restored only by the saved START."""
     import pathlib
+
+    from ouroboros.tools import git_review_cycle, review_subject
 
     a = stopped_wave
     monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
-    handback = _commit_json(_commit_call(a))
+    with monkeypatch.context() as retained:
+        if restaged:
+            retained.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
+        handback = _commit_json(_commit_call(a))
     reference, offer = handback["review_reference"], handback["continuable_seats"]
     original = a.engine.posts[0][0]
     named = _drive_files(json.dumps(original))
-    assert named and not pathlib.Path(original["scope"]["root"]).exists()
+    checkout = pathlib.Path(original["scope"]["root"])
+    assert named and checkout.exists() == restaged
     _git(a.repo, "add", "change.py")
+    original_tree = _git(a.repo, "write-tree")
+    if restaged:
+        real, path = git_review_cycle._receptive_wave, a.repo / "change.py"
+        saved = path.read_bytes()
+        def interleave(*args, **kwargs):
+            path.write_bytes(b"intervening = True\n")
+            _git(a.repo, "add", "change.py")
+            try:
+                entered = real(*args, **kwargs)
+                assert _git(checkout, "write-tree") == original_tree and (checkout / "change.py").read_bytes() == saved
+                return entered
+            finally:
+                path.write_bytes(saved)
+                _git(a.repo, "add", "change.py")
+        monkeypatch.setattr(git_review_cycle, "_receptive_wave", interleave)
     seen = _root_at_post(a, named)
     continued = _commit_call(a, review_reference=reference, continue_seats=[
         {"seat_id": "second", "operation_id": offer[0]["operation_id"]}])
     [post] = seen
-    assert post["root"] == original["scope"]["root"] and post["tree"], (post, continued)
+    assert post["root"] == original["scope"]["root"] and post["tree"] == original_tree, (post, continued)
     assert all(post["files"][name] == name.rsplit("/", 1)[1][:-4] for name in named), post["files"]
     assert "read-only" not in continued, "the exact bytes continue inside the paid gate itself"
 
@@ -1450,11 +1646,11 @@ def held_commit_successor(stopped_wave, monkeypatch):
     source_reads = []
     real_prepare, answered = review_session_custody.prepare_continuation_send, a.engine.detail
 
-    def prepare(invocation, root, record, run_id):
+    def prepare(invocation, root, record, run_id, **kwargs):
         if not run_id:
             preparing.set()
             assert may_post.wait(45), "the test did not release preparation"
-        return real_prepare(invocation, root, record, run_id)
+        return real_prepare(invocation, root, record, run_id, **kwargs)
 
     def detail(gateway, run_id):
         if run_id == "run-2":
@@ -1582,10 +1778,17 @@ def test_unchanged_commit_continuation_can_leave_the_wait_without_leaving_its_re
             assert len(a.engine.posts) == 1, "the old worker sent its first POST after the author resumed"
             saved = delegate_custody.invocation_record(a.data, choice["invocation_id"])
             assert (saved["state"], saved["handoff"]) == ("pending", HANDOFF_UNSENT)
+            first = outcome["result"]  # the first pending reply advised the re-issue that sends this start: it may charge
+            assert "may send an unsent review and incur a charge" in first and "(no second dispatch)" not in first, first
             # The closed wait's custody notice reaches the author's next round before it collects.
             until(lambda: drain_owner_entries(a.data, TASK, set(a.ctx._loop_mailbox_seen_ids), 1), timeout=15)
             [notice] = drain_owner_entries(a.data, TASK, a.ctx._loop_mailbox_seen_ids, 1)
             assert (notice["kind"], notice["provenance"], notice["source_task_id"]) == ("task_message", "system", TASK)
+            # The saved handoff is unsent; collection below exercises the possible send.
+            text = notice["text"]
+            assert "saved verdict costs $0" in text, text
+            assert "may send an unsent review and incur a charge" in text, text
+            assert "first Light reading may also cost" in text, text
         else:
             held.may_post.set()  # mail alone must not fence the physical send
             assert held.running.wait(30), outcome
@@ -1956,11 +2159,11 @@ def test_one_pause_holds_every_continued_start_of_the_wave_through_a_quick_resum
     record_id, preparing, may_post = reference["review_record_id"], [], threading.Event()
     real_prepare = review_session_custody.prepare_continuation_send
 
-    def prepare(invocation, root, record, run_id):
+    def prepare(invocation, root, record, run_id, **kwargs):
         if not run_id:
             preparing.append(invocation)
             assert may_post.wait(45), "the test did not release preparation"
-        return real_prepare(invocation, root, record, run_id)
+        return real_prepare(invocation, root, record, run_id, **kwargs)
 
     monkeypatch.setattr(review_session_custody, "prepare_continuation_send", prepare)
     outcome = {}
@@ -2797,6 +3000,178 @@ def test_mixed_wave_checks_the_original_live_start_as_well_as_the_selected_succe
         assert final["state"] == "settled" and not gap, final
         return
     assert delegate_custody.invocation_record(a.data, key)["state"] == "pending"
+
+
+@pytest.mark.parametrize("when", ["offer", "start"])
+def test_a_partial_checkout_with_unreadable_pinned_source_is_not_sent(stopped_wave, monkeypatch, when):
+    """Git ended removing files, but the path and its index live on. The source can go dark after the choice too."""
+    import pathlib
+    import subprocess
+
+    from ouroboros import review_continuation
+    from ouroboros.tools import review_checkout, review_subject
+    from tests.test_review_checkout_retirement import _fault
+
+    a = stopped_wave
+    with monkeypatch.context() as kept:
+        kept.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
+        first, original = _released_range_wave(a, monkeypatch)
+    reference, record_id = first["review_reference"], first["record_id"]
+    offer = first["continuable_seats"][0]
+    choice = [{"seat_id": "second", "operation_id": offer["operation_id"]}]
+    checkout = pathlib.Path(original["scope"]["root"])
+    subject = load_record(ledger_root(a.ctx), record_id)["subject"]
+    assert (checkout / "change.py").is_file() and _git(checkout, "write-tree") == subject["tree_sha"]
+
+    def interrupted_removal(_real):
+        (checkout / "change.py").unlink(missing_ok=True)
+        ended = subprocess.SubprocessError("fixture: remove ended after unlink")
+        ended.tree_ended = True
+        raise ended
+
+    with monkeypatch.context() as fault:
+        _fault(fault, "worktree remove", interrupted_removal, times=9)
+        assert "remove ended after unlink" in review_checkout._discard_checkout(
+            str(a.repo), checkout.parent, checkout, task_id=a.ctx.task_id)
+    marker = review_checkout._checkout_marker(checkout.parent)
+    assert marker["removal_ended"] and (checkout / ".git").is_file() and not (checkout / "change.py").exists()
+
+    if when == "offer":
+        # Unlike the measured partial removal, a still-unknown removal or an unreadable marker can't be replaced
+        # even with completely readable Git objects. A passive read and a stale explicit selection both refuse.
+        from ouroboros.utils import atomic_write_json
+
+        path = checkout.parent / review_checkout.CHECKOUT_MARKER
+        before = path.read_bytes(), _seat(a, record_id)
+        atomic_write_json(path, {**marker, "removal_unconfirmed": marker["removal_ended"], "materializing": True})
+        for body, expected in (
+            (path.read_bytes(), "whose end no wave confirmed"),
+            (b"{torn", "its checkout.json is unreadable"),
+        ):
+            path.write_bytes(body)
+            read = _call(a, review_reference=reference, read=True)
+            assert not read["continuable_seats"] and read["continuation_unavailable"][0]["reason"] == "subject_unavailable", read
+            assert expected in read["continuation_unavailable"][0]["message"], read
+            out = _call(a, review_reference=reference, continue_seats=choice)
+            assert (out["status"], out["reason"]) == ("refused", "subject_unavailable"), out
+            assert expected in out["message"], out
+            assert (path.read_bytes(), _seat(a, record_id), len(a.engine.posts)) == (body, before[1], 1)
+        path.write_bytes(before[0])
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("fixture: exact Git parent temporarily unreadable")
+
+    with monkeypatch.context() as fault:
+        if when == "offer":
+            fault.setattr(review_subject, "_patch", unavailable)
+            read = _call(a, review_reference=reference, read=True)
+            assert not read["continuable_seats"] and read["continuation_unavailable"][0]["reason"] == "subject_unavailable", read
+        else:
+            start = review_continuation._start_requested
+
+            def after_choice(*args, **kwargs):
+                with monkeypatch.context() as dark:
+                    dark.setattr(review_subject, "_patch", unavailable)
+                    return start(*args, **kwargs)
+
+            fault.setattr(review_continuation, "_start_requested", after_choice)
+        out = _call(a, review_reference=reference, continue_seats=choice)
+        assert (out["status"], out["reason"]) == (
+            "refused" if when == "offer" else "decided_unsent", "subject_unavailable"), out
+        assert len(a.engine.posts) == 1 and review_checkout._checkout_marker(checkout.parent) == marker
+        decisions = _seat(a, record_id).get("continuations") or []
+        assert len(decisions) == (when == "start")
+        if decisions:
+            assert delegate_custody.invocation_record(a.data, decisions[0]["invocation_id"]) is None
+
+    named = _drive_files(json.dumps(original)) + ["change.py"]
+    seen = _root_at_post(a, named)
+    repaired = _call(a, review_reference=reference, continue_seats=choice)
+    assert repaired["state"] == "settled" and len(a.engine.posts) == 2, repaired
+    [post] = seen
+    assert post["tree"] == subject["tree_sha"] and post["root"] == str(checkout) and all(post["files"].values()), post
+    if decisions:
+        assert post["key"] == decisions[0]["invocation_id"]
+
+
+@pytest.mark.parametrize("stopped_wave", ["two-sessions"], indirect=True)
+@pytest.mark.parametrize("phase", ["choice", "interrupted", "post", "unknown-reader"])
+def test_two_selected_seats_share_one_restored_checkout(stopped_wave, monkeypatch, phase):
+    """Two decisions are not two readers. Before POST even a registered preparer can be proven unsent."""
+    import subprocess
+    import threading
+    from pathlib import Path
+
+    from ouroboros import review_session_custody
+    from ouroboros.tools import review_checkout, review_subject
+    from ouroboros.tools.review_collection import continue_or_repair, resolve_reference
+    from tests.test_review_checkout_retirement import _fault
+
+    a = stopped_wave
+    with monkeypatch.context() as kept:
+        kept.setattr(review_subject, "checkout_retention", lambda _retain: {"custody_undetermined": True})
+        first, original = _released_range_wave(a, monkeypatch)
+    ref, rid = first["review_reference"], first["record_id"]
+    choice = [{"seat_id": offer["seat_id"], "operation_id": offer["operation_id"]} for offer in first["continuable_seats"]]
+    assert {selected["seat_id"] for selected in choice} == {"second", "third"}
+    assert len(a.engine.posts) == 2
+    copy_root = Path(original["scope"]["root"])
+    subject = load_record(ledger_root(a.ctx), rid)["subject"]
+    original_files = {a.engine.keys[key]: {*_drive_files(json.dumps(body)), "change.py"} for body, key in a.engine.posts}
+    named = sorted(set().union(*original_files.values()))
+
+    if phase in {"post", "unknown-reader"}:
+        root, attempt, record = resolve_reference(a.ctx, ref)
+        continue_or_repair(a.ctx, root, attempt, record, choice)  # real STARTs and roster; no POST
+        if phase == "unknown-reader":
+            token = _seat(a, rid, "third")["continuations"][-1]["invocation_id"]
+            assert delegate_custody.emit(a.data, delegate_custody.START_HANDOFF,
+                                         {"invocation_id": token, "task_id": a.ctx.task_id})
+
+    def interrupted_removal(_real):
+        (copy_root / "change.py").unlink(missing_ok=True)
+        exc = subprocess.SubprocessError("fixture: measured partial removal")
+        exc.tree_ended = True
+        raise exc
+
+    with monkeypatch.context() as fault:
+        _fault(fault, "worktree remove", interrupted_removal, times=9)
+        assert "measured partial removal" in review_checkout._discard_checkout(
+            str(a.repo), copy_root.parent, copy_root, task_id=a.ctx.task_id)
+    assert review_checkout._checkout_marker(copy_root.parent)["removal_ended"]
+    assert (copy_root / ".git").is_file() and not (copy_root / "change.py").exists()
+
+    if phase == "interrupted":
+        real = review_continuation._start_requested
+        def second_projection_lost(custody, owner, seat, *args):
+            if seat == choice[1]["seat_id"]:
+                raise OSError("fixture: while projecting the second seat")
+            return real(custody, owner, seat, *args)
+        with monkeypatch.context() as failure:
+            failure.setattr(review_continuation, "_start_requested", second_projection_lost)
+            reply = _call(a, review_reference=ref, continue_seats=choice)
+        assert reply["status"] == "decided_unsent" and len(a.engine.posts) == 2
+
+    if phase == "post":
+        prepared, real = threading.Barrier(2), review_session_custody.prepare_continuation_send
+        def both_registered(*args, **kwargs):
+            prepared.wait(10)
+            return real(*args, **kwargs)
+        monkeypatch.setattr(review_session_custody, "prepare_continuation_send", both_registered)
+    seen = _root_at_post(a, named)
+    result = _call(a, review_reference=ref, **({"continue_seats": choice} if phase in {"choice", "interrupted"} else {}))
+    if phase == "unknown-reader":
+        assert not seen and len(a.engine.posts) == 2 and not (copy_root / "change.py").exists(), result
+        return
+    assert result["state"] == "settled" and len(seen) == 2, result
+    seats = [_seat(a, rid, selected["seat_id"]) for selected in choice]
+    expected = {seat["continuations"][0]["invocation_id"]: original_files[seat["continuations"][0]["continues_run"]]
+                for seat in seats}
+    assert {post["key"] for post in seen} == expected.keys()
+    for post in seen:
+        assert post["root"] == str(copy_root) and post["tree"] == subject["tree_sha"], post
+        assert all(post["files"][name] for name in expected[post["key"]]), post
+    assert all(seat["status"] == "responded" for seat in seats)
 
 
 def test_an_exact_gate_continuation_left_unobserved_keeps_its_checkout_until_its_seat_settles(stopped_wave, monkeypatch):

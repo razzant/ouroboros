@@ -1113,9 +1113,10 @@ def test_the_managed_repair_after_the_shared_unstage_keeps_its_target(task, monk
     from supervisor.update_merge import reestablish_merge_head
 
     repo = task.repo_dir
-    _head, target = _staged_merge(task, "diverged")
+    head, target = _staged_merge(task, "diverged")
     merging = _merge_state(repo)
     monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    tx = {"pre_update_sha": head, "pre_update_branch": task.branch_dev, "target_sha": target}
     if text_newline is not None:
         # Model Windows text-mode translation on any host; Git itself wrote the baseline bytes.
         original_open = pathlib.Path.open
@@ -1128,8 +1129,14 @@ def test_the_managed_repair_after_the_shared_unstage_keeps_its_target(task, monk
         monkeypatch.setattr(pathlib.Path, "open", open_with_platform_newline)
 
     git._unstage_candidate(SimpleNamespace(repo_dir=repo, _staged_selection=WHOLE_INDEX))
-    reestablish_merge_head(target)
-
+    marker = repo / ".git" / "MERGE_HEAD"
+    marker.write_bytes(b"unrecognized existing marker\n")
+    reestablish_merge_head(tx)
+    assert marker.read_bytes() == b"unrecognized existing marker\n"
+    marker.unlink()
+    reestablish_merge_head({**tx, "pre_update_branch": "unrelated"})
+    assert not marker.exists()
+    reestablish_merge_head(tx)
     assert _merge_state(repo) == merging and merging["MERGE_HEAD"] == f"{target}\n".encode()
 
 

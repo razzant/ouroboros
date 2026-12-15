@@ -643,7 +643,7 @@ choose Standard or Default; a changed route, pin, account or key voids it; Auto 
 waiting task. The Main chat's binds new work at admission, past later chip picks: Auto follows its pool; a named profile follows
 its name, so a later sign-in can pay, said first. A replaced API connection leaves old work at its ordinary tier, even
 if confirmed for new work. No room copies Ultrafast (a new room copies Main Chat's visible ordinary tier once — including Main's ordinary tier when Main Chat follows Main — and drops that copied seed on model change or return to Main). A role hides
-redundant Standard-only processing, not a saved override or distinct inherited default. Empty `Consciousness`, `Light` and `Vision` inherit Main's ordinary tier and manual context window on the same lane (shown inline on the role row without hover), keeping Auto accounts; an empty Supervisor inherits along `Safety → Light → Main` (route, account, window and Ultrafast, stopping on an explicit model or local-lane break).
+redundant Standard-only processing, not overrides or distinct inherited defaults. Blank Consciousness, Light and Vision inherit Main's ordinary tier and window, not its account. Blank Safety inherits route, account, window and tier via Light then Main. An explicit model or local-lane break ends inheritance. Show known effective windows inline, explain them in More and distinguish them from settings in summaries (ARCHITECTURE §6.2).
 
 Each is a neutral **capsule** of the pills' height — glyph, name, value: `Main gpt-6-astra`, `Subagents Auto`,
 `Context Max`, `Effort X-High`; the name in secondary ink at 500, the value in meta ink at 600,
@@ -2994,11 +2994,11 @@ cannot be observed, an account not proven, the cases of the owner-action System
 message under Quiz card), never while it goes on by itself. Completed steps remain intact; a held worker slot and its
 effect on the queue are stated only when the host reports that fact.
 
-The quota row offers automatic continuation, initially enabled, and shows a
-known reset time or an explicit unknown; an authentication row instead offers
-the existing Accounts sign-in flow. Both can open Settings, retry explicitly, or
-choose a replacement model/account in the shared model-role editor. The
-replacement affects the named waiting role until its task or review operation
+Subscription quota offers automatic continuation (initially on) and names its reset
+or says it is unknown; sign-in opens the existing Accounts flow. A rejected API key
+or billing refusal names its connection and opens Accounts without a login or reset
+promise. Each supports Retry and the shared model/account editor; Stop uses the
+work's existing controls. A replacement affects the named role until its task or review operation
 ends; an unchecked "Also save this role in Settings" checkbox separately
 requests persistence. Fallback Local stays shared by its Settings group:
 changing Local for one waiting fallback makes the replacement task-only, its
@@ -3023,16 +3023,16 @@ owner returns it (the owner from the card's amber model fact: Return, Wait or
 Keep), and only the primary's own accepted reply
 counts as a return.
 
-A submitted action is shown as pending until the task reports its application; a
-saved Settings change and a still-pending task change are disclosed separately.
-When a requested Settings save failed or is unconfirmed, resolving the wait
-shows one toast with those facts; closing its card without resolution announces
-nothing. Retries preserve the original request identity and payload. Revisioned
-rows reject older observations, and resolved episodes never reopen. Terminal
-authors retain exact live paid-review controls without reviving author status;
-other waits end. A mailbox delivery failure keeps Retry request available for
-that same accepted command, even while its application remains pending. The
-current task attempt selects live actions; a previous attempt's retained pause
+A pending action awaits application, shown separately from its Settings save.
+A losing press explains its refusal beside the winner until it applies or is retired;
+a retry's delivery error is separate. On resolution a failed or unconfirmed save
+gets one toast; leaving is silent. Retries keep the exact request and payload.
+Revisions reject older rows; resolved waits never reopen. An accepted, unapplied
+command offers Retry request after failed delivery or on a card that did not send
+it, except after an unconfirmed-save refusal.
+When an author ends, only exact live paid reviews retain controls, without
+reviving the author.
+The current task attempt selects live actions; a previous attempt's retained pause
 never makes a new working attempt appear to wait. Updates and history rebuilds
 preserve the same keyed editor, its draft, persistence checkbox, focus and
 reading position. Wait pickers omit Context controls on every render: their

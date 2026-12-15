@@ -416,11 +416,19 @@ def build_review_status_payload(projection: Dict[str, Any], *, next_step: str, i
         if received:
             payload["review_reference"] = {"surface": "commit", **{key: getattr(selected_attempt, key) for key in
                 ("repo_key", "task_id", "tool_name", "attempt", "pre_review_fingerprint", "review_record_id")}}
-            payload["next_step"] = ("Read the returned findings. You may revise and request another permitted review, stop, or collect the whole outcome at $0 "
-                "with commit_reviewed, this review_reference and no author_disposition. Collection can also send a previously chosen continuation "
-                "that never started; that start can incur cost. The review_reference that call returns, with an "
-                "explicit author_disposition/rationale, commits the current bytes of the paths it reviewed (or the paths you name) without a new "
-                "panel. Independent checks still apply.")
+            from ouroboros.review_pause import commit_collection_terms
+
+            collection = (
+                commit_collection_terms("commit_reviewed with this review_reference and no author_disposition")
+                if selected_attempt.review_record_id else
+                "This attempt has no linked wave record to collect; read the original tool result if retained."
+            )
+            payload["next_step"] = (
+                "Read the findings before deciding. You may revise and request another permitted review, or stop. "
+                f"{collection} Use the review_reference from the outcome you read with an explicit "
+                "author_disposition/rationale to commit the current bytes of the reviewed paths (or the paths you "
+                "name) without a new panel. Independent checks still apply."
+            )
     if projection.get("canonical_attempts_unreadable"):
         payload["canonical_attempts_unreadable"] = projection["canonical_attempts_unreadable"]
     if projection.get("predecessor_attempts_gap"):
@@ -594,7 +602,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
             "attempt_cap_reached": "The same staged diff was review-blocked repeatedly. Change the diff or rebut via review_rebuttal.",
             "identical_diff_refused": "This exact staged diff was already review-blocked. Change the diff or supply a NEW review_rebuttal (identical bytes are never re-reviewed for pay).",
             "review_cycles_exhausted": _spent_allowance_words(ca, projection),
-            "review_subject_binding_mismatch": "The reviewed managed subject is not the tree this commit would write. Re-stage the intended candidate and retry so review and commit describe the same tree.",
+            "review_subject_binding_mismatch": "The review subject is not the tree this commit would write. Re-stage the intended candidate and retry so review and commit describe the same tree.",
         }
         label = "BLOCKED" if ca.status == "blocked" else "FAILED"
         what = {"review_result": "result review", "review_skill": "skill review"}.get(getattr(ca, "tool_name", ""), "commit")
@@ -603,7 +611,7 @@ def _review_status_message(projection: Dict[str, Any]) -> str:
                 critical_findings="Reviewers found critical issues in the result. Revise it or answer the findings, then deliver again.",
                 review_late_result_pending=(
                     f"Review NOT_PERFORMED: {NOT_PERFORMED_PHRASES['review_late_result_pending']}; no verdict is counted yet. "
-                    "The next delivery of the same result collects it at $0."))
+                    "The next delivery of the same result can collect it. An unsent start or first Light reading may cost."))
         current = (
             f"Last {what} {label} ({ca.block_reason or 'unclassified'}): "
             f"{reason_map.get(ca.block_reason, ca.block_reason or 'unknown')}"

@@ -1577,12 +1577,11 @@ def checked_completion_request(ctx: ToolContext | None, request: dict, *, allow_
 
 
 def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, reply_later: bool) -> str:
-    import copy
     import json
 
-    staged = {**checked, "source": source, "reply_later": reply_later,  # _staged_by: the attempt that wrote its words
-              **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
-              "observation": copy.deepcopy(getattr(ctx, "_completion_observation", {}))}
+    from ouroboros.loop_completion_schema import staged_selection
+
+    staged = staged_selection(ctx, checked, source=source, reply_later=reply_later)
     previous = getattr(ctx, "_completion_request", None)
     if previous is not None and previous.get("observation") == staged["observation"] and previous != staged:
         ctx._completion_conflict = True

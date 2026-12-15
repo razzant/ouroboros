@@ -309,8 +309,14 @@ MEASURED_DELIVERY = [
                                      # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
     (150, 254, 100_000, "diff"),     # whole design section still fits
     # 7324fe6fa0 shortened the inlined chapter 10 on current facts: one more fixture line fits at each edge.
-    (150, 256, 100_000, "diff"),     # the last size with the whole design section
-    (150, 257, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+    (150, 255, 100_000, "diff"),
+    (150, 256, 100_000, "diff"),
+    (150, 257, 100_000, "diff"),     # the previous principles-only case now holds the whole section
+    # On 2102adad9f, swapping just the shorter chapter 05 (−545 characters) gives the same 262/263 edge as #5131.
+    # On 433b900226 with chapter 10 enlarged (#5364), the shorter chapter 05 moves the whole section
+    # from 255 to 261 and the last whole source from 261 to 268. The last diff still omits 05 at 564.
+    (150, 261, 100_000, "diff"),     # the last size with the whole design section
+    (150, 262, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
                                      # This pair moves with the inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
@@ -318,18 +324,21 @@ MEASURED_DELIVERY = [
                                      # 279/280 and the history windows below; the re-measures of 8 and 9 Dec 2026 are
                                      # on the development title only.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 565, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 564, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
                                      # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
                                      # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
                                      # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
                                      # 573 at af0af6411f; 572 on storage step 2)
-    (150, 566, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
-    (262, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
+    (150, 565, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (261, 0, 100_000, "full"),
+    (262, 0, 100_000, "full"),
+    (268, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
                                      # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
                                      # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
                                      # a7eaf8d6a1: 245; af0af6411f: 270; storage step 2: 269; a3f1f86e0f: 262;
-                                     # 263 gives the diff)
+                                     # 263 gave the diff on that tree)
+    (269, 0, 100_000, "diff"),
     (312, 0, 100_000, "diff"),
     (900, 0, 256_000, "full"),       # roomy control
 ]
@@ -339,13 +348,16 @@ _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 SELECTED = {
     (150, 253): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 254): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 255): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 257): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 261): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
+    (150, 262): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 565): _RULES,
+    (150, 564): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 565): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:
@@ -1495,11 +1507,11 @@ def test_an_index_restaged_under_the_gates_reads_is_refused_never_mixed(tmp_path
     assert reviewed in told and now in told and ctx._last_review_block_reason == "infra_failure"
 
 
-@pytest.mark.parametrize("restaged", [False, True])
+@pytest.mark.parametrize("drift", ["none", "restaged", "HEAD-moved"])
 @pytest.mark.parametrize("door", DOORS)
-def test_the_zero_context_rung_of_a_staged_index_is_the_reviewed_trees(tmp_path, monkeypatch, door, restaged):
-    """The -U0 rung of a staged index is read when the fit ladder reaches it, after the files and the full diff. With
-    C staged in between it is refused, and the ladder keeps B's full diff; it is never C's diff beside B's files."""
+def test_the_zero_context_rung_of_a_staged_index_is_the_reviewed_trees(tmp_path, monkeypatch, door, drift):
+    """After the full packet is read, restage C or move HEAD without changing the index. Both pinned doors keep B's
+    compact diff. A live read must not substitute C or, after HEAD moves, show a new delta in place of B's."""
     from ouroboros.tools import review as review_tool
 
     lines = [f"LINE_{i} = {i}\n" for i in range(1, 6)]
@@ -1509,9 +1521,11 @@ def test_the_zero_context_rung_of_a_staged_index_is_the_reviewed_trees(tmp_path,
     diffs, governance = [], review_tool._triad_governance_context
 
     def restage_then_select(*a, **k):
-        if restaged:
+        if drift == "restaged":
             _write(repo, {"a.py": "".join([*lines[:2], "RESTAGED_C = 3\n", *lines[3:]])})
             _git(repo, "add", "-A")
+        elif drift == "HEAD-moved":
+            _git(repo, "commit", "-qm", "index unchanged, but HEAD now holds B")
         return governance(*a, **k)
     monkeypatch.setattr(review_tool, "_triad_governance_context", restage_then_select)
     try:  # nothing fits a limit of one token: every rung is tried, then the packet is refused
@@ -1520,7 +1534,63 @@ def test_the_zero_context_rung_of_a_staged_index_is_the_reviewed_trees(tmp_path,
         pass
     zero = [diff for diff in diffs if "@@ -3 +3 @@" in diff]
     assert diffs and not any("RESTAGED_C" in diff for diff in diffs)
-    assert bool(zero) is not restaged and all("+STAGED_B = 3" in diff for diff in zero)
+    assert bool(zero) == (door != "gate_live_index" or drift == "none")
+    assert all("+STAGED_B = 3" in diff for diff in zero)
+
+
+def test_a_frozen_packet_keeps_its_changed_names_when_live_head_advances(tmp_path, monkeypatch):
+    from ouroboros.tools import review as review_tool, review_admission
+
+    repo = _repo(tmp_path, {"a.py": "BASE = 1\n"})
+    _write(repo, {"a.py": "PINNED = 2\n"})
+    _git(repo, "add", "-A")
+    capture, assemble = review_tool._capture_triad_staged_diff, review_admission.assemble_packet_prompt
+    assembled_names = []
+
+    def after_freeze(*args, **kwargs):
+        _git(repo, "commit", "-qm", "HEAD advances, index stays at the reviewed tree")
+        return capture(*args, **kwargs)
+
+    def observe_names(**parts):
+        assembled_names.append(parts["changed_files"].splitlines())
+        return assemble(**parts)
+
+    monkeypatch.setattr(review_tool, "_capture_triad_staged_diff", after_freeze)
+    monkeypatch.setattr(review_admission, "assemble_packet_prompt", observe_names)
+    packet = _packet("gate_frozen", repo, tmp_path / "drive", monkeypatch)
+    assert assembled_names and all(names == ["a.py"] for names in assembled_names)
+    assert _files_section(packet).count(_entry("a.py", "PINNED = 2\n")) == 1
+    assert "## Changed files\n\nEvery touched path is a `###` heading under \"Current touched files\" above.\n" in packet
+    assert "-BASE = 1\n+PINNED = 2\n" in packet
+
+
+def test_a_live_gate_rechecks_the_index_after_assembling_retrieving_seats(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ouroboros.tools import review as review_tool, review_admission
+    from ouroboros.tools.git_review_cycle import _fingerprint_staged_diff
+    from ouroboros.tools.review_subject import StagedReviewBindingMismatch
+    from tests.review_pool_rosters import pool_roster, pool_seat, set_review_pool
+
+    repo = _repo(tmp_path, {"a.py": "BASE = 1\n"})
+    _write(repo, {"a.py": "PINNED = 2\n"})
+    _git(repo, "add", "-A")
+    ctx, frozen = _frozen_index(repo, tmp_path / "drive")
+    bound = freeze_subject(ctx, replace(frozen.spec, base=""), staged_binding=_fingerprint_staged_diff(repo)["binding"])
+    assert not bound.checkout, "a synchronous reader will use this live folder"
+    set_review_pool(monkeypatch, pool_roster(pool_seat("native", "test/m1", delivery="native")))
+    monkeypatch.setattr(review_tool, "_preflight_check", lambda *a: None)
+    real = review_admission.prepare_retrieving_seats
+    def interleave(*args, **kwargs):
+        _write(repo, {"extra.py": "OTHER = 3\n"})
+        _git(repo, "add", "-A")
+        plan, manifests, briefs, error = real(*args, **kwargs)
+        assert error is None and briefs
+        assert all("- extra.py (added," not in text for text in briefs.values())
+        return plan, manifests, briefs, error
+    monkeypatch.setattr(review_admission, "prepare_retrieving_seats", interleave)
+    with pytest.raises(StagedReviewBindingMismatch, match="staged index changed"):
+        review_tool._prepare_unified_review(ctx, "Review", subject=bound)
 
 
 @pytest.mark.parametrize("door", DOORS)

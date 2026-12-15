@@ -986,6 +986,33 @@ test('the Updates row says its open page; left, the newer of the page\'s and the
     dashboard.destroy();
 });
 
+test('the closed Dashboard Updates row drops an offer on a fresh checkout refusal', (t) => {
+    const { mount } = setup(t);
+    const content = new NodeStub(); content.id = 'content'; mount.append(content);
+    const dashboard = initDashboard({ state: { activePage: 'dashboard', dashboardActiveSubtab: 'costs' } });
+    const row = dashboard.page.querySelector('[data-dashboard-tab="updates"]');
+    const said = () => row.querySelector('[data-dashboard-answer]').textContent;
+    const offer = { managed: true, update_channel: 'development', current_version: '7.13.2', current_sha: 'a'.repeat(40),
+        latest_version: '7.13.3', available: true, safe_to_apply: true, check_ok: true, checked_at: '2026-12-06T12:00:00Z',
+        local_changes: 'absent' };
+    const refused = { ...offer, current_sha: '', latest_version: '', available: false, safe_to_apply: false,
+        check_ok: false, checked_at: '', warnings: ['git_checkout_unverified:proof unavailable'] };
+    dashboard.noteUpdateStatus(offer, { ticket: 2 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.noteUpdateStatus(refused, { ticket: 1 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.noteUpdateStatus(refused, { ticket: 3 });
+    assert.equal(said(), 'Updates are waiting for Git');
+    dashboard.noteUpdateStatus(offer, { ticket: 2 });
+    assert.equal(said(), 'Updates are waiting for Git');
+    const checked = { ...offer, checked_at: '2026-12-06T12:10:00Z' };
+    dashboard.noteUpdateStatus(checked, { ticket: 4 });
+    dashboard.noteUpdateStatus(checked, { ticket: 6 }); // New observation even though the printed offer is unchanged.
+    dashboard.noteUpdateStatus(refused, { ticket: 5 });
+    assert.equal(said(), '7.13.2 → 7.13.3');
+    dashboard.destroy();
+});
+
 test('the Updates row follows the channel the header read even under an older stamp; a late answer of the channel it left changes nothing', (t) => {
     const { mount } = setup(t);
     const content = new NodeStub(); content.id = 'content'; mount.append(content);

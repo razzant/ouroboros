@@ -89,7 +89,7 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "read_file", "list_files", "search_code", "query_code", "query_data",
     "vcs_read", "github_read",
     # Memory: a child reads, writes knowledge notes and marks in its own name (the
-    # host signs both with its focus) and publishes chronicle pages and parts only as
+    # host signs both with its focus) and publishes chronicle tellings, pages and parts only as
     # drafts signed with its focus (it is not the integrating mind, so tools/chronicle.py
     # refuses its note, correction and decision); the integrating mind accepts or rejects the drafts,
     # keeps identity and scratchpad, and receives the child's result as a report.
@@ -141,7 +141,7 @@ ACTING_SUBAGENT_MODE: str = "acting_subagent"
 # update_scratchpad).
 # Knowledge notes and memory marks they may write in their own name: the host
 # signs both with the child's focus. chronicle_write publishes only their drafts of
-# pages and parts, which the integrating mind accepts or rejects; a note, correction
+# tellings, pages and parts, which the integrating mind accepts or rejects; a note, correction
 # or decision is the mind's (tools/chronicle.py refuses them). The parent
 # integrates and is the sole committer. Extension / MCP tools are denied unless
 # explicitly granted per-child via TaskConstraint.external_tool_grants.

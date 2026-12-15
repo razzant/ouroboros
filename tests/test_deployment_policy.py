@@ -1055,7 +1055,8 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
     monkeypatch.setattr(task_queue, "DRIVE_ROOT", root)
     write_task_result(root, "task-one", "running")
     mutate_wait(root, "task-one", "wait-one",
-                lambda _previous: {"state": "waiting", "revision": 1, "task_attempt": 1, "role": "safety"})
+                lambda _previous: {"wait_id": "wait-one", "state": "waiting", "revision": 1,
+                                   "task_attempt": 1, "role": "safety"})
     response = gateway._decide(root, {"request_id": "r1", "decision_id": "model_wait:task-one:wait-one", "revision": 1,
                                       "action": "switch", "model": "openai::switched", "credential_profile_id": "",
                                       "use_local": False})
@@ -1071,16 +1072,20 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
 def test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers(install, monkeypatch, managed):
     """Rows an earlier generation wrote (history, the task's stored rows, Main's list, a carried wait's live event)
     carry ``managed`` exactly when the switch door now refuses that role; no other role ever carries it."""
-    from ouroboros.gateway import main_decisions, task_model_wait as gateway
+    from ouroboros import dialogue_store
+    from ouroboros.gateway import main_decisions
+    from ouroboros.gateway.history import _assemble_history_response
     from ouroboros.gateway.state import _task_activity_facts
     from ouroboros.model_wait import mutate_wait
-    from ouroboros.task_results import write_task_result
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.utils import utc_now_iso
     from supervisor.task_model_wait import handle_task_model_wait
 
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": CHECKER}}})
     base = {"state": "waiting", "revision": 2, "task_attempt": 1, "reason": "quota", "requires_owner_action": True}
-    rows = {"before": {**base, "wait_id": "before", "role": "safety"},  # written before the policy
+    rows = {"before": {**base, "wait_id": "before", "role": "safety",
+                       "_settings_unwritten_request_id": "private"},  # written before the policy
             "stamped": {**base, "wait_id": "stamped", "role": "safety", "managed": True},  # by a managed generation
             "main": {**base, "wait_id": "main", "role": "main"}}
     expected = {"before": True if managed else None, "stamped": True if managed else None, "main": None}
@@ -1088,12 +1093,18 @@ def test_a_wait_row_from_another_generation_is_served_as_the_door_now_answers(in
     def marks(served):
         return {key: served[key].get("managed") for key in rows}
 
-    _other, owners, _cut = gateway.history_wait_overlay(
-        [{"system_type": "task_model_wait", "task_id": "t", "ts": "1", "model_waits": rows}], 5)
-    assert marks(owners[0]["model_waits"]) == expected
     write_task_result(install.data, "t", "running")
     for key, row in rows.items():
         mutate_wait(install.data, "t", key, lambda _previous, row=row: dict(row))
+        older = {key: value for key, value in row.items() if not key.startswith("_")}
+        dialogue_store.append(install.data, "progress", {**older, "revision": 1, "type": "task_model_wait",
+                              "task_id": "t", "chat_id": 1, "ts": utc_now_iso(), "is_progress": False})
+    history = json.loads(_assemble_history_response(install.data, 1, 0, 5))
+    [replayed] = [row["model_waits"] for row in history["messages"] if row.get("system_type") == "task_model_wait"]
+    assert all(row["revision"] == 2 for row in replayed.values()), "the result overlays the older event rows"
+    assert marks(replayed) == expected
+    assert not any(key.startswith("_") for row in replayed.values() for key in row)
+    assert load_task_result(install.data, "t")["model_waits"] == rows
     assert marks(_task_activity_facts(install.data, "t")["display"]["model_waits"]) == expected
     waits, _resume = main_decisions.owner_actions({"phase": "running", "task_attempt": 1, "model_waits": rows})
     assert marks(waits) == expected

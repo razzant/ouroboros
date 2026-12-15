@@ -7,7 +7,7 @@ No model calls or provider secrets are needed. TESTS accepts modules and node ID
 provider refusals, serving windows, authority histories, whole-input and recovery
 contracts, helper/reviewer budgets, first contact, and inventory source checks.
 The CLI acquires ``safe_test`` before importing pytest; ``ci_retry`` owns retries and
-outcome evidence. CI uses ``--workers 2`` (xdist loadgroup) inside its 12-minute job;
+outcome evidence. CI uses ``--workers 2`` (xdist loadgroup) for the context job;
 local callers may select 0–6 workers and a fresh ``--evidence-dir`` outside Git.
 """
 from __future__ import annotations
@@ -55,6 +55,7 @@ TESTS = (
     "tests/test_gemini_live_window_refusal.py",
     "tests/test_live_window_observations.py",
     "tests/test_context_start_bound.py",
+    "tests/test_context_start_advice.py",
     "tests/test_context_minimum_view_unfit.py",
     "tests/test_context_retry_facts.py",
     "tests/test_context_view_tool.py",

@@ -9,10 +9,12 @@ as by ``config``, which is why it holds no settings-file knowledge.
 
 from __future__ import annotations
 
-import dataclasses
 import copy
+import dataclasses
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import AbstractSet, Mapping
 
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS
@@ -135,7 +137,13 @@ def processing_tiers(settings: dict) -> dict:
 
 def model_role_option(key: str, role: str, *, settings: dict | None = None, model: str | None = None,
                       use_local: bool | None = None) -> str | int:
-    """Read one explicit role (``fallback:<index>`` for a chain entry).
+    """Read the declaration alone; no account's catalog evidence is used here."""
+    return model_role_option_with_owner(key, role, settings=settings, model=model, use_local=use_local)[0]
+
+
+def model_role_option_with_owner(key: str, role: str, *, settings: dict | None = None, model: str | None = None,
+                                 use_local: bool | None = None) -> tuple[str | int, str]:
+    """Read the declaration and its owning role (``fallback:<index>`` for a chain entry).
 
     Unlabelled calls use Auto, not Main inferred by string equality. Reviewers
     and configured agents carry their own existing route credential field.
@@ -155,20 +163,20 @@ def model_role_option(key: str, role: str, *, settings: dict | None = None, mode
     if (model is not None and value and owner != role
             and key in (MODEL_PROCESSING_PREFERENCES_KEY, MODEL_CONTEXT_WINDOWS_KEY)):
         if str(model).strip() and not _same_physical_route(owner, str(model), use_local, settings):
-            return "" if key == MODEL_PROCESSING_PREFERENCES_KEY else 0
+            return ("" if key == MODEL_PROCESSING_PREFERENCES_KEY else 0), role
     if model is None or key == MODEL_PROCESSING_PREFERENCES_KEY or not value:
-        return value
+        return value, owner
     from ouroboros.provider_models import claudexor_engine, provider_for_model
 
     if key == MODEL_ACCOUNTS_KEY and provider_for_model(str(model), use_local=use_local) != "claudexor":
-        return ""
+        return "", role
     if claudexor_engine(str(model), use_local=use_local) == _configured_engine(role, settings):
-        return value
+        return value, owner
     if key == MODEL_ACCOUNTS_KEY:
         from ouroboros.llm_attempt import ConnectionUnavailable
 
         raise ConnectionUnavailable(str(model)[:120], "account_pinned_on_another_engine")
-    return 0
+    return 0, role
 
 
 def _configured_engine(role: str, settings: dict | None) -> str:
@@ -657,6 +665,12 @@ def processing_on_target(target: Mapping, tier: str | None, connection: tuple[st
     return tier
 
 
+def send_binding_options(account: str | None, tier: str | None, connection: tuple[str, str] | None) -> dict:
+    """Bind a logical send's account and tier together; their transport still verifies the actual recipient."""
+    return {"model_account_override": account, "processing_preference": tier,
+            **({"processing_connection": connection} if connection else {})}
+
+
 def moved_send_processing_options(task_metadata: object, captured: object, model: str, use_local: bool, role: str, *,
                                   overrides: dict | None = None) -> dict:
     """Keep the captured tier unless the wait card moved a destination-bound send: then resolve for its new route."""
@@ -684,13 +698,28 @@ def _persisted_role(role: str) -> tuple[str, str]:
     return ("main", "") if (family, identity) == ("reviewer", "main") else (family, identity)
 
 
+def model_role_local_key(family: str) -> str:
+    """A role family's separate locality setting, or empty when its slot text carries the lane."""
+    key = f"USE_LOCAL_{family.upper()}"
+    return key if key in SETTINGS_DEFAULTS else ""
+
+
+def saved_model_role_binding(role: str, model: str, use_local: bool, pin: str) -> tuple[str, bool, str]:
+    """A committed wait-card choice as the live slot watcher reads it, without changing the command."""
+    from ouroboros.provider_models import parse_model_route
+
+    if use_local and not model_role_local_key(_persisted_role(role)[0]):
+        model = parse_model_route(model, use_local=True).model
+    return model, use_local, pin
+
+
 def model_role_setting_keys(role: str) -> tuple[str, ...]:
     """The settings keys a wait card's persistence of ``role`` authors, as ``apply_model_role_override`` sets them: the
     role's model, its own locality (the fallbacks share Settings' one) and its account choice, Auto too, in the account
     map with every other role's entry as in force; none for a catalog row's role."""
     family = _persisted_role(role)[0]
-    key, local_key = MODEL_ROLE_SETTINGS.get(family, ""), f"USE_LOCAL_{family.upper()}"
-    local = (local_key,) if local_key in SETTINGS_DEFAULTS and family != "fallback" else ()
+    key, local_key = MODEL_ROLE_SETTINGS.get(family, ""), model_role_local_key(family)
+    local = (local_key,) if local_key and family != "fallback" else ()
     return (key, *local, MODEL_ACCOUNTS_KEY) if key else ()
 
 
@@ -721,14 +750,15 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
         raise ValueError("An account pin requires a managed model source")
     result = copy.deepcopy(settings)
     family, identity = _persisted_role(role)
-    local_key = f"USE_LOCAL_{family.upper()}"
-    routed_model = model if local_key in SETTINGS_DEFAULTS else own_lane_text(model, use_local)
+    local_key = model_role_local_key(family)
+    routed_model = model if local_key else own_lane_text(model, use_local)
     if not routed_model:
         raise ValueError(f"{model!r} ends in “ (local)”, which this setting reads as this computer's runtime; "
                          "change the model for this task only.")
     if family in MODEL_ROLE_SETTINGS:
         key = MODEL_ROLE_SETTINGS[family]
-        if error := remote_route_error({key: model, local_key: use_local}):
+        route_settings = {key: model, local_key: use_local} if local_key else {key: model}
+        if error := remote_route_error(route_settings):
             raise ValueError(error)
         accounts, _ = normalize_model_role_options(MODEL_ACCOUNTS_KEY, result.get(MODEL_ACCOUNTS_KEY))
         if family == "fallback":
@@ -748,7 +778,7 @@ def apply_model_role_override(settings: dict, *, role: str, model: str,
             if identity:
                 raise ValueError("Unknown model role")
             result[key], accounts[family] = routed_model, pin
-        if local_key in SETTINGS_DEFAULTS and family != "fallback":
+        if local_key and family != "fallback":
             result[local_key] = use_local
         result[MODEL_ACCOUNTS_KEY] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, accounts)[1]
         return result
@@ -828,6 +858,39 @@ def safety_route(read=None) -> tuple[str, bool]:
 
     model, local = following_route("safety", read=_runtime if read is None else read)
     return (model.removesuffix(" (local)") if local else model), local
+
+
+@dataclasses.dataclass
+class SafetySlotWatch:
+    """The selected or last applied Safety slot, distinct from a local fallback it might send to."""
+
+    binding: tuple[str, bool, str]
+
+
+SAFETY_SLOT_WATCH: ContextVar[SafetySlotWatch | None] = ContextVar("safety_slot_watch", default=None)
+
+
+@contextmanager
+def safety_slot_watch(watch: SafetySlotWatch | None):
+    token = SAFETY_SLOT_WATCH.set(watch)
+    try:
+        yield
+    finally:
+        SAFETY_SLOT_WATCH.reset(token)
+
+
+def apply_wait_rebind(kwargs: Mapping, binding: tuple[str, bool, str], *, explicit: bool = False) -> dict:
+    """Project a moved slot or an accepted Switch. Switch keeps the call's captured tier and caller-owned options."""
+    model, local, account = binding
+    role = str(kwargs.get("model_role") or "")
+    updated = {**kwargs, "model": model, "use_local": local}
+    if explicit or "model_account_override" in updated or account:
+        updated["model_account_override"] = account
+    if not explicit and "processing_preference" in updated:
+        updated["processing_preference"] = resolve_processing_preference(role, model=model, use_local=local)
+    if role == "safety" and not explicit and (watch := SAFETY_SLOT_WATCH.get()) is not None:
+        watch.binding = binding  # Advance the baseline only after preparing the replacement request.
+    return updated
 
 
 def get_safety_model() -> str:

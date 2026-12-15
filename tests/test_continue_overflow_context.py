@@ -18,7 +18,7 @@ from tests._work_life import _unmarked
 from tests._worlds import clone, world
 from tests.test_continue_successor_context import FIELD, _mutation_evidence
 from tests.test_doc_context import _make_env_and_memory, foreign_tree
-from tests.test_main_authored_context import call
+from tests._main_loop import call
 from tests.test_owner_continue import NONCE, _interrupted
 
 

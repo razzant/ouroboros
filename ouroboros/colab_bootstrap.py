@@ -350,7 +350,9 @@ def _ff_to_origin_if_ahead(repo_dir: pathlib.Path, branch: str, slug: str) -> bo
 
 def configure_colab_personal_origin(repo_dir: pathlib.Path, data_dir: pathlib.Path, settings: Dict[str, Any], *, branch: str = "ouroboros") -> Dict[str, Any]:
     """Best-effort restore from a previously chosen code copy."""
-    from supervisor.git_ops_updates import FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending
+    from supervisor.git_ops_updates import (
+        FOREIGN_COLAB_CHECKOUT, boot_checkout_refusal, colab_checkout_kind, colab_update_pending,
+    )
 
     if colab_checkout_kind(pathlib.Path(repo_dir)) == "foreign":
         return {"ok": False, "message": FOREIGN_COLAB_CHECKOUT}
@@ -362,6 +364,8 @@ def configure_colab_personal_origin(repo_dir: pathlib.Path, data_dir: pathlib.Pa
     token = str(settings.get("GITHUB_TOKEN") or "").strip()
     if not token:
         return {"ok": False, "error": "GITHUB_TOKEN is not configured"}
+    if reason := boot_checkout_refusal(pathlib.Path(repo_dir)):
+        return {"ok": False, "message": reason}
     from supervisor import git_ops
     git_ops.init(pathlib.Path(repo_dir), pathlib.Path(data_dir), "", *git_ops.managed_branch_defaults(pathlib.Path(repo_dir)))
     ok, message, resolved = git_ops.configure_personal_remote(slug, token)
@@ -376,9 +380,10 @@ def clone_or_update_repo(
     local_branch: str = "ouroboros",
 ) -> pathlib.Path:
     """Fetch one official channel while keeping the local work branch stable."""
+    from ouroboros.git_selection import require_local_git_environment
     from supervisor.git_ops import MANAGED_REPO_META_NAME
     from supervisor.git_ops_updates import (
-        FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending, read_managed_repo_record,
+        FOREIGN_COLAB_CHECKOUT, colab_checkout_kind, colab_update_pending, local_boot_checkout, read_managed_repo_record,
     )
 
     repo_dir = pathlib.Path(repo_dir)
@@ -386,14 +391,18 @@ def clone_or_update_repo(
     colab = colab_checkout_kind(repo_dir, record)
     if colab == "foreign":
         raise RuntimeError(FOREIGN_COLAB_CHECKOUT)
+    require_local_git_environment()
+    fresh_clone = not os.path.lexists(repo_dir)
+    if fresh_clone:
+        _run_colab_git_network(["clone", "--no-checkout", source_url, str(repo_dir)])
+    if not local_boot_checkout(repo_dir):
+        if fresh_clone:
+            raise RuntimeError("Colab clone did not produce its own Git directory")
+        raise RuntimeError(f"{repo_dir} exists but is not a git repository")
+    if not (repo_dir / ".git").is_dir():  # the Colab marker needs an ordinary checkout
+        raise RuntimeError(f"Colab managed metadata needs a checkout with its own .git directory: {repo_dir}")
     if colab_update_pending(repo_dir):
         return repo_dir  # the existing transaction, not the latest feed, owns this startup
-    fresh_clone = False
-    if not (repo_dir / ".git").exists():
-        if repo_dir.exists():
-            raise RuntimeError(f"{repo_dir} exists but is not a git repository")
-        _run_colab_git_network(["clone", "--no-checkout", source_url, str(repo_dir)])
-        fresh_clone = True
     remotes = subprocess.run(["git", "remote"], cwd=str(repo_dir), capture_output=True, text=True, check=False).stdout.split()
     if "managed" in remotes:
         subprocess.run(["git", "remote", "set-url", "managed", source_url], cwd=str(repo_dir), check=False)

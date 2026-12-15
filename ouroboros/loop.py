@@ -120,12 +120,11 @@ def _retain_received_answer(content, limit_ctx, tools, repair_step=None, *, chos
     return retained and getattr(tools._ctx, "_delivery_candidate", None) is not None
 
 
-def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, step=None, author=None):
+def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, author=None):
     """New visible words as first shown (#4927): their optional diagram repair is bought only once they are kept and
-    saved (``_retain_received_answer``; ``chosen``: a finish answer its consumer selected; ``step``: the call that
-    wrote them when not this one, a chosen draft's), else they go as written. Words an earlier call wrote (``author``:
-    its recorded send, ``mermaid_repair.authoring_route``; {} unknown) are checked as any, with the same controls, and
-    repaired only on that send as it went, never on this call's.
+    saved (``_retain_received_answer``; ``chosen``: a finish answer its consumer selected), else they go as written.
+    An answer with a recorded author (``mermaid_repair.authoring_route``) can be repaired only on that send as it
+    went. An earlier selection without that proof (``author={}``) is checked without guessing a send or replay row.
     A control or refusal met meanwhile takes its own rail with the answer kept as the repair's row left it; the answer
     is kept first, saved naming that row (``mermaid_repair.pending_locator``), so a row that cannot be read then never
     loses it nor displaces what was met first: its resume reads the row (a returned Pause at once, an error the loop's
@@ -135,10 +134,11 @@ def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, st
     go on (``kept``: the candidate already holds these words, with the evidence binding of their receipt; None: they
     stay unspoken, unchecked), or ``(False, result, False)``: that rail's result (None: the next round asks)."""
     from ouroboros.delivery_facts import answer_quiet, noted, show_repaired, show_replaced_answer, unposted_record
-    from ouroboros.mermaid_repair import authoring_step, delivered_text
+    from ouroboros.mermaid_repair import authoring_step, delivered_text, written_by
     if answer_quiet(tools, explicit=chosen):
         return True, content, None  # words that stay unspoken: no diagram work at all
-    ctx, step, kept = tools._ctx, authoring_step(tools._ctx) if step is None else step, []
+    ctx, kept = tools._ctx, []
+    step = authoring_step(ctx) if author is None else author["step"] if written_by(author) else None
     prior = getattr(ctx, "_delivery_candidate", None)
     was_noted = noted(prior)
 
@@ -158,7 +158,7 @@ def _first_display(content, limit_ctx, tools, emit_progress, *, chosen=False, st
 
         def show():  # these words as that row left them; unreadable: the store's error
             show_repaired(tools, limit_ctx.llm_trace, delivered_text(ctx, content, field="answer", step=step,
-                                                                      replay=True))
+                                                                      replay=True, author=author))
         unread = False
         if retained:
             limit_ctx.resume_candidate = True  # its control's park resumes it as the kept candidate
@@ -297,12 +297,11 @@ def _finalize_loop_candidate(content, limit_ctx, tools, emit_progress, *, after_
             return None
         content = ctx._delivery_candidate.full_text
         chosen, shown = ctx._completion_selected, content if offer_checked(ctx, ctx._delivery_candidate) else None
-        drafted = chosen.get("_drafted_by")  # earlier words: checked as any, repaired on their writer's send alone
+        author = chosen.get("_drafted_by", chosen.get("_answer_route"))
         if (not resume_candidate and chosen.get("action") == "finish" and not chosen.get("wake_silent")
                 and shown is None):  # words a finish chose that this offering never showed checked: new ones (a
             # literal, a reply_later's prose), an offered draft, words kept unspoken; its own checked offer goes again
-            go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True,
-                                                    step=(drafted or {}).get("step") or None, author=drafted)
+            go_on, content, picked = _first_display(content, limit_ctx, tools, emit_progress, chosen=True, author=author)
             if not go_on:
                 return content
             shown = None if picked is None else content
@@ -495,8 +494,12 @@ def _provider_unavailable_result(
         usage.pop(ROUND_REFUSALS_KEY, None)  # the round ended: its record of content refusals goes with it
         return text, usage, trace
 
+    from ouroboros.failure_classification import PRIMARY_ACCESS_WAIT_REASONS
+
     no_call, wall = provider_no_call_source(ctx.accumulated_usage, is_deadline_exhausted,
                                            compare_output_limit=not is_deadline_exhausted)
+    if not no_call and kind in PRIMARY_ACCESS_WAIT_REASONS and getattr(getattr(ctx.tools, "_ctx", None), "route_wait_on_primary", False):
+        no_call = "same_route_refusal_no_resend"  # keeping the primary does not grant a recap of its failed request
     quota_terminal = (no_call == "resource_refusal_no_resend"
                       and ctx.accumulated_usage["resource_refusal"].get("transport_reason") == "quota"
                       and not (is_transport_wait and not record or is_deadline_exhausted or control_reason))
@@ -835,6 +838,11 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
         if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
             append_opening_reply(messages, tools._ctx)
+            for name in ("_completion_request", "_completion_selected"):
+                request = getattr(tools._ctx, name, None)
+                if isinstance(request, dict) and "answer" in request and not request.get("_answer_route"):
+                    # A recovered legacy literal is not this process's fresh emission.
+                    setattr(tools._ctx, name, {**request, "_answer_route": {}})
         from ouroboros.subagent_bootstrap import append_startup_receipt
         append_startup_receipt(tools._ctx, messages, getattr(tools._ctx, "_configured_startup_wake", ""), seen)
         from ouroboros.headless import reopen_capture_at_entry  # entered: an earlier capture becomes history
@@ -881,6 +889,14 @@ def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: A
                 event_queue=event_queue) != ENQUEUE_UNAVAILABLE)
     except Exception:
         log.warning("The Low-start line of task %s was not queued", task_id, exc_info=True)
+
+
+def _transport_wait_after_yield(episode: Any, error: Any, ctx: _RoundLimitContext) -> Any:
+    """A binding move ends only the released continuation, not an unknown operation's custody."""
+    if episode is not None and episode is getattr(error, "released_continuation_episode", None):
+        _end_episode_budget(episode, ctx.drive_logs, ctx.task_id, ctx.active_model, detail="continuation_route_moved")
+        return None  # Its old route cannot own the next probe or repeat.
+    return episode
 
 
 @avoid_profiles_scoped
@@ -1064,7 +1080,7 @@ def run_llm_loop(
                         event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
                         active_use_local=active_use_local, active_context_mode=active_context_mode,
                         drive_root=drive_root, emit_progress=emit_progress)
-                    stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
+                    model_call.transport_continuation = stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
@@ -1094,7 +1110,7 @@ def run_llm_loop(
                 if model_call is not None:  # the redial starts from what the yielded call applied (wait card, view, low)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local
                     context_fit_plan, active_context_mode = model_call.context_fit_plan, model_call.active_context_mode
-                free_redial = True
+                transport_wait, free_redial = _transport_wait_after_yield(transport_wait, error, limit_ctx), True
                 continue
             # A wait-card switch can change the route within this very call.
             # Delivery/finalization in the same round must use that applied route.

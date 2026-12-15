@@ -391,6 +391,48 @@ def attempt_end_known(capture: Any, error: BaseException | None) -> bool:
     return capture.state == "settled" or (type(status) is int and status >= 400)
 
 
+_REFUSAL_STREAM_BINDING_CONFLICTS = ("generation_conflict", "generation_binding_error")
+
+
+def returned_refusal_conflicts(capture: Any, body: Any, status: int | None) -> bool:
+    """A terminal body cannot erase contrary work or framing in its own assembly receipt."""
+    from ouroboros._usage_response import refusal_body_conflicts
+
+    receipt = body.get("_stream_receipt") if isinstance(body, dict) else None
+    if isinstance(receipt, dict) and (receipt.get("attempt_id") != getattr(capture, "attempt_id", "")
+            or receipt.get("complete") is not True or receipt.get("model_output_received") is True
+            or receipt.get("refusal_prior_work") or any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)):
+        return True
+    return refusal_body_conflicts(body, status)
+
+
+def stream_refusal_pre_output(capture: Any, error: Any, *, verdict_body: Any = None) -> bool:
+    """A provider error frame and its attempt's receipt agree that no work began. Only the router re-ask passes
+    a verdict body without its routing receipt; the original frame and all earlier work reports stay intact."""
+    from ouroboros._usage_response import refusal_body_conflicts
+
+    attempt_id = getattr(capture, "attempt_id", "")
+    receipt = getattr(error, "stream_receipt", None)
+    return bool(attempt_id and isinstance(receipt, dict) and receipt.get("attempt_id") == attempt_id
+                and receipt.get("model_output_received") is False and receipt.get("refusal_prior_work") is False
+                and not any(receipt.get(key) for key in _REFUSAL_STREAM_BINDING_CONFLICTS)
+                and not (getattr(error, "receiver_abandoned", False) or error.explicit_timeout)
+                and not refusal_body_conflicts(error.body if verdict_body is None else verdict_body,
+                                               None if error.stream_rejected else error.status_code)
+                and not any(refusal_body_conflicts(report) for report in error.stream_prior_usage or ()))
+
+
+def quiet_stream_verdict(capture: Any, error: BaseException | None) -> bool:
+    """The provider's own terminal stream frame without an HTTP-shaped status (its 200 sentinel), read before any
+    model output of this very attempt: its request ended whatever its bill, which an unpriced frame leaves
+    ``unresolved``. Only key recovery reads it (``SendRefusals``, ``confirmed_api_key_refusal``)."""
+    receipt = getattr(error, "stream_receipt", None)
+    return bool(capture is not None and capture.state in {"settled", "unresolved"}
+                and getattr(error, "stream_rejected", False) is True and isinstance(receipt, dict)
+                and receipt.get("attempt_id") == capture.attempt_id and receipt.get("model_output_received") is False
+                and not (getattr(error, "receiver_abandoned", False) or getattr(error, "explicit_timeout", False)))
+
+
 def _requests_protocol_death(exc: BaseException) -> Any:
     """The innermost typed death inside a requests body-disconnect wrapper, or None.
 
@@ -894,6 +936,10 @@ def attempt_pricing_fields(target: dict, payload: dict) -> dict:
     owned = attempt_fields(target, payload)
     if provider_reported_cost_only(target):
         return {"provider_reported_cost_only": True, **owned}
+    if target.get("provider") == "cloudru":
+        from ouroboros.llm_pricing import cloudru_attempt_catalog
+
+        return {"cloudru_catalog": cloudru_attempt_catalog(target), "has_nontext_input": carries_nontext_modality(payload)}
     if target.get("provider") != "openrouter":
         return owned
     if carries_add_on_charge(payload) or carries_nontext_output(payload):

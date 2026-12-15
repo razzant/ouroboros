@@ -18,7 +18,10 @@ import supervisor.git_ops as git_ops
 from tests._git_ops_recovery_shared import _git, _history_repo
 
 
-def test_compute_managed_update_status_passive_does_not_ensure_remote(monkeypatch):
+def test_compute_managed_update_status_passive_does_not_ensure_remote(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(
         git_ops,
         "_read_managed_repo_meta",
@@ -160,6 +163,9 @@ def test_managed_update_target_uses_manifest_remote_name(monkeypatch):
     assert target_ref == "official/main"
 
 def test_prepare_managed_update_preserves_dev_branch_not_current_head(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "managed"})
     monkeypatch.setattr(git_ops, "_managed_update_target", lambda _channel: ("managed", "main", "managed/main"))
@@ -215,6 +221,9 @@ def test_prepare_managed_update_preserves_dev_branch_not_current_head(monkeypatc
     assert any(cmd[:2] == ["git", "branch"] and cmd[-1] == "ouroboros" for cmd in capture_calls)
 
 def test_prepare_managed_update_blocks_when_ahead_check_fails(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "managed"})
     monkeypatch.setattr(git_ops, "_managed_update_target", lambda _channel: ("managed", "main", "managed/main"))
@@ -571,12 +580,13 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
     Its own clean tree keeps the room history reader serving; a dirty or unreadable tree is not that tree, so
     the same bootstrap retires the reader before any tree step."""
     from ouroboros.gateway import history_reader
+    from tests._workspace_git import git_repository
 
-    git_dir = tmp_path / ".git"
-    git_dir.mkdir()
+    repo = git_repository(tmp_path / "repo")
+    git_dir = repo / ".git"
     marker = git_dir / git_ops.BOOTSTRAP_PIN_MARKER_NAME
 
-    monkeypatch.setattr(git_ops, "REPO_DIR", tmp_path)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
     monkeypatch.setattr(git_ops, "DRIVE_ROOT", tmp_path / "data")
     monkeypatch.setattr(git_ops, "_has_remote", lambda name=None: name in (None, "managed"))
     monkeypatch.setattr(
@@ -609,7 +619,11 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
     monkeypatch.setattr(history_reader, "reader",
                         SimpleNamespace(retire_for_checkout=lambda root: calls.append(("retire_reader", root)) or ""))
 
-    def fake_run(cmd, cwd=None, capture_output=False, text=False, check=False, env=None):
+    run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:1] != ["git"]:
+            return run(cmd, **kwargs)  # bounded checkout proof may read process custody
         calls.append(cmd)
         if cmd == ["git", "rev-parse", "--verify", "ouroboros"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="bundle123\n", stderr="")
@@ -641,6 +655,14 @@ def test_checkout_and_reset_keeps_bundled_sha_on_first_managed_bootstrap(monkeyp
         assert [step for step in calls if step[0] == "retire_reader"] == reader_steps, status
         assert calls[:len(reader_steps)] == reader_steps, status  # before any Git subprocess, tree steps included
 
+@pytest.fixture
+def verified_remote_checkout(monkeypatch, tmp_path):
+    from tests._workspace_git import git_repository
+
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
+
+
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_ensure_official_update_remote_uses_manifest_remote_name(monkeypatch):
     captured = []
     monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "official"})
@@ -651,6 +673,7 @@ def test_ensure_official_update_remote_uses_manifest_remote_name(monkeypatch):
     assert ["git", "remote", "add", "official", git_ops.OFFICIAL_UPDATE_REMOTE_URL] in captured
 
 
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_ensure_official_update_remote_honors_configured_source_across_cycles(monkeypatch):
     """W2-F2 (owner №4=A): a configured ``managed_remote_url`` is honored on
     EVERY update fetch — N repin cycles never retarget a fork/mirror/air-gap
@@ -670,6 +693,7 @@ def test_ensure_official_update_remote_honors_configured_source_across_cycles(mo
     assert not any(git_ops.OFFICIAL_UPDATE_REMOTE_URL in cmd for cmd in captured)
 
 
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_ensure_official_update_remote_blank_configured_source_defaults(monkeypatch):
     """No configured source (or a blank one) keeps the former default: the
     hardcoded official repository URL."""
@@ -692,6 +716,7 @@ def test_ensure_official_update_remote_blank_configured_source_defaults(monkeypa
     "git@github.com:joi-lab/ouroboros.git",
     "HTTPS://GitHub.com/Joi-Lab/Ouroboros-Desktop/",
 ])
+@pytest.mark.usefixtures("verified_remote_checkout")
 def test_former_official_home_updates_from_the_official_repository(monkeypatch, legacy):
     """Owner 2026-10-11 №3=A: an archived former official home is the project's
     own retired address, so every repin targets the official repository."""

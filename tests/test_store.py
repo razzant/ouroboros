@@ -753,6 +753,42 @@ def test_a_reader_opened_before_a_transaction_keeps_its_lock_when_it_closes(tmp_
     assert store.held_descriptor(path) is None
 
 
+def test_cold_open_cost_is_independent_of_the_time_spent_opening(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import store_connections
+
+    path = publish(tmp_path)
+    store.close_connections(path)
+    statements = []
+    clock = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setattr(store, "time", clock)
+    monkeypatch.setattr(store_connections, "time", clock)
+
+    class Observed(store._StoreConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            clock.now += clock.elapsed
+            self.set_trace_callback(statements.append)
+
+    monkeypatch.setattr(store, "_StoreConnection", Observed)
+
+    def check(timeout, elapsed, expected_ms, deadline=None):
+        clock.now, clock.elapsed = 100.0, elapsed
+        statements.clear()
+        with contextlib.closing(store.counted_connect(str(path), path, timeout=timeout, _deadline=deadline)) as conn:
+            count = len(statements)
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == expected_ms
+            return count
+
+    assert check(0.25, 0, 250) == check(0.25, 0.125, 125) == check(0.25, 0.5, 0) == 1
+    assert check(0, 0, 0, deadline=100.25) == 0  # name lock, no native wait
+    assert check(0.25, 0, 0, deadline=99) == 0
+    for scope in (store.acquisition_budget(0), store.admission_acquisition()):
+        with scope:
+            assert check(0.25, 0, 0) == 0
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows keeps no shared descriptors")
 def test_raw_descriptor_close_excludes_only_its_own_inode(tmp_path, monkeypatch):
     import threading

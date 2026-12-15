@@ -335,7 +335,8 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:OnboardingAttemptResponse 400:ErrorResponse", query="attempt",
         note="read-only; what became of the completion attempt whose attempt_id is given"),
     "GET /api/settings": Shape(
-        "200:SettingsReadResponse|MainMemoryBudgetResponse", query="websearch_preview response_limit_preview main_memory_budget model account local backend",
+        "200:SettingsReadResponse|MainMemoryBudgetResponse|ResponseLimitPreview|WebSearchRoute 400:ErrorResponse",
+        query="websearch_preview response_limit_preview main_memory_budget model account local backend role window window_from window_account",
         note="masked secrets read back as placeholders; sending a placeholder keeps the stored value; main_memory_budget=1 answers the read-only Models meter"),
     "POST /api/settings": Shape(
         "200:SettingsSaveResponse 400,403,409,502,503:SettingsWriteRefusal 500:SettingsPostCommitFailureResponse", "SettingsSaveRequest",
@@ -505,7 +506,7 @@ HTTP_SHAPES: dict[str, Shape] = {
         f"200:TaskCreateResponse {_TASK_ERRORS} 422:TaskCreateResponse", "TaskCreateRequest",
         note="task_id is the operation identity; 503 status unconfirmed is an unknown outcome: never resend under a new id"),
     "GET /api/tasks": Shape("200:TaskListResponse 503:ErrorResponse", query="status limit queue_only"),
-    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse"),
+    "GET /api/tasks/{task_id}": Shape("200:TaskDetailResponse 400,404,503:ErrorResponse", query="review_wait"),
     "GET /api/tasks/{task_id}/artifacts/{name}": Shape(
         "200,206:file 400,404,409,410,500,503:ErrorResponse", query="relpath archive source letter", headers="Range",
         note="Range supported; x-ouroboros-artifact-sha256 when the bytes are verified; ?letter=<letter id> with "

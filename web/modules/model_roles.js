@@ -5,7 +5,7 @@ import { apiClient, fetchJson } from './api_client.js';
 import { SAFETY_MODEL_KEYS } from './consciousness_api.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { bindSourcePickers } from './source_picker.js';
-import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
+import { accountCatalogRefreshKey, createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, landed, outcomeLine, paintWithRow, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
 import { bindMainMemoryMeter, mainMemoryDisclosure } from './settings_main_memory.js';
@@ -31,7 +31,8 @@ import { modelChooserHtml, bindModelChoosers, updateModelChooser } from './model
 import { SHELL_ICONS } from './page_icons.js';
 import { MAP_KEYS, MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEntries, followerOptions, inheritTargetOf, modelRoleLocal,
     localFallbackValue, modelRoleMap, modelRoleOption, modelRoleRow, modelRoleRows, modelRoleTarget, modelRoleValue, moveRoleOptions,
-    markChosenTiers, retainedTierOf, roleBody, roleBreaksFollow, roleSummaryWords, safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
+    markChosenTiers, modelRolesDraft, modelWindowDraft, retainedTierOf, roleBody, roleBreaksFollow, roleSummaryWords,
+    safetyChain, tickLocal, usesLocalSuffix, LOCAL_FALLBACK_ONLY_KEY } from './model_role_values.js';
 
 export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, safetyChain, usesLocalSuffix };
 export { resolveModelRoleAssignments } from './model_role_values.js';
@@ -141,28 +142,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     // A row the person adds (or a role's page past the saved fallbacks holds): no route, nor options of its own yet, on its neighbours' lane (alone, unticked).
     const newRow = (slot) => Object.assign(withId(modelRoleRow(settings, slot, '')), { account: '', context: 0, processing_preference: '', local: rows.some((row) => row.slot === slot && row.local) });
 
-    function collect() {
-        if (!loaded) return {};
-        const result = {};
-        // Each per-role map with what a row holds there and a single-model role's blank in it (MAP_KEYS). Wait pickers
-        // use showContext:false and author model/account only.
-        const maps = [[MODEL_ACCOUNTS_KEY, savedAccount, ''], [MODEL_CONTEXT_KEY, (row) => Number(row.context || 0), 0],
-            ...(showContext ? [[MODEL_PROCESSING_PREFERENCES_KEY, (row) => row.processing_preference, '']] : [])]
-            .map(([key, held, blank]) => ({ key, held, blank, map: modelRoleMap(settings[key]) }));
-        for (const slot of slots) {
-            const matching = rows.filter((row) => row.slot.slot === slot.slot);
-            const fallback = slot.slot === 'fallback';
-            const values = matching.map(modelRoleValue);
-            result[slot.settingKey] = fallback ? values.join(', ') : values[0] || '';
-            for (const { held, blank, map } of maps) {
-                const options = matching.map((row) => held(row));
-                if (options.some(Boolean) || slot.slot in map) map[slot.slot] = fallback ? options : options[0] || blank;
-            }
-            if (slot.settingsToggleId) result[`USE_LOCAL_${slot.slot.toUpperCase()}`] = matching[0]?.local || false;
-        }
-        for (const { key, map } of maps) if (Object.keys(map).length) result[key] = map;
-        return result;
-    }
+    const collect = () => loaded ? modelRolesDraft(settings, slots, rows, savedAccount, showContext) : {};
 
     // `route`: the edit typed, picked, reordered, added or removed a route (an account, window or tier alone is none).
     function changed(slot = '', route = false, tier = false) { onChange(collect(), { slot, route, tier }); }
@@ -184,15 +164,14 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const target = slots.find((slot) => slot.slot === inheritTargetOf(row.slot));
         return String(target?.label || 'Main').replace(/ Model$/, '');
     };
-    // An empty role says the route it uses now, as the runtime resolves it: the model, account (Safety), tier and window it takes.
+    // An empty role says the route it uses; the line below the field shows the window once read.
     const emptyUsesText = (row) => {
         const used = inheritedRow(row);
         const name = used?.model ? String(used.model).slice(String(used.model).lastIndexOf('/') + 1) : '';
         const account = row.slot.slot === 'safety' && hasAccount(row) ? heldOption(row, 'account') : '';
         const tier = heldOption(row, 'processing_preference');
-        const win = !row.context ? windowWords(Number(heldOption(row, 'context') || 0)) : '';
         const facts = [heldLocal(row) ? 'local' : '', account && `account ${account}`,
-            tierNamed(tier) ? tierWord(tier) : '', win && `${win} window`].filter(Boolean);
+            tierNamed(tier) ? tierWord(tier) : ''].filter(Boolean);
         const head = inheritTargetOf(row.slot) === 'main' ? 'Empty uses Main' : `Empty uses the ${inheritName(row)} model`;
         return name ? `${head}: ${[name, ...facts].join(' · ')}` : head;
     };
@@ -383,7 +362,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             <div class="model-role-context">
                 <label class="ui-field">Context window <input id="${escapeHtml(inputIdFor(row))}-context" class="ui-control" data-model-role-context type="number" min="0" step="1"
                     placeholder="Auto" value="${escapeHtml(row.context || '')}" aria-label="${escapeHtml(row.slot.label)} context window">
-                    <span class="ui-field-help" data-model-context-note>${escapeHtml(modelContextNote(row.windowPreview))}</span></label>
+                    <span class="ui-field-help" id="${escapeHtml(inputIdFor(row))}-window-note" data-model-context-note>${escapeHtml(modelContextNote(row.windowPreview))}</span></label>
                 <button type="button" class="btn btn-default" data-window-clear hidden>Clear confirmation</button>
             </div>
             <div class="model-role-context">
@@ -469,14 +448,19 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             if (!node) continue;
             const binding = responseBinding(row), hold = holdOf(binding);
             const responseIdentity = routeOf(row, binding, hold);
-            const effectiveContext = Number(heldOption(row, 'context') || 0);
-            const windowIdentity = JSON.stringify([responseIdentity, effectiveContext]);
-            if (row.responseIdentity && row.responseIdentity !== responseIdentity) {
+            const engineSource = sourceId(row), credentialHarness = descriptors().find(entry => entry.id === engineSource)?.credentialHarness || '';
+            const accountRead = showContext && engineSource && !binding.local
+                ? accountCatalogRefreshKey(store, { harness: credentialHarness || engineSource, profile: binding.account }) : undefined;
+            const accountMoved = row.accountRead !== undefined && row.accountRead !== accountRead;
+            row.accountRead = accountRead;
+            const context = modelWindowDraft(row, rows, localSlot);
+            const windowIdentity = JSON.stringify([responseIdentity, context, accountRead]);
+            if (row.responseIdentity && (row.responseIdentity !== responseIdentity || accountMoved)) {
                 row.bindingRevision = (row.bindingRevision || 0) + 1;
                 if (row.ultrafastFor !== tierIdentity(row)) row.ultrafastFor = null;
                 row.responseApplying = 0;  // the previous route's Apply cannot hold this route's read
                 const field = node.querySelector('[data-response-limit]');
-                if (only) delete row.responseEdit;
+                if (only && row.responseIdentity !== responseIdentity) delete row.responseEdit;
                 else if (hold && row.responseEdit) row.responseEdit = { ...row.responseEdit }; // a prior Apply cannot retire the held entry
                 if (field && !row.responseEdit) field.value = '';
                 if (field) responseSaved.delete(field);
@@ -486,10 +470,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             row.responseIdentity = responseIdentity;
             if (row.windowIdentity !== windowIdentity) {
                 row.windowPreview = null;
-                row.windowIdentity = windowIdentity;
+                row.windowIdentity = element.offsetParent === null ? undefined : windowIdentity;
                 if (showContext) {
                     node.querySelector('[data-window-clear]').hidden = true;
-                    void responseLimit(row, node);
+                    if (row.windowIdentity && (!accountMoved || accountRead !== null)) void responseLimit(row, node);
                 }
             }
             const rowCatalog = catalogs.get(catalogKey(row));
@@ -516,7 +500,6 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             account.hidden = !hasAccount(row);
             const accountField = node.querySelector('[data-model-role-account-field]');
             if (accountField) accountField.hidden = account.hidden;
-            const credentialHarness = descriptors().find((entry) => entry.id === sourceId(row))?.credentialHarness || '';
             // A remote engine's row pins one of that engine's own accounts, never this computer's.
             const remoteHarness = remote ? (remoteEngines.find((entry) => entry.name === remote.engine)?.sources || [])
                 .find((entry) => entry.id === remote.source)?.credentialHarness || '' : '';
@@ -576,14 +559,18 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const unlisted = rowCatalog?.read_state === 'ok' && !rowCatalog.items.length;
             // A local role may keep a cloud id in its slot: its window is the local model's own row, never that id's.
             const listed = local ? (catalogs.get('provider_id=local')?.items ?? catalog.items).find(item => item.use_local) : currentItem(row);
+            // A retained suggestion cannot stand in for a subscription preview whose account moved.
+            const previewAccount = row.windowPreview?.window_route?.options?.account_fingerprint;
+            const catalogWindow = accountRead === undefined || (previewAccount && previewAccount === listed?.account_fingerprint)
+                ? listed?.max_context_window || listed?.context_window : 0;
             const size = !hold && (local || (routed && !(subscription && unlisted))) ? windowWords(row.windowPreview?.window?.tokens
-                || listed?.max_context_window || listed?.context_window) : '';
+                || catalogWindow) : '';
             const sized = size && fmt('{window} window', { window: size });
             const sameLaneInherit = !row.model && row.source === 'inherit' && !roleBreaksFollow(row, mainRow(), localSlot);
+            const inheritedSize = windowWords(row.windowPreview?.window?.tokens ?? (!hasAccount(row) && context.window));
             const inheritFacts = sameLaneInherit && (local || (!accessNote && !note))
                 ? [tierNamed(heldTier) ? tierWord(heldTier) : '',
-                   !row.context && effectiveContext && !(local && sized && windowWords(effectiveContext) === size)
-                       ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
+                   inheritedSize && inheritedSize !== size ? fmt('{window} window', { window: inheritedSize }) : ''].filter(Boolean) : [];
             const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
             const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
             const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows, connections) ? 'Choose a model or remove this fallback.'
@@ -604,7 +591,8 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             Object.assign(message, { textContent: errors.map((error) => error.message).join(' '), hidden: !errors.length });
             for (const selector of ['[data-model-role-model]', '[data-model-role-context]']) {
                 const field = node.querySelector(selector);
-                field?.setAttribute('aria-describedby', `${status.id} ${message.id}`);
+                const windowNote = selector === '[data-model-role-context]' ? ` ${inputIdFor(row)}-window-note` : '';
+                field?.setAttribute('aria-describedby', `${status.id} ${message.id}${windowNote}`);
                 field?.setAttribute('aria-invalid', String(errors.some((error) => error.field === selector)));
             }
         }
@@ -675,7 +663,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             field.setAttribute('aria-invalid', 'true'); return;
         }
         if (!model || model.endsWith('::')) { note.textContent = 'Choose a model to check its max output tokens.'; return; }
-        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, window = heldOption(row, 'context');
+        const identity = routeOf(row, binding, hold), visit = row.bindingRevision, windowIdentity = row.windowIdentity;
         const draft = field.value;
         const edit = row.responseEdit;
         const shownBefore = responseSaved.get(field);
@@ -693,10 +681,10 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
         const holding = write && Boolean(expectedFp);
         if (holding) responseWriting.add(expectedFp);
         const current = () => !destroyed && sequence === row.responseSequence && node.isConnected
-            && identity === routeOf(row) && visit === row.bindingRevision && window === heldOption(row, 'context');
+            && identity === routeOf(row) && visit === row.bindingRevision && windowIdentity === row.windowIdentity;
         let saved = false, again = false;
         try {
-            const data = await apiClient.responseLimitPreview({ ...binding, role: row.slot.slot, window: Number(window || 0) });
+            const data = await apiClient.responseLimitPreview({ ...binding, role: row.slot.slot, ...modelWindowDraft(row, rows, localSlot) });
             if (!current()) return;
             if (!data.response_limit || !data.route) throw new Error('Max output tokens are not checked');
             // A read begun before a write of its route landed says the number before it: read again, adopting nothing.

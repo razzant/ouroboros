@@ -19,7 +19,7 @@ from supervisor.state import (
 )
 from ouroboros import config as _config
 from ouroboros.git_observation import host_git_env
-from ouroboros.git_selection import selected_git
+from ouroboros.git_selection import BootCheckoutUnverified, selected_git
 from ouroboros.utils import utc_now_iso  # noqa: F401
 from supervisor import git_ops_updates as _update_checkout
 
@@ -340,15 +340,15 @@ def _clear_update_intent() -> bool:
 
 def _run_git_process_bounded(
     cmd: List[str], *, timeout: Optional[float], cwd: Optional[pathlib.Path] = None,
-    env: Optional[Dict[str, str]] = None, text: bool = True,
-    input_data: Optional[Any] = None, require_settled: bool = False,
+    env: Optional[Dict[str, str]] = None, text: bool = True, stop_code: Optional[int] = None,
+    input_data: Optional[Any] = None, require_settled: bool = False, raise_start_failure: bool = False,
 ) -> Tuple[int, Any, Any]:
     """Tracked Git with tree cleanup on timeout; ``None`` keeps the unbounded wait.
     Stop refuses admission as rc 127 or ends the published child, also without a
     timeout (except begun Stop in ``exit_finalization``). Bytes with ``text=False``
     ride a rewound file (``work_domain._stdin_source``); str keeps Popen's text pipe.
-    With ``require_settled``, a started command without proven normal tree exit raises SubprocessError, whose
-    ``tree_ended`` says whether its whole tree was still measured gone."""
+    ``require_settled`` refuses unknown/abnormal ends, a Windows Stop's ``stop_code`` too, with ``tree_ended``.
+    Only ``raise_start_failure`` callers get the original proven nonstart exception instead of rc 127."""
     from ouroboros.platform_layer import kill_process_tree, subprocess_new_group_kwargs
     from ouroboros.tools.shell_process import (
         CommandAdmissionClosed,
@@ -360,7 +360,7 @@ def _run_git_process_bounded(
     limit = None if timeout is None else float(timeout)
     cleanup_timeout = 10  # the existing post-kill wait, also used after communication failures
     empty = "" if text else b""
-    inputs = ExitStack()
+    inputs, proc, interrupted = ExitStack(), None, None
     try:
         try:
             source, piped = None, input_data
@@ -370,7 +370,7 @@ def _run_git_process_bounded(
                 source.seek(0)
                 piped = None
             with tracked_start() as publish:
-                proc = publish(contained_popen(
+                proc = contained_popen(
                     subprocess.Popen, [selected_git(), *cmd[1:]] if cmd and cmd[0] == "git" else cmd,
                     cwd=str(cwd or current_repo_dir()),
                     stdin=source if piped is None else subprocess.PIPE,
@@ -379,46 +379,46 @@ def _run_git_process_bounded(
                     text=text,
                     env=env,
                     **subprocess_new_group_kwargs(),
-                ))
-        except (OSError, CommandAdmissionClosed) as exc:  # no Git process started
-            detail = str(exc)
-            return 127, empty, detail if text else detail.encode("utf-8", "replace")
+                )
+                if stop_code is not None and getattr(proc, "_ouroboros_job", None) is not None:
+                    proc._ouroboros_stop_exit = (stop_code,)
+                publish(proc)
+        except (OSError, CommandAdmissionClosed) as exc:
+            if proc is None and getattr(exc, "process_not_started", True) is True:
+                if raise_start_failure:
+                    exc.process_not_started = True
+                    raise
+            elif require_settled:
+                raise subprocess.SubprocessError(f"Git launch end not proven: {exc}") from exc
+            return 127, empty, str(exc) if text else str(exc).encode("utf-8", "replace")
 
         try:
+            stdout, stderr = proc.communicate(input=piped, timeout=limit)
+            code = int(proc.returncode if proc.returncode is not None else 1)
+        except subprocess.TimeoutExpired as exc:
+            kill_process_tree(proc)
+            raw_detail = exc.stderr
+            with suppress(Exception):
+                _, tail_error = proc.communicate(timeout=cleanup_timeout)
+                raw_detail = tail_error or raw_detail
+            detail = raw_detail.decode("utf-8", "replace") if isinstance(raw_detail, bytes) else raw_detail
+            message = f"git process timed out after {limit:g}s; termination requested: {' '.join(cmd)}"
+            if detail and (detail := detail.strip()):
+                message += f" ({detail})"
+            code, stdout = FETCH_TIMEOUT_RC, empty
+            stderr = message if text else message.encode("utf-8", "replace")
+        except BaseException as exc:
+            interrupted = exc  # propagate the same interruption, with the tree measurement below
             try:
-                stdout, stderr = proc.communicate(input=piped, timeout=limit)
-                code = int(proc.returncode if proc.returncode is not None else 1)
-            except subprocess.TimeoutExpired as exc:
-                partial_error = getattr(exc, "stderr", None)
                 kill_process_tree(proc)
-                try:
-                    _tail_out, tail_error = proc.communicate(timeout=cleanup_timeout)
-                except Exception:
-                    tail_error = None
-                raw_detail = tail_error or partial_error or empty
-                if isinstance(raw_detail, bytes):
-                    detail = raw_detail.decode("utf-8", "replace").strip()
-                else:
-                    detail = str(raw_detail or "").strip()
-                message = (
-                    f"git process timed out after {limit:g}s; termination requested: "
-                    f"{' '.join(cmd)}"
-                )
-                if detail:
-                    message += f" ({detail})"
-                code, stdout = FETCH_TIMEOUT_RC, empty
-                stderr = message if text else message.encode("utf-8", "replace")
+                proc.wait(timeout=cleanup_timeout)
             except BaseException:
-                # subprocess.run also cleans up on interruption/pipe errors. Keep that contract
-                # when using the tracked runner, without replacing the caller's original error.
-                try:
-                    kill_process_tree(proc)
-                    proc.wait(timeout=cleanup_timeout)
-                except BaseException:
-                    log.warning("Git exception cleanup is unconfirmed; its child stays tracked", exc_info=True)
-                raise
+                log.warning("Git exception cleanup is unconfirmed; its child stays tracked", exc_info=True)
+            raise
         finally:
             settled = retire_tracked(proc)  # live or unknown trees stay named
+            if require_settled and interrupted is not None:
+                interrupted.tree_ended = settled
             if proc.returncode is not None:
                 for pipe in (proc.stdin, proc.stdout, proc.stderr):
                     if pipe is not None:
@@ -426,7 +426,7 @@ def _run_git_process_bounded(
                             pipe.close()
                         except Exception:
                             log.warning("Could not close an exited Git child's pipe", exc_info=True)
-        if require_settled and (not settled or code < 0 or code == FETCH_TIMEOUT_RC):
+        if require_settled and (not settled or code < 0 or code in (FETCH_TIMEOUT_RC, *getattr(proc, "_ouroboros_stop_exit", ()))):
             unsettled = subprocess.SubprocessError(
                 f"{' '.join(cmd)}: normal process tree exit not proven (rc {code}): {stderr or ''}")
             unsettled.tree_ended = settled  # a timeout or signal whose whole tree was measured gone: no writer remains
@@ -591,18 +591,21 @@ python-standalone/
 def _ensure_repo_gitignore(repo_dir: pathlib.Path = None) -> None:
     """Write .gitignore if missing before any git add -A."""
     target = repo_dir or current_repo_dir()
-    gi = target / ".gitignore"
-    if not gi.exists():
-        gi.write_text(_REPO_GITIGNORE, encoding="utf-8")
+    with suppress(FileExistsError):
+        with (target / ".gitignore").open("x", encoding="utf-8") as stream:
+            stream.write(_REPO_GITIGNORE)
 
 
-def _ensure_git_identity() -> None:
-    """Ensure repo-local git identity exists for local commits/tags."""
-    git_capture(["git", "config", "user.name", "Ouroboros"])
-    git_capture(["git", "config", "user.email", "ouroboros@local.mac"])
+def _ensure_git_identity() -> str:
+    """Set repo-local Git identity for local commits/tags; report a write refusal."""
+    for key, value in (("user.name", "Ouroboros"), ("user.email", "ouroboros@local.mac")):
+        rc, _, error = git_capture(["git", "config", "--local", key, value])
+        if rc:
+            return f"Could not set local Git {key} (exit {rc}): {error}"
+    return ""
 
 
-def _ensure_local_version_tag() -> None:
+def _ensure_local_version_tag(*, verified: bool = False) -> None:
     """Create the current VERSION tag locally when a local-only repo has none."""
     version_path = current_repo_dir() / "VERSION"
     if not version_path.exists():
@@ -614,6 +617,9 @@ def _ensure_local_version_tag() -> None:
     from ouroboros.tools.release_sync import is_development_marker
 
     if is_development_marker(version):  # a cycle's marker is never tagged (BIBLE P9)
+        return
+    if not verified and (reason := _update_checkout.boot_checkout_refusal(current_repo_dir())):
+        log.warning("Skipped local version tag: %s", reason)
         return
 
     tag_name = f"v{version}"
@@ -636,7 +642,9 @@ def _ensure_local_version_tag() -> None:
         log.warning("Cannot create local version tag %s without HEAD: %s", tag_name, err)
         return
 
-    _ensure_git_identity()
+    if error := _ensure_git_identity():
+        log.warning("Skipped local version tag: %s", error)
+        return
     rc, _, err = git_capture(["git", "tag", "-a", tag_name, "-m", f"Release {tag_name}"])
     if rc != 0:
         log.warning("Failed to create local version tag %s: %s", tag_name, err)
@@ -896,39 +904,31 @@ def _repair_detached_head_branch() -> None:
     log.info("Attached detached HEAD at %s to local branch '%s' (%s)", head[:12], branch, on_line)
 
 
-def ensure_repo_present() -> None:
+def ensure_repo_present() -> str:
+    """Ensure this checkout, or return the reason all automatic Git writes must be skipped."""
     repo = current_repo_dir()
-    if not (repo / ".git").exists():
-        if _is_launcher_managed_repo():
-            raise RuntimeError(
-                "Launcher-managed repo is missing .git metadata. "
-                "The launcher bootstrap must recreate REPO_DIR from the embedded repo bundle."
-            )
-        # REPO_DIR is live code: initialize in place, never remove it.
-        repo.mkdir(parents=True, exist_ok=True)
-        _ensure_repo_gitignore()
-        import dulwich.repo
-        dulwich.repo.Repo.init(str(repo))
+    managed = _is_launcher_managed_repo()
+    try:
+        if not _update_checkout.local_boot_checkout(repo, require_head=True):
+            if managed:
+                return ("Launcher-managed repo is missing .git metadata. "
+                        "The launcher bootstrap must recreate it from the embedded repo bundle.")
+            _update_checkout.initialize_source_checkout(repo)
+    except InterruptedError:
+        raise
+    except (BootCheckoutUnverified, OSError, subprocess.SubprocessError) as exc:
+        return f"Git bootstrap skipped at {repo}: {exc}. Review the Git details before reopening the app."
 
-        _ensure_git_identity()
-
-        rc, _, _ = git_capture(["git", "status", "--porcelain"])
-        if rc == 0:
-            subprocess.run([selected_git(), "add", "-A"], cwd=str(repo), check=True)
-            subprocess.run([selected_git(), "commit", "-m", "Initial commit from bundle"], cwd=str(repo), check=False)
-
-        subprocess.run([selected_git(), "branch", "-M", BRANCH_DEV], cwd=str(repo), check=False)
-        subprocess.run([selected_git(), "branch", BRANCH_STABLE], cwd=str(repo), check=False)
-
-    if not _is_launcher_managed_repo():
+    if not managed:
         try:
             _repair_detached_head_branch()  # its guard refuses a foreign or in-flight Colab checkout
         except Exception:
             log.warning("Detached-HEAD branch repair failed; boot continues without it.", exc_info=True)
     colab = _update_checkout.colab_checkout_kind(repo)
-    if not (_is_launcher_managed_repo() or colab in _update_checkout.COLAB_BOOT_KINDS or colab == "foreign"
+    if not (managed or colab in _update_checkout.COLAB_BOOT_KINDS or colab == "foreign"
             or (colab and _update_checkout.colab_update_pending(repo))):
-        _ensure_local_version_tag()
+        _ensure_local_version_tag(verified=True)
+    return ""
 
 
 # Owner recovery surface lives in supervisor/update_recovery.py; re-exported because

@@ -255,13 +255,17 @@ def test_duplicate_model_slots_keep_their_distinct_native_accounts(main_call, mo
     assert [row["state"] for row in ledger(ctx.drive_root)].count("unresolved") == 2
 
 
-@pytest.mark.parametrize(("wire", "status", "reason"), [
-    ("http", 401, "auth"),
-    ("sse", 402, "quota"),
-    ("sse", 400, ""),
+@pytest.mark.parametrize(("wire", "status", "reason", "refusal"), [
+    ("http", 401, "auth", "api_key_auth"),
+    ("http-damaged", 401, "", ""),
+    ("http-unread", 401, "", ""),
+    ("http-with-usage", 401, "", ""),
+    ("sse", 402, "unavailable", "api_key_billing"),
+    ("sse", 400, "", ""),
 ])
-def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch, status, reason, wire):
-    """A declared wait must not be undone by a paid fallback merely because access uses an API key."""
+def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch, status, reason, refusal, wire):
+    """A declared wait must not be undone by a paid fallback merely because access uses an API key. A stream's
+    refusal is the frame this very attempt retained from its wire, which proves the key's own refusal."""
     from ouroboros import usage_accounting as ua
     from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
 
@@ -287,16 +291,25 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
 
         def refused():
             if wire == "sse":
-                from ouroboros.llm_stream import ChatAccumulator
-                ChatAccumulator().accept("message", json.dumps({"error": {"code": status, "message": "Access refused"}}))
+                from ouroboros.llm_stream import consume_stream
+                frame = b"data: " + json.dumps({"error": {"code": status, "message": "Access refused"}}).encode() + b"\n\n"
+                consume_stream(SimpleNamespace(headers={}, close=lambda: None, iter_bytes=lambda: iter([frame])))
+            opts = {"http-damaged": {"content": b'{"error":'}, "http-unread": {"stream": httpx.ByteStream(b"")},
+                    "http-with-usage": {"json": {"error": {"code": 401}, "usage": {"prompt_tokens": 10}}}}
             raise httpx.HTTPStatusError("Access refused", request=httpx.Request("POST", "https://fixture.invalid"),
-                                       response=httpx.Response(status))
+                                       response=httpx.Response(status, **opts.get(wire, {})))
 
         return ua.execute_physical_attempt(request, refused, before_dispatch=_candidate_before_dispatch(body, request))
 
     monkeypatch.setattr(ctx.llm, "_chat_remote", send)
     monkeypatch.setattr(ctx.llm, "claudexor_model_sources", lambda: pytest.fail("API wait has no subscription observer"))
     owner.owner_control = lambda: "cancelled" if any(row.get("state") == "waiting" for row in owner.waits.values()) else None
+    if wire.startswith("http-"):
+        assert loop._call_round_model(ctx)[0] is None
+        assert not owner.waits and sent == ["openai"] and gateway.creates == []
+        attempt, = ledger(ctx.drive_root)
+        assert attempt["state"] == "unresolved" and attempt.get("cost_usd") is None and not attempt.get("cost_final")
+        return
     if not reason:  # Invalid request is not unavailable access: ordinary fallback still works.
         from ouroboros.loop_model_call import _recover_failed_round
         assert loop._call_round_model(ctx)[0] is None
@@ -310,10 +323,13 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
     with pytest.raises(ModelWaitInterrupted, match="cancelled"):
         loop._call_round_model(ctx)
     waits = [row for row in list(events.queue) if row.get("type") == "task_model_wait"]
-    assert waits[0]["state"] == "waiting" and waits[0]["reason"] == reason
+    assert waits[0]["state"] == "waiting" and (waits[0]["reason"], waits[0].get("refusal_code")) == (reason, refusal)
     assert waits[0]["availability_observation"] == "unavailable" and waits[0]["auto_continue"] is False
     assert waits[0]["credential_harness"] == "" and waits[-1]["resolution"] == "cancelled"
     assert sent == ["openai"] and gateway.creates == []
+    if wire == "http":
+        attempt, = ledger(ctx.drive_root)
+        assert attempt["state"] == "unresolved" and attempt.get("cost_usd") is None and not attempt.get("cost_final")
 
 
 @pytest.mark.parametrize("primary_account,fallback_account", [("account-a", "account-b"), ("", "account-b"), ("account-a", "")])

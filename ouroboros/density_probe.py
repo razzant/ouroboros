@@ -30,6 +30,7 @@ def cold_start_density_probe(
     call_type: str,
     source: str,
     model_role: str = "", model_account_override: Optional[str] = None,
+    use_local: bool = False,
 ) -> str:
     """The cold-start density rung for the commit triad packet.
     Returns a typed outcome:
@@ -46,8 +47,8 @@ def cold_start_density_probe(
     above every measured density, so a repository whose required set fits warm
     is refused cold, and the refusal happens before any send, so the model
     never records the witness that would have admitted it. This rung breaks
-    that loop with ONE bounded send on the exact model (``sample``: a slice of
-    the real pack, a few output tokens) through the ordinary observed call,
+    that loop with ONE bounded send on the seat's model and transport (``sample``:
+    a slice of the real pack, a few output tokens) through the ordinary observed call,
     under ``physical_attempt_limit(1)`` so the transport ladder's own retries
     (a body-error reroute, an encrypted-reasoning strip) cannot turn the ONE
     send into several paid attempts. It never runs on a warm store and never
@@ -81,6 +82,7 @@ def cold_start_density_probe(
                 ],
                 model=model,
                 model_role=model_role, model_account_override=model_account_override,
+                use_local=use_local,
                 tools=None,
                 reasoning_effort=DENSITY_PROBE_EFFORT,
                 max_tokens=DENSITY_PROBE_MAX_TOKENS,

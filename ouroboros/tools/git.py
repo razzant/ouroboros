@@ -46,7 +46,7 @@ from ouroboros.tools.commit_gate import (
     _current_review_tool_name,
     _invalidate_advisory,  # noqa: F401
     _record_commit_attempt,
-    record_bound_commit_success, prepare_author_commit_request, exact_open_peer,
+    record_bound_commit_success, prepare_author_commit_request,
     name_review_record,
     check_review_cycles_ceiling,
     undispatched_retry_refusal,
@@ -109,19 +109,22 @@ def _free_cycle_gate(
                                          binding_fingerprint=fp)
     ctx._current_review_retry_key = retry_key
     from ouroboros.review_state_model import attempt_sent_nothing
-    from ouroboros.tools.review_collection import bind_commit_collection, recorded_round_choice
-    peer = recorded_round_choice(ctx, retry_key) or exact_open_peer(
-        ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal, fingerprint=fp,
-        fresh_retry_key=retry_key if pending is None else "")
+    from ouroboros.tools.review_collection import bind_commit_collection, resolve_completed_commit_round, resolve_open_commit_round
+    fp, retry_key, peer = resolve_open_commit_round(ctx, pre_fingerprint, retry_key, commit_message,
+                                                   goal=goal, scope=scope, rebuttal=review_rebuttal)
     unsent_peer = peer if peer is not None and attempt_sent_nothing(peer) else None
     if unsent_peer is not None:  # an attempt that sent nothing holds no wave to rejoin or collect
         peer = None  # the row itself is never touched here; the age rule closes it
+    if peer is None and getattr(ctx, "_review_legacy_binding_gap", None) and pending is None:
+        return {"status": "blocked", "block_reason": "review_binding", "message": (
+            "REVIEW_BINDING_BLOCKED: an open review of this intent cannot be verified from its saved subject. "
+            "Collect the original review by reference; no new reviewer was dispatched.")}
     if peer is not None:  # this call repeats its exact open attempt (or its round's recorded choice): rejoin it
         ctx._review_resume_pending, ctx._pending_review_attempt, pending = True, peer, peer
         ctx._current_review_attempt_number = int(peer.attempt or 0)
         ctx._current_review_contract_fingerprint = contract_fp = str(peer.review_contract_fingerprint or contract_fp)
         ctx._current_review_retry_key = retry_key = str(peer.review_retry_key)
-    error, retry_key = bind_commit_collection(ctx, fp, retry_key)
+    error, retry_key = bind_commit_collection(ctx, pre_fingerprint, retry_key)
     if error:
         return error
     if bool(getattr(ctx, "_review_resume_pending", False)):
@@ -142,14 +145,10 @@ def _free_cycle_gate(
             "intent. The new candidate was not dispatched; reconcile the original exact attempt first."),
             "block_reason": "overlap_guard"}
     ctx._review_reconcile_only = False
-    from ouroboros.review_state import make_repo_key, settle_completed_round
-    reusable = settle_completed_round(  # collected with its own roster at $0 after this call's checks
-        ctx, pathlib.Path(ctx.drive_root), repo_key=make_repo_key(pathlib.Path(ctx.repo_dir)),
-        tool_name=_current_review_tool_name(ctx), task_id=str(getattr(ctx, "task_id", "") or ""),
-        review_retry_key=retry_key, exclude_attempt=int(getattr(ctx, "_current_review_attempt_number", 0) or 0))
-    if reusable is not None:
-        ctx._pending_review_attempt, ctx._review_reconcile_only = reusable, True
-        return None
+    refusal = resolve_completed_commit_round(ctx, pre_fingerprint, retry_key, commit_message, commit_start,
+                                             goal=goal, scope=scope, rebuttal=review_rebuttal)
+    if refusal or ctx._review_reconcile_only:
+        return refusal
     if getattr(ctx, "_unstaged_edits_held", False):
         return None  # #5180: the cycle refuses or only collects; its ceiling is not read and no exhaustion or free replay is recorded
     if unsent_peer is not None and (refusal := undispatched_retry_refusal(ctx, unsent_peer)):
@@ -1187,8 +1186,7 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
                 # No review admission took place. The call's refusal must not replace its previous review.
                 return _publish_git_error(ctx, f"⚠️ GIT_ERROR (lock): {e}")
             if collecting_reference:
-                fingerprint = _fingerprint_staged_diff(pathlib.Path(ctx.repo_dir)).get("fingerprint", "")
-                if error := commit_collection_binding_refusal(ctx, fingerprint):
+                if error := commit_collection_binding_refusal(ctx, _fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))):
                     return _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=error))
             else:
                 # A previous gate can reserve or send while this caller waits for the index.
@@ -1245,13 +1243,13 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             came_from_detached_checkout=came_from_detached_checkout,
             require_release_tag=not bool(_managed_tx), preflight_reviewer=preflight_reviewer, panel=panel)
         if outcome.get("status") != "passed":
-            if _managed_tx:
+            if _managed_tx and _authorized_managed_update_resolver(ctx):
                 # Retain managed recovery for interrupted older attempts; current unstaging
                 # preserves MERGE_HEAD. Precommit verification still needs the managed parent.
                 try:
                     from supervisor.update_merge import reestablish_merge_head
 
-                    reestablish_merge_head(str(_managed_tx.get("target_sha") or ""))
+                    reestablish_merge_head(_managed_tx)
                 except Exception:
                     log.debug("reestablish_merge_head after blocked managed review failed", exc_info=True)
             return str(outcome.get("message", "") or "")
@@ -1267,6 +1265,8 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             # Check staged conflict markers (Git calls them resolved) and mark the two-parent commit before launch.
             from supervisor.update_merge import managed_assisted_marker_check
 
+            if not _authorized_managed_update_resolver(ctx):
+                return _fail("⚠️ MANAGED_UPDATE_ERROR: assisted recovery no longer authorizes this resolver.")
             _mok, _merr = managed_assisted_marker_check()
             if not _mok:
                 return _fail(_merr)
@@ -1468,7 +1468,7 @@ def get_tools() -> List[ToolEntry]:
         "reason": {"type": "string", "default": "", "description": "Why these reviewers; required outside Cyber Pro when you name fewer than all. Missing reason refuses at $0 before staging."},
         "skip_advisory_review": {"type": "boolean", "default": False, "description": "Record that this commit deliberately goes without a preflight (preflight: skipped). The deterministic checks, the tests (see skip_tests) and the panel still run; the opposite of preflight_reviewer."},
         "goal": {"type": "string", "default": "", "description": "High-level goal of this change. Used by the panel's coupling questions to judge completeness."}, "scope": {"type": "string", "default": "", "description": "Declared scope boundary. Without a goal it is the intended transformation the panel's coupling questions judge the change against (completeness, forgotten adjacent surfaces)."},
-        "review_reference": {"type": "object", "description": "Exact reference a prior commit call of this task, or of the predecessor its recorded Continue continues, returned. With author_disposition: your own free explicit decision on the current bytes. Without it: only this task's own reference whose reviewed bytes are exactly staged resumes that paid gate under its ordinary checks before Git; a predecessor's reference, or any when the index differs, is read back without staging or committing. It sends nothing but a continuation recorded for it and not yet sent; continue_seats records and sends a new one over the original reviewed subject."},
+        "review_reference": {"type": "object", "description": "Exact reference from this task's prior commit call or its recorded Continue predecessor. With author_disposition: your free explicit decision on the current bytes. Without it, collection needs a linked record. Only this task's own reference with the exact reviewed bytes staged resumes the paid gate under its ordinary checks before Git; a predecessor's or changed index reads back without staging or committing. An unsent recorded start or first Light reading may cost. continue_seats records and sends a new choice over the original reviewed subject."},
         "continue_seats": {**CONTINUE_SEATS_SCHEMA, "description": "With review_reference and no author_disposition: " + CONTINUE_SEATS_SCHEMA["description"]},
         "author_disposition": AUTHOR_DISPOSITION_SCHEMA,
         "since_review": {"type": "string", "default": "", "description": "A review_record_id of an earlier change review of this repository (another task, or a copy such as a reviewed candidate) to compare with: the panel is shown what changed since its subject, its verdict only as a label of those earlier bytes; no PASS or finding carries over. Unknown, foreign or unreadable is a stated comparison gap. Omitted: this task's earlier reviews of this checkout."},
@@ -1492,14 +1492,14 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("vcs_restore", {
             "name": "vcs_restore",
             "description": (
-                'Restore all uncommitted changes, or paths, to HEAD in index and files. Deletes new files in scope, '
-                "staged or not; ignored files stay. confirm=false previews; true executes. Dirty protected paths in "
-                "Ouroboros's own repository are refused."
+                "Reset index/files to HEAD in the bound checkout; no new copy or backup. "
+                "Drops edits and nonignored untracked files. confirm=false previews. Body write rights apply. "
+                "Record BIBLE/P3 target review status first (P9)."
             ),
             "parameters": {"type": "object", "properties": {
                 "root": {"type": "string", "enum": ["active_workspace", "system_repo"], "default": "active_workspace", "description": "Omit for the active project workspace; use system_repo for Ouroboros source."},
-                "confirm": {"type": "boolean", "description": "false previews; true executes."},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Specific files to restore"},
+                "confirm": {"type": "boolean", "description": "false previews; true applies."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Relative paths/globs; omit or [] for all."},
             }, "required": ["confirm"]},
         }, _restore_to_head, is_code_tool=True, mutates_worktree=True),
         ToolEntry("vcs_revert", {

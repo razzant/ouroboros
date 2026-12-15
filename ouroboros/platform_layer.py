@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable, List, Optional
 from ouroboros.git_selection import keep_reached_git
+from ouroboros.platform_darwin_abi import local_boot_witness  # noqa: F401 — platform facade
 from ouroboros.platform_peer import local_connection_peer  # noqa: F401 — platform facade
 from ouroboros import platform_tcp_owner as windows_tcp_owner  # noqa: F401 — loopback TCP owner / owner-only paths
 from ouroboros.platform_process_target import (  # noqa: F401 — platform facade

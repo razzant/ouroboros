@@ -494,10 +494,26 @@ def ollama_server_ready(target: dict, client: Any, *, unnamed_on_absence: bool =
     return ollama_chat_model(response.json() if response.status_code == 200 else None)
 
 
+def ollama_cloud_tag(model: Optional[str]) -> bool:
+    """An exact resolved tag that Ollama forwards for both show and chat."""
+    _, separator, tag = str(model or "").rpartition(":")
+    return bool(separator and (tag == "cloud" or tag.endswith("-cloud")))
+
+
+def ollama_proxy_evidence(shown: Any) -> Optional[bool]:
+    """A nonblank remote host/model is evidence of a proxy; malformed markers cannot establish locality either."""
+    if not isinstance(shown, dict):
+        return None
+    marks = shown.get("remote_model"), shown.get("remote_host")
+    if any(isinstance(mark, str) and mark.strip() for mark in marks):
+        return True
+    return None if any(marks) else False
+
+
 def ollama_chat_model(shown: Any) -> bool:
     """Whether Ollama's own ``/api/show`` answer is about a chat model of this server: no cloud proxy
     (``remote_host``/``remote_model``), the architecture its own file states (``model_info``) and ``completion``."""
-    if not isinstance(shown, dict) or shown.get("remote_model") or shown.get("remote_host"):
+    if ollama_proxy_evidence(shown) is not False:
         return False
     architecture = _dig(shown, ("model_info", "general.architecture"))
     capabilities = shown.get("capabilities")

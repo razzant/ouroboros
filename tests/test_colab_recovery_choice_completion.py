@@ -149,7 +149,8 @@ def test_confirmed_colab_copy_is_saved_before_the_same_pending_update_finishes(t
 
     def intercept_exec(name, *args, **kwargs):
         if name == "os":
-            return SimpleNamespace(execv=lambda program, command: execs.append((program, command)))
+            return SimpleNamespace(environ=os.environ, name=os.name, path=os.path, fsdecode=os.fsdecode,
+                                   execv=lambda program, command: execs.append((program, command)))
         if name == "sys":
             return SimpleNamespace(argv=["-c", *argv[3:]], path=[])
         return builtins.__import__(name, *args, **kwargs)
@@ -158,6 +159,14 @@ def test_confirmed_colab_copy_is_saved_before_the_same_pending_update_finishes(t
         with monkeypatch.context() as child:
             child.setattr(os, "environ", env.copy())
             exec(argv[2], {"__builtins__": {**vars(builtins), "__import__": intercept_exec}})  # noqa: S102 -- captured payload
+
+    # An inherited repository binding installed between selection and child start is not the notebook's checkout.
+    env["GIT_DIR"] = str(repo / ".git")
+    with pytest.raises(RuntimeError, match="Git repository overrides"):
+        start_child()
+    del env["GIT_DIR"]
+    assert not execs and settings.read_bytes() == before_settings
+    still_pending()
 
     # What moved after the confirmation keeps the earlier choice: first the recipient, then the document.
     _git(repo, "remote", "add", "origin", "git@github.com:other/copy.git")

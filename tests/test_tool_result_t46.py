@@ -66,7 +66,6 @@ def test_no_review_verdict_publishes_a_refusal_and_an_owner_stop_publishes_its_o
         _review_advisory=[],
         emit_progress_fn=lambda *_a, **_k: None,
     )
-    fingerprint = {"ok": True, "fingerprint": "f", "binding": {}}
     monkeypatch.setattr(
         git_facade,
         "_stage_candidate_for_review",
@@ -74,15 +73,12 @@ def test_no_review_verdict_publishes_a_refusal_and_an_owner_stop_publishes_its_o
     )
     monkeypatch.setattr(git_facade, "protected_paths_in", lambda _paths: [])
     monkeypatch.setattr(git_facade, "_current_runtime_mode", lambda: "advanced")
-    monkeypatch.setattr(git_facade, "_fingerprint_staged_diff", lambda *_a: fingerprint)
     monkeypatch.setattr(git_facade, "_free_cycle_gate", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_preflight_and_tests_gate", lambda *_a, **_k: None)
-    monkeypatch.setattr(git_facade, "_review_binding_precondition_error", lambda *_a, **_k: "")
     monkeypatch.setattr(git_facade, "_record_commit_attempt", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_install_paid_dispatch_stamp", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_reconcile_and_clear_review_roster", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "_review_custody_pending", lambda *_a, **_k: False)
-    monkeypatch.setattr(git_facade, "_subject_binding_mismatch_outcome", lambda *_a, **_k: None)
     monkeypatch.setattr(git_facade, "classify_review_block", lambda *_a, **_k: "verdict")
     monkeypatch.setattr(
         git_facade,

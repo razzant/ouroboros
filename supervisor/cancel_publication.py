@@ -929,17 +929,14 @@ def _finalize_cancel_intent_on_miss(
             )
             return CANCEL_FAILED
         # A4/completion-wins on the split-drive lane: promote the child's own
-        # terminal result first when the row names a child drive.
+        # terminal result first when the row names a child drive. The rows' own
+        # facts decide the merge: a bare task would let the child's rows replace
+        # the row's current capture and history.
         try:
-            from ouroboros.headless import copy_child_task_result
+            from ouroboros.headless import adopt_child_drive
 
-            if str(existing.get("child_drive_root") or "").strip():
-                copy_child_task_result(pathlib.Path(q.DRIVE_ROOT), {
-                    "id": task_id,
-                    "drive_root": str(existing.get("child_drive_root") or ""),
-                    "child_drive_root": str(existing.get("child_drive_root") or ""),
-                    "delegation_role": str(existing.get("delegation_role") or ""),
-                })
+            if child := str(existing.get("child_drive_root") or "").strip():
+                adopt_child_drive(pathlib.Path(q.DRIVE_ROOT), pathlib.Path(child), task_id)
         except Exception:
             log.debug("Finalize-on-miss child copy-back failed for %s", task_id, exc_info=True)
         # GR5-3: neither queued nor running — the worker is gone, but its

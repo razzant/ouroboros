@@ -48,9 +48,13 @@ function start(t, { channel = 'qa', first = null, settings = true } = {}) {
     const env = setup(t);
     const { mount, routes, window, document } = env;
     const handlers = new Map();
-    const ws = { send() {}, isConnected: () => true,
+    let connected = true;
+    const ws = { send() {}, isConnected: () => connected,
         on(type, fn) { handlers.set(type, [...(handlers.get(type) || []), fn]); return () => handlers.set(type, handlers.get(type).filter((each) => each !== fn)); },
-        emit(type, data = {}) { for (const fn of handlers.get(type) || []) fn(data); } };
+        emit(type, data = {}) {
+            if (type === 'open' || type === 'close') connected = type === 'open';
+            for (const fn of handlers.get(type) || []) fn(data);
+        } };
     // /api/settings as the server answers it: a read gives the stored channel with its token, a save stores it and
     // answers the receipt. `elsewhere` is another window's save; without `settings` no read of it answers.
     const stored = { OUROBOROS_UPDATE_CHANNEL: channel };
@@ -1396,6 +1400,49 @@ test('the same HEAD\u2019s unchecked passive read keeps the standing offer said 
     assert.equal(app.posts('/api/update/check'), 0, 'nothing here pressed a check');
 });
 
+test('a checkout refusal withdraws the open page and nearby offer until a newer reading, not a late GET', async (t) => {
+    const app = start(t);
+    const checked = offer('qa', { current_sha: HEAD_A, check_ok: true });
+    const refused = status('qa', { current_sha: '', check_ok: false, warnings: ['git_checkout_unverified:proof unavailable'] });
+    const green = [OFFERED[0], 'update', 'Update', OFFERED[1]];
+    const held = ['Updates are waiting for Git.', 'check', '', 'Updates are waiting for Git'];
+    await app.boot(checked);
+    assert.deepEqual(facing(app), green);
+
+    let asks = await app.cue();
+    await app.answer(asks.row, refused);
+    assert.deepEqual(facing(app), held);
+    await app.answer(asks.page, checked);
+    assert.deepEqual(facing(app), held, 'the older positive GET does not revive the offer');
+
+    asks = await app.cue();
+    await app.answer(asks.row, checked);
+    await app.answer(asks.page, refused);
+    assert.deepEqual(facing(app), green, 'the later positive read wins even with the original check stamp');
+    app.close();
+    assert.equal(app.row(), OFFERED[1]);
+});
+
+test('an older Check refusal cannot hide a newer status delivered while the panel was checking', async (t) => {
+    const app = start(t);
+    const checked = offer('qa', { current_sha: HEAD_A, check_ok: true });
+    // An already admitted description writer leaves plain Check as the primary action. Its own local phase is
+    // displayed while the newer header read arrives; it must not hide that read when the older request finishes.
+    await app.boot(current('qa', { current_sha: HEAD_A, letter: { request: { task_id: 'describe-1', status: 'requested' } } }));
+    assert.equal(app.action(), 'check');
+    let finishCheck;
+    app.routes.set('/api/update/check', () => new Promise((resolve) => { finishCheck = resolve; }));
+    const press = app.press();
+    await settle();
+    assert.equal(app.posts('/api/update/check'), 1);
+    assert.equal(app.action(), 'check (held)');
+    const newer = await app.askRow();
+    await app.answer(newer, { ...checked, checked_at: '2026-12-06T12:10:00Z', latest_version: '7.14.1' });
+    await app.answer(finishCheck, status('qa', { current_sha: '', check_ok: false, warnings: ['git_checkout_unverified:an older result'] }));
+    await press;
+    assert.deepEqual(facing(app), ['Update available: 7.13.3 → 7.14.1', 'update', 'Update', '7.13.3 → 7.14.1']);
+});
+
 // The version row asked first and its read of the HEAD before answers after the page's own later read of the new HEAD,
 // whose git status failed (HTTP 200, shared with no one): the row takes and shares it, and the page's next read fails
 // (503). Whether or not an offer was held, that late offer is not the page's last confirmed reading; of the same HEAD it is.
@@ -1475,6 +1522,228 @@ test('a channel saved while both readers\' reads of the selection left are out, 
 // the same HEAD still on offer keeps its offer as the last confirmed reading.
 const HELD_A = offer('qa', { current_sha: HEAD_A, checked_at: '2026-12-06T12:45:00Z', check_ok: true,
     update_tx: { active: true, phase: 'pending_boot_smoke', task_id: '', restart_required: true, attempt_id: 'tx-9', pre_restart_smoke: 'passed' } });
+for (const first of ['sidebar', 'panel']) {
+    test(`restart checkout refusal (${first} answers first) settles the wait and Check again restores the offer`, async (t) => {
+        const app = start(t);
+        await app.boot(HELD_A);
+        assert.equal(app.action(), 'restart');
+        app.routes.set('/api/command', response({ status: 'ok' }));
+        await app.press();
+        assert.equal(app.summary(), 'Restarting the server…');
+        app.ws.emit('open', { previouslyConnected: true });
+        await settle();
+        const [panel, sidebar] = app.asked.splice(0);
+        const refused = status('qa', { remote: '', remote_branch: '', target_ref: '', current_sha: '', check_ok: false,
+            warnings: ['git_checkout_unverified:proof unavailable'] });
+        if (first === 'panel') {
+            await app.answer(panel, HELD_A);  // a reconnect alone has not finished the boot-owned transaction
+            assert.equal(app.summary(), 'Restarting the server…');
+        }
+        await app.answer(sidebar, refused);
+        assert.deepEqual([app.summary(), app.action(), app.primary.textContent,
+            app.panel.querySelector('#btn-update-replace').disabled], ['Updates are waiting for Git.', 'check', 'Check again', true]);
+        const checked = offer('qa', { check_ok: true, current_sha: HEAD_B, checked_at: '2026-12-06T12:50:00Z' });
+        app.routes.set('/api/update/check', response(checked));
+        await app.press();
+        if (first === 'sidebar') await app.answer(panel, HELD_A);  // cannot undo a newer post-reconnect reading or Check
+        assert.deepEqual(facing(app), [OFFERED[0], 'update', 'Update', OFFERED[1]]);
+        assert.equal(app.panel.querySelector('#btn-update-replace').disabled, false);
+        assert.deepEqual([app.asked.length, app.posts('/api/command'), app.posts('/api/update/check')], [0, 1, 1]);
+    });
+}
+
+test('a post-reconnect offer settles Restart and an earlier checkout refusal cannot withdraw it', async (t) => {
+    const app = start(t);
+    await app.boot(HELD_A);
+    app.routes.set('/api/command', response({ status: 'ok' }));
+    await app.press();
+    app.ws.emit('open', { previouslyConnected: true });
+    await settle();
+    const [panel, sidebar] = app.asked.splice(0);
+    await app.answer(sidebar, offer('qa', { check_ok: true, current_sha: HEAD_B, checked_at: '2026-12-06T12:50:00Z' }));
+    await app.answer(panel, status('qa', { current_sha: '', check_ok: false, warnings: ['git_checkout_unverified:older failure'] }));
+    assert.deepEqual(facing(app), [OFFERED[0], 'update', 'Update', OFFERED[1]]);
+    assert.deepEqual([app.asked.length, app.posts('/api/command'), app.posts('/api/update/check')], [0, 1, 0]);
+});
+
+const restartRefusal = (channel = 'qa') => status(channel, { current_sha: '', check_ok: false,
+    warnings: ['git_checkout_unverified:the checkout was not verified'] });
+const reopen = (app) => { app.ws.emit('open', { previouslyConnected: true }); return settle(); };
+const askPanel = async (app) => {
+    app.window.dispatchEvent(new CustomEvent('ouro:dashboard-subtab-shown', { detail: { tab: 'updates' } }));
+    await settle();
+    return app.asked.shift();
+};
+const startRestart = async (app) => {
+    await app.boot(HELD_A);
+    app.routes.set('/api/command', response({ status: 'ok' }));
+    await app.press();
+    assert.equal(app.summary(), 'Restarting the server…');
+};
+
+for (const reader of ['ordinary panel', 'sidebar']) {
+    test(`Restart ignores a checkout refusal requested before reconnect (${reader})`, async (t) => {
+        const app = start(t);
+        await startRestart(app);
+        const before = [...facing(app), app.marked(), hintSaid(app)];
+        const old = await (reader === 'sidebar' ? app.askRow() : askPanel(app));
+        let currentReads;
+        if (reader === 'ordinary panel') {
+            await reopen(app);
+            currentReads = app.asked.splice(0);  // the old core's request answers after the new socket opens
+        }
+        await app.answer(old, restartRefusal('stable'));
+        assert.deepEqual([...facing(app), app.marked(), hintSaid(app)], before);
+        assert.equal(app.headerRead().status.update_channel, 'qa');
+        assert.equal(app.asked.length, 0, 'a refused stale read does not initiate a selection refresh');
+        if (!currentReads) { await reopen(app); currentReads = app.asked.splice(0); }
+        const [panel, sidebar] = currentReads;
+        await app.answer(panel, HELD_A);
+        await app.answer(sidebar, HELD_A);
+        assert.equal(app.summary(), 'Restarting the server…', 'reconnect alone does not clear pending boot smoke');
+        assert.equal(app.posts('/api/command'), 1);
+    });
+}
+
+test('Restart ignores a shared checkout refusal issued before a newer boot cue', async (t) => {
+    const app = start(t);
+    await startRestart(app);
+    await reopen(app);
+    const [oldPanel, oldSidebar] = app.asked.splice(0);
+    const oldHomeTicket = updateReadTicket();
+    app.ws.emit('update_status_ready');
+    const before = [...facing(app), app.marked(), hintSaid(app)];
+    app.window.dispatchEvent(new CustomEvent('ouro:update-status-read', {
+        detail: { status: restartRefusal('stable'), ticket: oldHomeTicket, source: 'home' },
+    }));
+    await settle();
+    assert.deepEqual([...facing(app), app.marked(), hintSaid(app)], before);
+    assert.equal(app.headerRead().status.update_channel, 'qa');
+    await app.answer(oldPanel, HELD_A);
+    await app.answer(oldSidebar, HELD_A);
+    for (const reply of app.asked.splice(0)) await app.answer(reply, HELD_A);
+    assert.equal(app.action(), 'restart', 'only status read after readiness reveals the durable Restart action');
+    assert.equal(app.posts('/api/command'), 1);
+});
+
+for (const reader of ['dedicated panel', 'ordinary panel', 'sidebar']) {
+    test(`Restart accepts a post-reconnect checkout refusal after socket close (${reader})`, async (t) => {
+        if (reader === 'dedicated panel') t.mock.timers.enable({ apis: ['setTimeout'] });
+        const app = start(t);
+        await startRestart(app);
+        await reopen(app);
+        const [panel, sidebar] = app.asked.splice(0);
+        let reply, older;
+        if (reader === 'dedicated panel') {
+            // The first dedicated GET is issued before the sidebar's, so its normal retry must be the refusal.
+            // A socket cue would supersede the outstanding sidebar request and stop testing its late answer.
+            await app.answer(panel, { error: 'starting' }, 503);
+            assert.equal(app.summary(), 'Restarting the server…');
+            t.mock.timers.tick(2000);
+            await settle();
+            assert.equal(app.asked.length, 1, 'only the dedicated status read retried');
+            reply = app.asked.shift();
+            older = [sidebar];
+        } else if (reader === 'ordinary panel') {
+            reply = await askPanel(app);
+            older = [panel, sidebar];
+        } else {
+            reply = sidebar;
+            older = [panel];
+        }
+        app.ws.emit('close');
+        await app.answer(reply, restartRefusal());
+        assert.deepEqual(facing(app), ['Updates are waiting for Git.', 'check', '', 'Updates are waiting for Git']);
+        for (const other of older) await app.answer(other, HELD_A);
+        assert.deepEqual(facing(app), ['Updates are waiting for Git.', 'check', '', 'Updates are waiting for Git']);
+        app.routes.set('/api/update/check', response(offer('qa', { check_ok: true, current_sha: HEAD_B })));
+        await app.press();
+        assert.deepEqual(facing(app), [OFFERED[0], 'update', 'Update', OFFERED[1]], 'a fresh Check does not unmask a hidden Restarting phase');
+        assert.deepEqual([app.asked.length, app.posts('/api/command'), app.posts('/api/update/check')], [0, 1, 1]);
+    });
+}
+
+test('a newer sidebar read replaces a post-reconnect checkout refusal with the durable Restart action', async (t) => {
+    const app = start(t);
+    await startRestart(app);
+    await reopen(app);
+    const [panel, sidebar] = app.asked.splice(0);  // dedicated asked first, sidebar asked later
+    app.ws.emit('close');
+    await app.answer(panel, restartRefusal());
+    assert.deepEqual(facing(app), ['Updates are waiting for Git.', 'check', '', 'Updates are waiting for Git']);
+
+    await app.answer(sidebar, HELD_A);
+    assert.deepEqual([app.summary(), app.action(), app.primary.textContent, app.row(), app.headerRead().status.current_sha],
+        [`${WAITING}.`, 'restart', 'Restart now', WAITING, HEAD_A], 'fresh checkout proof exposes the transaction, not a local Restarting wait');
+    assert.equal(app.posts('/api/command'), 1, 'a status result does not send a new Restart');
+    await app.press();
+    assert.equal(app.summary(), 'Restarting the server…');
+    await reopen(app);
+    const recovered = offer('qa', { check_ok: true, current_sha: HEAD_B });
+    const reads = app.asked.splice(0);
+    assert.equal(reads.length, 2);
+    for (const read of reads) await app.answer(read, recovered);
+    assert.deepEqual(facing(app), [OFFERED[0], 'update', 'Update', OFFERED[1]]);
+    assert.deepEqual([app.asked.length, app.posts('/api/command'), app.posts('/api/update/check')], [0, 2, 0]);
+});
+
+for (const [kind, body, code] of [['unread status', gitFailed('qa'), 200], ['HTTP failure', { error: 'starting' }, 503]]) {
+    test(`Restart can settle after an ordinary panel read returns ${kind}`, async (t) => {
+        const app = start(t);
+        await startRestart(app);
+        await reopen(app);
+        const [panel, sidebar] = app.asked.splice(0);
+        await app.answer(sidebar, { error: 'starting' }, 503);
+        await app.answer(await askPanel(app), body, code);
+        assert.equal(app.summary(), 'Restarting the server…');
+        await app.answer(panel, offer('qa', { check_ok: true, current_sha: HEAD_B }));
+        assert.deepEqual(facing(app), [OFFERED[0], 'update', 'Update', OFFERED[1]]);
+        assert.deepEqual([app.asked.length, app.posts('/api/command')], [0, 1]);
+    });
+}
+
+test('Restart uses the same socket boot cue when the newer sidebar read wins', async (t) => {
+    const app = start(t);
+    await startRestart(app);
+    await reopen(app);
+    const [oldPanel, oldSidebar] = app.asked.splice(0);
+    app.ws.emit('update_status_ready');
+    await app.answer(oldPanel, HELD_A);
+    await app.answer(oldSidebar, HELD_A);
+    const [panel, sidebar] = app.asked.splice(0);  // panel asked first, the sidebar answers first
+    await app.answer(sidebar, HELD_A);
+    assert.equal(app.action(), 'restart', 'the current boot cue makes the durable action visible even before the panel response');
+    await app.answer(panel, HELD_A);
+    assert.equal(app.action(), 'restart');
+    assert.deepEqual([app.asked.length, app.posts('/api/command')], [0, 1]);
+});
+
+test('Restart does not use a previous socket boot cue when the newer sidebar read wins', async (t) => {
+    const app = start(t);
+    await startRestart(app);
+    await reopen(app);
+    const [firstPanel, firstSidebar] = app.asked.splice(0);
+    app.ws.emit('update_status_ready');
+    await app.answer(firstPanel, HELD_A);
+    await app.answer(firstSidebar, HELD_A);
+    const [oldPanel, oldSidebar] = app.asked.splice(0);
+    app.ws.emit('close');
+    await reopen(app);
+    await app.answer(oldPanel, HELD_A);
+    await app.answer(oldSidebar, HELD_A);
+    const [newPanel, newSidebar] = app.asked.splice(0);
+    await app.answer(newSidebar, HELD_A);
+    await app.answer(newPanel, HELD_A);
+    assert.equal(app.summary(), 'Restarting the server…', 'this connection has no completed boot cue');
+    app.ws.emit('update_status_ready');
+    await settle();
+    const [readyPanel, readySidebar] = app.asked.splice(0);
+    await app.answer(readyPanel, HELD_A);
+    await app.answer(readySidebar, HELD_A);
+    assert.equal(app.action(), 'restart');
+    assert.deepEqual([app.asked.length, app.posts('/api/command')], [0, 1]);
+});
+
 for (const [what, settled, stale] of [
     ['the new HEAD read up to date (applied)', current('qa', { current_sha: HEAD_B, current_version: '7.14.0', checked_at: '2026-12-06T12:50:00Z', checked_target_sha: HEAD_B, behind: 0, ahead: 0,
         update_progress: { ...PASSED.update_progress, outcome: 'applied', outcome_at: '2026-12-06T12:48:00Z', current_generation: true } }), true],

@@ -59,7 +59,9 @@ def test_shutdown_task_cleanup_args_never_reports_crash_storm():
 
 def test_managed_update_restart_preserves_pending_queue(monkeypatch, tmp_path):
     import server
+    from tests._workspace_git import restart_checkout
 
+    repo = restart_checkout(tmp_path, monkeypatch)
     worker_calls = []
     state = {"owner_chat_id": 0}
     ctx = SimpleNamespace(
@@ -71,7 +73,7 @@ def test_managed_update_restart_preserves_pending_queue(monkeypatch, tmp_path):
         # The evolution restart-receipt check reads pending_restart_verify.json
         # from ctx.DRIVE_ROOT before any restart proceeds.
         DRIVE_ROOT=tmp_path,
-        REPO_DIR=tmp_path,
+        REPO_DIR=repo,
     )
     monkeypatch.setattr(
         server,
@@ -259,12 +261,14 @@ def test_failed_managed_update_restart_disarms_transaction_token(monkeypatch, tm
     assert delegate_recovery.PLANNED_RESTART_TRANSACTION_ENV not in os.environ
 
 
-def test_ordinary_restart_disarms_orphan_update_intent(monkeypatch):
+def test_ordinary_restart_disarms_orphan_update_intent(monkeypatch, tmp_path):
     import server
     import supervisor.git_ops as git_ops
     import supervisor.update_merge as update_merge
+    from tests._workspace_git import git_repository
 
     calls = []
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda **_kw: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _lock: None)
     monkeypatch.setattr(update_merge, "read_update_tx_strict", lambda: ("absent", {}))
@@ -280,13 +284,16 @@ def test_ordinary_restart_disarms_orphan_update_intent(monkeypatch):
     assert calls == ["clear", "restart"]
 
 
-def test_restart_deferred_while_assisted_merge_is_being_resolved(monkeypatch):
+def test_restart_deferred_while_assisted_merge_is_being_resolved(monkeypatch, tmp_path):
     """Regression pin for the restart guard: while an assisted managed-update merge is
     mid-resolution (any assisted phase), _safe_restart_serialized must DEFER the restart
     instead of running the checkout/reset that would wipe the resolver's worktree."""
     import server
+    import supervisor.git_ops as git_ops
     import supervisor.update_merge as update_merge
+    from tests._workspace_git import git_repository
 
+    monkeypatch.setattr(git_ops, "REPO_DIR", git_repository(tmp_path / "repo"))
     monkeypatch.setattr(update_merge, "acquire_update_lock", lambda **_kw: object())
     monkeypatch.setattr(update_merge, "release_update_lock", lambda _lock: None)
     for phase in ("materializing_assisted", "assisted_resolution", "committing_assisted"):
@@ -304,7 +311,7 @@ def test_restart_deferred_while_assisted_merge_is_being_resolved(monkeypatch):
         )
 
         assert ok is False, phase
-        assert "deferred" in message.lower()
+        assert message.startswith("Managed update merge is still being resolved; restart was deferred."), phase
 
 
 def test_supervisor_startup_restores_queue_before_worker_reset():
@@ -339,14 +346,19 @@ def test_update_finalizer_waits_for_real_supervisor_outcome(monkeypatch):
 
 
 @pytest.mark.parametrize("pending_colab", [False, True])
-def test_boot_update_check_notifies_the_live_ui(monkeypatch, pending_colab):
+def test_boot_update_check_notifies_the_live_ui(monkeypatch, tmp_path, pending_colab):
     from contextlib import nullcontext
 
     import server
     from ouroboros.gateway import update_progress
     from supervisor import git_ops, git_ops_updates
+    from tests._workspace_git import git_repository
 
     events = []
+    repo = git_repository(tmp_path / "repo")
+    monkeypatch.setattr(server, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(server, "_COLAB_BOOT_SOURCE", (repo, "a" * 40) if pending_colab else (None, ""))
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
     monkeypatch.setattr(server, "_supervisor_stop", threading.Event())
     monkeypatch.setattr(server, "_restart_requested", threading.Event())
@@ -365,6 +377,46 @@ def test_boot_update_check_notifies_the_live_ui(monkeypatch, pending_colab):
     monkeypatch.setattr(server, "broadcast_ws_sync", lambda event: events.append(event))
     server._boot_managed_update_tasks()
     assert events == [("check", not pending_colab), {"type": "update_status_ready", "available": True, "check_ok": None}]
+
+
+@pytest.mark.parametrize("reason", ["unknown_assisted_state", "git_checkout_unverified", "no pending update"])
+def test_boot_without_git_proof_releases_updates_but_not_the_recovery_point(tmp_path, monkeypatch, reason):
+    import server
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops, git_ops_updates, update_merge
+    from tests._workspace_git import git_repository
+
+    repo = git_repository(tmp_path / "repo")
+    monkeypatch.setattr(server, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops, "REPO_DIR", repo)
+    monkeypatch.setattr(git_ops_updates, "_boot_checkout_hold", (None, ""))
+    monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: True)
+    monkeypatch.setattr(server, "_bootstrap_ok", True)
+    monkeypatch.setattr(server.body_adoption, "settle_on_boot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(git_ops_updates, "colab_checkout_kind", lambda *_a: "")
+    monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot",
+                        lambda **_kw: {"finalized": False, "reason": reason, "msg": "Git proof unavailable"})
+    monkeypatch.setattr(update_progress, "notify_changed", lambda: None)
+    events = []
+    monkeypatch.setattr(server, "broadcast_ws_sync", events.append)
+    monkeypatch.setattr(git_ops, "advance_recovery_point", lambda _ready: pytest.fail("cannot advance recovery point"))
+    with monkeypatch.context() as boot:
+        boot.setattr(git_ops, "compute_managed_update_status", lambda **_kw: pytest.fail("no boot feed or cache read"))
+        with_proof = reason == "no pending update"
+
+        def observe(_repo):
+            assert with_proof, "a hold already observed by the finalizer must not be re-checked here"
+            return "Git proof unavailable"
+
+        boot.setattr(git_ops_updates, "boot_checkout_refusal", observe)
+        server._boot_managed_update_tasks()
+    assert events == [{"type": "update_status_ready", "available": False,
+                       "check_ok": None if reason == "unknown_assisted_state" else False}]
+    if reason != "unknown_assisted_state":
+        monkeypatch.setattr(git_ops, "git_capture", lambda *_a: pytest.fail("passive status should use the observed hold"))
+        passive = git_ops.compute_managed_update_status()
+        assert passive["warnings"] == ["git_checkout_unverified:Git proof unavailable"]
+        assert passive["check_ok"] is False and not passive["current_sha"] and not passive.get("checked_at")
 
 
 def test_successful_boot_rollback_requests_restart_and_preserves_queue(monkeypatch):

@@ -1,4 +1,9 @@
-"""Terminal links and covered rooms of authored pages; they never invent page coverage."""
+"""Terminal links and covered rooms of authored pages and tellings; they never invent coverage.
+
+A work that closes with a page or a telling and then finishes writes its final reply and the host's summary after
+that record. Those rows are linked below it (``terminal_links``, ``linked_rows``), never taken into what it seals:
+for a page in its room, for a telling in its home room and in every room it took rows in, each from the room's last
+position its writer recorded there (``metadata.terminal_after_pos``)."""
 from __future__ import annotations
 
 from ouroboros import chat_chain, memory_inventory
@@ -11,12 +16,22 @@ def _terminal_writer(record):
     task_id = str(author.get("task_id") or "")
     own_writer = author.get("kind") == "mind" or (author.get("kind") == "helper" and
         author.get("focus", {}).get("role") in DELEGATED_FOCUS_ROLES)
-    return task_id if record.get("kind") == "page" and own_writer else ""
+    return task_id if record.get("kind") in ("page", "telling") and own_writer else ""
 
 
 def _terminal_after(record):
     return int(record.get("metadata", {}).get("terminal_after_pos",
         (record.get("covers", {}).get("stream_span") or [0, 0])[-1]))
+
+
+def _terminal_rooms(record):
+    """``{room: the stream position after which its writer's terminal rows are later}``: a page's own room; a
+    telling's home room and each room it took rows in, as its write recorded them. A telling that recorded none
+    links nothing (its writer's rows stay open and in view)."""
+    if record.get("kind") != "telling":
+        return {str(record["room_id"]): _terminal_after(record)}
+    recorded = (record.get("metadata") or {}).get("terminal_after_pos")
+    return {str(room): int(pos) for room, pos in recorded.items()} if isinstance(recorded, dict) else {}
 
 
 # The stored facts a linked row's finality is read from (``dialogue_provenance.recorded_finality``).
@@ -32,13 +47,13 @@ def capture_terminal_rows(root, records):
 
 
 def terminal_starts(records):
-    """``{(room, writer task): the stream position after which its terminal rows are later}`` of the pages."""
+    """``{(room, writer task): the stream position after which its terminal rows are later}`` of the pages and
+    tellings (``_terminal_rooms``)."""
     starts = {}
     for record in records:
         task_id = _terminal_writer(record)
-        if task_id:
-            key = (str(record["room_id"]), task_id)
-            starts[key] = min(starts.get(key, _terminal_after(record)), _terminal_after(record))
+        for room, after in (_terminal_rooms(record) if task_id else {}).items():
+            starts[room, task_id] = min(starts.get((room, task_id), after), after)
     return starts
 
 
@@ -64,11 +79,11 @@ def writer_terminal_rows(root, starts):
 
 
 def linked_rows(root, store, by_room, projects=()):
-    """The ``row_sha256`` of every writer's later terminal row its page links below it (``terminal_links``), and of
+    """The ``row_sha256`` of every writer's later terminal row its page or telling links below it (``terminal_links``), and of
     each closure's own notice among the open rows ``by_room`` (``closure_notices``, over the registry's ``projects``
     the capture holds): that page's or closed record's, never read as an open row of my other conversations
     (``memory_view_conversations``) or a debt."""
-    pages = store.room_records(None, kinds=("page",))
+    pages = store.room_records(None, kinds=("page", "telling"))
     grouped = capture_terminal_rows(root, pages)
     return {address["row_sha256"] for rows in grouped.values() for address, _facts, _pos in rows} | closure_notices(
         pages, by_room, projects)
@@ -140,14 +155,19 @@ def covered_rooms(root, record):
 
 
 def terminal_links(root, record, cache=None):
-    """This page writer's later typed terminal rows as one separately attributed line: each row's kind,
-    status and recorded finality (its authority stays in the row), and one reader over their span."""
+    """This page's or telling's writer's later typed terminal rows as one separately attributed line a room
+    (``_terminal_rooms``): each row's kind, status and recorded finality (its authority stays in the row), and one
+    reader over their span."""
     task_id = _terminal_writer(record)
     if not task_id:
         return []
-    end = _terminal_after(record)
     cache = capture_terminal_rows(root, (record,)) if cache is None else cache
-    rows = [(address, row) for address, row, pos in cache.get((str(record["room_id"]), task_id), ()) if pos > end]
+    what = "what the telling stands over" if record.get("kind") == "telling" else "page coverage"
+    return [line for room, end in _terminal_rooms(record).items() for line in _terminal_line(
+        task_id, room, [(address, row) for address, row, pos in cache.get((room, task_id), ()) if pos > end], what)]
+
+
+def _terminal_line(task_id, room, rows, what):
     if not rows:
         return []
     items = []
@@ -158,5 +178,5 @@ def terminal_links(root, record, cache=None):
         status = row.get("status") or row.get("task_terminal_status") or "status not recorded"
         items.append(f"{speaker} ({status}{', ' + finality if finality else ''})")
     first, last = (chat_chain.format_address(rows[index][0]) for index in (0, -1))
-    return [f"- Later terminal rows of task {task_id} (host-linked, not page coverage): {'; '.join(items)}; "
-            f"memory_read(room_id='{record['room_id']}', rows=true, from='{first}', to='{last}')"]
+    return [f"- Later terminal rows of task {task_id} (host-linked, not {what}): {'; '.join(items)}; "
+            f"memory_read(room_id='{room}', rows=true, from='{first}', to='{last}')"]

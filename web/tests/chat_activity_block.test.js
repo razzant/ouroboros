@@ -389,6 +389,27 @@ test('a wait with zero tools opens a block with the controls and leaves with the
     } finally { f.close(); }
 });
 
+for (const delivery of ['live', 'history']) {
+    test(`a ${delivery} wait card replaces Main's preceding System editor without a second state application`, async () => {
+        const frame = wait({ requires_owner_action: true, ts: TS });
+        const f = fixture(delivery === 'history' ? [frame] : []);
+        try {
+            const attention = { ...direct()[0], task_id: TASK, attention_reason: 'model_access',
+                model_waits: { 'wait-main': { ...frame, role: 'main' } } };
+            f.instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities: [],
+                main_attention: [attention], main_attention_complete: true });
+            const copy = f.messages.children.find(node => node.dataset?.ownerAction === TASK);
+            assert.ok(copy?.querySelector('[data-wait-id="wait-main"]'));
+            assert.equal(f.card(), null);
+            if (delivery === 'live') f.emit('chat', frame);
+            else await f.instance.refreshHistory({ revision: 1 });
+            assert.equal(copy.isConnected, false);
+            const own = f.card()?.querySelector('[data-wait-id="wait-main"]');
+            assert.ok(own?.isConnected && !own.hidden && !own.inert);
+        } finally { f.close(); }
+    });
+}
+
 test('a tool frame mints the task card before any census lists the turn: a tool row is content', () => {
     const f = fixture();
     try {

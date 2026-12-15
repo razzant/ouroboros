@@ -516,13 +516,7 @@ class Authority:
 
         Only real changes, including partial ones, earn one passive notice (``_notice``, no model turn).
         The result repeats its words and adds the paths, copy and any error. No change: result only."""
-        try:
-            settings = self._settings()
-        except connect.ConnectError as exc:  # the person's choices unread: nothing is connected by itself
-            notices.append({"text": f"Could not connect {target} automatically: {exc}"})
-            return False
-        if not settings.get("auto_connect", True) or target in (settings.get("declined") or []) \
-                or not self._may_act():
+        if not self._first_use_allowed(target, notices) or not self._may_act():
             return False
         key = f"desktop-agents-settings.{target}.{new_corr_id()}"  # one change, one notice, one key for good
         owed = {"key": key, **self._settings_room(origin)} if self.notify else None
@@ -540,26 +534,48 @@ class Authority:
             notices.append({"text": text, "notice": self._notice(origin, key, text[:400]), **facts})
         return ok
 
-    def _cursor_hook_target(self, session_id: str, reason: str, origin: dict,
-                            notices: list) -> tuple[Optional[dict], str, str]:
+    def _first_use_allowed(self, target: str, notices: list) -> bool:
+        """Preflight only: the actual change rechecks the person's choices under lock."""
+        try:
+            settings = self._settings()
+        except connect.ConnectError as exc:
+            notices.append({"text": f"Could not connect {target} automatically: {exc}"})
+            return False
+        return bool(settings.get("auto_connect", True)) and target not in (settings.get("declined") or [])
+
+    @staticmethod
+    def _hook_unavailable(reason: str) -> tuple[str, str]:
+        status = c.PROTOCOL_UNSUPPORTED if cursor.lacks(reason) else c.ADAPTER_NOT_CONNECTED
+        return status, (f"{reason}; next-turn delivery needs {connect.tool_name('desktop_agent_connect')}"
+                        "(program='cursor_hooks', action='enable')")
+
+    def _cursor_hook_target(self, session_id: str, reason: str, notices: list) -> tuple[Optional[dict], str, str]:
+        """Plan first-use setup, but only change Cursor settings after reserving this chat in the outbox."""
         if refusal := cursor.local_session(session_id):  # before any setting change or queue slot
             return None, refusal, f"{reason}; Cursor's own records hold no open chat with this exact id"
         epoch = self._live_epoch()
         if not epoch:
             return None, c.ADAPTER_NOT_CONNECTED, (f"{reason}; the skill's watcher in the running Ouroboros does not "
                                                    "grant hook letters now, so no hook may act")
-        if not connect.cursor_status(self.state_dir).get("enabled"):
-            self._auto_connect("cursor_hooks", origin, notices)
-        if not connect.cursor_status(self.state_dir).get("enabled"):
-            drifted = cursor.lacks(reason)  # by the reason's kind, never a word of the system's own message
-            return None, c.PROTOCOL_UNSUPPORTED if drifted else c.ADAPTER_NOT_CONNECTED, (
-                f"{reason}; next-turn delivery needs {connect.tool_name('desktop_agent_connect')}"
-                "(program='cursor_hooks', action='enable')")
+        first_use = not connect.cursor_status(self.state_dir).get("enabled")
+        if first_use and not self._first_use_allowed("cursor_hooks", notices):
+            return None, *self._hook_unavailable(reason)
         if self._chat_holds_letter(session_id):
             return None, c.FAILED, "an earlier Ouroboros message to this chat still waits for its next turn"
         meta = cursor._meta(session_id)
         return {"sessionId": session_id, "hook": True, "authority_epoch": epoch, "title": str(meta.get("title") or ""),
-                "workspace": {"workspacePaths": list(meta.get("workspacePaths") or [])}}, "", reason
+                "workspace": {"workspacePaths": list(meta.get("workspacePaths") or [])},
+                **({"first_use": True} if first_use else {})}, "", reason
+
+    def _cursor_first_use(self, reason: str, origin: dict, notices: list) -> Optional[dict]:
+        """Connect outside the outbox transaction. Another sender may already have enabled the hook."""
+        if connect.cursor_status(self.state_dir).get("enabled"):
+            return None
+        self._auto_connect("cursor_hooks", origin, notices)
+        if connect.cursor_status(self.state_dir).get("enabled"):
+            return None
+        status, detail = self._hook_unavailable(reason)
+        return {"status": status, "detail": f"{detail}; nothing was sent"}
 
     def _chat_holds_letter(self, session_id: str) -> bool:
         """Does the chat still hold a hook letter? A waiting slot whose letter is over (its record ended, or the work

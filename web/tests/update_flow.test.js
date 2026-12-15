@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import { apiClient, updateStrategyForPlan } from '../modules/api_client.js';
-import { bindUpdateRefreshEvents, updateAttemptView, updatePillDetail, updatePillText, verifiedUpdatePlan } from '../modules/update_status.js';
+import { bindUpdateRefreshEvents, heldStatusOutranks, updateAttemptView, updatePillDetail, updatePillText, updateReadTicket, verifiedUpdatePlan } from '../modules/update_status.js';
 import {
     applyFailureText,
     initUpdates,
@@ -236,7 +236,7 @@ test('restart refresh waits for a real reconnect before honoring boot status', (
     const binding = bindUpdateRefreshEvents({
         ws,
         getPhase: () => phase,
-        reconcileRestart: (options) => { restartReads.push(options); },
+        reconcileRestart: () => { restartReads.push(binding.restartEvidence(updateReadTicket())); },
         loadStatus: () => { ordinaryReads += 1; },
     });
 
@@ -278,7 +278,7 @@ test('a reconnect reads a deferred boot from status even when its cue was missed
     const ws = new FakeWS();
     const restartReads = [];
     const binding = bindUpdateRefreshEvents({
-        ws, getPhase: () => 'restarting', reconcileRestart: (options) => { restartReads.push(options); }, loadStatus: () => {},
+        ws, getPhase: () => 'restarting', reconcileRestart: () => { restartReads.push(binding.restartEvidence(updateReadTicket())); }, loadStatus: () => {},
     });
     binding.beginRestarting();
     ws.emit('update_progress_changed');  // the cue, sent while this browser was still disconnected
@@ -304,7 +304,7 @@ test('a post-reconnect restart read that proved nothing is read again, status on
     const reads = [];
     const binding = bindUpdateRefreshEvents({
         ws, getPhase: () => phase,
-        reconcileRestart: async (options) => { reads.push(options); return unread; },
+        reconcileRestart: async () => { reads.push(binding.restartEvidence(updateReadTicket())); return unread; },
         loadStatus: () => { throw new Error('an ordinary read or command during restarting'); },
     });
     const tick = async (ms) => { t.mock.timers.tick(ms); await settle(); };
@@ -356,20 +356,21 @@ function restartPanel(t) {
         assert.ok(from >= 0 && to > from, start);
         return src.slice(from, to);
     };
-    const body = section('    async function reconcileRestartStatus(', '    let statusRefreshPromise');
+    const body = section('    function restartObservation', '    let statusRefreshPromise');
     const waiting = [];
     const commands = [];
     const apiClient = new Proxy({}, { get: (target, name) => (name === 'updateStatus'
         ? () => new Promise((resolve, reject) => waiting.push({ resolve, reject }))
         : (...args) => commands.push([name, args])) });
     const ws = new FakeWS();
-    const panel = Function('apiClient', 'ws', 'statusReadFailed', 'restartStatusCanSettle', `'use strict'; let phase = 'restarting', latestStatus = null,
+    const panel = Function('apiClient', 'readEvidence', 'statusReadFailed', 'restartStatusCanSettle', 'updateReadTicket', `'use strict'; let phase = 'restarting', latestStatus = null,
         unrefreshedReceipt = null, restartNeeded = true, restartReconcileInFlight = false,
-        restartReconcileQueued = false, restartReconcileAfterBootNotice = false;
+        restartReconcileQueued = false;
+        const restartRefresh = { restartEvidence: readEvidence };
         const render = () => {}; const setPhase = (next) => { phase = next; }; const keepUnreadLetter = (data) => data; const tookRead = () => {};
-        let latestTicket = 0; const updateReadTicket = () => 0;
+        let latestTicket = 0;
         ${body}
-        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, ws, statusReadFailed, restartStatusCanSettle);
+        return { reconcileRestartStatus, phase: () => phase };`)(apiClient, (ticket) => binding.restartEvidence(ticket), statusReadFailed, restartStatusCanSettle, updateReadTicket);
     const binding = bindUpdateRefreshEvents({ ws, getPhase: panel.phase, reconcileRestart: panel.reconcileRestartStatus,
         loadStatus: () => { throw new Error('an ordinary read during restarting'); } });
     binding.beginRestarting();
@@ -383,6 +384,7 @@ const ANSWERS = {
     error: (read) => read.resolve({ ...BOOT, boot_deferred: true, warnings: ['status_error:test'] }),
     pending: (read) => read.resolve(BOOT),
     deferred: (read) => read.resolve({ ...BOOT, boot_deferred: true }),
+    refusal: (read) => read.resolve({ ...BOOT, available: false, check_ok: false, warnings: ['git_checkout_unverified:test'] }),
 };
 const EVENTS = { open: 'open', close: 'close', ready: 'update_status_ready', progress: 'update_progress_changed' };
 // Played step by step: a socket event, the answer to the oldest waiting read, the reread's pause (wait), then the
@@ -392,6 +394,7 @@ const ORDERS = {
     'a failed read is read again until status answers; an answered boot phase waits for the next cue':
         'open fail R wait error R wait pending R wait none progress deferred S',
     'a reread alone reads the deferred boot whose cue was missed': 'open fail wait deferred S',
+    'a reread can instead settle a checkout refusal without a ready cue': 'open fail wait refusal S wait none',
     'one socket keeps its ready for a later cue\'s read': 'open pending ready fail progress pending S',
     'and for its reread': 'open pending ready fail wait pending S',
     'a reopened socket does not inherit it; its own ready counts':
@@ -452,6 +455,22 @@ test('restart reconciliation waits only for boot-owned transaction phases', () =
     assert.equal(restartStatusCanSettle({
         update_tx: { active: true, phase: 'rolling_back' },
     }), true);
+});
+
+test('a verified Git hold replaces Restarting without claiming a new checkout or recovery action', () => {
+    const detail = 'git_checkout_unverified:synthetic failure at local .git';
+    const data = { managed: true, check_ok: false, warnings: [detail],
+        update_tx: { active: true, phase: 'assisted_resolution', assisted_recovery_held: true } };
+    const previous = { ...data, warnings: [], check_ok: true, checked_at: '2026-12-13T20:00:00Z' };
+    assert.equal(heldStatusOutranks(previous, 3, data, 4), false, 'older green check cannot hide the hold');
+    assert.equal(heldStatusOutranks(previous, 5, data, 4), true, 'older response cannot override a newer read');
+    assert.equal(restartStatusCanSettle(data), true);
+    const verdict = updateVerdict(data, 'restarting');
+    assert.equal(verdict.headline, 'Updates are waiting for Git.');
+    assert.match(verdict.hint, /restart the server process/);
+    assert.deepEqual(verdict.action, { id: 'check', label: 'Check again' });
+    assert.deepEqual(verdict.codes, [detail]);
+    assert.deepEqual(verdict.warnings, []);
 });
 
 test('all successful restart paths share one lifecycle entry', () => {

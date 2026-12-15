@@ -268,10 +268,10 @@ def _install_ledger_read_counters(monkeypatch):
             counters["full_reads"].append(str(txn.root))
         return real_attempts(txn, where, params)
 
-    def counted_attempt_rows(txn, where="1", params=()):
+    def counted_attempt_rows(txn, where="1", params=(), **kwargs):
         if str(where).strip() == "1":  # the same scan, captured in one step
             counters["full_reads"].append(str(txn.root))
-        return real_attempt_rows(txn, where, params)
+        return real_attempt_rows(txn, where, params, **kwargs)
 
     def counted_projection(*args, **kwargs):
         counters["projections"].append(kwargs)

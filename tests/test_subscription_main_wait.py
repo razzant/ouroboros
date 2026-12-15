@@ -171,7 +171,7 @@ def test_main_authored_checkpoint_after_a_real_projected_image_wait(main_call, m
     from ouroboros import vision_routing
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.tools.registry import ToolRegistry
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
 
     ctx, gateway, controller, events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", "max")
@@ -446,7 +446,7 @@ def test_native_repair_without_main_callback_refuses_stale_physical_fit(setup):
 def test_reading_child_finishes_at_round_limit_without_redialing_an_unprepared_send(main_call, monkeypatch, tmp_path, dispatch):
     """Wrap-up binds a physical fit, outside the ordinary round's reprepare scope."""
     from ouroboros.tools.registry import ToolRegistry
-    from tests.test_main_authored_context import call
+    from tests._main_loop import call
 
     ctx, gateway, controller, events, _, _ = main_call
     monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")

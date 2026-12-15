@@ -129,7 +129,7 @@ def _head_identity(repo) -> str:
 
 def _top(repo) -> Tuple[pathlib.Path, str]:
     """Where status rows, index entries and ``--index-info`` all name a path alike: the working tree's top, joined
-    as ``git_vcs_ops`` acts on status rows (``--show-cdup`` under REPO, resolved in REPO's domain, never here), and
+    lexically under REPO using ``--show-cdup`` from REPO's execution domain (no host resolution), and
     REPO's prefix there, which turns a name relative to REPO into the top's."""
     from ouroboros.git_observation import host_git_env
 
@@ -336,9 +336,9 @@ COMMIT_REVIEW_CALL_FIELDS = (
     "_current_review_tool_name", "_current_review_retry_key", "_current_review_record_id", "_review_reconcile_only",
     "_review_resume_pending", "_pending_review_attempt", "_review_open_peers", "_review_cyber_pending", "_review_moved_peer",
     "_review_frozen_rows", "_last_review_slot_executions", "_review_custody_lost", "_current_review_attempt_number",
-    "_collect_commit_source", "_review_collected_peer", "_review_continuation_seats", "_author_commit_source", "_author_commit_scope",
-    "_author_commit_source_root", "_author_commit_decision", "_author_commit_record", "_commit_review_status",
-    "_commit_preflight", "_commit_panel_buys_wave", "_commit_review_panel", "_preflight_execution", "_review_since",
+    "_collect_commit_source", "_collect_commit_observed_fingerprint", "_review_collected_peer", "_review_continuation_seats",
+    "_author_commit_source", "_author_commit_scope", "_author_commit_source_root", "_author_commit_decision", "_author_commit_record",
+    "_commit_review_status", "_commit_preflight", "_commit_panel_buys_wave", "_commit_review_panel", "_preflight_execution", "_review_since",
     "_commit_attribution", "_tests_gate_outcome", "_commit_review_frames", "_review_dispute_input", "_review_detached_operations",
     "_staged_selection", "_staging_left", "_stage_working_files", "_index_drift", "_index_outside", "_index_forced", "_unstaged_edits_held",
 )

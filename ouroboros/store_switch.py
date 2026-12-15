@@ -861,6 +861,10 @@ def resume_pending_switch(root: Any, *, repo_dir: Any, owner: Optional[Owner] = 
 
         if refusal := body_replacement_refusal():  # recorded before this deployment was managed: it waits, untouched
             return {"status": "managed_by_deployment", "message": refusal}
+        from supervisor.git_ops_updates import boot_checkout_refusal
+
+        if owner is None and (refusal := boot_checkout_refusal(pathlib.Path(repo_dir))):
+            return {"status": "git_checkout_unverified", "message": refusal}
         return run_switch_seam(root, repo_dir=repo_dir, owner=owner, blockers=blockers,
                                restore_handles=restore_handles or evidence_packs.restore_checkpoint_handles)
     receipt = read_json_dict(root / RECEIPT_REL) or {}
@@ -1090,8 +1094,16 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
     reset = hand_off_runtime_reset(root, reset_blockers)
     if reset and not intent:
         return {"status": reset}
+    from supervisor.git_ops_updates import boot_checkout_refusal
+    from ouroboros.tools.shell_process import exit_finalization
+
+    with exit_finalization():
+        git_refusal = boot_checkout_refusal(pathlib.Path(repo_dir)) if repo_dir else "No checkout was supplied"
+    if intent and git_refusal:
+        log.warning("Deferred store switch kept at restart: %s", git_refusal)
+        return {"status": "git_checkout_unverified", "message": git_refusal}
     if intent is None:
-        head = rev_parse(repo_dir, "HEAD")
+        head = "" if git_refusal else rev_parse(repo_dir, "HEAD")
         needs = switch_needs(repo_dir, head) if head else {}
         if not any(needs.get(name) for name in _DEFERRING):
             # an unreadable HEAD still gets the working tree's own reader check
@@ -1104,8 +1116,6 @@ def switch_at_restart(root: Any, repo_dir: Any, cleanup: Any, *, restart_drained
         owner = lambda intent: (True, "the checkout already is the target")  # noqa: E731
     wait_ready(root)  # a boot-smoke rollback can arrive while this process still imports: the export reads a published store
     try:
-        from ouroboros.tools.shell_process import exit_finalization
-
         with exit_finalization():
             outcome = run_switch_seam(root, repo_dir=repo_dir, owner=owner, blockers=blockers,
                                       restore_handles=evidence_packs.restore_checkpoint_handles)

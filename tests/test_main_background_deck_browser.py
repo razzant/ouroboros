@@ -497,8 +497,74 @@ def _seed_second_stack(root: Path) -> None:
         }, feed=True)
 
 
+_FIRST_PAINT = """async (feed, prior, closing, sample, rate = 1) => {
+    // The first frame belongs to the deck, including its clock start. Inspect before holding anything.
+    // A slow runner can paint the next frame after the entire flight (#4656). Let that first paint
+    // finish at the starting pose. Only the browser may produce an intermediate position.
+    const frame = () => new Promise(requestAnimationFrame);
+    const first = await frame();
+    sample?.(first);
+    const sheet = getComputedStyle(document.documentElement);
+    const duration = parseFloat(sheet.getPropertyValue(closing ? '--motion-close' : '--motion-open'));
+    const compact = text => text.replaceAll(' ', '').trim();
+    const ease = compact(sheet.getPropertyValue('--ease-sheet'));
+    // A reversed fold can still have ledges settling on the previous clock. Measure the rows and pictures.
+    const group = document.getAnimations().filter(a => !prior.has(a) && a.constructor.name === 'Animation'
+        && (a.effect.target.parentElement === feed || a.effect.target.parentElement?.classList.contains('chat-deck-pictures')));
+    if (!group.length) throw Error('no native deck flight');
+    let finished = 0;
+    for (const a of group) {
+        const timing = a.effect.getTiming();
+        if (a.playState !== 'running' || a.startTime === null || Math.abs(a.startTime - first) > 1
+            || Math.abs(a.currentTime) > 1 || a.playbackRate !== 1 || timing.duration !== duration || compact(timing.easing) !== ease)
+            throw Error('wrong deck clock ' + JSON.stringify([first, a.startTime, a.playState, timing, duration, ease]));
+    }
+    for (const a of group) {
+        a.finished.then(() => { finished++; }, () => {});
+        a.pause();
+        a.currentTime = 0;
+    }
+    const paused = performance.now();
+    await frame();
+    const heldMs = performance.now() - paused;
+    const lost = group.some(a => a.playState !== 'paused');
+    for (const a of group) {
+        if (a.playState !== 'paused') continue;
+        if (rate !== 1) a.playbackRate = rate;
+        a.play();
+    }
+    if (lost) throw Error('the glide ended before the first paint');
+    return () => {
+        if (finished !== group.length) throw Error('the stack did not finish: ' + finished + '/' + group.length);
+        if (group.some(a => a.playbackRate !== rate)) throw Error('the deck changed speed mid-flight');
+        return { heldMs, rate };
+    };
+}"""
+
+
+def _press_to_open(page, selector, touch):
+    """For a real press, the deck's write schedules its clock before this observer schedules the first-paint check."""
+    # Geometry on real presses: a 25px trip on the sheet curve can already be within 2px of its
+    # target at the second paint. After checking the real clock, sample the same native flight at
+    # quarter speed. _TRACK still runs at the published speed. No intermediate position is set.
+    page.evaluate("""rate => {
+        const feed = document.querySelector('#chat-messages'), prior = new Set(document.getAnimations());
+        window.__flight = null;
+        const change = new MutationObserver(() => {
+            change.disconnect();
+            window.__flight = (""" + _FIRST_PAINT + """)(feed, prior, false, null, rate).catch(error => () => { throw error; });
+        });
+        change.observe(feed, { subtree: true, attributeFilter: ['data-deck'] });
+    }""", 0.25)
+    _press(page, selector, touch)
+
+
+_CHECK_FLIGHT = """async () => {
+    if (!window.__flight) throw Error('the press changed no deck');
+    return (await window.__flight)();
+}"""
 # Screen positions on both sides of a gesture, and painted-frame samples until the feed holds still.
-_TRACK = """async ({ names, act, delayFirstFrame }) => {
+_TRACK = """async ({ names, act, delayFirstFrame, closing }) => {
     const feed = document.querySelector('#chat-messages');
     const tops = () => names.map((name) => {
         const el = feed.querySelector(`[data-track="${name}"]`);
@@ -515,6 +581,7 @@ _TRACK = """async ({ names, act, delayFirstFrame }) => {
     const frames = [];
     let stop = false;
     const loop = (t) => { if (stop) return; frames.push({ t, tops: tops() }); requestAnimationFrame(loop); };
+    const prior = new Set(document.getAnimations());
     const action = window[act]();
     if (delayFirstFrame) {
         // Miss one render opportunity with the old clock already armed. In WebKit the start pose must still
@@ -523,13 +590,15 @@ _TRACK = """async ({ names, act, delayFirstFrame }) => {
         const end = performance.now() + a.effect.getComputedTiming().duration / 2;
         while (performance.now() < end) { /* one simulated cold frame */ }
     }
+    const start = performance.now();
+    const check = await (""" + _FIRST_PAINT + """)(feed, prior, closing, t => frames.push({ t, tops: tops() }));
     requestAnimationFrame(loop);
     await action;
     const moving = () => Boolean(feed.parentElement.querySelector(':scope > .chat-deck-pictures'))
         || document.getAnimations().some((a) => ['paused', 'running'].includes(a.playState) && a.effect?.target?.parentElement === feed);
-    const start = performance.now();
     while (moving() && performance.now() - start < 3000) await new Promise((done) => requestAnimationFrame(done));
     if (moving()) throw Error('the stack did not settle');
+    check();
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     stop = true;
     return { before, frames, after: tops(), presses, delayFirstFrame };
@@ -574,6 +643,13 @@ _CARRY = """() => {
         watch.clicked = performance.now();
         watch.atClick = held.map((n) => (n.isConnected ? box(n) : null));
         watch.layer = pictures().map((n) => n.dataset.track || '');
+        // The layer goes at completion. The last frame sampled before that can still be far from the front.
+        // Read each actual picture at its native finish, before the group's cleanup removes it.
+        watch.landed = held.map(() => null);
+        held.forEach((n, i) => {
+            const flight = n.getAnimations().find(a => a.constructor.name === 'Animation');
+            flight?.finished.then(() => { if (n.isConnected) watch.landed[i] = box(n).top; }, () => {});
+        });
     }, { once: true });
     const loop = () => {
         if (watch.stop) return;
@@ -643,6 +719,32 @@ def _press(page, selector: str, touch: bool, words: str = "") -> None:
         page.touchscreen.tap(x, y)
     else:
         page.mouse.click(x, y)
+
+
+def _press_and_hold(page, selector, touch, share):
+    """Hold the requested pose on the deck's first frame. Waiting until the driver returns can miss the entire fold."""
+    page.evaluate("""share => {
+        const feed = document.querySelector('#chat-messages');
+        window.__held = 0;
+        const change = new MutationObserver(() => {
+            change.disconnect();
+            // The deck scheduled its clock start in the same write that changed data-deck.
+            requestAnimationFrame(() => {
+                for (const a of document.getAnimations()) {
+                    const el = a.effect?.target;
+                    if (a.constructor.name !== 'Animation' || !(feed.contains(el) || el?.closest?.('.chat-deck-pictures'))) continue;
+                    if (a.playState !== 'running' || a.startTime === null) continue;
+                    const { delay, duration } = a.effect.getComputedTiming();
+                    a.pause(); a.currentTime = delay + duration * share;
+                    window.__held++;
+                }
+            });
+        });
+        change.observe(feed, { subtree: true, attributeFilter: ['data-deck'] });
+    }""", share)
+    _press(page, selector, touch)
+    page.evaluate(_FRAMES)
+    assert page.evaluate("() => window.__held") > 0
 
 
 def _deck(page, selector: str) -> str | None:
@@ -785,11 +887,11 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             followed = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__openB"})
             _glides(followed, 1, "reply beside the stack, opening while following")
             _glides(followed, 0, "front of the stack, opening while following", moves=False)
-            folded = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__foldB"})
+            folded = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__foldB", "closing": True})
             _glides(folded, 1, "reply beside the stack, folding while following")
             _glides(folded, 0, "front of the stack, folding while following", moves=False)
             # Quick reversal: the head pressed while the group still opens; every row sets out from where it is drawn.
-            reversed_ = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__reverseB"})
+            reversed_ = page.evaluate(_TRACK, {"names": ["front-b", "above-b"], "act": "__reverseB", "closing": True})
             _glides(reversed_, 1, "reply beside the stack, reversing")
             _glides(reversed_, 0, "front of the stack, reversing", moves=False)
             assert _deck(page, FRONT_B) == "closed" and head.count() == 0
@@ -847,17 +949,15 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
                     }).observe(el, { attributeFilter: ['data-deck'] });
                 }
             }""")
-            _press(page, HEAD, touch)
-            page.evaluate(_FRAMES)
-            assert page.evaluate(_HOLD, 0.2) > 0
-            page.evaluate(_FRAMES)
+            _press_and_hold(page, HEAD, touch, 0.2)
             assert page.evaluate(_CARRY) > 0, "the fold drew its leaving cards as pictures"
-            _press(page, ACT_A, touch)
+            _press_to_open(page, ACT_A, touch)
             page.evaluate(_SETTLED)
+            clock = page.evaluate(_CHECK_FLIGHT)
             carry = page.evaluate("() => { const w = window.__carry; w.stop = true; return w; }")
             flips = page.evaluate("() => window.__flips")
             open_ms = page.evaluate("() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--motion-open'))")
-            (evidence / f"{tag}-carried-pictures.json").write_text(json.dumps(dict(carry, flips=flips, open_ms=open_ms)),
+            (evidence / f"{tag}-carried-pictures.json").write_text(json.dumps(dict(carry, flips=flips, open_ms=open_ms, clock=clock)),
                                                                    encoding="utf-8")
             assert carry["atClick"] and all(carry["atClick"]), ("the pictures were drawn as the opening began", carry)
             for name, held, at_click in zip(carry["names"], carry["held"], carry["atClick"]):
@@ -867,10 +967,13 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             assert abs(carry["frames"][0]["front"] - carry["heldFront"]) <= 1.5, \
                 ("the folding front card set out where it was drawn", carry["heldFront"], carry["frames"][:2])
             for i, name in enumerate(carry["names"]):
-                assert carry["gone"][i] is not None and carry["gone"][i] - carry["clicked"] >= 0.6 * open_ms, \
+                assert carry["gone"][i] is not None, (name, "picture still present")
+                elapsed = (carry["gone"][i] - carry["clicked"] - clock["heldMs"]) * clock["rate"]
+                assert elapsed >= 0.6 * open_ms, \
                     (name, "the picture went before the new gesture's clock ran", carry["gone"][i], carry["clicked"])
                 path = [frame["tops"][i] for frame in carry["frames"] if frame["tops"][i] is not None]
-                start, end, front = carry["atClick"][i]["top"], path[-1], carry["frames"][-1]["front"]
+                start, end, front = carry["atClick"][i]["top"], carry["landed"][i], carry["frames"][-1]["front"]
+                assert path and end is not None, (name, "no native finish in the layer", path, end)
                 lo, hi = sorted((start, end))
                 assert abs(end - front) <= 6 and (hi - lo <= 8 or any(lo + 2 < top < hi - 2 for top in path)), \
                     (name, "the picture travels to its front card", start, end, front, path)
@@ -917,10 +1020,8 @@ def test_main_group_head_outside_press_escape_and_motion(direct_server_with_data
             hits = [hit(ACT_A), hit(b_act)]
             (evidence / f"{tag}-opening-hits.json").write_text(json.dumps(hits), encoding="utf-8")
             assert all(item["hit"] for item in hits), hits
-            _press(page, b_act, touch)
-            page.evaluate(_FRAMES)  # startInFrame has started the opening clock before we hold its intermediate pose.
+            _press_and_hold(page, b_act, touch, 1 / 3)
             assert _deck(page, FRONT_B) == "open", "the first press must open B"
-            assert page.evaluate(_HOLD, 1 / 3) > 0
             a_hit = hit(ACT_A)
             assert a_hit["hit"], a_hit
             page.evaluate("""() => {
@@ -1337,18 +1438,6 @@ _STILL = """async () => {
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     return !moving();
 }"""
-# Every motion of the group held at a third of its curve: a pose in flight, as a quick reader meets it.
-_MID = """() => {
-    const feed = document.querySelector('#chat-messages');
-    let held = 0;
-    for (const a of document.getAnimations()) {
-        const el = a.effect?.target;
-        if (a.constructor.name !== 'Animation' || !(feed.contains(el) || el?.closest?.('.chat-deck-pictures'))) continue;
-        const { delay, duration } = a.effect.getComputedTiming();
-        a.pause(); a.currentTime = delay + duration / 3; held += 1;
-    }
-    return held;
-}"""
 # The row at the middle of the band: what the reader is reading.
 _READ_ROW = """() => {
     const feed = document.querySelector('#chat-messages'), f = feed.getBoundingClientRect(), mid = (f.top + f.bottom) / 2;
@@ -1377,18 +1466,6 @@ _RECORDED = """async () => {
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
     rec.stop = true;
     return { before: rec.before, frames: rec.frames, after: rec.tops(), still: !moving() };
-}"""
-# Every motion of the group held at a share of its curve (a pose in flight).
-_HOLD = """share => {
-    const feed = document.querySelector('#chat-messages');
-    let held = 0;
-    for (const a of document.getAnimations()) {
-        const el = a.effect?.target;
-        if (a.constructor.name !== 'Animation' || !(feed.contains(el) || el?.closest?.('.chat-deck-pictures'))) continue;
-        const { delay, duration } = a.effect.getComputedTiming();
-        a.pause(); a.currentTime = delay + duration * share; held += 1;
-    }
-    return held;
 }"""
 # A real press on a row, as the page meets it before the deck does (window capture): where the row is drawn as the button
 # goes down and comes up, how many of the group's motions run then and are held, each click and whether it reached the
@@ -1551,10 +1628,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
 
             # 4. A row pressed while the group opens (held at a third of its curve) stays where it was drawn.
             into_view("recent_front", 160)
-            _press(page, f'{row("recent_front")} .chat-relay-act', touch)
-            page.evaluate(_FRAMES)
-            assert page.evaluate(_MID) > 0
-            page.evaluate(_FRAMES)
+            _press_and_hold(page, f'{row("recent_front")} .chat-relay-act', touch, 1 / 3)
             page.evaluate("""s => { window.__down = null; addEventListener('pointerdown', (event) => {
                 const row = document.querySelector(s), pose = getComputedStyle(row).transform;
                 window.__down = {top:row.getBoundingClientRect().top,
@@ -1573,6 +1647,11 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
             assert abs(after["top"] - down["top"]) <= 1.5, ("the pressed row stayed where it was drawn", down, after)
 
             if not touch:
+                def watch_moving_press(target):
+                    # The deck holds the start pose until its first frame. Observe native motion before aiming.
+                    page.evaluate(_PRESS_PROBE, target)
+                    page.wait_for_function("() => window.__running() > 0", timeout=4_000)
+
                 # 4b. The same press in real time: the button goes down on the moving row and comes up 100 ms later,
                 #     nothing paused by the test (a long opening keeps the row moving through the press). The deck holds
                 #     its motion while the button is down: the row stays under the pointer, takes one click, and the fold
@@ -1580,7 +1659,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
                 page.evaluate("() => document.documentElement.style.setProperty('--motion-open', '1200ms')")
                 into_view("recent_front", 160)
                 _press(page, f'{row("recent_front")} .chat-relay-act', touch)
-                page.evaluate(_PRESS_PROBE, row("into"))
+                watch_moving_press(row("into"))
                 x, y = _point(page, row("into"), "Back to the recent group")
                 page.mouse.move(x, y)
                 page.mouse.down()
@@ -1606,9 +1685,13 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
                     new MutationObserver(() => window.__more.toggles.push(el.getAttribute('aria-expanded')))
                         .observe(el, { attributeFilter: ['aria-expanded'] });
                     el.addEventListener('click', () => { window.__more.clicks += 1; }); }""", more)
-                assert page.evaluate("() => window.__running()") > 0, "pressed while the group moves"
+                watch_moving_press(more)
                 _press(page, more, touch)
                 still()
+                probe = page.evaluate(_PROBED, more)
+                down, up = probe["down"], probe["up"]
+                assert down and down["hit"] and down["trusted"] and down["moving"] > 0, down
+                assert up and up["held"] > 0, up
                 acted = page.evaluate("() => ({ ...window.__more, paused: window.__paused() })")
                 assert acted == {"toggles": ["true"], "clicks": 1, "paused": 0}, acted
                 page.locator(more).click()
@@ -1622,7 +1705,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
                 for edge in ("drag", "lost", "cancel", "blur", "noclick"):
                     into_view("recent_front", 160)
                     _press(page, f'{row("recent_front")} .chat-relay-act', touch)
-                    page.evaluate(_PRESS_PROBE, row("into"))
+                    watch_moving_press(row("into"))
                     x, y = _point(page, row("into"), "Back to the recent group")
                     page.mouse.move(x, y)
                     page.mouse.down()
@@ -1650,10 +1733,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
             # 5. A quote pressed where it is drawn while the group still opens: the gesture ends at once and the jump
             #    lands on rows at rest.
             into_view("recent_front", 160)
-            _press(page, f'{row("recent_front")} .chat-relay-act', touch)
-            page.evaluate(_FRAMES)
-            assert page.evaluate(_MID) > 0
-            page.evaluate(_FRAMES)
+            _press_and_hold(page, f'{row("recent_front")} .chat-relay-act', touch, 1 / 3)
             _press(page, f'{row("into")} .chat-quote-main', touch)
             landed("recent", "quote-mid-motion")
             assert page.evaluate(_IN_SIGHT, row("recent_front"))["deck"] == "open"
@@ -1682,8 +1762,9 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
             tracked = [row("question"), row("recent_front"), row("into")]
             page.evaluate(_READ_PROBE)
             page.evaluate(_RECORD, tracked)
-            _press(page, f'{row("recent_front")} .chat-relay-act', touch)
+            _press_to_open(page, f'{row("recent_front")} .chat-relay-act', touch)
             opened = page.evaluate(_RECORDED)
+            page.evaluate(_CHECK_FLIGHT)
             reads = page.evaluate("() => { const r = window.__reads; r.restore(); return { rows: r.rows, far: r.far, deck: r.deck }; }")
             flips = page.evaluate("() => window.__flips")
             (evidence / f"{tag}-opener-frames.json").write_text(json.dumps(dict(opened, rows=tracked, flips=flips, reads=reads)),
@@ -1707,10 +1788,7 @@ def test_main_group_keeps_a_jump_and_the_reading_place(direct_server_with_data, 
             # 8. A scroll while the group folds (held at a fifth of its curve): the leaving pictures, one for each tucked
             #    card, all ride with the feed and none goes.
             into_view("recent_front", 420)
-            _press(page, HEAD, touch)
-            page.evaluate(_FRAMES)  # every motion of the fold starts together on the frame after its write
-            assert page.evaluate(_HOLD, 0.2) > 0
-            page.evaluate(_FRAMES)
+            _press_and_hold(page, HEAD, touch, 0.2)
             held = page.evaluate("""() => { window.__pictures = [...document.querySelectorAll('.chat-deck-pictures > *')];
                 return window.__pictures.map((n) => ({ top: n.getBoundingClientRect().top, address: n.dataset.rowAddress || '' })); }""")
             addresses = [picture["address"] for picture in held]

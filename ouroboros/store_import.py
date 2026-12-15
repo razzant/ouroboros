@@ -854,7 +854,7 @@ def export_facts(root: Any) -> Dict[str, Any]:
                        if path.stem not in task_ids and not (baseline.get(path.stem) or {}).get("refused"))
         manifest = {"status": "writing", "started_at": utc_now_iso(),
                     "results": {task_id: _identity(document_text(txn.load(task_id))) for task_id in task_ids},
-                    "sets": {name: _identity(machine_json(o.members_in(txn, name)))  # the set file in FULL, as atomic_write_json writes it
+                    "sets": {name: _identity(machine_json(o.members_in(txn, name, exporting=True)))  # exact atomic_write_json bytes
                              for name in names},
                     "removed": stale}
         txn.set_meta("export_manifest", manifest)
@@ -872,7 +872,7 @@ def export_facts(root: Any) -> Dict[str, Any]:
             total += len(data)
             entries[task_id] = _baseline_entry(path, data, document)
         for name in names:
-            atomic_write_json(set_file_path(root, name), o.members_in(txn, name), fsync=True)
+            atomic_write_json(set_file_path(root, name), o.members_in(txn, name, exporting=True), fsync=True)
     for task_id in stale:
         task_result_path(root, task_id).unlink(missing_ok=True)
     store.fsync_directory(task_results_dir(root, create=False))

@@ -23,6 +23,7 @@ from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.dialogue_provenance import dialogue_text, render_row_text
 from ouroboros.task_results import write_task_result
 from tests import _dialogue as dialogue_test
+from tests._chronicle_pages import read_everything
 
 PRELIMINARY = "final=false; authority=pre_finalization_host_facts"
 OUTCOMES = (("t-ok", "completed", ""), ("t-fail", "failed", "provider_unavailable"), ("t-cancel", "cancelled", "cancelled"))
@@ -234,7 +235,7 @@ def test_memory_read_shows_each_page_stamp_with_the_finality_and_authority_it_re
     _produce(tmp_path, "t-fail", "failed", "provider_unavailable")
     _terminal(tmp_path, "t-fail", "failed", "provider_unavailable")
     ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="root0001", current_chat_id=1)
-    reply = json.loads(_chronicle_write(ctx, kind="page", text="Both shipped.", covers={"task_ids": ["t-ok", "t-fail"]}))
+    reply = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Both shipped.", covers={"task_ids": ["t-ok", "t-fail"]}))
     assert reply["ok"], reply
     store = ChronicleStore(tmp_path)
     # Pages an older body stamped: a host facts entry without a finality, one whose authority alone was kept.

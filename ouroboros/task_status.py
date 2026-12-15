@@ -89,6 +89,7 @@ _ARTIFACT_LIFECYCLE_FIELDS: frozenset[str] = frozenset({
     "artifact_error",
     "artifact_bundle",
     "artifact_finalized_at",
+    "workspace_capture_gap",
 })
 
 
@@ -1030,7 +1031,8 @@ def effective_task_result(
 
         for child_drive in _child_drive_candidates(result):
             try:
-                child_result, producer_drive = read_replica(drive_root, task_id, result, child_drive, load)
+                child_result, producer_drive = read_replica(drive_root, task_id, result, child_drive, load,
+                                                            rows=reads.manifest_rows if reads is not None else None)
             except StoreForeign:  # another install's drive: this install keeps only its own row
                 child_result = {}
             if child_result:
@@ -1057,7 +1059,14 @@ def effective_task_result(
             and parent_status not in {STATUS_REQUESTED, STATUS_SCHEDULED, STATUS_RUNNING}
         )
         parent_authoritative_fields = {"admitted_dispatch", "admitted_dispatch_attempt"}  # the admission writer's, never a replica's
-        # The shared replica overlay already selects a settled ending. Capture has a separate owner.
+        # History may need the pinned words to select the same ending as the full read.
+        child_overlay = (reads.replica_overlay(result, child_result, drive_root, task_id)
+                         if reads is not None else project_replica_task_result_fields(result, child_result))
+        if "status" not in child_overlay:
+            # The overlay rejected this ending; its workspace capture cannot become current either.
+            producer_drive = None
+            if task_requires_workspace_capture({**child_result, **result}):
+                parent_authoritative_fields |= _ARTIFACT_LIFECYCLE_FIELDS
         if stale_replica:
             parent_authoritative_fields.update(("status", "result", "_result_text_present", "error", "ts"))
         if parent_owns_terminal or stale_replica:
@@ -1077,10 +1086,6 @@ def effective_task_result(
         # by a canonical pause the copyback has not yet cleared.
         if str(canonical_pause.get("state") or "") in LIVE_PAUSE_STATES and child_status not in FINAL_STATUSES:
             parent_authoritative_fields = parent_authoritative_fields | _LIVE_PAUSE_CANONICAL_FIELDS
-        # A display view drops the answer's words, which the shared selector settles a contrary ending on:
-        # let the reader supply just that field, so a reloaded card decides an ending as the body does.
-        child_overlay = (reads.replica_overlay(result, child_result, drive_root, child_text)
-                         if reads is not None else project_replica_task_result_fields(result, child_result))
         for key, value in child_overlay.items():
             if key in {"task_id", "parent_task_id", "root_task_id", "session_id", "actor_id", "delegation_role"}:
                 continue  # never from a replica: ``task_store.stated_roots`` relies on the stated root

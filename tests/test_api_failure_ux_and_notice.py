@@ -99,6 +99,20 @@ def test_announce_api_connection_refusal_dedups_episode_and_respects_fixed_org_k
     )
     assert ok_transient is False
 
+    # A later episode on the same saved key still deduplicates the notice, but cannot lend an earlier attempt its facts.
+    primary = "openrouter@or-anth::fixture/primary"
+    failure = {"model": primary, "status_code": 402, "failure_code": "quota_exhausted", "physical_attempt_id": "primary-attempt",
+               "provider_code": "payment_required", "connection_revision": "api:openrouter@or-anth#rev1",
+               "provider_display": {"_last_llm_provider_message": "The primary lacks credits"}}
+    assert llm_substitution.announce_api_connection_refusal(isolated_root, model=primary, failure=failure)
+    specific = enqueued[-1]
+    assert specific["delivery_id"] == enqueued[0]["delivery_id"]
+    assert "HTTP 402: The primary lacks credits" in specific["text"]
+    details = specific["progress_meta"]["notice"]["details"]
+    assert f"model={primary}" in details and "upstream=" not in details and "guardrail restrictions" not in details
+    terminal = route_health.terminal_connection_refusal_fact(isolated_root, primary, failure)
+    assert (terminal["status_code"], terminal["words"]) == (402, "The primary lacks credits")
+
 
 def test_attach_connection_refusals_and_provider_recovery_hint_with_org_fixed_guard(isolated_root, monkeypatch):
     route_health.record_connection_refusal(

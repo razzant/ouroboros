@@ -215,7 +215,7 @@ def _assert_layout(facts: dict, where: str, ids: dict) -> None:
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engine, tmp_path):  # noqa: F811
     pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     server = direct_server_with_data
     url = server["url"]
@@ -310,9 +310,13 @@ def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engi
                     app_card = page.locator(f'.chat-card[data-card-id="{ids["app"]}"]')
                     app_card.locator("[data-card-open]").wait_for(timeout=10_000)
                     assert app_card.locator("iframe").count() == 0
-                    # The reader brings it back (the page's own scroll; Playwright's WebKit helper does not reach into a far
-                    # row the browser skips: chat_row_sleep.js).
-                    app_card.evaluate("card => card.scrollIntoView({ block: 'center' })")
+                    # Either destination can be in a skipped row (chat_row_sleep.js). WebKit's driver can
+                    # report success without scrolling there. Use the page's scroll and check the destination.
+                    def bring_into_view(target):
+                        target.evaluate("card => card.scrollIntoView({ block: 'center' })")
+                        expect(target).to_be_in_viewport()
+
+                    bring_into_view(app_card)
                     app_card.locator("iframe.chat-card-frame").wait_for(timeout=10_000)
 
                     # The app's submit fills the owner's draft; nothing is sent.
@@ -322,9 +326,10 @@ def test_living_cards_render_press_submit_and_keep(direct_server_with_data, engi
                     assert page.input_value("#chat-input") == 'From «Loan»: Pro plan {"plan":"pro"}', page.input_value("#chat-input")
                     assert page.locator("#page-chat .chat-bubble.user").count() == 0, "an app never sends"
                     # What the app kept is handed back when it mounts again.
-                    card.scroll_into_view_if_needed()
+                    bring_into_view(card)
                     app_card.locator("[data-card-open]").wait_for(timeout=10_000)
-                    app_card.scroll_into_view_if_needed()
+                    assert app_card.locator("iframe").count() == 0
+                    bring_into_view(app_card)
                     inner.locator("#seen", has_text='kept {"chose":"pro"}').wait_for(timeout=10_000)
                     # An app that navigates its frame away is stopped at once.
                     inner.locator("#leave").click()

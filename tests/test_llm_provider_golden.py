@@ -87,6 +87,7 @@ _ROUTE_ENV_NAMES = (
     "OUROBOROS_MODEL_LIGHT",
     "OUROBOROS_LLM_TRANSPORT_READ_TIMEOUT_SEC",
     "OUROBOROS_OBSERVABILITY_KEEP_RAW",
+    "OUROBOROS_CONNECTIONS",
     "OUROBOROS_MODEL_ACCOUNTS",
     "OUROBOROS_MODEL_CONTEXT_WINDOWS",
     "OUROBOROS_PROCESSING_PREFERENCE",
@@ -426,8 +427,10 @@ def _install_fakes(stack: contextlib.ExitStack, recorder: _Recorder, spec: Dict[
     stack.enter_context(mock.patch.object(
         usage_module, "estimate_cost_optional", lambda *_a, **_k: 0.001
     ))
-    stack.enter_context(mock.patch.object(pricing_module, "_cached_pricing", {}))
-    stack.enter_context(mock.patch.object(pricing_module, "_pricing_fetched_at", {}))
+    for name in ("_cached_pricing", "_pricing_fetched_at", "_pricing_observed_at", "_pricing_retry_after",
+                 "_cloudru_cached_keys", "_cloudru_readers", "_pricing_fetch_in_progress"):
+        # A cold missing quote starts a cooldown, which must not leak between replays.
+        stack.enter_context(mock.patch.object(pricing_module, name, type(getattr(pricing_module, name))()))
 
     ctx_len = spec.get("local_context_length")
     if ctx_len is not None:
@@ -749,6 +752,12 @@ def test_llm_provider_route_matches_golden(subtests):
                 f"route {case['id']} drifted from {case['_file']}:\n"
                 f"observed={json.dumps(observed, indent=2, sort_keys=True)}"
             )
+
+
+def test_openrouter_target_golden_ignores_ambient_connections(monkeypatch):
+    case = next(case for case in _CASES if case["id"] == "target.openrouter_default")
+    monkeypatch.setenv("OUROBOROS_CONNECTIONS", '[{"kind":"openrouter","name":"default","enabled":false}]')
+    assert _observe(case["spec"]) == case["expected"]
 
 
 def test_openai_target_golden_ignores_ambient_sdk_account(monkeypatch):

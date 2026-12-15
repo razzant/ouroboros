@@ -489,17 +489,18 @@ def any_api_connection_configured(settings: Mapping[str, Any] | None = None) -> 
     return bool(configured_connections(settings))
 
 
-def local_only_review_route_env() -> bool:
+def local_only_review_route_env(settings: Mapping[str, Any] | None = None) -> bool:
     """Whether review slots must inherit the configured local Main route."""
-    local_main = str(runtime_setting("USE_LOCAL_MAIN", "") or "").strip().lower()
+    value = runtime_setting("USE_LOCAL_MAIN", "") if settings is None else settings.get("USE_LOCAL_MAIN")
+    local_main = str(value or "").strip().lower()
     if local_main not in {"1", "true", "yes", "on"}:
         return False
-    return not any_api_connection_configured()
+    return not any_api_connection_configured(settings)
 
 
-def review_model_uses_local(model: str) -> bool:
+def review_model_uses_local(model: str, *, settings: Mapping[str, Any] | None = None) -> bool:
     """Return the transport route for a resolved review slot."""
-    return local_only_review_route_env() or provider_for_model(str(model or "").strip()) == "local"
+    return local_only_review_route_env(settings) or provider_for_model(str(model or "").strip()) == "local"
 
 
 def credentialed_slot(model: str, role: str = "") -> tuple[str, str]:

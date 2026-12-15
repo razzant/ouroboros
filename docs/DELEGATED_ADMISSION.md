@@ -402,39 +402,45 @@ the engine's Exact Retry, or that body once the command was pruned) refuses type
 
 ## 3b. Selected input files
 
-`input_files` on `delegate_start` and read-only `schedule_subagent` (API or session)
-accepts two entry shapes. Every entry is mandatory. A nonempty selection replaces
-automatic folderless task/artifact lineage staging. Omission, null and `[]` keep
-automatic inputs; only `[]` records an empty receipt. Prompt paths select nothing.
-Engine documents use `attachment_paths` (§3a).
+All `input_files` entries are mandatory, on `delegate_start` and read-only
+`schedule_subagent` (API or session). A nonempty selection replaces automatic folderless
+task/artifact inputs; omitted, null and `[]` keep them. Only `[]` records an empty
+receipt. Prompt paths select nothing. Engine documents: `attachment_paths` (§3a).
 
 - `{path, root?}` selects a regular file under `active_workspace`, `system_repo`,
   `runtime_data`, `task_drive`, `artifact_store`, `user_files`, `subagent_projects` or
   `deliverables`. An absolute path infers its root as in `read_file`; the relative
   default is `active_workspace`. Other roots, including `skill_payload`, refuse.
   Packed checkpoint handles use normal read-back.
-- `{"git_range":{"base":"HEAD^","head":"HEAD","path":"src"}}` selects the changes
-  between two unambiguous local commits in the caller's repository. `root` defaults
-  to `active_workspace` (also `system_repo`); `repository` selects a worktree within
-  it, `path` a literal relative scope. Empty selectors use the whole root/worktree.
-  Git peels once, retains a full-index binary patch with short gitlinks, without
-  renames, textconv or external diff. Managed/Docker execution refuses: no equivalent
-  path-policy binding is established for host comparison. `range.json` binds revisions,
-  trees, paths (otherwise `path_base64`), status, and raw patch size/SHA-256; it names
-  the lossless UTF-8 companion and inverse when text reads cannot preserve raw bytes.
-  On Windows, an entry without an unambiguous native spelling refuses the whole selection.
-  Retained bytes survive ref movement; a fresh Git rendering can differ.
+- `{"git_range":{"base":"HEAD","head":"[staged]","path":"src"}}` takes a local commit
+  or `[staged]` at either end. Git peels commits once and serializes the selected
+  index once per range in scratch, without changing staging or refs. No untracked
+  or unstaged bytes enter the snapshot. A missing, unreadable or unmerged index
+  refuses, as do caller tree ids. `root` defaults to `active_workspace` (also `system_repo`); `repository` picks
+  a worktree within it, `path` a literal relative scope; empty uses the default/whole
+  worktree. `range.json` binds endpoints, trees, statuses, paths (`path_base64` if
+  needed), patch size/SHA-256 and any lossless UTF-8 view and inverse. The full binary
+  patch uses full indexes, short gitlinks, no renames, textconv or external diff.
+  Ambiguous Windows spellings refuse. Managed/Docker lacks equivalent path admission.
+  Retained bytes survive ref movement or restaging; fresh rendering can differ.
 
-`delegate_readonly_inputs` resolves each reader's own dispatch address; a shared
-physical source does not carry the caller's logical grant into the receiver. Root
-names are each reader's own: a receiver whose `system_repo` or `active_workspace` does
-not hold the selected source is asked under its other repository root that does (a
-body candidate is its author's `system_repo`, and the folder of a child started in it
-or inheriting it). Receipts keep the selector's words; a scheduled receiver is shown its
-own root and the exact address its own admission accepted (`read_as`, with `read_path`
-where that address is an alias of the stored source) and, where they differ, the
-selector's words beside it, in its first input, its work order and the retained
-`inputs.json`: its root names can stand over other bases.
+Even a path-limited staged range needs a scratch copy of the entire index, its tree-id
+file and new loose tree objects (the source object database serves as an alternate).
+On a synthetic SHA-1 repo with four tracked files and staged edits in two directories
+(Git 2.53, selecting one directory), these occupied 438, 41 and 250 logical bytes
+respectively after tree capture: 729 bytes besides status, patch, manifest and any text
+companion. Costs vary with index and diff size and add up per range: all ranges in one
+selection share a temporary directory until the products are retained. The host removes
+that directory on ordinary exit or error; a hard kill can leave it in system temp.
+
+`delegate_readonly_inputs` resolves each reader's dispatch address; sharing a
+source never shares a grant. The receiver may name it by the repository root it
+actually holds: an author's candidate `system_repo` can be the child's inherited
+`active_workspace`. For ordinary files the child's first input, work order and
+retained `inputs.json` give its admitted root (`read_as`) and any address alias
+(`read_path`) beside the selector's words if they differ. For Git ranges the child's
+caption names its admitted root, absolute repository and frozen endpoints; the
+original selectors remain in `range.json.requested`.
 Both must admit read, copy and hash, including the receiver's project-journal scope
 and the retained focus-source catalogue's role restriction. `delegate_git_range` also checks fixed VCS
 scopes and introspection of exact historical entries. A receiver-relative protected
@@ -456,13 +462,15 @@ thread that names no folder). Its check before the daemon answers the first and 
 ordinary files and defers Git comparison to retention. `schedule_subagent` reports the wrong
 shape or an acting `write_surface` (`input_files_readonly_only`) as `TOOL_ARG_ERROR`, and an
 entry or staging failure alike as `input_files_unavailable`. Each Git capture of a range is
-bounded by a read timeout; a failed capture refuses its entry. An expired tool wait is none
+bounded by a read timeout; a failed capture refuses its entry. A staged tree write failure
+reports the stage, not Git's diagnostics for paths outside the selection. An expired tool wait is none
 of these: preparation may still finish as a late start result, so inspect that start before
 requesting another.
 
 The selecting task's artifact store retains verified bytes under
 `source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/inputs/selected/<sha256[:16]>/<name>`
-with an `inputs.json` source map. A colliding occupied address refuses. Long paths
+with an `inputs.json` source map. A schedule receipt gives the caller its absolute
+`read_file` address, subject to ordinary read policy. A colliding occupied address refuses. Long paths
 can still fail on Windows. Source handles survive drive retirement, stay out of
 deliverables and automatic lineage walks, and can themselves be selected explicitly.
 An admitted source handle in a task artifact store keeps its address hash through the copy check.
@@ -476,10 +484,11 @@ the harness determines native read reach. A plan-thread turn keeps its recorded
 `repoRoot`, stages no lineage, names new copies outside it and refuses a missing
 folderless thread root. Continuations use only their own selection; their prompt
 restates the map, even on an otherwise empty turn. A selection, unseen owner words
-or promotion also restates typed access. `START_REQUESTED` and the started result
-carry the same receipt. `retry_of` accepts no new selection: its body, paths and
-receipt stay immutable. A non-creating lookup may recover an already admitted run
-even if the linked inputs were since withdrawn. Before a replay can submit work,
+or promotion also restates typed access. `retry_of` takes no new selection and
+keeps the original body and paths. The started result and `invocation_already_started`
+return the starter's recorded `input_files`, including `[]`, without rebuilding it.
+A non-creating lookup may recover an admitted run even if linked inputs were
+withdrawn. Before a replay can submit work,
 the starter must still be entitled to the recorded note revisions and exact linked
 sources; otherwise the invocation stays pending and lookup remains available. A fresh
 remote START or Continue that quotes linked rows asks the same once its last file is

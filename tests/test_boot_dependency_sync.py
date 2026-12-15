@@ -98,6 +98,9 @@ def test_system_scope_seals_are_readable_and_not_false_unlogged(tmp_path, monkey
 @pytest.mark.parametrize("changed", [False, True])
 def test_checkout_wipes_bytecode_only_when_head_moved(tmp_path, monkeypatch, changed):
     import subprocess
+    from tests._workspace_git import git_repository
+
+    tmp_path = git_repository(tmp_path / "repo")
     cache = tmp_path / "pkg/__pycache__"
     cache.mkdir(parents=True)
     (cache / "code.pyc").write_bytes(b"old bytecode")
@@ -109,8 +112,10 @@ def test_checkout_wipes_bytecode_only_when_head_moved(tmp_path, monkeypatch, cha
     monkeypatch.setattr(git_ops, "_has_remote", lambda *a: False)
     monkeypatch.setattr(git_ops, "_run_git_resilient", lambda *a, **kw: None)
     monkeypatch.setattr(git_ops, "update_state", lambda fn: fn({}))
+    run = subprocess.run
     monkeypatch.setattr(git_ops_reset.subprocess, "run", lambda cmd, **kw:
-        subprocess.CompletedProcess(cmd, 0, stdout="after" if changed else "before", stderr=""))
+        subprocess.CompletedProcess(cmd, 0, stdout="after" if changed else "before", stderr="")
+        if cmd[:1] == ["git"] else run(cmd, **kw))
     assert git_ops_reset.checkout_and_reset("ouroboros")[0]
     assert cache.exists() is not changed
 
