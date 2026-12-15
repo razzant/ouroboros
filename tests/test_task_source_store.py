@@ -2318,7 +2318,8 @@ def test_tier_name_vfs_wal_lifecycle_confined_export_and_ledger_recovery(tmp_pat
     assert tse.merge_child_container(leg_root_clean, c_drv, leg_tid) == 0
 
 
-def test_container_hardening_locks_races_and_bounds(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sample", range(24))
+def test_container_hardening_locks_races_and_bounds(tmp_path, monkeypatch, sample):
     import contextlib, errno, hashlib, json, os, threading, time, zlib
     from ouroboros import artifacts, evidence_packs, saved_state_retirement as ssr, store, task_source_views as tsv
 
@@ -2376,8 +2377,20 @@ def test_container_hardening_locks_races_and_bounds(tmp_path, monkeypatch):
         assert entered.wait(timeout=5.0)
         with monkeypatch.context() as mp:
             mp.setattr(evidence_packs, "index_tier", lambda _r: store.TIER_NAME)
+            observed, dropped = [], {}
+            original = tsv._busy_at_deadline
+            def measure(exc, *args, **kwargs):
+                verdict = original(exc, *args, **kwargs)
+                observed.append((type(exc).__name__, getattr(exc, "errno", None),
+                                 time.monotonic() - t0, time.perf_counter() - first, verdict))
+                return verdict
+            mp.setattr(tsv, "_busy_at_deadline", measure)
+            first = time.perf_counter()
             t0 = time.monotonic()
-            matches, _t, _c, deadline_hit, _f = tsv.search_container_sources(s_root, "needle", regex=False, deadline=t0 + 0.12)
+            matches, _t, _c, deadline_hit, _f = tsv.search_container_sources(
+                s_root, "needle", regex=False, deadline=t0 + 0.12, dropped=dropped)
+            print("OBS_LOCK", sample, time.get_clock_info("monotonic").implementation, observed, dropped,
+                  deadline_hit, len(matches), _f, time.monotonic() - t0, time.perf_counter() - first, flush=True)
             assert deadline_hit is True and matches == [] and (time.monotonic() - t0) < 2.0
     finally:
         release.set()

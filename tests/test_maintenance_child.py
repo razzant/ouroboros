@@ -451,7 +451,8 @@ def test_every_job_rests_on_unchanged_inputs(name, data, opened, monkeypatch):
     assert name not in maintenance.due(data)
 
 
-def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_custody(data, monkeypatch):
+@pytest.mark.parametrize("sample", range(24))
+def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_custody(data, monkeypatch, sample):
     """Both cadences of the supervisor's maintenance tick run with every moved duty armed to fail
     in this process: none runs, no thread carries one's name, and the dispatcher spawns the one
     maintenance child through the custodied spawn (own module, session custody, own group)."""
@@ -490,6 +491,18 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     _archive(data, 2)
     (data / "state" / "custody_trash" / "moved-0123456789ab").mkdir(parents=True)
 
+    observed = []
+    actual = maintenance.due
+    def read_due(*args, **kwargs):
+        try:
+            result = actual(*args, **kwargs)
+        except Exception as exc:
+            import traceback
+            observed.append((type(exc).__name__, [(f.name, f.lineno) for f in traceback.extract_tb(exc.__traceback__)[-6:]]))
+            raise
+        observed.append(("due", len(result)))
+        return result
+    monkeypatch.setattr(maintenance, "due", read_due)
     sm._periodic_supervisor_maintenance([0.0], [0.0])  # the 600 s and 300 s cadences are due too
     while any(thread.is_alive() for thread in started):  # every pass and the dispatch it ends with
         for thread in list(started):
@@ -500,6 +513,7 @@ def test_no_history_sized_duty_runs_in_the_server_and_the_child_spawns_under_cus
     assert "maintenance-child" in names and "evidence-packer" not in names
     # The process's first look and the reconcile pass's look each spawn while the scheduled job
     # stays due (this stub child does no work); every spawn is the custodied one.
+    print("OBS_MAINT", sample, observed, len(spawned), len(started), flush=True)
     assert 1 <= len(spawned) <= 2
     for cmd, kwargs in spawned:
         assert cmd[1:3] == ["-m", "ouroboros.maintenance"] and cmd[cmd.index("--data-root") + 1] == str(data)
