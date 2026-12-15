@@ -94,6 +94,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_MODEL_PROCESSING_PREFERENCES | {} | Role tiers (empty single-model roles follow `model_slots.ROLE_FOLLOWS` for ordinary tiers; only `main` accepts `ultrafast`, inherited by `safety` only) |
 | OUROBOROS_MAIN_CHAT_MODEL | "" | Main chat's new-work model, a new room's first (empty: Main's route now) |
 | OUROBOROS_MAIN_CHAT_PROCESSING | "" | Its tier; Ultrafast names a route (API: also its saved revision) |
+| OUROBOROS_AUTO_ROUTE | {} | Auto for new unpinned Main requests: `{enabled: bool, evaluator, routine, complex}` and an optional `simple`, each route `claudexor::<source>=<model>` on the owned engine, or for `evaluator` alone one exact text model of any API connection (`x-ai/grok-4.7`, `openrouter@<connection>::openai/gpt-6-luna`, `anthropic@<connection>::claude-sonnet-5-5`), never a router id (evaluator, routine and complex once enabled; a blank `simple` is left out and keeps two tiers). Object or JSON text in, canonical JSON text stored; a bad save is 400 `auto_route_invalid`, a bad document reads as off. It holds no account: Main's and Light's pins in `OUROBOROS_MODEL_ACCOUNTS` govern; next task (`auto_route.py`, §6.2) |
 | OUROBOROS_MODEL_CONTEXT_WINDOWS | {} | Role context-window assertions (0 = Auto; no reviewer authority). Ollama loads follow §6; a larger load needs RAM/VRAM |
 | OUROBOROS_MODEL_VISION | "" | Vision model (empty inherits) |
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
@@ -185,9 +186,9 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_STARTER_SKILLS | "" | Starter ids (absent/`""` = recommended; `[]`/`"[]"` = none; built-ins before git) |
 | OUROBOROS_STARTER_SKILLS_TURN_ON | true | Enable starter installs when ready (owner Off persists) |
 | OUROBOROS_PROMPT_CACHE_TTL | 1h | Prompt-cache tier `default`/`5m`/`1h` stamped at send |
-| OUROBOROS_EFFORT_MIN | low | Main helper floor (`settings_scales.effort_range`) |
-| OUROBOROS_EFFORT_TASK | medium | Main/project primary effort (Auto helpers: when the work's level is unknown) |
-| OUROBOROS_EFFORT_MAX | high | Main helper ceiling; Auto reviewers, evolution and wakes |
+| OUROBOROS_EFFORT_MIN | low | Main helper floor (`settings_scales.effort_range`); also bounds recommendations in Main's opt-in Auto mode, which never offers below medium |
+| OUROBOROS_EFFORT_TASK | medium | Main/project primary effort (Auto helpers: when the work's level is unknown); a validated Auto lead can replace this default on a fresh Main turn, after explicit pins (§6.2) |
+| OUROBOROS_EFFORT_MAX | high | Main helper ceiling; Auto reviewers, evolution and wakes; also bounds Main Auto's recommendation, up to max |
 | OUROBOROS_EFFORT_REVIEW | (migrated) | Fills missing triad-seat effort |
 | OUROBOROS_EFFORT_SCOPE_REVIEW | (migrated) | Consumed into scope reviewer rows |
 | OUROBOROS_EFFORT_DEEP_SELF_REVIEW | (migrated) | Consumed into deep-review helper row |

@@ -151,6 +151,7 @@ test('the words of a fact follow its basis; a follower says nothing beside its m
     assert.equal(words('mind'), 'Ouroboros switched to it');
     assert.equal(words('light'), 'follows Light', 'any other basis is the role the work follows');
     assert.equal(words('circle'), 'its circle\'s model');
+    assert.equal(words('auto'), 'Auto chose it', 'never a role named auto');
     assert.equal(basisWords('main'), 'follows Main', 'the popover and the sheet say it in words');
     assert.equal(leadView(lead(GLM, 'owner')).name, 'glm-5.3');
     assert.equal(leadView({ basis: 'main' }), null, 'a fact without a model is no fact');

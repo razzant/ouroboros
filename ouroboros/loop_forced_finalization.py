@@ -40,6 +40,7 @@ from ouroboros.llm_substitution import (
 from ouroboros.loop_nudges import accept_handover_selection, accept_preserved_handover_stop
 from ouroboros.model_wait import ModelWaitInterrupted
 from ouroboros.outcomes import REASON_DELIVERY_CONTROL_DEGRADED, REASON_OWNER_REQUESTED_FINALIZATION
+from ouroboros.reply_model import accept_answer_call, note_answer_call, selected_answer_call
 from ouroboros.task_pacing import ForcedCandidateUnaffordable as ForcedCandidateUnaffordable
 from ouroboros.task_finalization import (
     TERMINAL_ORIGIN_HOST_NOTICE, TERMINAL_ORIGIN_HOST_SALVAGE, TERMINAL_ORIGIN_MODEL_FINAL, schedule_report_ctx,
@@ -159,6 +160,7 @@ def _record_forced_finalization(
         ctx.accumulated_usage["wake_silent"] = True  # an older schedule's report is a record before selection too
     else:
         ctx.accumulated_usage.pop("wake_silent", None)
+    accept_answer_call(tools_ctx, ctx.accumulated_usage, candidate)
     binding = dict(candidate.acceptance_binding or {}) if candidate is not None else {}
     current_fingerprint = str(getattr(tools_ctx, "_delivery_evidence_fingerprint", "") or "")
     current_revision = int(getattr(tools_ctx, "_delivery_evidence_revision", 0) or 0)
@@ -962,7 +964,7 @@ def _call_forced_model_once(
     if owner_ctx is not None and final_msg is not None:  # an answered forced final, outside the round observer
         from ouroboros.primary_route_observation import own_call_record
         call = own_call_record(ctx.accumulated_usage, True, previous_call, None)
-        response_meta["author_model"] = call.get("model") or ctx.active_model
+        response_meta.update(author_model=call.get("model") or ctx.active_model, llm_call_id=call.get("llm_call_id"))
         from ouroboros.transcript_prefix import count_accepted_send
         count_accepted_send(owner_ctx, ctx.messages, getattr(ctx, "tool_schemas", None),
                             round_idx=ctx.round_idx, usage=ctx.accumulated_usage)
@@ -1564,6 +1566,10 @@ def _forced_final_answer(
         candidate = _publish_model_forced_candidate(
             ctx, llm_trace, extracted, reason_code, degraded_reason=control_degraded)
         carry_forced_selection(tools_ctx, request, candidate, retained=retained)
+        if candidate is not None and not retained:  # a retained answer keeps its author; the request was never staged
+            note_answer_call(tools_ctx, "kept", candidate.revision, selected_answer_call(
+                tools_ctx, request, draft=bool((request or {}).get("_requires_offered_source")),
+                literal=response_meta.get("llm_call_id") or ""))
         if candidate is not None and (author := response_meta.get("author_model")) and (
                 request or not (retained or incomplete or control_degraded)):
             from ouroboros.loop_model_call import observe_authoring_response

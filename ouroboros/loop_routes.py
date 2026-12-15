@@ -38,23 +38,28 @@ def fallback_candidates(tool_ctx: Any, active_model: str, active_use_local: bool
 
     The task's primary binding comes first whenever another route is acting (a failing
     adopted fallback may return to it; the owner never duplicates Main in the chain), then
-    the ordered chain. Identity is the complete binding (``model_slots.route_binding``), so
-    a chain entry with Main's model on another account is a real alternative.
+    the ordered chain. Identity is the complete binding a send would use, the task's own pin included
+    (``primary_route_observation._prepared_binding``: a lead's account), so a chain entry with the acting model on
+    another account is a real alternative and one on the same account is not. Work under a lead Auto wrote
+    (``auto_route.auto_lead``: judged or not) keeps only the rows ``keeps_fallback`` allows: no priced API, no unnamed
+    account of a pinned source.
     """
+    from ouroboros.auto_route import auto_lead, keeps_fallback
     from ouroboros.config import fallback_candidate_targets, runtime_setting
-    from ouroboros.model_slots import route_binding
+    from ouroboros.primary_route_observation import _prepared_binding
 
-    overrides = waiter.overrides if waiter is not None else None
     chain_local = runtime_setting("USE_LOCAL_FALLBACK", "").lower() in ("true", "1")
     primary = getattr(tool_ctx, "primary_route", None)
     rows = ([(primary["model"], primary["role"], bool(primary["use_local"]), True)]
             if isinstance(primary, dict) and primary.get("model") else [])
     rows += [(target.model_id, f"fallback:{index}", chain_local, False)
              for index, target in enumerate(fallback_candidate_targets(preserve_slots=True))]
+    if lead := auto_lead(getattr(tool_ctx, "task_metadata", None)):
+        rows = [row for row in rows if row[3] or keeps_fallback(lead, *row[:3])]
     role = acting_role or (primary["role"] if rows and rows[0][3] and rows[0][0] == active_model else "main")
-    seen, candidates = {route_binding(active_model, active_use_local, role, overrides=overrides)}, []
+    seen, candidates = {_prepared_binding(tool_ctx, active_model, active_use_local, role, waiter)}, []
     for model, row_role, use_local, is_primary in rows:
-        binding = route_binding(model, use_local, row_role, overrides=overrides)
+        binding = _prepared_binding(tool_ctx, model, use_local, row_role, waiter)
         if binding not in seen:
             seen.add(binding)
             candidates.append((model, row_role, use_local, is_primary))
@@ -90,8 +95,14 @@ def bind_round_route(tools: ToolRegistry, messages: List[Dict[str, Any]], route:
 
     ctx = tools._ctx
     if not pending_tool_budget:
+        from ouroboros.auto_route import kept_effort
+
+        # An effort Auto recommended belongs to the model it chose: a fallback or a switch runs on its own.
+        route = (*route[:2], kept_effort(ctx, pending_runtime_route(ctx, *route)[0], route[2],
+                                         asked=bool(getattr(ctx, "active_effort_override", None))))
         model, local, effort, plan, mode = _apply_round_route_overrides(
             ctx, tools, messages, route, plan, mode, preferred, tool_schemas, llm=llm)
+        effort = kept_effort(ctx, model, effort)  # an owner's model act is read inside
     else:
         model, local, effort = route
     ctx.active_model, ctx.active_use_local, ctx.active_effort = model, local, effort

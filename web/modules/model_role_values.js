@@ -1,5 +1,6 @@
 // Decode saved role values, resolve inherited assignments and build patches for a role's Save.
-import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, composeModelSource, isSubscriptionSource, parseModelSource, subscriptionSlotDefaults } from './route_editor_primitives.js';
+import { DEFAULT_API_PROVIDER, MODEL_ACCOUNTS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, apiProviderLabel, composeModelSource, isSubscriptionSource, parseModelSource,
+    routeChoiceGroups, subscriptionSlotDefaults } from './route_editor_primitives.js';
 
 /** Role facts for a read-only summary of the current draft, including when the Models editor has not mounted.
  *  `retained`: the old tier its reader still fills (retainedTierOf), `chosen` naming the roles whose tier was picked. */
@@ -27,6 +28,53 @@ export function modelRoleMap(value) {
         try { value = JSON.parse(value); } catch (_) { return {}; }
     }
     return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+}
+
+/** Auto in Main (Settings › Models › Auto in Main): an evaluator chooses, for a new request without a model of its own,
+ *  which model answers. One setting of exactly these fields; a route is spelled as every model setting is. `simple` is
+ *  optional (auto_route.OPTIONAL_FIELDS): blank, the evaluator chooses between routine and complex alone. */
+export const AUTO_ROUTE_KEY = 'OUROBOROS_AUTO_ROUTE';
+export const AUTO_ROUTE_FIELDS = ['evaluator', 'simple', 'routine', 'complex'];
+export const AUTO_ROUTE_OPTIONAL = ['simple'];
+
+/** Whether `source` is an API connection, built-in or named: the evaluator alone may be paid by key (auto_route._evaluator_route). */
+export const autoKeySource = (field, source) => field === 'evaluator' && Boolean(source) && !/^(?:subscription|remote|session|agent|inherit|local)(?::|$)/.test(source);
+/** An OpenRouter id that is not one exact model: its own routers pick, and charge for, another one. */
+export const autoKeyModelProblem = (source, model) => (/^openrouter(?:@|$)/.test(source) && (!model.includes('/') || model.includes('::') || model.startsWith('openrouter/'))
+    ? 'choose one exact OpenRouter model, spelled vendor/model. A router would choose and charge for another.' : '');
+
+/** The saved value in its one shape, from an object or its JSON text; nothing saved, or text that cannot be read, is off.
+ *  On only as the runtime reads it (auto_route.normalize_auto_route): `enabled` exactly true, with every required route. */
+export function autoRouteOf(settings) {
+    const saved = modelRoleMap(settings?.[AUTO_ROUTE_KEY]);
+    const routes = Object.fromEntries(AUTO_ROUTE_FIELDS.map((field) => [field, typeof saved[field] === 'string' ? saved[field].trim() : '']));
+    return { enabled: saved.enabled === true && AUTO_ROUTE_FIELDS.every((field) => routes[field] || AUTO_ROUTE_OPTIONAL.includes(field)), ...routes };
+}
+
+/** Why Auto cannot use the source of one `field`'s route, '' when it can: the server takes this computer's subscription
+ *  models alone (auto_route._subscription_route), and any API connection for the evaluator (autoKeySource).
+ *  `declared`: whether the engine lists the source, null until that list is read. */
+export function autoSourceProblem(field, source, declared = null) {
+    if (autoKeySource(field, source)) return '';
+    if (source.startsWith('remote:')) return 'Auto in Main does not use models on another computer. Choose another source.';
+    if (!/^subscription:./.test(source)) return `Auto in Main uses only this computer’s subscription models${field === 'evaluator'
+        ? ', or a model on one of your API keys for the Evaluator' : ''}. Choose a source from the list.`;
+    return declared === false ? 'This computer’s engine does not offer this source, so Auto cannot choose: Main answers without a paid fallback, or Complex where Main itself is paid. Choose another source.' : '';
+}
+
+/** The sources one of Auto's routes (`field`) offers: the subscriptions the engine declares and, for the evaluator, the
+ *  API keys that can send (a saved one that cannot stays, said); no other computer or agent. A route that
+ *  Auto cannot use (`saved`), or none yet, is the first choice, named and not selectable: nothing is chosen for the owner. */
+export function autoSourceGroups(field, { sources = [], providers = [], current = '', choice = '', saved = false, chosen = true, connections = [], providerProfiles = {},
+    sourcesState = '', accountsKnown = false, hasConfiguredAccounts = false, retryHere = false } = {}) {
+    const usable = chosen && !autoSourceProblem(field, current);  // an empty route reads as OpenRouter: not the owner's choice
+    const keys = providers.filter((provider) => autoKeySource(field, provider.id));
+    const offered = routeChoiceGroups({ modelSources: sources, currentChoice: usable ? choice : '', catalogKnown: sourcesState === 'ok',
+        sourcesState, accountsKnown, hasConfiguredAccounts, retryHere, includeSessions: false,
+        providers: keys, connections, providerProfiles, includeApi: keys.length > 0 || autoKeySource(field, current) });
+    if (usable) return offered;
+    const name = current.startsWith('remote:') ? 'Another computer' : apiProviderLabel(current, providerProfiles, connections);
+    return [{ options: [{ value: choice, disabled: true, label: saved ? `${name} · not available in Auto` : 'Choose a source' }] }, ...offered];
 }
 
 export const MAP_KEYS = [MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, MODEL_PROCESSING_PREFERENCES_KEY];

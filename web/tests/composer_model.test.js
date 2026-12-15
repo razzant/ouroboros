@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GENERIC_HARNESS_MARK, HARNESS_MARKS } from '../modules/harness_presentation.js';
-import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, sameChoice } from '../modules/composer_model.js';
+import { CHAT_NOT_READ, ROOM_SERVER_NOTE, ROOM_SERVER_OWN_NOTE, SERVER_OLDER, autoRouteFacts, autoRouteName, sameChoice } from '../modules/composer_model.js';
 import { createModelCatalogStore } from '../modules/model_catalog_store.js';
 import { closeModelSheet } from '../modules/model_sheet.js';
 import { CHAT_ULTRAFAST_FOLLOWS, CHAT_ULTRAFAST_PROFILE_SCOPE, CHAT_ULTRAFAST_SCOPE, confirmChatUltrafast } from '../modules/processing_choice.js';
@@ -124,7 +124,10 @@ function room({ projectId = 'p7', chatId = 7, choice = { kind: 'main' }, tier = 
         modelPosts: posted('/api/owner/chat-model'), tierPosts: posted('/api/owner/chat-processing'),
         name: () => part('name').textContent, value: () => part('value').textContent,
         tierWord: () => (part('tier').hidden ? '' : part('tier').textContent),
-        rows: () => modelSheetRows(list().innerHTML), outline: () => modelSheetOutline(list().innerHTML),
+        // The outline leaves out Auto's row, which stands first wherever Auto in Main was read (its own tests below); `rows()`
+        // keeps it, and `listed()` is the rows without it.
+        rows: () => modelSheetRows(list().innerHTML), listed: () => modelSheetRows(list().innerHTML).filter((entry) => entry.key !== 'auto'),
+        outline: () => modelSheetOutline(list().innerHTML).filter((line) => line.split(' ')[0] !== 'auto'),
         open: async () => { if (!sheet()) await m.press(m.modelHead); await flush(); } };
 }
 
@@ -328,6 +331,7 @@ test('a Pin chooses nothing: it writes the pins alone, keeps the sheet open, and
     assert.deepEqual([r.name(), r.el.dataset.own], ['Main', 'false']);
     assert.deepEqual(r.outline(), ['main *', LEAD, '§ Pinned', `route|${GLM} +pin`, '§ Recent', `route|${ASTRA} -pin`, 'sources'],
         'a model listed once: under Pinned');
+    assert.equal(r.rows()[0].key, 'main', 'a Project room is never offered Auto, which judges the Main chat alone');
     await r.pin(`route|${GLM}`);
     await flush();
     assert.deepEqual(r.pinWrites.at(-1), { model_pins: { unpin: [route(GLM)] } });
@@ -1143,7 +1147,7 @@ test('a room that follows Main pins the model it runs on: the choice is its own 
     assert.deepEqual([r.name(), r.value()], ['Codex', 'gpt-6-astra'], 'Main moved: the room stays');
     await r.open();
     assert.deepEqual(r.outline().slice(0, 4), ['main', LEAD, '§ Recent', `route|${ASTRA} * -pin`]);
-    assert.equal(r.rows()[0].facts, 'Follows Settings › Models · glm-5.3');
+    assert.equal(r.listed()[0].facts, 'Follows Settings › Models · glm-5.3');
     await r.take(`route|${ASTRA}`);
     assert.equal(r.modelPosts().length, 1, 'the choice it has now, pressed again, saves nothing');
     r.controls.destroy();
@@ -1586,7 +1590,7 @@ const WITH_LOCAL = { ...CATALOG, items: [...CATALOG.items,
 test('a room following a Main on a network id that ends in ` (local)` stands on that route, and pinning it moves no model', async () => {
     const r = room({ main: LABELLED_NETWORK, storeOptions: { catalog: WITH_LOCAL } });
     await r.open();
-    assert.equal(r.rows()[1].key, `route|${LABELLED_NETWORK}`, 'Recent names the model the room runs on now');
+    assert.equal(r.listed()[1].key, `route|${LABELLED_NETWORK}`, 'Recent names the model the room runs on now');
     await r.take(`route|${LABELLED_NETWORK}`);
     await r.controls.pendingSave();
     assert.deepEqual([r.modelPosts(), r.newWork.armed()],
@@ -1932,5 +1936,53 @@ test('a Project room with a copied tier can claim it on tap, prices other models
     await r.take(`route|${GLM}`);
     await r.controls.pendingSave();
     assert.equal(r.el.querySelector('.chat-capsule-tier').hidden, true, 'capsule clears dropped copied tier immediately from POST reply');
+    r.controls.destroy();
+});
+
+test('Auto\'s routes in the owner\'s words: the evaluator decides between the answering tiers', () => {
+    assert.equal(autoRouteName('subscription:codex::gpt-6.2-astra'), 'Astra');
+    assert.equal(autoRouteName('claudexor::codex=gpt-6.2-luna'), 'Luna');
+    assert.equal(autoRouteName('subscription:codex::o9'), 'o9', 'a name ending in no word is said whole');
+    assert.equal(autoRouteFacts({ evaluator: 'subscription:codex::gpt-6.2-luna', simple: 'subscription:codex::gpt-6.2-terra',
+        routine: 'subscription:codex::gpt-6.2-sol', complex: 'subscription:codex::gpt-6.2-astra' }), 'Luna decides: Terra / Sol / Astra');
+    assert.equal(autoRouteFacts({ evaluator: 'subscription:codex::gpt-6.2-luna', simple: '', routine: 'subscription:codex::gpt-6.2-sol',
+        complex: 'subscription:codex::gpt-6.2-astra' }), 'Luna decides: Sol / Astra');
+});
+
+test('with Auto on, the Main chat following Main reads Auto; a pinned one keeps its own model and its sheet says Auto does not apply', async () => {
+    const AUTO = { enabled: true, evaluator: 'subscription:codex::gpt-6.2-luna', routine: 'subscription:codex::gpt-6.2-sol',
+        complex: 'subscription:codex::gpt-6.2-astra' };
+    const r = room({ projectId: '', chatId: 1, storeOptions: { settings: { OUROBOROS_AUTO_ROUTE: AUTO } } });
+    assert.equal(r.name(), 'Main', 'nothing of Auto is read for a closed capsule');
+    await r.store.readConnections();
+    await flush();
+    assert.deepEqual([r.name(), r.value(), r.el.dataset.auto], ['Auto', '', 'true']);
+    assert.match(r.modelHead.getAttribute('aria-label'), /Auto/);
+    await r.open();
+    const autoRow = r.rows().find((entry) => entry.key === 'auto');
+    assert.ok(autoRow, 'the sheet offers Auto first');
+    assert.match(r.list().innerHTML, /Luna decides: Sol \/ Astra/);
+    assert.doesNotMatch(r.list().innerHTML, /Auto does not apply/);
+    closeModelSheet();
+    // A pinned Main chat: its source names it, Auto judges nothing here, and the sheet says so in one line.
+    r.controls.syncState({ ...COGNITION, main_route: route(ASTRA), main_chat: { model_choice: { kind: 'model', model: GLM, use_local: false }, processing_choice: '' }, projects: [] });
+    assert.deepEqual([r.name(), r.el.dataset.auto], ['OpenRouter', 'false']);
+    await r.open();
+    assert.match(r.list().innerHTML, /Auto does not apply/);
+    closeModelSheet();
+    r.controls.destroy();
+});
+
+test('Auto judges the Main chat alone: a Project room that follows Main is never offered Auto, so its pin is never dropped for it', async () => {
+    const AUTO = { enabled: true, evaluator: 'subscription:codex::gpt-6.2-luna', routine: 'subscription:codex::gpt-6.2-sol',
+        complex: 'subscription:codex::gpt-6.2-astra' };
+    const r = room({ storeOptions: { settings: { OUROBOROS_AUTO_ROUTE: AUTO } } });
+    await r.store.readConnections();
+    await flush();
+    assert.deepEqual([r.name(), r.el.dataset.auto], ['Main', 'false']);
+    await r.open();
+    assert.equal(r.rows().find((entry) => entry.key === 'auto'), undefined, 'no Auto row in a Project');
+    assert.doesNotMatch(r.list().innerHTML, /Auto does not apply|Luna decides/);
+    closeModelSheet();
     r.controls.destroy();
 });

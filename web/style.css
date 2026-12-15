@@ -2983,7 +2983,10 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .msg-swarm { display: inline-flex; align-items: center; gap: var(--space-1); vertical-align: -2px; }
 .msg-swarm > svg { width: 13px; height: 13px; flex: none; }
 .msg-swarm :is(.chat-subagents-core, .chat-subagents-helper, .chat-subagents-link) { color: currentColor; }
-.msg-swarm-sep { margin-inline: var(--space-1); }
+.msg-time-sep { margin-inline: var(--space-1); }
+/* The model that wrote an answer, after its time in the same ink; a long name wraps inside the bubble (DESIGN "Chat
+   authorship and System rows"). */
+.msg-model { overflow-wrap: anywhere; }
 
 
 /* Each voice's time on its own side, in the writing direction: the owner's at the end, the others' at the start. */

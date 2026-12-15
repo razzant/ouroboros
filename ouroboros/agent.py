@@ -69,7 +69,7 @@ from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
 from ouroboros.project_placement import live_card_origin_meta
 from ouroboros.subagent_messages import subagent_message_meta
-from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
+from ouroboros.realtime_turn import prepare_led_turn, prepare_turn_step, recovery_refusal, refuse_call_authority
 
 
 _worker_boot_logged = False
@@ -1141,7 +1141,7 @@ class OuroborosAgent:
         drive_logs = self.env.drive_path("logs")
         heartbeat_stop = self._start_task_heartbeat_loop(str(task.get("id") or ""))
         try:
-            ctx, messages, cap_info = prepare_turn_step(self, task, self._prepare_task_context, task, authority_refusal)
+            ctx, messages, cap_info = prepare_led_turn(self, task, self._prepare_task_context, authority_refusal)
             budget_remaining = cap_info.get("budget_remaining")
 
             usage: Dict[str, Any] = {}

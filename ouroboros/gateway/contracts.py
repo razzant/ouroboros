@@ -154,6 +154,8 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     # The confirmed work this final answer replies about (finish_task about_work): a direct turn's
     # terminal frame addresses exactly the task this owner turn started or told, never a fresher id.
     about_work_task_id: NotRequired[str]
+    reply_model: NotRequired[str]  # the model whose own reply wrote exactly this answer; absent = not known
+    reply_basis: NotRequired[str]  # "auto": Auto chose reply_model's turn (CLIENT_CONTRACT basis); absent otherwise
     # "finalizing": early answer during synthesis, NOT terminal; task_done settles the card/turn.
     task_phase: NotRequired[str]
     # Direct/ephemeral completed/failed/cancelled/rejected_duplicate settles activity, not early answers.

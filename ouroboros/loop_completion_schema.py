@@ -333,6 +333,7 @@ def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, 
         return ""
     if not (code := _draft_hold_cause(ctx, request, error, source_moved=source_moved, subject_refused=subject_refused)):
         return ""
+    from ouroboros.reply_model import note_answer_call, selected_answer_call
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
     # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``);
     # ``attempt``: the attempt whose call wrote these bytes, when known (``delivery_facts.note_author``)
@@ -340,6 +341,7 @@ def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, 
                                "author": request.get("_answer_route", {}),
                                **({"attempt": staged} if (staged := written_by(ctx, request, "answer")) is not None
                                   else {})}
+    note_answer_call(ctx, "draft", sha256, selected_answer_call(ctx, request))
     return ("; the whole answer this call offered is kept unselected as answer_sha256=" + sha256
             + ": after reading the new input, select it by that hash with the fresh owner-source selector, "
               "or supply complete bytes")
@@ -504,10 +506,12 @@ def staged_selection(ctx: Any, checked: dict, *, source: str, reply_later: bool)
     from copy import deepcopy
 
     from ouroboros import mermaid_check, mermaid_repair
+    from ouroboros.reply_model import note_answer_call
 
     staged = {**checked, "source": source, "reply_later": reply_later,
               **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
               "observation": deepcopy(getattr(ctx, "_completion_observation", {}))}
+    note_answer_call(ctx, "literal", "")  # this reply wrote the literal, also when a later start consumes it
     if (source == "finish_task" and mermaid_check.names_mermaid(checked.get("answer"))
             and not fixed_arguments(ctx, source, {"answer"}) and (route := mermaid_repair.authoring_route(ctx))):
         staged["_answer_route"] = route

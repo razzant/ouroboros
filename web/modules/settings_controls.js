@@ -526,6 +526,8 @@ async function writeOnce(row, state, value, options) {
             if (state.reread && sameValue(currentValue(row, fresh), value)) {
                 state.reread = false;
                 outcome = { ...outcome, state: 'saved', message: '', details: '' };
+            } else if (outcome.state === 'changed_elsewhere') {
+                outcome = { ...outcome, read: fresh };  // the document this conflict was read as: a caller's baseline
             }
         } catch { /* the row keeps saying what it knows */ }
     }

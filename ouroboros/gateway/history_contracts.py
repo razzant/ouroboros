@@ -339,6 +339,8 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     own_time_title: bool
     schedule_name: str
     initiator: str
+    reply_model: str  # the model whose own reply wrote exactly this answer; absent = not known
+    reply_basis: str  # "auto": Auto chose reply_model's turn (CLIENT_CONTRACT basis); absent otherwise
     continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool

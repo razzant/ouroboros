@@ -95,7 +95,7 @@ export function markSwarmLabel(feed, row, bubble = ownBubble(feed, row)) {
     word.textContent = 'Swarm';
     label.append(word);
     const dot = doc.createElement('span');
-    dot.className = 'msg-swarm-sep';
+    dot.className = 'msg-time-sep';
     dot.setAttribute('aria-hidden', 'true');
     dot.textContent = '·';
     time.prepend(label, dot);

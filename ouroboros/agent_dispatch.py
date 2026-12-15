@@ -437,11 +437,9 @@ def _initial_effort_for(task: Dict[str, Any], task_type: str, *, settings: Optio
 
     For a delegated child this is what ``resolve_subagent_dispatch`` derived and
     wrote onto the record moments ago — read back rather than recomputed so the
-    loop runs the effort the record states. For
-    everything else, and for an unrecognized STORED value (durable data outlives the
-    schema that wrote it), it is the task-type default directly — or, when the task
-    names a model ROLE in its metadata (a consciousness wake-up), that role's effort
-    slot: the role owns its effort the way it owns its account binding.
+    loop runs the effort the record states. For other tasks, a model-named
+    level wins over a valid stored level. A validated Auto lead comes next,
+    before the model role's effort slot or the task-type default.
     """
     stored = str(task.get("reasoning_effort") or "").strip().lower()
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
@@ -452,6 +450,10 @@ def _initial_effort_for(task: Dict[str, Any], task_type: str, *, settings: Optio
             return named
     if stored in EFFORT_SCALE:
         return stored
+    from ouroboros.auto_route import lead_effort
+
+    if recommended := lead_effort(metadata):  # Auto's word for the model it chose: after every explicit level
+        return recommended
     role = str(metadata.get("model_role") or "").strip().lower()
     return resolve_effort(role or task_type, settings=settings)
 

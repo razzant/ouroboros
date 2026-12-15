@@ -34,6 +34,7 @@ from ouroboros.finalization_timing import finalization_child_scope
 from ouroboros.loop_nudges import accept_handover_selection
 from ouroboros.observability import timed_phase
 from ouroboros.outcomes import reviewable_effect_projection
+from ouroboros.reply_model import accept_answer_call, note_answer_call, noted_answer_call
 from ouroboros.task_finalization import schedule_report_ctx, set_terminal_host_notice, set_terminal_plan_review_open
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.task_carrier import execution_kind
@@ -362,11 +363,7 @@ def _unaccepted_delivery_binding(
     }
 
 
-def _publish_delivery_candidate(
-    tools: ToolRegistry,
-    candidate: DeliveryCandidate,
-    llm_trace: Dict[str, Any],
-) -> None:
+def _publish_delivery_candidate(tools: ToolRegistry, candidate: DeliveryCandidate, llm_trace: Dict[str, Any]) -> None:
     """Publish subject/control facts; the complete answer remains loop-local."""
     from ouroboros.observability import redact_projection
 
@@ -538,10 +535,7 @@ def _degrade_retained_delivery_candidate(
     return candidate
 
 
-def _merge_finalization_trace(
-    llm_trace: Dict[str, Any],
-    returned_trace: Any,
-) -> Dict[str, Any]:
+def _merge_finalization_trace(llm_trace: Dict[str, Any], returned_trace: Any) -> Dict[str, Any]:
     """Merge a forced-path trace without duplicating the live trace object."""
 
     if not isinstance(returned_trace, dict) or returned_trace is llm_trace:
@@ -582,6 +576,8 @@ def hold_completion_response(content: Any, tools: ToolRegistry, ctx: Any, trace:
     if not recorded:
         ctx.messages.append(row)
     tools._ctx._completion_held_sha256 = "" if private else hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    note_answer_call(tools._ctx, "held", tools._ctx._completion_held_sha256,  # a held selection's words are not this reply's
+                     noted_answer_call(tools._ctx, "kept", candidate.revision) if selected and candidate else None)
     door = completion_schema(tools, getattr(ctx, "tool_schemas", None))
     notice = ("[SYSTEM NOTICE] " + ("Selected completion was held. Use " if selected else "No completion selection was made. Use ") + door +
               " to finish or stop, or continue work. Retained answer_sha256=" +
@@ -732,6 +728,7 @@ def consume_completion_request(tools: ToolRegistry, ctx: Any, trace: dict, conte
         return False
     if request.get("reply_later"):
         request = {**request, "answer": _loop()._extract_plain_text_from_content(content), "reply_later": False}
+        note_answer_call(tool_ctx, "literal", "")  # the words are this later reply's, not the request's
     observation = request.get("observation") or {}
     candidate = getattr(tool_ctx, "_delivery_candidate", None)
     calls = (trace.get("tool_calls") or [])[int(observation.get("tool_count") or 0):]
@@ -1221,6 +1218,8 @@ def _prepare_delivery_candidate(content: Any, tools: ToolRegistry, limit_ctx: An
     if isinstance(candidate, DeliveryCandidate):
         if fresh:
             from ouroboros.mermaid_repair import pending_locator
+            if not (explicit or same):  # this reply's prose, also when it repeats the kept answer
+                note_answer_call(tools._ctx, "kept", candidate.revision)
             candidate.finalization_control = "candidate"
             tools._ctx._delivery_repair = pending_locator(tools._ctx, repair_step, candidate.content_sha256)
         candidate.quiet = quiet
@@ -1536,6 +1535,7 @@ def _no_tool_final_answer(
     from ouroboros.swarm_receipt import retain_comparison
     retain_comparison(tools._ctx)
     accept_handover_selection(tools._ctx, llm_trace)
+    accept_answer_call(tools._ctx, limit_ctx.accumulated_usage, candidate)
     tools._ctx._selected_answer_context = None if stopping else selected
     return _loop()._handle_text_response(str(content or ""), llm_trace, limit_ctx.accumulated_usage)
 

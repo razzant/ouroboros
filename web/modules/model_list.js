@@ -66,10 +66,14 @@ export function modelSearchField(doc, listId) {
  * runs on: a catalog price is said only where that tier pays it. `onRoute(route)` takes a pick (null: follow Main),
  * `onPin(route, pinned)` a Pin, `onSettings()` the way to Settings › Accounts and keys where nothing but Main can lead,
  * `onLeave({focus})` an Escape with nothing typed; `onPaint()` follows every repaint.
+ * `auto()` (a composer's, with Main's row) is Auto in Main as the settings say it, `{ enabled, facts }`, or null where
+ * nothing of it is read: its row Auto stands first. On, it follows Main like Main's row (Auto judges only a scope that
+ * follows Main) and a pinned scope is told Auto does not apply to it; off, it opens Settings › Models › Auto in Main
+ * (`onAutoSettings()`).
  * Returns `{ paint, destroy }`.
  */
 export function createModelList({ el, input, id, store, main, current, recents, follows = () => false, mainRow = 'follow',
-    mainFacts = null, lead = null, tierOf = () => undefined, onRoute, onPin = () => {}, onSettings = () => {},
+    mainFacts = null, auto = null, onAutoSettings = () => {}, lead = null, tierOf = () => undefined, onRoute, onPin = () => {}, onSettings = () => {},
     onLeave = () => {}, onPaint = () => {} }) {
     // `key` is the active row's model (its data-row), `nav` whether the arrows made it active, `shown` the row and cell
     // last scrolled into view.
@@ -125,11 +129,26 @@ export function createModelList({ el, input, id, store, main, current, recents, 
             if (found.length > LIST_ROWS) section(fmt('{n} more · keep typing', { n: found.length - LIST_ROWS }));
         };
         if (!search.query && !search.only) {
+            const autoSaid = mainRow && mainRoute ? auto?.() : null;
+            if (autoSaid) {
+                // Auto's row: on, the one way to follow Main under Auto (Main's row is the same choice); off, the way to it.
+                picks.set('auto', autoSaid.enabled ? { main: true, route: mainRoute } : { autoSettings: true });
+                parts.push(`<div role="row" class="chat-model-row chat-model-auto" data-row="auto" aria-selected="${Boolean(autoSaid.enabled && following)}"`
+                    + ` data-auto="${autoSaid.enabled ? 'on' : 'off'}"><span role="gridcell" class="chat-model-gridcell chat-model-cell"><span class="chat-model-auto-mark" aria-hidden="true">✦</span>`
+                    + `<span class="chat-model-row-id">${esc(autoSaid.enabled ? 'Auto' : 'Auto (off)')}</span>`
+                    + (autoSaid.enabled ? `<span class="chat-model-row-facts" data-i18n-skip>${esc(autoSaid.facts || '')}</span></span></div>`
+                        : `<span class="chat-model-row-facts">${esc('Turn on: Settings › Models › Auto in Main')}</span></span></div>`));
+                // A scope with its own model is never judged: said where the choice is made.
+                if (autoSaid.enabled && !following) {
+                    parts.push(`<p class="chat-model-note chat-model-auto-hint" role="presentation">${esc('Auto does not apply: this room has its own model. Choose Auto to let Auto choose the model.')}</p>`);
+                }
+            }
             if (mainRow && mainRoute) {
                 // Main's row: the way to follow Main, for a work or a room.
                 const said = describe(mainRoute, { main: true });
                 picks.set('main', { main: true, route: mainRoute });
-                parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following, kind: 'main',
+                // Under Auto, following Main is Auto's row: one row is the current choice, never both.
+                parts.push(rowMarkup('main', said, { name: tr('model.row.main', 'Main'), selected: following && !autoSaid?.enabled, kind: 'main',
                     facts: mainFacts?.() || fmt('Follows Main · {model}', { model: said.short }) }));
             }
             // A composer's one line above its rows: composed (it may name an account), so the overlay leaves it.
@@ -257,6 +276,7 @@ export function createModelList({ el, input, id, store, main, current, recents, 
         const act = search.picks.get(row?.dataset?.row);
         if (!act) return;
         if (act.settings) { onSettings(); return; }
+        if (act.autoSettings) { onAutoSettings(); return; }
         if (act.sources !== undefined) { search.sources = act.sources; paint(); return; }
         if (act.only !== undefined) {
             Object.assign(search, { only: act.only, query: '', active: -1, key: '', cell: 0, nav: false });

@@ -99,14 +99,14 @@ def _fallback_rows(source, model, slot=None):
 def _run_cross_model_fallback_chain(
     *, llm, ctx, tools, messages, active_model, active_use_local, tool_schemas,
     active_effort, max_retries, drive_logs, task_id, round_idx, event_queue,
-    accumulated_usage, task_type, emit_progress, context_fit_plan,
-    active_context_mode,
+    accumulated_usage, task_type, emit_progress, context_fit_plan, active_context_mode,
 ) -> tuple:
     """Try the configured routes other than the acting binding ahead of any further wait. An eligible unknown
     outcome moves on with facts-only recovery input (a real, possibly charged generation); an ineligible
     one (an accepted operation still readable) or a spent deadline stops the walk. A round whose own
     failure is an outage or an unknown outcome keeps that failure as its wait when none answers."""
     from ouroboros.failure_classification import attempts_per_model, fallback_attempt_announcer
+    from ouroboros.auto_route import elsewhere_effort
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence, received_terminal_failure, restorable_provider_failure)
     from ouroboros.model_slots import local_lane_label, route_binding, task_model_binding
@@ -188,7 +188,7 @@ def _run_cross_model_fallback_chain(
             rows, schemas = messages, tool_schemas
         slot.context_fit_plan, slot.messages, slot.active_context_mode = plan, rows, mode
         return _loop()._RoundModelCallContext(llm=llm, messages=rows, tools=tools, context_fit_plan=plan,
-            active_model=model, tool_schemas=schemas, active_effort=active_effort, max_retries=max_retries,
+            active_model=model, tool_schemas=schemas, active_effort=elsewhere_effort(slot, model, active_effort), max_retries=max_retries,
             drive_logs=drive_logs, task_id=task_id, round_idx=round_idx, event_queue=event_queue,
             accumulated_usage=accumulated_usage, task_type=task_type, active_use_local=use_local,
             active_context_mode=mode, drive_root=pathlib.Path(drive_logs).parent,

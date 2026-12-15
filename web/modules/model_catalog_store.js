@@ -24,6 +24,7 @@ import {
 import { MODEL_CATALOG_TIMEOUT_MS, catalogReadFailed, invalidateModelCatalogReads, mergeModelCatalog } from './settings_catalog.js';
 import { buildModelIndex, normalizeRoute, routeKey, routeSource, sameRoute } from './chat_model_routes.js';
 import { readRemoteEngines } from './computers.js';
+import { autoRouteOf } from './model_role_values.js';
 
 const CATALOG_FRESH_MS = 5 * 60 * 1000;
 // A computer's own catalog is read with the sheet's, again after half a minute: its tunnel opens and closes.
@@ -146,7 +147,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         recentsAgain: false, served: [], pins: [], pinning: new Map(), pinSeq: 0, pinOut: 0, pinWriting: null,
         pinsWritten: 0, connections: null, connectionsReading: null, connectionsAgain: false,
         index: null, tiers: null, cacheTier: null, readTier: null,
-        mainAccount: null, mainAccountRoute: null, details: new Map(), processingSelector: null, processingProbe: null,
+        mainAccount: null, mainAccountRoute: null, autoRoute: null, details: new Map(), processingSelector: null, processingProbe: null,
         generation: null, detailEpoch: 0, revisions: null,
         // `sourceEpoch` counts connection changes; until a catalog read sent under the latest one answers, the
         // transport of `staleSources` (null: every API row's) is told by no earlier read; `readAgain`: one is owed.
@@ -354,6 +355,7 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
         state.revisions = revisions;
         adoptTiers({ main: mainOption(settings, MODEL_PROCESSING_PREFERENCES_KEY), default: '' });
         state.mainAccount = mainOption(settings, MODEL_ACCOUNTS_KEY);
+        state.autoRoute = autoRouteOf(settings);  // Auto in Main as saved: the composer's Auto row and capsule
         state.mainAccountRoute = Object.hasOwn(settings, 'USE_LOCAL_MAIN') ? mainRoute(settings) : null;
         state.connectionsFailed = false;
         // The tier a call is sent with: another one than before makes the held catalog stale (the next opened capsule
@@ -458,6 +460,8 @@ export function createModelCatalogStore({ readCatalog = () => fetchCatalog(), re
             return (route && detailed(route) && state.details.get(route.model)) || null;
         },
         /** Main's account ('' is Auto). With a route, require that the settings read or write named that exact Main. */
+        /** Auto in Main as the settings last read say it (`autoRouteOf`), null until a settings document was read. */
+        autoRoute: () => state.autoRoute,
         mainAccount: (route) => (route === undefined || sameRoute(normalizeRoute(route), state.mainAccountRoute) ? state.mainAccount : null),
         /** The revision of the API connection `route` sends to, as the settings last read named it: '' where the route
          *  has no such connection, null where none was read (nothing can then be bound to it). */

@@ -106,12 +106,15 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     """Select the offer before reading its writer or display proof. A refused draft supplies its own writer even
     beside an equal kept answer. Only a kept answer or whole held response can already have been checked. A new
     literal is this call's own words. The kept unshown answer and the refused draft can name their own send
-    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair."""
+    (``_drafted_by``); other hashes select bytes but name no send, so those words are checked without a paid repair.
+    The call that wrote the chosen words rides apart from that send (``reply_model.selected_answer_call``): the
+    answer's author, who may not be its selector."""
     from ouroboros.mermaid_repair import written_by as is_authoring_route
+    from ouroboros.reply_model import note_answer_call, selected_answer_call
 
     tool_ctx, literal = tools._ctx, "answer" in request
     prior = getattr(tool_ctx, "_delivery_candidate", None)
-    was_noted = noted(prior)
+    was_noted, wrote = noted(prior), selected_answer_call(tool_ctx, request, kept=prior, draft=draft)
     proof, named = getattr(tool_ctx, "_display_checked", None) or {}, request.get("answer_sha256")
     by_hash = not literal and prior is not None and named == prior.content_sha256
     offered = (getattr(tool_ctx, "_completion_offered", None) or {}) if draft else {}
@@ -137,6 +140,7 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
         attempt = offered.get("attempt") if draft else written_by(tool_ctx, request, "answer") if literal else None
         route = request.get("_drafted_by") if draft else request.get("_answer_route") if literal else None
         note_author(tool_ctx, candidate.content_sha256, attempt, route=route)
+    note_answer_call(tool_ctx, "kept", candidate.revision, wrote)
     note_checked(tool_ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:

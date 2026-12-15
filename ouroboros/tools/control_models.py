@@ -251,11 +251,15 @@ def start_choice(ctx, model: str, basis: dict | None, project_id: str, *, model_
 
 def tactical_switch_refusal(ctx, model: str, use_local: bool, *, role: str = "") -> str:
     """Refusal of this work's own switch ("" when allowed). An ordinary switch and Return judge the same actual role:
-    the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``."""
+    the one this turn's calls run in, its primary's (``owner_model.primary_target``); with no recorded primary, ``lead``.
+    Under a lead Auto wrote, judged or not, no priced API is taken (``auto_route.switch_refusal``)."""
+    from ouroboros.auto_route import switch_refusal
     from ouroboros.remote_recipients import work_choice_refusal
     primary = getattr(ctx, "primary_route", None)
     role = role or (str(primary.get("role") or "") if isinstance(primary, dict) else "")
     meta = getattr(ctx, "task_metadata", None) or {}
+    if refusal := switch_refusal(meta, model, use_local):  # Auto's work: the mind's own switch opens no paid answer
+        return refusal
     tid = str(getattr(ctx, "task_id", "") or "")
     root = canonical_data_root(ctx) if getattr(ctx, "drive_root", None) else None
     rtid = str(getattr(ctx, "root_task_id", "") or meta.get("root_task_id") or "")

@@ -383,7 +383,7 @@ def _switch_model_entry() -> ToolEntry:
             "model_as_typed": {"type": "boolean", "default": False, "description": "With owner_words, use exact typed id despite catalog suggestions; stays unverified and grants no extra model authority."},
             "owner_words": {"type": "string", "description": "Human's verbatim words or complete pressed label; host verifies the cited source."},
             "scope": {"type": "string", "enum": ["work", "room", "new", "main"], "default": "work",
-                      "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching; in Cyber Pro use the settings writer for your own room/Main changes."},
+                      "description": "With owner_words: work sets this work's primary; room saves its room's model; new saves new Main/room default; main changes Main role. Without a cite, work keeps Main/Light switching (under Auto, no priced API); in Cyber Pro use the settings writer for your own room/Main changes."},
             "project_id": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
                            "description": "Scope room: room id, list of ids, or '*' (all active rooms); omit for this work's room."},
             "match_model": {"type": "string",

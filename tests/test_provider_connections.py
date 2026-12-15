@@ -8,6 +8,8 @@ keep their capability/window fingerprints byte for byte. Keys are fixtures.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ouroboros.llm_attempt import ConnectionUnavailable, ProviderPolicyRefusal
@@ -191,6 +193,15 @@ def test_references_name_rows_whose_connection_cannot_serve():
     assert connection_references(_settings([ROWS[0]], OUROBOROS_MODEL_SAFETY="openrouter@gone::x/y")) == [
         {"setting": "OUROBOROS_MODEL_SAFETY", "route": "openrouter@gone::x/y", "connection": "openrouter@gone",
          "reason": "missing"}]
+
+
+def test_references_name_the_auto_evaluator_whose_key_is_gone():
+    auto = {"enabled": True, "evaluator": "anthropic@k2::claude-sonnet-5-5", "routine": "claudexor::codex=a", "complex": "claudexor::codex=b"}
+    assert connection_references(_settings(OUROBOROS_AUTO_ROUTE=json.dumps(auto))) == []
+    assert connection_references(_settings([ROWS[0]], OUROBOROS_AUTO_ROUTE=json.dumps(auto))) == [
+        {"setting": "OUROBOROS_AUTO_ROUTE", "entry": "evaluator", "route": auto["evaluator"], "connection": "anthropic@k2",
+         "reason": "missing"}]
+    assert connection_references(_settings(OUROBOROS_AUTO_ROUTE="not json")) == []
 
 
 @pytest.mark.parametrize("raw,fragment", [

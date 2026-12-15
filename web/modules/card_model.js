@@ -57,6 +57,7 @@ const BASIS_WORDS = Object.freeze({
     place: ['model.basis.place', 'its place\'s model'],
     circle: ['model.basis.circle', 'its circle\'s model'],
     presence: ['model.basis.presence', 'started on Light'],
+    auto: ['model.basis.auto', 'Auto chose it'],
 });
 // The bases a card's face names: a model somebody chose for this work. An inherited one (Main, its room, place or
 // circle, a role it follows, Presence's Light) is the routine case, so its words stay in the sheet, the fact's

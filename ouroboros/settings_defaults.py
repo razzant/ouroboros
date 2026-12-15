@@ -127,6 +127,9 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     # Blank follows Main / is Default. Never a role's key: no role's model, account, window or tier moves with them.
     "OUROBOROS_MAIN_CHAT_MODEL": "",
     "OUROBOROS_MAIN_CHAT_PROCESSING": "",
+    # Auto: which subscription model a new unpinned Main request runs on (auto_route; its evaluator alone may be a
+    # metered one). JSON object; empty is off.
+    "OUROBOROS_AUTO_ROUTE": "{}",
     # Worker lanes; empty means "use OUROBOROS_MODEL" (one model by default, per-lane
     # override optional). HEAVY = mutative first-level subagents; LIGHT = auto/deep bulk.
     "OUROBOROS_MODEL_HEAVY": OPENROUTER_DEFAULTS["heavy"],

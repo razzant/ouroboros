@@ -96,14 +96,14 @@ def clean_model_title(text: object, max_len: int = MAX_PROJECT_NAME) -> str:
     return line
 
 
-def visible_model_title(msg: Any, usage: Any) -> str:
+def visible_model_title(msg: Any, usage: Any, clean: Any = clean_model_title) -> str:
     """The title a model reply visibly carries, or "" when the reply is no usable answer.
 
     Reads the provider's own terminal facts (``reply_usability``: a refusal, filter or failed reply; a cut at the
     output limit) and only the reply's visible words: the round's one visible-text rule (``loop_messages``: no
     thinking, reasoning or Gemini ``thought`` part, whose marker may sit on an untyped part), and on a Responses reply
-    that marks its phases only the ``final_answer`` text, never commentary. Lexical cleanup stays
-    ``clean_model_title``'s."""
+    that marks its phases only the ``final_answer`` text, never commentary. Lexical cleanup stays ``clean``'s
+    (``clean_model_title``; a caller that must see the whole visible reply passes its own)."""
     from ouroboros._usage_response import (
         CONTENT_REFUSAL_FINISH_REASONS, OUTPUT_LIMIT_FINISH_REASONS, response_finish_reason, usage_reply_unfinished,
         usage_reply_usability,
@@ -120,7 +120,7 @@ def visible_model_title(msg: Any, usage: Any) -> str:
     content = msg.get("content") if final is None else final
     if isinstance(content, list):
         content = [block for block in content if isinstance(block, dict) and not block.get("thought")]
-    return clean_model_title(_visible_round_text(content))
+    return clean(_visible_round_text(content))
 
 
 def _naming_timeout_sec() -> float:

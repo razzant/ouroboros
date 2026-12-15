@@ -1201,13 +1201,15 @@ def start_gate_refuses(task: Mapping[str, Any], root: Any, settings: Any) -> boo
     route resolved under ``settings`` (the snapshot the turn starts with): its own first step is the funded read
     (room: no tariff is read), and only at a reached limit its tariff is read on this thread. It runs in one wait of
     the unstarted preparation (``retry_presend``): the store's typed contention waits and the turn starts once, so only
-    a route that needs paid admission reads as a spent budget."""
+    a route that needs paid admission reads as a spent budget. A request Auto will judge is priced on the lead it opens
+    on (``auto_route.gate_work``), never on Main's route it cannot reach."""
     from ouroboros._usage_wait import retry_presend
+    from ouroboros.auto_route import gate_work
     from ouroboros.config import task_settings_scope
 
     def refuses() -> bool:
         with task_settings_scope(settings):
-            return needs_paid_admission(task, root=root)
+            return needs_paid_admission(gate_work(task), root=root)
 
     return retry_presend(refuses, check=False, before_task_start=True)
 

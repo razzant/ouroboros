@@ -355,7 +355,7 @@ const REFERENCE_ROLE_LABELS = Object.freeze({
     OUROBOROS_MODEL: 'Main', OUROBOROS_MODEL_LIGHT: 'Light', OUROBOROS_MODEL_SAFETY: 'Safety Supervisor',
     OUROBOROS_MODEL_VISION: 'Vision', OUROBOROS_MODEL_CONSCIOUSNESS: 'Consciousness',
     OUROBOROS_MODEL_FALLBACKS: 'Fallback', OUROBOROS_MODEL_FALLBACK: 'Fallback', OUROBOROS_WEBSEARCH_MODEL: 'Web search',
-    OUROBOROS_MODEL_DEEP_SELF_REVIEW: 'Deep review', OUROBOROS_SUBAGENTS: 'Agents',
+    OUROBOROS_MODEL_DEEP_SELF_REVIEW: 'Deep review', OUROBOROS_SUBAGENTS: 'Agents', OUROBOROS_AUTO_ROUTE: 'Auto in Main',
 });
 
 /** The rows a save's answer names as still pointing at a key that cannot send (`connection_references`). */
@@ -931,6 +931,7 @@ function undiscoveredLabel(value, known) {
  * @param {string} [args.sourcesState] the sources' read state, so a list not read whole says how far it was read
  * @param {boolean} [args.includeSessions] false where an agent session cannot be delivered
  * @param {boolean} [args.includeSubscriptions] false where a subscription model cannot be delivered
+ * @param {boolean} [args.includeApi] false where a model paid by key cannot be delivered
  * @param {object} [args.providerProfiles] setup-contract profiles, for a saved provider's label
  */
 // A source list not read whole, as far as its read went; a read still out, or not started, is "not read yet".
@@ -940,7 +941,7 @@ const SOURCES_UNREAD = { failed: 'Model sources could not be read', transport: '
 export function routeChoiceGroups({
     harnesses = [], modelSources = [], sourceDescriptors = modelSources, providers = [], connections = [], currentChoice = '',
     catalogKnown = true, sourcesKnown = catalogKnown, accountsKnown = true, includeSessions = true,
-    includeSubscriptions = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '', remoteEngines = [],
+    includeSubscriptions = true, includeApi = true, providerProfiles = {}, hasConfiguredAccounts = false, retryHere = false, sourcesState = '', remoteEngines = [],
 } = {}) {
     const sessionValues = (harnesses || [])
         .filter((harness) => harness && harness.id)
@@ -992,7 +993,7 @@ export function routeChoiceGroups({
                     : 'No model sources listed: connect one in Accounts')
                 : sourcesKnown ? 'No model sources listed; accounts have not been checked'
                     : `${SOURCES_UNREAD[sourcesState] || 'Model sources not read yet'}: press Read again ${retryHere ? 'below' : 'in Models'}` }] }] : []),
-        { label: 'API keys', options: apiValues },
+        ...(includeApi ? [{ label: 'API keys', options: apiValues }] : []),
         ...(includeSessions ? [sessionValues.length
             ? { label: 'Agents · sessions', options: sessionValues }
             : { label: 'Agents · sessions', options: [{

@@ -254,7 +254,7 @@ test('the label: `Swarm ·` before the time, only for an owner row the host acce
         assert.equal(label.className, 'msg-swarm');
         assert.equal(label.children.at(-1).textContent, 'Swarm');
         assert.equal(label.title, 'Sent while Subagents was on Swarm');
-        assert.deepEqual([dot.className, dot.textContent, dot.getAttribute('aria-hidden')], ['msg-swarm-sep', '·', 'true']);
+        assert.deepEqual([dot.className, dot.textContent, dot.getAttribute('aria-hidden')], ['msg-time-sep', '·', 'true']);
         assert.equal(markSwarmLabel(feed, row, bubble), false, 'once');
     } finally { restoreDom(prior); }
 });

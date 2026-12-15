@@ -38,9 +38,26 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { computerMarkHtml, computersOf, connected, engineOf } from './computers.js';
 import { apiRouteParts } from './harness_presentation.js';
 import { CONFIRMATION_FIELD, confirmRecipients, withRecipients } from './recipient_disclosure.js';
+import { parseModelSource } from './route_editor_primitives.js';
 import {
     MAIN_CHOICE, describeRoute, normalizeChoice, normalizeRoute, routeSource, sameRoute, sourceUnlisted,
 } from './chat_model_routes.js';
+
+/** One of Auto's routes in the owner's short word: `subscription:codex::gpt-6.2-astra` → `Astra` (a model whose name
+ *  ends in no word is said whole). */
+export function autoRouteName(value) {
+    // The model id alone: past a route's head (`claudexor::codex=`, `subscription:codex::`, `kind@name::`) and a vendor (`openai/`).
+    const parsed = parseModelSource(String(value || '')).model || String(value || '');
+    const model = parsed.split(/::|=/).pop().split('/').pop().trim() || parsed;
+    const tail = model.split(/[-_]/).pop() || '';
+    return /^[a-z]+$/i.test(tail) ? tail[0].toUpperCase() + tail.slice(1) : model;
+}
+/** Auto's row in the sheet, from the saved routes: `Luna decides: Terra / Sol / Astra` (Simple only where it has a model). */
+export function autoRouteFacts(auto) {
+    const answers = ['simple', 'routine', 'complex'].map((field) => auto?.[field]).filter(Boolean).map(autoRouteName);
+    return auto?.evaluator ? fmt('{evaluator} decides: {answers}', { evaluator: autoRouteName(auto.evaluator), answers: answers.join(' / ') })
+        : answers.join(' / ');
+}
 
 /** Whether two saved choices are one: both follow Main, or both name the same route. */
 export const sameChoice = (one, other) => one?.kind === other?.kind
@@ -69,7 +86,7 @@ export const CHAT_NOT_READ = 'This chat’s model is not read from Ouroboros yet
  */
 export function createModelControl({
     el, row, projectId = '', chatId = projectId ? null : 1, save = apiClient.ownerChatModel,
-    saveTier = apiClient.ownerChatProcessing, openSettings = () => {},
+    saveTier = apiClient.ownerChatProcessing, openSettings = () => {}, openAutoSettings = () => {},
     showToast = () => {}, refreshState = () => {}, onLayout, onSettled, onNewWork = () => {},
     askTier = confirmChatUltrafast, askRecipients = openConfirmDialog, store = modelCatalog,
     isStack = () => isStackLayout(), isCoarse = () => isCoarsePointer(),
@@ -126,6 +143,13 @@ export function createModelControl({
     let detailAsked = null;  // the routed value whose own endpoints the open sheet asked for
 
     const follows = () => state.choice.kind === 'main';
+    // Auto in Main as saved (store.autoRoute: null until a settings document is read) and whether it judges new work
+    // here: only the Main chat following Main is judged (auto_route.request_words), so a Project room is never offered
+    // Auto, whose pick there would only drop the room's own model. `autoModel` is the model Auto chose for this room's
+    // last answer that said so (chat_text_bubble.js `ouro:auto-reply`).
+    const autoSaved = () => (isMain ? store.autoRoute?.() || null : null);
+    const autoJudges = () => follows() && autoSaved()?.enabled === true;
+    let autoModel = '', autoAt = '';
     // The model a saved choice means now: following Main is Main's model, wherever Main went.
     const routeOf = (choice) => (choice.kind === 'main' ? state.main : normalizeRoute(choice));
     const shown = () => routeOf(state.choice);
@@ -205,15 +229,18 @@ export function createModelControl({
         // after the words it stands beside, and a key of hand-picked fields would hide that change.
         const mark = sourceMark(said);
         if (mark !== markKey) { markKey = mark; glyph.innerHTML = mark; }
-        // Whose model this is: Main's, or its own source's.
+        // Whose model this is: Main's, or its own source's; Auto while Auto judges new work here.
         const sourceNamed = Boolean(said) && !follows();
-        const words = sourceNamed ? said.sourceLabel : 'Main';
+        const auto = autoJudges();
+        el.dataset.auto = String(auto);
+        const words = auto ? 'Auto' : sourceNamed ? said.sourceLabel : 'Main';
         if (words !== nameWords) {  // the overlay may have translated the word it was given
             nameWords = words;
-            if (sourceNamed) name.dataset.i18nSkip = ''; else delete name.dataset.i18nSkip;  // a source's name is not chrome
+            if (sourceNamed && !auto) name.dataset.i18nSkip = ''; else delete name.dataset.i18nSkip;  // a source's name is not chrome
             name.textContent = words;
         }
-        const model = said ? said.short : '—';
+        // Under Auto the value is the model it chose for the last judged answer here, none before one.
+        const model = auto ? autoModel : said ? said.short : '—';
         if (value.textContent !== model) value.textContent = model;
         // A tier other than Standard is said beside the model, closed too (owner 12.11: the word only when not Standard).
         const tier = resolved();
@@ -236,7 +263,9 @@ export function createModelControl({
         computerEl.hidden = !computer;
         const facts = said ? { model: `${said.short}${tierText ? `, ${tierText}` : ''}${where ? `, on ${where}` : ''}`,
             source: said.sourceLabel } : null;
-        head.setAttribute('aria-label', !facts ? 'Model for new work: not read yet'
+        head.setAttribute('aria-label', auto ? (autoModel ? fmt('Model for new work: Auto, last chosen {model}. Settings › Models › Auto in Main.', { model: autoModel })
+                : 'Model for new work: Auto. Settings › Models › Auto in Main.')
+            : !facts ? 'Model for new work: not read yet'
             : isMain ? fmt(follows() ? 'Model for new work here and in new rooms: {model}, {source}. Set in Settings › Models.'
                 : 'Model for new work here and in new rooms: {model}, {source}.', facts)
                 : fmt(follows() ? 'Model for new work here: {model}, {source}. Set in Settings › Models.'
@@ -464,6 +493,9 @@ export function createModelControl({
                 store, main: () => state.main, current: () => pickable(shown()), tierOf, lead: leadNote,
                 // Main's row stands in both Project rooms and the Main chat so a detached chat can return to Follow Main in one tap.
                 mainRow: 'follow', follows: () => follows(), mainFacts,
+                // Auto first: on, the way to follow Main under Auto; off, the way to Settings › Models › Auto in Main.
+                auto: () => { const saved = autoSaved(); return saved ? { enabled: saved.enabled === true, facts: autoRouteFacts(saved) } : null; },
+                onAutoSettings: () => { closeSheet(); openAutoSettings(); },
                 // The room's model now, then the owner's recent ones: the row it stands on is always in view.
                 recents: () => [pickable(shown()), ...store.recents()].filter(Boolean),
                 onRoute: (route) => { closeSheet({ focus: true }); pick(route); },
@@ -504,6 +536,18 @@ export function createModelControl({
         destroy() {},
     };
     const unsubscribe = store.subscribe(() => { if (!state.destroyed) render(); });
+    // The model Auto chose for an answer in this room's own feed (the composer's pane holds both), the latest by its time.
+    const pane = row?.closest?.('.chat-input-wrap')?.parentElement || null;
+    const onAutoReply = (event) => {
+        const { model = '', ts = '' } = event?.detail || {};
+        if (!model || (pane ? !pane.contains?.(event.target) : !isMain) || (ts && autoAt && ts < autoAt)) return;
+        autoModel = String(model);
+        autoAt = String(ts || autoAt);
+        if (!state.destroyed) render();
+    };
+    doc?.addEventListener?.('ouro:auto-reply', onAutoReply);
+    // Whether Auto is on comes with the settings document the window holds (the sheet's own read, a Settings page):
+    // a closed capsule reads nothing of its own.
     render();
 
     return {
@@ -596,6 +640,7 @@ export function createModelControl({
             state.destroyed = true;
             closeSheet();
             unsubscribe();
+            doc?.removeEventListener?.('ouro:auto-reply', onAutoReply);
             head.removeEventListener('click', onHead);
         },
     };

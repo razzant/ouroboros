@@ -34,6 +34,7 @@ from typing import Any, Dict, List
 
 from ouroboros.utils import json_dumps_utf8, path_for_prose, sanitize_tool_result_for_log, truncate_review_artifact
 from ouroboros.observability import stamp_finalization_enqueue
+from ouroboros.reply_model import reply_authorship
 
 log = logging.getLogger(__name__)
 
@@ -400,6 +401,18 @@ def prepare_terminal_send_event(
     if not presence and origin == TERMINAL_ORIGIN_MODEL_FINAL and usage.get("wake_silent") is not True:
         from ouroboros.delivery_facts import author_of  # its run's record of who wrote exactly these bytes, not us
         send_event.update({} if (said := author_of(ctx, text)) is None else {"reply_attempt": said})
+    usage.pop("reply_authorship", None)
+    if (not presence and origin == TERMINAL_ORIGIN_MODEL_FINAL and usage.get("wake_silent") is not True
+            and (authorship := reply_authorship(usage, text))):  # the accepted call wrote exactly these words; else absent
+        from ouroboros.auto_route import AUTO_SOURCE, auto_lead
+
+        live = getattr(ctx, "task_metadata", None)  # an owner's model act replaces the worker's lead, not the task's
+        if (auto_lead(live if isinstance(live, dict) else task.get("metadata")) or {}).get("source") == AUTO_SOURCE:
+            authorship["basis"] = AUTO_SOURCE  # Auto chose this turn's model (CLIENT_CONTRACT basis ``auto``)
+        usage["reply_authorship"] = authorship
+        send_event.setdefault("progress_meta", {})["reply_model"] = authorship["model"]
+        if authorship.get("basis"):
+            send_event["progress_meta"]["reply_basis"] = authorship["basis"]
     notice = str(usage.get("terminal_provider_notice") or "")
     # One voice: the host disclosure stays a typed field OF THE RESULT (CLI
     # stderr, --jsonl, parent handoff, reviewers, synthesis, the child-result
@@ -465,6 +478,10 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     origin = str(usage.get("terminal_origin") or "")
     if origin in _STAMPED_TERMINAL_ORIGINS:
         fields["terminal_origin"] = origin
+    if usage.get("reply_authorship"):
+        fields["reply_authorship"] = dict(usage["reply_authorship"])
+    elif prior.get("reply_authorship"):
+        fields["reply_authorship"] = {}  # an earlier ending's author never names this one's equal words
     if isinstance(stamp := usage.get("peer_reply"), dict):  # what a letter root's final gives its sender (peer_letters)
         fields["peer_reply"] = dict(stamp) if origin == TERMINAL_ORIGIN_MODEL_FINAL else {}
     path = str(usage.get("terminal_salvage_path") or "")

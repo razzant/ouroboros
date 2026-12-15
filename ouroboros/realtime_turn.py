@@ -9,6 +9,16 @@ from dataclasses import asdict, replace
 from ouroboros.contracts.realtime import RealtimeSetupError
 
 
+def prepare_led_turn(agent, task, prepare, refusal):
+    """Auto judges the lead (``auto_route.choose_lead``) before the RUNNING record, the effort and the context read it;
+    a refused authority is judged by nobody. Then ``prepare(task, refusal)`` runs as a turn step."""
+    if not refusal:
+        from ouroboros.auto_route import choose_lead
+
+        choose_lead(agent, task)
+    return prepare_turn_step(agent, task, prepare, task, refusal)
+
+
 def prepare_turn_step(agent, task, step, *args):
     """Attribute connector call preparation failures here, not after voice dispatch."""
     try:
