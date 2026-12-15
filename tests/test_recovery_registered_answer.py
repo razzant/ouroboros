@@ -343,10 +343,13 @@ def test_an_earlier_attempts_registered_words_cannot_become_this_attempts_answer
     assert receipt["delivery_id"] == event["delivery_id"] and receipt["task_attempt"] == 1
 
 
-@pytest.mark.parametrize("answer_state", ["owed", "delivered"])
-def test_a_timeout_keeps_the_registered_host_salvage_not_a_later_intermediate(qenv, monkeypatch, answer_state):
-    """The reaper adopts a held answer BEFORE its history salvage: a later long intermediate response
-    must not replace the preserved copy a registered host salvage points at (both are salvaged/<task>.txt)."""
+@pytest.mark.parametrize("answer_state,copy", [
+    ("owed", "current"), ("owed", "legacy"), ("delivered", "current"), ("delivered", "legacy"),
+    ("exhausted", "current"), ("owed", "current_mismatch"), ("owed", "legacy_mismatch"),
+    ("owed", "current_mismatch_with_matching_legacy"),
+])
+def test_a_timeout_keeps_the_registered_host_salvage_not_a_later_intermediate(qenv, monkeypatch, answer_state, copy):
+    """Adopt the draft matching the registered receipt, never a later response, without consulting history."""
     from pathlib import Path
 
     from ouroboros import observability
@@ -366,14 +369,39 @@ def test_a_timeout_keeps_the_registered_host_salvage_not_a_later_intermediate(qe
     monkeypatch.setattr(loop, "call_llm_with_retry", lambda *a, **k: (None, 0.0))
     text, usage, _ = loop._handle_provider_unavailable(ctx)
     assert text == answer and usage["terminal_origin"] == "host_salvage"
-    write_task_result(qenv.drive, tid, "running", result="working", task_attempt=1)
+    write_task_result(qenv.drive, tid, "running", result="working", task_attempt=1,
+                      terminal_salvage_path="earlier-answer.txt")  # merge must not carry forward an unverified pointer
     event = prepare_terminal_send_event(qenv.drive, task, text, usage,
                                         {"type": "send_message", "task_id": tid, "chat_id": 1, "text": text},
                                         presence=False)
+    assert event["text"] != answer and event["delivery_id"] == td.delivery_id_for(tid, answer)
     assert register_final_answer_owed(task, event, env_drive_root=qenv.drive) == "registered"
     if answer_state == "delivered":
         assert td.register_delivery(qenv.drive, event["delivery_id"], emitted=event)
-    preserved = Path(usage["terminal_salvage_path"])
+    if answer_state == "exhausted":
+        with monkeypatch.context() as worker:
+            worker.setattr("ouroboros.utils.in_worker_process", lambda: True)
+            td._retire_exhausted(qenv.drive, [event])
+        [exhausted] = td.terminal_answer_receipts(qenv.drive, tid)["exhausted"]
+        assert Path(exhausted["preserved_path"]).read_bytes() == event["text"].encode("utf-8")
+    current = Path(usage["terminal_salvage_path"])
+    legacy = current.with_name(f"{tid}.txt")
+    wrong_copy = copy in {"current_mismatch", "legacy_mismatch", "current_mismatch_with_matching_legacy"}
+    kept = current.rename(legacy) if "legacy" in copy else current
+    if wrong_copy:
+        wrong_path = legacy if copy == "legacy_mismatch" else current
+        wrong_path.write_bytes(latest.strip().encode("utf-8"))
+        if wrong_path == kept:
+            kept = None
+    history_reads = []
+    read_history = observability.latest_llm_response_text
+    assert read_history(qenv.drive, tid) == latest.strip()  # this really is the newest response
+
+    def watch_history(root, task_id):
+        history_reads.append(task_id)
+        return read_history(root, task_id)
+
+    monkeypatch.setattr(observability, "latest_llm_response_text", watch_history)
     monkeypatch.setattr(reaper, "_kill_and_confirm_worker_dead", lambda *a: True)
     monkeypatch.setattr(workers, "_reconcile_confirmed_dead_review_owner", lambda *a: None)
     monkeypatch.setattr(worker_health, "_retire_dead_model_consumers", lambda *a, **k: None)
@@ -391,8 +419,14 @@ def test_a_timeout_keeps_the_registered_host_salvage_not_a_later_intermediate(qe
                                 "deadline_reached": True})
     stored = load_task_result(qenv.drive, tid)
     assert stored["terminal_origin"] == "host_salvage" and stored["reason_code"] == "finalization_incomplete"
-    assert stored["result"] == answer, "the history salvage replaced the registered answer's preserved bytes"
-    assert preserved.read_text(encoding="utf-8") == answer and qenv.q.PENDING == []
+    assert stored["finalization_recovery"]["delivery_id"] == event["delivery_id"]
+    assert stored["finalization_recovery"]["answer"] == answer_state
+    if kept is None:
+        assert stored["result"] == event["text"] and not stored.get("terminal_salvage_path")
+    else:
+        assert stored["result"] == answer and stored["terminal_salvage_path"] == str(kept)
+        assert kept.read_bytes() == answer.encode("utf-8")
+    assert not history_reads and qenv.q.PENDING == []
 
 
 @pytest.mark.parametrize("attempt", [0, 2])

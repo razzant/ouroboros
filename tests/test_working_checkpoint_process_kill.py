@@ -198,9 +198,9 @@ def test_sigkill_between_checkpoint_temp_and_replace_keeps_previous_state_and_re
     assert _mentions(first, FIRST_MAIL) == 1
     assert _mentions(first, SECOND_MAIL) == 1, "the unsaved mail is delivered again, once"
     assert _unacked_beyond(drive, 2, saved["seen"]) == [], "attempt 2 acknowledged the mail it incorporated"
-    # Terminal discard owns only the named attempt files; the orphaned temp is the
+    # Terminal discard owns only its attempt's file; the orphaned temp is the
     # existing stale-temp sweep's (every boot, once older than its age guard).
-    wc.discard(drive, TASK_ID)
+    wc.discard(drive, TASK_ID, 2)
     assert temp.is_file()
     from ouroboros.temp_sweep import sweep_stale_temp_files
 

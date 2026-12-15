@@ -10,6 +10,7 @@ never write into a published inode. Every link failure keeps the copy path.
 from __future__ import annotations
 
 import contextvars
+import errno
 import gzip
 import hashlib
 import heapq
@@ -26,6 +27,7 @@ from functools import partial
 from typing import Any
 
 from ouroboros import evidence_packs as packs, store
+from ouroboros.utils import file_identity
 
 _WALK = contextvars.ContextVar("immutable_source_retention", default=None)
 # The maintenance job whose row keeps the promotion retry's durable observations (``RetentionMemo``).
@@ -33,16 +35,25 @@ MEMO_JOB = "child_ref_promotion"
 
 
 class InvalidRetainedSource(ValueError):
-    """A captured source whose own bytes fail a retention contract: unchanged bytes fail again.
+    """A deterministic retention refusal at captured bytes or a publication slot.
 
-    ``paths`` names the files the verdict also read (an attachment's placement). The
+    ``paths`` names the files the verdict also read (an attachment's placement, an absent destination). The
     retry memo watches them beside the source, so only a change reopens the walk;
     transient I/O and store contention keep their own, retryable exceptions.
     """
 
-    def __init__(self, message: str, *paths: Any):
+    def __init__(self, message: str, *paths: Any, observed=None):
         super().__init__(message)
         self.paths = tuple(str(path) for path in paths if str(path or ""))
+        self.observed = observed
+
+    def retry_facts(self) -> dict:
+        facts = {"failure_kind": "invalid_source", "watched_paths": sorted(set(self.paths))}
+        if self.observed is not None:
+            path, info = self.observed
+            stamp = file_identity(info) if info is not None else ("FileNotFoundError", errno.ENOENT)
+            facts.update(failed_path=str(path), failed_stamp=stamp)
+        return facts
 
 
 def active_walk():
@@ -346,6 +357,33 @@ def memo_epoch() -> str:
     from ouroboros import __version__
 
     return str(__version__)
+
+
+def _inventory_manifest(directory, path, task_id):
+    """Validate who owns this entry before queuing its closure. Never infer from the folder or coerce ids."""
+    from ouroboros import observability as obs
+    from ouroboros.confined_files import open_regular_file
+
+    handle, info = open_regular_file(directory, path.name)
+    with handle:
+        raw = handle.read()
+    try:
+        manifest = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidRetainedSource("unreadable call inventory manifest", observed=(path, info)) from exc
+    owner, call = (manifest.get("task_id"), manifest.get("call_id")) if isinstance(manifest, dict) else (None, None)
+    if not isinstance(owner, str) or not owner or call != path.stem:
+        raise InvalidRetainedSource("unproven call inventory identity", observed=(path, info))
+    address = obs.call_manifest_path(directory.parents[2], owner, call)
+    if address.name != path.name:
+        raise InvalidRetainedSource("call inventory identity does not match its address", observed=(path, info))
+    if owner != task_id:
+        # A sibling identity is legitimate here only if its own physical address is this directory.
+        sibling = address.parent
+        if sibling == directory or (not sibling.is_symlink() and sibling.exists() and sibling.samefile(directory)):
+            return None
+        raise InvalidRetainedSource("call inventory identity does not match its address", observed=(path, info))
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "call_id": call}
 
 
 def _vouches(read, data, node) -> bool:
@@ -720,15 +758,35 @@ class RetentionWalk:
 
     def _manifest(self, node, data):
         from ouroboros import observability as obs
+        from ouroboros.confined_files import open_regular_file
 
         raw, manifest = data
         ref, task = node["ref"], node["task_id"]
-        target = self.parent / "observability" / "calls" / task / f"{ref['call_id']}.json"
+        call = ref["call_id"]
+        target = obs.call_manifest_path(self.parent, task, call)
         same_store = (self.parent / "observability").resolve() == (self.child / "observability").resolve()
         if same_store:
             _check_open()
             return {**ref, "path": str(target.resolve())}
+        if target.parent.resolve() != obs.call_manifest_directory(self.parent.resolve(), task):
+            raise InvalidRetainedSource("linked call inventory destination", target.parent)
         _check_open()
+        try:
+            handle, info = open_regular_file(target.parent, target.name)
+        except FileNotFoundError:
+            previous = None
+        else:
+            with handle:
+                previous = handle.read()
+            try:
+                previous_manifest = json.loads(previous)
+            except (ValueError, RecursionError) as exc:
+                raise InvalidRetainedSource("unreadable call inventory destination", target,
+                                            observed=(target, info)) from exc
+            if not isinstance(previous_manifest, dict) or (previous_manifest.get("task_id"),
+                    previous_manifest.get("call_id")) != (task, call):
+                raise InvalidRetainedSource("different or unproven call owns the destination", target,
+                                            observed=(target, info))
         version = obs.write_blob(self.parent, raw.decode("utf-8"), kind="txt")
         if version["sha256"] != ref["sha256"]:
             raise ValueError("retained manifest identity changed")
@@ -754,10 +812,8 @@ class RetentionWalk:
             # real unaccounted seal behind an imported-projection marker.
             return dict(ref)
         projection["promoted_call_manifest"] = True
-        if target.exists():
-            previous = target.read_bytes()
+        if previous is not None:
             obs.write_blob(self.parent, previous.decode("utf-8"), kind="txt")
-            previous_manifest = json.loads(previous)
             if not previous_manifest.get("promoted_call_manifest"):
                 # An imported version must not hide a native seal from the
                 # monetary auditor. Its exact version is already held in CAS.
@@ -767,7 +823,15 @@ class RetentionWalk:
                 return {"path": str(target), "call_id": ref["call_id"],
                         "sha256": hashlib.sha256(previous).hexdigest()}
         _check_open()
-        result = obs.write_call_manifest(self.parent, task_id=task, call_id=ref["call_id"], manifest=projection)
+        try:
+            result = obs.write_call_manifest(self.parent, task_id=task, call_id=call, manifest=projection,
+                                             create_only=previous is None)
+        except obs.CallManifestPublicationUnsupported as exc:
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                raise InvalidRetainedSource(str(exc), target, target.parent, observed=(target, None)) from exc
+            raise FileExistsError(errno.EEXIST, "call inventory destination appeared during publication", target) from exc
         self.state["promoted_ref_count"] += 1
         return result
 
@@ -786,8 +850,7 @@ class RetentionWalk:
                                                        node["task_id"] / pending_ref["path"])}
         fact = obs._promotion_fact(pending_ref, f"{type(exc).__name__}: {exc}")
         if isinstance(exc, InvalidRetainedSource):
-            # Deterministic: remembered by basis until a watched file changes.
-            fact.update(failure_kind="invalid_source", watched_paths=sorted(set(exc.paths)))
+            fact.update(exc.retry_facts())
         obs._append_promotion_fact(self.state["pending_refs"], fact)
         self.state["status"] = "incomplete"
         node["result"] = dict(node["ref"])
@@ -839,32 +902,44 @@ class RetentionWalk:
     def inventory(self, task_id):
         from ouroboros import observability as obs
 
-        directory = self.child / "observability" / "calls" / task_id
-        if directory.resolve() == (self.parent / "observability" / "calls" / task_id).resolve():
+        directory = obs.call_manifest_directory(self.child, task_id)
+        if self.child.resolve() == self.parent.resolve():
             self.state["call_inventory_preserved"] = True
             return
-        before = directory.stat().st_mtime_ns if directory.is_dir() else None
-        inventory_ok = True
-        if directory.is_dir():
-            for path in sorted(directory.glob("*.json")):
-                _check_open()
-                try:
-                    if (path.is_symlink() or path.resolve().parent != directory.resolve()
-                            or not path.resolve().is_relative_to((self.child / "observability").resolve())):
-                        raise ValueError("physical call inventory source is outside its task store")
-                    raw = path.read_bytes()
-                except (OSError, ValueError) as exc:
-                    inventory_ok = False
-                    self.state["status"] = "incomplete"
-                    obs._append_promotion_fact(self.state["pending_refs"], {
-                        "kind": "call_inventory", "path": str(path), "reason": f"{type(exc).__name__}: {exc}"})
-                    continue
-                self.reference({"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
-                                "call_id": path.stem}, task_id)
+
+        def failed(path, exc):
+            fact = {"kind": "call_inventory", "path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
+            if isinstance(exc, InvalidRetainedSource):
+                fact.update(exc.retry_facts())
+            obs._append_promotion_fact(self.state["pending_refs"], fact)
+
+        before, after, inventory_ok = None, None, True
+        try:
+            if directory.resolve() != obs.call_manifest_directory(self.child.resolve(), task_id):
+                raise InvalidRetainedSource("linked call inventory source")
+            before = obs.call_inventory_mtime(directory)
+            paths = sorted(path for path in directory.iterdir() if path.suffix == ".json") if before is not None else ()
+        except (OSError, ValueError) as exc:
+            failed(directory, exc)
+            paths, inventory_ok = (), False
+        for path in paths:
+            _check_open()
+            try:
+                ref = _inventory_manifest(directory, path, task_id)
+            except (OSError, ValueError) as exc:
+                inventory_ok = False
+                failed(path, exc)
+                continue
+            if ref is not None:
+                self.reference(ref, task_id)
         self.drain()
-        after = directory.stat().st_mtime_ns if directory.is_dir() else None
+        try:
+            after = obs.call_inventory_mtime(directory)
+        except OSError as exc:
+            failed(directory, exc)
+            inventory_ok = False
         remaining = [key for key, node in self.nodes.items() if node["kind"] == "manifest"
-                     and pathlib.Path(node["ref"]["path"]).parent == directory]
+                     and node["task_id"] == task_id and pathlib.Path(node["ref"]["path"]).parent == directory]
         seen, complete, unavailable = set(), inventory_ok and before == after, False
         while remaining:
             _check_open()
