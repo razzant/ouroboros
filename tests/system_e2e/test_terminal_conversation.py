@@ -1,7 +1,8 @@
-"""An interactive terminal is an ordinary Project client, even after detach.
+"""S47: an interactive terminal is an ordinary Project client, even after detach.
 
 On an isolated Linux host with the candidate committed (e2e_clone runs HEAD):
-    OUROBOROS_E2E_DEEP=mock python -m pytest -o addopts="" -q -s tests/system_e2e/test_terminal_conversation.py
+    OUROBOROS_E2E_DEEP=mock python -m pytest -o addopts="" -q -s \
+        tests/system_e2e/test_terminal_conversation.py::test_s47_terminal_rejoins_project_conversation
 
 The two synthetic terminal text transcripts are under this case's pytest tmp_path.
 """
@@ -22,9 +23,9 @@ from uuid import uuid4
 import pytest
 
 from devtools.benchmarks.common.server_runner import _api
+from ouroboros.server_process import read_verified_service_binding
 from ouroboros.test_environment import isolated_environment
 from tests._shared import suite_python
-from tests.system_e2e.conftest import SCENARIO_TIMEOUT_SEC
 from tests.system_e2e.harness import (
     LANE_MOCK,
     ArtifactOracle,
@@ -46,7 +47,6 @@ from tests.system_e2e.harness import (
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.skipif(sys.platform != "linux", reason="real Linux PTY scenario"),
-    pytest.mark.timeout(SCENARIO_TIMEOUT_SEC, method="signal"),
 ]
 
 _ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -108,8 +108,8 @@ class _Terminal:
     def send(self, line: str) -> None:
         import termios  # Linux only; see the scenario's platform marker.
 
-        # The toolkit briefly restores cooked mode for async output. A CR written
-        # then can turn into Ctrl+J (newline), rather than submitting the draft.
+        # Wait for the editor's raw input. In cooked mode a CR can turn into
+        # Ctrl+J (newline), rather than submitting the draft.
         deadline = time.monotonic() + 5
         with selectors.DefaultSelector() as selector:
             selector.register(self.master, selectors.EVENT_READ)
@@ -176,9 +176,6 @@ class _Conversation(ScriptedStubModel):
         self.opening = f"Please write a note in {filename} and give me a code to remember."
         self.clarification = "While you work, keep your reply to two short sentences."
         self.followup = "What was the code you gave me in your last reply?"
-        super().__init__(final_answer="Unexpected model request in terminal scenario", select_retained=True,
-                         gate=ModelGate(lambda body: bool(body.get("tools"))
-                                        and self.opening in "\n".join(turn_texts(body)), timeout=300))
         code = "cobalt-" + uuid4().hex[:8]
         self.first_answer = f"Note written. Your code is {code}."
         self.next_answer = f"The earlier code was {code}."
@@ -186,6 +183,19 @@ class _Conversation(ScriptedStubModel):
             "root": "active_workspace", "path": filename, "content": note,
         }}
         self.write_sent = False
+        self.before_write = ModelGate(lambda body: bool(body.get("tools"))
+                                      and self.opening in "\n".join(turn_texts(body)), timeout=300)
+        self.before_answer = ModelGate(lambda body: bool(body.get("tools")) and self._has_write_result(body))
+        super().__init__(final_answer="Unexpected model request in terminal scenario", select_retained=True,
+                         gate=self._hold)
+
+    def _hold(self, body):
+        self.before_write(body)
+        self.before_answer(body)
+
+    def _has_write_result(self, body):
+        return any(m.get("role") == "tool" and self.write["arguments"]["path"] in message_text(m)
+                   for m in body["messages"])
 
     def _next_step(self, body):
         owner = "\n".join(turn_texts(body))
@@ -199,10 +209,7 @@ class _Conversation(ScriptedStubModel):
                 self.write_sent = True
                 return self.write
             # A history quote is not steering. Demand both live owner words and this turn's tool result.
-            if ("live", self.clarification) in stand_inputs(body) and any(
-                m.get("role") == "tool" and self.write["arguments"]["path"] in message_text(m)
-                for m in body["messages"]
-            ):
+            if ("live", self.clarification) in stand_inputs(body) and self._has_write_result(body):
                 return {"final": self.first_answer}
             return {"final": "Could not see the clarification in the writing turn."}
         return None
@@ -246,7 +253,7 @@ def _completed(oracle, task_id, answer):
         task_id, result["status"], str(result.get("result") or "")[-1000:])
 
 
-def test_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
+def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
     require_lane(LANE_MOCK)
     room = tmp_path / "terminal project"
     nested = room / "notes"
@@ -254,6 +261,11 @@ def test_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
     root = tmp_path / "server"
     env = isolated_environment(root, e2e_clone, source={"PATH": os.environ.get("PATH", os.defpath)})
     env.update(PYTHONPATH=str(e2e_clone), TERM="xterm-256color", LC_ALL="C.UTF-8")
+    # Pass neither a URL nor a usable legacy port hint to the client. The server
+    # itself still publishes its real endpoint and the verified main binding.
+    port_hint = tmp_path / "stale-port-hint"
+    port_hint.write_text("0\n", encoding="ascii")
+    terminal_env = {**env, "OUROBOROS_PORT_FILE": str(port_hint)}
     subprocess.run(["git", "init", "-q"], cwd=room, env=env, check=True, capture_output=True, timeout=10)
     name = "Terminal Project Witness"
     filename = f"terminal-note-{uuid4().hex[:8]}.txt"
@@ -272,36 +284,47 @@ def test_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
         server.start(ready_timeout=300)
         try:
             oracle = ArtifactOracle(data)
-            assert oracle.server_port() == server.port, "CLI discovery must use the fixture's published port"
+            binding = read_verified_service_binding(data, "main")
+            assert (binding["pid"], binding["host"], binding["port"]) == (
+                server.proc.pid, "127.0.0.1", server.port), binding
             project = _api(server.base_url, "POST", "/api/projects", {"name": name, "path": str(room)},
                            timeout=60)["project"]
             chat_id = project["chat_id"]
             assert project.get("id") and chat_id != 1 and project["working_dir"] == str(room), project
             heading = f"Project {name} · {room}"
             expected = [("user", stub.opening), ("user", stub.clarification), ("assistant", stub.first_answer)]
-            with _terminal(python, nested, env, tmp_path / "terminal-first.txt") as terminal:
+            with _terminal(python, nested, terminal_env, tmp_path / "terminal-first.txt") as terminal:
                 terminal.expect(heading)
                 terminal.expect(str(nested))
                 terminal.ready(server.base_url, f"Project {name}")
                 terminal.send(stub.opening)
                 terminal.expect(f"You: {stub.opening}")
-                assert stub.gate.arrived.wait(120), (
+                assert stub.before_write.arrived.wait(120), (
                     f"the terminal's first message did not reach the provider; {terminal.diagnostic()}")
                 terminal.send(stub.clarification)
                 terminal.expect(f"You: {stub.clarification}")
-                # Mere persistence may precede dispatch. Detach after the public routing receipt, before release.
+                # Mere persistence may precede dispatch. Send the clarification
+                # before the first round returns, and require the routing receipt.
                 delivered = _read_dialogue(server, chat_id, expected[:2], await_delivery=True)
+                assert not stub.before_write.timed_out
+                stub.before_write.release.set()
+                # The CLI draws a progress bullet; the host may also prefix its
+                # own speech-bubble glyph. Require the stub's actual narration.
+                terminal.expect(re.compile("· (?:💬 )?still working".encode("utf-8")))
+                assert stub.before_answer.arrived.wait(120), (
+                    f"no model request carried the write result; {terminal.diagnostic()}")
+                # The tool has actually run, but the final answer is still held.
+                assert (room / filename).read_bytes() == note.encode("utf-8")
                 terminal.detach()
 
-            assert not stub.gate.release.is_set() and not stub.gate.timed_out
+            assert not stub.before_answer.release.is_set() and not stub.before_answer.timed_out
             assert server.proc.poll() is None, "detaching the terminal stopped its server"
-            stub.gate.release.set()
+            stub.before_answer.release.set()
             target = delivered[-1]["chat_annotation"]["target"]
             _completed(oracle, target, stub.first_answer)
             found = _read_dialogue(server, chat_id, expected)
             assert found[-1]["task_id"] == target, "the held turn did not publish the answer"
-            assert (room / filename).read_bytes() == note.encode("utf-8")
-            with _terminal(python, nested, env, tmp_path / "terminal-reopened.txt") as terminal:
+            with _terminal(python, nested, terminal_env, tmp_path / "terminal-reopened.txt") as terminal:
                 terminal.expect(heading)
                 terminal.expect(f"You: {stub.opening}")
                 terminal.expect(f"You: {stub.clarification}")
@@ -320,7 +343,8 @@ def test_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
             assert not (nested / filename).exists(), "write used the terminal cwd instead of the Project root"
             assert not (e2e_clone / filename).exists(), "write used the server checkout instead of the Project root"
         finally:
-            stub.gate.release.set()
+            stub.before_write.release.set()
+            stub.before_answer.release.set()
             server.stop()
         assert not server.stop_unconfirmed, server.stop_unconfirmed
     for label in ("terminal-first.txt", "terminal-reopened.txt"):
