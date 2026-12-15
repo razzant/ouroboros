@@ -20,7 +20,7 @@ whose only input is our exact letter (Desktop's own ``UserMessage`` item, one id
 (``_read_on``). A letter taken where no turn's start was seen, beside anyone's other input, under an id that names
 another thread or turn, in a turn the person started, across an unreadable or misshapen record or in a replaced or
 rewritten file, is ``ambiguous``: that turn's final belongs to no single letter, and an earlier version's answer
-taken without this proof is never shown or handed on (``unproved``).
+taken without this proof is never shown or handed on (``store.unproved_reply``).
 
 ``codex queue`` takes the text only as ``--message``. On Windows that argv stays whole only through the native
 ``codex.exe``; a ``codex.cmd``/``.bat`` wrapper passes it through ``cmd.exe``, which cuts a multi-line letter at its
@@ -52,8 +52,6 @@ _LOOKS = 8  # the reads a send may take to see whether an earlier letter was tak
 # turns (2026-12-13). Recheck on rollout format changes: misclassifying real input as context can mislabel an answer.
 _META = "internal_chat_message_metadata_passthrough"
 _ENDS = ("task_complete", "turn_aborted")
-_ANSWER = ("reply_text", "late_report", "post_body")  # where a letter's record keeps an answer to show or hand on
-_ANSWER_HISTORY = (*_ANSWER, "delivered_by", "pointer", "late_delivery", "reply_delivered_at")
 HELD = ("an earlier Ouroboros letter may still wait in this thread's Codex queue; it holds this thread until the "
         "rollout proves the letter was taken or outbox cleanup removes its record. A terminal record becomes "
         "eligible for cleanup 30 days after its last change; cleanup does not cancel the letter in Codex")
@@ -701,24 +699,3 @@ def reconcile_queue(outbox: Any, session_id: str) -> None:
             outbox.advance_queue(record["corr_id"], prior, mark)
         if not mark or not mark.get("took"):
             break  # this letter still holds unless its active reader has already found the take
-
-
-def unproved(record: dict) -> dict:
-    """What an earlier version's Codex answer becomes, in its stored record and in every read of it: that version took
-    it from the thread without the turn proof this one records with an answer (``proof``), so the letter is
-    ``reply_ambiguous`` and nothing of the answer is shown or handed on; what that version wrote stays, inert, under
-    ``unproved``. {} for any other record."""
-    if record.get("program") != PROGRAM or record.get("proof") or not any(record.get(key) for key in _ANSWER):
-        return {}
-    return {"state": FAILED, "status": c.REPLY_AMBIGUOUS, **dict.fromkeys(_ANSWER_HISTORY), "unproved": {
-        key: record[key] for key in ("state", "status", "last_error", *_ANSWER_HISTORY)
-        if record.get(key) not in (None, "")},
-        "last_error": "an earlier version kept an answer without proving its turn was on this letter alone; "
-                      "that answer is withheld from this read; nothing is replayed"}
-
-
-def held_detail(record: dict, mine: bool) -> str:
-    """Why a send to a thread whose earlier letter may still wait was refused; that letter's id only for the room
-    that sent it, which can read it (another room learns only that one waits)."""
-    which = f"; it is {record.get('corr_id')}, from this room: read it by that correlation_id" if mine else ""
-    return f"{HELD}{which}; nothing was queued"

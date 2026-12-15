@@ -11,8 +11,10 @@ before the commit, so no crash between the two leaves an owed record behind a cl
 at most a flag the next pass clears). It is cleared only under the database's write lock, which every change also
 takes, so a check that saw an older state can never clear it after a newer change. A send can have ``begin`` test
 the earlier letters to its chat under that same lock (a Codex thread takes one at a time), so of two processes
-sending at once only one begins. A Cursor chat holds at most one
-hook letter: a second is refused under that lock and a slot is created, never replaced. The hook claims a slot by
+sending at once only one begins. A Cursor chat holds one open
+letter at a time — in flight, of unknown fate within its watch, or waiting, whatever a legacy record's keys say or
+fail to say (``_CURSOR_HOLD``); a letter sent now passes only the earlier ordinary one whose receipt named the very
+turn it interrupts. The hook's one waiting slot is created, never replaced. The hook claims a slot by
 renaming it and writes the claim's facts afterwards, so a letter is taken back only by removing its unclaimed slot
 (``withdraw_cursor``): a claim, whole or still being written, is the chat's and stays as the hook wrote it. Terminal
 records older than 30 days are deleted. A room notice the host has not taken yet (``notices.py``) is owed in the
@@ -58,6 +60,16 @@ HOLDERS_SQL = (f"SELECT json_object({_ROOM_REF}, 'state', state, 'pre_send_water
                "json_extract(data, '$.pre_send_watermark'), 'queue_observation', "
                f"json_extract(data, '$.queue_observation')) {_HOLDERS} LIMIT ?")
 FIRST_HOLDER_SQL = f"SELECT json_object({_ROOM_REF}) {_HOLDERS} LIMIT 1"
+# Only the exact receipt of an ordinary letter running now permits Send Now beside it. SQLite IS (not =) keeps
+# a waiting record with a missing ID or delivery mode in the result. Unknown sends hold until proven expired.
+_CURSOR_HOLD = (f"(state IN ('{PENDING_SEND}', '{WAITING}') OR state = '{UNKNOWN}' AND "
+                "NOT COALESCE(julianday(json_extract(data, '$.expires_at')) <= julianday(:now), 0)) "
+                f"AND NOT (:now_for != '' AND state = '{WAITING}' "
+                "AND COALESCE(json_extract(data, '$.send_now_for'), '') = '' "
+                "AND json_extract(data, '$.delivered_as') IS :queue "
+                "AND json_extract(data, '$.pre_send_watermark.sent_turn_id') IS :now_for)")
+CURSOR_HOLDER_SQL = (f"SELECT json_object({_ROOM_REF}) FROM corr WHERE json_extract(data, '$.program') = 'cursor' "
+                     f"AND json_extract(data, '$.session_id') = :sid AND {_CURSOR_HOLD} ORDER BY updated LIMIT 1")
 
 
 def now_iso() -> str:
@@ -66,6 +78,22 @@ def now_iso() -> str:
 
 def new_corr_id() -> str:
     return "dag-" + uuid.uuid4().hex[:12]
+
+
+def unproved_reply(record: dict) -> dict:
+    """Withhold old answers and their delivery claims without losing their history. Codex already checked for a
+    sole input when it introduced proof; Cursor's earlier ``turn`` proof could still certify a shared answer."""
+    program, proof = record.get("program"), record.get("proof")
+    legacy = (program == "codex" and not proof) or (program == "cursor" and proof != c.CURSOR_REPLY_PROOF)
+    answer = ("reply_text", "late_report", "post_body")
+    if not legacy or not any(record.get(key) for key in answer):
+        return {}
+    history = (*answer, "delivered_by", "pointer", "late_delivery", "reply_delivered_at")
+    return {"state": FAILED, "status": c.REPLY_AMBIGUOUS, **dict.fromkeys(history),
+            "unproved": {key: record[key] for key in ("state", "status", "last_error", "proof", *history)
+                         if record.get(key) not in (None, "")},
+            "last_error": "an earlier version kept an answer without proving its turn was on this letter alone; "
+                          "that answer is withheld from this read; nothing is replayed"}
 
 
 class Outbox:
@@ -99,15 +127,19 @@ class Outbox:
         return found[0] if found else None
 
     def begin(self, *, check_queue: bool = False, **fields: Any) -> dict:
-        """Save ``pending_send`` before a transport is called. For Codex, check the earlier possible holder and
-        insert under one write lock: of two senders to that thread only one begins."""
+        """Save ``pending_send`` before a transport is called. For a Codex thread or a Cursor chat (``_CURSOR_HOLD``),
+        check the earlier possible holder and insert under one write lock: of two senders to it only one begins."""
         record = {"corr_id": fields.pop("corr_id", None) or new_corr_id(), **fields, "state": PENDING_SEND,
                   "carrier": "inline", "created_at": now_iso(), "created": time.time()}
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             if check_queue:
-                held = conn.execute(FIRST_HOLDER_SQL, ("codex", record.get("session_id"))).fetchone()
+                sid = record.get("session_id")
+                held = conn.execute(CURSOR_HOLDER_SQL, {
+                    "sid": sid, "now": now_iso(), "now_for": str(record.get("send_now_for") or ""),
+                    "queue": c.QUEUE_DELIVERY}).fetchone() if record.get("program") == "cursor" else \
+                    conn.execute(FIRST_HOLDER_SQL, ("codex", sid)).fetchone()
                 if held:
                     conn.execute("ROLLBACK")
                     return json.loads(held[0])

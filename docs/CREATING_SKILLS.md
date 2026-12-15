@@ -3219,15 +3219,14 @@ on by default like `ui_design`.
 `unix_computer_use`, `windows_computer_use` and `ui_look` are bundled extensions; `ui_look` adds one
 read-only tool that runs `ui_design`'s live stand, so `ui_design` stays an instruction that delegated
 sessions keep in their index.
-`desktop_agents` (bundled, on by default) lists Claude Code, Codex, Cursor and Antigravity chats and sends
-signed messages via their own interfaces, without screen control. `current_turn_only` refuses rather than
-defers. A retained letter that may still be queued holds its Codex thread; only a turn on that letter alone can
-answer it. A queue receipt does not prove the chat took the letter (`SKILL.md`, Codex delivery).
-Answers return to the sender via the tool or `/late_result`, else stay in its room with a `peer-reply:<ref>`
-pointer. A send may add a Cursor or Antigravity config entry, backing up an existing file and notifying the
-room once (without a local room, only the settings notice goes to Main). Off leaves the entry inert;
-uninstall and Reset wait for its removal (`desktop_agent_connect` or manual). Only the host's `SKILL_OUTSIDE_SETTINGS`
-in `contracts/skill_payload_policy.py` names files to check.
+`desktop_agents` (on by default) lists Claude Code, Codex, Cursor and Antigravity chats and sends signed
+messages without screen control. `current_turn_only` refuses rather than defers. Cursor Send Now can interrupt
+and declares the turn as a separate write. A retained possible queue entry holds its Codex thread. Queueing,
+taking the letter and answering it alone differ (see `SKILL.md`). Replies return via the tool or `/late_result`,
+else stay in the room with a `peer-reply:<ref>` pointer. A send may add a Cursor or Antigravity config entry
+with backup and one room notice (without a local room, only the settings notice goes to Main). Off leaves it
+inert; uninstall and Reset await removal (`desktop_agent_connect` or manual). `SKILL_OUTSIDE_SETTINGS` in
+`contracts/skill_payload_policy.py` alone names files to check.
 
 Non-declared delegated sessions receive an index of enabled, accepted or reviewed
 instruction skills from every installed bucket: bounded descriptions, triggers and

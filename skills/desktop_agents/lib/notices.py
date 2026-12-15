@@ -17,9 +17,9 @@ import threading
 from typing import Callable, Optional
 
 from . import common as c
-from . import codex, connect
+from . import connect
 from .authority import _over
-from .store import REPLIED
+from .store import REPLIED, unproved_reply
 
 RETRY_SEC = 30  # how long a line waits when the host names no time; the host's own ``retry_after_s`` up to 300 s
 _OWED = "kept and tried again until the host takes it"
@@ -40,7 +40,7 @@ class Notices:
             corr_id = row.get("corr_id")
             if corr_id and row["key"] == f"peer-reply:{corr_id}":
                 record = self.outbox.get(corr_id)
-                if not (record and record.get("reply_text")) or codex.unproved(record):
+                if not (record and record.get("reply_text")) or unproved_reply(record):
                     if not self._host_ok() or _over(live):
                         break
                     self.outbox.end_notice(row["key"])
