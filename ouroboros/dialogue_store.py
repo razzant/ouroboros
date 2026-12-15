@@ -31,6 +31,7 @@ import zlib
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros.dialogue_read_budget import ReadBudget
 from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
 from ouroboros.store_capture import capture
@@ -1149,34 +1150,19 @@ def _bound(before: Optional[int]) -> int:
 
 def probe_rows(root: Any, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int] = None,
                lower: int = 0, limit: int = 200, newest_first: bool = True,
-               max_bytes: Optional[int] = None, existing_only: bool = False,
+               max_bytes: int | ReadBudget | None = None, existing_only: bool = False,
                seqs: Iterable[int] = ()) -> List[Row]:
     """Return up to ``limit`` rows in ``[lower, before)`` matching a key or an exact ``seq`` in ``seqs``.
 
     ``("chat_id", None)`` probes NULL chats. Indexed probes select coordinates, newest first by default.
     Only the bounded union's winning rows fetch bodies in the same snapshot, through the row that reaches
-    ``max_bytes`` if set. JSON decoding follows release. ``existing_only`` requires a store already on disk.
+    ``max_bytes`` if set (a shared ``ReadBudget`` tracks bytes across probes).
+    JSON decoding follows release. ``existing_only`` requires a store already on disk.
     """
     with transaction(root, write=False, existing_only=existing_only) as conn:
         probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=newest_first,
                         max_bytes=max_bytes, seqs=seqs)
     return _probed(*probed)
-
-
-def within_bytes(conn: sqlite3.Connection, stream: str, seqs: List[int], max_bytes: int) -> List[int]:
-    """The first of ``seqs``, in their order, until their stored lengths reach ``max_bytes``, the row crossing it
-    included: a read of the rows' lengths, never of their bodies."""
-    lengths: Dict[int, int] = {}
-    for start in range(0, len(seqs), 900):  # within SQLite's parameter floor
-        batch = seqs[start:start + 900]
-        lengths.update(conn.execute(f"SELECT seq, length FROM dialogue WHERE stream=? AND seq IN "
-                                    f"({','.join('?' * len(batch))})", (stream, *batch)).fetchall())
-    total = 0
-    for index, seq in enumerate(seqs, 1):
-        total += lengths.get(seq, 0)
-        if total >= max_bytes:
-            return seqs[:index]
-    return seqs
 
 
 def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
@@ -1186,7 +1172,7 @@ def _probed(chosen: List[int], pages: List[str]) -> List[Row]:
 
 
 def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
-           lower: int, limit: int, newest_first: bool, max_bytes: Optional[int] = None,
+           lower: int, limit: int, newest_first: bool, max_bytes: int | ReadBudget | None = None,
            seqs: Iterable[int] = ()) -> Tuple[List[int], List[str]]:
     """Capture the winning stored records; the transaction owner decodes after release.
 
@@ -1202,7 +1188,8 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
             f"ORDER BY seq {order} LIMIT ?", (stream, lower, _bound(before), json.dumps(list(seqs)), limit)))
     chosen = heapq.nlargest(limit, found) if newest_first else heapq.nsmallest(limit, found)
     if max_bytes is not None:
-        chosen = within_bytes(conn, stream, chosen, max_bytes)
+        budget = ReadBudget(max_bytes) if isinstance(max_bytes, int) else max_bytes
+        chosen = budget.take(conn, stream, chosen)
     # Python 3.10 has no getlimit; 999 is the default variable limit at our SQLite 3.24 floor.
     variables = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
     return chosen, _pages_at(conn, stream, chosen, variables - 1)

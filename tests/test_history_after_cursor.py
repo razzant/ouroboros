@@ -106,6 +106,38 @@ def test_an_after_row_overflow_resets_without_delivering_a_prefix(tmp_path, monk
     assert refused["next_cursor"] == page["after_cursor"]
 
 
+def test_revised_arrivals_use_current_utf8_bytes_and_accept_the_exact_limit(tmp_path, monkeypatch):
+    _say(tmp_path, "held")
+    _, page = _read(tmp_path)
+    _say(tmp_path, "short", "next", start=1)
+    first, second = list(ds.iter_rows(tmp_path, "chat"))[-2:]
+    revised = ds.revise_text(tmp_path, "chat", first.seq, "é" * 300)
+    exact = len(ds.encode(revised).encode("utf-8")) + 1 + second.length
+    assert first.length + second.length < exact - 1
+
+    fetched = []
+    pages_at = ds._pages_at
+
+    def observe(conn, stream, seqs, *args, **kwargs):
+        if stream == "chat":
+            fetched.extend(seqs)
+        return pages_at(conn, stream, seqs, *args, **kwargs)
+
+    monkeypatch.setattr(ds, "_pages_at", observe)
+    monkeypatch.setattr(history_paging, "_DELTA_CEILING_BYTES", exact - 1)
+    status, refused = _read(tmp_path, page["after_cursor"])
+    assert (status, refused["detail"], refused["stream"]) == (409, "delta_byte_limit", "chat")
+    assert refused["messages"] == [] and "after_cursor" not in refused
+    assert refused["next_cursor"] == page["after_cursor"]
+    assert second.seq not in fetched
+    monkeypatch.setattr(history_paging, "_DELTA_CEILING_BYTES", exact)
+    status, delta = _read(tmp_path, page["after_cursor"])
+    assert status == 200
+    assert second.seq in fetched
+    assert [row["text"] for row in delta["messages"]] == [revised["text"], "next"]
+    assert [row["history_position"]["offset"] for row in delta["messages"]] == [first.seq, second.seq]
+
+
 def test_a_new_owner_message_annotation_takes_the_newest_page_again(tmp_path):
     """Annotations change older owner rows in place (no new row): a window cannot be brought up
     to date by new arrivals once they changed, so ``after`` refuses and the newest page answers."""

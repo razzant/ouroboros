@@ -282,7 +282,10 @@ def test_a_giant_older_row_is_read_whole_and_the_cursor_advances(tmp_path, monke
     monkeypatch.setattr(history_paging, "_RECENT_WINDOW_ROWS", 1)
     monkeypatch.setattr(history_paging, "_PAGE_BYTES", 500)
     giant = "é" * 1500
-    write(tmp_path / "logs" / "chat.jsonl", [row(0), row(1, text=giant), row(2, direction="out")])
+    stored = [ds.append(tmp_path, "chat", row(0)), ds.append(tmp_path, "chat", row(1)),
+              ds.append(tmp_path, "chat", row(2, direction="out"))]
+    ds.revise_text(tmp_path, "chat", stored[1].seq, giant)
+    assert sum(item.length for item in stored[:2]) < 500
     decoded = []
     probe = ds.probe_rows
 
@@ -296,7 +299,6 @@ def test_a_giant_older_row_is_read_whole_and_the_cursor_advances(tmp_path, monke
     loaded = list(pages(tmp_path, n_human="20", n_progress="0"))
     assert [[m["text"] for m in page["messages"]] for page in loaded] == [["human-2"], [giant], ["human-0"]]
     assert decoded == [["human-2"], [giant], ["human-0"]]
-    stored = list(ds.iter_rows(tmp_path, "chat"))
     span = loaded[1]["coverage"]["spans"]["chat"]
     assert (span["from"], span["to"]) == (stored[1].seq, stored[2].seq)
     assert request(tmp_path, cursor=loaded[1]["page_cursor"])[1]["messages"] == loaded[1]["messages"]

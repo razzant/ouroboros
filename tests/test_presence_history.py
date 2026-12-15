@@ -1383,6 +1383,25 @@ def test_workload_cuts_page_and_replay_a_time_tie_and_keep_the_anchor(room, monk
             assert (again["messages"], again["coverage"]) == (original["messages"], original["coverage"])
 
 
+def test_revised_time_ordered_row_crosses_the_byte_limit_without_losing_the_next_key(room, monkeypatch):
+    from ouroboros.gateway import history_chronology
+
+    assert room.http.post("/presence/history", json=body(*(ordered(n, n) for n in (3, 2, 1)))).status_code == 200
+    stored = {entry.row["text"]: entry for entry in ds.iter_rows(room.root, "chat")}
+    newest, crossing = stored["message 3"], stored["message 2"]
+    revised = "é" * 300
+    ds.revise_text(room.root, "chat", crossing.seq, revised)
+    monkeypatch.setattr(history_chronology, "_RECENT_WINDOW_BYTES", newest.length + crossing.length + 1)
+    with history_client(room.root) as client:
+        first, older = _pages(client, n_human=3)
+        assert [row["text"] for row in first["messages"]] == [revised, "message 3"]
+        assert [row["text"] for row in older["messages"]] == ["message 1"]
+        assert [row["history_position"]["offset"] for row in first["messages"]] == [crossing.seq, newest.seq]
+        assert first["coverage"]["spans"]["chat"]["keys"]["from"] == older["coverage"]["spans"]["chat"]["keys"]["to"]
+        again = client.get("/api/chat/history", params={"chat_id": CHAT, "cursor": first["page_cursor"]}).json()
+        assert (again["messages"], again["coverage"]) == (first["messages"], first["coverage"])
+
+
 def test_rows_without_a_source_order_keep_their_stored_position_before_ordered_ones(room):
     """Example 6, the honest fallback: imported rows without an order read by stored position, before the ordered
     rows of their second; a live row with an order but no send time reads at its receipt time."""

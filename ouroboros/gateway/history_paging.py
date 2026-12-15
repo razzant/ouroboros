@@ -34,6 +34,7 @@ from ouroboros import dialogue_store as ds
 from ouroboros.checkpoint_waits import wait_episode
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, is_a2a_chat_id
 from ouroboros.dialogue_positions import skipped_between
+from ouroboros.dialogue_read_budget import ReadBudget
 from ouroboros.subagent_messages import DELIVERY_KINDS, is_conversation_card_content as _card_content
 from ouroboros.chat_annotations import _ANNOTATIONS_NAME, InferredPlacement
 from ouroboros.gateway.completion_gist import short_gist
@@ -52,8 +53,8 @@ _PAGE_ROWS = 200
 _PAGE_BYTES = _RECENT_WINDOW_BYTES  # per stream; include the whole crossing row
 # Maximum logical batch across workload-split requests.
 _READ_CEILING_ROWS = 10_000
-# Bound on what one ``after`` read replays per stream (coordinates are bytes): a window that fell
-# further behind (a client offline for hours) takes a fresh recent page instead (``history_delta_reset``).
+# Arrivals and repairs share one allowance per stream, measured on current bodies,
+# not original coordinate spans. On overflow take a fresh recent page instead.
 _DELTA_CEILING_BYTES = 2 * 1024 * 1024
 _DELTA_CEILING_ROWS = _RECENT_WINDOW_ROWS
 # The newest-arrival search every recent Project read pays for, in candidate rows; a bound reached
@@ -528,19 +529,20 @@ class HistorySource:
                           byte_ceiling=byte_ceiling)
 
     def _page(self, before, want, counts, ceiling, window=False, *, byte_ceiling=None):
-        top, selected, counted, read, seen = before, [], 0, 0, 0
+        top, selected, counted, read = before, [], 0, 0
+        budget = None if byte_ceiling is None else ReadBudget(byte_ceiling)
         while True:
             limit = min(_PROBE_ROWS, ceiling - read)
-            rows = self._candidates(self.floor, before, limit=limit,
-                                    max_bytes=None if byte_ceiling is None else byte_ceiling - seen)
+            rows = self._candidates(self.floor, before, limit=limit, max_bytes=budget)
             for entry in self._entries(rows):  # newest first
                 selected.append(entry)
                 before = entry["history_position"]["offset"]
                 self.counted = counted = counted + bool(counts(entry))
                 read += 1
-                seen += entry["_history_end"] - before  # the stored row's exact length
-                if (counted >= want and not window) or read >= ceiling or (byte_ceiling is not None and seen >= byte_ceiling):
+                if (counted >= want and not window) or read >= ceiling:
                     return list(reversed(selected)), before, self.gaps(before, top)
+            if rows and budget is not None and budget.remaining <= 0:
+                return list(reversed(selected)), before, self.gaps(before, top)
             if len(rows) < limit:  # the room's rows above the frontier are exhausted
                 return list(reversed(selected)), self.floor, self.gaps(self.floor, top)
 
@@ -581,12 +583,14 @@ class HistorySource:
             position = rows[-1].seq + 1
         return selected, self.upper, self.gaps(start, self.upper)
 
-    def replay(self, lower, before, *, ceiling=None):
-        """Re-read one frozen page by its coordinates: the same room view, the same rows."""
+    def replay(self, lower, before, *, ceiling=None, budget=None):
+        """Re-read a frozen page by coordinates, or refuse an oversized arrival delta."""
         rows, start = [], lower
         while start < before:
             limit = _PROBE_ROWS if ceiling is None else min(_PROBE_ROWS, ceiling - len(rows) + 1)
-            page = self._candidates(start, before, newest_first=False, limit=limit)
+            page = self._candidates(start, before, newest_first=False, limit=limit, max_bytes=budget)
+            if budget is not None and budget.remaining <= 0:
+                raise HistoryCursorError("history_delta_reset", stream=self.source, detail="delta_byte_limit")
             rows.extend(page)
             if ceiling is not None and len(rows) > ceiling:
                 raise HistoryCursorError("history_delta_reset", stream=self.source, detail="delta_row_limit")
@@ -661,10 +665,10 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
         page_ends[source] = continuation["before"][source] if continuation and not after else reader.horizon
         if after:
             seen = continuation["upper"][source]
-            if not seen <= reader.upper or reader.upper - seen > _DELTA_CEILING_BYTES:
-                raise HistoryCursorError("history_delta_reset", stream=source,
-                                         detail="delta_byte_limit" if seen <= reader.upper else "stream_rewound")
-            selections[source] = reader.replay(seen, reader.upper, ceiling=_DELTA_CEILING_ROWS)
+            if seen > reader.upper:
+                raise HistoryCursorError("history_delta_reset", stream=source, detail="stream_rewound")
+            budget = ReadBudget(_DELTA_CEILING_BYTES + 1, reject_at_limit=True)  # exact fit is allowed
+            selections[source] = reader.replay(seen, reader.upper, ceiling=_DELTA_CEILING_ROWS, budget=budget)
             if selections[source][2]:  # rows it could not read stay unaccounted for
                 raise HistoryCursorError("history_delta_reset", detail="replay_gap", stream=source)
             if lens[source].chrono and any(isinstance(entry.get("historical_import"), dict)
@@ -673,8 +677,7 @@ def select_history_page(data_dir, thread_id, view, cursor, quotas, predicates, c
                 raise HistoryCursorError("history_delta_reset", detail="historical_import", stream=source)
             if settled:  # the window's rows of the tasks that settled, projected with what arrived
                 entries, lower, gaps = selections[source]
-                again = _held_entries(reader, held, settled, source, _DELTA_CEILING_ROWS - len(entries),
-                                      _DELTA_CEILING_BYTES - (reader.upper - seen))
+                again = _held_entries(reader, held, settled, source, _DELTA_CEILING_ROWS - len(entries), budget)
                 repair_ids.update(entry["history_id"] for entry in again)
                 selections[source] = (again + entries, lower, gaps)  # in stored order: ties keep it
         elif continuation and continuation["kind"] == "page":
@@ -834,7 +837,7 @@ def _held_steps(seqs):
     return [seq - prior for prior, seq in zip([0, *seqs], seqs)]
 
 
-def _held_entries(reader, held, settled, source, ceiling, byte_ceiling):
+def _held_entries(reader, held, settled, source, ceiling, budget):
     """The rows of the ``settled`` tasks the window holds in ``source``, read by their coordinates: the read sends
     them again, projected with the page (``repairs``). A row it cannot read leaves the window unaccounted for."""
     seqs = sorted({seq for task in settled for seq in held[task][_SOURCES.index(source)]})
@@ -843,8 +846,8 @@ def _held_entries(reader, held, settled, source, ceiling, byte_ceiling):
     if len(seqs) > ceiling:
         raise HistoryCursorError("history_delta_reset", detail="delta_row_limit", stream=source)
     rows = ds.probe_rows(reader.root, source, (), seqs=seqs, limit=len(seqs), newest_first=False,
-                         max_bytes=byte_ceiling + 1)
-    if sum(row.length for row in rows) > byte_ceiling:
+                         max_bytes=budget)
+    if budget.remaining <= 0:
         raise HistoryCursorError("history_delta_reset", detail="delta_byte_limit", stream=source)
     if len(rows) != len(seqs):
         raise HistoryCursorError("history_delta_reset", detail="replay_gap", stream=source)

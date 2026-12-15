@@ -235,6 +235,19 @@ def test_a_recutover_continues_an_export_whose_first_progress_row_is_packed(tmp_
     assert ds.append(root, "progress", _step(3)).seq == end + new_length
 
 
+def test_budget_charges_the_decompressed_line_of_packed_progress(tmp_path):
+    root = tmp_path / "data"
+    older = ds.append(root, "progress", _step(0))
+    newest = ds.append(root, "progress", {**_step(1), "text": "ё" * 500})
+    _pack(root, {newest.seq})
+    assert len(_stored(root)[1][3]) < newest.length
+    keys = [("chat_id", 1)]
+    assert [r.seq for r in ds.probe_rows(root, "progress", keys, max_bytes=newest.length, existing_only=True)] == [
+        newest.seq]
+    assert [r.seq for r in ds.probe_rows(root, "progress", keys, max_bytes=newest.length + 1, existing_only=True)] == [
+        newest.seq, older.seq]
+
+
 def test_this_body_writes_text_into_a_packed_store_and_leaves_its_header_to_the_unpack(tmp_path):
     root = tmp_path / "data"
     first = ds.append(root, "progress", _step(0))

@@ -186,6 +186,25 @@ def test_arrivals_and_held_rows_share_the_delta_budget(tmp_path, monkeypatch):
     assert refused["messages"] == [] and "repairs" not in refused and "after_cursor" not in refused
 
 
+def test_revised_held_progress_and_arrivals_share_the_current_byte_budget(tmp_path, monkeypatch):
+    _asking(tmp_path)
+    _, page = _read(tmp_path)
+    held, = ds.iter_rows(tmp_path, "progress")
+    revised = ds.revise_text(tmp_path, "progress", held.seq, "é" * 300)
+    _task(tmp_path, "asker", "completed", 0)
+    arrival = ds.append(tmp_path, "progress", {"ts": TS.format(2), "chat_id": 1, "task_id": "asker", "content": "new"})
+    exact = len(ds.encode(revised).encode("utf-8")) + 1 + arrival.length
+    assert held.length + arrival.length < exact - 1
+
+    monkeypatch.setattr(history_paging, "_DELTA_CEILING_BYTES", exact - 1)
+    status, refused = _read(tmp_path, page["after_cursor"])
+    assert (status, refused["detail"], refused["stream"]) == (409, "delta_byte_limit", "progress")
+    assert refused["messages"] == [] and "repairs" not in refused
+    monkeypatch.setattr(history_paging, "_DELTA_CEILING_BYTES", exact)
+    status, repaired = _read(tmp_path, page["after_cursor"])
+    assert status == 200 and _ids(repaired["repairs"]) == _ids(page["messages"])
+
+
 def test_held_rows_travel_packed_and_a_window_too_large_even_so_reads_on_without_them(tmp_path, monkeypatch):
     for index in range(40):
         ds.append(tmp_path, "progress", {"ts": TS.format(1), "chat_id": 1, "task_id": "asker", "content": f"step {index}"})
