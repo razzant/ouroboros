@@ -345,6 +345,10 @@ def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
             found = _read_dialogue(server, chat_id, expected)
             assert found[-1]["task_id"] == target, "the held turn did not publish the answer"
             label = _answer_quote(found[2], found[0], stub.opening, "the detached turn's answer")
+            # A clean transcript alone would not distinguish filtering from a test
+            # that reopened before the task's metadata was added to the same page.
+            assert wait_until(lambda: any(row.get("system_type") == "task_summary" and row.get("task_id") == target
+                                          for row in _history(server, chat_id)), 30), "no task-summary carrier to test"
             with _terminal(python, nested, terminal_env, tmp_path / "terminal-reopened.txt") as terminal:
                 terminal.expect(heading)
                 terminal.expect(f"You: {stub.opening}")
@@ -370,4 +374,7 @@ def test_s47_terminal_rejoins_project_conversation(e2e_clone, tmp_path):
             server.stop()
         assert not server.stop_unconfirmed, server.stop_unconfirmed
     for label in ("terminal-first.txt", "terminal-reopened.txt"):
-        print(f"\n--- {label}: keyless Linux PTY ---\n{(tmp_path / label).read_text(encoding='utf-8').strip()}")
+        transcript = (tmp_path / label).read_text(encoding="utf-8").strip()
+        print(f"\n--- {label}: keyless Linux PTY ---\n{transcript}")
+        assert "System:" not in transcript.splitlines(), f"{label} printed a wordless System row"
+        assert "System: Done. Root task " not in transcript, f"{label} printed task-card metadata"

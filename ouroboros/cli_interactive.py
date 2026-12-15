@@ -20,6 +20,7 @@ from ouroboros import cli_interactive_wire as wire
 from ouroboros import cli_questions, cli_receipts, cli_rooms
 from ouroboros.cli_attachments import Attachments
 from ouroboros.cli_interactive_view import (
+    MEDIA_DELIVERY,
     RestoreDraft,
     Terminal,
     clip,
@@ -27,11 +28,10 @@ from ouroboros.cli_interactive_view import (
     pick_index,
     room_toolbar,
     safe,
-    work_label,
 )
 from ouroboros.cli_receipts import Send
 from ouroboros.cli_rooms import Room
-from ouroboros.cli_work_controls import WorkActions
+from ouroboros.cli_work_controls import WorkActions, reply_items
 
 
 def run(args: Any) -> int:
@@ -68,6 +68,10 @@ async def _session(gateway: wire.Gateway, folder: str, *, start_at: str | None =
 
 def _id() -> str:
     return f"terminal-{uuid.uuid4().hex}"
+
+
+class ProjectReselect(wire.WireError):
+    """Reading history again cannot repair this room's selected Project binding."""
 
 
 @dataclasses.dataclass
@@ -138,7 +142,7 @@ class Session:
             # A socket write or even a dispatch receipt says nothing about running work.
             work_live = (self.ready and self.online and not self.state_owed
                          and not (self.state_task and not self.state_task.done())
-                         and any(wire.mapping(w.get("episode")).get("live") is True for w in self.works()))
+                         and any(work.get("live") is True for work in self.works()))
             ordinary = [task for task in [self.modal, *self.writes] if task]
             for task in ordinary:
                 task.cancel()  # stop ordinary effects, but keep the socket for Panic and upload cleanup
@@ -160,6 +164,11 @@ class Session:
             self.term.say("Left the terminal. Work goes on." if continuing else "Left the terminal.")
         return self.exit_code
 
+    def stop_hint(self) -> str:
+        if self.gateway.local or self.ws is not None:
+            return "/panic and /exit are available."
+        return "/exit is available. Use Panic in the app or on the host computer."
+
     async def setup_hint(self) -> bool:
         try:
             setup = await self.gateway.call("GET", "/api/onboarding/bootstrap")
@@ -167,7 +176,7 @@ class Session:
             if exc.status in (401, 403):
                 self.outage = "Onboarding access refused"
                 self.term.say(f"Could not read setup at {self.gateway.base_url}. "
-                              "To sign in, continue in the app or browser. /panic and /exit are available.", "system")
+                              f"To sign in, continue in the app or browser. {self.stop_hint()}", "system")
                 return False
             return True  # a transient setup-read error does not prove dialogue will stay closed
         if setup.get("ready") is False:
@@ -295,7 +304,7 @@ class Session:
         elif self.modal is None or self.modal.done():
             self.start_modal(self.actions(""))
         else:
-            self.term.say("Reading the current action. /panic and /exit are available.")
+            self.term.say(f"Reading the current action. {self.stop_hint()}")
 
     async def _room(self, _arg: str) -> None:
         await self.choose_room(first=self.view is None)
@@ -363,7 +372,7 @@ class Session:
                     if boot.get("dialogue_ready") is not False:
                         return True  # older gateways did not report this field
                     if (phase := str(boot.get("phase") or "")) != last_phase:
-                        self.term.say("Dialogue is not ready yet. /panic and /exit are available.", "system")
+                        self.term.say(f"Dialogue is not ready yet. {self.stop_hint()}", "system")
                         last_phase = phase
                     if phase == "ready" and setup is None:
                         deadline = None  # boot finished; opening dialogue can now require the owner's setup
@@ -477,15 +486,17 @@ class Session:
 
     async def check_project(self, selected: Room) -> tuple[Room, str]:
         project = await self.gateway.call("GET", "/api/projects?" + urlencode({"id": selected.project_id}))
+        if not isinstance(project.get("projects"), list):
+            raise wire.WireError("The server did not return a Project list.")
         rows = wire.rows(project.get("projects"))
         if (len(rows) != 1 or rows[0].get("id") != selected.project_id or rows[0].get("chat_id") != selected.chat_id
                 or rows[0].get("lifecycle", "active") != "active" or rows[0].get("closed")
                 or not isinstance(rows[0].get("working_dir"), str)):
-            raise wire.WireError("The selected Project and folder could not be confirmed.")
+            raise ProjectReselect("The selected Project and folder could not be confirmed.")
         room = cli_rooms.room_of(rows[0])
         if (room.root != selected.root or (selected.routing_generation is not None
                                            and room.routing_generation != selected.routing_generation)):
-            raise wire.WireError("The Project's working folder changed.")
+            raise ProjectReselect("The Project's working folder changed.")
         return room, str(project.get("profile_scope") or "")
 
     async def sync_view(self, view: RoomView, ws: Any, *, quiet: bool, announce: bool, latest: bool,
@@ -495,7 +506,7 @@ class Session:
                                    else (view.room, self.profile))
             reconnected = self.baseline and not self.online
             owed = reconnected and any(item.state == "pending" for item in view.recoveries.values())
-            reason = "read_receipt" if recheck_sends else "refresh" if quiet else "reconnect"
+            reason = "navigate" if latest else "read_receipt" if recheck_sends else "refresh" if quiet else "reconnect"
             # A new serving process can know that a saved row no longer owes dispatch without appending anything.
             page, newest, reset = await self.catch_up(view, "" if latest or recheck_sends or owed else view.after, reason=reason)
             if self.view is not view or self.ws is not ws:
@@ -518,7 +529,8 @@ class Session:
                 self.online, self.baseline, self.outage = True, True, ""
                 self.ready = self.panic_task is None
             self.apply_buffered_frames(view)
-            self.refresh_state()
+            if not (latest and quiet):
+                self.refresh_state()
             if reconnected:
                 for cmid, item in view.recoveries.items():
                     if item.state == "pending":
@@ -546,8 +558,9 @@ class Session:
                 return
             self.outage = "Room not ready"
             self.ready = False
-            self.term.say(f"Room could not be synchronized: {one(exc).rstrip('.')}. "
-                          "Use /history latest to retry or /room to choose again.", "system")
+            next_step = ("Use /room to choose again." if isinstance(exc, ProjectReselect)
+                         else "Use /history latest to retry or /room to choose again.")
+            self.term.say(f"Room could not be synchronized: {one(exc).rstrip('.')}. {next_step}", "system")
             self.term.refresh()
 
     def apply_buffered_frames(self, view: RoomView) -> None:
@@ -582,6 +595,8 @@ class Session:
         if earlier:
             self.term.say("\nEarlier messages")
         else:
+            if latest:
+                self.term.say("\nLatest saved messages")
             if reset or (disjoint and reconnected):
                 self.term.say("The earlier history window changed. /history starts from this page.", "system")
             view.after = str(page.get("after_cursor") or "")
@@ -594,7 +609,12 @@ class Session:
             view.history_gap = True
         elif replacement and (routine_limit or window.get("complete") is True):
             view.history_gap = False
-        for row in rows + wire.rows(page.get("repairs")):
+        # An explicit page can be shown again on the tape. Its display identity is
+        # page-local; record all its keys for subsequent live frames as usual.
+        page_seen: set[tuple] | None = set() if earlier or latest else None
+        for row in rows:
+            self.show(view, row, earlier=earlier, page_seen=page_seen)
+        for row in wire.rows(page.get("repairs")):
             self.show(view, row, earlier=earlier)
 
     def receive(self, frame: dict) -> None:
@@ -646,7 +666,7 @@ class Session:
         if kind in ("task_named", "conversation_finished", "typing"):
             self.refresh_state()
         elif kind in wire.STORED:
-            self.show(view, wire.as_history(frame))
+            self.show(view, wire.as_history(frame), live=True)
             if (kind == "quiz" or frame.get("task_terminal_status") or frame.get("task_event") == "task_done"
                     or (frame.get("system_type") != "initialization_notice" and not self.works())):
                 self.refresh_state()
@@ -654,36 +674,44 @@ class Session:
     def seen(self, view: RoomView, row: dict) -> bool:
         return any(key in view.seen for key in wire.row_keys(row, view.chat))
 
-    def show(self, view: RoomView, row: dict, *, earlier: bool = False) -> None:
+    def show(self, view: RoomView, row: dict, *, earlier: bool = False, live: bool = False,
+             page_seen: set[tuple] | None = None) -> None:
         cmid = row.get("client_message_id")
         item = view.sends.get(cmid) if isinstance(cmid, str) else None
-        if (item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
+        if (live and item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
                 and wire.chat_id(row.get("chat_id")) == view.chat):
             cli_receipts.notice(view, item, row)
             self.term.refresh()
         mine = cli_receipts.local_echo(row, view.chat, item)
         if mine:
             self.receipt(view, cmid, row, earlier=earlier)
-        seen = self.seen(view, row)
-        view.seen.update(wire.row_keys(row, view.chat))
-        self._show_row(view, row, cmid=cmid if mine else None, seen=seen, earlier=earlier)
-        for line in view.routing_receipts.observe(row, under_row=not seen and not mine):
+        keys = wire.row_keys(row, view.chat)
+        seen = not view.seen.isdisjoint(keys)
+        view.seen.update(keys)
+        reread = page_seen is not None and page_seen.isdisjoint(keys)
+        if page_seen is not None:
+            page_seen.update(keys)
+        self._show_row(view, row, mine=mine, seen=seen, earlier=earlier, reread=reread)
+        for line in view.routing_receipts.observe(row, under_row=reread or (not seen and not mine)):
             self.term.say(line, "system")
 
-    def _show_row(self, view: RoomView, row: dict, *, cmid: str | None, seen: bool, earlier: bool) -> None:
+    def _show_row(self, view: RoomView, row: dict, *, mine: bool, seen: bool, earlier: bool, reread: bool) -> None:
+        kind = row.get("system_type")
+        if (kind == "task_summary" or (row.get("summary_kind") and row.get("historical_terminal"))
+                or row.get("lifecycle_virtual") or row.get("schedule_report_only")):
+            return  # card metadata; terminal incidents and Project completion messages have their own types
         quiz = wire.question(row)
-        if row.get("system_type") in {"quiz_answer", "quiz_closed", "task_evidence", "task_model_wait"}:
+        if kind in {"quiz_answer", "quiz_closed", "task_evidence", "task_model_wait"}:
             if quiz and not earlier:
                 self.observe_question(view, quiz, show=False)
             return
         if quiz:
-            self.observe_question(view, quiz, show=not seen, earlier=earlier)
+            if reread and not earlier:
+                cli_questions.observe(self, view, quiz, show=True, reread=True)
+            else:
+                self.observe_question(view, quiz, show=reread or not seen, earlier=earlier)
             return
-        if seen or row.get("reasoning") or row.get("suppress_bubble"):
-            return
-        if row.get("lifecycle_virtual") or row.get("summary_kind") == "historical_terminal" or row.get("schedule_report_only"):
-            return
-        if row.get("role") == "user" and cmid in view.sends:
+        if (not reread and (seen or mine)) or row.get("reasoning") or row.get("suppress_bubble"):
             return
         self.term.show_message(row, self.gateway.base_url)
 
@@ -776,7 +804,8 @@ class Session:
         connection = self.outage or ("Reading room" if self.ws is not None and self.view else "Connecting")
         if not self.view:
             status = self.outage or ("Choose a room" if self.ws is not None else connection)
-            return clip(f"{status} · /room · /panic · /exit", width)
+            panic = " · /panic" if self.gateway.local or self.ws is not None else ""
+            return clip(f"{status} · /room{panic} · /exit", width)
         view = self.view
         room = wire.mapping(wire.mapping(self.state.get("rooms")).get(str(view.chat)))
         activity = {"working": "Working", "queued": "Queued", "waiting": "Waiting", "paused": "Paused",
@@ -826,7 +855,7 @@ class Session:
             return
         try:
             cursor = view.older
-            page = await self.gateway.call("GET", wire.history_path(view.chat, cursor=cursor, older=True))
+            page = await self.gateway.call("GET", wire.history_path(view.chat, cursor=cursor, older=True, reason="navigate"))
             if self.view is not view or self.ws is not ws or view.older != cursor:
                 return
             if self.profile != str(page.get("profile_scope") or ""):
@@ -861,19 +890,20 @@ class Session:
             self.term.refresh()
             return
         state = await self.read_state()
-        works = [(one(w.get("name") or "Running work"), wire.mapping(w.get("episode")).get("task_id"))
-                 for w in self.works(state) if wire.mapping(w.get("episode")).get("live") is True]
-        names = [name for name, _ in works]
-        candidates = [(work_label(name, task, names), task) for name, task in works if isinstance(task, str) and task]
-        items = [(label, (task, label)) for label, task in candidates]
+        items = reply_items(self.works(state))
         if not items:
-            self.term.say("No running work is confirmed in this room.")
+            self.term.say("No current work to address is confirmed in this room.")
             return
         picked = items[0][1] if len(items) == 1 else await self.pick("Reply to which work?", items)
         if picked and self.same(view, ws):
-            task, name = picked
+            task, name, paused = picked
             view.reply = (f"task:{task}", name)
             self.term.say(f"Your next message replies to {name}. Esc cancels.")
+            if paused:
+                self.term.say("If that work is paused when you send, this room answers; "
+                              "the work keeps your message as context for when it resumes.")
+            if view.staged:
+                self.term.say(MEDIA_DELIVERY)
 
     async def actions(self, _arg: str) -> None:
         view, ws = self.view, self.ws
@@ -886,10 +916,12 @@ class Session:
             items.extend(self.work_actions.items(works))
             if self.questions(view, state) or view.answers or view.answer_drafts:
                 items.append(("Answer a question", self.answer))
-            if any(wire.mapping(work.get("episode")).get("live") is True for work in works):
-                items.append(("Reply to a running work", self.reply))
-        items += [("Switch rooms", self._room), ("Find a protected form", self.secret),
-                  ("Panic: stop everything now", "/panic"), ("Leave the terminal", "/exit")]
+            if reply_items(works):
+                items.append(("Reply to work", self.reply))
+        items += [("Switch rooms", self._room), ("Find a protected form", self.secret)]
+        if self.gateway.local or self.ws is not None:
+            items.append(("Panic: stop everything now", "/panic"))
+        items.append(("Leave the terminal", "/exit"))
         action = await self.pick("Actions" if state else "Actions · current work unavailable", items)
         if isinstance(action, str):
             self.special(action)

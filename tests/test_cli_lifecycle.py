@@ -91,7 +91,9 @@ def test_detach_distinguishes_an_outbound_frame_from_one_still_queued(leave):
     asyncio.run(check())
 
 
-def test_normal_detach_after_a_receipt_keeps_known_current_work_going():
+@pytest.mark.parametrize("episode_live, work_live", [(True, True), (True, False), (False, True)],
+                         ids=["working-episode", "paused-episode", "ended-episode-live-tail"])
+def test_normal_detach_uses_the_live_work_not_the_episode_or_receipt(episode_live, work_live):
     async def check():
         async with _editor(wire.Gateway(REMOTE)) as (session, keys, running, text):
             sent = []
@@ -104,13 +106,29 @@ def test_normal_detach_after_a_receipt_keeps_known_current_work_going():
                                  "ingress_dispatched": True}, earlier=False)
 
             await _ready(session, SimpleNamespace(send=send))
-            session.state = {"works": [{"room": 1, "episode": {"live": True}}]}
+            session.state = {"works": [{"room": 1, "episode": {"task_id": "current", "live": episode_live},
+                                        "activity": "working" if work_live else "paused", "live": work_live}]}
             keys("Received work\r")
             await _until(lambda: sent)
             keys("/exit\r")
             assert await asyncio.wait_for(running, 3) == 0
-            assert sent == ["Received work"] and "Left the terminal. Work goes on." in text()
+            assert sent == ["Received work"] and "Left the terminal." in text()
+            assert ("Work goes on." in text()) is work_live
             assert "not confirmed as saved." not in text() and "never sent." not in text()
+
+    asyncio.run(check())
+
+
+def test_remote_toolbar_does_not_offer_panic_before_socket_but_command_still_reports_failure():
+    async def check():
+        async with _editor(wire.Gateway(REMOTE)) as (session, keys, running, text):
+            assert session.view is None and session.ws is None
+            assert "/exit" in session.status(100) and "/panic" not in session.status(100)
+            keys("/panic\r")
+            await _until(lambda: "Panic was not confirmed" in text())
+            assert session.panic_task is not None and "Use Panic in the app or on the host computer." in text()
+            keys("/exit\r")
+            assert await asyncio.wait_for(running, 3) == 0
 
     asyncio.run(check())
 

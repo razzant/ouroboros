@@ -185,12 +185,34 @@ def test_a_verified_binding_can_be_published_before_the_listener_accepts(monkeyp
 
     async def check():
         async with editor(Gateway(INSTALLED, local=True)) as (send, shown, running):
-            await shown("Dialogue is not ready yet.")
+            await shown("Dialogue is not ready yet. /panic and /exit are available.")
             send("/exit\r")
             assert await asyncio.wait_for(running, 3) == 0
 
     asyncio.run(check())
     assert health.call_count == 2
+    Gateway.socket.assert_not_called()
+    cli._start_local_server.assert_not_called()
+
+
+def test_remote_boot_and_setup_send_owner_to_app_for_panic(monkeypatch):
+    async def call(_gateway, method, path):
+        assert method == "GET"
+        if path == "/api/health":
+            return {"status": "ok", "abi_version": "fixture", "boot": {"phase": "ready", "dialogue_ready": False}}
+        assert path == "/api/onboarding/bootstrap"
+        raise WireError("Sign-in needed", 403)
+
+    monkeypatch.setattr(Gateway, "call", call)
+
+    async def check():
+        async with editor(Gateway("https://fixture.invalid")) as (send, shown, running):
+            await shown("Dialogue is not ready yet. /exit is available. Use Panic in the app or on the host computer.")
+            await shown("To sign in, continue in the app or browser. /exit is available.")
+            send("/exit\r")
+            assert await asyncio.wait_for(running, 3) == 0
+
+    asyncio.run(check())
     Gateway.socket.assert_not_called()
     cli._start_local_server.assert_not_called()
 

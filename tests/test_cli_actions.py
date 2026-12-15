@@ -231,9 +231,9 @@ def test_terminal_keeps_individual_control_bodies_and_outcomes(action, suffix, s
 
 
 @pytest.mark.parametrize("action, target, scope, affected", [
-    ("close", "current", "cascade", "frozen helpers"),
+    ("close", "current", "cascade", "frozen subagents"),
     ("close", "helper", "single", "only"),
-    ("wrap_up", "current", "", "and its helpers"),
+    ("wrap_up", "current", "", "and its subagents"),
     ("stop", "helper", "single", "only"),
 ])
 def test_terminal_explains_exact_cancel_scope_before_owner_confirms(action, target, scope, affected):
@@ -303,4 +303,43 @@ def test_actions_explains_addressed_model_sign_in_without_another_write():
         assert "Review draft" in text and "helper" in text and "Example model" in text
         assert "Sign in again" in text and "example" in text and "profile-7" in text
         assert "missing-details" in text and "Other room task" not in text and f"{server.url}/" in text
+        assert posts(server) == []
+
+
+@pytest.mark.parametrize("matching_offer", [True, False], ids=["nearer-resume", "no-matching-room"])
+def test_room_action_finds_the_nested_subagents_app_door_without_the_roots_controls(matching_offer):
+    # The shape in test_work_owner_turn.py: the root is in Outer, its held subagent needs the owner in Nearer.
+    outer = {**work(offer("stop", "atlas-root", scope="cascade"), task="atlas-root", work_id="atlas-root"),
+             "room": 52, "name": "Outer analysis", "live": True, "turn": []}
+    placed = {"task_id": "atlas-helper", "activity_id": "atlas-helper", "root_task_id": "atlas-root",
+              "parent_task_id": "atlas-parent", "delegation_role": "subagent", "task_name": "Validate sources",
+              "phase": "budget_paused", "can_resume": True, "attention_reason": "restart", "model_waits": {}}
+    with Gateway() as server:
+        other_room = {**placed, "chat_id": 52, "project_id": "outer-room", "project_name": "Outer room",
+                      "task_name": "Unrelated placement"}
+        nearer = {**placed, "chat_id": 53, "project_id": "nearer-room", "project_name": "Nearer room"}
+        server.state.update(
+            works=[outer],
+            rooms={"52": {"turn": [], "amber": False}, "53": {"amber": True, "turn": [
+                {"kind": "action", "task_id": "atlas-helper", "code": "owner_restart_hold"}]}},
+            main_attention=[nearer, other_room] if matching_offer else [other_room],
+        )
+
+        async def run():
+            async with Client(server.url) as client:
+                s = session_for(client)
+                s.view = RoomView(Room(53, "nearer-room", "Nearer room"))
+                owner = Owner(s, "")
+                owner.ask = lambda _prompt: asyncio.sleep(0)
+                await s.actions("")
+                return owner.text
+
+        text = asyncio.run(run())
+        if matching_offer:
+            assert "Resume Validate sources (subagent atlas-helper)" in text
+            assert f"open Main at {server.url}/" in text and "for Nearer room under work waiting for you" in text
+        else:
+            assert "Action details for task atlas-helper are not confirmed." in text
+            assert "open Main" not in text
+        assert "Outer" not in text and "Unrelated placement" not in text
         assert posts(server) == []

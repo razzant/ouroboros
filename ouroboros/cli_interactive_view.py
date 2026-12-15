@@ -23,7 +23,9 @@ RestoreDraft = Callable[[str, tuple | None], bool]
 _UNSAFE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 # The terminal sets its own background. Use its readable foreground for System text on either theme.
 _STYLES = {"owner": "1;34", "mind": "1;38;5;168", "system": "1", "strong": "1", "accent": "38;5;161"}
-ATTACH_HELP = "Copies the file to this server immediately. PDF, video and audio are shared as links."
+MEDIA_DELIVERY = ("Ordinary messages share PDF, audio and video as file references. "
+                  "An addressed /reply can send the original to the task’s model if it supports that format.")
+ATTACH_HELP = f"Copies the file to this server immediately. {MEDIA_DELIVERY}"
 HELP = f"""Enter sends, even while work runs.
 Alt+Enter, Ctrl+J or final \\: new line
 Esc: actions, back or cancel Reply
@@ -32,7 +34,7 @@ Ctrl+D on an empty input: leave
 
 /room          Switch rooms
 /history       Read earlier saved messages (/history latest restarts from the newest page)
-/reply         Reply to running work
+/reply         Address current work, including paused work
 /answer        Answer a question or recover a previous answer
 /attach <file> {ATTACH_HELP}
 /attach clear  Remove files from this draft
@@ -40,7 +42,7 @@ Ctrl+D on an empty input: leave
 /actions       Show this room's actions
 /secret        Find the protected form
 /exit          Leave without stopping work
-/panic         Stop everything now"""
+/panic         Request emergency stop (remote: requires an open connection)"""
 
 
 def safe(text: Any) -> str:
@@ -204,7 +206,7 @@ def _card_voice(row: dict) -> str:
         return ""  # a delivered file or an addressed refusal stands in the conversation
     if child:
         role = one(row.get("subagent_role"))
-        return f"Helper · {role}" if role else "Helper"
+        return f"Subagent · {role}" if role else "Subagent"
     return "Work"
 
 

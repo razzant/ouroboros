@@ -8,22 +8,25 @@ from __future__ import annotations
 
 import os
 import pathlib
-import re
 import subprocess
-import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from ouroboros.cli_interactive_wire import detachable_io, detachable_write
+from ouroboros.cli_interactive_wire import (
+    TERMINAL_UNSAFE,
+    detachable_io,
+    detachable_write,
+    endpoint,
+    installed_owner_client,
+)
 
 MAIN_CHAT_ID = 1
 PICK_LIMIT = 30
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 def safe_text(value: Any) -> str:
     """Render one label/path/error on one terminal line, without terminal commands or direction overrides."""
-    return _CONTROL.sub(lambda m: ascii(m[0])[1:-1], str(value))
+    return TERMINAL_UNSAFE.sub(lambda m: ascii(m[0])[1:-1], str(value))
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,7 @@ class Option:
     room: Room | None = None
     attach: tuple[str, str] | None = None
     pick: bool = False
+    name_first: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,28 +70,6 @@ def room_of(row: Any) -> Room:
         raise ValueError("the response did not identify a usable Project room")
     generation = row.get("routing_generation")
     return Room(chat, pid, str(row.get("name") or pid), root, generation if type(generation) is int else None)
-
-
-def endpoint(base_url: str) -> urllib.parse.SplitResult:
-    """A session addresses an HTTP(S) origin, not a path, query or URL-embedded credential."""
-    if _CONTROL.search(base_url) or any(c.isspace() for c in base_url):
-        raise ValueError("Give an HTTP or HTTPS server address without spaces or control characters.")
-    parsed = urllib.parse.urlsplit(base_url)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.port == 0):
-        raise ValueError("Give an HTTP or HTTPS server address without a path, query or credentials.")
-    return parsed
-
-
-def installed_owner_client() -> Any:
-    """The live main binding of the configured installation, independent of any port hint."""
-    from ouroboros import cli_local_http
-    from ouroboros.cli import ConnectionCLIError
-
-    binding = cli_local_http.main_binding()
-    if binding.get("host") not in (cli_local_http.LOOPBACK, "0.0.0.0"):
-        raise ConnectionCLIError("This installation's main server does not listen on IPv4 loopback.")
-    return cli_local_http.LocalOwnerClient(binding)
 
 
 def local_owner_client(base_url: str) -> Any:
@@ -272,8 +254,10 @@ def place(client: Any, folder: str) -> Placement:
 def _offer_attach(folder: str, note: str, others: tuple[Option, ...]) -> Placement:
     attach = _attach_options(folder)
     if not attach:
-        note += " Its path cannot be attached exactly."
-    return Placement(note=note, options=attach + others)
+        return Placement(note=note + " Its path cannot be attached exactly.", options=others)
+    custom = Option("Create with a different name (allows Ouroboros to read and change files there)",
+                    attach=attach[0].attach, name_first=True)
+    return Placement(note=note, options=attach + others + (custom,))
 
 
 def reason(exc: BaseException) -> str:
@@ -298,12 +282,22 @@ def attach(client: Any, name: str, folder: str, before_send: Callable[[], None])
 Ask = Callable[[str], Awaitable[str | None]]
 
 
-async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say: Callable[[str], None]) -> Room | None:
+async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say: Callable[[str], None], *,
+                             name_first: bool) -> Room | None:
     from ouroboros.cli import CLIError
     from ouroboros.project_facts import project_id_from_display_name
     from ouroboros.projects_registry import PROJECT_NAME_MAX
 
     while True:
+        if name_first:
+            replacement = ((await ask(f"New Project name for {safe_text(folder)} (Esc goes back): ")) or "").strip()
+            if not replacement:
+                return None
+            if len(replacement) > PROJECT_NAME_MAX or (
+                    project_id_from_display_name(replacement) == project_id_from_display_name(name)):
+                say(f"Use a different name of at most {PROJECT_NAME_MAX} characters.")
+                continue
+            name = replacement
         try:
             return await detachable_write(lambda check: attach(client, name, folder, check),
                                           lambda: say("Project creation unconfirmed. Check Projects before trying again."))
@@ -313,15 +307,7 @@ async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say:
                     or payload.get("error_code") != "project_exists"):
                 raise
             say(reason(exc))
-        while True:
-            replacement = ((await ask(f"New Project name for {safe_text(folder)} (Esc goes back): ")) or "").strip()
-            if not replacement:
-                return None
-            if len(replacement) <= PROJECT_NAME_MAX and (
-                    project_id_from_display_name(replacement) != project_id_from_display_name(name)):
-                name = replacement
-                break
-            say(f"Use a different name of at most {PROJECT_NAME_MAX} characters.")
+            name_first = True
 
 
 def _selection(answer: str, count: int) -> int | None:
@@ -344,18 +330,29 @@ async def pick_project(client: Any, ask: Ask, say: Callable[[str], None]) -> Roo
         return None
     rooms = [room_of(row) for row in rows]
     shown = rooms
+    start = 0
     while True:
-        for index, room in enumerate(shown[:PICK_LIMIT], 1):
+        page = shown[start:start + PICK_LIMIT]
+        for index, room in enumerate(page, 1):
             say(f"  {index:>2}  {safe_text(_room_label(room))}")
         if len(shown) > PICK_LIMIT:
-            say(f"  … {len(shown) - PICK_LIMIT} more: type part of a name or id to narrow the list")
+            previous = " · < previous" if start else ""
+            following = " · > next" if start + PICK_LIMIT < len(shown) else ""
+            say(f"  {start + 1}–{start + len(page)} of {len(shown)}{previous}{following}")
         answer = ((await ask("Project number, name or id (Esc goes back): ")) or "").strip()
         if not answer:
             return None
-        if (index := _selection(answer, min(len(shown), PICK_LIMIT))) is not None:
-            return shown[index]
+        if (index := _selection(answer, len(page))) is not None:
+            return page[index]
+        if answer == ">" and start + PICK_LIMIT < len(shown):
+            start += PICK_LIMIT
+            continue
+        if answer == "<" and start:
+            start -= PICK_LIMIT
+            continue
         needle = answer.casefold()
         shown = [room for room in rooms if needle in room.name.casefold() or needle in room.project_id.casefold()]
+        start = 0
         if not shown:
             say("No returned Project matches." if not complete else "No Project matches.")
 
@@ -380,7 +377,7 @@ async def choose(client: Any, placement: Placement, ask: Ask, say: Callable[[str
             return option.room
         try:
             if option.attach is not None and (created := await _choose_attachment(
-                    client, *option.attach, ask, say)) is not None:
+                    client, *option.attach, ask, say, name_first=option.name_first)) is not None:
                 return created
             if option.pick and (picked := await pick_project(client, ask, say)) is not None:
                 return picked
@@ -388,5 +385,5 @@ async def choose(client: Any, placement: Placement, ask: Ask, say: Callable[[str
             say(f"That did not work: {reason(exc)}")
             if option.attach is not None:
                 say("Check Projects before trying to create this room again.")
-                options = tuple(item for item in options if item is not option)
+                options = tuple(item for item in options if item.attach != option.attach)
     return None

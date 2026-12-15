@@ -289,6 +289,32 @@ async def test_send_rechecks_the_addressed_project_without_a_socket_signal(attac
 
 
 @run_async
+@pytest.mark.parametrize("removed", [True, False], ids=["no-registry-row", "temporarily-unreadable"])
+async def test_project_sync_distinguishes_room_reselection_from_retryable_read(attached, removed):
+    session, view, gateway, ws = attached(PROJECT)
+    session.term.keep("Unsent text")
+
+    async def project():
+        if removed:
+            return {"profile_scope": PROFILE, "projects": []}
+        raise wire.WireError("Project list unavailable", 503)
+
+    gateway.project_hook = project
+    session.receive({"type": "projects_changed", "project_id": PROJECT.project_id})
+    await session.sync_task
+    assert not session.ready and session.view is view and view.room == PROJECT
+    assert "/room to choose again" in session.term.lines[-1]
+    assert ("/history latest to retry" in session.term.lines[-1]) == (not removed)
+    assert not gateway.reads("chat/history") and not ws.frames and session.term.draft == "Unsent text"
+
+    if not removed:
+        gateway.project_hook = None
+        await session.history("latest")
+        await session.sync_task
+        assert session.ready and len(gateway.reads("chat/history")) == 1
+
+
+@run_async
 async def test_project_send_order_survives_a_competing_folder_edit_and_new_draft(attached):
     session, view, gateway, ws = attached(PROJECT)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -390,7 +416,10 @@ async def test_unknown_send_gets_two_reconciliation_reads_even_when_they_fail(at
     gateway.history_hook = unavailable
     session.new_send("Echo never returned")
     await asyncio.gather(*session.writes)
-    for _ in range(5):
+    await tick(session)
+    assert "Sending" in session.status(80) and "/again" not in session.status(80)
+    assert len(gateway.reads("chat/history")) == 1
+    for _ in range(4):
         await tick(session)
     assert len(gateway.reads("chat/history")) == 2 and len(ws.frames) == 1
     assert "save unconfirmed · /again" in session.status(43)
@@ -443,6 +472,11 @@ async def test_owed_dispatch_can_be_deliberately_sent_with_the_original_frame(at
     assert ws.frames == [frame, frame] and frame["attachments"] == [FILE] and frame["reply_to"] == REPLY[0]
     assert view.sends[cmid].state == "pending"  # the write did not undo the durable save
 
+    gateway.history = page(after="first-recheck-without-echo")
+    await tick(session)
+    assert "Retrying dispatch" in session.status(80) and "/again" not in session.status(80)
+    assert ws.frames == [frame, frame]
+
     gateway.history = page({**owner, "ingress_dispatched": True})
     await tick(session)
     assert "cursor" not in gateway.reads("chat/history")[-1]  # dispatch can change without a new row
@@ -453,7 +487,7 @@ async def test_owed_dispatch_can_be_deliberately_sent_with_the_original_frame(at
         await tick(session)
     await session.again("")
     assert view.sends[cmid].state == "dispatched" and ws.frames == [frame, frame]
-    assert len(gateway.reads("chat/history")) == 2
+    assert len(gateway.reads("chat/history")) == 3
     assert sum("You: Attend to the saved message" in line for line in session.term.lines) == 1
 
 

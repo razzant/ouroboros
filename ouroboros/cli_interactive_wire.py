@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import mimetypes
+import re
 import ssl
 import threading
 import urllib.parse
@@ -27,6 +28,7 @@ ATTACHMENTS = {"photo", "video", "document"}
 OUTBOUND_MEDIA = ATTACHMENTS | {"links"}
 ANSWERABLE = {"open", "expired_terminal"}
 UPLOAD_PATH = "/api/chat/upload"
+TERMINAL_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 @dataclass(frozen=True)
@@ -51,9 +53,29 @@ class Unbound(WireError):
     """The local installation has no verified address, distinct from a bound listener not serving yet."""
 
 
-def origin(value: str) -> str:
-    from ouroboros.cli_rooms import endpoint
+def endpoint(base_url: str) -> urllib.parse.SplitResult:
+    """A session addresses an HTTP(S) origin, not a path, query or URL-embedded credential."""
+    if TERMINAL_UNSAFE.search(base_url) or any(c.isspace() for c in base_url):
+        raise ValueError("Give an HTTP or HTTPS server address without spaces or control characters.")
+    parsed = urllib.parse.urlsplit(base_url)
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.port == 0):
+        raise ValueError("Give an HTTP or HTTPS server address without a path, query or credentials.")
+    return parsed
 
+
+def installed_owner_client() -> Any:
+    """The live main binding of the configured installation, independent of any port hint."""
+    from ouroboros import cli_local_http
+    from ouroboros.cli import ConnectionCLIError
+
+    binding = cli_local_http.main_binding()
+    if binding.get("host") not in (cli_local_http.LOOPBACK, "0.0.0.0"):
+        raise ConnectionCLIError("This installation's main server does not listen on IPv4 loopback.")
+    return cli_local_http.LocalOwnerClient(binding)
+
+
+def origin(value: str) -> str:
     try:
         if any(mark in value for mark in ("?", "#", "\\")):
             raise ValueError("not an origin")
@@ -116,6 +138,10 @@ async def detachable_io(fn: Callable[..., _T], *args: Any) -> _T:
     return await asyncio.wrap_future(work)
 
 
+class WriteNotStarted(asyncio.CancelledError):
+    """The cancellation won the checked write handoff; no request was sent."""
+
+
 async def detachable_write(fn: Callable[[Callable[[], None]], _T], unconfirmed: Callable[[], None]) -> _T:
     """Let cancellation win until the checked connection is about to write; after that a receipt may be lost."""
     handoff: Future[None] = Future()
@@ -127,8 +153,9 @@ async def detachable_write(fn: Callable[[Callable[[], None]], _T], unconfirmed: 
     try:
         return await detachable_io(fn, before_send)
     except asyncio.CancelledError:
-        if not handoff.cancel():
-            unconfirmed()
+        if handoff.cancel():
+            raise WriteNotStarted from None
+        unconfirmed()
         raise
 
 
@@ -163,7 +190,6 @@ class Gateway:
     def _bound(self) -> Any:
         from ouroboros.cli import ConnectionCLIError
         from ouroboros.cli_local_http import LOOPBACK
-        from ouroboros.cli_rooms import installed_owner_client
 
         parts = urllib.parse.urlsplit(self.base_url)
         if parts.scheme != "http" or parts.hostname != LOOPBACK or parts.port is None:
@@ -180,7 +206,6 @@ class Gateway:
     @contextlib.contextmanager
     def _local_request(self, *, timeout: float, installation: bool = False):
         from ouroboros.cli import CLIError
-        from ouroboros.cli_rooms import installed_owner_client
 
         try:
             client = installed_owner_client() if installation else self._bound()

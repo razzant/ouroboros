@@ -53,6 +53,7 @@ class Socket:
 class Server:
     def __init__(self):
         self.events = []
+        self.state = {"works": []}
         self.uploading, self.release = asyncio.Event(), asyncio.Event()
         self.hold_upload = False
         self.lose_upload_receipt = False
@@ -60,6 +61,8 @@ class Server:
         self.hold_delete = False
 
     async def handle(self, request):
+        if request.method == "GET" and request.url.path == "/api/state":
+            return httpx.Response(200, json=self.state)
         assert request.url.path == "/api/chat/upload"
         if request.method == "POST":
             self.events.append(("POST", request.url.host))
@@ -110,7 +113,8 @@ def test_help_and_explicit_clear_use_confirmed_upload_id_once(tmp_path, monkeypa
             session.submit("/attach", None)
             await session.modal
             await attach(session, file)
-            for part in ("to this server immediately", "PDF, video and audio are shared as links"):
+            for part in ("to this server immediately", "Ordinary messages share PDF, audio and video as file references",
+                         "An addressed /reply can send the original to the task’s model if it supports that format"):
                 assert all(part in line for line in session.term.lines[:3])
             assert server.events == [("POST", "original.example.invalid")] and not session.ws.frames
             session.submit("/attach clear", None)
@@ -119,6 +123,41 @@ def test_help_and_explicit_clear_use_confirmed_upload_id_once(tmp_path, monkeypa
             await session.attachments.close(session)
             assert not session.view.staged and file.read_bytes() == b"%PDF example only"
             assert server.events[1:] == [("DELETE", "original.example.invalid", "stored-1.pdf")]
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("attach_first", [True, False], ids=["attach-then-reply", "reply-then-attach"])
+def test_addressed_pdf_discloses_original_and_paused_routing_before_sending(attach_first, tmp_path, monkeypatch):
+    file = source_file(tmp_path)
+
+    async def check():
+        async with connected(monkeypatch) as (session, server):
+            # The aggregate is live only because an earlier subagent is working. Its addressed episode is paused.
+            server.state["works"] = [{"room": 1, "work_id": "earlier", "name": "Research notes", "live": True,
+                                      "episode": {"task_id": "current", "live": True}, "activity": "paused",
+                                      "members": {"ids": ["current", "subagent-a"], "states": {
+                                          "current": {"activity": "paused", "live": False},
+                                          "subagent-a": {"activity": "working", "live": True},
+                                      }}}]
+            session.online = True
+            if attach_first:
+                await attach(session, file)
+            start = len(session.term.lines)
+            session.submit("/reply" if attach_first else "/actions", None)
+            await session.modal
+            if not attach_first:
+                await attach(session, file)
+            before_send = "\n".join(session.term.lines[start:])
+            assert "this room answers" in before_send and "as context for when it resumes" in before_send
+            assert "file references" in before_send and "can send the original" in before_send
+            assert server.events == [("POST", "original.example.invalid")] and not session.ws.frames
+            session.submit("Check the attachment", None)
+            await asyncio.gather(*session.writes)
+            [frame] = session.ws.frames
+            assert frame["reply_to"] == "task:current"
+            assert frame["attachments"] == [{"filename": "stored-1.pdf", "mime": "application/pdf",
+                                             "display_name": file.name}]
+
     asyncio.run(check())
 
 

@@ -121,16 +121,16 @@ def disconnected(view: Any) -> None:
 
 
 def probe(session: Any, view: Any, ws: Any) -> None:
-    observations = [(view.sends[cmid], view.sends[cmid].attempt) for cmid in view.probes]
+    observations = [(view.sends[cmid], view.sends[cmid].attempt, left == 1) for cmid, left in view.probes.items()]
     view.probes = {cmid: left - 1 for cmid, left in view.probes.items() if left > 1}
     # A dispatch updates its row in place. A new-arrivals read cannot re-confirm debt already seen.
-    session.sync(quiet=True, recheck_sends=any(item.state == "pending" for item, _ in observations))
+    session.sync(quiet=True, recheck_sends=any(item.state == "pending" for item, _, _ in observations))
 
     def checked(_job: asyncio.Task) -> None:
         # A cancelled read (e.g. switching rooms) is still no receipt, not a refusal.
         # The attempt number keeps this read from closing a later deliberate retry.
-        for item, attempt in observations:
-            if item.attempt == attempt:
+        for item, attempt, final_probe in observations:
+            if final_probe and item.attempt == attempt:
                 item.unconfirmed()
                 _track(view, item)
         if session.same(view, ws):

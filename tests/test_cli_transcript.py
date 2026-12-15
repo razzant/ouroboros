@@ -94,6 +94,59 @@ def page(*rows, after="next"):
     return {"messages": list(rows), "profile_scope": PROFILE, "after_cursor": after}
 
 
+def test_task_card_metadata_is_not_transcript_but_terminal_incidents_are(client):
+    async def walk():
+        session, view = client(PROJECT)
+        incident = "The model could not start for this turn."
+        projected = "Done. Root task root."
+        session.apply_history(view, page(
+            saved("", pos=5, role="system", system_type="task_summary", summary_kind="host_task_facts"),
+            saved(projected, pos=6, role="system", system_type="task_summary", summary_kind="terminal_root_projection"),
+            saved("", pos=7, role="system", system_type="task_summary", summary_kind="terminal_result_projection",
+                  historical_terminal={"status": "completed"}),
+            saved(incident, pos=8, role="system", system_type="terminal_incident", summary_kind="terminal_root_projection"),
+            saved("Owners may quote Done. Root task root.", pos=9),
+        ), True)
+        session.receive(outbound("", pos=10, written=view.chat, role="system", system_type="task_summary"))
+        session.receive(outbound("Done. Root task other.", pos=11, written=view.chat, role="system", system_type="task_summary"))
+        session.receive(outbound(incident, pos=8, written=view.chat, role="system", system_type="terminal_incident"))
+        await session.state_task
+        text = "".join(session.term.lines)
+        assert "System:" not in text.splitlines() and "System: Done. Root task " not in text
+        assert text.count(f"System: {incident}") == 1
+        assert "Ouroboros: Owners may quote Done. Root task root." in text
+
+    asyncio.run(walk())
+
+
+def test_explicit_latest_redraws_the_recorded_question_without_reannouncing_its_answer(client):
+    async def walk():
+        session, view = client()
+        quiz = {"quiz_id": "edition", "state": "open", "options": ["Full", "Short"]}
+        card = saved("Which edition?", pos=5, msg_type="quiz", system_type="quiz", quiz=quiz)
+        session.apply_history(view, page(card), True)
+        session.receive({"type": "quiz_state", "chat_id": 1, "task_id": "root", "quiz_id": "edition",
+                         "state": "answered", "answered_index": 1})
+        census = session.state_task
+        await census
+
+        async def history(query):
+            assert query["reason"] == "navigate" and "cursor" not in query
+            return page(card, card)  # an older projection cannot reopen the settled question
+
+        session.gateway.history = history
+        await session.history("latest")
+        await session.sync_task
+        assert session.state_task is census  # showing this page did not request another census
+        session.apply_history(view, page(card), True)  # automatic reads must still deduplicate
+        text = "".join(session.term.lines)
+        assert text.count("Ouroboros asks:") == 2
+        assert text.count("Question answered:") == 1 and "Answer recorded" in text
+        assert session.answer_target() == () and not view.answers
+
+    asyncio.run(walk())
+
+
 @pytest.mark.parametrize("first", ["live", "saved"])
 def test_main_mirror_prints_the_actual_answer_and_a_separate_host_limitation_once(client, first):
     # project_completion_summary has a canonical System fallback. Actual answer and cause are separate fields.
@@ -162,7 +215,7 @@ def test_card_words_keep_their_attribution_without_fabricating_a_parent_or_hidin
         assert text.count("Whole child report.") == 1
         assert "absent-parent" not in text and "should not appear" not in text
         for phrase in ("Whole child report.", "Earlier words from the child.", "A draft finding.", "Checking sources."):
-            assert any("Helper" in line and "reader" in line and phrase in line for line, _ in session.term.voices)
+            assert any("Subagent · reader" in line and phrase in line for line, _ in session.term.voices)
         assert text.count("Not delivered.") == 1
         assert any("System: Not delivered." in line and tone == "system" for line, tone in session.term.voices)
         assert "Ouroboros: The root digest." in text

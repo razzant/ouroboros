@@ -39,9 +39,9 @@ class Control:
             return (f"{count} earlier {trees}; the current attempt is excluded" if self.action == "stop_earlier"
                     else f"all {count} offered {trees}")
         if self.action == "close" and self.scope == "cascade":
-            return "task and its frozen helpers"
+            return "task and its frozen subagents"
         if self.action == "wrap_up" and self.scope != "single":
-            return "task and its helpers"
+            return "task and its subagents"
         if self.action in STOPS | {"wrap_up", "close"} and self.scope == "single":
             return f"task {one(self.targets[0])} only"
         if self.scope == "single" or self.targets[0] != self.episode:
@@ -86,6 +86,27 @@ def controls(work: dict) -> list[Control]:
     return [Control(work_id, episode, action, tuple(group), scope, token,
                     action == "stop" and scope == "cascade" and work.get("unbound_start") is True)
             for (action, scope, token, _), group in targets.items()]
+
+
+def reply_items(works: list[dict]) -> list[tuple[str, tuple[str, str, bool]]]:
+    """The current episode can be addressed even while it does not execute."""
+    targets = []
+    for work in works:
+        episode = wire.mapping(work.get("episode"))
+        task = episode.get("task_id")
+        if episode.get("live") is not True or not isinstance(task, str) or not task:
+            continue
+        members = wire.mapping(wire.mapping(work.get("members")).get("states"))
+        state = wire.mapping(members.get(task)) or work
+        pause = "Pausing" if state.get("transition") == "pausing" else (
+            "Paused" if state.get("activity") == "paused" else "")
+        targets.append((one(work.get("name") or "Current work"), task, pause))
+    names = [name for name, _, _ in targets]
+    items = []
+    for name, task, pause in targets:
+        name = work_label(name, task, names)
+        items.append((f"{name} · {pause}" if pause else name, (task, name, bool(pause))))
+    return items
 
 
 def _resume_words(body: dict) -> str:
@@ -159,7 +180,7 @@ def _accepted(action: str, receipt: dict) -> str:
     if words and (receipt.get("message") or receipt.get("held") is True):
         return words
     if receipt.get("tree_only") is True:
-        return "resumed; choose which helpers continue"
+        return "resumed; choose which subagents continue"
     return f"Resume accepted. {words}".strip()
 
 
@@ -192,17 +213,29 @@ class WorkActions:
 
     @staticmethod
     def attention(state: dict, chat: int, room: str, origin: str) -> Iterator[str]:
-        """Display the room's placed model waits, without copying their Settings or decision controls."""
+        """Name the existing app door for a placed owner action, even when its work lives elsewhere."""
         current = wire.mapping(wire.mapping(state.get("rooms")).get(str(chat)))
-        attention = {one(row.get("task_id")): row for row in wire.rows(state.get("main_attention"))}
+        attention = {row["task_id"]: row for row in wire.rows(state.get("main_attention"))
+                     if isinstance(row.get("task_id"), str) and wire.chat_id(row.get("chat_id")) == chat}
         for item in wire.rows(current.get("turn")):
-            task = one(item.get("task_id"))
-            if item.get("kind") != "action" or item.get("code") != "model_access" or not task:
+            task = item.get("task_id")
+            if item.get("kind") != "action" or not isinstance(task, str) or not task:
                 continue
             row = attention.get(task, {})
-            wait = wire.mapping(wire.mapping(row.get("model_waits")).get(one(item.get("wait_id"))))
-            name = one(row.get("task_name") or row.get("title"))
-            subject = f"{name} (task {task})" if name else f"task {task}"
+            name = one(row.get("suggested_name") or row.get("task_name") or row.get("title"))
+            kind = "subagent" if row.get("delegation_role") == "subagent" else "task"
+            subject = f"{name} ({kind} {one(task)})" if name else f"{kind} {one(task)}"
+            if item.get("code") != "model_access" and not item.get("wait_id") and row.get("can_resume") is True:
+                project = one(row.get("project_name"))
+                place = f" for {project}" if project else (f" for {room}" if chat != 1 else "")
+                yield f"Resume {subject}: open Main at {origin}/ and find its action{place} under work waiting for you."
+                continue
+            wait_id = item.get("wait_id")
+            wait = (wire.mapping(wire.mapping(row.get("model_waits")).get(wait_id))
+                    if isinstance(wait_id, str) else {})
+            if item.get("code") != "model_access" or not wait:
+                yield f"Action details for {subject} are not confirmed."
+                continue
             model = f" · {one(wait['model'])}" if wait.get("model") else ""
             address = f"the model wait for {subject} in {room} at {origin}/"
             if (wait.get("access_reason", wait.get("reason")) == "auth"

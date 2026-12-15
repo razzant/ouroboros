@@ -221,7 +221,7 @@ def test_terminal_requires_a_new_choice_when_the_question_changes_while_typing(b
 
 
 @pytest.mark.parametrize("gap", [False, True], ids=["unconfirmed", "unconfirmed-with-stream-gap"])
-def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(gap):
+def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(gap, transcript):
     with Gateway() as gateway:
         gateway.row(1, "Newest saved note")
         gateway.history_limits = ["chat_projection_failed"] if gap else []
@@ -250,6 +250,17 @@ def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(
                 await shown("Ouroboros: Heartbeat read witness")
                 send("/history\r")
                 await shown("Ouroboros: Second earlier page")
+                # Navigate twice with no new message in either window. Reprints belong to the
+                # requested page, never to a received frame that matches a page already shown.
+                send("/history latest\r")
+                latest = await shown("Ouroboros: Heartbeat read witness", 2)
+                send("/history\r")
+                await shown("Ouroboros: First earlier page", after=latest)
+                send("/history\r")
+                await shown("Ouroboros: Second earlier page", 2)
+                gateway.push(gateway.live(gateway.history[1][-1]))
+                gateway.push(gateway.live(gateway.row(1, "After the duplicate live frame")))
+                await shown("Ouroboros: After the duplicate live frame")
                 send("/again\r")
                 await shown("No unconfirmed send to retry")
                 assert gateway.frames == [frame]
@@ -257,10 +268,11 @@ def test_terminal_can_page_older_and_find_a_missing_receipt_during_live_catchup(
         asyncio.run(run())
     cursors = [parse_qs(urlsplit(path).query)["cursor"][0] for method, path, _ in gateway.requests
                if method == "GET" and "mode=older" in path]
-    assert cursors == ["older-1-0", "older-1-1"]
+    assert cursors == ["older-1-0", "older-1-1"] * 2
+    assert sum("Ouroboros: Heartbeat read witness" in line for line in transcript) == 2
 
 
-def test_terminal_keeps_its_draft_when_the_project_folder_changes():
+def test_terminal_keeps_its_draft_when_the_project_folder_changes(transcript):
     with Gateway() as gateway:
         project = {"id": "notes", "name": "Notes", "chat_id": 53,
                    "working_dir": "/synthetic/old", "lifecycle": "active"}
@@ -274,7 +286,8 @@ def test_terminal_keeps_its_draft_when_the_project_folder_changes():
                 await shown(" · Project Notes.")
                 project["working_dir"] = "/synthetic/new"
                 gateway.push({"type": "projects_changed", "project_id": "notes", "chat_id": 53})
-                await shown("working folder changed")
+                await shown("Use /room to choose again.")
+                assert not any("/history latest" in line for line in transcript if "working folder changed" in line)
                 send("Work on this note\r")
                 await shown("The draft is still here.")
                 assert gateway.frames == []

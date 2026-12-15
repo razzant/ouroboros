@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -11,7 +13,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
 
-from ouroboros import cli_interactive as cli, cli_questions
+from ouroboros import cli_interactive as cli, cli_local_http, cli_questions
 from ouroboros.cli_interactive_view import Terminal
 from ouroboros.cli_rooms import Room
 from ouroboros.project_dialogue import project_question_pointer
@@ -297,15 +299,252 @@ def test_final_detail_return_after_exit_cannot_post_before_modal_cancellation(mo
 
 class _Transcript(Terminal):
     """Keep the real presentation and editor state, without terminal I/O."""
-    def __init__(self):
+    def __init__(self, *callbacks):
         with create_app_session(input=DummyInput(), output=DummyOutput()):
-            super().__init__(status=Mock(return_value=""), submit=Mock(), escape=Mock(),
-                             done=Mock(return_value=False), answer_target=Mock(return_value=()))
+            super().__init__(*(callbacks or (Mock(return_value=""), Mock(), Mock(), Mock(return_value=False),
+                                             Mock(return_value=()))))
         self.say = Mock()
         self.ask = AsyncMock()
 
     def text(self):
         return "\n".join(args[0] for args, _ in self.say.call_args_list)
+
+
+def _ready_session(room=None, *, local=False):
+    room = Room() if room is None else room
+    with patch.object(cli, "Terminal", _Transcript):
+        session = cli.Session(cli.wire.Gateway("http://127.0.0.1:1", local=local), "")
+    session.rooms[room.chat_id] = session.view = cli.RoomView(room)
+    session.ready = session.online = True
+    session.profile, session.ws = Gateway.profile, object()
+    session.refresh_state = Mock()
+    return session
+
+
+@pytest.mark.parametrize("initial", ["pending", "failed"])
+def test_older_displayed_question_cannot_retarget_a_draft_after_it_closes(initial):
+    fixture = Gateway()
+    fixture.quiz("older", "b", "Older question on this page")
+    earlier = fixture.history.pop(1)
+    fixture.quiz("newest", "a", "Newest question")
+    current = {**fixture.state, "current_questions_complete": True, "current_questions": [{
+        "task_id": "newest", "quiz_id": "a", "chat_id": 1, "native": True, "quiz_state": "open",
+    }]}
+    session = _ready_session()
+    view = session.view
+    session.state = current  # The last successful census knew A, but not the older page.
+    session.apply_history(view, {"messages": fixture.history[1], "has_more": True, "next_cursor": "older"}, newest=True)
+    after_render = session.term.session.app.after_render
+    assert "Newest question" in session.term.text()
+    after_render.fire()
+    unambiguous = session.term.drawn_target
+    assert unambiguous and unambiguous[0] == ("newest", "a")
+    posts = []
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        first = True
+
+        async def call(method, path, body=None):
+            nonlocal first
+            if method == "POST":
+                assert path == "/api/decisions"
+                posts.append(body)
+                return {"ok": True, "state": "answered", "answered_index": body["option_index"]}
+            if path == "/api/state":
+                if first:
+                    first = False
+                    started.set()
+                    if initial == "pending":
+                        await release.wait()
+                    raise cli.wire.WireError("Current questions unavailable", 503)
+                return current
+            if path.startswith("/api/chat/history?"):
+                assert "cursor=older&mode=older" in path
+                return {"messages": earlier, "profile_scope": fixture.profile}
+            assert path == "/api/tasks/newest"  # The successful later census offers A, not B.
+            return fixture.tasks["newest"]
+
+        async def fresh_choice(_prompt):
+            assert not posts  # The old draft must not have made a press.
+            return "2"
+
+        session.gateway.call = call
+        session.term.ask.side_effect = fresh_choice
+        survey = asyncio.create_task(session.read_state(report=False))
+        try:
+            await started.wait()
+            if initial == "failed":
+                assert await survey == {}
+            else:
+                assert not survey.done()
+            await session.history("")
+            assert "Older question on this page" in session.term.text()
+            after_render.fire()
+            assert session.term.drawn_target == ()
+            session.term.keep("/answer 1")
+            assert session.term.draft_target == ()
+            session.receive({"type": "quiz_state", "task_id": "older", "quiz_id": "b", "state": "closed",
+                             "closed_reason": "Closed on the desktop."})
+            session.apply_history(view, {"messages": earlier}, newest=False, earlier=True)
+            after_render.fire()
+            assert session.term.drawn_target == unambiguous  # A fresh draft can use the shortcut again.
+            assert session.term.draft_target == ()  # Redrawing cannot bind an existing draft.
+            draft = cli_questions.Draft("/answer 1", session.term.draft_target)
+            session.term.keep("")  # Enter consumes the current buffer, leaving the restore slot available.
+            await cli_questions.answer(session, "1", draft, session.term.restore_slot(), "after-history")
+        finally:
+            release.set()
+            await survey
+
+    asyncio.run(run())
+    assert posts == [{"decision_id": "quiz:newest:a", "request_id": "after-history", "option_index": 1}]
+    session.term.ask.assert_awaited_once_with("Option number or your own words: ")
+    assert view.questions[("older", "b")]["state"] == "closed"  # Revisit did not resurrect B.
+    assert session.term.session.default_buffer.text == "/answer 1"
+
+
+@pytest.mark.parametrize("blocked_at", ["connect", "response"])
+def test_detach_during_checked_answer_reports_unsent_only_before_handoff(monkeypatch, blocked_at):
+    fixture = Gateway()
+    fixture.quiz("held", "q", "Which table layout?")
+    session = _ready_session(local=True)
+    session.apply_history(session.view, {"messages": fixture.history[1]}, newest=True)
+    monkeypatch.setattr(session.gateway, "_bound", lambda: cli_local_http.LocalOwnerClient({"port": 1}))
+    sent, gets = [], []
+    release, worker_closed = threading.Event(), threading.Event()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        entered, editor_running, exit_editor = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class Connection:
+            def __init__(self, _binding, timeout):
+                self.write = timeout == 30
+
+            def block(self, point):
+                if self.write and point == blocked_at:
+                    loop.call_soon_threadsafe(entered.set)
+                    assert release.wait(5)
+
+            def connect(self):
+                self.block("connect")
+
+            def request(self, method, path, *, body, headers):
+                self.path = path
+                if method == "POST":
+                    sent.append((path, json.loads(body)))
+                else:
+                    assert method == "GET"
+                    gets.append(path)
+
+            def getresponse(self):
+                self.block("response")
+                value = ({"ok": True, "state": "answered", "answered_index": 0} if self.write
+                         else fixture.state if self.path == "/api/state" else fixture.tasks["held"])
+                return SimpleNamespace(status=200, read=lambda: json.dumps(value).encode())
+
+            def close(self):
+                if self.write:
+                    worker_closed.set()
+
+        async def edit():
+            editor_running.set()
+            await exit_editor.wait()
+
+        def finish():
+            Terminal.finish(session.term)
+            exit_editor.set()
+
+        # Run the actual Session shutdown; replace only the editor I/O and the physical connection.
+        monkeypatch.setattr(cli_local_http, "_VerifiedLocalHTTPConnection", Connection)
+        session.term.run, session.term.finish = edit, finish
+        session.network = lambda: asyncio.Event().wait()
+        session.choose_room = AsyncMock()
+        running = asyncio.create_task(session.run())
+        try:
+            await editor_running.wait()
+            await session.modal
+            assert session.answer_target()
+            session.submit("/answer 1", session.answer_target(), session.term.restore_slot())
+            await asyncio.wait_for(entered.wait(), 2)
+            assert gets == ["/api/state", "/api/tasks/held"]
+            assert session.special("/exit")
+            assert await asyncio.wait_for(running, 2) == 0 and not worker_closed.is_set()
+            assert len(session.view.answers) == (blocked_at == "response")
+        finally:
+            if not running.done():
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+    assert worker_closed.wait(2)
+    after_write = blocked_at == "response"
+    if after_write:
+        [(path, body)] = sent
+        assert path == "/api/decisions" and body["decision_id"] == "quiz:held:q" and body["option_index"] == 0
+    else:
+        assert not sent
+    text = session.term.text()
+    assert ("Answer draft was not sent. The terminal did not save it." in text) == (not after_write)
+    assert ("action's outcome is unconfirmed" in text) == after_write
+    assert "Left the terminal." in text and "Answer recorded" not in text
+
+
+@pytest.mark.parametrize("first_closure", ["initial-get", "final-get", "websocket", "conflict"])
+def test_closure_winner_reason_and_delivery_are_rendered_once_with_draft_kept(first_closure):
+    fixture = Gateway()
+    block = fixture.quiz("held", "q", "Which table layout?")
+    session = _ready_session()
+    view = session.view
+    session.read_state = AsyncMock(return_value=fixture.state)
+    session.apply_history(view, {"messages": fixture.history[1]}, newest=True)
+    closed = {"state": "closed", "closed_actor": "owner", "closed_reason": "We already chose the layout."}
+    owed = {"kind": "closure", "state": "owed", "reason_code": "mailbox_write_failed"}
+    lifecycle = {"type": "quiz_state", "task_id": "held", "quiz_id": "q", **closed, "question_delivery": owed}
+    delivered = {**lifecycle, "question_delivery": {"kind": "closure", "state": "delivered"}}
+    reads = 0
+    posts = []
+
+    async def call(method, path, body=None):
+        nonlocal reads
+        if method == "GET":
+            assert path == "/api/tasks/held"
+            reads += 1
+            original = fixture.tasks["held"]
+            if first_closure == "initial-get" or (first_closure == "final-get" and reads == 2):
+                return {**original, "owner_quiz": {"q": {**block, **closed, "delivery": owed}}}
+            return original
+        assert (method, path) == ("POST", "/api/decisions")
+        posts.append(body)
+        if first_closure == "websocket":
+            session.receive(lifecycle)
+        raise cli.wire.WireError("quiz_closed", 409, {"ok": False, "error": "quiz_closed",
+                                 "decision_id": "quiz:held:q", **closed, "question_delivery": owed})
+
+    session.gateway.call = call
+    if first_closure == "final-get":
+        session.term.ask.return_value = "1"
+        asyncio.run(cli_questions.answer(session, "", None, None, "pending"))
+        session.term.ask.assert_awaited_once_with("Option number or your own words: ")
+    else:
+        draft = cli_questions.Draft("/answer 1", session.answer_target())
+        asyncio.run(cli_questions.answer(session, "1", draft, session.term.restore_slot(), "pending"))
+        session.term.ask.assert_not_awaited()
+    for event in (lifecycle, delivered, lifecycle, delivered):
+        session.receive(event)
+    text = session.term.text()
+    assert text.count("Question closed: Which table layout?") == 1
+    assert text.count(closed["closed_reason"]) == 1
+    assert text.count("Closure delivery remains pending.") == 1
+    assert text.count("Delivery confirmed.") == 1
+    assert "Answer recorded" not in text
+    assert len(posts) == (first_closure in {"websocket", "conflict"})
+    assert session.term.session.default_buffer.text == "/answer 1" and not view.answers
+    assert view.questions[("held", "q")]["question_delivery"] == delivered["question_delivery"]
 
 
 def _mirror(gateway, task, project_id, chat, *, state="open"):
@@ -323,8 +562,40 @@ def _mirror(gateway, task, project_id, chat, *, state="open"):
     return pointer, home
 
 
-@pytest.mark.parametrize("address", [{"chat_id": 53}, {}], ids=["publication-room", "addressless"])
-def test_quiz_state_updates_only_the_known_main_mirror(address):
+@pytest.mark.parametrize("main", [True, False], ids=["main-copy", "project-native"])
+def test_project_pointer_only_labels_the_main_copy_in_the_question_chooser(main):
+    fixture = Gateway()
+    alpha, _ = _mirror(fixture, "asker", "alpha", 53)
+    other, _ = _mirror(fixture, "other", "alpha", 53)
+    state = {**fixture.state, "current_questions_complete": True, "current_questions": [alpha, other]}
+    session = _ready_session(Room() if main else Room(53, "alpha", "Planning"))
+    session.read_state = AsyncMock(return_value=state)
+
+    async def pick(_title, choices):
+        assert len(choices) == 2
+        for label, _ in choices:
+            assert label.startswith("Project Planning · Which storage?" if main else "Which storage?")
+        return choices[0][1]
+
+    async def call(method, path, body=None):
+        if method == "GET":
+            assert path == "/api/tasks/asker"
+            return fixture.tasks["asker"]
+        assert (method, path, body) == ("POST", "/api/decisions", {
+            "decision_id": "quiz:asker:q-table", "request_id": "same-form", "option_index": 1,
+        })
+        return {"ok": True, "state": "answered", "answered_index": 1}
+
+    session.pick, session.gateway.call = pick, call
+    session.term.ask.return_value = "2"
+    asyncio.run(cli_questions.answer(session, "", None, None, "same-form"))
+    assert ("From Project Planning" in session.term.text()) == main
+    assert "Answer recorded: Shared" in session.term.text()
+
+
+@pytest.mark.parametrize(("address", "has_delivery"), [({"chat_id": 53}, True), ({}, True), ({}, False)],
+                         ids=["publication-room", "addressless", "no-closure-delivery-proof"])
+def test_quiz_state_updates_only_the_known_main_mirror(address, has_delivery):
     gateway = Gateway()
     pointer, _ = _mirror(gateway, "from-alpha", "alpha", 53)
     # Same quiz id, but another task's native card is only known to a different room.
@@ -334,20 +605,26 @@ def test_quiz_state_updates_only_the_known_main_mirror(address):
     session.view = view = cli.RoomView(Room())
     session.state, session.ready = gateway.state, True
     session.term, session.refresh_state = Mock(), Mock()
-    session.apply_history(view, {"messages": gateway.history[1]}, newest=True)
+    [card] = gateway.history[1]
+    session.apply_history(view, {"messages": [{**card, "question_delivery": {
+        "kind": "publication", "state": "delivered",
+    }}]}, newest=True)
     session.term.reset_mock()
     key = ("from-alpha", "q-table")
     view.answers[key] = cli_questions.PendingAnswer(view.questions[key], {"request_id": "unknown-press"})
 
-    closure = {"type": "quiz_state", "state": "closed", "quiz_id": "q-table",
-               "closed_reason": "Closed without an answer.", "question_delivery": {"state": "delivered"}}
+    closure = {"type": "quiz_state", "state": "closed", "quiz_id": "q-table", "closed_reason": "Closed without an answer."}
+    if has_delivery:
+        closure["question_delivery"] = {"kind": "closure", "state": "delivered"}
     session.receive({**closure, **address, "task_id": "from-alpha"})
     # No second broadcast, detail read or fresher census needed to hide the stale answer offer.
     assert session.questions(view, gateway.state) == {} and not view.answers
     assert view.questions[key]["project_chat_id"] == 53
     assert view.questions[key]["state"] == "closed"
     assert view.questions[key]["closed_reason"] == closure["closed_reason"]
-    session.term.say.assert_called_once_with("Question closed: Project Planning · Which storage?")
+    assert view.questions[key].get("question_delivery") == closure.get("question_delivery")
+    text = "Question closed: Project Planning · Which storage?\nReason: Closed without an answer."
+    session.term.say.assert_called_once_with(text + ("\nDelivery confirmed." if has_delivery else ""))
     session.refresh_state.assert_called_once_with()
 
     for unrelated_address in ({"chat_id": 54}, {}):

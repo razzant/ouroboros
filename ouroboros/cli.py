@@ -60,7 +60,6 @@ class OuroborosHTTPClient:
     def __init__(self, base_url: str = "", timeout: float = 30.0):
         self.base_url = (base_url or _default_base_url()).rstrip("/")
         self.timeout = timeout
-        self.run_paths_from_caller = False
 
     def request(
         self,
@@ -305,11 +304,18 @@ def _run_command(args: argparse.Namespace) -> int:
             raise CLIError("--task-metadata-json must be a JSON object")
         user_metadata = parsed_metadata
     client = _client(args, start=args.start)
-    attachments = [{"path": str(pathlib.Path(p).expanduser())} for p in args.attach]
+    attachments = [{"path": p} for p in args.attach]
     workspace = args.workspace or ""
-    if getattr(client, "run_paths_from_caller", False):
-        workspace = _source_run_path(workspace)
-        attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
+    task_client = client
+    if (workspace or attachments) and os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
+        from ouroboros.cli_rooms import local_owner_client
+
+        # Bind and send on the same checked transport. A health answer, launch handle or port hint
+        # alone cannot authorize adding the caller's absolute paths to the request.
+        if local := local_owner_client(client.base_url):
+            task_client = local
+            workspace = _source_run_path(workspace)
+            attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
     disabled_tools = []
     for raw in args.disable_tools or []:
         disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
@@ -334,7 +340,7 @@ def _run_command(args: argparse.Namespace) -> int:
         body["timeout_sec"] = float(args.timeout or 0)
     if execution_timeout > 0:
         body["execution_timeout_sec"] = execution_timeout
-    created = client.request("POST", "/api/tasks", body)
+    created = task_client.request("POST", "/api/tasks", body)
     task_id = str(created.get("task_id") or "")
     if not task_id:
         raise CLIError(f"task creation did not return task_id: {created}")
@@ -1079,9 +1085,7 @@ def _add_mcp_parser(subparsers: argparse._SubParsersAction) -> None:
 def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPClient:
     client = OuroborosHTTPClient(getattr(args, "url", "") or "")
     own = None
-    source_run = (getattr(args, "command", "") == "run" and bool(args.workspace or args.attach)
-                  and os.environ.get("OUROBOROS_PACKAGED_CLI") != "1")
-    if (start or source_run) and not (getattr(args, "url", "") or os.environ.get("OUROBOROS_URL", "").strip()):
+    if start and not (getattr(args, "url", "") or os.environ.get("OUROBOROS_URL", "").strip()):
         from ouroboros.launch_roots import data_dir
         from ouroboros.server_process import serves_data_root
 
@@ -1091,8 +1095,6 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
         client.request("GET", "/api/health")
         own_server = own is not None and serves_data_root(client.base_url, own)
         if not start or own is None or own_server:
-            # A warm, verified local endpoint uses the same caller-relative paths as a fresh source launch.
-            client.run_paths_from_caller = source_run and own_server
             return client
         answered = True
     except ConnectionCLIError:
@@ -1106,10 +1108,7 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     if answered:
         print(f"the Ouroboros answering at {client.base_url} is not the one for {own}; starting its own "
               "server (pass --url to use the one answering)", file=sys.stderr, flush=True)
-    ready = _wait_for_dialogue(client, proc, data_dir=own)
-    # A source server we launch runs from the installation, including on an explicitly named loopback port.
-    ready.run_paths_from_caller = True
-    return ready
+    return _wait_for_dialogue(client, proc, data_dir=own)
 
 
 def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:

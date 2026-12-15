@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ouroboros import cli, cli_attachments, cli_rooms, launch_roots, packaged_cli, platform_layer, server_process
+from ouroboros import cli, cli_attachments, cli_local_http, cli_rooms, launch_roots, packaged_cli, platform_layer, server_process
 from ouroboros.git_selection import SELECTED_GIT_ENV
 from ouroboros.packaged_cli import CALLER_DIR_ENV
 
@@ -114,13 +114,16 @@ def test_attach_keeps_posix_escaped_quote(tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", [  # route, then each invocation's (uses --start, binds paths to caller)
     ("cold", [(True, True), (True, True), (False, True)]),
     ("cold-fallback-port", [(True, True), (True, True), (False, True)]),
-    ("cold-explicit", [(True, True), (True, False)]),
+    ("cold-explicit", [(True, True), (True, True), (False, True)]),
+    ("cold-env", [(True, True), (False, True)]),
     ("running", [(True, True)]),
     ("plain-running", [(False, True)]),
     ("foreign-running", [(False, False)]),
-    ("explicit-loopback", [(True, False)]),
+    ("explicit-foreign", [(True, False), (False, False)]),
+    ("cold-unverified", [(True, False), (False, False)]),
     ("explicit-remote", [(False, False)]),
     ("packaged", [(True, False)]),
+    ("rejected-peer", [(False, True)]),
 ], ids=lambda case: case[0])
 def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monkeypatch, case):
     from ouroboros import config
@@ -155,7 +158,40 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
     monkeypatch.setattr(cli.subprocess, "Popen", spawn)
     proof = Mock(side_effect=lambda url, root: route != "foreign-running" and url == serving and root == data)
     monkeypatch.setattr(server_process, "serves_data_root", proof)
-    posts = []
+    posts, health = [], []
+    unbound = route in {"foreign-running", "explicit-foreign", "cold-unverified"}
+
+    def binding(root, service):
+        assert (root, service) == (data, "main")
+        if unbound or (cold and not spawn.called):
+            raise cli.ConnectionCLIError("no live main binding")
+        return {"port": 45679 if fallback else 45678, "host": "127.0.0.1"}
+
+    read_binding = Mock(side_effect=binding)
+    monkeypatch.setattr(server_process, "read_verified_service_binding", read_binding)
+
+    class CheckedConnection:
+        def __init__(self, bound, timeout):
+            assert timeout == 30.0
+            self.url = f"http://127.0.0.1:{bound['port']}"
+
+        def connect(self):
+            if route == "rejected-peer":
+                raise cli.ConnectionCLIError("synthetic accepted peer is not this installation")
+
+        def request(self, method, path, body, headers):
+            assert (method, path) == ("POST", "/api/tasks")
+            assert headers == {"Accept": "application/json", "Content-Type": "application/json"}
+            posts.append(("checked", self.url + path, json.loads(body)))
+
+        def getresponse(self):
+            return SimpleNamespace(status=200, read=lambda: b'{"task_id":"synthetic"}')
+
+        def close(self):
+            pass
+
+    checked = Mock(side_effect=CheckedConnection)
+    monkeypatch.setattr(cli_local_http, "_VerifiedLocalHTTPConnection", checked)
 
     def urlopen(request, **_):
         if isinstance(request, str):
@@ -163,13 +199,14 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
             request = cli.urllib.request.Request(request)
         method, path = request.get_method(), request.selector
         if (method, path) == ("GET", "/api/health"):
+            health.append(request.full_url)
             if cold and not fallback and not spawn.called:
                 raise urllib.error.URLError("synthetic server not yet listening")
             return io.BytesIO(b'{"boot":{"dialogue_ready":true}}')
         if (method, path) == ("GET", "/api/state") and route == "packaged":
             return io.BytesIO(b'{"supervisor_ready":true}')
         assert (method, path) == ("POST", "/api/tasks")
-        posts.append((request.full_url, json.loads(request.data)))
+        posts.append(("ordinary", request.full_url, json.loads(request.data)))
         return io.BytesIO(b'{"task_id":"synthetic"}')
 
     monkeypatch.setattr(cli.urllib.request, "urlopen", urlopen)
@@ -192,24 +229,39 @@ def test_run_task_post_paths_follow_the_actual_connection_branch(tmp_path, monke
 
         monkeypatch.setattr(packaged_cli, "_run_inner_cli", inner)
         main = packaged_cli.main
-    url = loopback if route in {"explicit-loopback", "cold-explicit"} else None
-    if route == "explicit-remote":
-        monkeypatch.setenv("OUROBOROS_URL", "https://example.invalid")
+    url = loopback if route in {"explicit-foreign", "cold-explicit", "cold-unverified", "rejected-peer"} else None
     expected_origin = "https://example.invalid" if route == "explicit-remote" else serving
+    if route in {"explicit-remote", "cold-env"}:
+        monkeypatch.setenv("OUROBOROS_URL", expected_origin)
     flags = ["--url", url] if url else []
-    argv = [*flags, "run", "--detach", "--workspace", ".", "--attach", "README.md"]
+    attached = ["README.md", "~/remote home.txt"] if route == "explicit-remote" else ["README.md"]
+    argv = [*flags, "run", "--detach", "--workspace", ".", *(part for path in attached for part in ("--attach", path))]
     for wants_start, expected_caller in invocations:
         start = ["--start"] if wants_start else []
-        assert main([*argv, *start, "Do work"]) == 0
-        [(posted_to, task)] = posts
+        result = main([*argv, *start, "Do work"])
+        if route == "rejected-peer":
+            assert result == 2 and posts == []
+            continue
+        assert result == 0
+        [(transport, posted_to, task)] = posts
         posts.clear()
+        assert transport == ("checked" if expected_caller else "ordinary")
         assert posted_to == expected_origin + "/api/tasks"
         assert task["workspace_mode"] == "external" and task["memory_mode"] == "forked"
         assert task["workspace_root"] == (str(caller) if expected_caller else ".")
-        assert task["attachments"] == [{"path": str(caller / "README.md") if expected_caller else "README.md"}]
+        assert task["attachments"] == [{"path": str(caller / path) if expected_caller else path} for path in attached]
 
-    if url or route == "explicit-remote":
+    assert checked.call_count == sum(expected_caller for _, expected_caller in invocations)
+    if route in {"explicit-remote", "packaged"}:
+        read_binding.assert_not_called()
+    else:
+        assert read_binding.call_count == len(invocations)
+    if url or route in {"explicit-remote", "cold-env"}:
         proof.assert_not_called()
+    # The packaged wrapper checks before deciding to launch and again in _wait_for_ready.
+    wrapper_checks = 2 if route == "packaged" else 0
+    assert health == ([loopback + "/api/health"] if cold else []) + [expected_origin + "/api/health"] * (
+        len(invocations) + wrapper_checks)
     if cold:
         spawn.assert_called_once()
         source = Path(cli.__file__).resolve().parents[1]

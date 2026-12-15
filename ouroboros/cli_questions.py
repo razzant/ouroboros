@@ -56,8 +56,8 @@ def questions(view: Any, state: dict, *, secret: bool = False) -> dict[QuizKey, 
             old = view.questions.get(key, {})
             candidate = {**old, **known.get(key, {}), **row}
             candidate["state"] = row.get("quiz_state") or candidate.get("state") or "open"
-            if row.get("native") is True:
-                # A new native projection cannot authorize the previously shown Project copy.
+            if row.get("native") is True or (view.chat != MAIN_CHAT_ID and _project(candidate) is not None):
+                # A Main pointer names its copy, not the native question in either room.
                 for field in ("system_type", "project_id", "project_name", "project_chat_id"):
                     candidate.pop(field, None)
             known[key] = candidate
@@ -147,7 +147,8 @@ def _merge_delivery(previous: Any, incoming: Any) -> dict:
     return new or old
 
 
-def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False, announce: bool = True) -> None:
+def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False, announce: bool = True,
+            reread: bool = False) -> None:
     key = question_key(quiz)
     if key is None:
         return
@@ -159,16 +160,21 @@ def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = 
     else:
         quiz = {**old, **quiz, "state": state}
     state = quiz["state"]
-    if delivery := _merge_delivery(old.get("question_delivery"), quiz.get("question_delivery")):
+    delivery = _merge_delivery(old.get("question_delivery"), quiz.get("question_delivery"))
+    if state == "closed" and delivery.get("kind") != "closure":
+        quiz.pop("question_delivery", None)  # Publishing the question is not delivering its closure.
+    elif delivery:
         quiz["question_delivery"] = delivery
-    if not earlier or quiz.get("secret_request") or presence_source(quiz):
+    # A form actually shown by /history counts towards ambiguity at the moment of typing.
+    # It changes neither a newer observation nor the need to prove the current form before writing.
+    if not earlier or (show and state in wire.ANSWERABLE) or quiz.get("secret_request") or presence_source(quiz):
         view.questions[key] = quiz
     if not earlier:
         if state in {"closed", "superseded"} or (state == "answered" and _no_retry(quiz.get("question_delivery"))):
             view.answers.pop(key, None)
-        if announce and not show and old:
+        if announce and not show and (old or state == "closed"):
             _announce_change(session, key, old, quiz)
-    if show and (earlier or not old.get("question")):
+    if show and (reread or earlier or not old.get("question")):
         session.term.say("\nOuroboros asks:", "mind")
         session.term.show_question(quiz, session.gateway.base_url)
     session.term.refresh()
@@ -181,13 +187,29 @@ def _announce_change(session: Any, key: QuizKey, old: dict, quiz: dict) -> None:
         if settled or old.get("secret_outcome") != quiz.get("secret_outcome"):
             session.term.show_secret_request(quiz)
         return
+    if state == "closed":
+        # All three transports describe the same close. Repeat neither its reason nor its delivery
+        # when the other fact is learned later; a card being closed is not a delivery receipt.
+        before = {} if settled else old
+        title = f"Question closed: {_label(key, quiz)}" if settled else ""
+        reason = quiz.get("closed_reason")
+        detail = (answer_record({"state": "closed", "closed_reason": reason}, "Reason")
+                  if reason and reason != before.get("closed_reason") else "")
+        note = answer_delivery(quiz, confirmed=True)
+        if note == answer_delivery(before, confirmed=True):
+            note = ""
+        if line := "\n".join(filter(None, (title, detail, note))):
+            session.term.say(line)
+        return
     delivery_changed = answer_delivery(old, confirmed=True) != answer_delivery(quiz, confirmed=True)
     if settled:
         session.term.say(f"Question {state}: {_label(key, quiz)}")
     if state == "answered" and (delivery_changed or settled):
         session.term.say(answer_record(quiz, "Recorded answer", confirmed=delivery_changed))
-    elif state == "closed" and delivery_changed and (note := answer_delivery(quiz)):
-        session.term.say(note)
+
+
+def _ordinary_closure(quiz: dict) -> bool:
+    return quiz.get("state") == "closed" and not quiz.get("secret_request")
 
 
 def frame(session: Any, view: Any, event: dict) -> bool:
@@ -223,7 +245,7 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     # Keep the named Project, stake and host facts of the shown pointer. A task's
     # contextual project_id and original delivery address prove neither of these.
     options = wire.option_rows(block) if isinstance(block.get("options"), list) else None
-    from_project = project == room and bool(room[1])
+    from_project = mirror is not None and mirror == room
     quiz_row = {**ref, **block, "task_id": task, "options": options,
                 **({"question_delivery": delivery} if (delivery := _detail_delivery(block)) else {}),
                 "system_type": _POINTER if from_project else "", "project_id": room[1] if from_project else "",
@@ -241,7 +263,8 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
             quiz_row["question_delivery"] = delivery
     if protected_only and not quiz_row.get("secret_request"):
         return quiz_row  # A /secret classification read has not shown this ordinary form to the owner.
-    observe(session, view, quiz_row, show=False, announce=announce and quiz_row["state"] == "answered")
+    observe(session, view, quiz_row, show=False,
+            announce=_ordinary_closure(quiz_row) or (announce and quiz_row["state"] == "answered"))
     return view.questions[key]
 
 
@@ -310,8 +333,10 @@ async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *
             or (not saved_pending and delivery.get("state") != "owed")):
         view.answers.pop(key, None)
     # A live frame can report the canonical answer before the HTTP receipt arrives.
-    if (previous.get("state") != outcome.get("state")
-            or answer_record(previous, "", confirmed=True) != answer_record(outcome, "", confirmed=True)):
+    if _ordinary_closure(outcome):
+        _announce_change(session, key, previous, outcome)
+    elif (previous.get("state") != outcome.get("state")
+          or answer_record(previous, "", confirmed=True) != answer_record(outcome, "", confirmed=True)):
         session.term.say(answer_record(outcome, f"Already {state}" if refused else "Answer recorded"))
     if saved_pending and key in view.answers:
         session.term.say("Use /answer to check this attempt or retry the same request.")
@@ -351,7 +376,7 @@ async def _retry(session: Any, view: Any, ws: Any, key: QuizKey, quiz: dict, pen
         await _post(session, view, key, pending, retry=True)
     else:
         view.answers.pop(key, None)
-        if current.get("state") != "answered":
+        if current.get("state") != "answered" and not _ordinary_closure(current):
             session.term.show_question(current, session.gateway.base_url, hint=False)
 
 
@@ -411,7 +436,7 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
         key, ref, pending = picked
         announce = pending is None and bool(view.questions.get(key, {}).get("question"))
         quiz = await _read_question(session, view, ws, key, ref, announce=announce)
-        if not announce or quiz.get("state") != "answered":
+        if not _ordinary_closure(quiz) and (not announce or quiz.get("state") != "answered"):
             session.term.show_question(quiz, session.gateway.base_url, hint=False)
         if quiz.get("secret_request") and keep and not keep.target:
             keep = None  # An unclassified identity just resolved to a protected form, not an ordinary draft.
@@ -431,16 +456,22 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
                     return
                 keep = Draft(f"/answer {words}", binding)
                 quiz = await _read_question(session, view, ws, key, ref, announce=True) if session.same(view, ws) else {}
+                if _ordinary_closure(quiz):
+                    return  # Its reason was just rendered; the kept draft was never submitted.
                 if not quiz or binding != (key, _form(view, quiz)) or quiz.get("secret_request"):
                     session.term.say("The question or its room changed. No answer sent.", "system")
                     return
             view.answers[key] = _new_answer(key, quiz, words.strip(), nonce)
-            # The POST owns its own evidence and retry. Cancellation after this boundary is
-            # not evidence that the press was never sent, even if a frame already settled it.
             submitted, keep = keep, None
             attempted = True
-            if not await _post(session, view, key, view.answers[key]):
-                keep = submitted
+            try:
+                if not await _post(session, view, key, view.answers[key]):
+                    keep = submitted
+            except wire.WriteNotStarted:
+                # Only a verified pre-handoff cancellation returns custody of the unsent draft.
+                view.answers.pop(key, None)
+                keep, attempted = submitted, False
+                raise
     finally:
         if keep is not None:
             _keep(session, view, keep, restore, attempted=attempted)

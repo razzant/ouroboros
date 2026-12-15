@@ -85,7 +85,9 @@ def test_nested_checkout_requires_choice_and_attaches_its_own_root(tmp_path, mon
     placement = rooms.place(client, str(folder))
     assert probe.call_count == 1 and probe.call_args.args[0] == [executable, "rev-parse", "--show-toplevel"]
     assert placement.room is None and "separate checkout" in placement.note
-    assert [option.attach for option in placement.options if option.attach] == [("inner", str(nested.resolve()))]
+    assert [(option.attach, option.name_first) for option in placement.options if option.attach] == [
+        (("inner", str(nested.resolve())), False), (("inner", str(nested.resolve())), True),
+    ]
     parent, _ = choose(client, placement, "2")
     assert parent.project_id == "outer" and parent.root == str(root)
     created, lines = choose(client, placement, "1")
@@ -103,6 +105,23 @@ def test_ambiguous_names_have_distinct_exact_ids_and_no_automatic_match(tmp_path
     selected, lines = choose(client, placement, "²", "2")
     assert selected.chat_id == 91
     assert any("Same [one]" in s for s in lines) and any("Same [two]" in s for s in lines)
+
+
+@pytest.mark.parametrize("answers, expected", [
+    (("app", ">", "1"), "app"),
+    ((">", ">", "1"), "1"),  # ID 1 also spells the first page's quick choice
+    ((">", "<", "1"), "app-00"),
+    (("app", ">", None), None),
+])
+def test_project_picker_reaches_late_matches_and_numeric_ids(answers, expected):
+    gateway = ProjectGateway([row(f"app-{i:02}", "", f"App {i}", chat=20 + i) for i in range(rooms.PICK_LIMIT)]
+                             + [row("app", "", "App", chat=51)]
+                             + [row(f"other-{i:02}", "", chat=52 + i) for i in range(rooms.PICK_LIMIT - 1)]
+                             + [row("1", "", "Numeric ID", chat=92)])
+    placement = rooms.Placement(options=(rooms.PICK_OPTION,))
+    result, _ = choose(gateway, placement, "1", *answers, None)
+    assert (result.project_id if result else None) == expected
+    assert gateway.requests == [("GET", "/api/projects?all=1", None)]
 
 
 @pytest.mark.parametrize("reply", [
@@ -138,8 +157,10 @@ def test_no_match_can_choose_main_another_room_or_create_once(tmp_path, monkeypa
         ("POST", "/api/projects", {"name": "caller", "path": str(folder)})]
 
 
-@pytest.mark.parametrize("status, code", [(0, ""), (409, "different_conflict"), (503, "project_exists")])
-def test_other_attach_outcomes_are_not_main_or_replayed(tmp_path, monkeypatch, status, code):
+@pytest.mark.parametrize("status, code, initial", [
+    (0, "", ("1",)), (409, "different_conflict", ("1",)), (503, "project_exists", ("4", "Custom name")),
+])
+def test_other_attach_outcomes_are_not_main_or_replayed(tmp_path, monkeypatch, status, code, initial):
     from ouroboros.cli import CLIError
 
     gateway = ProjectGateway()
@@ -152,9 +173,24 @@ def test_other_attach_outcomes_are_not_main_or_replayed(tmp_path, monkeypatch, s
         gateway.request = Mock(side_effect=error)
     else:
         gateway.request = Mock(return_value={})
-    picked, lines = choose(client, placement, "1", None)
+    picked, lines = choose(client, placement, *initial, "4", None)
     assert picked is None and any("Check Projects" in line for line in lines)
+    assert sum("with a different name" in line for line in lines) == 1
     gateway.request.assert_called_once()
+
+
+def test_can_name_project_before_first_create_even_when_default_id_is_retired(tmp_path, monkeypatch):
+    folder = tmp_path / "old"
+    folder.mkdir()
+    gateway = ProjectGateway([dict(row("old", folder), lifecycle="tombstoned")])
+    client = resolve(monkeypatch, gateway)
+    monkeypatch.setattr(rooms, "attach_folder", lambda path: path)
+    placement = rooms.place(client, str(folder))
+    assert choose(client, placement, "4", None, "2")[0] == rooms.Room()
+    assert gateway.requests == [("GET", "/api/projects?all=1", None)]
+    created, _ = choose(client, placement, "4", "Old", "New home")
+    assert created.chat_id == 108 and created.name == "New home"
+    assert gateway.requests[1:] == [("POST", "/api/projects", {"name": "New home", "path": str(folder)})]
 
 
 def test_same_basename_offers_an_explicit_new_name_after_a_definite_conflict(tmp_path, monkeypatch):
