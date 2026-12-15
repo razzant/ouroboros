@@ -292,7 +292,7 @@ def _account_profile_visible(wrapper: Any, capable) -> bool:
 _STATUS_LOCK = threading.Lock()
 _ACCOUNT_WRITE_LOCK = threading.Lock()  # RPC + confirmation order, never held by a reader
 _STATUS_IN_FLIGHT: Dict[tuple, Future] = {}
-_ACCOUNTS_REVISION = 0  # raised only by _account_changed, under _STATUS_LOCK; the fence reads it lock-free
+_ACCOUNTS_REVISION = 0  # raised under _STATUS_LOCK by an account change or a sign-in seen settled; read lock-free
 _STATUS_READ_SEQUENCE = 0
 _FACET_MEMORY: Dict[Tuple[str, str, bool], Dict[str, Any]] = {}
 _FACET_FIELDS = {"catalog": ("harnesses",), "accounts": ("profiles",),
@@ -387,6 +387,22 @@ def _account_changed(harness: str, profile_id: str, enabled=None, *, home: str |
     from ouroboros.subscription_census import account_changed
 
     account_changed(enabled)  # a removal or disable marks the census pending; every change asks for a read
+
+
+_LOGIN_SETTLED = frozenset({"succeeded", "failed", "cancelled", "timed_out", "interrupted_unknown", "not_supported"})
+
+
+def _login_seen(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """A sign-in job seen settled may have changed what the engine says of its account (Claudexor #793: Google can
+    refuse a signed-in account where it runs). Reads begun before this answer cannot speak for that roster: the
+    revision moves, so a full or passive read asked after it, from any window, never joins an older one, and one that
+    crosses it is discarded (``coherent_accounts``). The held roster is not edited: no account was written."""
+    global _ACCOUNTS_REVISION
+    job = envelope.get("job") if isinstance(envelope, dict) else None
+    if isinstance(job, dict) and job.get("state") in _LOGIN_SETTLED:
+        with _STATUS_LOCK:
+            _ACCOUNTS_REVISION += 1
+    return envelope
 
 
 def _with_facet_memory(payload: Dict[str, Any], include_models: bool = False,
@@ -1163,7 +1179,7 @@ def _login_create(body: Dict[str, Any]) -> Dict[str, Any]:
         # inside the builder, not in the caller's local variable).
         metadata["attach_command"] = attach_login_command(job_id, argv=attach_argv)
         metadata["attach_shell"] = attach_login_shell()
-    return _login_job_response(job, **metadata)
+    return _login_seen(_login_job_response(job, **metadata))
 
 
 async def api_claudexor_login(request: Request) -> JSONResponse:
@@ -1230,10 +1246,10 @@ def _login_job_call(job_id: str, op: str, value: str = "") -> Dict[str, Any]:
         gateway.handshake()
         answer = gateway.setup_job_call(job_id, op, value=value)
     if op == "snapshot":
-        return answer
+        return _login_seen(answer)
     if op == "input":
-        return _login_job_response(answer, ok=True)
-    return _login_job_response(answer)
+        return _login_seen(_login_job_response(answer, ok=True))
+    return _login_seen(_login_job_response(answer))
 
 
 def _login_job_problem(exc: Any, op: str) -> JSONResponse:

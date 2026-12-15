@@ -557,15 +557,46 @@ export function accountRows(payload) {
             profile_id: String(profile.profile_id || ''),
             display_name: String(profile.display_name || ''),
             kind: 'profile',
+            // The engine's credential kind ('' where an older engine names none): what a failed check can ask for.
+            credential_kind: String(profile.credential_kind || ''),
             identity: wrapper?.identity || {},
             // The one user-settable routing control the registry row carries.
             // Absent reads as enabled (fail-open): an older payload without
             // the field must not paint every account excluded from rotation.
             enabled: profile.enabled !== false,
             status: wrapper?.status || {},
+            location_refusal: locationRefusal(profile, wrapper?.status),
         });
     }
     return rows.filter((row) => row.harness);
+}
+
+// Google's fixed answer when it refuses a signed-in Antigravity account where it runs (Claudexor #793). Surfaces say
+// these words, never the status detail, which grows the check time once the observation ages.
+export const LOCATION_REFUSAL_SENTENCE = 'Your current account is not eligible for Antigravity, because it is not currently available in your location.';
+
+// The row's `location_refusal`: that sentence, or ''. Only the engine's typed reason counts, which the gateway asks for
+// (`X-Claudexor-Profile-Reasons`): an Antigravity row whose own current status names it, available and failed by the
+// vendor with `unsupported_location`; an engine's `stale` status is no current answer. An older engine sends none, and
+// nothing else reads as it: failed verification alone, the detail text, a job message, a quota gap. Its
+// `last_verified_at` dates when Google was asked, never a sign-in it confirmed. A roster this host keeps after its own
+// read failed is not `stale` in this sense: its rows keep what they said, read as last known.
+function locationRefusal(profile, status) {
+    const own = profile?.harness_id === 'agy' && Boolean(profile.profile_id)
+        && status?.harness_id === profile.harness_id && status.profile_id === profile.profile_id;
+    return own && status.availability === 'available' && status.verification === 'failed'
+        && status.verification_source === 'vendor' && status.verification_reason === 'unsupported_location'
+        && status.stale !== true ? LOCATION_REFUSAL_SENTENCE : '';
+}
+
+/** Whether Google's refusal of this row answers a quota gap of it: the engine's own order (#793,
+ *  `refusalOutdatesRevocation`), where a sign-in rejection (`auth_revoked`) is dated by the usage check's question and
+ *  a refusal asked strictly after it is the newer answer about that sign-in. An equal, older or undated pair orders
+ *  nothing, and no other gap is dated so: it stands as the engine said it. */
+export function refusalOutdates(row, absence) {
+    return Boolean(row?.location_refusal) && absence?.reason === 'auth_revoked'
+        && absence.subject?.harness === row.harness && absence.subject?.subject_id === row.profile_id
+        && Date.parse(row.status?.last_verified_at || '') > Date.parse(absence.observed_at || '');
 }
 
 export function accountName(row) {
@@ -602,14 +633,16 @@ export function nextUpAccount(payload, harness) {
     return null;
 }
 
-export function accountLoginConfirmed(payload, harness, profileId = '') {
-    // The account-status truth the login verify-race re-check reads: the row
-    // for THIS harness+profile shows a login — vendor-verified or the daemon's
-    // local-store verdict, both 'passed'.
+export function accountLoginOutcome(payload, harness, profileId = '') {
+    // The account-status truth the login verify-race re-check reads, for the
+    // row of THIS harness+profile: 'passed' when it shows a login (vendor-
+    // verified or the daemon's local-store verdict), 'refused' when Google
+    // refuses the signed-in account where it runs (#793), else ''.
     const row = accountRows(payload).find((r) =>
         r.harness === String(harness || '')
         && String(r.profile_id || '') === String(profileId || ''));
-    return String(row?.status?.verification || '') === 'passed';
+    if (String(row?.status?.verification || '') === 'passed') return 'passed';
+    return row?.location_refusal ? 'refused' : '';
 }
 
 // ---------------------------------------------------------------------------
@@ -1247,6 +1280,11 @@ export function createClaudexorStatusStore({
         refresh,
         lazyRefresh,
         observe: observations.observe,
+        // This client's dispatch order. A ticket taken now dates an event; `newer('accounts', ticket)` says a roster
+        // read begun after it answered and was accepted, never a held, failed, discarded or still pending one (the
+        // sign-in re-check, harness_login_cards.js).
+        ticket: observations.ticket,
+        newer: observations.newer,
         async setEnabled(harness, profile, enabled) {
             const receipt = await observations.setEnabled(harness, profile, enabled);
             // Marks and pool routing are full-read facts the write may have changed (confirmed, or an

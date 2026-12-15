@@ -61,6 +61,7 @@ log = logging.getLogger(__name__)
 
 CONTROL_API_REL = ".claudexor/v3/daemon/control-api.json"
 PROTOCOL_HEADER = "X-Claudexor-Protocol-Major"
+PROFILE_REASONS_HEADER = "X-Claudexor-Profile-Reasons"  # opt-in to credential-profile verification reasons
 _CONNECT_TIMEOUT_SEC = 5.0
 # The client-wide read default, and the CEILING on any polling/self-bounding caller's ask
 # (`delegate_progress.poll_bound` reads it): a per-request value above it is not a bound
@@ -1153,8 +1154,12 @@ class ClaudexorGateway(ClaudexorUploadGateway, ClaudexorMaintenanceGateway, Clau
         The daemon's payload already distinguishes the two verification
         truths the UI must show honestly (Q2-а): ``verification_source``
         ``local_store`` (material present, liveness UNPROVEN) vs ``vendor``
-        (the vendor answered a request with this credential)."""
-        body = self._request("GET", "/v2/credential-profiles", timeout_sec=timeout_sec)
+        (the vendor answered a request with this credential). Every reader
+        asks for the typed ``verification_reason`` too (Claudexor #793: an
+        Antigravity account Google refuses where it runs); an older engine
+        ignores the header and answers the earlier shape unchanged."""
+        body = self._request("GET", "/v2/credential-profiles", headers={PROFILE_REASONS_HEADER: "1"},
+                             timeout_sec=timeout_sec)
         return body if isinstance(body, dict) else {}
 
     def create_credential_profile(self, harness_id: str, profile_id: str,

@@ -2727,6 +2727,36 @@ def test_a_remote_catalog_carries_that_engines_own_roster_and_never_an_empty_one
     assert TOKEN not in json.dumps(catalog)
 
 
+def test_a_remote_row_carries_googles_refusal_only_as_that_engines_typed_fact(host):
+    """Claudexor #793: the roster GET asks for the reason; a flattened row keeps one scoped flag, never its words."""
+    from ouroboros.gateway.engine_connections import _catalog
+
+    remote_engines.gateway("vps").close()
+    sentence = ("Your current account is not eligible for Antigravity, because it is not currently available in "
+                "your location.")
+    # Dated when Google was asked (the engine's probe start): still a refusal, never a confirmed sign-in.
+    typed = {"availability": "available", "verification": "failed", "verification_source": "vendor",
+             "verification_reason": "unsupported_location", "detail": sentence,
+             "last_verified_at": "2026-12-13T08:00:00.000Z"}
+
+    def row(profile_id, harness="agy", status_profile="", **change):
+        return {"profile": {"harness_id": harness, "profile_id": profile_id, "enabled": True},
+                "status": {**typed, "harness_id": harness, "profile_id": status_profile or profile_id, **change}}
+
+    host.state["profile_reasons"] = []
+    host.state["profiles"] = {"profiles": [
+        row("abroad"), row("unreasoned", verification_reason=None), row("misfiled", status_profile="abroad"),
+        row("codex-abroad", harness="codex"), row("local", verification_source="local_store"),
+        row("offline", availability="unavailable"), row("passed", verification="passed"), row("aged", stale=True)],
+        "accountPools": []}
+    catalog = _catalog("vps")
+    assert catalog["accounts"][0] == {"harness_id": "agy", "profile_id": "abroad", "label": "abroad", "enabled": True,
+                                      "verification": "failed", "availability": "available", "location_refused": True}
+    assert all("location_refused" not in account for account in catalog["accounts"][1:])
+    assert sentence not in json.dumps(catalog) and "unsupported_location" not in json.dumps(catalog)
+    assert host.state["profile_reasons"] and set(host.state["profile_reasons"]) == {"1"}
+
+
 def test_a_review_panels_owed_start_is_never_re_sent_by_its_rejoin(host, tmp_path):
     """A review seat rejoins its pending start through ``seat_gateway(record)``: an owed one refuses before any POST."""
     data = tmp_path / "custody"
