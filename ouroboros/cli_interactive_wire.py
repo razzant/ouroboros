@@ -114,6 +114,22 @@ async def detachable_io(fn: Callable[..., _T], *args: Any) -> _T:
     return await asyncio.wrap_future(work)
 
 
+async def detachable_write(fn: Callable[[Callable[[], None]], _T], unconfirmed: Callable[[], None]) -> _T:
+    """Let cancellation win until the checked connection is about to write; after that a receipt may be lost."""
+    handoff: Future[None] = Future()
+
+    def before_send() -> None:
+        if not handoff.set_running_or_notify_cancel():
+            raise WireError("The terminal stopped waiting before this request was sent.")
+
+    try:
+        return await detachable_io(fn, before_send)
+    except asyncio.CancelledError:
+        if not handoff.cancel():
+            unconfirmed()
+        raise
+
+
 class Gateway:
     """A single HTTP origin, its optional checked local binding, and the ordinary WebSocket."""
 
@@ -122,6 +138,7 @@ class Gateway:
         self.local = local
         self.tls = ssl.create_default_context()
         self.http: Any = None
+        self.unconfirmed_writes = 0
 
     def _bound(self) -> Any:
         from ouroboros.cli import ConnectionCLIError
@@ -152,10 +169,12 @@ class Gateway:
         except CLIError as exc:
             raise _refusal(getattr(exc, "status_code", 0), getattr(exc, "payload", None), str(exc)) from exc
 
-    def request(self, method: str, path: str, body: Any = None) -> dict:
+    def request(self, method: str, path: str, body: Any = None, *, before_send: Callable[[], None] | None = None) -> dict:
         """The synchronous room chooser's existing ``client.request`` seam."""
         if self.local:
             with self._local_request(timeout=10 if method == "GET" else 30) as client:
+                if before_send is not None:
+                    client.before_send = before_send
                 return _gateway_object(client.request(method, path, body))
         import httpx
 
@@ -175,16 +194,25 @@ class Gateway:
         await self.http.aclose()
 
     async def call(self, method: str, path: str, body: Any = None) -> dict:
+        read = method in ("GET", "HEAD", "OPTIONS")
         if self.local:
-            if path in ("/api/health", "/api/onboarding/bootstrap"):
+            if read:
                 return await detachable_io(self.request, method, path, body)
-            return await asyncio.to_thread(self.request, method, path, body)
+            return await detachable_write(lambda check: self.request(method, path, body, before_send=check),
+                                          self._write_unconfirmed)
         import httpx
 
         try:
             return _object(await self.http.request(method, self.base_url + path, json=body))
+        except asyncio.CancelledError:
+            if not read:
+                self._write_unconfirmed()
+            raise
         except httpx.RequestError as exc:
             raise WireError(str(exc)) from exc
+
+    def _write_unconfirmed(self) -> None:
+        self.unconfirmed_writes += 1
 
     def _upload_local(self, path: Path, mime: str, url: str, allowed: Callable[[], bool]) -> tuple[dict, dict]:
         import httpx
@@ -330,16 +358,25 @@ def chat_id(value: Any) -> int | None:
 
 
 def visible(frame: dict, room: int) -> bool:
+    written = chat_id(frame.get("chat_id"))
+    if written is None and frame.get("chat_id") is not None:
+        return False  # an explicit hidden or synthetic chat never joins an ordinary transcript
     others = frame.get("also_rooms")
-    return ((isinstance(others, list) and room in others)
-            or (chat_id(frame.get("chat_id")) == room and not history_wakeup(frame, room)))
+    return ((isinstance(others, list) and any(chat_id(member) == room for member in others))
+            or (written == room and not history_wakeup(frame, room)))
 
 
 def history_wakeup(frame: dict, room: int) -> bool:
     """A Telegram frame may name a physical chat. Let the selected history decide its membership."""
     written = chat_id(frame.get("chat_id"))
-    return (written not in (None, 1) and room in (1, written) and frame.get("source") == "skill:telegram"
-            and frame.get("role") == "user" and frame.get("type") in {"chat", "photo"})
+    if written in (None, 1) or room not in (1, written):
+        return False
+    if frame.get("role") == "user":
+        return frame.get("source") == "skill:telegram" and frame.get("type") in ("chat", "photo")
+    # answer_reference stamps a physical owner turn. project_thread records a reservation at
+    # the same number, not where this answer belongs; history can also see a later work binding.
+    return (frame.get("type") == "chat" and frame.get("role") == "assistant" and not frame.get("is_progress")
+            and not frame.get("system_type") and chat_id(frame.get("logical_room_chat_id")) == 1)
 
 
 def words(row: dict) -> str:
@@ -349,8 +386,11 @@ def words(row: dict) -> str:
 
 
 def as_history(frame: dict) -> dict:
-    row = {**frame, "text": frame.get("content", ""), "msg_type": frame.get("type")}
-    if frame.get("type") == "quiz":
+    kind = frame.get("type")
+    row = {**frame, "text": frame.get("content", "")}
+    if kind != "chat":
+        row["msg_type"] = kind  # saved text has no delivery kind; typed attachments, cards and questions do
+    if kind == "quiz":
         row["quiz"] = frame
     if frame.get("stored_history_id"):
         row["history_id"] = frame["stored_history_id"]
@@ -390,6 +430,8 @@ def row_keys(row: dict, room: int) -> list[tuple]:
     keys = [("h", home, row.get("history_id"), row.get("ts"))] if row.get("history_id") else []
     if row.get("row_address"):
         keys.append(("row", row["row_address"]))
+    if row.get("system_type") == "project_completion_summary" and row.get("delivery_id"):
+        keys.append(("completion", row["delivery_id"]))  # one outbox delivery, including different observed appends
     cmid = row.get("client_message_id")
     if cmid and (row.get("role") == "user" or row.get("row_client_message_id")):
         keys.append(("m", home, cmid))

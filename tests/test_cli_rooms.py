@@ -10,6 +10,7 @@ import pytest
 
 from ouroboros import cli_local_http
 from ouroboros import cli_rooms as rooms
+from ouroboros.git_selection import SELECTED_GIT_ENV
 
 
 class ProjectGateway:
@@ -75,10 +76,14 @@ def test_nested_checkout_requires_choice_and_attaches_its_own_root(tmp_path, mon
         git.write_text("gitdir: /synthetic/parent/worktrees/inner\n", encoding="utf-8")
     else:
         git.mkdir()
-    monkeypatch.setattr(rooms.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 128, b""))
+    executable = str(tmp_path / "selected-git")
+    monkeypatch.setenv(SELECTED_GIT_ENV, executable)
+    probe = Mock(return_value=subprocess.CompletedProcess([], 128, b""))
+    monkeypatch.setattr(rooms.subprocess, "run", probe)
     gateway = ProjectGateway([row("outer", root)])
     client = resolve(monkeypatch, gateway)
     placement = rooms.place(client, str(folder))
+    assert probe.call_count == 1 and probe.call_args.args[0] == [executable, "rev-parse", "--show-toplevel"]
     assert placement.room is None and "separate checkout" in placement.note
     assert [option.attach for option in placement.options if option.attach] == [("inner", str(nested.resolve()))]
     parent, _ = choose(client, placement, "2")
@@ -214,10 +219,12 @@ def test_git_root_from_probe_preserves_path_bytes(tmp_path, monkeypatch):
     root = tmp_path / "check out"
     folder = root / "notes"
     folder.mkdir(parents=True)
+    executable = str(tmp_path / "selected-git")
+    monkeypatch.setenv(SELECTED_GIT_ENV, executable)
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "wrong"))
 
     def git(cmd, **kw):
-        assert cmd == ["git", "rev-parse", "--show-toplevel"] and kw["cwd"] == str(folder)
+        assert cmd == [executable, "rev-parse", "--show-toplevel"] and kw["cwd"] == str(folder)
         assert "GIT_DIR" not in kw["env"]
         return subprocess.CompletedProcess(cmd, 0, (str(root) + "\n").encode())
 

@@ -21,12 +21,14 @@ class PendingUpload:
 
 def _attach_path(arg: str) -> Path:
     from ouroboros.cli import _from_caller
+    from ouroboros.platform_layer import IS_WINDOWS
 
     if arg[0] in "\"'":
-        parts = shlex.split(arg)
+        # A Windows share begins with two literal backslashes, not a POSIX escape.
+        parts = shlex.split(arg, posix=not IS_WINDOWS)
         if len(parts) != 1:
             raise wire.WireError("Give one path to /attach.")
-        arg = parts[0]
+        arg = parts[0][1:-1] if IS_WINDOWS else parts[0]
     path = Path(_from_caller(os.path.expanduser(arg), "/attach"))
     if not path.is_file():
         raise wire.WireError("Give a regular file to /attach.")

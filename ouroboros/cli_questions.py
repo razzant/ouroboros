@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from ouroboros import cli_interactive_wire as wire
-from ouroboros.cli_interactive_view import RestoreDraft, answer_input, answer_words, clip, one
+from ouroboros.cli_interactive_view import (
+    RestoreDraft, answer_delivery, answer_input, answer_record, answer_words, clip, one, presence_source,
+)
 from ouroboros.cli_rooms import MAIN_CHAT_ID
 
 QuizKey = tuple[str, str]
@@ -48,7 +50,7 @@ def questions(view: Any, state: dict, *, secret: bool = False) -> dict[QuizKey, 
     refs = [row for row in wire.rows(room.get("turn")) if row.get("kind") in {"question", "open_question"}
             and row.get("code") != "delivery_unknown"]
     refs.extend(row for row in wire.rows(state.get("current_questions")) if wire.visible(row, view.chat)
-                or wire.chat_id(row.get("project_chat_id")) == view.chat)
+                or wire.chat_id(row.get("project_chat_id")) == view.chat or _private_copy(view, row))
     for row in refs:
         if key := question_key(row):
             old = view.questions.get(key, {})
@@ -64,6 +66,13 @@ def questions(view: Any, state: dict, *, secret: bool = False) -> dict[QuizKey, 
             and view.questions.get(key, {}).get("state") not in _SETTLED}
 
 
+def _private_copy(view: Any, row: dict) -> bool:
+    # The census names the native Main card, not each room where the same row appeared.
+    # Join only a private contact already shown in this view. Detail still proves current membership.
+    return (bool(view.room.project_id) and row.get("native") is True and wire.chat_id(row.get("chat_id")) == MAIN_CHAT_ID
+            and bool(presence_source(view.questions.get(question_key(row), {}))))
+
+
 def _project(quiz: dict) -> tuple[int | None, str] | None:
     if quiz.get("system_type") == _POINTER:
         return wire.chat_id(quiz.get("project_chat_id")), str(quiz.get("project_id") or "")
@@ -71,7 +80,9 @@ def _project(quiz: dict) -> tuple[int | None, str] | None:
 
 
 def _form(view: Any, quiz: dict) -> tuple:
+    source = presence_source(quiz)
     return (_project(quiz) or (view.chat, view.room.project_id), quiz.get("state", "open"),
+            source.get("binding_id"), source.get("source_event_id"),
             *(quiz.get(k) or "" for k in ("question", "stake", "assumption", "host_facts")),
             tuple((opt.get("label"), opt.get("detail") or "") for opt in wire.option_rows(quiz)))
 
@@ -90,8 +101,10 @@ def answer_target(view: Any, state: dict) -> tuple:
 
 def _label(key: QuizKey, quiz: dict) -> str:
     name = quiz.get("project_name") or (_project(quiz) or (None, ""))[1]
+    source = presence_source(quiz)
+    origin = f"Private · {clip(source.get('label') or 'Presence', 40)} · " if source else ""
     question = clip(quiz.get("question"), 65) or f"Question [{one(key[0])}/{one(key[1])}]"
-    return (f"Project {clip(name, 40)} · " if name else "") + question
+    return origin + (f"Project {clip(name, 40)} · " if name else "") + question
 
 
 def _identity(key: QuizKey) -> str:
@@ -121,38 +134,58 @@ def _regresses(before: Any, after: Any) -> bool:
             or before == "expired_terminal" and after == "open")
 
 
-def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False) -> None:
+def _merge_delivery(previous: Any, incoming: Any) -> dict:
+    old, new = wire.mapping(previous), wire.mapping(incoming)
+    if (old.get("kind") == new.get("kind") and new.get("state") == "owed"
+            and (old.get("state") == "delivered" or old.get("dismissed") is True
+                 or (old.get("reason_code") == "late_answer_delivery_unknown"
+                     and new.get("dismissed") is not True))):
+        return old  # a stale owed observation cannot reopen delivery or enable retry
+    return new or old
+
+
+def observe(session: Any, view: Any, quiz: dict, *, show: bool, earlier: bool = False, announce: bool = True) -> None:
     key = question_key(quiz)
     if key is None:
         return
     old = view.questions.get(key, {})
     state = quiz.get("state") or old.get("state") or "open"
     prior = old.get("state")
-    if _regresses(prior, state):
-        quiz, state = {**quiz, **old}, prior
+    if earlier or _regresses(prior, state):
+        quiz = {**quiz, **old, "state": prior or state}
     else:
         quiz = {**old, **quiz, "state": state}
-    new_delivery = wire.mapping(quiz.get("question_delivery"))
-    old_delivery = wire.mapping(old.get("question_delivery"))
-    if (new_delivery.get("kind") == old_delivery.get("kind") and new_delivery.get("state") == "owed"
-            and (old_delivery.get("state") == "delivered" or old_delivery.get("dismissed") is True)):
-        quiz["question_delivery"] = old_delivery  # an older owed observation cannot reopen a settled delivery
-    if not earlier:
+    state = quiz["state"]
+    if delivery := _merge_delivery(old.get("question_delivery"), quiz.get("question_delivery")):
+        quiz["question_delivery"] = delivery
+    if not earlier or quiz.get("secret_request") or presence_source(quiz):
         view.questions[key] = quiz
-        if state in {"closed", "superseded"}:
+    if not earlier:
+        was_pending = key in view.answers
+        if state in {"closed", "superseded"} or (state == "answered" and _no_retry(quiz.get("question_delivery"))):
             view.answers.pop(key, None)
-        if old and not show and ((prior != state and state in _SETTLED) or
-                                 old.get("secret_outcome") != quiz.get("secret_outcome")):
-            if quiz.get("secret_request"):
-                session.term.show_secret_request(quiz)
-            else:
-                session.term.say(f"Question {state}: {_label(key, quiz)}")
-                if state == "answered" and key not in view.answers:
-                    session.term.say(f"Recorded answer: {answer_words(quiz)}{_delivery_note(quiz)}")
+        if announce and not show and old:
+            _announce_change(session, key, old, quiz, was_pending and key in view.answers)
     if show and (earlier or not old.get("question")):
         session.term.say("\nOuroboros asks:", "mind")
         session.term.show_question(quiz, session.gateway.base_url)
     session.term.refresh()
+
+
+def _announce_change(session: Any, key: QuizKey, old: dict, quiz: dict, local_pending: bool) -> None:
+    state = quiz.get("state")
+    settled = old.get("state") != state and state in _SETTLED
+    if quiz.get("secret_request"):
+        if settled or old.get("secret_outcome") != quiz.get("secret_outcome"):
+            session.term.show_secret_request(quiz)
+        return
+    delivery_changed = answer_delivery(old, confirmed=True) != answer_delivery(quiz, confirmed=True)
+    if settled:
+        session.term.say(f"Question {state}: {_label(key, quiz)}")
+    if state == "answered" and (delivery_changed or (settled and not local_pending)):
+        session.term.say(answer_record(quiz, "Recorded answer", confirmed=delivery_changed))
+    elif state == "closed" and delivery_changed and (note := answer_delivery(quiz)):
+        session.term.say(note)
 
 
 def frame(session: Any, view: Any, event: dict) -> bool:
@@ -166,7 +199,7 @@ def frame(session: Any, view: Any, event: dict) -> bool:
     return False
 
 
-async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: dict) -> dict:
+async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: dict, *, protected_only: bool = False) -> dict:
     task, quiz = key
     prior = view.questions.get(key)
     detail = await session.gateway.call("GET", wire.task_path(task))
@@ -180,7 +213,7 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     visible = (room == mirror and room[0] is not None and bool(room[1])) if mirror is not None else (
         room == (view.chat, view.room.project_id)
         or (room == (MAIN_CHAT_ID, "") and view.room.project_id
-            and view.room.project_id in (home.get("also_project_ids") or ())))
+            and isinstance(home.get("also_project_ids"), list) and view.room.project_id in home["also_project_ids"]))
     if (detail.get("task_id") != task or home.get("state") != "known" or block.get("quiz_id") != quiz or not visible
             or block.get("state") not in _LIFECYCLE):
         raise wire.WireError("The question is no longer confirmed in this room. Open its card in the app.")
@@ -189,7 +222,7 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     options = wire.option_rows(block) if isinstance(block.get("options"), list) else None
     from_project = project == room and bool(room[1])
     quiz_row = {**ref, **block, "task_id": task, "options": options,
-                "question_delivery": _detail_delivery(block),
+                **({"question_delivery": delivery} if (delivery := _detail_delivery(block)) else {}),
                 "system_type": _POINTER if from_project else "", "project_id": room[1] if from_project else "",
                 "project_chat_id": room[0] if from_project else None,
                 "project_name": (ref.get("project_name") or room[1]) if from_project else ""}
@@ -200,8 +233,12 @@ async def _read_question(session: Any, view: Any, ws: Any, key: QuizKey, ref: di
     if (latest is not None and latest is not prior and latest.get("state") in _LIFECYCLE
             and not _regresses(block["state"], latest["state"])):
         # A frame received while this detail was outstanding wins, unless it would undo a recorded settlement.
-        quiz_row.update({k: latest[k] for k in _LIFECYCLE_FIELDS if k in latest})
-    session.observe_question(view, quiz_row, show=False)
+        quiz_row.update({k: latest[k] for k in _LIFECYCLE_FIELDS if k != "question_delivery" and k in latest})
+        if delivery := _merge_delivery(quiz_row.get("question_delivery"), latest.get("question_delivery")):
+            quiz_row["question_delivery"] = delivery
+    if protected_only and not quiz_row.get("secret_request"):
+        return quiz_row  # A /secret classification read has not shown this ordinary form to the owner.
+    observe(session, view, quiz_row, show=False, announce=False)
     return view.questions[key]
 
 
@@ -213,22 +250,10 @@ def _detail_delivery(block: dict) -> dict:
         {"dismissed": True} if delivery.get("dismissed_at") else {})
 
 
-def _delivery_note(quiz: dict) -> str:
-    delivery = wire.mapping(quiz.get("question_delivery"))
-    reason = quiz.get("reason_code") or delivery.get("reason_code")
-    if quiz.get("forwarded") is True:
-        return "; forwarded to the original room"
-    if reason == "late_answer_delivery_unknown":
-        return "; delivery to the original room is unknown"
-    if reason == "publication_address_unknown":
-        return "; original room could not be confirmed"
-    if reason in {"hidden_chat", "a2a_chat"}:
-        return "; the original conversation has no owner turn"
-    if reason == "awaiting_recipient_read":
-        return "; waiting for the task to read it"
-    if delivery.get("state") == "owed" or quiz.get("forwarded") is False:
-        return "; delivery is not confirmed"
-    return ""
+def _no_retry(value: Any) -> bool:
+    delivery = wire.mapping(value)
+    return (delivery.get("state") == "delivered" or delivery.get("dismissed") is True
+            or delivery.get("reason_code") in _READ_ONLY_DELIVERY)
 
 
 def _can_retry(quiz: dict, pending: PendingAnswer) -> bool:
@@ -238,48 +263,53 @@ def _can_retry(quiz: dict, pending: PendingAnswer) -> bool:
         return True  # Same exact identity and previously submitted body; not a fresh selection.
     delivery = wire.mapping(quiz.get("question_delivery"))
     return (quiz.get("state") == "answered" and quiz.get("request_id") == pending.body["request_id"]
-            and delivery.get("state") == "owed" and delivery.get("dismissed") is not True
-            and delivery.get("reason_code") not in _READ_ONLY_DELIVERY)
+            and delivery.get("state") == "owed" and not _no_retry(delivery))
 
 
 async def _post(session: Any, view: Any, key: QuizKey, pending: PendingAnswer, *, retry: bool = False) -> bool:
     """True means a request owns the draft or recorded outcome; False is a definite refusal."""
     body, quiz = pending.body, pending.quiz
     refused = False
+    saved_pending = False
     try:
         receipt = await session.gateway.call("POST", "/api/decisions", body)
     except wire.WireError as exc:
         receipt = exc.payload
         refused = 400 <= exc.status < 500
-        if exc.status != 409 or receipt.get("state") not in _SETTLED:
+        saved_pending = not refused and receipt.get("state") == "answered" and receipt.get("reason_code") in _OWED_ERRORS
+        if not saved_pending and (exc.status != 409 or receipt.get("state") not in _SETTLED):
             if refused:
                 if not retry:  # A refusal of this retry cannot disprove the earlier press.
                     view.answers.pop(key, None)
                 session.term.say(f"Answer refused: {one(exc)}", "system")
                 return False
-            if receipt.get("state") == "answered" and receipt.get("reason_code") in _OWED_ERRORS:
-                session.observe_question(view, {**quiz, **receipt}, show=False)
-                session.term.say(f"Answer recorded; delivery remains pending: {_label(key, quiz)}. "
-                                 "Use /answer and select Retry answer.")
-            else:
-                session.term.say(f"Answer not confirmed: {one(exc)}. Use /answer and select Retry answer.", "system")
+            _unconfirmed(session, view, key, f"Answer not confirmed: {one(exc)}.")
             return True
     finally:
         session.refresh_state()
     state = receipt.get("state")
-    if receipt.get("decision_id", body["decision_id"]) != body["decision_id"] or (
-            not refused and not (receipt.get("ok") is True and state == "answered")):
-        session.term.say("Answer not confirmed. Use /answer and select Retry answer.", "system")
+    if (receipt.get("task_id", key[0]) != key[0]
+            or receipt.get("decision_id", body["decision_id"]) != body["decision_id"]) or (
+            not (refused or saved_pending) and not (receipt.get("ok") is True and state == "answered")):
+        _unconfirmed(session, view, key, "Answer not confirmed.")
         return True
-    outcome = {**quiz, **receipt}
-    session.observe_question(view, outcome, show=False)
-    delivery = wire.mapping(receipt.get("question_delivery"))
-    reason = receipt.get("reason_code") or delivery.get("reason_code")
-    if refused or delivery.get("state") != "owed" or reason in _READ_ONLY_DELIVERY:
+    observe(session, view, {"task_id": key[0], "quiz_id": key[1],
+                            **{field: receipt[field] for field in _LIFECYCLE_FIELDS if field in receipt}},
+            show=False, announce=False)
+    outcome = {**quiz, **view.questions[key], **{k: receipt[k] for k in ("reason_code", "forwarded") if k in receipt}}
+    delivery = wire.mapping(outcome.get("question_delivery"))
+    if (refused or outcome.get("forwarded") is True or _no_retry(delivery)
+            or (not saved_pending and delivery.get("state") != "owed")):
         view.answers.pop(key, None)
-    label = f"Already {state}" if refused else "Answer recorded"
-    session.term.say(f"{label}{_delivery_note(receipt)}: {answer_words(outcome)}")
+    session.term.say(answer_record(outcome, f"Already {state}" if refused else "Answer recorded"))
+    if saved_pending and key in view.answers:
+        session.term.say("Use /answer to check this attempt or retry the same request.")
     return not refused
+
+
+def _unconfirmed(session: Any, view: Any, key: QuizKey, message: str) -> None:
+    retry = " Use /answer to check this attempt or retry the same request." if key in view.answers else ""
+    session.term.say(message + retry, "system")
 
 
 async def _retry(session: Any, view: Any, ws: Any, key: QuizKey, quiz: dict, pending: PendingAnswer) -> None:
@@ -352,6 +382,8 @@ async def answer(session: Any, arg: str, draft: Draft | None, restore: RestoreDr
         key, ref, pending = picked
         quiz = await _read_question(session, view, ws, key, ref)
         session.term.show_question(quiz, session.gateway.base_url, hint=False)
+        if quiz.get("secret_request") and keep and not keep.target:
+            keep = None  # An unclassified identity just resolved to a protected form, not an ordinary draft.
         if pending is not None:
             await _retry(session, view, ws, key, quiz, pending)
         elif not quiz.get("secret_request") and quiz.get("state") in wire.ANSWERABLE:
@@ -384,18 +416,22 @@ async def secret(session: Any) -> None:
     view, ws = session.view, session.ws
     state = await session.read_state() if session.ready and view is not None else {}
     current = questions(view, state, secret=True) if state and session.same(view, ws) else {}
-    requests = [(key, quiz) for key, quiz in current.items() if quiz.get("secret_request")]
+    requests = [(key, quiz) for key, quiz in current.items() if quiz.get("secret_request")
+                or (quiz.get("native") is True and not quiz.get("question"))]
     if not requests:
         session.term.say("No open secret request is confirmed in this room. Check its card in the app.")
         return
-    picked = requests[0] if len(requests) == 1 else await session.pick(
-        "Which protected form?", [(_label(key, quiz), (key, quiz)) for key, quiz in requests])
+    picked = requests[0] if len(requests) == 1 else await session.pick("Find a protected form:", [
+        (f"{_label(key, quiz)} [{_identity(key)}]" if quiz.get("secret_request") else f"Check question [{_identity(key)}]",
+         (key, quiz)) for key, quiz in requests])
     if not picked or not session.same(view, ws):
         return
-    quiz = await _read_question(session, view, ws, *picked)
+    quiz = await _read_question(session, view, ws, *picked, protected_only=True)
     if quiz.get("secret_request") and quiz.get("state") in wire.ANSWERABLE:
         title = f"Project {one(quiz['project_name'])}" if quiz.get("project_name") else one(view.room.title)
         session.term.say(f"Open {session.gateway.base_url}/ in a browser or the app, select {title}, and open the "
                          "secret request’s protected form. Do not paste the value in this terminal or in chat.")
-    else:
+    elif quiz.get("secret_request"):
         session.term.show_question(quiz, session.gateway.base_url, hint=False)
+    else:
+        session.term.say("This question is not a protected form.")

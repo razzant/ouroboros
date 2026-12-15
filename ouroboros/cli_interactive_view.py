@@ -35,7 +35,7 @@ Ctrl+D on an empty input: leave
 /answer        Answer a question or recover a previous answer
 /attach <file> {ATTACH_HELP}
 /attach clear  Remove files from this draft
-/again         Retry an unconfirmed send
+/again         Recover a draft or retry the original send
 /actions       Show this room's actions
 /secret        Find the protected form
 /exit          Leave; work goes on
@@ -114,8 +114,62 @@ def answer_words(quiz: dict) -> str:
     parts = [one(options[ix].get("label"))] if type(ix) is int and 0 <= ix < len(options) else []
     if quiz.get("comment"):
         parts.append(str(quiz["comment"]))
-    parts.extend(one(row.get("name") or "File") for row in wire.rows(quiz.get("attachments")))
-    return " · ".join(parts) or one(quiz.get("closed_reason") or quiz.get("state") or "settled")
+    return " · ".join(parts)
+
+
+def presence_source(quiz: dict) -> dict:
+    source = wire.mapping(quiz.get("presence_contact"))
+    return source if (source.get("task_id") == quiz.get("task_id") and source.get("binding_id")
+                      and source.get("source_event_id")) else {}
+
+
+def answer_delivery(quiz: dict, *, confirmed: bool = False) -> str:
+    delivery = wire.mapping(quiz.get("question_delivery"))
+    if quiz.get("forwarded") is True:
+        return "Answer forwarded to the original room."
+    if delivery.get("state") == "delivered":
+        return "Delivery confirmed." if confirmed else ""
+    if quiz.get("state") == "closed":
+        return "Closure delivery remains pending." if delivery.get("state") == "owed" else ""
+    reason = delivery.get("reason_code") or quiz.get("reason_code")
+    if reason == "late_answer_delivery_unknown":
+        if delivery.get("dismissed") is True:
+            return "Delivery to the original room is unknown. Removed from pending; nothing was resent."
+        return ("Delivery to the original room is unknown. Do not resend. "
+                "In the app, use Remove from pending if offered.")
+    if reason == "awaiting_recipient_read":
+        return "Waiting for the task to read the answer."
+    if reason == "publication_address_unknown":
+        return "The original room could not be confirmed; delivery is pending."
+    if reason in {"hidden_chat", "a2a_chat"}:
+        return "Not forwarded: the original conversation has no owner turn."
+    if reason == "mailbox_write_failed":
+        return "Answer delivery remains pending: the task's mailbox could not be written."
+    if reason in {"quiz_history_write_failed", "quiz_history_write_pending"}:
+        return "Answer delivery remains pending: its history could not be saved yet."
+    if delivery.get("state") == "owed" or reason in {"late_answer_not_delivered", "quiz_delivery_failed"}:
+        return "Answer delivery remains pending."
+    return "Delivery not confirmed." if quiz.get("forwarded") is False else ""
+
+
+def _answer_file(row: dict) -> str:
+    name = one(row.get("name") or "attachment")
+    reason = one(row.get("unavailable"))
+    if not reason:
+        return f"Answer file: {name}"
+    why = {"too_large": "too large", "download_failed": "the download failed", "missing": "missing"}.get(reason, reason)
+    limit = row.get("limit_bytes")
+    suffix = f" (limit: {limit:,} bytes)" if type(limit) is int and limit >= 0 else ""
+    return f"Answer file: {name} — not received: {why}{suffix}"
+
+
+def answer_record(quiz: dict, label: str, *, confirmed: bool = False) -> str:
+    words = answer_words(quiz) if quiz.get("state") == "answered" else one(quiz.get("closed_reason"))
+    return "\n".join(filter(None, (
+        f"{label}: {words}" if words else label,
+        *(_answer_file(row) for row in wire.rows(quiz.get("attachments"))),
+        answer_delivery(quiz, confirmed=confirmed),
+    )))
 
 
 def pick_index(text: str, limit: int) -> int | None:
@@ -135,6 +189,21 @@ def answer_input(words: str, quiz: dict) -> dict:
 
 def work_label(name: str, target: str, names: list[str]) -> str:
     return f"{name} [{one(target)}]" if names.count(name) > 1 else name
+
+
+def _card_voice(row: dict) -> str:
+    """A work's own words are readable without manufacturing the off-page work or its parent."""
+    child = str(row.get("delegation_role") or "").strip().lower() == "subagent"
+    if row.get("role") == "user" or not (child or row.get("card_row")):
+        return ""
+    from ouroboros.subagent_messages import is_conversation_card_content
+
+    if not is_conversation_card_content(row, row.get("msg_type") or row.get("system_type")):
+        return ""  # a delivered file or an addressed refusal stands in the conversation
+    if child:
+        role = one(row.get("subagent_role"))
+        return f"Helper · {role}" if role else "Helper"
+    return "Work"
 
 
 class Terminal:
@@ -369,6 +438,22 @@ class Terminal:
         tone, label = {"user": ("owner", "You"), "system": ("system", "System")}.get(role, ("mind", "Ouroboros"))
         text = wire.words(row) if not row.get("text_placeholder") else ""
         label = one(row.get("sender_label") or label)
+        if card_voice := _card_voice(row):
+            tone, label = ("system", f"{label} · {card_voice}") if role == "system" else ("strong", card_voice)
+        if row.get("is_progress"):
+            if text.strip() and (row.get("narration") is not False or row.get("notice")):
+                heading = f"{label}: " if card_voice else ""
+                self.say("  · " + clip(heading + text, self.width() - 5), tone if role == "system" or card_voice else "")
+            return
+
+        limitation = ""
+        if role == "system" and row.get("system_type") == "project_completion_summary":
+            answer = row.get("completion_answer")
+            if isinstance(answer, str) and answer.strip():
+                project = one(row.get("target_label") or row.get("project_name"))
+                tone, label, text = "mind", f"Ouroboros · {project}" if project else "Ouroboros", answer
+                notice = wire.mapping(row.get("completion_notice"))
+                limitation = notice.get("cause") or row.get("completion_reason")
         if msg_type == "card":
             card = wire.mapping(row.get("card"))
             text = f"{card.get('title') or 'A card'}\n{text or row.get('fallback_text') or ''}\nOpen this card in the app."
@@ -384,10 +469,16 @@ class Terminal:
         if source.get("snippet"):
             text = f"Reply to {one(source.get('author_label') or 'a message')}: {one(source['snippet'])}\n{text}"
         self.say(f"\n{label}: {text}".rstrip(), tone)
+        if isinstance(limitation, str) and limitation.strip():
+            self.say(f"System: {limitation}", "system")
 
     def show_question(self, quiz: dict, origin: str, *, hint: bool = True) -> None:
         if project := quiz.get("project_name"):
             self.say(f"From Project {one(project)}", "strong")
+        if source := presence_source(quiz):
+            url = source.get("url")
+            link = f" · {one(url)}" if isinstance(url, str) and url.startswith(("https://", "http://")) else ""
+            self.say(f"Private Presence source: {one(source.get('label') or 'Place')}{link}", "strong")
         if quiz.get("choice_identity"):
             self.say(f"Question reference: {one(quiz['choice_identity'])}")
         if quiz.get("secret_request"):
@@ -412,7 +503,9 @@ class Terminal:
             if hint:
                 self.say("/answer: pick an option or type a reply.")
         else:
-            self.say(f"{str(state).capitalize()}: {answer_words(quiz)}")
+            label = {"answered": "Answer recorded", "closed": "Question closed",
+                     "superseded": "Question was replaced"}.get(state, "Question status unavailable")
+            self.say(answer_record(quiz, label))
 
     def show_secret_request(self, quiz: dict) -> None:
         skill = one(wire.mapping(quiz.get("secret_request")).get("plugin_name") or "An integration")

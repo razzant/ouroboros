@@ -6,7 +6,6 @@ URL, proxy or redirect must not receive it. The app's inner CLI may not know the
 """
 from __future__ import annotations
 
-import asyncio
 import os
 import pathlib
 import re
@@ -14,6 +13,8 @@ import subprocess
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+
+from ouroboros.cli_interactive_wire import detachable_io, detachable_write
 
 MAIN_CHAT_ID = 1
 PICK_LIMIT = 30
@@ -189,17 +190,26 @@ def nested_checkout(folder: str, project_root: str) -> bool:
 
 def attach_folder(folder: str) -> str:
     """Use Git's worktree root, never the shared Git directory of a linked worktree."""
-    from ouroboros.platform_layer import bootstrap_process_path
+    from ouroboros.desktop_media import host_environment
+    from ouroboros.git_selection import select_git, selected_git
+    from ouroboros.platform_layer import BUNDLE_DIR_ENV, IS_LINUX, common_tool_directories, subprocess_hidden_kwargs
 
-    bootstrap_process_path()  # the same bundled Git discovery as workspace admission
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    host = host_environment if IS_LINUX else dict
     try:
-        done = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=folder, env=env,
-                              capture_output=True, timeout=5)
-        top = os.fsdecode(done.stdout.removesuffix(b"\n").removesuffix(b"\r")) if done.returncode == 0 else ""
-        if os.path.isabs(top) and any(_same_folder(top, str(path)) for path in _parents(folder)):
-            return os.path.realpath(top)
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+        # The packaged CLI supplies its selection. Source callers select in this copy of the environment,
+        # before entering the checkout, so Windows cannot resolve a bare executable there.
+        if not pathlib.Path(selected_git(env)).is_absolute():
+            select_git(env.get(BUNDLE_DIR_ENV), env, extra_dirs=common_tool_directories(env.get("PATH", "")),
+                       host=host, run=subprocess.run)
+        git = selected_git(env)
+        if pathlib.Path(git).is_absolute():
+            done = subprocess.run([git, "rev-parse", "--show-toplevel"], cwd=folder, env=host(env),
+                                  capture_output=True, timeout=5, **subprocess_hidden_kwargs())
+            top = os.fsdecode(done.stdout.removesuffix(b"\n").removesuffix(b"\r")) if done.returncode == 0 else ""
+            if os.path.isabs(top) and any(_same_folder(top, str(path)) for path in _parents(folder)):
+                return os.path.realpath(top)
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     # Keep the checkout boundary even if Git couldn't read its metadata. The gateway still validates the path.
     return next((str(path) for path in _parents(folder) if os.path.lexists(path / ".git")), folder)
@@ -273,10 +283,11 @@ def reason(exc: BaseException) -> str:
     return safe_text((detail.strip() if isinstance(detail, str) else "") or str(exc) or type(exc).__name__)
 
 
-def attach(client: Any, name: str, folder: str) -> Room:
+def attach(client: Any, name: str, folder: str, before_send: Callable[[], None]) -> Room:
     local = local_owner_client(client.base_url)
     if local is None:
         raise ValueError("The local installation could not be verified. No folder was sent.")
+    local.before_send = before_send
     answer = local.request("POST", "/api/projects", {"name": name, "path": folder})  # no Git initialization
     room = room_of(answer.get("project") if isinstance(answer, dict) else None)
     if not room.root or not _same_folder(room.root, folder):
@@ -294,7 +305,8 @@ async def _choose_attachment(client: Any, name: str, folder: str, ask: Ask, say:
 
     while True:
         try:
-            return await asyncio.to_thread(attach, client, name, folder)
+            return await detachable_write(lambda check: attach(client, name, folder, check),
+                                          lambda: say("Project creation unconfirmed. Check Projects before trying again."))
         except CLIError as exc:
             payload = getattr(exc, "payload", None)
             if (getattr(exc, "status_code", None) != 409 or not isinstance(payload, dict)
@@ -323,7 +335,7 @@ def _selection(answer: str, count: int) -> int | None:
 
 async def pick_project(client: Any, ask: Ask, say: Callable[[str], None]) -> Room | None:
     """Choose among the server's rooms, treating paths as display strings, not local paths."""
-    rows, complete = await asyncio.to_thread(open_projects, client)
+    rows, complete = await detachable_io(open_projects, client)
     if not complete:
         say("The Projects list is incomplete; only the rooms we could read are shown.")
     if not rows:

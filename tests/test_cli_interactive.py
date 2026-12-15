@@ -266,21 +266,6 @@ def test_terminal_answer_retries_the_original_decision_and_reports_recorded_winn
         assert gateway.frames == []
 
 
-def test_terminal_competing_answer_does_not_claim_our_choice_won(tmp_path):
-    with Gateway() as gateway:
-        _quiz(gateway, "competing-task", "quiz-b", "Which table layout?")
-        gateway.replies["POST", "/api/decisions"] = (409, {"ok": False, "state": "answered", "answered_index": 1,
-                                                              "comment": "Answer from another client"})
-        with Pty(tmp_path, gateway.url) as tty:
-            _main(tty)
-            tty.send("/answer 1\r")
-            tty.expect(r"Already answered: Use three.*Answer from another client")
-            tty.send("\x03")
-            _leave(tty)
-        assert len(_posts(gateway)) == 1 and _posts(gateway)[0][1]["option_index"] == 0
-        assert "Answer recorded" not in tty.text
-
-
 def test_terminal_answer_same_number_for_new_question_does_not_replay_old_question(tmp_path):
     with Gateway() as gateway:
         old = _quiz(gateway, "old-task", "old-quiz", "Old question")

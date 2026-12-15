@@ -60,6 +60,7 @@ class OuroborosHTTPClient:
     def __init__(self, base_url: str = "", timeout: float = 30.0):
         self.base_url = (base_url or _default_base_url()).rstrip("/")
         self.timeout = timeout
+        self.source_started = False
 
     def request(
         self,
@@ -278,6 +279,11 @@ def _effort_field(args: argparse.Namespace) -> Dict[str, str]:
         raise CLIError(f"--reasoning-effort: {exc}")
 
 
+def _source_run_path(value: str) -> str:
+    # Like task admission, trim outer whitespace; don't collapse symlink-sensitive components.
+    return str(pathlib.Path(value.strip()).expanduser().absolute()) if value.strip() else value
+
+
 def _run_command(args: argparse.Namespace) -> int:
     prompt = _resolve_prompt(args)
     if not prompt:
@@ -300,13 +306,18 @@ def _run_command(args: argparse.Namespace) -> int:
         user_metadata = parsed_metadata
     client = _client(args, start=args.start)
     attachments = [{"path": str(pathlib.Path(p).expanduser())} for p in args.attach]
+    workspace = args.workspace or ""
+    if args.start and client.source_started:
+        # Only a server we just started used to inherit our cwd. All other servers interpret these paths themselves.
+        workspace = _source_run_path(workspace)
+        attachments = [{"path": _source_run_path(item["path"])} for item in attachments]
     disabled_tools = []
     for raw in args.disable_tools or []:
         disabled_tools.extend(part.strip() for part in str(raw or "").split(",") if part.strip())
     body = {
         "description": prompt,
         "title": getattr(args, "title", "") or "",
-        "workspace_root": args.workspace or "",
+        "workspace_root": workspace,
         "workspace_mode": "external" if args.workspace else "",
         "project_id": getattr(args, "project_id", "") or "",
         "memory_mode": args.memory_mode or ("forked" if args.workspace else "shared"),
@@ -1091,7 +1102,9 @@ def _client(args: argparse.Namespace, *, start: bool = False) -> OuroborosHTTPCl
     if answered:
         print(f"the Ouroboros answering at {client.base_url} is not the one for {own}; starting its own "
               "server (pass --url to use the one answering)", file=sys.stderr, flush=True)
-    return _wait_for_dialogue(client, proc, data_dir=own)
+    ready = _wait_for_dialogue(client, proc, data_dir=own)
+    ready.source_started = True
+    return ready
 
 
 def _wait_for_dialogue(client: OuroborosHTTPClient, proc, *, data_dir=None) -> OuroborosHTTPClient:

@@ -153,8 +153,9 @@ def test_discard_distinguishes_unsubmitted_and_attempted_sends(state, tmp_path, 
                 assert session.ws.frames[0]["attachments"] == [{"filename": "stored-1.pdf", "mime": "application/pdf",
                                                                 "display_name": file.name}]
                 if state == "refused":
-                    session.show(session.view, {"system_type": "initialization_notice", "client_message_id": cmid,
-                                                "text": "Not saved"})
+                    session.show(session.view, {"system_type": "initialization_notice", "role": "system", "chat_id": 1,
+                                                "client_message_id": cmid, "reason_code": "ordinary_room_unconfirmed",
+                                                "text": "This room could not be confirmed."})
                 else:
                     session.receipt(session.view, cmid, {"ingress_accepted": True, "ingress_pending": state == "pending"},
                                     earlier=False)

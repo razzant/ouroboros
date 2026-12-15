@@ -17,7 +17,7 @@ from typing import Any, Awaitable
 from urllib.parse import urlencode
 
 from ouroboros import cli_interactive_wire as wire
-from ouroboros import cli_questions, cli_rooms
+from ouroboros import cli_questions, cli_receipts, cli_rooms
 from ouroboros.cli_attachments import Attachments
 from ouroboros.cli_interactive_view import (
     RestoreDraft,
@@ -29,6 +29,7 @@ from ouroboros.cli_interactive_view import (
     safe,
     work_label,
 )
+from ouroboros.cli_receipts import Send
 from ouroboros.cli_rooms import Room
 from ouroboros.cli_work_controls import WorkActions
 
@@ -70,18 +71,6 @@ def _id() -> str:
 
 
 @dataclasses.dataclass
-class Send:
-    frame: dict[str, Any]
-    room: Room
-    reply: tuple[str, str] | None
-    note: str = "Sending"
-    state: str = "queued"  # queued/draft (not sent), sending/unknown/refused, pending/saved/dispatched, retired
-    annotation: tuple[str, str, str] | None = None
-    pending_annotation: dict | None = None
-    address: str = ""
-
-
-@dataclasses.dataclass
 class RoomView:
     room: Room
     seen: set[tuple] = dataclasses.field(default_factory=set)
@@ -91,6 +80,7 @@ class RoomView:
     sends: dict[str, Send] = dataclasses.field(default_factory=dict)
     unconfirmed: dict[str, None] = dataclasses.field(default_factory=dict)
     probes: dict[str, int] = dataclasses.field(default_factory=dict)  # heartbeat reads still owed on this socket
+    routing_receipts: cli_receipts.RoutingReceipts = dataclasses.field(default_factory=cli_receipts.RoutingReceipts)
     staged: list[dict] = dataclasses.field(default_factory=list)
     reply: tuple[str, str] | None = None
     older: str | None = None  # no starting page yet; "" means this chain is exhausted
@@ -104,7 +94,7 @@ class RoomView:
 
 
 class Session:
-    state_owed = False
+    state_owed, bindings_revision = False, ""
     state_read, state_applied = 0, 0
 
     def __init__(self, gateway: wire.Gateway, folder: str, *, start_at: str | None = None):
@@ -145,30 +135,45 @@ class Session:
         try:
             await self.term.run()
         finally:
+            ordinary = [task for task in [self.modal, *self.writes] if task]
+            for task in ordinary:
+                task.cancel()  # stop ordinary effects, but keep the socket for Panic and upload cleanup
             # Retain the emergency door's single attempt through terminal detach. Its wait is bounded.
             if self.panic_task is not None:
                 await self.panic_task
             await self.attachments.close(self)
-            jobs = [task for task in [self.net_task, self.sync_task, self.state_task, self.modal, *self.writes] if task]
+            jobs = [task for task in (self.net_task, self.sync_task, self.state_task) if task]
             for task in jobs:
                 task.cancel()
-            await asyncio.gather(*jobs, return_exceptions=True)
-        count = sum(item.state == "unknown" or item.state == "sending" for room in self.rooms.values()
-                    for item in room.sends.values())
-        if count:
-            self.term.say(f"{count} send(s) not confirmed as saved. Check room history; nothing is sent again.")
+            await asyncio.gather(*jobs, *ordinary, return_exceptions=True)
+        states = [item.state for room in self.rooms.values() for item in room.sends.values()]
+        unsent = states.count("queued") + states.count("draft")
+        unconfirmed = sum(state in {"unknown", "sending", "retired"} for state in states)
+        if unsent:
+            self.term.say(f"{unsent} message(s) never sent. The terminal did not save them.")
+        if unconfirmed:
+            self.term.say(f"{unconfirmed} send(s) not confirmed as saved. Check room history; nothing is sent again.")
+        if self.gateway.unconfirmed_writes:
+            self.term.say("A terminal action's outcome is unconfirmed. Check the app before repeating it.", "system")
         if not self.exit_code:
-            self.term.say("Left the terminal." if self.panic_task else "Left the terminal. Work goes on.")
+            continuing = self.baseline and not (self.panic_task or unsent or unconfirmed or self.gateway.unconfirmed_writes)
+            self.term.say("Left the terminal. Work goes on." if continuing else "Left the terminal.")
         return self.exit_code
 
-    async def setup_hint(self) -> None:
+    async def setup_hint(self) -> bool:
         try:
             setup = await self.gateway.call("GET", "/api/onboarding/bootstrap")
-        except wire.WireError:
-            return  # the boot fact has already been reported; an optional setup read proves nothing more
+        except wire.WireError as exc:
+            if exc.status in (401, 403):
+                self.outage = "Onboarding access refused"
+                self.term.say(f"Could not read setup at {self.gateway.base_url}. "
+                              "To sign in, continue in the app or browser. /panic and /exit are available.", "system")
+                return False
+            return True  # a transient setup-read error does not prove dialogue will stay closed
         if setup.get("ready") is False:
             self.term.say(f"Set up model access at {self.gateway.base_url}/onboarding. For a browserless host, see "
                           "'First Run Without the Wizard' in docs/DEPLOYMENT.md.", "system")
+        return True
 
     def start_modal(self, action: Awaitable[None]) -> None:
         async def run_action() -> None:
@@ -222,17 +227,19 @@ class Session:
     async def choose_room(self, *, first: bool = False) -> None:
         if first:
             await self.first_connection.wait()
-            place = await asyncio.to_thread(cli_rooms.place, self.gateway, self.folder)
+            place = await wire.detachable_io(cli_rooms.place, self.gateway, self.folder)
         else:
             place = cli_rooms.Placement(note="Talk where?", options=(cli_rooms.Option("Main", room=Room()),
                                                                      cli_rooms.PICK_OPTION))
         room = await cli_rooms.choose(self.gateway, place, self.term.ask, self.term.say)
+        if self.term.ending or self.panic_task:
+            return
         if room is None:
             if first and not self.term.has_draft():
                 self.term.finish()
             elif first:
                 self.term.say("Draft kept. Use /room to choose where to send it.")
-        elif not self.panic_task:
+        else:
             self.open(room)
 
     def open(self, room: Room) -> None:
@@ -328,6 +335,8 @@ class Session:
                 process = cli._start_local_server(self.gateway.base_url)
         try:
             while not self.term.ending and not self.panic_task:
+                if setup is not None and setup.done() and not setup.result():
+                    return False
                 if process is not None and (code := process.poll()) is not None:
                     raise wire.WireError(f"The source server exited with code {code} before dialogue opened.")
                 if deadline is not None and time.monotonic() >= deadline:
@@ -608,12 +617,16 @@ class Session:
             if cli_questions.frame(self, view, frame) or wire.visible(frame, view.chat):
                 self.refresh_state()
             return
+        if kind == "message_annotation":
+            lines = view.routing_receipts.live(view.chat, frame)
+            for line in lines:
+                self.term.say(line, "system")
+            if lines or wire.visible(frame, view.chat):
+                self.refresh_state()
+            return
         if not wire.visible(frame, view.chat):
             return
         if kind in ("task_named", "conversation_finished", "typing"):
-            self.refresh_state()
-        elif kind == "message_annotation":
-            self.annotation(view, frame.get("client_message_id"), frame)
             self.refresh_state()
         elif kind in wire.STORED:
             self.show(view, wire.as_history(frame))
@@ -626,16 +639,22 @@ class Session:
 
     def show(self, view: RoomView, row: dict, *, earlier: bool = False) -> None:
         cmid = row.get("client_message_id")
-        if row.get("system_type") == "initialization_notice" and cmid in view.unconfirmed:
-            item = view.sends[cmid]
-            if item.state in {"sending", "unknown"}:
-                item.state, item.note = "refused", "Send refused · /again"
+        item = view.sends.get(cmid) if isinstance(cmid, str) else None
+        if (item and row.get("role") == "system" and row.get("system_type") == "initialization_notice"
+                and wire.chat_id(row.get("chat_id")) == view.chat):
+            if item.notice(row):
                 view.probes.pop(cmid, None)
-                self.term.refresh()
-        if row.get("role") == "user" and cmid in view.sends:
+            self.term.refresh()
+        mine = cli_receipts.local_echo(row, view.chat, item)
+        if mine:
             self.receipt(view, cmid, row, earlier=earlier)
         seen = self.seen(view, row)
         view.seen.update(wire.row_keys(row, view.chat))
+        self._show_row(view, row, cmid=cmid if mine else None, seen=seen, earlier=earlier)
+        for line in view.routing_receipts.observe(row, under_row=not seen and not mine):
+            self.term.say(line, "system")
+
+    def _show_row(self, view: RoomView, row: dict, *, cmid: str | None, seen: bool, earlier: bool) -> None:
         quiz = wire.question(row)
         if row.get("system_type") in {"quiz_answer", "quiz_closed", "task_evidence", "task_model_wait"}:
             if quiz and not earlier:
@@ -644,15 +663,11 @@ class Session:
         if quiz:
             self.observe_question(view, quiz, show=not seen, earlier=earlier)
             return
-        if seen or row.get("reasoning"):
+        if seen or row.get("reasoning") or row.get("suppress_bubble"):
             return
         if row.get("lifecycle_virtual") or row.get("summary_kind") == "historical_terminal" or row.get("schedule_report_only"):
             return
         if row.get("role") == "user" and cmid in view.sends:
-            return
-        if row.get("is_progress"):
-            if (row.get("narration") is not False or row.get("notice")) and wire.words(row).strip():
-                self.term.say("  · " + clip(wire.words(row), self.term.width() - 5))
             return
         self.term.show_message(row, self.gateway.base_url)
 
@@ -661,55 +676,10 @@ class Session:
 
     def receipt(self, view: RoomView, cmid: str, row: dict, *, earlier: bool) -> None:
         item = view.sends[cmid]
-        next_state = None
-        if row.get("ingress_dispatched") is True:
-            next_state = ("dispatched", "Dispatched")
-        elif (row.get("ingress_accepted") is True and item.state != "dispatched"
-              and (not earlier or item.state in {"sending", "unknown"})):
-            next_state = (("pending", "Saved · dispatch pending") if row.get("ingress_pending") is True
-                          else ("saved", "Saved"))
-        if row.get("row_address"):
-            item.address = row["row_address"]
-        if next_state and item.state != "retired":
-            item.state = next_state[0]
+        if item.accept(row, earlier=earlier):
             view.unconfirmed.pop(cmid, None)
             if item.state != "pending":
                 view.probes.pop(cmid, None)
-            if item.annotation is None:
-                item.note = next_state[1]
-        if item.address and item.pending_annotation:
-            pending, item.pending_annotation = item.pending_annotation, None
-            self.annotation(view, cmid, pending)
-        self.annotation(view, cmid, wire.mapping(row.get("chat_annotation")))
-        self.term.refresh()
-
-    def annotation(self, view: RoomView, cmid: Any, row: dict) -> None:
-        item = view.sends.get(cmid)
-        if not item or not row:
-            return
-        address = row.get("source_row_address")
-        if address and not item.address:
-            item.pending_annotation = row
-            return
-        if address and address != item.address:
-            return
-        action, status = row.get("action"), row.get("status")
-        target = one(row.get("target_label") or row.get("project_name") or "the addressed work")
-        fact = (action, status, target)
-        if item.annotation == fact or (item.annotation and item.annotation[1] in {"delivered", "read"}
-                                       and status in {"queued", "scheduled", "pending"}):
-            return
-        item.annotation = fact
-        if status in ("delivered", "read", "queued", "scheduled", "pending"):
-            item.note = {"delivered": f"Delivered to {target}", "read": f"Read by {target}",
-                         "queued": f"Queued for {target}", "scheduled": f"Scheduled for {target}",
-                         "pending": f"Delivery pending for {target}"}[status]
-        elif row.get("cause"):
-            item.note = one(row["cause"])
-            self.term.say(item.note, "system")
-        elif action == "needs_manual_target":
-            item.note = "Choose where to send this message in the app"
-            self.term.say(item.note, "system")
         self.term.refresh()
 
     def new_send(self, text: str) -> None:
@@ -789,7 +759,7 @@ class Session:
                     if item.state == "queued":
                         count = self.attachments.begin_send(item.frame)
                         self.term.say("\nYou: " + item.frame["content"] + (f" [{count} file(s)]" if count else ""), "owner")
-                    item.state, item.note = "sending", "Sending"
+                    item.start()
                     view.unconfirmed[cmid] = None
                     await ws.send(json.dumps(item.frame))
 
@@ -824,25 +794,38 @@ class Session:
         ws, view = self.ws, self.view
         self.state_read += 1
         read = self.state_read
+
+        def current() -> bool:
+            return (self.online and self.view is view and self.ws is ws
+                    and not self.panic_task and not self.term.ending)
+
         try:
-            if not self.online:
+            if not current():
                 raise wire.WireError("The server connection is not confirmed.")
-            state = await self.gateway.call("GET", "/api/state")
-            if (read >= self.state_applied and self.view is view and self.ws is ws
-                    and self.online and isinstance(state.get("works"), list)):
-                self.state_applied = read
-                self.state = state
-                self.term.refresh()
-                return state
-            raise wire.WireError("The state could not be confirmed on this connection.")
+            path = "/api/state"
+            if self.bindings_revision:
+                path += "?" + urlencode({"bindings_since": self.bindings_revision})
+            state = await self.gateway.call("GET", path)
+            if not current() or not isinstance(state.get("works"), list):
+                raise wire.WireError("The state could not be confirmed on this connection.")
         except Exception as exc:
-            if read >= self.state_applied and self.view is view and self.ws is ws:
-                self.state_applied = read
-                self.state = {}
+            state, error = {}, one(exc)
+        else:
+            error = ""
+        if current():
+            if read < self.state_applied:  # a heartbeat can overtake an explicit read; never roll it back
+                if self.state:
+                    return self.state
+                error = "A newer read could not confirm the state."
+            else:
+                self.state_applied, self.state = read, state
+                if state:
+                    token = state.get("task_bindings_revision")
+                    self.bindings_revision = token if isinstance(token, str) else ""
                 self.term.refresh()
-            if report:
-                self.term.say(f"Could not confirm current work: {one(exc)}", "system")
-            return {}
+        if report and error:
+            self.term.say(f"Could not confirm current work: {error}", "system")
+        return state if not error else {}
 
     def works(self, state: dict | None = None) -> list[dict]:
         if not self.view:
@@ -871,7 +854,8 @@ class Session:
         return room_toolbar(width, one(view.room.title), view.reply[1] if view.reply else "",
                             activity, attention, "/actions",
                             "History incomplete" if view.history_gap else "",
-                            f"Files: {len(view.staged)}" if view.staged else "", latest.note if latest else "")
+                            f"Files: {len(view.staged)}" if view.staged else "",
+                            view.routing_receipts.summary(latest) if latest else "")
 
     async def pick(self, title: str, items: list[tuple[str, Any]]) -> Any:
         self.term.say(title, "strong")

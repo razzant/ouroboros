@@ -353,7 +353,9 @@ async def test_refusal_and_newer_success_keep_44_columns_clear_and_do_not_poll_h
     await asyncio.gather(*session.writes)
     refused = ws.frames[0]
     session.receive({"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
-                     "client_message_id": refused["client_message_id"], "content": "Not ready yet"})
+                     "client_message_id": refused["client_message_id"], "reason_code": "ordinary_room_unconfirmed",
+                     "content": "Your message was not saved: Ouroboros could not confirm this room just now."})
+    assert view.sends[refused["client_message_id"]].state == "refused"
     await tick(session)
     assert not gateway.reads("chat/history")
 
@@ -389,6 +391,144 @@ async def test_unknown_send_gets_two_reconciliation_reads_even_when_they_fail(at
     assert len(gateway.reads("chat/history")) == 2 and len(ws.frames) == 1
     assert "save unconfirmed · /again" in session.status(43)
     assert session.ready and not any("Connected to" in line for line in session.term.lines)
+
+
+def owner_row(text, pos, cmid, *, chat=1, **fields):
+    result = row(text, pos, role="user", client_message_id=cmid, **fields)
+    # gateway/history.py's owner projection carries the physical row address, not necessarily chat_id.
+    result.pop("chat_id")
+    result["row_address"] = f"row:{chat}@{result['ts']}#{pos:012x}"
+    return result
+
+
+def routing_ack(owner, *, chat=1, **fields):
+    # LocalChatBridge.send_routing_ack publishes this flat frame; history carries its receipt fields under chat_annotation.
+    return {"type": "message_annotation", "annotation_type": "routing_ack", "chat_id": chat,
+            "source_row_address": owner["row_address"], "client_message_id": owner["client_message_id"],
+            "action": "mailbox_delivery", "target": "t1", "target_label": "Notes › Work", "suppress_bubble": True,
+            **fields}
+
+
+@run_async
+async def test_initialization_notice_can_follow_admission_and_history_settles_without_a_resend(attached):
+    session, view, gateway, ws = attached()
+    view.after = "before-send"
+    session.new_send("The queue lost its acknowledgement")
+    await asyncio.gather(*session.writes)
+    [attempt] = ws.frames
+    cmid = attempt["client_message_id"]
+    # gateway/ws.py:_accept_chat_after uses this untyped frame even when dispatch began and then raised
+    # (test_ingress_undispatched_boundary.py::test_a_web_dispatch_that_was_entered_then_raised_is_unknown).
+    notice = {"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
+              "client_message_id": cmid, "content": "⚠️ System is still initializing. Please wait a moment and try again."}
+    session.receive(notice)
+    assert view.sends[cmid].state == "unknown" and cmid in view.unconfirmed
+    gateway.history = page(after="after-read")
+    await tick(session)
+    assert view.sends[cmid].state == "unknown" and ws.frames == [attempt]
+    saved = owner_row(attempt["content"], 2, cmid, ingress_accepted=True, ingress_dispatched=True)
+    gateway.history = page(saved)
+    await tick(session)
+    for _ in range(3):
+        await tick(session)
+    assert view.sends[cmid].state == "dispatched" and not view.unconfirmed
+    assert [q["cursor"] for q in gateway.reads("chat/history")] == ["before-send", "after-read"]
+    assert ws.frames == [attempt]
+
+
+@run_async
+async def test_refusing_one_retry_does_not_settle_the_original_unconfirmed_send(attached):
+    session, view, gateway, ws = attached()
+    session.new_send("Original save is unknown")
+    await asyncio.gather(*session.writes)
+    [attempt] = ws.frames
+    await session.again("")
+    await asyncio.gather(*session.writes)
+    session.receive({"type": "chat", "chat_id": 1, "role": "system", "system_type": "initialization_notice",
+                     "client_message_id": attempt["client_message_id"], "reason_code": "ordinary_room_unconfirmed",
+                     "content": "This room could not be confirmed."})
+    await tick(session)
+    assert view.sends[attempt["client_message_id"]].state == "unknown"
+    assert gateway.reads("chat/history") and ws.frames == [attempt, attempt]
+
+
+@run_async
+async def test_live_unanswered_targets_the_exact_prior_row_and_replays_once(attached):
+    session, view, gateway, ws = attached()
+    old = owner_row("Original words", 1, "old-id")
+    other = owner_row("Another message", 2, "other-id")
+    cause = "Not answered: the turn ended before reading this message"
+    delivered = {"action": "mailbox_delivery", "target": "t1", "target_label": "Notes › Work", "status": "delivered",
+                 "source_row_address": old["row_address"]}
+    gateway.history = page({**old, "chat_annotation": delivered}, other)
+    session.sync(quiet=True)
+    await session.sync_task
+    assert session.term.lines == ["Original words", "  Delivered to Notes › Work", "Another message"]
+
+    ack = routing_ack(old, status="unanswered", cause=cause, routing_notice_carrier="routing_ack")
+    session.receive({**ack, "chat_id": 11})  # exact same client id and row address, wrong source chat
+    session.receive({**ack, "source_row_address": ""})  # host explicitly named no row
+    session.receive({**ack, "source_row_address": other["row_address"]})  # address and id must agree
+    assert not any(cause in text for text in session.term.lines)
+    session.receive(ack)
+    session.receive(ack)
+    gateway.history = page({**old, "chat_annotation": {**delivered, "status": "unanswered", "cause": cause}}, other)
+    session.sync(quiet=True)
+    await session.sync_task
+    session.receive(routing_ack(old, status="delivered"))  # a stale observation of the same act
+    assert [line for line in session.term.lines if cause in line] == [f"  For “Original words”: {cause}"]
+    assert sum("Delivered to Notes › Work" in line for line in session.term.lines) == 1
+    assert not view.sends and not ws.frames
+
+
+@run_async
+async def test_partial_attachment_receipt_survives_text_delivery_and_later_status(attached):
+    session, view, gateway, ws = attached()
+    session.new_send("Share these attachments")
+    await asyncio.gather(*session.writes)
+    [attempt] = ws.frames
+    cmid = attempt["client_message_id"]
+    owner = owner_row(attempt["content"], 3, cmid, ingress_accepted=True, ingress_dispatched=True)
+    manifest = [{"ordinal": 0, "status": "staged", "label": "ok.txt", "abs_path": "/private/runtime/ok.txt"},
+                {"ordinal": 1, "status": "rejected", "reason": "copy_failed", "label": "copy-me.txt"},
+                {"ordinal": 2, "status": "rejected", "reason": "secret_source", "label": r"C:\private\key.txt",
+                 "rule": "secret source /private/runtime/token", "abs_path": "/private/runtime/key.txt"}]
+    ack = routing_ack(owner, status="delivered", attachment_manifest=manifest, routing_notice_carrier="routing_ack")
+    session.receive(ack)  # before exact echo; no speculative line or settlement
+    assert view.sends[cmid].state == "unknown" and not any("Not attached" in text for text in session.term.lines)
+    session.receive({**owner, "type": "chat", "chat_id": 1, "content": owner["text"]})
+    assert view.sends[cmid].state == "dispatched" and not view.unconfirmed
+    session.receive(routing_ack(owner, status="read"))  # no restaging; this ACK carries no manifest
+    session.receive(ack)
+    gateway.history = page({**owner, "chat_annotation": {key: ack[key] for key in (
+        "action", "source_row_address", "target", "status", "target_label", "attachment_manifest")}})
+    session.sync(quiet=True)
+    await session.sync_task
+    assert [line for line in session.term.lines if "Not attached" in line] == [
+        "  For “Share these attachments”: Not attached to the task: copy-me.txt, key.txt"]
+    transcript = "\n".join(session.term.lines)
+    assert "Read by Notes › Work" in transcript and "Delivered to Notes › Work" in transcript
+    assert "private" not in transcript and "ok.txt" not in transcript
+    assert ws.frames == [attempt]
+
+
+@run_async
+async def test_retained_project_copy_wears_its_original_rows_receipt(attached):
+    session, view, gateway, _ = attached(PROJECT)
+    owner = owner_row("Project opening from Main", 4, "previous-session")
+    ack = routing_ack(owner, status="delivered", attachment_manifest=[
+        {"ordinal": 0, "status": "rejected", "reason": "copy_failed", "label": "original.txt"}])
+    # The original may be missing. History's retained copy names the physical source under source_row_address.
+    copy = {**owner, "origin_projected": True, "chat_id": 1, "source_row_address": owner["row_address"]}
+    copy.pop("row_address")
+    gateway.history = page(copy)
+    session.sync(quiet=True)
+    await session.sync_task
+    session.receive(ack)
+    assert session.term.lines == ["Project opening from Main",
+                                  "  For “Project opening from Main”: Delivered to Notes › Work",
+                                  "  For “Project opening from Main”: Not attached to the task: original.txt"]
+    assert not view.sends
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native PTY required")

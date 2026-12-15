@@ -15,7 +15,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
-from typing import Any
+from typing import Any, Callable
 
 from ouroboros.cli import CLIError, ConnectionCLIError, StreamInterruptedCLIError
 
@@ -124,6 +124,9 @@ class LocalOwnerClient:
     ``StreamInterruptedCLIError`` when the exchange broke off after the request began (its outcome is
     unknown), and ``CLIError`` with ``status_code`` and ``payload`` for an HTTP refusal or a redirect."""
 
+    # A per-request client can abandon an ordinary write during connection or accepted-peer verification.
+    before_send: Callable[[], None] | None = None
+
     def __init__(self, binding: dict, timeout: float = TIMEOUT_SEC) -> None:
         self.binding, self.timeout = binding, timeout
         self.base_url = f"http://{LOOPBACK}:{int(binding['port'])}"
@@ -139,6 +142,8 @@ class LocalOwnerClient:
         status = 0
         try:
             connection.connect()
+            if self.before_send is not None:
+                self.before_send()
             try:
                 connection.request(method.upper(), path, body=data, headers=headers)
                 response = connection.getresponse()

@@ -1,0 +1,243 @@
+"""An ordinary terminal transcript consumes live frames and bounded saved rows in their own shapes."""
+
+import asyncio
+from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from ouroboros import cli_interactive as cli
+from ouroboros import cli_interactive_wire as wire
+from ouroboros.cli_interactive_view import Terminal
+from ouroboros.cli_rooms import Room
+
+
+STAMP = "2026-12-15T10:00:00Z"
+PROFILE = "synthetic-terminal"
+PROJECT = Room(1503, "launch", "Launch", "/selected", 1)
+
+
+class Transcript(Terminal):
+    """Use the real transcript and escape path, without a running app or prompt loop."""
+
+    def __init__(self, *_callbacks):
+        self.lines, self.voices = [], []
+        self.color = False
+        self.session = SimpleNamespace(app=SimpleNamespace(is_running=False))
+
+    def _flush_lines(self):
+        pass
+
+    def _paint(self, text, tone):
+        self.voices.append((text, tone))
+        return super()._paint(text, tone)
+
+    def width(self):
+        return 92
+
+
+class Gateway:
+    base_url = "http://fixture"
+    local = False
+
+    def __init__(self):
+        self.reads = []
+        self.history = None
+
+    async def call(self, method, address):
+        assert method == "GET", "display must not write or retry a delivery"
+        url = urlsplit(address)
+        if url.path == "/api/state":
+            return {"profile_scope": PROFILE, "works": [], "rooms": {}}
+        assert url.path == "/api/chat/history"
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
+        self.reads.append(query)
+        return await self.history(query)
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(cli, "Terminal", Transcript)
+
+    def attach(room=Room()):
+        session = cli.Session(Gateway(), "")
+        view = session.view = session.rooms.setdefault(room.chat_id, cli.RoomView(room))
+        session.ws, session.ready, session.online, session.baseline = object(), True, True, True
+        session.profile = session.socket_profile = PROFILE
+        session.profile_heard.set()
+        return session, view
+
+    return attach
+
+
+def saved(text, *, pos, system_type="", role="assistant", **facts):
+    # gateway/history.py's ordinary rows do not repeat the written chat id.
+    stream = "progress" if facts.get("is_progress") else "chat"
+    return {"text": text, "ts": STAMP, "history_id": f"{stream}:{pos}", "task_id": "root", "role": role,
+            "is_progress": False, "system_type": system_type, **facts}
+
+
+def outbound(content, *, pos, written=1, role="assistant", **facts):
+    return {"type": "chat", "content": content, "ts": STAMP, "stored_history_id": f"chat:{pos}",
+            "chat_id": written, "role": role, "task_id": "root", "is_progress": False, **facts}
+
+
+def page(*rows, after="next"):
+    return {"messages": list(rows), "profile_scope": PROFILE, "after_cursor": after}
+
+
+@pytest.mark.parametrize("first", ["live", "saved"])
+def test_main_mirror_prints_the_actual_answer_and_a_separate_host_limitation_once(client, first):
+    # project_completion_summary has a canonical System fallback. Actual answer and cause are separate fields.
+    # The older/legacy pointer has no authored answer; its preserved excerpt must never get the mind's voice.
+    async def walk():
+        session, view = client()
+        answer = "The final answer.\n\n```text\nexample\n```\x1b[2J"
+        limit = "The source Project's delivery was not confirmed."
+        mirror = {"role": "system", "system_type": "project_completion_summary", "project_name": "Launch\u202e",
+                  "task_name": "Ship release", "target_label": "Launch\u202e › Ship release", "project_id": "launch",
+                  "delivery_id": "project-completion:root", "completion_answer": answer,
+                  "completion_reason": "Provider detail should stay off the transcript",
+                  "completion_notice": {"cause": limit, "undescribed": ["internal_reason"], "phase": "warn"}}
+        pointer = {**{k: v for k, v in mirror.items() if not k.startswith("completion_")},
+                   "task_id": "other-root", "delivery_id": "project-completion:other-root"}
+        fallback = "Launch › Ship release · Done with warnings\nSaved output preview."
+        live = outbound(fallback, pos=8, **mirror)
+        replay = saved(fallback, pos=8, **mirror)
+        if first == "live":
+            session.receive(live)
+            session.apply_history(view, page(replay), True)
+        else:
+            session.apply_history(view, page(replay), True)
+            session.receive(live)
+        # Terminal outbox may keep one delivery identity across observed attempts. No second authored answer.
+        session.receive({**live, "ts": "2026-12-15T10:00:01Z", "stored_history_id": "chat:23"})
+        session.receive(outbound("Launch › Other work · Failed\nPreserved output excerpt", pos=9, **pointer))
+        session.apply_history(view, page(saved("Launch › Other work · Failed\nPreserved output excerpt", pos=9,
+                                               **pointer)), True)
+        await session.state_task
+        lines = "".join(session.term.lines)
+        assert lines.count("The final answer.") == lines.count(limit) == lines.count("Preserved output excerpt") == 1
+        assert "Launch\\u202e › Ship release" in lines and "```text\nexample\n```\\x1b[2J" in lines
+        assert not any(text in lines for text in ("\x1b", "\u202e", "Saved output preview", "internal_reason",
+                                                  "Provider detail should stay off"))
+        assert [tone for text, tone in session.term.voices if "The final answer." in text] == ["mind"]
+        assert [tone for text, tone in session.term.voices if limit in text or "Preserved output excerpt" in text] == [
+            "system", "system"]
+
+    asyncio.run(walk())
+
+
+def test_card_words_keep_their_attribution_without_fabricating_a_parent_or_hiding_deliveries(client):
+    async def walk():
+        session, view = client()
+        lineage = {"task_id": "leaf", "subagent_task_id": "leaf", "root_task_id": "root",
+                   "parent_task_id": "absent-parent", "delegation_role": "subagent", "subagent_role": "reader"}
+        child = outbound("Whole child report.", pos=16, **lineage)
+        session.receive(child)  # live send may have lineage before there is a readable terminal receipt
+        session.receive(outbound("Not delivered.", pos=17, role="system", system_type="steer_not_delivered", **lineage))
+        session.apply_history(view, page(
+            saved("Whole child report.", pos=16, task_terminal_status="completed", **lineage),
+            saved("Earlier words from the child.", pos=12, system_type="proactive_message", **lineage),
+            saved("A draft finding.", pos=10, task_phase="unfinished", **lineage),
+            saved("Checking sources.", pos=3, is_progress=True, narration=True, **lineage),
+            saved("Not delivered.", pos=17, role="system", system_type="steer_not_delivered", **lineage),
+            saved("Here is the file.", pos=18, msg_type="document", display_name="table.csv",
+                  download_url="/api/files/table.csv", **lineage),
+            saved("The root digest.", pos=19),
+            saved("Private reasoning should not appear", pos=20, is_progress=True, reasoning=True, **lineage),
+            saved("Replay-only evidence should not appear", pos=22, system_type="task_evidence", **lineage),
+            saved("Stored quiet report should not appear", pos=24, system_type="task_summary", schedule_report_only=True),
+        ), True)
+        await session.state_task
+        text = "".join(session.term.lines)
+        assert text.count("Whole child report.") == 1
+        assert "absent-parent" not in text and "should not appear" not in text
+        for phrase in ("Whole child report.", "Earlier words from the child.", "A draft finding.", "Checking sources."):
+            assert any("Helper" in line and "reader" in line and phrase in line for line, _ in session.term.voices)
+        assert text.count("Not delivered.") == 1
+        assert any("System: Not delivered." in line and tone == "system" for line, tone in session.term.voices)
+        assert "Ouroboros: The root digest." in text
+        assert "table.csv: http://fixture/api/files/table.csv" in text
+
+    asyncio.run(walk())
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_physical_telegram_reply_arriving_during_the_first_read_owes_a_followup(client, collision):
+    async def walk():
+        session, view = client()
+        view.after = "before"
+        started, release = asyncio.Event(), asyncio.Event()
+        number = PROJECT.chat_id if collision else 419
+        mid = f"tg:700:{number}:1"
+        owner = outbound("Physical owner request", pos=30, written=number, role="user", source="skill:telegram",
+                         client_message_id=mid, **({"project_thread": True} if collision else {}))
+        reply = outbound("Physical owner answer", pos=31, written=number, logical_room_chat_id=1,
+                         **({"project_thread": True} if collision else {}))
+
+        async def history(query):
+            if query["cursor"] == "before":
+                started.set()
+                await release.wait()
+                return page(saved(owner["content"], pos=30, role="user", source="skill:telegram", client_message_id=mid),
+                            after="after-owner")
+            assert query["cursor"] == "after-owner"
+            return page(saved(reply["content"], pos=31), after="after-reply")
+
+        session.gateway.history = history
+        session.receive(owner)
+        await asyncio.wait_for(started.wait(), 1)
+        first = session.sync_task
+        session.receive(reply)
+        assert not session.term.lines  # neither broadcast can prove this room's placement
+        release.set()
+        await asyncio.wait_for(first, 1)
+        assert session.sync_task is not first, "the first page was captured before the answer was saved"
+        await asyncio.wait_for(session.sync_task, 1)
+        await session.state_task
+        text = "".join(session.term.lines)
+        assert text.count("Physical owner request") == text.count("Physical owner answer") == 1
+        assert [(q["chat_id"], q["cursor"], q["mode"]) for q in session.gateway.reads] == [
+            ("1", "before", "after"), ("1", "after-owner", "after")]
+        assert all(q["n_human"] == "15" and q["n_progress"] == "12" for q in session.gateway.reads)
+
+    asyncio.run(walk())
+
+
+def test_history_refusal_never_exposes_a_colliding_reply_but_proven_project_deliveries_still_show(client):
+    async def walk():
+        session, view = client(PROJECT)
+        view.after = "older-known"
+        omitted = outbound("Wrong-room answer", pos=40, written=PROJECT.chat_id, project_thread=True,
+                           logical_room_chat_id=1)
+
+        async def refused(_query):
+            raise wire.WireError("Cannot read project registry", 503, {"reason_code": "history_source_unavailable"})
+
+        session.gateway.history = refused
+        session.receive(omitted)
+        assert session.sync_task is not None
+        await session.sync_task
+        assert view.history_gap and session.ready and not session.term.lines
+
+        async def verified(query):
+            assert query["cursor"] == "older-known"
+            return page(after="now")  # the selected history confirms no such row here, even after recovery
+
+        session.gateway.history = verified
+        session.receive(omitted)
+        await session.sync_task
+        session.receive(outbound("The Project's ordinary answer", pos=41, written=PROJECT.chat_id,
+                                 project_thread=True, project_id=PROJECT.project_id))
+        session.receive(outbound("An explicit second appearance", pos=42, written=1, system_type="main_notice",
+                                 also_rooms=[PROJECT.chat_id]))
+        for hidden in (0, -11):
+            session.receive(outbound("Private partition words", pos=43, written=hidden, also_rooms=[PROJECT.chat_id]))
+        await session.state_task
+        lines = "".join(session.term.lines)
+        assert "Wrong-room answer" not in lines and "Private partition words" not in lines
+        assert "The Project's ordinary answer" in lines and "An explicit second appearance" in lines
+        assert len(session.gateway.reads) == 2 and all(q["chat_id"] == str(PROJECT.chat_id) for q in session.gateway.reads)
+
+    asyncio.run(walk())

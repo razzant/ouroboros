@@ -291,6 +291,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/cli_local_http.py" = "D18"  # the peer CLI's verified loopback client of its own main server
 "ouroboros/cli_peer.py" = "D18"
 "ouroboros/cli_questions.py" = "D18"  # the terminal's question cards, local drafts and decision receipts
+"ouroboros/cli_receipts.py" = "D18"  # terminal send confirmation and addressed routing feedback
 "ouroboros/cli_rooms.py" = "D18"
 "ouroboros/cli_work_controls.py" = "D18"  # the terminal's work offers, confirmations and receipts
 "ouroboros/client_surface.py" = "D11"
