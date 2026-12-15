@@ -1,0 +1,142 @@
+# One-off check of the accounts status change on a throwaway branch. Not a permanent CI job.
+name: Accounts status check
+
+on:
+  push:
+    branches: [qa/antigravity-status-51e50fea]
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: 111fdf1cecf03fada54eb4cc7d2fabbb5b58aab2
+  SUBJECT_TREE: 1526b613fcc97005c075ffefe2879689fe9b223f
+  PROPOSAL_TREE: 51e50fea918ba7f235ff5595454cc40f83ae58dd
+  PROPOSAL_SHA: 0583c6e61d12cbf33067a23477dc6964d86f7fc8
+  WORKFLOW_PATH: .github/workflows/accounts-check.yml
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the single-parent check commit and detach its parent
+        id: subject
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/qa/antigravity-status-51e50fea ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          read -r -a commit <<< "$(git rev-list --parents -n 1 HEAD)"
+          [[ "${#commit[@]}" -eq 2 ]] || { echo "::error::HEAD must have exactly one parent"; exit 1; }
+          parent="${commit[1]}"
+          [[ "$(git diff --name-status --no-renames "$parent" HEAD)" == "$(printf 'A\t%s\n' "$WORKFLOW_PATH" accounts-evidence/{after-phone,after,before-phone,before,wizard}.png)" ]]
+          sha256sum --check <<'CHECKSUMS'
+          738886f7e017b59260dee5ce657dd98cdd50f01196a8b845374ffbd0e538a028  accounts-evidence/after-phone.png
+          c72d4a7e18a604678b7963dc413e7d6e8b750711207c52b136be761906facd16  accounts-evidence/after.png
+          e5ada3746948165554ce5d15280e538f77ef0871ee32bd3584552e6256c84eab  accounts-evidence/before-phone.png
+          f692b57fc0482ee92b1ae8ada9593c96ad94a584d36875865beb1d2fbfbca39d  accounts-evidence/before.png
+          04611435b9a99b5b9c6d7373742e5a7c107fb027021c1cb7d501c93a193ac39a  accounts-evidence/wizard.png
+          CHECKSUMS
+          [[ "$(git show -s --format=%P "$parent")" == "$BASE_SHA $PROPOSAL_SHA" ]]
+          [[ "$(git rev-parse "$parent^{tree}")" == "$SUBJECT_TREE" ]] \
+            || { echo "::error::parent tree differs from SUBJECT_TREE"; exit 1; }
+          [[ "$(git rev-parse "$parent^2^{tree}")" == "$PROPOSAL_TREE" ]]
+          echo "commit=$parent" >> "$GITHUB_OUTPUT"
+          git checkout --detach "$parent"
+          [[ "$(git rev-parse HEAD)" == "$parent" && "$(git rev-parse 'HEAD^{tree}')" == "$SUBJECT_TREE" ]]
+          git diff --exit-code HEAD --
+          echo "Checking $parent (tree $SUBJECT_TREE) over $BASE_SHA"
+
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          interpreter: shipped
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        id: setup_node
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        with:
+          node-version: '22'
+
+      - name: Ruff F on the changed Python files
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          names=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- '*.py')
+          mapfile -t files <<< "$names"
+          [[ "${#files[@]}" -eq 11 ]] || { echo "::error::expected eleven Python files"; exit 1; }
+          printf '%s\n' "${files[@]}"
+          python -m ruff check --select F "${files[@]}"
+
+      - name: Web no-undef lint
+        if: ${{ !cancelled() && steps.setup_node.outcome == 'success' }}
+        run: cd web && npm ci --ignore-scripts --no-audit --no-fund && npm run lint:undef
+
+      - name: Size ratchet against BASE_SHA, strict
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: ${{ env.BASE_SHA }}
+          OURO_BOOK_GROWTH_MODE: block
+        # Measure one explicit base/tip pair. A generic branch push would skip the comparison.
+        run: env -u GITHUB_EVENT_NAME -u GITHUB_REF python -m pytest -o addopts="" -m size_ratchet tests/ -vv -rs --tb=short --timeout=300
+
+      - name: Documentation and structure tests
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          python -m pytest -o addopts="" -vv -rs --tb=short --timeout=300 \
+            tests/test_docs_sync.py \
+            tests/test_reference_book_balance.py \
+            tests/test_domain_manifest.py \
+            tests/test_domain_report.py \
+            tests/test_architecture_facts.py \
+            tests/test_generated_inventories.py \
+            tests/test_client_contract_bindings.py \
+            tests/test_client_contract_doc.py \
+            tests/test_gateway_client_contract.py
+
+      - name: Affected Python tests
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        run: |
+          python -m pytest -o addopts="" -vv -rs --tb=short --timeout=300 \
+            tests/test_claudexor_quota_passive.py \
+            tests/test_claudexor_status_freshness.py \
+            tests/test_subscription_census.py \
+            tests/test_claudexor_owned_daemon.py \
+            tests/test_remote_engines.py
+
+      - name: Web unit tests, changed files and neighbours
+        if: ${{ !cancelled() && steps.setup_node.outcome == 'success' }}
+        working-directory: web
+        run: |
+          node --test --test-concurrency=1 --test-reporter=tap \
+            tests/account_resources.test.js \
+            tests/accounts_model_retirement.test.js \
+            tests/claudexor_status_store.test.js \
+            tests/dashboard_settings.test.js \
+            tests/harness_accounts.test.js \
+            tests/harness_login_cards.test.js \
+            tests/onboarding_agents_step.test.js \
+            tests/remote_engines_ui.test.js \
+            tests/settings_accounts.test.js \
+            tests/settings_home.test.js \
+            tests/costs_limits.test.js \
+            tests/engine_status_facts.test.js \
+            tests/harness_accounts_activation.test.js \
+            tests/harness_login_card_close.test.js \
+            tests/harness_setup_login_capabilities.test.js \
+            tests/harness_signin_links.test.js \
+            tests/onboarding_wizard_render.test.js \
+            tests/settings_account_refresh.test.js \
+            tests/status_facet_freshness.test.js
+
+      - name: Confirm the tracked tree is unchanged
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == '${{ steps.subject.outputs.commit }}' ]]
+          [[ "$(git rev-parse 'HEAD^{tree}')" == "$SUBJECT_TREE" ]]
+          git diff --exit-code HEAD --
+          git diff --cached --exit-code HEAD --
