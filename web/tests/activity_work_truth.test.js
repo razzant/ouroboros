@@ -196,7 +196,7 @@ test('Activity translates reported queue clocks and suppresses time without a us
     t.after(() => { try { activity?.destroy(); } finally { setDictionary(applyPayload, previous); } });
     setDictionary(applyPayload, { language: 'ru', entries: {
         'Elapsed {time}': { text: '{time} elapsed translated' },
-        'Execution time {time}': { text: '{time} execution translated' },
+        'Execution budget time {time}': { text: '{time} execution translated' },
         '{n} min': { text: '{n} minutes translated' },
     } });
     const { mount, routes, ws } = setup(t);

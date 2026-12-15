@@ -78,9 +78,9 @@ try {
     rows = json.loads(rendered.stdout)
     assert set(rows) == set(members)
     # The same real queue read times 10 minutes since the origin and 32 against the execution budget.
-    assert "Elapsed 10 min · Execution time 32 min" in rows["warm-sleeper"]["text"]
+    assert "Elapsed 10 min · Execution budget time 32 min" in rows["warm-sleeper"]["text"]
     for task in ("warm-author", "child-new", "direct-turn"):
-        assert "Elapsed" not in rows[task]["text"] and "Execution time" not in rows[task]["text"]
+        assert "Elapsed" not in rows[task]["text"] and "Execution budget time" not in rows[task]["text"]
     for task, word in {"direct-turn": "Thinking", "root-1": "Working", "child-run": "Working",
                        "child-new": "Queued", "warm-author": "Paused",
                        "warm-sleeper": "Waiting · Sleeping until it is woken"}.items():
@@ -156,7 +156,7 @@ def test_a_census_behind_a_retry_lends_the_running_attempt_none_of_its_words(tmp
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
     assert "Working" not in retried and re.search(r"Activity unconfirmed · Elapsed \d+s", retried), retried
     assert "Working" in steady and re.search(r"Working · Elapsed \d+ min", steady), steady
-    assert "Execution time" not in steady, steady  # The two clocks agree at display precision.
+    assert "Execution budget time" not in steady, steady  # The two clocks agree at display precision.
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
 
@@ -169,7 +169,7 @@ def test_a_queue_behind_a_retry_lends_the_census_words_no_time(tmp_path, monkeyp
     assert (census["retried"], census["steady"], queued["retried"], queued["steady"]) == (2, 1, 1, 1)
     rows = _rendered_queue_rows(body, queue_body)
     retried, steady = rows["retried"]["text"], rows["steady"]["text"]
-    assert "Working" in retried and "Elapsed" not in retried and "Execution time" not in retried, retried
+    assert "Working" in retried and "Elapsed" not in retried and "Execution budget time" not in retried, retried
     assert "Working" in steady and re.search(r"Working · Elapsed \d+ min", steady), steady
     assert rows["retried"]["control"] == rows["steady"]["control"]
 
@@ -211,11 +211,11 @@ def test_activity_joins_a_helpers_phase_and_time_only_for_the_same_attempt(tmp_p
     old_phase = row(old, new_queue)
     assert 'Sleeping' not in old_phase and re.search(r'Activity unconfirmed · Elapsed \d+s', old_phase), old_phase
     old_clock = row(new, old_queue)
-    assert 'Sleeping' in old_clock and 'Elapsed' not in old_clock and 'Execution time' not in old_clock, old_clock
+    assert 'Sleeping' in old_clock and 'Elapsed' not in old_clock and 'Execution budget time' not in old_clock, old_clock
     matched = row(new, new_queue)
     assert 'Sleeping' in matched and re.search(r'· Elapsed \d+s', matched), matched
     unknown_clock = row(unstamped, old_queue)
-    assert 'Sleeping' in unknown_clock and 'Elapsed' not in unknown_clock and 'Execution time' not in unknown_clock, unknown_clock
+    assert 'Sleeping' in unknown_clock and 'Elapsed' not in unknown_clock and 'Execution budget time' not in unknown_clock, unknown_clock
 
 
 def test_activity_background_lists_the_gateways_kept_services_and_stops_one_by_its_launch(tmp_path):

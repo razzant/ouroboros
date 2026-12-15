@@ -174,7 +174,7 @@ def test_activity_outcome_rows_and_their_controls_in_a_real_browser(tmp_path, mo
                     expect(row("sleep-root").locator(".chat-live-phase-secondary")).to_have_text("Waiting")
                     expect(row("sleep-root")).to_contain_text("Sleeping until it is woken")
                     clocks = row("sleep-root").locator(".activity-sub")
-                    expect(clocks).to_contain_text("Elapsed 8 h · Execution time 20 min")
+                    expect(clocks).to_contain_text("Elapsed 8 h · Execution budget time 20 min")
                     assert clocks.evaluate("el => el.scrollWidth <= el.clientWidth")
                     # Its own row has no result yet: the child keeps its occupancy word.
                     expect(row("child-1").locator("[data-activity-phase]")).to_have_count(0)

@@ -589,7 +589,7 @@ export function initActivity({ mount, ws, openDashboardTab = null } = {}) {
             // The held cause is what the owner reads before Resume: it wraps, never ellipsized.
             const html = `<div class="ui-row activity-row${shown?.activity === 'waiting' ? ' activity-held' : ''}"${ownId ? ` data-row-key="${id}"` : ''}>
                 <span class="ui-row-title activity-name"${close ? ` id="${esc(nameId)}"` : ''}${named ? ' data-i18n-authored' : ''}>${label}</span>
-                <span class="ui-row-meta activity-sub">${meta}${projectWait}${elapsed ? said(` · ${fmt('Elapsed {time}', { time: elapsed })}`) : ''}${execution && execution !== elapsed ? said(` · ${fmt('Execution time {time}', { time: execution })}`) : ''}</span>
+                <span class="ui-row-meta activity-sub">${meta}${projectWait}${elapsed ? said(` · ${fmt('Elapsed {time}', { time: elapsed })}`) : ''}${execution && execution !== elapsed ? said(` · ${fmt('Execution budget time {time}', { time: execution })}`) : ''}</span>
                 <div class="ui-row-actions activity-row-actions">
                     ${close ? closeButtonHtml(ownId, close, nameId) : ''}${control}
                 </div>
