@@ -479,7 +479,8 @@ def test_a_held_proposal_is_named_with_its_reason_and_offers_nothing(finished):
     owner = _ready(root)
     [row] = owner.items(root, owner.projection(root)["plan"], "excluded", 0, 500, None)["items"]
     assert row["cause"] == "review_custody_active" and row["availability"] == "none"
-    assert row.get("manual") is None
+    [held] = pr.candidates(root, lambda _: False)  # where the choice is made: a held proposal has none to offer
+    assert held["hold"] == "review_custody_active" and held["manual"] is None
     assert owner.projection(root)["pool"]["manual"]["count"] == 0
 
 

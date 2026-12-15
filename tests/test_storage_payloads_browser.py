@@ -2,9 +2,10 @@
 
 The page, its controller and the shared confirm dialog are the production ones; the Storage endpoints answer with
 bodies shaped as ``payload_release`` and ``storage_free_view`` send them (``pool.manual.payloads``, ``payload_offer``,
-``view=manual`` rows with ``payload_release``, ``manual`` + ``accept_loss``). This proves what the screen draws and
-sends at the owner's window and a phone, in both themes. A separate case below drives the same UI against the real
-release API and result store, and holds the sizes it draws to the file's own stat.
+``view=manual`` rows with ``payload_release``, excluded and outcome rows without ``manual``, ``manual`` +
+``accept_loss``). This proves what the screen draws and sends at the owner's window and a phone, in both themes. A
+separate case below drives the same UI against the real release API and result store, and holds the sizes it draws to
+the file's own stat.
 """
 from __future__ import annotations
 
@@ -62,6 +63,16 @@ PROPOSALS = [
 ]
 
 
+def _entry(row, **changes):
+    """A row as ``view=excluded`` and ``view=outcomes`` send it (``storage_free_view.entry``): no ``manual``; ``kind``
+    alone names a proposal."""
+    return {**{key: value for key, value in row.items() if key != "manual"}, **changes}
+
+
+# The release the owner confirms below: its files moved aside, still being deleted, under the task's one title.
+OUTCOME = _entry(PROPOSALS[0], reason=None, outcome="deleting")
+
+
 class Stub:
     """One plan whose by-hand form holds three copies and three proposals, two of one task; one free request and its answer."""
 
@@ -98,7 +109,8 @@ class Stub:
         if url.path.endswith("/free/items"):
             query = {key: values[0] for key, values in parse_qs(url.query).items()}
             self.reads.append(query["view"])
-            items = {"pool": POOL, "manual": [*COPIES, *PROPOSALS], "excluded": [*COPIES, *PROPOSALS], "outcomes": []}[query["view"]]
+            items = {"pool": POOL, "manual": [*COPIES, *PROPOSALS], "excluded": [_entry(row) for row in (*COPIES, *PROPOSALS)],
+                     "outcomes": [OUTCOME] if self.phase == "done" else []}[query["view"]]
             return send({"plan": query["plan"], "view": query["view"], "version": query["plan"], "total": len(items), "counts": {},
                          "next_cursor": None, "items": items})
         if url.path.endswith("/free/preview") and request.method == "POST":
@@ -141,6 +153,15 @@ def _goes(dialog):
     dialog.locator(".confirm-dialog-details > summary").click()
     authored = [text.split("\n") for text in dialog.locator("dd[data-i18n-authored]").all_inner_texts()]
     return list(zip(dialog.locator("dt").all_inner_texts(), authored))
+
+
+def _in_view(locator, label):
+    """The element lies whole inside the window, as the frame taken next shows it, and no word of it is cut."""
+    facts = locator.evaluate("""node => {
+        const box = node.getBoundingClientRect();
+        return {top: box.top, bottom: box.bottom, window: innerHeight, cut: node.scrollWidth > node.clientWidth + 1};
+    }""")
+    assert facts["top"] >= 0 and facts["bottom"] <= facts["window"] and not facts["cut"], f"{label}: {facts}"
 
 
 def drive(page, url, stub, evidence, errors):
@@ -196,11 +217,18 @@ def drive(page, url, stub, evidence, errors):
     go = tray.locator("[data-free-payload-go]")
     dialog = page.get_by_role("dialog")
     body = dialog.locator("[data-confirm-body]")
+    # The chosen total before any dialog, in the window on a phone: every on-disk reading known, then one missing.
     first.locator("[data-free-manual-pick]").check()
     expect(picked).to_have_text("1 of 3 chosen · File size 26 GB · On disk 1.2 GB")
     expect(go).to_have_text("Release 2 files")
+    picked.scroll_into_view_if_needed()
+    _in_view(picked, "known total 390x844 light")
+    page.screenshot(path=str(evidence / "payload-picked-known.png"))
     vm.locator("[data-free-manual-pick]").check()
     expect(picked).to_have_text("2 of 3 chosen · File size 36 GB · On-disk size unknown")
+    picked.scroll_into_view_if_needed()
+    _in_view(picked, "mixed total 390x844 light")
+    page.screenshot(path=str(evidence / "payload-picked-mixed.png"))
     go.click()
     expect(body).to_contain_text("This deletes the 3 chosen files for good")
     expect(body).to_contain_text(f"File size 36 GB · On-disk size unknown. {SHARED}")
@@ -241,6 +269,20 @@ def drive(page, url, stub, evidence, errors):
     dialog.get_by_role("button", name="Release 2 files").click()
     expect(tray.locator('[data-i18n-fmt="storage.free.done.rest"]')).to_contain_text("1 is still being deleted.", timeout=10_000)
     assert stub.posts == [{"plan": "p1", "manual": ["payload:fixture-task-a+payload-p1"], "accept_loss": True}]
+
+    # Its result bears the title its task's other proposal bears too: the labelled file size of what went says which.
+    tray.locator('[data-free-disclosure="each"] > summary').click()
+    result = tray.locator("[data-outcome]")
+    expect(result).to_have_count(1, timeout=10_000)
+    expect(result.locator(".storage-free-label")).to_have_text(LONG)
+    expect(result.locator('[data-i18n-fmt="storage.free.payload.result"]')).to_have_text("Size of moved files: 26 GB")
+    expect(result.locator(".storage-free-why")).to_have_text("Stored files of finished work · Moved aside; still being deleted.")
+    _no_overflow(page, "result 1232x880 light")
+    _show(page, 390, 844, "dark")
+    _no_overflow(page, "result 390x844 dark")
+    result.scroll_into_view_if_needed()
+    _in_view(result, "result 390x844 dark")
+    page.screenshot(path=str(evidence / "payload-outcome.png"))
     assert not errors, errors
 
 
@@ -402,6 +444,16 @@ def test_owner_releases_one_saved_file_through_storage(direct_server_with_data, 
         )
         assert settled["state"] == "done" and settled["run"]["done"] == 1 and settled["run"]["includes_payloads"] is True, settled
         assert not (store / snapshot).exists()
+        # Its result row as the real outcome sends it (no `manual`): the moved file's own size, labelled, never bare.
+        each = tray.locator('[data-free-disclosure="each"] > summary')
+        expect(each).to_be_visible(timeout=60_000)
+        each.click()
+        outcome = tray.locator("[data-outcome]")
+        expect(outcome).to_have_count(1, timeout=60_000)
+        went = page.evaluate("""async (bytes) => (await import('/static/modules/storage_format.js')).formatBytes(bytes)""",
+                             len(files[snapshot]))
+        expect(outcome.locator('[data-i18n-fmt="storage.free.payload.result"]')).to_have_text(f"Size of moved files: {went}")
+        expect(outcome.locator('[data-i18n-fmt="storage.size"]')).to_have_count(0)
         lost = page.request.get(f"{detail}/artifacts/{PurePosixPath(snapshot).name}", params={"relpath": snapshot})
         assert lost.status == 410 and lost.json()["reason_code"] == "artifact_released"
         assert_readable(files.keys() - {snapshot})

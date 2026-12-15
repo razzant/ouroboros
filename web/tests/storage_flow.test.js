@@ -1803,13 +1803,14 @@ test('Storage flow releases a proposal\'s files with the exact body it always ha
 });
 
 test('Storage flow sends exactly the proposal chosen after a cancelled dialog, though another of the same task bears its title', async (t) => {
-    const same = (offer, consequence) => {  // two proposals of one finished task: one title, each its own files and words
+    const same = (offer, file, consequence) => {  // two proposals of one finished task: its id, store and title, each its own files and words
         const entry = proposalEntry(`t1+${offer}`);
-        return { ...entry, name: 'Compare sample catalogs', manual: { ...entry.manual, consequence } };
+        return { ...entry, task_id: 't1', path: '/data/task_results/artifacts/t1', name: 'Compare sample catalogs', bytes: file.bytes,
+            manual: { ...entry.manual, consequence, files: [{ ...entry.manual.files[0], ...file }] } };
     };
-    const items = [same('payload-p1', 'The sample snapshot cannot be measured again on the same bytes.'),
-        same('payload-p2', 'The VM disk of the smoke run cannot be booted again.')];
-    const facts = { revision: 1, version: 'p1.1', pool: poolFacts(2, { manual: { count: 2, bytes: 14.8e9, bytes_complete: true, payloads: 2 },
+    const items = [same('payload-p1', { path: 'evidence/catalog.sqlite', bytes: 7.4e9 }, 'The sample snapshot cannot be measured again on the same bytes.'),
+        same('payload-p2', { path: 'vm/disk.img', bytes: 2.8e9, role: 'the smoke VM disk' }, 'The VM disk of the smoke run cannot be booted again.')];
+    const facts = { revision: 1, version: 'p1.1', pool: poolFacts(2, { manual: { count: 2, bytes: 10.2e9, bytes_complete: true, payloads: 2 },
         excluded: [{ reason: 'payload_offer', count: 2, manual_count: 2 }] }) };
     const { mount, routes, calls, document } = await openVersioned(t, items, facts, 'data-free-payload-open');
     let body = null;
@@ -1830,6 +1831,8 @@ test('Storage flow sends exactly the proposal chosen after a cancelled dialog, t
     assert.match(dialog().querySelector('[data-confirm-body]').textContent, /^This deletes the 2 chosen files for good/);
     assert.doesNotMatch(dialog().textContent, /\btasks?\b/, 'two proposals of one task are not two tasks');
     assert.deepEqual(said(), items.map((item) => [true, 'Compare sample catalogs', item.manual.consequence]), 'title and consequence as written');
+    assert.ok(['[data-confirm-body]', 'dt', '[data-confirm-ok]'].every((selector) => dialog().querySelectorAll(selector)
+        .every((node) => node.hasAttribute('data-i18n-fmt'))), 'Storage opens it composed: the overlay never takes its sizes for keys');
     await confirmDialog(document, 'cancel');
     await click;
     await settle();
@@ -1837,6 +1840,7 @@ test('Storage flow sends exactly the proposal chosen after a cancelled dialog, t
     await pick(mount, 0, false);
     click = await release();
     assert.deepEqual(said(), [[true, 'Compare sample catalogs', items[1].manual.consequence]]);
+    assert.deepEqual(dialog().querySelectorAll('dt').map((label) => label.textContent), ['1 file · File size 2.8 GB · On-disk size unknown'], 'its own file');
     await confirmDialog(document, 'ok');
     await click;
     await settle();

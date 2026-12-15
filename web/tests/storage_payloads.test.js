@@ -37,6 +37,8 @@ const ui = (items, rest = {}) => ({ pool: EMPTY_LIST(), chosen: new Set(), check
 // What each element marked KEY says, so a size is read where it is drawn rather than anywhere in the tray.
 const said = (html, key) => [...html.matchAll(new RegExp(`data-i18n-fmt="${key.replaceAll('.', '\\.')}"[^>]*>([^<]*)<`, 'g'))].map((match) => match[1]);
 const SHARED = 'Space shared with other files stays in use, so less may be freed.';
+// A row as `view=excluded` and `view=outcomes` send it (`storage_free_view.entry`): no `manual`, only `kind` names a proposal.
+const entryOf = ({ manual: _notSent, ...row }, rest = {}) => ({ ...row, ...rest });
 
 test('a proposal is its own row in the decisions, apart from copies, and opens its own screen', () => {
     const door = trayHtml(free({ count: 2, bytes: 8.4 * GB, bytes_complete: true, retained: 0, payloads: 1 }), { ...ui([]), manualOpen: false });
@@ -45,7 +47,7 @@ test('a proposal is its own row in the decisions, apart from copies, and opens i
 });
 
 test('Cleanup keeps proposal sizes inside their own screen before and after counting', () => {
-    const offered = proposal('t1');
+    const offered = entryOf(proposal('t1'));  // its sizes here would be logical bytes under "Sizes are what the files take on disk"
     for (const revision of [0, 1]) {
         for (const mixed of [false, true]) {
             const ready = free({ count: mixed ? 2 : 1, bytes: (mixed && revision ? 8.4 : 7.4) * GB,
@@ -83,15 +85,76 @@ test('release progress and outcomes do not present logical bytes as a counted si
     const ready = free({ count: 1, bytes: 7.4 * GB, bytes_complete: true, retained: 0, payloads: 1 });
     const run = { groups: [], selected: 1, done: 1, removed: 1, removed_bytes: 7.4 * GB,
         bytes_complete: true, outcomes_ready: true };
-    const outcome = proposal('t1', { outcome: 'removed', cause: 'release_partial' });
+    const outcome = entryOf(proposal('t1'), { reason: null, outcome: 'removed', cause: 'release_partial' });
     const shown = ui([], { outcomes: { ...EMPTY_LIST(), items: [outcome], total: 1 } });
     const running = trayHtml({ ...ready, state: 'running', run }, shown);
     assert.match(running, /Removing · 1 of 1[^]*data-free-stop[^>]*>Stop</);
     const done = trayHtml({ ...ready, state: 'done', run }, shown);
     assert.match(done, /Some files were left in place\.[^]*data-free-done[^>]*>Done</);
-    assert.doesNotMatch(running + done, /7\.4 GB|counted size/);
+    assert.doesNotMatch(running + done, /counted size/);
+    assert.doesNotMatch(running, /7\.4 GB/);
+    assert.deepEqual(said(done, 'storage.free.payload.result'), ['Size of moved files: 7.4 GB'], 'the moved files\' own, labelled');
+    assert.equal(done.match(/7\.4 GB/g).length, 1, 'nowhere else, bare or as a total');
     const ordinary = { ...run, groups: ['work_folders'], removed_bytes: 2 * GB };
     assert.match(trayHtml({ ...ready, state: 'done', run: ordinary }, ui([])), /Their counted size was 2\.0 GB/);
+});
+
+// After a Stop or a withdrawn proposal one task's proposals can end differently under its one title: each result row says
+// its file size, labelled, from the row the server sends (no `manual`): where files went, theirs (`_settled`: the moved
+// files' bytes, a partial release's too), where none went, the whole proposal's; a release still being handed over or a
+// record not read may hold either, so it says none. A copy's row keeps its bare counted size.
+test('each proposal of one task says its own labelled file size on the result', () => {
+    const name = 'Compare sample catalogs';
+    const row = (offer, outcome, bytes, rest = {}) => entryOf(proposal('t1', { id: `payload:t1+${offer}`, name, bytes }),
+        { reason: null, outcome, ...rest });
+    const table = [  // the row, the size it says ('' none), its words; in the server's order (`OUTCOME_ORDER`)
+        [row('p6', 'failed', 3.3 * GB, { cause: 'other' }), 'File size 3.3 GB', 'Could not be deleted.'],
+        [row('p5', 'stuck', 4.4 * GB), 'Size of moved files: 4.4 GB', 'Not deleted yet; the app retries'],
+        [row('p2', 'kept', 2.8 * GB, { reason: 'changed', cause: 'changed' }), 'File size 2.8 GB', 'Kept: '],
+        [row('p7', 'kept', 5.5 * GB, { reason: 'busy', cause: 'release_pending' }), '', 'Kept: released files are handed to deletion'],
+        [row('p8', 'kept', 6.6 * GB, { reason: 'unreadable_record', cause: 'record_unreadable' }), '', 'Kept: the record could not be read.'],
+        [row('p3', 'not_started', 2.8 * GB), 'File size 2.8 GB', 'Not started: left as it was.'],
+        [row('p4', 'deleting', 1.2 * GB, { cause: 'release_partial' }), 'Size of moved files: 1.2 GB', 'Moved aside; still being deleted. Some files were left in place.'],
+        [row('p1', 'removed', 26.4 * GB), 'Size of moved files: 26 GB', 'Removed.'],
+    ];
+    const items = [...table.map(([item]) => item), entryOf(copy('c1'), { reason: null, outcome: 'removed' })];
+    assert.ok(items.every((item) => !('manual' in item)));
+    const run = { groups: [], selected: items.length, done: items.length, removed: 2, removed_bytes: 27.4 * GB, deleting: 1, deleting_bytes: 1.2 * GB,
+        stuck: 1, failed: 1, not_started: 1, kept: [], bytes_complete: true, outcomes_ready: true, includes_payloads: true };
+    const done = trayHtml({ ...free({ count: 9, bytes: 52 * GB, bytes_complete: true, retained: 0, payloads: 8 }), state: 'done', run },
+        ui([], { outcomes: { ...EMPTY_LIST(), items, total: items.length, complete: true } }));
+    const rows = done.match(/<li class="storage-free-group" data-outcome="[^"]*">[^]*?<\/li>/g);
+    assert.equal(rows.length, items.length);
+    table.forEach(([item, size, words], index) => {
+        const drawn = rows[index];
+        assert.match(drawn, new RegExp(`data-outcome="${item.outcome}"[^]*data-i18n-authored>${name}<`), item.id);
+        assert.deepEqual(said(drawn, 'storage.free.payload.result'), size ? [size] : [], item.id);
+        assert.doesNotMatch(drawn, /data-i18n-fmt="storage\.size"/, `${item.id}: never a bare size`);
+        assert.ok(said(drawn, 'storage.free.item')[0].startsWith(`Stored files of finished work · ${words}`), item.id);
+    });
+    assert.deepEqual(said(rows.at(-1), 'storage.size'), ['1.0 GB'], 'a copy keeps its counted size');
+    assert.doesNotMatch(done, /Their counted size|freed/, 'no removal total, no space promised');
+});
+
+// Beside a proposal `free.pool.manual.bytes` mixes logical bytes into the copies' counted ones: the copies' row says no
+// size rather than a false "size unknown" or "not counted"; the copies' own screen sizes each. Alone, they keep theirs.
+test('beside proposals neither by-hand row says a size; copies alone keep their counted size', () => {
+    const rows = (manual, revision) => {
+        const html = trayHtml({ ...free(manual), revision }, { ...ui([]), manualOpen: false });
+        const doors = html.match(/<li class="storage-decision-row">[^]*?<\/li>/g) || [];
+        return ['data-free-manual-open', 'data-free-payload-open'].map((door) => doors.find((row) => row.includes(door)) || '');
+    };
+    for (const revision of [0, 1]) {
+        const [copies, proposals] = rows({ count: 2, bytes: 8.4 * GB, bytes_complete: revision > 0, retained: 0, payloads: 1 }, revision);
+        assert.match(copies, /1 finished copy not verified saved/);
+        assert.match(proposals, /1 proposal to release heavy files of finished work/);
+        for (const drawn of [copies, proposals]) {
+            assert.doesNotMatch(drawn, /storage-decision-size|size unknown|not counted|GB/, `revision ${revision}`);
+        }
+    }
+    const [copies, proposals] = rows({ count: 1, bytes: 1 * GB, bytes_complete: true, retained: 0, payloads: 0 }, 1);
+    assert.match(copies, /storage-decision-size"[^>]*>1\.0 GB</);
+    assert.equal(proposals, '');
 });
 
 test('a run by hand says whether it released a proposal: copies alone keep their counted size beside an offer', () => {
@@ -161,6 +224,7 @@ test('the confirm dialog names exactly what goes and what stays', () => {
         value: `${items[0].name}\n${items[0].manual.consequence}`, authored: true }] });
     assert.equal(copyText.confirmLabel, 'Release 1 file');
     assert.ok(copyText.danger);
+    assert.equal(copyText.composed, true, 'its words are said with their counts and sizes: the overlay never takes them for keys');
 });
 
 test('two proposals of one finished task are two choices under its one title; the dialog counts the files chosen', () => {

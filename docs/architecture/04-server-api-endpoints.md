@@ -228,7 +228,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/storage/free/preview` | 202 start/join; list only |
 | POST | `/api/storage/free/measure` | `StorageFreeMeasureRequest`: size this plan |
 | POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`, `groups` or `manual` ids (`accept_loss: true`, `version`); 202 `started`/`reason` |
-| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page. Manual payload files include allocation from the preview's verification stat ([Client contract §15](../CLIENT_CONTRACT.md#15-updates-and-core-control)). |
+| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
 | POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: stop listing/count/run; no undo |

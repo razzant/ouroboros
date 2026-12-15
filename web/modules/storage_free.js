@@ -10,7 +10,7 @@
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, formatBytes, isSize, number, plural, whenLabel } from './storage_format.js';
-import { filesWord, mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf } from './storage_payloads.js';
+import { filesWord, mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadHtml, payloadKnown, payloadOf, payloadOutcomeSize } from './storage_payloads.js';
 
 export { payloadConfirmCopy, payloadFacts, payloadOf };
 
@@ -401,7 +401,7 @@ function outcomeRow(item, notYet = false) {
         : `${item.outcome === 'removed' ? fmt('Released.') : OUTCOMES[item.outcome]()} ${fmt('Some files were left in place.')}`;
     return `<li class="storage-free-group" data-outcome="${attr(item.outcome || '')}">
         <span class="storage-free-label" data-i18n-authored>${text(item.name)}</span>
-        ${item.kind === 'payload' ? '' : sizeCell(item, notYet)}
+        ${item.kind === 'payload' ? payloadOutcomeSize(item) : sizeCell(item, notYet)}
         <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${said}`)}</p>
     </li>`;
 }
@@ -491,12 +491,12 @@ function excludedHtml(free, ui) {
         const size = entry && `<span class="storage-decision-size${!isSize(entry.bytes) || entry.bytes_complete === false ? ' is-qualified' : ''}" data-i18n-fmt="storage.size">${text(sizeWords(entry, uncounted(free)))}</span>`;
         return `<li class="storage-decision-row"><span class="storage-decision-label" data-i18n-fmt="storage.free.decision">${text(label)}<span class="storage-meta">${text(note)}</span></span>${size || ''}${action}</li>`;
     };
-    const proposals = manual ? Math.min(manual.payloads > 0 ? manual.payloads : 0, manual.count) : 0;  // their own row
+    const proposals = manual ? Math.min(manual.payloads > 0 ? manual.payloads : 0, manual.count) : 0;  // their own row; beside them `manual.bytes` mixes logical bytes in, so neither row says a size
     const byHand = manual ? manual.count - proposals : 0;
     const scratch = manual ? Math.min(manual.retained > 0 ? manual.retained : 0, byHand) : 0;
     const said = BY_HAND[holdsOf(byHand - scratch, scratch)];
     const label = byHand ? [byHand > scratch ? copiesLine(byHand - scratch) : '', scratch ? scratchLine(scratch) : ''].filter(Boolean).join(' · ') : '';
-    const copies = (byHand ? decisionRow(label, proposals ? {} : manual, button(said.choose, 'data-free-manual-open', 'btn-default', '', inert(heldFlow(ui))), fmt(said.note)) : '')
+    const copies = (byHand ? decisionRow(label, proposals ? null : manual, button(said.choose, 'data-free-manual-open', 'btn-default', '', inert(heldFlow(ui))), fmt(said.note)) : '')
         + (proposals ? decisionRow(plural(proposals, '{n} proposal to release heavy files of finished work', '{count} proposals to release heavy files of finished work'),
             null, button('Choose files…', 'data-free-payload-open', 'btn-default', '', inert(heldFlow(ui))), fmt('Only if you choose; exactly the listed files go.')) : '');
     const groupsEntry = saved.length && { bytes: freeSum(free, new Set(saved.map((g) => g.id))), bytes_complete: sumComplete(free, new Set(saved.map((g) => g.id))) };

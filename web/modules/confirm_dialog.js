@@ -13,8 +13,9 @@ let questionsAsked = 0;
  * callers cannot inject markup into the shared dialog.
  * @param {{summary?: string, open?: boolean, rows?: Array<{label?: string, value?: string, authored?: boolean}>}|null} details
  *   `authored`: the value is someone's own words (a place's name), which the page's translator leaves as written.
+ * @param {boolean} composed every label is already said (`openConfirmDialog`'s `composed`).
  */
-export function renderConfirmDialogDetails(details) {
+export function renderConfirmDialogDetails(details, composed = false) {
     if (!details || typeof details !== 'object') return '';
     const rows = Array.isArray(details.rows)
         ? details.rows.filter((row) => row && typeof row === 'object')
@@ -22,7 +23,7 @@ export function renderConfirmDialogDetails(details) {
     if (!rows.length) return '';
     const renderedRows = rows.map((row) => `
         <div class="confirm-dialog-detail-row">
-            <dt>${escapeHtml(String(row.label ?? 'Detail'))}</dt>
+            <dt${composed ? ' data-i18n-fmt="confirm.detail"' : ''}>${escapeHtml(String(row.label ?? 'Detail'))}</dt>
             <dd${row.authored ? ' data-i18n-authored' : ''}>${escapeHtml(String(row.value ?? ''))}</dd>
         </div>`).join('');
     return `<details class="confirm-dialog-details ui-disclosure"${details.open === true ? ' open' : ''}>
@@ -39,6 +40,10 @@ export function openConfirmDialog({
     // template, and the values (a name someone gave) stand in it as written. `titleParams` does the same for the title.
     bodyParams = null,
     titleParams = null,
+    // `composed`: the words it opens with in the body, the details' labels and the confirming button are already said,
+    // put together from several `fmt` templates with counts and sizes in them, so the overlay leaves them as given and
+    // never asks the translation memory for them. The title, the summary, an authored value and Cancel keep their rule.
+    composed = false,
     details = null,
     // Caller-rendered rich content above the body: `mount(container, dialog)` fills the
     // container (the caller's own sanitizing renderer) and may return a disposer,
@@ -84,15 +89,15 @@ export function openConfirmDialog({
                 </div>
                 <div class="ui-modal-body">
                     ${content?.mount ? `<div class="confirm-dialog-content-frame"><section class="confirm-dialog-content" data-confirm-content tabindex="0" aria-label="${escapeHtml(String(content.label || 'Details'))}"></section></div>` : ''}
-                    <p id="confirm-dialog-body" data-confirm-body>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
-                    ${renderConfirmDialogDetails(details)}
+                    <p id="confirm-dialog-body" data-confirm-body${composed ? ' data-i18n-fmt="confirm.body"' : ''}>${bodyParams ? '' : escapeHtml(body || 'Continue?')}</p>
+                    ${renderConfirmDialogDetails(details, composed)}
                     ${!input ? '' : Array.isArray(choices)
                         ? `<select class="ui-control files-modal-input confirm-dialog-input" data-confirm-input aria-labelledby="confirm-dialog-title">${choices.map((choice) => `<option value="${escapeHtml(String(choice?.value ?? ''))}">${escapeHtml(String(choice?.label ?? choice?.value ?? ''))}</option>`).join('')}</select>`
                         : `<input class="ui-control files-modal-input confirm-dialog-input" data-confirm-input type="text" aria-labelledby="confirm-dialog-title" value="${escapeHtml(initialValue)}">`}
                 </div>
                 <div class="ui-modal-actions">
                     ${alert ? '' : `<button type="button" class="btn btn-default" data-confirm-cancel>${escapeHtml(cancelLabel)}</button>`}
-                    <button type="button" class="btn${danger ? ' btn-danger' : ''}"${danger ? '' : ' data-primary'} data-confirm-ok>${escapeHtml(confirmLabel)}</button>
+                    <button type="button" class="btn${danger ? ' btn-danger' : ''}"${danger ? '' : ' data-primary'} data-confirm-ok${composed ? ' data-i18n-fmt="confirm.ok"' : ''}>${escapeHtml(confirmLabel)}</button>
                 </div>
             </div>
         `;

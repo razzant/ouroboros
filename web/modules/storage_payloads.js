@@ -3,7 +3,7 @@
 // several, each under the task's title: its own words on what can no longer be checked again, every file that goes
 // with its role, loss and both sizes, and every ref that stays (report, method, result). The shared confirm dialog is
 // the one acknowledgement; only the exact ids chosen here are sent, with `accept_loss`. Pure rendering over
-// `view=manual` rows the controller (storage.js) read.
+// `view=manual` rows the controller (storage.js) read, and the labelled size of a proposal's result row.
 
 import { fmt } from './i18n.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
@@ -146,5 +146,21 @@ export function payloadConfirmCopy(list, picked) {
         },
         confirmLabel: plural(facts.files, 'Release {n} file', 'Release {count} files'),
         danger: true,
+        composed: true,  // the body, labels and button are already said, counts and sizes in them: not the overlay's keys
     };
+}
+
+// A result names a proposal by its task's title, which another proposal of that task bears too: its labelled file size
+// tells them apart. An outcome row has no `manual` (`kind` names it). Where files went, its `bytes` are theirs, a partial
+// release's too (`ouroboros.storage_free._settled`); where none went, the proposal's own. A release still being handed
+// over or a record not read may hold either, so that row says none. No size here is space freed.
+const WENT = new Set(['removed', 'deleting', 'stuck']);
+const STAYED = new Set(['kept', 'failed', 'not_started']);
+const UNSETTLED = new Set(['release_pending', 'record_unreadable']);
+
+/** A proposal's result row's size, labelled; `''` where the row cannot say which size its bytes are. */
+export function payloadOutcomeSize(item) {
+    if (!isSize(item?.bytes) || UNSETTLED.has(item.cause) || !(WENT.has(item.outcome) || STAYED.has(item.outcome))) return '';
+    const words = fmt(WENT.has(item.outcome) ? 'Size of moved files: {size}' : 'File size {size}', { size: formatBytes(item.bytes) });
+    return `<span class="storage-free-size is-qualified" data-i18n-fmt="storage.free.payload.result">${text(words)}</span>`;
 }
