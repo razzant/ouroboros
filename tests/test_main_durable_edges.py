@@ -226,7 +226,9 @@ def test_legacy_answer_absence_is_not_replay_authority(runtime, monkeypatch):
 @pytest.mark.parametrize('bound', [False, True])
 def test_child_wait_projects_real_owner_and_control_without_expanding_census(gateway, bound):
     from ouroboros.gateway.task_model_wait import _decide
-    from ouroboros.model_wait import mutate_wait
+    from queue import SimpleQueue
+
+    from ouroboros.model_wait import TaskModelWait
     from ouroboros.owner_mailbox import KIND_MODEL_WAIT, drain_owner_entries
     from ouroboros.projects_registry import bind_task_to_project
     from ouroboros.task_results import write_task_result
@@ -240,19 +242,23 @@ def test_child_wait_projects_real_owner_and_control_without_expanding_census(gat
     write_task_result(gateway.root, 'child', 'running', parent_task_id='root', root_task_id='root')
     for task in [root, child]:
         gateway.running[task['id']] = {'task': task, 'attempt': 3}
-    wait = {'wait_id': 'login', 'revision': 3, 'task_attempt': 3, 'state': 'waiting', 'reason': 'auth',
-            'model': 'claudexor::codex=test-model', 'source': 'codex', 'credential_harness': 'codex',
-            'credential_profile_id': 'test-profile', 'auto_continue': True, 'requires_owner_action': True,
-            'worker_slot_held': True}
-    # Sign-in and timed recovery have different controls. The second wait has no
-    # proven alternative account, so its watched route still needs the owner.
-    quota = {**wait, 'wait_id': 'quota', 'revision': 4, 'reason': 'quota', 'credential_profile_id': ''}
-    mutate_wait(gateway.root, 'child', 'login', lambda _: wait)
-    mutate_wait(gateway.root, 'child', 'quota', lambda _: quota)
+    events = SimpleQueue()
+    owner = TaskModelWait(task=child, drive_root=gateway.root, event_queue=events, worker_slot_held=True)
+    owner.revision = 2
+    common = {'task_attempt': 3, 'state': 'waiting', 'model': 'claudexor::codex=test-model', 'source': 'codex',
+              'credential_harness': 'codex', 'credential_profile_id': 'test-profile', 'auto_continue': True,
+              'worker_slot_held': True}
+    owner._publish({**common, 'role': 'main', 'wait_id': 'login', 'reason': 'auth'})
+    # With no reset evidence, selecting the refused account again does not prove it recovered.
+    owner._publish({**common, 'role': 'light', 'wait_id': 'quota', 'reason': 'quota', '_unproven_account': 'test-profile'})
+    waits = owner.read_rows()
+    wait, quota = waits['login'], waits['quota']
+    assert (wait['revision'], quota['revision']) == (3, 4)
+    assert wait['requires_owner_action'] and quota['requires_owner_action'] and '_unproven_account' not in quota
     ctx = SimpleNamespace(DRIVE_ROOT=gateway.root, RUNNING=gateway.running, append_jsonl=append_jsonl,
                           bridge=SimpleNamespace(push_log=lambda *_a, **_kw: None))
-    handle_task_model_wait({'type': 'task_model_wait', 'task_id': 'child', **wait}, ctx)
-    handle_task_model_wait({'type': 'task_model_wait', 'task_id': 'child', **quota}, ctx)
+    handle_task_model_wait(events.get_nowait(), ctx)
+    handle_task_model_wait(events.get_nowait(), ctx)
     payload = _state(gateway)
     assert {row['activity_id'] for row in payload['active_chat_activities']} == {'root'}
     [attention] = payload['main_attention']
@@ -265,7 +271,7 @@ def test_child_wait_projects_real_owner_and_control_without_expanding_census(gat
     [entry] = drain_owner_entries(gateway.root, 'child', kinds={KIND_MODEL_WAIT})
     control = json.loads(entry['text'])
     assert (control['wait_id'], control['task_attempt'], control['request_id']) == ('quota', 3, 'child-auto-off')
-    assert control['auto_continue'] is False
+    assert (control['action'], control['revision']) == ('auto_continue', 4) and control['auto_continue'] is False
     assert not drain_owner_entries(gateway.root, 'root', kinds={KIND_MODEL_WAIT})
 
 

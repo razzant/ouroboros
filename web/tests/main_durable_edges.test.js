@@ -93,7 +93,7 @@ test('Main child wait uses child revision for auto-off and the existing sign-in 
         ? JSON.parse(readFileSync(process.env.MAIN_REVIEW_HISTORY_PAYLOAD, 'utf8')).main_attention?.[0] : null;
     const wait = projected ? projected.model_waits.login : { wait_id: 'login', revision: 3, task_attempt: 3, role: 'main', reason: 'auth', state: 'waiting',
         model: 'claudexor::codex=test-model', auto_continue: true, credential_harness: 'codex', credential_profile_id: 'fixture' };
-    const quota = projected ? projected.model_waits.quota : { ...wait, wait_id: 'quota', revision: 4, reason: 'quota', credential_profile_id: '' };
+    const quota = projected ? projected.model_waits.quota : { ...wait, wait_id: 'quota', revision: 4, role: 'light', reason: 'quota' };
     const env = installDom(async (url, init) => { calls.push({ url, body: JSON.parse(init.body) });
         return { ok: true, json: async () => ({ ok: true, wait: quota }) }; });
     // The child's wait is one owner-action System message in Main's feed.
