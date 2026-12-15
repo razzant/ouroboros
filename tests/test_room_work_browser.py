@@ -709,7 +709,7 @@ def native_main(room_ui, gateway, monkeypatch):  # noqa: F811
     return page, transport
 
 
-def press_pill_once(page, passage, *, offline=False):
+def press_pill_once(page, passage, *, offline=False, keyboard=False):
     """Check where focus lands after one press from history, including while the connection is down."""
     from playwright.sync_api import expect
 
@@ -717,7 +717,7 @@ def press_pill_once(page, passage, *, offline=False):
     passage.evaluate("el => el.scrollIntoView({block:'center'})")
     settle_frames(page)
     expect(pill.locator(".chat-question-nav-count")).to_have_text("3")
-    if offline:
+    if keyboard:
         pill.press("Enter")
     else:
         pill.click()
@@ -731,10 +731,11 @@ def press_pill_once(page, passage, *, offline=False):
             section = row.locator(".model-waits")
             expect(section).to_be_focused()
             expect(section).to_have_attribute("aria-label", "Model access")
-            capture(page, "native-wait-disconnected")
-            expect(section).to_have_css("outline-style", "solid")
-            expect(section).to_have_css("outline-width", "2px")
-            expect(section).to_have_css("outline-offset", "2px")
+            if keyboard:
+                capture(page, "native-wait-disconnected")
+                expect(section).to_have_css("outline-style", "solid")
+                expect(section).to_have_css("outline-width", "2px")
+                expect(section).to_have_css("outline-offset", "2px")
         else:
             expect(wait).not_to_have_attribute("inert", "")
             expect(wait).to_be_focused()
@@ -823,9 +824,10 @@ def test_native_pill_lands_on_the_row_when_a_press_settles_after_the_connection_
     # moment is what the check is for), so a waiting expectation would pass on its own a second later.
     assert door.is_disabled(), "settling restores the door's current eligibility, not an enabled mark"
     passage = page.locator('#chat-messages [data-client-message-id="Main-read-3"]')
-    lands = [press_pill_once(page, passage, offline=True)[:2] for _ in NATIVE_NAMES]
-    assert sorted(task_id for task_id, _ in lands) == sorted(NATIVE_NAMES)
-    assert {focused for _, focused in lands} == {"row"}, lands
+    for keyboard in (False, True):
+        lands = [press_pill_once(page, passage, offline=True, keyboard=keyboard)[:2] for _ in NATIVE_NAMES]
+        assert sorted(task_id for task_id, _ in lands) == sorted(NATIVE_NAMES)
+        assert {focused for _, focused in lands} == {"row"}, lands
     offline.update(on=False, hold=False)
     for route in census:
         with suppress(Exception):  # a read the page gave up on has nothing left to answer
