@@ -1,0 +1,406 @@
+name: "Verify Git byte fixtures before and after correction"
+
+'on':
+  push:
+    branches: [qual/review-checkout-eol-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'razzant/ouroboros' &&
+      github.event.created == true && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, interpreter: shipped}
+          - {os: windows-latest, interpreter: setup-python}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRODUCT_SHA: '454de73f9845fbd73060ee0fd8710f6a131d7699'
+      PRODUCT_TREE: '0e3215727d04951e0ee6313e64a22959cbcd03c3'
+      TARGET_BASE: 'fd9f9f8aef9f2ea9e4a39cf987278c3c65a91a81'
+      PYTEST_ADDOPTS: ''
+      PYTHONOPTIMIZE: '0'
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind the workflow carrier and detach at the reviewed product
+        id: bind
+        run: |
+          set -euo pipefail
+          for id in "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE"; do
+            [[ "$id" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-review-checkout-eol.yml'
+          test "$(git rev-parse --verify "$TARGET_BASE^{commit}")" = "$TARGET_BASE"
+          test "$(git show -s --format=%P "$PRODUCT_SHA")" = "$TARGET_BASE"
+          test "$TARGET_BASE" = fd9f9f8aef9f2ea9e4a39cf987278c3c65a91a81
+          test "$(git rev-parse "$TARGET_BASE^{tree}")" = a2d42d7a8e8c9e25296216ec2603bca11daf003a
+          test "$(git diff --no-renames --name-status "$TARGET_BASE" "$PRODUCT_SHA")" = \
+            $'M\ttests/test_receptive_commit_review.py\nM\ttests/test_review_subject_spec.py'
+          git checkout --detach "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          test "$(git write-tree)" = "$PRODUCT_TREE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          mkdir -p "$RUNNER_TEMP/qual-review-checkout"
+          printf 'workflow=%s product=%s tree=%s base=%s run=%s attempt=%s os=%s\n' \
+            "$GITHUB_SHA" "$PRODUCT_SHA" "$PRODUCT_TREE" "$TARGET_BASE" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" |
+            tee "$RUNNER_TEMP/qual-review-checkout/binding.txt"
+
+      - name: Put Windows test temp on the work disk
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Qualify the exact checkout with synthetic inputs
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from collections import Counter, defaultdict
+          import os
+          from pathlib import Path
+          import platform
+          import sqlite3
+          import subprocess as sp
+          import sys
+          sys.excepthook = lambda cls, _exc, _tb: print(
+              f"qualification harness failed ({cls.__name__}); see last recorded phase", file=sys.stderr)
+
+          from tests.ci_verdicts import final, write_json
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "qual-review-checkout"
+          proof = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version}
+          product, tree, base = (os.environ[k] for k in ("PRODUCT_SHA", "PRODUCT_TREE", "TARGET_BASE"))
+          event = {k: os.environ["GITHUB_" + k.upper()] for k in ("sha", "run_id", "run_attempt")}
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+
+          def record(phase, **facts):
+              proof[phase] = facts
+              write_json(out / "proof.json", proof)
+
+          def covers(selector, node):
+              bare = node.split("[", 1)[0]
+              return node == selector or bare == selector or bare.startswith(selector + "::")
+
+          passed_phases = Counter({"setup": 1, "call": 1, "teardown": 1})
+
+          def run(phase, selectors, *, skips=(), marker=None, expected_count=None, required=(), counts=None):
+              assert len(selectors) == len(set(selectors)), phase
+              directory = out / phase
+              directory.mkdir()  # No stale evidence or retries.
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(selectors) + "\n", encoding="utf-8")
+              files = sorted({s.split("::", 1)[0] for s in selectors})
+              args = ["-m", marker] if marker else []  # Otherwise keep default live-lane exclusions.
+              record(phase, result="started", requested=selectors)
+              rc = sp.run([sys.executable, "-m", "pytest", *files, *args, "-q", "-n", "0",
+                           "--timeout=300", f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                          stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode
+              try:
+                  data, error = final(directory)
+              except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                  record(phase, result="unproven", process_exit=rc, reason=type(exc).__name__)
+                  return False
+              env = data.get("environment")
+              reason = (error or
+                        ("wrong_run" if data.get("github") != event else "") or
+                        ("wrong_os" if not isinstance(env, dict) or
+                         env.get("platform") != os.environ["RUNNER_OS"] else ""))
+              if reason:
+                  record(phase, result="unproven", process_exit=rc, reason=reason)
+                  return False
+              selected = data.get("selected_nodeids")
+              if (not isinstance(selected, list) or not all(isinstance(n, str) for n in selected)
+                      or type(data.get("tests_collected")) is not int
+                      or type(data.get("session_exit_code")) is not int
+                      or not isinstance(data.get("collection_failures"), list)
+                      or not isinstance(data.get("collection_skips"), list)):
+                  record(phase, result="unproven", process_exit=rc, reason="invalid_session_facts")
+                  return False
+              rows = data["reports"]
+              phases = defaultdict(Counter)
+              for r in rows:
+                  if not r.get("is_subtest"):
+                      phases[r["nodeid"]][(r["phase"], r["outcome"], r.get("wasxfail") is not None)] += 1
+              passed = {n for n, p in phases.items()
+                        if p == Counter({(k, "passed", False): v for k, v in passed_phases.items()})}
+              missing_required = sorted(set(required) - passed)
+              skipped = {n for n, p in phases.items() if p in (
+                  Counter({("setup", "skipped", False): 1, ("teardown", "passed", False): 1}),
+                  Counter({("setup", "passed", False): 1, ("call", "skipped", False): 1,
+                           ("teardown", "passed", False): 1}),
+              )}
+              coverage_drift = {}
+              if counts is not None:
+                  assert set(counts) == set(selectors), phase
+                  for selector, expected in counts.items():
+                      observed = sum(covers(selector, node) for node in selected)
+                      if observed != expected:
+                          coverage_drift[selector] = [expected, observed]
+              missed = [s for s in selectors if s not in skips and not any(covers(s, n) for n in passed)]
+              ok = (rc == data["session_exit_code"] == 0 and bool(selected)
+                    and not coverage_drift and set(phases) == set(selected)
+                    and len(set(selected)) == len(selected) == data["tests_collected"]
+                    and (expected_count is None or len(selected) == expected_count)
+                    and not data["collection_failures"] and not data.get("collection_skips")
+                    and data.get("listed") == {"unmatched": []} and not data.get("worker_crash")
+                    and skipped == set(skips) and passed | skipped == set(selected)
+                    and all(any(covers(s, n) for s in selectors) for n in selected)
+                    and not missed and not missing_required and all(r["nodeid"] in phases and r["outcome"] == "passed" and r.get("wasxfail") is None
+                                           for r in rows if r.get("is_subtest")))
+              wanted = (*selectors, *required, *skips)
+              def label(n):
+                  return max((s for s in wanted if covers(s, n)), key=len, default="outside_selection")
+
+              bad = []
+              for n in dict.fromkeys([*selected, *phases]):
+                  if n in passed or (n in skipped and n in skips):
+                      continue
+                  seen = {name for name, _outcome, _xfail in phases[n]}
+                  bad.append({"check": label(n),
+                              "missing_phases": sorted({"setup", "call", "teardown"} - seen)})
+              errors = Counter((label(r["nodeid"]), r["phase"], r["outcome"],
+                                r.get("error_type") or "no_exception_type")
+                               for r in rows
+                               if r["outcome"] != "passed" or r.get("wasxfail") is not None)
+              listed = data.get("listed")
+              unmatched = listed.get("unmatched") if isinstance(listed, dict) else None
+              record(phase, result="passed" if ok else "failed", process_exit=rc, coverage_drift=coverage_drift,
+                     pytest_exit=data["session_exit_code"], selected=len(selected),
+                     collected=data["tests_collected"], passed=len(passed),
+                     expected_count=expected_count, duplicate_selection=len(selected) - len(set(selected)),
+                     collection_failed=len(data["collection_failures"]),
+                     collection_skipped=len(data["collection_skips"]),
+                     listed_valid=isinstance(unmatched, list),
+                     unmatched=[s for s in selectors if isinstance(unmatched, list) and s in unmatched],
+                     crash=bool(data.get("worker_crash")),
+                     skipped=[s for s in skips if s in skipped],
+                     unexpected_skips=len(skipped - set(skips)),
+                     missing_expected_skips=[s for s in skips if s not in skipped],
+                     missing=missed, missing_required=missing_required,
+                     incomplete_cases=len(bad), incomplete=bad[:20],
+                     errors=[[*key, count] for key, count in errors.most_common(20)])
+              return ok
+
+          import json
+          subject = "tests/test_review_subject_spec.py::"
+          receptive = ("tests/test_receptive_commit_review.py::"
+                       "test_the_public_reference_collects_a_closed_wave_at_zero_and_a_refused_reference_undoes_nothing")
+          watched = {
+              receptive + "[current-binding]": "current-binding",
+              receptive + "[legacy-binding]": "legacy-binding",
+              subject + "test_restaging_between_tree_and_diff_reads_does_not_change_the_frozen_gate_subject": "restaging",
+          }
+          guard = subject + "test_the_gate_binding_hashes_the_patch_bytes_the_subject_froze"
+          after = {**watched, guard + "[lf]": "patch-lf", guard + "[crlf]": "patch-crlf"}
+
+          probe = r'''
+          import json
+          from pathlib import Path
+          import sys
+
+          import pytest
+
+          watched = json.loads(sys.argv[2])
+
+          class Signature:
+              def __init__(self):
+                  self.rows = []
+
+              @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+              def pytest_runtest_makereport(self, item, call):
+                  result = yield
+                  alias = watched.get(item.nodeid)
+                  if alias is None or call.when != "call" or not result.get_result().failed or call.excinfo is None:
+                      return
+                  exc = call.excinfo.value
+                  path = item.path.resolve()
+                  name = item.nodeid.rsplit("::", 1)[-1].split("[", 1)[0]
+                  line = None
+                  tb = exc.__traceback__
+                  while tb is not None:
+                      code = tb.tb_frame.f_code
+                      if code.co_name == name and Path(code.co_filename).resolve() == path:
+                          line = tb.tb_lineno
+                      tb = tb.tb_next
+                  self.rows.append([alias, type(exc).__name__, line])
+
+          hook = Signature()
+          rc = pytest.main(sys.argv[3:], plugins=[hook])
+          Path(sys.argv[1]).write_text(json.dumps(hook.rows), encoding="utf-8")
+          sys.exit(rc)
+          '''
+
+          def git(*args):
+              return sp.check_output(["git", *args], stderr=sp.DEVNULL).strip()
+
+          def verify_checkout(head, expected_tree):
+              assert git("rev-parse", "HEAD") == head.encode("ascii")
+              assert git("write-tree") == expected_tree.encode("ascii")
+              assert not git("status", "--porcelain", "--untracked-files=all")
+
+          def paired(phase, nodes, head, expected_tree):
+              before = phase == "before"
+              red = {"legacy-binding", "restaging"} if before else set()
+              verify_checkout(head, expected_tree)
+              directory = out / phase
+              directory.mkdir()
+              listed = directory / "requested.txt"
+              listed.write_text("\n".join(nodes) + "\n", encoding="utf-8")
+              signatures = directory / "signatures.json"
+              record(phase, result="started", commit=head, tree=expected_tree)
+              rc = sp.run(
+                  [sys.executable, "-c", probe, str(signatures), json.dumps(watched), *nodes,
+                   "-q", "-n", "0", "--maxfail=0", "--timeout=300",
+                   f"--ci-evidence-dir={directory}", f"--ci-listed={listed}"],
+                  stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+              ).returncode
+              verify_checkout(head, expected_tree)
+
+              data, error = final(directory)
+              try:
+                  sig = json.loads(signatures.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  sig = None
+              valid_rows = isinstance(sig, list) and all(
+                  isinstance(row, list) and len(row) == 3 and row[0] in watched.values()
+                  and isinstance(row[1], str) and row[1].isidentifier()
+                  and (row[2] is None or (type(row[2]) is int and row[2] > 0))
+                  for row in sig
+              )
+              expected_lines = {"legacy-binding": {801, 807}, "restaging": {180}}
+              matches = valid_rows and Counter(row[0] for row in sig) == Counter(red) and all(
+                  kind == "AssertionError" and line in expected_lines[alias] for alias, kind, line in sig
+              )
+
+              actual = Counter(
+                  (row["nodeid"], row["phase"], row["outcome"],
+                   row.get("wasxfail") is not None, bool(row.get("is_subtest")))
+                  for row in data.get("reports", [])
+              )
+              wanted = Counter(
+                  (node, part, "failed" if part == "call" and alias in red else "passed", False, False)
+                  for node, alias in nodes.items() for part in ("setup", "call", "teardown")
+              )
+              env = data.get("environment") or {}
+              ok = bool(not error and matches
+                  and data["github"] == event and env.get("platform") == os.environ["RUNNER_OS"]
+                  and env.get("python") == proof["python"]
+                  and rc == data.get("session_exit_code") == int(before)
+                  and Counter(data.get("selected_nodeids") or []) == Counter(nodes.keys())
+                  and data.get("tests_collected") == len(nodes)
+                  and data.get("listed") == {"unmatched": []}
+                  and not (data.get("collection_failures") or data.get("collection_skips") or data.get("worker_crash"))
+                  and actual == wanted)
+              record(phase, result="passed" if ok else
+                     ("baseline_hypothesis_not_confirmed" if before else "candidate_not_qualified"),
+                     commit=head, tree=expected_tree, process_exit=rc,
+                     pytest_exit=data.get("session_exit_code"), pytest_version=env.get("pytest"),
+                     selected=data.get("tests_collected"),
+                     calls={alias: [r["outcome"] for r in data.get("reports", [])
+                                    if r["nodeid"] == node and r["phase"] == "call"
+                                    and not r.get("is_subtest")] for node, alias in nodes.items()},
+                     signatures=sig if valid_rows else None)
+              return ok
+
+          windows = platform.system() == "Windows"
+          checks = []
+          if windows:
+              base_tree = git("rev-parse", base + "^{tree}").decode("ascii")
+              sp.run(["git", "checkout", "--detach", base], check=True,
+                     stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+              try:
+                  checks.append(paired("before", watched, base, base_tree))
+              finally:
+                  sp.run(["git", "checkout", "--detach", product], check=True,
+                         stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+          checks.append(paired("after", after, product, tree))
+          if windows:
+              version = proof["before"]["pytest_version"]
+              checks.append(bool(version and version == proof["after"]["pytest_version"]))
+
+          if not windows:
+              from tests import test_reference_book_budgets as books
+
+              book_file = "tests/test_reference_book_budgets.py"
+              skipped_growth = [f"{book_file}::{name}" for name in (
+                  "test_a_change_does_not_grow_the_body_map",
+                  "test_a_change_does_not_grow_bible_or_the_prompts",
+                  "test_a_change_does_not_grow_first_request_low_max",
+                  "test_a_change_does_not_grow_first_request_nano",
+              )]
+              os.environ["OURO_SIZE_RATCHET_BASE_REF"] = base
+              os.environ["OURO_BOOK_GROWTH_MODE"] = "block"
+              checks.append(run("size", ["tests/test_smoke.py", "tests/test_repo_health_smoke.py", book_file],
+                                skips=skipped_growth, marker="size_ratchet", expected_count=11))
+              checks.append(run("structure_docs", [
+                  "tests/test_domain_manifest.py", "tests/test_domain_report.py",
+                  "tests/test_architecture_facts.py", "tests/test_generated_inventories.py",
+                  "tests/test_docs_sync.py",
+              ]))
+
+              # This remains a qual-branch push. Evaluate the four skipped rules
+              # separately with their production measurement/verdict functions.
+              repo = Path.cwd()
+              measures = {k: lambda ref, k=k: books.ruled_text_bytes(repo, k, ref)
+                          for k in books.RULED_TEXTS}
+              measures[books.BODY_MAP_TEXT] = lambda ref: books.body_map_bytes(repo, ref)
+              for mode in ("low", "max", "nano"):
+                  key = "first_request_" + mode
+                  measures[key] = lambda ref, key=key: books.first_request_bytes(repo, key, ref)
+              pairs = {}
+              for key, measure in measures.items():
+                  before, after = (books._measured(measure, ref) for ref in (base, ""))
+                  numeric = all(type(n) is int and n > 0 for n in (before, after))
+                  ok, _ = books.book_growth_verdict(key, before, after, "block")
+                  pairs[key] = [before, after, ok] if numeric else [None, None, False]
+              ok = all(row[2] for row in pairs.values())
+              record("paired_growth", result="passed" if ok else "failed", base_tip_bytes=pairs)
+              checks.append(ok)
+
+          assert sp.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == product
+          assert sp.check_output(["git", "write-tree"], text=True).strip() == tree
+          sp.run(["git", "diff", "--quiet", "--"], check=True)
+          record("complete", result="passed" if all(checks) else "failed")
+          for phase, facts in proof.items():
+              if isinstance(facts, dict):
+                  print(phase, facts["result"], facts.get("reason", ""),
+                        "pytest_exit=", facts.get("pytest_exit", facts.get("process_exit")))
+          sys.exit(0 if all(checks) else 1)
+          PY
+
+      - name: Retain qualification facts only
+        if: ${{ !cancelled() && steps.bind.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qual-review-checkout-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/qual-review-checkout/binding.txt
+            ${{ runner.temp }}/qual-review-checkout/proof.json
+          retention-days: 7
+          if-no-files-found: error
