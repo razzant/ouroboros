@@ -8,18 +8,19 @@ let activeDialog = null;
 let activeClose = null;
 let questionsAsked = 0;
 
+const detailRows = (details) => (details && typeof details === 'object' && Array.isArray(details.rows)
+    ? details.rows.filter((row) => row && typeof row === 'object') : []);
+
 /**
  * Render one caller-supplied typed detail disclosure. Values are always text;
  * callers cannot inject markup into the shared dialog.
- * @param {{summary?: string, open?: boolean, rows?: Array<{label?: string, value?: string, authored?: boolean}>}|null} details
+ * @param {{summary?: string, open?: boolean, stacked?: boolean, rows?: Array<{label?: string, value?: string, authored?: boolean}>}|null} details
  *   `authored`: the value is someone's own words (a place's name), which the page's translator leaves as written.
+ *   `stacked`: each label stands over its value, which takes the whole measure (long paths).
  * @param {boolean} composed every label is already said (`openConfirmDialog`'s `composed`).
  */
 export function renderConfirmDialogDetails(details, composed = false) {
-    if (!details || typeof details !== 'object') return '';
-    const rows = Array.isArray(details.rows)
-        ? details.rows.filter((row) => row && typeof row === 'object')
-        : [];
+    const rows = detailRows(details);
     if (!rows.length) return '';
     const renderedRows = rows.map((row) => `
         <div class="confirm-dialog-detail-row">
@@ -28,7 +29,7 @@ export function renderConfirmDialogDetails(details, composed = false) {
         </div>`).join('');
     return `<details class="confirm-dialog-details ui-disclosure"${details.open === true ? ' open' : ''}>
         <summary>${escapeHtml(String(details.summary ?? 'Show details'))}</summary>
-        <dl class="confirm-dialog-detail-list">${renderedRows}
+        <dl class="confirm-dialog-detail-list${details.stacked === true ? ' is-stacked' : ''}">${renderedRows}
         </dl>
     </details>`;
 }
@@ -44,6 +45,10 @@ export function openConfirmDialog({
     // put together from several `fmt` templates with counts and sizes in them, so the overlay leaves them as given and
     // never asks the translation memory for them. The title, the summary, an authored value and Cancel keep their rule.
     composed = false,
+    // With `composed`, `recompose()` returns the same `{body, details, confirmLabel}` said again from the caller's own
+    // facts: another interface language rewrites those words in place, rows by position, so the open disclosure and the
+    // focus stay. Without it composed words keep the language they were said in.
+    recompose = null,
     details = null,
     // Caller-rendered rich content above the body: `mount(container, dialog)` fills the
     // container (the caller's own sanitizing renderer) and may return a disposer,
@@ -107,7 +112,20 @@ export function openConfirmDialog({
         // selection and the keyboard stay, and the translation memory is asked for the template, never the name.
         const filled = new Map();  // element → [template, params]
         const fill = (element, key, params) => { filled.set(element, [key, params]); fmtInto(element, key, params); };
-        const resay = () => { for (const [element, [key, params]] of filled) fmtInto(element, key, params); };
+        const sayAgain = (copy) => {
+            if (!bodyParams && typeof copy?.body === 'string') backdrop.querySelector('[data-confirm-body]').textContent = copy.body;
+            const rows = detailRows(copy?.details);
+            backdrop.querySelectorAll('.confirm-dialog-detail-row').forEach((node, index) => {
+                if (!rows[index]) return;
+                node.querySelector('dt').textContent = String(rows[index].label ?? 'Detail');
+                node.querySelector('dd').textContent = String(rows[index].value ?? '');
+            });
+            if (typeof copy?.confirmLabel === 'string') backdrop.querySelector('[data-confirm-ok]').textContent = copy.confirmLabel;
+        };
+        const resay = () => {
+            for (const [element, [key, params]] of filled) fmtInto(element, key, params);
+            if (composed && typeof recompose === 'function') sayAgain(recompose());
+        };
         if (bodyParams) fill(backdrop.querySelector('[data-confirm-body]'), body, bodyParams);
         if (titleParams) fill(backdrop.querySelector('#confirm-dialog-title'), title, titleParams);
         let settled = false;

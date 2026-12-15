@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CAUSES, EMPTY_LIST, MANUAL_ROWS, manualFacts, manualKnown, trayHtml } from '../modules/storage_free.js';
 import { mayIncludePayloads, payloadConfirmCopy, payloadFacts, payloadKnown, payloadOf } from '../modules/storage_payloads.js';
+import { renderConfirmDialogDetails } from '../modules/confirm_dialog.js';
 
 globalThis.document = globalThis.document || {
     createElement: () => ({
@@ -219,12 +220,54 @@ test('the confirm dialog names exactly what goes and what stays', () => {
     assert.equal(copyText.body, 'This deletes the chosen file for good; it cannot be checked again. Reports, methods, results and history stay.\n'
         + `File size 7.4 GB · On-disk size unknown. ${SHARED}`);
     assert.doesNotMatch(copyText.body, /\btasks?\b|will free|frees? up/i, 'the files chosen are counted, never tasks, and nothing is forecast');
-    // The host's words label each proposal; the task's title and its author's consequence stay as written.
-    assert.deepEqual(copyText.details, { summary: 'Show what goes', rows: [{ label: '1 file · File size 7.4 GB · On-disk size unknown',
-        value: `${items[0].name}\n${items[0].manual.consequence}`, authored: true }] });
+    // The host's words label each proposal; the task's title and its author's consequence stay as written, then each file.
+    assert.deepEqual(copyText.details, { summary: 'Show what goes', stacked: true, rows: [{ label: '1 file · File size 7.4 GB · On-disk size unknown',
+        value: `${items[0].name}\n${items[0].manual.consequence}\n`
+            + 'delegated_runs/r/evidence/files/catalog.sqlite · File size 7.4 GB · On-disk size unknown', authored: true }] });
     assert.equal(copyText.confirmLabel, 'Release 1 file');
     assert.ok(copyText.danger);
     assert.equal(copyText.composed, true, 'its words are said with their counts and sizes: the overlay never takes them for keys');
+    // Said again (another interface language) over the same proposals, whatever list is read meanwhile.
+    items.push(proposal('t2'));
+    const again = copyText.recompose();
+    assert.deepEqual([again.title, again.body, again.details, again.confirmLabel], [copyText.title, copyText.body, copyText.details, copyText.confirmLabel]);
+});
+
+// Paths are text: the dialog escapes them where it draws them, and the copy never holds markup of its own.
+test('a path, a title and a consequence are drawn as text in the dialog', () => {
+    const odd = proposal('t1', { name: 'Catalog <b>A</b> & B' });
+    odd.manual = { ...odd.manual, consequence: 'Rows <i>&</i> gone.',
+        files: [{ ...odd.manual.files[0], path: 'evidence/<img src=x onerror=1>&amp;.sqlite', allocated_bytes: 0 }] };
+    const copyText = payloadConfirmCopy({ complete: true, items: [odd] }, new Set([odd.id]));
+    assert.equal(copyText.details.rows[0].value, 'Catalog <b>A</b> & B\nRows <i>&</i> gone.\n'
+        + 'evidence/<img src=x onerror=1>&amp;.sqlite · File size 7.4 GB · On disk 0 bytes', 'written once, as given');
+    const html = renderConfirmDialogDetails(copyText.details, copyText.composed);
+    assert.match(html, /<dl class="confirm-dialog-detail-list is-stacked">/);
+    assert.ok(html.includes('Catalog &lt;b&gt;A&lt;/b&gt; &amp; B\nRows &lt;i&gt;&amp;&lt;/i&gt; gone.\n'
+        + 'evidence/&lt;img src=x onerror=1&gt;&amp;amp;.sqlite · File size 7.4 GB · On disk 0 bytes</dd>'), html);
+    assert.doesNotMatch(html, /<(b|i|img)\b/);
+    assert.match(html, /<dt data-i18n-fmt="confirm\.detail">1 file · File size 7\.4 GB · On disk 0 bytes<\/dt>\s*<dd data-i18n-authored>/);
+    assert.doesNotMatch(renderConfirmDialogDetails({ rows: [{ label: 'Place', value: 'Garden' }] }), /is-stacked/, 'other dialogs keep their two columns');
+});
+
+// Two proposals of one task with one title, one consequence and equal sizes: only their files tell them apart, so the
+// dialog names each file's path under its own proposal.
+test('two proposals of equal size under one title differ in the dialog by the paths they delete', () => {
+    const twin = (offer, path) => {
+        const item = proposal('t1', { id: `payload:t1+${offer}`, name: 'Compare sample catalogs' });
+        item.manual = { ...item.manual, files: [{ ...item.manual.files[0], path, allocated_bytes: 4096 }] };
+        return item;
+    };
+    const items = [twin('payload-p1', 'evidence/run-1/catalog.sqlite'), twin('payload-p2', 'evidence/run-2/catalog.sqlite')];
+    const list = { complete: true, items };
+    const labels = (picked) => payloadConfirmCopy(list, picked).details.rows.map((row) => row.label);
+    const values = (picked) => payloadConfirmCopy(list, picked).details.rows.map((row) => row.value.split('\n'));
+    const line = (run) => `evidence/run-${run}/catalog.sqlite · File size 7.4 GB · On disk 4.1 KB`;
+    const head = ['Compare sample catalogs', items[0].manual.consequence];
+    assert.deepEqual(labels(new Set([items[0].id])), labels(new Set([items[1].id])), 'the same count and sizes');
+    assert.deepEqual(values(new Set([items[0].id])), [[...head, line(1)]]);
+    assert.deepEqual(values(new Set([items[1].id])), [[...head, line(2)]]);
+    assert.deepEqual(values(new Set(items.map((item) => item.id))), [[...head, line(1)], [...head, line(2)]]);
 });
 
 test('two proposals of one finished task are two choices under its one title; the dialog counts the files chosen', () => {
@@ -246,9 +289,11 @@ test('two proposals of one finished task are two choices under its one title; th
     assert.match(both.body, /^This deletes the 3 chosen files for good; they cannot be checked again\. /);
     assert.ok(both.body.includes(`\nFile size 20 GB · On-disk size unknown. ${SHARED}`), both.body);
     assert.doesNotMatch(both.body, /\btasks?\b/);
+    const vm = `${name}\n${second.manual.consequence}\nvm/disk.img · File size 9.9 GB · On disk 0 bytes`;
     assert.deepEqual(both.details.rows, [
-        { label: '2 files · File size 10 GB · On-disk size unknown', value: `${name}\n${first.manual.consequence}`, authored: true },
-        { label: '1 file · File size 9.9 GB · On disk 0 bytes', value: `${name}\n${second.manual.consequence}`, authored: true },
+        { label: '2 files · File size 10 GB · On-disk size unknown', value: `${name}\n${first.manual.consequence}\n`
+            + 'evidence/before.sqlite · File size 7.4 GB · On-disk size unknown\nevidence/after.sqlite · File size 2.6 GB · On-disk size unknown', authored: true },
+        { label: '1 file · File size 9.9 GB · On disk 0 bytes', value: vm, authored: true },
     ]);
     assert.equal(both.confirmLabel, 'Release 3 files');
 
@@ -257,7 +302,7 @@ test('two proposals of one finished task are two choices under its one title; th
     const alone = payloadConfirmCopy(list, one);
     assert.match(alone.body, /^This deletes the chosen file for good; it cannot be checked again\. /);
     assert.ok(alone.body.includes('\nFile size 9.9 GB · On disk 0 bytes. '), alone.body);
-    assert.deepEqual(alone.details.rows.map((row) => row.value), [`${name}\n${second.manual.consequence}`]);
+    assert.deepEqual(alone.details.rows.map((row) => row.value), [vm], 'no file of the proposal not chosen');
     assert.equal(alone.confirmLabel, 'Release 1 file');
 });
 
@@ -321,6 +366,9 @@ test('each file says its own on-disk reading; a total needs every reading, and a
         const dialog = payloadConfirmCopy({ complete: true, items }, picked);
         assert.ok(dialog.body.includes(`\n${size(readings.length + 1)} · ${disk}. `), `${at}: ${dialog.body}`);
         assert.deepEqual(dialog.details.rows.map((row) => row.label), [`${files} · ${size(readings.length)} · ${disk}`, `1 file · ${size(1)} · On disk 0 bytes`], at);
+        // In the dialog too each file says its own path and reading under its proposal: a zero beside a missing one.
+        assert.deepEqual(dialog.details.rows.map((row) => row.value.split('\n').slice(2)),
+            [perFile.map((words, n) => `evidence/part-${n}.bin · ${size(1)} · ${words}`), [`evidence/part-0.bin · ${size(1)} · On disk 0 bytes`]], at);
     }
 });
 

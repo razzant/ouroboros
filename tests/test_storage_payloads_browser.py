@@ -149,10 +149,27 @@ def _dialog_fits(page, label):
 
 
 def _goes(dialog):
-    """Each detail row of the open dialog: the host's count and sizes, then the title and consequence as written."""
+    """Each detail row of the open dialog: the host's count and sizes, then the title, consequence and files as written."""
     dialog.locator(".confirm-dialog-details > summary").click()
     authored = [text.split("\n") for text in dialog.locator("dd[data-i18n-authored]").all_inner_texts()]
     return list(zip(dialog.locator("dt").all_inner_texts(), authored))
+
+
+def _said(offered, *sizes):
+    """A proposal as the dialog writes it: its title, its consequence, then each file's exact path and its own sizes."""
+    files = offered["manual"]["files"]
+    assert len(files) == len(sizes)
+    return [offered["name"], offered["manual"]["consequence"], *(f"{file['path']} · {size}" for file, size in zip(files, sizes))]
+
+
+def _seen_in_dialog(node, label):
+    """The node lies whole inside the dialog's scrolling body and the window, as the frame taken next shows it."""
+    node.scroll_into_view_if_needed()
+    facts = node.evaluate("""node => {
+        const box = node.getBoundingClientRect(), body = node.closest('.ui-modal-body').getBoundingClientRect();
+        return {top: box.top, bottom: box.bottom, from: Math.max(body.top, 0), to: Math.min(body.bottom, innerHeight)};
+    }""")
+    assert facts["top"] >= facts["from"] - 1 and facts["bottom"] <= facts["to"] + 1, f"{label}: {facts}"
 
 
 def _in_view(locator, label):
@@ -232,8 +249,11 @@ def drive(page, url, stub, evidence, errors):
     go.click()
     expect(body).to_contain_text("This deletes the 3 chosen files for good")
     expect(body).to_contain_text(f"File size 36 GB · On-disk size unknown. {SHARED}")
-    assert _goes(dialog) == [("2 files · File size 26 GB · On disk 1.2 GB", [LONG, SAMPLE_LOSS]),
-                             ("1 file · File size 9.9 GB · On-disk size unknown", ["VM smoke of the macOS lab image", SAMPLE_LOSS])]
+    first_files = ("File size 12 GB · On disk 1.2 GB", "File size 14 GB · On disk 0 bytes")
+    assert _goes(dialog) == [("2 files · File size 26 GB · On disk 1.2 GB", _said(PROPOSALS[0], *first_files)),
+                             ("1 file · File size 9.9 GB · On-disk size unknown",
+                              _said(PROPOSALS[1], "File size 9.9 GB · On-disk size unknown"))]
+    assert "is-stacked" in dialog.locator("dl").get_attribute("class"), "the paths take the dialog's whole measure"
     for scheme in ("light", "dark"):
         _show(page, 390, 844, scheme)
         _dialog_fits(page, f"dialog 390x844 {scheme}")
@@ -248,9 +268,13 @@ def drive(page, url, stub, evidence, errors):
     go.click()
     expect(body).to_contain_text("This deletes the 4 chosen files for good")
     expect(body).not_to_contain_text(re.compile(r"\btasks?\b"))
-    assert _goes(dialog) == [("2 files · File size 26 GB · On disk 1.2 GB", [LONG, SAMPLE_LOSS]),
-                             ("2 files · File size 2.8 GB · On-disk size unknown", [LONG, PROPOSALS[2]["manual"]["consequence"]])]
+    # One title, two proposals: each names the files it deletes, and the second's zero reading and missing one stand
+    # together, path by path, in the frame taken next.
+    second_files = ("File size 2.1 GB · On disk 0 bytes", "File size 700 MB · On-disk size unknown")
+    assert _goes(dialog) == [("2 files · File size 26 GB · On disk 1.2 GB", _said(PROPOSALS[0], *first_files)),
+                             ("2 files · File size 2.8 GB · On-disk size unknown", _said(PROPOSALS[2], *second_files))]
     _dialog_fits(page, "dialog 1232x880 dark")
+    _seen_in_dialog(dialog.locator("dd[data-i18n-authored]").nth(1), "zero and unknown readings 1232x880 dark")
     page.screenshot(path=str(evidence / "payload-dialog-1232-dark.png"))
     dialog.get_by_role("button", name="Cancel").click()
 
@@ -413,7 +437,8 @@ def test_owner_releases_one_saved_file_through_storage(direct_server_with_data, 
         dialog = page.get_by_role("dialog")
         expect(dialog.locator("[data-confirm-body]")).to_contain_text("This deletes the chosen file for good; it cannot be checked again.")
         expect(dialog.locator("[data-confirm-body]")).to_contain_text(f"{sizes}. {SHARED}")
-        assert _goes(dialog) == [(f"1 file · {sizes}", [offered["name"], "The original rows cannot be examined again."])]
+        assert _goes(dialog) == [(f"1 file · {sizes}", [offered["name"], "The original rows cannot be examined again.",
+                                                         f"{snapshot} · {sizes}"])]
         dialog.get_by_role("button", name="Cancel", exact=True).click()
         expect(dialog).not_to_be_visible()
         assert sent == []

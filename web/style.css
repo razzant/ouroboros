@@ -9184,6 +9184,13 @@ dialog .confirm-dialog.is-simple {
     white-space: pre-wrap;
 }
 
+/* A list whose values are long (the paths of files that go, confirm_dialog.js `stacked`): each label stands over its
+   value, which takes the dialog's whole measure at every width. */
+.confirm-dialog-detail-list.is-stacked .confirm-dialog-detail-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1);
+}
+
 /* Widgets page. Masonry (web/modules/masonry.js) measures and packs the cards
    and writes the result ONLY as custom properties — `--masonry-h` on the list,
    `--masonry-w/-x/-y` on each card; these static rules apply them. Cards are

@@ -131,22 +131,30 @@ export function payloadHtml(free, ui, parts) {
  *  speaks of the files chosen, never of a number of tasks: two proposals of one task are two rows under one title. */
 export function payloadConfirmCopy(list, picked) {
     const facts = payloadFacts(list, picked);
+    // A dictionary change must not pick up a later list or selection while the dialog is open.
+    const recompose = () => releaseWords(facts);
+    return { ...recompose(), danger: true, composed: true, recompose };
+}
+
+function releaseWords(facts) {
     const goes = plural(facts.files, 'This deletes the chosen file for good; it cannot be checked again.',
         'This deletes the {count} chosen files for good; they cannot be checked again.');
     return {
-        title: fmt('Release these files?'),
+        title: 'Release these files?',
         body: `${goes} ${fmt('Reports, methods, results and history stay.')}\n${sizeWords(facts)}. ${fmt(SHARED)}`,
         details: {
-            summary: fmt('Show what goes'),
-            // The label is the host's count and sizes; the task's title and its author's consequence stay as written.
+            summary: 'Show what goes',
+            stacked: true,  // its paths take the dialog's whole measure, on a phone too
+            // The label is the host's count and sizes. The value keeps the task's title and its author's consequence as
+            // written, then each file that goes on its own line: its exact path and its own two sizes, so a zero reading
+            // and a missing one stay apart, and two proposals of one title and equal size differ by what they delete.
             rows: facts.rows.map((item) => ({
                 label: `${filesWord(item.manual.files.length)} · ${sizeWords(fileSizes(item.manual.files))}`,
-                value: `${item.name}\n${item.manual.consequence}`, authored: true,
+                value: [item.name, item.manual.consequence, ...item.manual.files.map((file) => `${file.path} · ${sizeWords(file)}`)].join('\n'),
+                authored: true,
             })),
         },
         confirmLabel: plural(facts.files, 'Release {n} file', 'Release {count} files'),
-        danger: true,
-        composed: true,  // the body, labels and button are already said, counts and sizes in them: not the overlay's keys
     };
 }
 

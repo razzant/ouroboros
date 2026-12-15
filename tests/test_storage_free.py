@@ -41,23 +41,23 @@ def test_exact_cause_breakdown_keeps_the_generic_remainder(generic_cause):
     assert kept_view(run) == [{"reason": "in_use", "count": 2}]
 
 
-@pytest.mark.parametrize("groups, layouts, left, say, expected", [
+@pytest.mark.parametrize("groups, layouts, left, expected", [
     # A proposal's logical bytes may sit in the sums beside a copy's counted ones: the choice says so even when the
     # proposal, chosen second, was not started (a Stop) or kept (withdrawn), and the removed sum is then the copy's alone.
-    ([], ("delegated", "payload"), "not_started", True, True),
-    ([], ("delegated", "payload"), "kept", True, True),
-    ([], ("delegated", "producer_retained"), None, True, False),  # copies alone, whatever the plan offered beside them
-    (["work_folders"], ("headless",), None, True, "absent"),  # a group run holds no proposal and says nothing
-    ([], ("payload",), None, False, "absent"),  # the saved storage_free event keeps its shape
+    # The saved storage_free event's own shape is held by the real runs (test_payload_release, test_storage_free_manual).
+    ([], ("delegated", "payload"), "not_started", True),
+    ([], ("delegated", "payload"), "kept", True),
+    ([], ("delegated", "producer_retained"), None, False),  # copies alone, whatever the plan offered beside them
+    (["work_folders"], ("headless",), None, "absent"),  # a group run holds no proposal and says nothing
 ])
-def test_a_run_by_hand_says_whether_a_proposal_is_among_what_it_freed(groups, layouts, left, say, expected):
+def test_a_run_by_hand_says_whether_a_proposal_is_among_what_it_freed(groups, layouts, left, expected):
     items = [SimpleNamespace(key=f"{layout}:{n}", layout=layout, unreadable=0, cause=None) for n, layout in enumerate(layouts)]
     gone = [item.key for item in (items[:-1] if left else items)]
     kept = {items[-1].key: "changed"} if left == "kept" else {}
     run = {"groups": groups, "selected": len(items), "done": len(gone) + len(kept), "items": items,
            "sizes": {item.key: 10 for item in items}, "kept": {"changed": 1} if kept else {}, "kept_items": kept,
            "failed": [], "free_before": None, "stopped": left == "not_started", "error": None}
-    view = run_view(run, (gone, [], []), None, say_payloads=say)
+    view = run_view(run, (gone, [], []), None, say_payloads=True)
     assert view.get("includes_payloads", "absent") == expected
     assert (view["removed"], view["removed_bytes"], view["not_started"]) == (len(gone), 10 * len(gone), int(left == "not_started"))
 
