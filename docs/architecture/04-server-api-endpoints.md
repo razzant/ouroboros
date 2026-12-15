@@ -182,7 +182,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/providers/test` | |
 | POST | `/api/tasks` | |
 | GET | `/api/tasks` | |
-| GET | `/api/tasks/{task_id}` | |
+| GET | `/api/tasks/{task_id}` | `review_wait=<id>`: addressed live review wait without loading ordinary detail (CLIENT_CONTRACT §7) |
 | GET | `/api/tasks/{task_id}/reviews` | paged; gaps |
 | GET | `/api/tasks/{task_id}/reviews/skill/{job_id}` | saved detail |
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | saved source; no paths |

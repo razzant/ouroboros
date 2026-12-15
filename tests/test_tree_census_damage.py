@@ -470,14 +470,24 @@ def _reserve_model_request(root, task_id, root_task_id):
                                                 task_id=task_id, root_task_id=root_task_id))
 
 
-@pytest.mark.parametrize("tie", ["unattributed", "custody", "model_request"])
+@pytest.mark.parametrize("tie", ["unattributed", "custody", "model_request", "abandoned"])
 def test_continue_is_held_only_by_a_damaged_row_tied_to_its_tree(tmp_path, monkeypatch, tie):
     from supervisor.continuation_admission import admit_continuation
+    from tests._owner_continue_helpers import _running_predecessor
     from tests.test_owner_continue import NONCE, _interrupted
 
     queue, _state, workers = _install_queue(tmp_path, monkeypatch)
+    if tie == "abandoned":
+        from ouroboros import usage_accounting as ua
+
+        _running_predecessor(tmp_path, "pred-1")
+        with store.open_store(tmp_path, write=True) as txn:
+            _task(txn, "kid", parent_task_id="pred-1", root_task_id="pred-1")
+        reservation = _reserve_model_request(tmp_path, "kid", "pred-1")
+        ua.mark_dispatched(reservation)
+        ua.terminalize_abandoned_attempt(reservation, reason="fixture")
     _interrupted(tmp_path, "pred-1")
-    _damage(tmp_path, "kid", "torn", **({"parent_task_id": "pred-1"} if tie == "parent" else {}))
+    _damage(tmp_path, "kid", "torn")
     if tie == "custody":
         with store.open_store(tmp_path, write=True) as txn:
             txn.put_custody("run-k", {"run_id": "run-k", "task_id": "kid", "root_task_id": "pred-1"}, state="held")
@@ -586,7 +596,7 @@ def test_a_census_names_no_gap_while_a_link_source_is_unreadable(tmp_path, monke
         raise OSError("link source unreadable")
 
     if source == "model_requests":
-        monkeypatch.setattr(owner_pause, "tree_model_requests", unreadable)
+        monkeypatch.setattr(owner_pause, "tree_model_custody", unreadable)
     else:
         # The census's revision reads the same custody rows: a store that cannot answer one cannot answer
         # the other. While it does answer and nothing moved, the ids read at that revision are known.

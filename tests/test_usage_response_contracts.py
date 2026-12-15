@@ -182,7 +182,7 @@ def test_r3_zero_full_bill_cannot_override_nested_byok_charge():
 
 @pytest.mark.parametrize("prior", [None, []], ids=["plain", "stream"])
 def test_r3_failure_price_reuses_retained_body_without_sdk_reread(prior):
-    from ouroboros._usage_response import priced_failure_usage
+    from ouroboros._usage_settlement import priced_failure_usage
 
     class SDKResponse:
         reads = 0
@@ -225,7 +225,7 @@ def test_an_interrupted_stream_keeps_the_tier_its_envelope_reported(tier, nested
     them as ``mixed``, the whole bill stays and no flat ordinary tariff divides it (``served_ordinary``)."""
     import types
 
-    from ouroboros._usage_response import failure_settlement_price
+    from ouroboros._usage_settlement import failure_settlement_price
     from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
 
     assembly = _StreamAssembly(types.SimpleNamespace(headers={}), False, 1)
@@ -266,7 +266,8 @@ def test_a_provider_extension_named_like_the_tier_evidence_neither_forges_nor_br
     a real two-tier disagreement beside it is still kept, with only the tiers actually reported."""
     import types
 
-    from ouroboros._usage_response import failure_settlement_price, usage_from_response
+    from ouroboros._usage_response import usage_from_response
+    from ouroboros._usage_settlement import failure_settlement_price
     from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
 
     reply = {"service_tier": "default", "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
@@ -327,7 +328,8 @@ def test_a_frames_tier_stays_with_its_bill_and_counters_when_a_stream_fails(spec
     earlier frames without usage or money said."""
     import types
 
-    from ouroboros._usage_response import failure_settlement_price, provider_failure_payload, usage_from_failure
+    from ouroboros._usage_response import provider_failure_payload, usage_from_failure
+    from ouroboros._usage_settlement import failure_settlement_price
     from ouroboros.llm_stream import IncompleteProviderStream, ProviderStreamError, _StreamAssembly
 
     billed = ending == "billed-disconnect"

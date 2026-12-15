@@ -840,7 +840,10 @@ def api_connection_watch_state(model: str, use_local: bool) -> Optional[Tuple[st
 
 
 def _slot_role_binding(role: str) -> Tuple[str, bool, str]:
-    from ouroboros.model_slots import route_binding
+    from ouroboros.model_slots import route_binding, safety_route
+    if role == "safety":
+        with live_route_scope():
+            return route_binding(*safety_route(), role)
     return route_binding(*following_route(role), role)
 
 
@@ -862,20 +865,33 @@ def _fallback_watch_state() -> tuple:
 local_flag = _local_flag
 
 
+def primary_wait_holds(ctx: Any, role: str) -> bool:
+    """The chosen primary's slot owns the hold, not a configured alternative it let try."""
+    return bool(getattr(ctx, "route_wait_on_primary", False) and role
+                and role == (getattr(ctx, "primary_route", None) or {}).get("role"))
+
+
 def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
-                     round_wake: bool = False, after_fallback_walk: bool = False) -> dict[str, Any]:
-    """Capture live-binding baselines at wait entry so parked calls wake on Settings, fallback, or key edits."""
+                     round_wake: bool = False, after_fallback_walk: bool = False, refused: Any = None) -> dict[str, Any]:
+    """Watch edits from wait entry, from the Safety slot selected before dispatch, or from the saved key the
+    ``refused`` send proved it used (``provider_connections.refused_dispatch_account``)."""
+    from ouroboros.model_slots import SAFETY_SLOT_WATCH
+    from ouroboros.provider_connections import refused_dispatch_account
     ctx = getattr(waiter, "tool_context", None)
     slot_entry = None
     if round_wake:
         if followed := follows(getattr(ctx, "route_choice", None)):
             slot_entry = (followed, _slot_role_binding(followed))
     elif _helper_role_follows_settings(waiter, role):
-        slot_entry = (role, _slot_role_binding(role))
-    watch_fb = round_wake and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or getattr(ctx, "route_wait_on_primary", False)))
+        watch = SAFETY_SLOT_WATCH.get() if role == "safety" else None
+        slot_entry = (role, watch.binding if watch else _slot_role_binding(role))
+    watch_fb = round_wake and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or primary_wait_holds(ctx, role)))
+    connection = api_connection_watch_state(model, bool(use_local))
+    if connection is not None and (account := refused_dispatch_account(refused, model, bool(use_local))):
+        connection = (account, connection[1])
     return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
             "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
-            "connection_entry": api_connection_watch_state(model, bool(use_local))}
+            "connection_entry": connection}
 
 
 def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tuple = ()) -> Tuple[str, Any]:
@@ -901,20 +917,6 @@ def wait_watch_change(waiter: Any, state: Mapping[str, Any], *, ignored_slot: tu
         if conn_now is not None and ((conn_now[0] and conn_now[0] != conn_entry[0]) or (not conn_entry[1] and conn_now[1])):
             return CONNECTION_UPDATED_WAKE, None
     return "", None
-
-
-def apply_wait_rebind(kwargs: Mapping[str, Any], binding: Tuple[str, bool, str]) -> dict[str, Any]:
-    """Rebind a following slot and its Settings tier, not the caller's explicit request options."""
-    from ouroboros.model_slots import resolve_processing_preference
-
-    new_model, new_local, new_account = binding
-    role = str(kwargs.get("model_role") or "")
-    updated = {**kwargs, "model": new_model, "use_local": bool(new_local)}
-    if "model_account_override" in updated or new_account:
-        updated["model_account_override"] = new_account
-    if "processing_preference" in updated:
-        updated["processing_preference"] = resolve_processing_preference(role, model=new_model, use_local=bool(new_local))
-    return updated
 
 
 def following_moved(ctx: Any, current: Tuple[str, bool] | None = None) -> bool:

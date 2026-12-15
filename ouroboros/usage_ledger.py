@@ -31,6 +31,7 @@ ARCHIVE_SEGMENT_DIR_REL = pathlib.Path("archive/usage_ledger")
 _ARCHIVE_SEGMENT_PREFIX = ARCHIVE_SEGMENT_DIR_REL.as_posix() + "/"
 _TERMINAL = frozenset({"settled", "unresolved", "released"})
 ONE_SHOT_KINDS = frozenset({"external_unmetered", "subscription_session"})
+HTTP_REFUSED = "http_refused"  # an observed failure, not an amount or a receiver's retirement
 
 __all__ = (
     "LEDGER_REL", "LOCK_REL", "QUARANTINE_REL", "BillingAuthorityUnavailable", "ControlAuthorityUnavailable",

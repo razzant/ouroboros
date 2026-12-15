@@ -278,12 +278,17 @@ class TestWrapupAffordability:
             ) is None
 
     def test_priced_cloudru_screen_requires_the_exact_candidate(self, monkeypatch):
+        import time
+
         from ouroboros import pricing
+        from ouroboros.llm_pricing import cloudru_catalog
 
         model = "cloudru/vendor/new-model"
-        tariffs = {model: (1.0, None, None, 5.0)}
-        monkeypatch.setattr(pricing, "get_pricing", lambda **kw: tariffs if kw["provider"] == "cloudru" else {})
-        request = _request(provider="cloudru", model=model, task_id="wrapup", allow_live_fetch=False)
+        monkeypatch.setenv("CLOUDRU_FOUNDATION_MODELS_API_KEY", "offline-test")
+        catalog = cloudru_catalog(model)
+        monkeypatch.setitem(pricing._cached_pricing, catalog.cache_key, {model: (1.0, None, None, 5.0)})
+        monkeypatch.setitem(pricing._pricing_fetched_at, catalog.cache_key, time.time())
+        request = _request(provider="cloudru", model=model, task_id="wrapup", allow_live_fetch=False, cloudru_catalog=catalog)
         funds = {"root_cap_usd": 1.0, "deciding_usd": 0.0}
         with _scoped("wrapup", "wrapup"):
             # A small estimate fits, but only measuring the physical input can decide this input-priced route.

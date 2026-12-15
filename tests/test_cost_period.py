@@ -1312,7 +1312,8 @@ def test_an_interrupted_streams_conflicting_tiers_never_split_or_estimate_by_the
     usage says ``default``. One agreeing ordinary tier is divided, or estimated, by the call's pin."""
     from types import SimpleNamespace
 
-    from ouroboros._usage_response import failure_settlement_price, usage_from_failure
+    from ouroboros._usage_response import usage_from_failure
+    from ouroboros._usage_settlement import failure_settlement_price
     from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
 
     def interrupted(tier, nested, later, *, billed):

@@ -22,8 +22,8 @@ from functools import partial
 from typing import Any, Dict, Optional
 
 from ouroboros._usage_response import (
-    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_failure_payload,
-    stamp_physical_timing,
+    _plain, failed_chat_completion, failed_chat_completion_shows_work, provider_body_error, refusal_body_conflicts,
+    refusal_failure_payload, stamp_physical_timing,
 )
 from ouroboros.llm_ollama import limit_compatible_send
 from ouroboros.local_role_order import (
@@ -50,13 +50,14 @@ from ouroboros.llm_attempt import (
 from ouroboros.deadline_utils import physical_dispatch_timeout
 from ouroboros.pricing import openrouter_has_conditional_media
 from ouroboros.pricing_catalog import pin_tariff
-from ouroboros.llm_stream import consume_stream, consume_stream_async
+from ouroboros.llm_stream import ProviderStreamError, consume_stream, consume_stream_async
 from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.provider_models import OPENAI_API_SURFACES
 from ouroboros.qwencloud import mark_qwencloud_attempt
 from ouroboros.kimi_code import mark_attempt as mark_kimi_attempt
-from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal, standard_retry_send, stream_answered
+from ouroboros.transport_custody import (ProviderNotDispatched, is_processing_refusal, returned_refusal_conflicts,
+                                         standard_retry_send, stream_answered)
 from ouroboros.reasoning_artifacts import (
     note_replay_omission,
     pop_reasoning_pin_note,
@@ -94,7 +95,9 @@ def _before_dispatch(target, candidate, request):
 
 def _retryable_body_error(client: Any, body: Any) -> Optional[Dict[str, Any]]:
     error = client._provider_body_error(body)
-    return None if error and failed_chat_completion_shows_work(body) else error
+    return None if error and (failed_chat_completion_shows_work(body)
+                              or (error.get("code") == 402 or "_stream_receipt" in body) and returned_refusal_conflicts(
+                                  last_physical_attempt_capture(), body, error.get("code"))) else error
 
 
 def _rediscovers_on_failure(driver: Any) -> Any:
@@ -287,31 +290,31 @@ class _RecoveryLadderMixin:
         """
         if str(target.get("provider") or "") != "openrouter":
             return None
+        from ouroboros._usage_response import provider_answer
+        from ouroboros.failure_classification import raised_refusal_conflicts
+        from ouroboros.route_health import provider_content_refusal
+
+        stream = isinstance(failure, ProviderStreamError)
+        if failure is not None and (_is_provider_policy_refusal(failure) or isinstance(failure, ProviderNotDispatched)
+                or is_processing_refusal(failure) or (getattr(failure, "stream_incomplete", False) and not stream)):
+            return None
+        body = _plain(response) if failure is None else refusal_failure_payload(failure)
+        if not isinstance(body, dict) or not isinstance(receipt := body.get("openrouter_metadata"), dict):
+            return None
+        # For this rung only, ignore the selection/attempt facts, never money in that same receipt.
+        verdict = {**body, "openrouter_metadata": {
+            key: value for key, value in receipt.items() if key not in {"attempt", "attempts", "endpoints"}}}
         if failure is None:
-            try:
-                body = response.model_dump()
-            except Exception:
+            status = (cls._provider_body_error(verdict) or {}).get("code")
+            if returned_refusal_conflicts(last_physical_attempt_capture(), verdict, status):
                 return None
-            error = _retryable_body_error(cls, body)
-            if error is None:
-                return None
-            status, receipt = error.get("code"), body.get("openrouter_metadata")
         else:
-            if _is_provider_policy_refusal(failure) or isinstance(failure, ProviderNotDispatched) or is_processing_refusal(failure):
-                return None
-            streamed = getattr(failure, "stream_receipt", None)
-            if getattr(failure, "stream_incomplete", False) and not (
-                    isinstance(streamed, dict) and streamed.get("model_output_received") is False):
-                return None  # output may have reached us: a re-send would repeat a generation
             status = None if getattr(failure, "stream_rejected", False) else getattr(failure, "status_code", None)
-            receipt = getattr(failure, "openrouter_metadata", None)
-            if receipt is None:
-                try:  # the SDK keeps only ``error`` in an HTTP error's body; the response has it all
-                    full = failure.response.json()
-                except Exception:
-                    full = None
-                receipt = full.get("openrouter_metadata") if isinstance(full, dict) else None
-        attempts = receipt.get("attempts") if isinstance(receipt, dict) else None
+            if raised_refusal_conflicts(failure, status, payload=verdict):
+                return None
+        if status == 403 and provider_content_refusal(provider_answer(body), status):
+            return None  # A final policy stop is not an upstream-routing differential.
+        attempts = receipt.get("attempts")
         rows = [row for row in (attempts if isinstance(attempts, list) else []) if isinstance(row, dict)]
         statuses = {row.get("status") for row in rows if type(row.get("status")) is int}
         if not statuses or type(status) is not int or status in statuses:
@@ -543,7 +546,7 @@ class _RecoveryLadderMixin:
             code = 0
         if code != 400:
             return None
-        if "encrypted content" not in str(body_err.get("message") or "").lower():
+        if "encrypted content" not in str(body_err.get("message") or "").lower() or refusal_body_conflicts(resp_dict, code):
             return None
         stripped = self._reroute_same_model_kwargs(target, kwargs)
         if stripped is not None:
@@ -591,6 +594,7 @@ class _RecoveryLadderMixin:
                     if search_server_tool:
                         refusal_failure_payload(error)  # Retain charges on non-tier search failures too.
                     refusal = processing_refusal(target, candidate, error)
+                    mark_kimi_attempt(refusal, target)  # the same profile verdict reaches Accounts and the caller
                     stamp_physical_timing(refusal, t_dispatch)  # a raised send's measured time rides its error
                     if refusal is error:
                         raise
@@ -608,7 +612,7 @@ class _RecoveryLadderMixin:
                 note_wire_send_succeeded(
                     last_physical_attempt_capture(), target,
                     unpriced_add_on=request.unpriced_add_on or (
-                        request.has_nontext_input and openrouter_has_conditional_media(request.model)),
+                        request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)),
                     has_nontext_input=request.has_nontext_input,
                 )
                 note_accepted(target, candidate, result)  # a local route's answer disproves its display facts
@@ -628,7 +632,6 @@ class _RecoveryLadderMixin:
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
                 mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
-                mark_kimi_attempt(exc, target)  # likewise by Kimi Code's documented messages
                 note_wire_send_failed()
                 raise
 
@@ -818,6 +821,7 @@ class _RecoveryLadderMixin:
                         stamp_physical_timing(response, t_dispatch)
                 except Exception as error:
                     refusal = processing_refusal(target, candidate, error)
+                    mark_kimi_attempt(refusal, target)  # the same profile verdict reaches Accounts and the caller
                     stamp_physical_timing(refusal, t_dispatch)  # a raised send's measured time rides its error
                     if refusal is error:
                         raise
@@ -834,7 +838,7 @@ class _RecoveryLadderMixin:
                 note_wire_send_succeeded(
                     last_physical_attempt_capture(), target,
                     unpriced_add_on=request.unpriced_add_on or (
-                        request.has_nontext_input and openrouter_has_conditional_media(request.model)),
+                        request.provider == "openrouter" and request.has_nontext_input and openrouter_has_conditional_media(request.model)),
                     has_nontext_input=request.has_nontext_input,
                 )
                 await note_accepted_async(target, candidate, result)  # as the sync send; store work off the loop
@@ -854,7 +858,6 @@ class _RecoveryLadderMixin:
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
                 mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
-                mark_kimi_attempt(exc, target)  # likewise by Kimi Code's documented messages
                 note_wire_send_failed()
                 raise
 

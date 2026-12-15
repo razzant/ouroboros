@@ -275,7 +275,8 @@ export function createChatInstance({
         onDomWrite: withStableViewport, enhanceMarkdown: enhanceMountedMarkdown, cards: liveCardRecords, cardShown: blockVisible });
     const mainWaiting = isMain ? createMainWaiting({ page, messagesDiv, insertMessageNode, stampNodeTimestamp,
         openSettings, refresh: refreshHeaderControlState, mutate: withStableViewport,
-        decision: () => chatDecision, revealQuestion: (...a) => revealQuestion(...a), reading: () => reading, noticeVisible: () => historyVisible() }) : null;
+        decision: () => chatDecision, revealQuestion: (...a) => revealQuestion(...a), reading: () => reading, noticeVisible: () => historyVisible(),
+        cardWaits: () => modelWaits, online: wsUp, surface: node => taskMaps.surface(node) }) : null;
     const chatDecision = createChatDecision({
         apiFetch, feed: messagesDiv,
         frameNode: chatMedia.bubbleFrameNode,
@@ -349,12 +350,11 @@ export function createChatInstance({
         row: (m, seen) => portals.rememberHeldBinding(m, seen),
         log: (m, seen) => m.data.type === 'owner_continue_admitted' ? portals.keepsContinue(m.data, seen)
             : isMain && m.data.type === 'task_outcome_updated' && isPortal(liveCardRecords.get(m.data.task_id)) || isMyLogThread(m) });
-    // A wait creates its task record; its open/closed state feeds the block predicate, so the block appears and leaves
-    // with the controls (the record and its no-reopen wait ledger stay).
     const modelWaits = createModelWaitController({
+        chatId,
         getRecord: (id, create = true) => (create ? getLiveCardRecord(id) : liveCardRecords.get(id)),
         openSettings, onDomWrite: withStableViewport, notify: showToast,
-        onChange: (id) => { ensureLiveCardVisible(liveCardRecords.get(id)); syncChatStatus(); },
+        onChange: (id) => { ensureLiveCardVisible(liveCardRecords.get(id)); syncChatStatus(); mainWaiting?.refresh(id); },
     });
     const cardRowAnchors = createPlacedCardAnchors({ repaint: record => renderLiveCardTimeline(record),
         updateCount: updateLiveCardCount, withStableViewport });
@@ -520,7 +520,7 @@ export function createChatInstance({
         append: (msg, text, opts) => appendProjectRow(addMessage, msg, text, opts), actionsOf: ensureLiveActionsEl,
         card: { get: getLiveCardRecord, show: ensureLiveCardVisible, reanchor: reanchorTaskCard, hasWork: blockHasWork,
             restore: (r, hold) => { const changed = restoreCardActivity(r, hold); return markReviewAnchor(r) || changed; },
-            meta: renderLiveCardMeta, controls: syncCancelRunButton, finish: finishLiveCardMutation, note: noteTaskDetails,
+            meta: renderLiveCardMeta, controls: r => (mainWaiting?.holdPortal(r), syncCancelRunButton(r)), finish: finishLiveCardMutation, note: noteTaskDetails,
             missing: observeMissingManagedTask, summary: appendTaskSummaryToLiveCard, admit: (...a) => episodes.admitted(...a),
             collapse: (record) => (explicitCardExpansion.delete(record.groupId), record.root.dataset.expanded === '1'
                 && setLiveCardExpanded(record, false)) } });
@@ -582,11 +582,8 @@ export function createChatInstance({
         changedOffers(liveCardRecords, before, workState).filter(r => !isPortal(r)).forEach(syncCancelRunButton);
         syncHeaderControlState(data ?? { accounting: { available: false } });
         portals.sync(data, Array.isArray(data?.works) ? workState.episodes : null);
-        mainWaiting?.snapshot(data, snapshotRequestedAt);
         hostStart.read(data);
-        const activities = Array.isArray(data?.active_chat_activities)
-            ? data.active_chat_activities
-            : data?.active_direct_turns;
+        const activities = modelWaits.roomSnapshot(data, wsUp());
         if (Array.isArray(activities)) {
             withStableViewport(() => {
                 hydrateDirectActivities(activities, snapshotRequestedAt,
@@ -595,10 +592,11 @@ export function createChatInstance({
             });
             for (const activity of activities) {
                 if (activity.required_question) chatDecision.appendActivityQuestion(activity.required_question, snapshotRequestedAt);
-                if (Number(activity.chat_id ?? 1) === chatId) modelWaits.observe(activity.activity_id, activity);
+                modelWaits.observeActivity(activity);
                 noteHandoverAttempt(liveCardRecords.get(activity.activity_id), activity, withStableViewport);
             }
         }
+        mainWaiting?.snapshot(data, snapshotRequestedAt);
         syncChatStatus();
     }
 
@@ -3268,6 +3266,8 @@ export function createChatInstance({
     // decided now (custody) and both are drawn on its return (`stay`).
     onWs('close', () => {
         chatDecision.look(true);
+        mainWaiting?.setConnected(false);
+        modelWaits.roomSnapshot(null);
         if (!unopened()) {
             closedSinceOpen = true; catchUp.cancel(undefined, true);
             historyReadAbort?.abort(); historyPager.cancelArrivals();
@@ -3281,7 +3281,6 @@ export function createChatInstance({
     function showOutage(doubted) {
         unconfirmed.unsettle(doubted);
         workState = reconcileWorkState(workState, null, chatId);
-        mainWaiting?.setConnected(false);
         withStableViewport(() => {
             for (const [id, activity] of activeDirectActivities) {
                 activeDirectActivities.set(id, { ...activity, _activityUnconfirmed: true });
@@ -3355,6 +3354,7 @@ export function createChatInstance({
         leave: () => {
             if (leaving) return;
             sharedRead.flush();
+            modelWaits.roomSnapshot(null);
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
             catchUp.cancel();  // its return reads, and says so, anew
             // Left in an outage (down after the page's socket opened), it will not hear the reconnect that forgets a

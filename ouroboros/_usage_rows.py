@@ -13,6 +13,7 @@ historical names.
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
@@ -20,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 
 from ouroboros.usage_ledger import _number
 from ouroboros._usage_money import (
-    ZERO_CASH, billing_group_key, cash_contribution, decimal_of, exact_money, exceeds_limit, known_room,
+    ZERO_CASH, billing_group_key, cash_contribution, decimal_of, durable_literals, exact_money, exceeds_limit, known_room,
     monetary_scope_key, render_cash,
 )
 
@@ -29,6 +30,24 @@ REVIEW_ATTRIBUTION_KEYS = ("review_skill", "review_wave_id", "review_slot_id")
 # skill review its skill. A wave alone marks a review that runs its executor directly (advisory,
 # deep self-review); its rows stay with the generic reconciliation and cost refresh (#1544).
 REVIEW_CUSTODY_KEYS = ("review_skill", "review_slot_id")
+
+# A subscription session's observed model and token counts are not its one-shot identity.
+_ONE_SHOT_IDENTITY = {
+    "external_unmetered": ("kind", "model", "provider", "task_id", "root_task_id", "parent_task_id",
+                           "category", "source", "prompt_tokens", "completion_tokens", "external_dispatch_id_sha256"),
+    "subscription_session": ("kind", "provider", "task_id", "root_task_id", "parent_task_id", "category",
+                             "source", *REVIEW_ATTRIBUTION_KEYS, "subscription_route", "session_id_sha256"),
+}
+_LEGACY_IDENTITY = ("kind", "provider", "task_id", "root_task_id", "category", "source")
+
+
+def one_shot_identity(row: Dict[str, Any]) -> str:
+    """Replay key, byte-identical for a legacy omitted review key and its explicit empty value."""
+    keys = _ONE_SHOT_IDENTITY.get(str(row.get("kind") or ""), _LEGACY_IDENTITY)
+    values = {key: str(row.get(key) or "") if key in REVIEW_ATTRIBUTION_KEYS else
+              durable_literals(row.get(key), key) for key in keys}
+    return json.dumps(values, sort_keys=True, separators=(",", ":"), default=str)
+
 
 # Earliest cap/attribution binding per root and billing group (usage_admission).
 BINDING_KEYS = ("root_task_id", "billing_group_id", "billing_group_limit_usd", "billing_group_limit_source",

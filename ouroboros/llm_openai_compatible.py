@@ -32,7 +32,7 @@ from ouroboros.openai_responses import (
 )
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
-from ouroboros.qwencloud import qwencloud_completion_tokens, qwencloud_effort
+from ouroboros.qwencloud import is_qwencloud_target, qwencloud_completion_tokens, qwencloud_effort
 from ouroboros.kimi_code import is_kimi_code, project_reasoning_echo, stamp_reasoning_echo, tool_schemas
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
@@ -613,8 +613,8 @@ class _OpenAICompatibleLaneMixin:
         A Responses reply is read through ``openai_responses.completion_view`` and leaves with its exact items
         and terminal facts attached (``attach_reply_facts``); every other step is the one Chat takes."""
         responses_facts = None
-        cost, cost_invalid, cost_basis = response_reported_price(
-            resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
+        cost, cost_invalid, cost_basis, _ = response_reported_price(
+            resp_dict, dict(resp_dict.get("usage") or {}), wire_completion)
         if responses_route(target):
             # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
             details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None
@@ -677,8 +677,9 @@ class _OpenAICompatibleLaneMixin:
         # caller classifies it as a real rate_limit/provider_transient instead of
         # a blank finish_reason=null "incomplete response".
         _body_err = self._provider_body_error(resp_dict)
-        if _body_err:
-            usage["provider_error"] = body_error_facts(_body_err, self._is_transient_body_error(_body_err))
+        if _body_err:  # a QwenCloud profile row's error reads by that endpoint's own reference (``ouroboros.qwencloud``)
+            usage["provider_error"] = {**body_error_facts(_body_err, self._is_transient_body_error(_body_err), body=resp_dict, target=target),
+                                       **({"qwencloud": True} if is_qwencloud_target(target) else {})}
         choices = resp_dict.get("choices") or [{}]
         first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
         msg = dict(first_choice.get("message") or {})
@@ -793,7 +794,7 @@ class _OpenAICompatibleLaneMixin:
         if written is not None and (responses_facts is None or written or write_split or "cache_write_tokens" in usage):
             usage["cache_write_tokens"] = written
 
-        usage["provider"] = str(target.get("provider") or "openrouter")
+        usage["provider"] = str(target.get("provider") or "unknown")
         from ouroboros.provider_connections import PROVIDER_KINDS
         if target.get("connection") or usage["provider"] in PROVIDER_KINDS:
             usage["connection"] = str(target.get("connection") or "default")
@@ -805,10 +806,11 @@ class _OpenAICompatibleLaneMixin:
         if usage.get("cost") is None and not usage.get("cost_invalid"):
             from ouroboros._usage_settlement import settled_cost_facts
 
-            usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount (DeepSeek, manual), never a fresh price
+            usage.update(settled_cost_facts(usage, attempt_id=target.get("received_attempt_id") or ""))
         counts = text_token_counts(usage)  # the ledger's reading: an unreported count stays None, never 0
         has_nontext_input = bool(target.get("received_has_nontext_input"))
-        if (usage.get("cost") is None and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")
+        if (usage["provider"] not in {"cloudru", "unknown"} and usage.get("cost") is None
+                and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")
                 and any(counts)):
             from ouroboros._usage_settlement import has_nontext_usage
             from ouroboros.pricing import estimate_cost_optional

@@ -199,6 +199,7 @@ ouroboros/ — agent core and shared runtime (§6)
   _usage_cache_splits.py — process-local cache split; missing entry prices full cache write (§6)
   _usage_settlement.py — usage/price evidence projected outside ledger tx (§6 Budget tracking)
   usage_store.py, usage_journal.py, openrouter_cost.py — `state/usage.sqlite`, journal import/export, OpenRouter receipts (USAGE_STORE.md)
+  _usage_open_sets.py — indexed open attempts for recovery, Stop and receiver custody (USAGE_STORE.md)
   usage_origin.py — usage scopes, immutable billing/cause attribution (§6 Budget tracking; USAGE_STORE.md)
   cost_projection.py — sole task-cost projection (`accounted_upper_bound_usd`, null ≠ $0.00) (§6 Budget tracking)
   synthesis_cost_text.py — task_summary cost fields
