@@ -542,7 +542,9 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                            for key in ("sha256", "size")):
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
                 else:
-                    measured = copy_artifact_file(origin, staging, expected=expected)
+                    # Keep the source's mode without copying flags that can block rename or cleanup.
+                    mode = stat.S_IMODE(pathlib.Path(origin).stat().st_mode)
+                    measured = copy_artifact_file(origin, staging, expected=expected, mode=mode)
                     owned = staging.lstat()
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional
                 if receiving is not None:

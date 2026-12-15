@@ -472,8 +472,10 @@ requesting another.
 
 The selecting task's artifact store retains verified bytes under
 `source_handles/delegated_readonly_inputs/<invocation|scheduled-<child>>/inputs/selected/<sha256[:16]>/<name>`
-with an `inputs.json` source map. Ordinary local file copies use the same verified stream as automatic
-lineage staging. A failed retention attempt removes its incomplete folder when it can still verify ownership.
+with an `inputs.json` source map. Ordinary local selections and their restaged copies use the verified
+copier with the source's permission bits and fresh timestamps. Immutable or append-only sources stream
+without passing on flags that would block renaming or removal. A failed retention attempt removes its
+incomplete folder when it can still verify ownership.
 A schedule receipt gives the caller its absolute
 `read_file` address, subject to ordinary read policy. A colliding occupied address refuses. Long paths
 can still fail on Windows. Source handles survive drive retirement, stay out of

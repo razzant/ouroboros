@@ -24,15 +24,85 @@ def test_admitted_placed_source_handle_carries_digest_to_copy(tmp_path, monkeypa
     copy_file = artifacts.copy_artifact_file
     expectations = []
 
-    def observe_copy(source, destination, *, expected):
+    def observe_copy(source, destination, *, expected, mode):
         expectations.append(expected)
-        return copy_file(source, destination, expected=expected)
+        return copy_file(source, destination, expected=expected, mode=mode)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", observe_copy)
     selected = resolve_selection(ctx, [{"root": ref["root"], "path": ref["path"]}])
     [receipt] = copy_selection(selected, tmp_path / "copy")
     assert expectations == [{"sha256": ref["sha256"]}]
     assert receipt["sha256"] == ref["sha256"] and pathlib.Path(receipt["local"]).read_bytes() == data
+
+
+@pytest.mark.parametrize("flag", [
+    pytest.param(0, id="stream-without-copystat"),
+    pytest.param(stat.UF_IMMUTABLE, id="macos-immutable",
+                 marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS file flags")),
+    pytest.param(stat.UF_APPEND, id="macos-append-only",
+                 marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS file flags")),
+])
+def test_selected_files_stage_and_retire_without_source_flags(tmp_path, monkeypatch, flag):
+    from ouroboros import artifact_storage, delegate_readonly_inputs as inputs
+
+    ctx = _payload_ctx(tmp_path, monkeypatch)
+    ctx.task_metadata["resource_intent"] = {"kind": "explicit_none"}
+    source = (ctx.drive_root / "task_drives" / ctx.task_id / "brief.txt").resolve()
+    source.parent.mkdir(parents=True)
+    body = b"selected bytes\n"
+    source.write_bytes(body)
+    source.chmod(0o600)
+    selection = [{"root": "task_drive", "path": source.name}]
+    digest = hashlib.sha256(body).hexdigest()
+
+    if not flag:
+        monkeypatch.setattr(artifact_storage, "clone_file", lambda *_: False)
+        real_copystat = shutil.copystat
+
+        def blocking_copystat(origin, target, **kwargs):
+            if pathlib.Path(origin) == source:
+                raise PermissionError("selected source metadata would block removal")
+            return real_copystat(origin, target, **kwargs)
+
+        monkeypatch.setattr(shutil, "copystat", blocking_copystat)
+
+    try:
+        if flag:
+            os.chflags(source, flag)
+        retained_root = inputs._retained_root(ctx, "success")
+        delivery = inputs.prepare_readonly_inputs(ctx, "success", selection)
+        [row] = delivery.selected
+        assert (row["sha256"], row["size"]) == (digest, len(body))
+        for path in (pathlib.Path(row["retained"]), pathlib.Path(row["local"])):
+            assert path.read_bytes() == body and not path.samefile(source)
+            if os.name != "nt":
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+            if flag:
+                assert path.stat().st_flags & flag == 0
+        shutil.rmtree(delivery.scope_root)
+        shutil.rmtree(retained_root)
+
+        failed_root = inputs._retained_root(ctx, "failure")
+
+        def fail_manifest(root, _lineage, rows):
+            assert root == failed_root
+            [copied] = rows
+            assert pathlib.Path(copied["local"]).read_bytes() == body
+            raise OSError("manifest could not be written")
+
+        monkeypatch.setattr(inputs, "_write_manifest", fail_manifest)
+        with pytest.raises(OSError, match="manifest could not be written"):
+            inputs.prepare_readonly_inputs(ctx, "failure", selection)
+        assert not failed_root.exists()
+        assert source.read_bytes() == body
+        if flag:
+            assert source.stat().st_flags & flag == flag
+    finally:
+        if flag:
+            # A failing regression can leave a flagged temporary behind. Only these fixture files share the name.
+            for path in tmp_path.rglob("*brief.txt*"):
+                if path.is_file() and (flags := path.stat().st_flags) & flag:
+                    os.chflags(path, flags & ~flag)
 
 
 def test_readonly_source_permissions_do_not_prevent_exact_session_input(tmp_path, monkeypatch):

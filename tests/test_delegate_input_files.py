@@ -440,11 +440,11 @@ def test_a_copy_failure_is_never_prepared(tmp_path, monkeypatch, failure):
     real = artifacts.copy_artifact_file
     calls = []
 
-    def flaky(source, destination, *, expected=None):
+    def flaky(source, destination, **kwargs):
         calls.append(source)
         if len(calls) == 2:
             raise failure
-        return real(source, destination, expected=expected)
+        return real(source, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", flaky)
     result = _start(ctx, input_files=selection)
@@ -1866,10 +1866,10 @@ def test_unattempted_range_products_keep_their_immutable_range_identity(tmp_path
     commits, _trees = _range_fixture(ctx.repo_dir / "nested")
     real = artifacts.copy_artifact_file
 
-    def flaky(source, destination, *, expected=None):
+    def flaky(source, destination, **kwargs):
         if pathlib.Path(source).name == "range.json":
             raise OSError("artifact source changed during read")
-        return real(source, destination, expected=expected)
+        return real(source, destination, **kwargs)
 
     monkeypatch.setattr(artifacts, "copy_artifact_file", flaky)
     result = _start(ctx, input_files=[{"git_range": {"repository": "nested", "base": "before", "head": "after"}}])
