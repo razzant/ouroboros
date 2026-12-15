@@ -107,6 +107,6 @@ ARCHITECTURE §8 and `.github/workflows/ci.yml` own the artifact pipeline; keep 
 - Proof/notes log every job conclusion plus `FLAKY` and `ACCEPTED` tests; no tag waives a lane.
 - Releases are draft-first with per-tag concurrency, revalidating the remote annotated tag against the event SHA before drafting/publishing; reruns never overwrite published releases.
 - Vendor smokes report separately (only the RED OS CI image fetch uses its registry CA) and never gate release.
-- Native Linux builds need Jammy x86_64 and authenticated source indices (missing exact sources fail capture; other builders keep host backend); CI keeps complete/partial sources 30 days, and recipient delivery stays a release obligation.
+- Native Linux needs Jammy x86_64 and authenticated sources. Missing versions fail capture. CI retains partials for 30 days. Release requires the matching archive, build checksum and verified upload. Other builders keep the host backend.
 - Release AppImage smoke stays headless ([Native GTK qualification](../../packaging/appimage/README.md) is separate); local `OUROBOROS_SKIP_PLAYWRIGHT_INSTALL_DEPS=1` skips host-lib installs only, not browser bundling, disclosing unproven host compatibility.
 - Later checksums are not build provenance, an SBOM or packaged smoke evidence.

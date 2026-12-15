@@ -272,7 +272,7 @@ def test_completed_chat_zero_respects_work_and_billing_order(isolated, monkeypat
     assert ua.usage_projection(isolated)["unresolved_upper_bound_usd"] == (2 if amount is None else 0)
 
 
-@pytest.mark.parametrize("ending", ["done", "read-error", "sse-error"])
+@pytest.mark.parametrize("ending", ["done", "close-error", "read-error", "sse-error"])
 @pytest.mark.parametrize("later,amount", [
     pytest.param(0.40, None, id="positive-prices-disagree"),
     pytest.param(0.20, 0.20, id="positive-prices-agree"),
@@ -290,6 +290,10 @@ def test_chat_reconciles_two_terminal_prices(isolated, ending, later, amount):
         assert message["content"] == "answer"
         assert (usage["cost"], usage["cost_final"], bool(usage.get("cost_invalid"))) == (
             amount, amount is not None, amount is None)
+    elif ending == "close-error":
+        with pytest.raises(RuntimeError, match="synthetic close failure") as failed:
+            run_driver(Wire([*chunks, b"data: [DONE]\n\n"], close_error=RuntimeError("synthetic close failure")))
+        assert failed.value.stream_receipt["complete"] is True
     elif ending == "sse-error":
         chunks.append(b'data: {"error":{"type":"api_error","message":"synthetic stream error"}}\n\n')
         with pytest.raises(ProviderStreamError) as failed:

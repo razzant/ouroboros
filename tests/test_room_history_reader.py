@@ -266,7 +266,7 @@ def test_real_child_replays_project_evidence_managed_wait_and_paused_review_owne
     seed_result(root, "project-live", {**task, "root_task_id": "project-live", "status": "running", "tool_calls": 2})
 
     role = deployment_policy.CHECKER_ROLE
-    monkeypatch.setattr(deployment_policy, "managed_model_roles", lambda: frozenset({role}))
+    monkeypatch.setattr(deployment_policy, "checker", lambda: deployment_policy.Checker("fixture-model"))
     dialogue_store.append(root, "progress", {"type": "task_model_wait", "task_id": "checker-author",
                                             "chat_id": chat, "ts": stamp, "role": role, "wait_id": "checker-fixture",
                                             "revision": 1, "task_attempt": 1, "state": "waiting", "is_progress": False})

@@ -1,7 +1,7 @@
 """The real server and SPA keep a refused API turn actionable across restarts."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Event
 from typing import NamedTuple
@@ -307,6 +307,35 @@ def _capture_wait(page, action, frames, label):
             page.screenshot(path=str(frames / f"{label}-{size}-{theme}.png"), animations="disabled")
     page.evaluate("() => { document.documentElement.style.zoom = ''; }")
     page.set_viewport_size(DESKTOP)
+    page.locator('html[data-layout="docked"]').wait_for(state='attached')
+
+
+def _click_once(page, button, trace=None):
+    from playwright.sync_api import Error as PlaywrightError
+
+    # Keep Playwright's normal stable-box, hit-target and enabled checks after the shell returns to desktop.
+    button = button.and_(page.locator(':not([inert], [inert] *)'))
+    observe = button.evaluate_handle("""button => {
+        const facts = {clicked: false, exact_click: false};
+        let count = 0;
+        const see = event => {
+            facts.clicked ||= event.isTrusted;
+            facts.exact_click = ++count === 1 && event.isTrusted && event.composedPath().includes(button)
+                && !button.matches(':disabled') && !button.closest('[inert]');
+        };
+        document.addEventListener('click', see, true);
+        return () => { document.removeEventListener('click', see, true); return facts; };
+    }""")
+    facts = {"clicked": False, "exact_click": False}
+    try:
+        button.click()
+    finally:
+        with suppress(PlaywrightError):
+            facts = observe.evaluate('read => read()')
+            observe.dispose()
+        if trace is not None:
+            trace.update(facts)
+    assert facts["exact_click"], facts
 
 
 def _post_to(page, server, path):
@@ -314,13 +343,78 @@ def _post_to(page, server, path):
                                 and response.request.method == 'POST')
 
 
+def _decision_request_id(body, task_id, row, action):
+    if (isinstance(body, dict) and body.get("decision_id") == f'model_wait:{task_id}:{row["wait_id"]}'
+            and body.get("revision") == row["revision"] and body.get("action") == action):
+        return body.get("request_id")
+    return None
+
+
 def _decision_response(response, task_id, row, action):
     body, answer = response.request.post_data_json, response.json()
     assert response.ok and answer["ok"] is True, answer
-    assert body["decision_id"] == f'model_wait:{task_id}:{row["wait_id"]}' and body["revision"] == row["revision"], body
-    assert body["action"] == action and body["request_id"], body
-    assert answer["wait"]["wait_id"] == row["wait_id"], answer
-    return body
+    request_id = _decision_request_id(body, task_id, row, action)
+    assert request_id, body
+    assert answer["request_id"] == request_id and answer["decision_id"] == body["decision_id"], answer
+    observed = answer["wait"]
+    assert (observed["wait_id"], observed["task_attempt"]) == (row["wait_id"], row["task_attempt"]), answer
+    return body, observed
+
+
+def _retry_wait_facts(result, current, request_id, trace):
+    rows = result.get("model_waits") or {}
+    waiting = [row for row in rows.values() if row["state"] == "waiting"]
+    attempt = current["task_attempt"]
+    trace["old_waiting"] = any(row["task_attempt"] < attempt for row in waiting)
+    trace["fresh_wait"] |= any(row["task_attempt"] == attempt and row["wait_id"] != current["wait_id"] for row in waiting)
+    prior = rows.get(current["wait_id"]) or {}
+    if request_id and prior.get("task_attempt") == attempt:
+        trace["pending"] |= (prior.get("pending_action") or {}).get("request_id") == request_id
+        trace["applied"] |= prior.get("resolution") == "retry_requested" and prior.get("applied_request_id") == request_id
+
+
+def _retry_after_resume(page, server, stub, oracle, work_id, current, wait, decisions, trace):
+    from playwright.sync_api import Error as PlaywrightError
+
+    from ouroboros.store_connections import StoreError
+
+    # 0 setup, 1 press, 2 await HTTP, 3 validate receipt, 4 await the new refusal, 5 Retry proved.
+    trace["phase"] = 1
+    try:
+        with _post_to(page, server, '/api/decisions') as retried:
+            _click_once(page, wait.get_by_role('button', name='Try again', exact=True), trace)
+            trace["phase"] = 2
+        trace["phase"] = 3
+        trace["http"] = retried.value.status
+        retry, ack = _decision_response(retried.value, work_id, current, "retry")
+        trace["accepted"] = True
+        trace["pending"] = (ack.get("pending_action") or {}).get("request_id") == retry["request_id"]
+        assert decisions == [retry], decisions
+
+        trace["phase"] = 4
+        # A retained pre-Resume row can still say "waiting". It is not the next refusal on this attempt.
+        next_wait = wait_until(lambda: _live_wait(
+            oracle, work_id, after_attempt=current["task_attempt"] - 1, excluding=current["wait_id"]), 60)
+        assert next_wait and next_wait["task_attempt"] == current["task_attempt"], next_wait
+        trace["fresh_wait"] = True
+        _check_wait(next_wait, "api_key_billing")
+        result = oracle.task_result(work_id)
+        _retry_wait_facts(result, current, retry["request_id"], trace)
+        prior = result["model_waits"][current["wait_id"]]
+        assert prior["task_attempt"] == current["task_attempt"], prior
+        assert prior["resolution"] == "retry_requested" and prior["applied_request_id"] == retry["request_id"], prior
+        stub.assert_solve_posts(3)
+        trace["phase"] = 5
+        return retry, next_wait
+    finally:
+        if trace["phase"] != 5:
+            # Observe without waiting for a reply that may never come; keep the original failure.
+            with suppress(PlaywrightError):
+                trace["withheld"] = any("Your choice was not sent." in text
+                                        for text in wait.locator('[data-wait-notice]').all_text_contents())
+            with suppress(StoreError, OSError):
+                request_id = _decision_request_id(decisions[0] if decisions else None, work_id, current, "retry")
+                _retry_wait_facts(oracle.task_result(work_id), current, request_id, trace)
 
 
 def _saved_hold(oracle, work_id, before):
@@ -354,6 +448,9 @@ def test_main_stop_and_same_work_key_wait_after_server_restart(engine_browser, t
     engine, browser, candidate = engine_browser
     frames = producer_evidence_dir(tmp_path, "api-key-recovery", env="OUROBOROS_BROWSER_EVIDENCE_OUT") / engine
     frames.mkdir(parents=True, exist_ok=True)
+    # The per-engine trace retains only positive observations (False/0 also cover unavailable evidence).
+    trace = dict(phase=0, clicked=False, exact_click=False, posted=False, http=0, accepted=False,
+                 pending=False, applied=False, old_waiting=False, fresh_wait=False, withheld=False)
     errors = PageErrors(None, engine)
     instance = tmp_path / "instance"
     with _RefusingProvider() as stub:
@@ -397,12 +494,12 @@ def test_main_stop_and_same_work_key_wait_after_server_restart(engine_browser, t
                         _evidence(fresh, frames, "main-auth-refreshed")
                     _capture_wait(page, card, frames, "main-auth")
                     stub.assert_solve_posts()
-                    stop.click()  # the card's trigger opens its menu; the menu's Stop now is the stop itself
+                    _click_once(page, stop)  # the card's trigger opens its menu; Stop now is the stop itself
                     stop_now = page.get_by_role('menuitem', name='Stop now', exact=True)
                     expect(stop_now).to_be_enabled()
                     _evidence(page, frames, "main-stop-menu")
                     with _post_to(page, server, f'/api/tasks/{direct_id}/cancel') as stopped:
-                        stop_now.click()
+                        _click_once(page, stop_now)
                     stop_request = stopped.value.request.post_data_json
                     assert stopped.value.ok and stopped.value.json()["ok"] is True
                     assert stop_request.get("cascade") is True and stop_request["stop_action_id"], stop_request
@@ -443,8 +540,19 @@ def test_main_stop_and_same_work_key_wait_after_server_restart(engine_browser, t
                 with _page(browser, errors) as page:
                     page.add_init_script(EDITOR_WATCH)
                     decisions = []  # every owner decision this page sends, in order
-                    page.on("request", lambda request: decisions.append(request.post_data_json)
-                            if request.method == "POST" and request.url == server.base_url + "/api/decisions" else None)
+
+                    def decision_post(request):
+                        return request.method == "POST" and request.url == server.base_url + "/api/decisions"
+
+                    def record_post(request):
+                        if decision_post(request):
+                            if 1 <= trace["phase"] < 5:
+                                trace["posted"] = True
+                            decisions.append(request.post_data_json)
+
+                    page.on("request", record_post)
+                    page.on("response", lambda response: trace.update(http=response.status)
+                            if 1 <= trace["phase"] < 5 and not trace["http"] and decision_post(response.request) else None)
                     page.goto(server.base_url, wait_until="domcontentloaded")
                     resume = _action_card(page, work_id).locator('[data-resume-run]')
                     expect(resume).to_be_enabled(timeout=30_000)
@@ -452,7 +560,7 @@ def test_main_stop_and_same_work_key_wait_after_server_restart(engine_browser, t
                     expect(_action_card(page, work_id).locator('.model-wait-row')).to_be_hidden()
                     stub.assert_solve_posts(1)
                     with _post_to(page, server, f'/api/tasks/{work_id}/resume') as resumed:
-                        resume.click()
+                        _click_once(page, resume)
                     assert resumed.value.ok and resumed.value.json()["ok"] is True, resumed.value.text()
                     current = wait_until(lambda: _live_wait(oracle, work_id, after_attempt=billing["task_attempt"]), 60)
                     assert current and current["task_attempt"] == held_attempt, (current, held_attempt)
@@ -466,43 +574,42 @@ def test_main_stop_and_same_work_key_wait_after_server_restart(engine_browser, t
                     stub.assert_solve_posts(2)
                     assert decisions == [], decisions  # the restart and the Resume chose no Retry
 
-                    with _post_to(page, server, '/api/decisions') as retried:
-                        wait.get_by_role('button', name='Try again', exact=True).click()
-                    retry = _decision_response(retried.value, work_id, current, "retry")
-                    assert decisions == [retry], decisions
-                    next_wait = wait_until(lambda: _live_wait(oracle, work_id, excluding=current["wait_id"]), 60)
-                    assert next_wait and next_wait["task_attempt"] == current["task_attempt"], next_wait
-                    _check_wait(next_wait, "api_key_billing")
-                    prior = oracle.task_result(work_id)["model_waits"][current["wait_id"]]
-                    assert prior["resolution"] == "retry_requested" and prior["applied_request_id"] == retry["request_id"], prior
-                    stub.assert_solve_posts(3)
+                    retry, next_wait = _retry_after_resume(page, server, stub, oracle, work_id, current, wait, decisions, trace)
 
                     wait, _ = _card(page, card, next_wait, title="Provider declined billing")
                     _only_native_editor(page, work_id, next_wait)
                     served_model = _api(server.base_url, "GET", "/api/settings")["OUROBOROS_MODEL"]
                     assert served_model == MOCK_SLUG, served_model
-                    wait.get_by_role('button', name='Change model or account', exact=True).click()
+                    _click_once(page, wait.get_by_role('button', name='Change model or account', exact=True))
                     source = wait.locator('[data-model-role-source]')
                     expect(source).to_have_value('api:openai-compatible')
                     model = wait.locator('[data-model-role-model]')
                     model.fill(AVAILABLE_MODEL)
                     model.press('Tab')
+                    expect(model).to_have_value(AVAILABLE_MODEL)
+                    wait.locator('[data-wait-picker]').scroll_into_view_if_needed()
+                    _evidence(page, frames, 'switch-editor')
                     with _post_to(page, server, '/api/decisions') as switched:
-                        wait.get_by_role('button', name='Apply to this task', exact=True).click()
-                    change = _decision_response(switched.value, work_id, next_wait, "switch")
+                        _click_once(page, wait.get_by_role('button', name='Apply to this task', exact=True))
+                    change, _ = _decision_response(switched.value, work_id, next_wait, "switch")
                     assert change["persist_role"] is False and change["model"] == f"openai-compatible::{AVAILABLE_MODEL}", change
                     final = wait_durable_result(oracle, work_id, timeout=60)
                     assert final["status"] == "completed" and RECOVERED in str(final.get("result")), final
                     assert final["task_attempt"] == current["task_attempt"], final
                     last = final["model_waits"][next_wait["wait_id"]]
                     assert last["resolution"] == "model_switched" and last["applied_request_id"] == change["request_id"], last
+                    expect(card.locator('[data-live-phase]')).to_have_text('Done', timeout=30_000)
+                    expect(wait).to_have_count(0)
+                    card.scroll_into_view_if_needed()
+                    _evidence(page, frames, 'switch-done')
                     stub.assert_solve_posts(3, switched=True)
-                    assert len(decisions) == 2 and decisions[1] == change, decisions
+                    assert decisions == [retry, change], decisions
                     # The task-only switch leaves the Settings read served just before it unchanged.
                     assert _api(server.base_url, "GET", "/api/settings")["OUROBOROS_MODEL"] == served_model
             finally:
                 server.stop()
         finally:
+            (frames / "main-retry-trace.json").write_text(json.dumps(trace, indent=2), encoding="utf-8")
             (frames / "provider-posts.json").write_text(json.dumps(stub.requests, indent=2), encoding="utf-8")
             (frames / "page-errors.json").write_text(json.dumps(errors.report(), indent=2), encoding="utf-8")
         assert not errors.unexpected(), errors.report()

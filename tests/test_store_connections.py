@@ -343,7 +343,10 @@ def test_an_idle_close_does_not_stop_an_unrelated_lease_or_look_drained(tmp_path
     try:
         assert closing.wait(10)
         neighbor.start()
-        assert finished.wait(10)
+        # Finish the neighbor's thread-exit close before eviction opens the same file.
+        # On Windows those two SQLite operations can contend independently of the pool guard.
+        neighbor.join(10)
+        assert not neighbor.is_alive() and finished.is_set()
     finally:
         release.set()
         retiring.join(20)

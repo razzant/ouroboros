@@ -1139,7 +1139,9 @@ class TaskModelWait:
                             if harness:
                                 row["credential_harness"] = harness
                                 self._publish(row)
-                        if row["auto_continue"]:
+                        with self.lock:
+                            automatic = row["auto_continue"]
+                        if automatic:
                             from ouroboros.llm_claudexor import catalog_admits_model
 
                             catalog = llm.claudexor_model_catalog(source, account_intent or None, requested_model=native_model,
@@ -1155,7 +1157,10 @@ class TaskModelWait:
                     backoff = min(backoff * 2, config.NETWORK_WAIT_BACKOFF_MAX_SEC)
                 if passive:
                     check_control()
-                    current = self._publish(row, resolution=passive, passive_claim=unconfirmed)
+                    with self.lock:  # A sibling can apply Off while the catalog is in flight.
+                        if passive == "resource_available" and not row["auto_continue"]:
+                            continue
+                        current = self._publish(row, resolution=passive, passive_claim=unconfirmed)
                     if current is None:
                         resolution = passive
                         if passive == ROUTE_MOVED_WAKE and rebind is None:
@@ -1473,11 +1478,21 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                 "credential_profile_id": account if account is not None else model_role_option(
                     MODEL_ACCOUNTS_KEY, role, model=values["model"], use_local=bool(values.get("use_local")))}
 
-    def record_attempts(attempts, error):
+    def begin_wait(context, receiver, error, values, attempts, quota_ids, *, check_api_key_refusal=False):
+        error.model_role_route = route_projection(values)
+        propagate_model_control(error)
+        if check_api_key_refusal:
+            api_key_refusal(values, error=error)
+        current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
+        quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
+        error.unstarted_quota_attempt_ids = quota_ids
+        if not can_wait(context, receiver, error, values):
+            raise
         attempts.extend(getattr(error, "ledger_attempt_ids", []))
         attempt_id = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", "")
         if attempt_id:
             attempts.append(attempt_id)
+        return quota_ids
 
     def api_key_refusal(values, **outcome):
         from ouroboros import failure_classification, transport_custody
@@ -1514,14 +1529,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                         result[1]["model_role_route"] = route
                         return merged(result, attempts)
                 except Exception as error:
-                    error.model_role_route = route_projection(values)
-                    propagate_model_control(error)
-                    current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
-                    quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
-                    error.unstarted_quota_attempt_ids = quota_ids
-                    if not can_wait(context, receiver, error, values):
-                        raise
-                    record_attempts(attempts, error)
+                    quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids)
                     cancelled = threading.Event()
                     waiter = asyncio.create_task(asyncio.to_thread(context.wait, receiver, error, values, cancelled))
                     try:
@@ -1556,15 +1564,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                     result[1]["model_role_route"] = route
                     return merged(result, attempts)
             except Exception as error:
-                error.model_role_route = route_projection(values)
-                propagate_model_control(error)
-                api_key_refusal(values, error=error)
-                current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
-                quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
-                error.unstarted_quota_attempt_ids = quota_ids
-                if not can_wait(context, receiver, error, values):
-                    raise
-                record_attempts(attempts, error)
+                quota_ids = begin_wait(context, receiver, error, values, attempts, quota_ids, check_api_key_refusal=True)
                 values = context.wait(receiver, error, values)
                 preparation = context.reprepare(values["model_role"], values)
     return synchronous

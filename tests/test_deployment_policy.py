@@ -1055,7 +1055,8 @@ def test_a_wait_card_cannot_switch_the_managed_supervisor(install, monkeypatch, 
     monkeypatch.setattr(task_queue, "DRIVE_ROOT", root)
     write_task_result(root, "task-one", "running")
     mutate_wait(root, "task-one", "wait-one",
-                lambda _previous: {"state": "waiting", "revision": 1, "task_attempt": 1, "role": "safety"})
+                lambda _previous: {"wait_id": "wait-one", "state": "waiting", "revision": 1,
+                                   "task_attempt": 1, "role": "safety"})
     response = gateway._decide(root, {"request_id": "r1", "decision_id": "model_wait:task-one:wait-one", "revision": 1,
                                       "action": "switch", "model": "openai::switched", "credential_profile_id": "",
                                       "use_local": False})

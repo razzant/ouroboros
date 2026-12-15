@@ -813,8 +813,7 @@ class _StreamAssembly:
         """Money survives read/close/cancel errors independently of reply completeness."""
         self.attach_token_receipt(error)
         acc = self.accumulator
-        usage = acc.body.get("usage")
-        usage = usage if isinstance(usage, dict) else {}
+        usage = raw if isinstance(raw := acc.body.get("usage"), dict) else {}
         complete_usage = acc.usage_final if isinstance(acc, AnthropicAccumulator) else acc.done
         if isinstance(acc, ResponsesAccumulator):
             current = response_price_snapshot(acc.body)
@@ -864,10 +863,9 @@ class _StreamAssembly:
         if (total is not None and not (isinstance(body, dict) and provider_cost_value(body.get("total_cost_usd")) is not None)
                 and (usage or provider_cost_value(total) is not None)):
             usage = merge_usage_reports({"total_cost_usd": total}, usage)
-        if usage:  # The stream's stated tiers join them too: they name those counters' tariff (``StreamTiers``).
-            # A Chat envelope can still hold a tier that the terminal frame withdrew. Use its receipt instead.
-            other = None if isinstance(self.accumulator, ChatAccumulator) else self.accumulator.body
-            receipt = getattr(self.accumulator, "token_receipt", None)
+        if usage:  # Tiers name the tariff. Chat uses the receipt, since a later frame can withdraw a tier.
+            other = None if isinstance(acc, ChatAccumulator) else acc.body
+            receipt = getattr(acc, "token_receipt", None)
             error.stream_usage = stream_tier(dict(usage), other, receipt.tiers.words() if receipt else ())
 
     def feed(self, chunk: bytes) -> bool:
@@ -881,9 +879,11 @@ class _StreamAssembly:
                 self._ttft_ms = round(max(0.0, time.monotonic() - self._started_mono) * 1000)
         return self.accumulator.done
 
-    def retain(self, *, complete: bool, error: BaseException | None = None) -> dict:
+    def retain(self, *, complete: bool, error: BaseException | None = None, assembled: dict | None = None) -> dict:
         if error is not None:
             self.preserve_failure_usage(error)
+            if assembled is not None and isinstance(self.accumulator, ChatAccumulator):
+                error._assembled_chat_usage = assembled.get("usage")  # Counters only; [DONE] alone does not validate the reply.
         from ouroboros.usage_accounting import last_physical_attempt_capture
 
         attempt_id = str(getattr(last_physical_attempt_capture(), "attempt_id", "") or "")
@@ -936,6 +936,7 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
     response = stream if native else getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, native, expected_choices, responses=responses, opencode_go=opencode_go, started_mono=started_mono)
     interrupted, cancel_timers, reason = arm_stream_watchdog(response.close)
+    body = None
     try:
         if reason:
             raise PhysicalDispatchInterrupted(reason)
@@ -952,7 +953,7 @@ def consume_stream(stream: Any, *, native: bool = False, expected_choices: int =
         if interrupted and not assembly.accumulator.done and not isinstance(exc, PhysicalDispatchInterrupted):
             exc = PhysicalDispatchInterrupted(interrupted[0])
         # A rejected body that reached its terminal frame is complete wire.
-        assembly.retain(complete=assembly.accumulator.done, error=exc)
+        assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
         try:
             response.close()
         except BaseException:
@@ -971,6 +972,7 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1, respon
     response = getattr(stream, "response", stream)
     assembly = _StreamAssembly(response, False, expected_choices, defer_binding=True, responses=responses,
                                opencode_go=opencode_go, started_mono=started_mono)
+    body = None
     try:
         if assembly.pending_generations:
             await presend_off_loop(assembly.bind_pending_generations)
@@ -989,7 +991,7 @@ async def consume_stream_async(stream: Any, *, expected_choices: int = 1, respon
             await presend_off_loop(assembly.bind_pending_generations)
         await response.aclose()
     except BaseException as exc:
-        assembly.retain(complete=assembly.accumulator.done, error=exc)
+        assembly.retain(complete=assembly.accumulator.done, error=exc, assembled=body)
         try:
             await response.aclose()
         except BaseException:

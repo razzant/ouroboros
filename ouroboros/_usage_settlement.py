@@ -547,7 +547,14 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str):
         elif not bill.confirmed_zero and not choice_final and refusal_conflicts(
                 error, check_stream_framing=False, retained_payload=payload):
             return None
-    usage = _failure_counts(reports, selected, provider)
+    if isinstance(assembled := getattr(error, "_assembled_chat_usage", None), dict):
+        # Cleanup failed after Chat accepted the assembly. Keep the reply's normal accounting counters,
+        # not the independent wire receipt or the per-report fallback used when no usable assembly exists.
+        usage, _, _ = usage_from_response({"usage": assembled}, provider=provider, provider_reported_cost_only=True)
+    else:
+        usage = _failure_counts(reports, selected, provider)
+    usage.pop("cost_basis", None)  # Only the matching, whole bill supplies its basis.
+    usage.pop("cost_invalid", None)
     if isinstance(stream_usage, dict) and any(report.get("object") == "response" for report, _, _ in reports):
         current, _, _ = usage_from_response({"object": "response", "usage": stream_usage}, provider=provider,
                                             provider_reported_cost_only=True)
@@ -575,8 +582,6 @@ def _failure_counts(reports, selected, provider):
     if usage.get("cache_write_tokens_invalid"):
         latest.pop("cache_write_tokens", None)
     usage.update(latest)
-    usage.pop("cost_basis", None)  # Only the matching, whole bill supplies its basis.
-    usage.pop("cost_invalid", None)
     return usage
 
 

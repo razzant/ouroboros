@@ -1276,8 +1276,11 @@ def test_a_positional_caller_of_the_client_never_gives_the_leave(monkeypatch, in
     method = getattr(LLMClient(), entry)
     given = {"messages": copy.deepcopy(ROWS), "model": "openai-compatible::mock-model", "tools": TOOLS,
              "no_proxy": True, "max_tokens": 32, "work_role": "main"}
-    positional = [given.get(name, parameter.default) for name, parameter in inspect.signature(method).parameters.items()
-                  if name != "tools_optional"]  # the entry as it stood on the development branch
+    parameters = inspect.signature(method).parameters
+    assert parameters["tools_optional"].kind is inspect.Parameter.KEYWORD_ONLY
+    slots = [p for p in parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    assert slots[-1].name == "work_role"
+    positional = [given.get(p.name, p.default) for p in slots]
     reply = asyncio.run(method(*positional)) if entry == "chat_async" else method(*positional)
     assert reply[0]["content"] and server.posts[-1]["tools"]
 
