@@ -1667,6 +1667,8 @@ def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collect
     from ouroboros.tools import git_review_cycle, review_subject
 
     a, outcome = author, {}
+    path = a.repo / "change.py"
+    candidate = path.read_bytes()  # The fixture writes native line endings and Git preserves them.
     with monkeypatch.context() as original:
         if pick == "legacy-binding":
             # Buy a real old-format binding; the collection sees differently rendered Git metadata.
@@ -1684,17 +1686,16 @@ def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collect
         assert a.git._fingerprint_staged_diff(a.repo)["fingerprint"] != old.pre_review_fingerprint
     if pick == "restaged":
         real, checkout = git_review_cycle._receptive_wave, pathlib.Path(a.roots["m1"])
-        path = a.repo / "change.py"
         def interleave(*args, **kwargs):
             path.write_bytes(b"value = 42\n")
             _git(a.repo, "add", "change.py")
             try:
                 entered = real(*args, **kwargs)
                 assert _git(checkout, "show", ":change.py") == "value = 2"
-                assert (checkout / "change.py").read_bytes() == b"value = 2\n"
+                assert (checkout / "change.py").read_bytes() == candidate
                 return entered
             finally:
-                path.write_bytes(b"value = 2\n")
+                path.write_bytes(candidate)
                 _git(a.repo, "add", "change.py")
         monkeypatch.setattr(git_review_cycle, "_receptive_wave", interleave)
     _read_mail(a)
