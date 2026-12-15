@@ -337,7 +337,7 @@ Use [`notebooks/colab_quickstart.py`](notebooks/colab_quickstart.py) as a Colab-
 
 #### CLI / Headless
 
-The `ouroboros` command attaches to the local runtime by default and starts one when `--start` is passed. It exposes managed tasks, progress streams, artifacts, logs, schedules, settings, skills, and evolution controls without duplicating the server's business logic.
+The `ouroboros` commands attach to the local runtime by default and start one when `--start` is passed. They expose managed tasks, progress streams, artifacts, logs, schedules, settings, skills, and evolution controls without duplicating the server's business logic.
 
 ```bash
 ouroboros status
@@ -350,7 +350,25 @@ ouroboros schedule add --name nightly-review --cron "0 2 * * *" "Run a maintenan
 ouroboros schedule list
 ```
 
-External workspaces may be ordinary folders or separate Git worktree roots, and may not overlap Ouroboros's own repository or data directory. Git-specific operations use a Git worktree; ordinary file and process work runs directly in a validated folder. Patch, streaming, detached-task, and schedule semantics are documented in the CLI help and the canonical [architecture](docs/ARCHITECTURE.md).
+External workspaces may be ordinary folders or separate Git worktrees, outside Ouroboros's repository and data directory. Git operations need a worktree. Source `run` resolves `--workspace .` and relative `--attach` paths from your shell when it verifies this installation's recorded IPv4 loopback server. This includes `localhost` at the recorded port, selected via `--url` or `OUROBOROS_URL`. Otherwise, and for packaged runs, use absolute paths on the server's computer. A source `run --start` that just launched a server it cannot verify refuses relative paths before sending the task. See [CLI / Headless Boundary](docs/architecture/01-high-level-architecture.md#cli--headless-boundary).
+
+##### Talk in a terminal
+
+```bash
+ouroboros                     # or: ouroboros interactive
+ouroboros interactive --start # start this installation if needed
+```
+
+The terminal opens the same Main and Project rooms as the app. With no URL set, it uses this installation's recorded local server. `--start` starts the server from source or opens the packaged app if needed. On a verified local connection, it opens the Project for your current folder or offers a choice. If the only match is closed, reopen it in the app to keep its history. Creating a Project lets Ouroboros read and change files there; you can name it first. Use `/room` to switch rooms, with `>` and `<` to page through matches.
+
+For another installation, use `ouroboros --url https://ouroboros.example.com interactive` (or set `OUROBOROS_URL`). Opening a room on another server does not attach your current folder. Use the app or browser if that server requires sign-in. For headless setup, see [First Run Without the Wizard](docs/DEPLOYMENT.md#first-run-without-the-wizard).
+
+- **Chat:** Enter sends even while work runs. Alt+Enter, Ctrl+J or a final `\` inserts a new line. Use `/reply` to address current work and `/answer` for a question the room still offers, even after its task finishes. **Retry answer**, when offered, reuses the earlier choice and comment. A recorded answer can still be awaiting delivery. `/help` lists the keys and commands.
+- **Files:** `/attach <file>` reads from the terminal's folder for relative paths and uploads immediately to the connected server. Ordinary messages pass PDF, audio and video as file references; an addressed `/reply` can send the original to the task's model if it supports that format. `/attach clear` removes files from the draft; unused copies may remain on the server.
+- **Work:** `/actions` shows the controls currently offered, including Pause and Resume, and where to open owner actions in the app. **Retry Pause** reuses the same request if its outcome was unconfirmed. Check the scope before confirming **Stop**: it can target one task, its tree or all offered task trees. **Stop earlier work** excludes the current attempt. Read the result for each target. To change a task's model, use its card in the app or browser. You can also use `/reply` to address paused work: the room answers, and the work keeps your message as context for when it resumes.
+- **History and reconnect:** `/history` pages back; `/history latest` returns to the newest page. The transcript separates work progress from answers and shows routing feedback for the message it concerns. Reconnect reads without resending. `/again` can restore an unsent draft or retry a message whose save is unconfirmed or whose dispatch is still pending, with its original address and ID. If a message is saved but its dispatch is unknown, `/again` can copy its text, without its Reply or files. Check the original in the app before pressing Enter to send that copy as a new message.
+
+Leave with `/exit` or Ctrl+D on an empty prompt. Saved chat and running work stay on the server; the terminal's drafts and retry choices don't. It reports never-sent messages separately from unconfirmed saves and pending dispatches. Check room history for unconfirmed sends and the app before repeating any other unconfirmed action. `/panic` requests emergency stop once; acknowledgment confirms the request was saved, not that shutdown finished. The terminal shows text, file links and fallback text for cards. Use the app or browser for widgets, settings and protected forms (`/secret` shows where). Scripts still use `ouroboros run` and `ouroboros chat send`.
 
 #### For Agents
 
